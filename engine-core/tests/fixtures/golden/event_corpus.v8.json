@@ -286,6 +286,99 @@
       "process": {
         "adhoc": [],
         "elements": {
+          "e": {
+            "end_listeners": [],
+            "id": "e",
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "kind": "EndEvent",
+            "multi_instance": null,
+            "name": null,
+            "outgoing": [],
+            "parent": null,
+            "properties": {},
+            "retries": null,
+            "start_listeners": [],
+            "task_listeners": [],
+            "timer": null
+          },
+          "s": {
+            "end_listeners": [],
+            "id": "s",
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "kind": "StartEvent",
+            "multi_instance": null,
+            "name": null,
+            "outgoing": [
+              {
+                "condition": null,
+                "is_default": false,
+                "to": "wait"
+              }
+            ],
+            "parent": null,
+            "properties": {},
+            "retries": null,
+            "start_listeners": [],
+            "task_listeners": [],
+            "timer": null
+          },
+          "wait": {
+            "end_listeners": [],
+            "id": "wait",
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "kind": {
+              "ReceiveTask": {
+                "correlation_key": "= orderId",
+                "message_name": "payment-received"
+              }
+            },
+            "multi_instance": null,
+            "name": null,
+            "outgoing": [
+              {
+                "condition": null,
+                "is_default": false,
+                "to": "e"
+              }
+            ],
+            "parent": null,
+            "properties": {},
+            "retries": null,
+            "start_listeners": [],
+            "task_listeners": [],
+            "timer": null
+          }
+        },
+        "id": "await-payment",
+        "name": null,
+        "start_event": "s",
+        "start_form_id": null,
+        "xml": ""
+      },
+      "process_definition_key": 6,
+      "version": 1
+    }
+  },
+  {
+    "DeploymentCreated": {
+      "deployment_key": 7
+    }
+  },
+  {
+    "ProcessDeployed": {
+      "deployment_key": 7,
+      "process": {
+        "adhoc": [],
+        "elements": {
           "b_int": {
             "end_listeners": [],
             "id": "b_int",
@@ -529,18 +622,18 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 6,
+      "process_definition_key": 8,
       "version": 1
     }
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 7
+      "deployment_key": 9
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 7,
+      "deployment_key": 9,
       "process": {
         "adhoc": [],
         "elements": {
@@ -597,7 +690,7 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 8,
+      "process_definition_key": 10,
       "version": 1
     }
   },
@@ -605,7 +698,7 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000001,
-      "instance_key": 9,
+      "instance_key": 11,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
       "process_definition_key": 2,
@@ -625,53 +718,53 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 10,
-      "instance_key": 9,
+      "element_instance_key": 12,
+      "instance_key": 11,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 10,
-      "instance_key": 9,
+      "element_instance_key": 12,
+      "instance_key": 11,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 10,
-      "instance_key": 9
+      "element_instance_key": 12,
+      "instance_key": 11
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 10,
-      "instance_key": 9
+      "element_instance_key": 12,
+      "instance_key": 11
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 9,
+      "instance_key": 11,
       "to": "charge"
     }
   },
   {
     "ElementActivating": {
       "element_id": "charge",
-      "element_instance_key": 11,
-      "instance_key": 9,
+      "element_instance_key": 13,
+      "instance_key": 11,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "charge",
-      "element_instance_key": 11,
-      "instance_key": 9,
+      "element_instance_key": 13,
+      "instance_key": 11,
       "scope": 0
     }
   },
@@ -679,9 +772,9 @@
     "JobCreated": {
       "created_at": 1700000000001,
       "element_id": "charge",
-      "element_instance_key": 11,
-      "instance_key": 9,
-      "job_key": 12,
+      "element_instance_key": 13,
+      "instance_key": 11,
+      "job_key": 14,
       "job_type": "payment",
       "priority": 50,
       "retries": 3
@@ -692,16 +785,16 @@
       "activated_at": 1700000000002,
       "deadline": 1700000030002,
       "durable": true,
-      "instance_key": 9,
-      "job_key": 12,
+      "instance_key": 11,
+      "job_key": 14,
       "worker": "worker-1"
     }
   },
   {
     "JobFailed": {
       "error_message": "transient: upstream 503",
-      "instance_key": 9,
-      "job_key": 12,
+      "instance_key": 11,
+      "job_key": 14,
       "retries": 2,
       "worker": "worker-1"
     }
@@ -711,15 +804,15 @@
       "activated_at": 1700000000002,
       "deadline": 1700000030002,
       "durable": true,
-      "instance_key": 9,
-      "job_key": 12,
+      "instance_key": 11,
+      "job_key": 14,
       "worker": "worker-1"
     }
   },
   {
     "ProcessInstanceBusinessIdAssigned": {
       "business_id": "order-A",
-      "instance_key": 9
+      "instance_key": 11
     }
   },
   {
@@ -727,15 +820,15 @@
       "completed_at": 1700000000003,
       "created_at": 1700000000001,
       "deadline": 1700000030002,
-      "instance_key": 9,
-      "job_key": 12,
+      "instance_key": 11,
+      "job_key": 14,
       "job_type": "payment",
       "worker": "worker-1"
     }
   },
   {
     "VariablesUpdated": {
-      "instance_key": 9,
+      "instance_key": 11,
       "variables": {
         "approved": {
           "Bool": true
@@ -746,64 +839,64 @@
   {
     "ElementCompleting": {
       "element_id": "charge",
-      "element_instance_key": 11,
-      "instance_key": 9
+      "element_instance_key": 13,
+      "instance_key": 11
     }
   },
   {
     "ElementCompleted": {
       "element_id": "charge",
-      "element_instance_key": 11,
-      "instance_key": 9
+      "element_instance_key": 13,
+      "instance_key": 11
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "charge",
-      "instance_key": 9,
+      "instance_key": 11,
       "to": "end"
     }
   },
   {
     "ElementActivating": {
       "element_id": "end",
-      "element_instance_key": 13,
-      "instance_key": 9,
+      "element_instance_key": 15,
+      "instance_key": 11,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "end",
-      "element_instance_key": 13,
-      "instance_key": 9,
+      "element_instance_key": 15,
+      "instance_key": 11,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "end",
-      "element_instance_key": 13,
-      "instance_key": 9
+      "element_instance_key": 15,
+      "instance_key": 11
     }
   },
   {
     "ElementCompleted": {
       "element_id": "end",
-      "element_instance_key": 13,
-      "instance_key": 9
+      "element_instance_key": 15,
+      "instance_key": 11
     }
   },
   {
     "ProcessInstanceCompleted": {
-      "instance_key": 9
+      "instance_key": 11
     }
   },
   {
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000004,
-      "instance_key": 14,
+      "instance_key": 16,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
       "process_definition_key": 2,
@@ -820,53 +913,53 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 15,
-      "instance_key": 14,
+      "element_instance_key": 17,
+      "instance_key": 16,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 15,
-      "instance_key": 14,
+      "element_instance_key": 17,
+      "instance_key": 16,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 15,
-      "instance_key": 14
+      "element_instance_key": 17,
+      "instance_key": 16
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 15,
-      "instance_key": 14
+      "element_instance_key": 17,
+      "instance_key": 16
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 14,
+      "instance_key": 16,
       "to": "charge"
     }
   },
   {
     "ElementActivating": {
       "element_id": "charge",
-      "element_instance_key": 16,
-      "instance_key": 14,
+      "element_instance_key": 18,
+      "instance_key": 16,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "charge",
-      "element_instance_key": 16,
-      "instance_key": 14,
+      "element_instance_key": 18,
+      "instance_key": 16,
       "scope": 0
     }
   },
@@ -874,9 +967,9 @@
     "JobCreated": {
       "created_at": 1700000000004,
       "element_id": "charge",
-      "element_instance_key": 16,
-      "instance_key": 14,
-      "job_key": 17,
+      "element_instance_key": 18,
+      "instance_key": 16,
+      "job_key": 19,
       "job_type": "payment",
       "priority": 50,
       "retries": 3
@@ -885,28 +978,28 @@
   {
     "ProcessInstanceSuspended": {
       "at": 1700000000005,
-      "instance_key": 14
+      "instance_key": 16
     }
   },
   {
     "ProcessInstanceResumed": {
-      "instance_key": 14
+      "instance_key": 16
     }
   },
   {
     "ProcessInstanceSuspended": {
       "at": 1700000000007,
-      "instance_key": 14
+      "instance_key": 16
     }
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 18
+      "deployment_key": 20
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 18,
+      "deployment_key": 20,
       "process": {
         "adhoc": [],
         "elements": {
@@ -1012,18 +1105,18 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 19,
+      "process_definition_key": 21,
       "version": 1
     }
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 20
+      "deployment_key": 22
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 20,
+      "deployment_key": 22,
       "process": {
         "adhoc": [],
         "elements": {
@@ -1160,7 +1253,7 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 21,
+      "process_definition_key": 23,
       "version": 1
     }
   },
@@ -1168,10 +1261,10 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000009,
-      "instance_key": 22,
+      "instance_key": 24,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 19,
+      "process_definition_key": 21,
       "process_id": "dup",
       "tags": [],
       "variables": {},
@@ -1181,74 +1274,74 @@
   {
     "ElementActivating": {
       "element_id": "s",
-      "element_instance_key": 23,
-      "instance_key": 22,
+      "element_instance_key": 25,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "s",
-      "element_instance_key": 23,
-      "instance_key": 22,
+      "element_instance_key": 25,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "s",
-      "element_instance_key": 23,
-      "instance_key": 22
+      "element_instance_key": 25,
+      "instance_key": 24
     }
   },
   {
     "ElementCompleted": {
       "element_id": "s",
-      "element_instance_key": 23,
-      "instance_key": 22
+      "element_instance_key": 25,
+      "instance_key": 24
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "s",
-      "instance_key": 22,
+      "instance_key": 24,
       "to": "fork"
     }
   },
   {
     "ElementActivating": {
       "element_id": "fork",
-      "element_instance_key": 24,
-      "instance_key": 22,
+      "element_instance_key": 26,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "fork",
-      "element_instance_key": 24,
-      "instance_key": 22,
+      "element_instance_key": 26,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "fork",
-      "element_instance_key": 24,
-      "instance_key": 22
+      "element_instance_key": 26,
+      "instance_key": 24
     }
   },
   {
     "ElementCompleted": {
       "element_id": "fork",
-      "element_instance_key": 24,
-      "instance_key": 22
+      "element_instance_key": 26,
+      "instance_key": 24
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "fork",
-      "instance_key": 22,
+      "instance_key": 24,
       "to": "join"
     }
   },
@@ -1259,14 +1352,14 @@
         "from": "fork",
         "ordinal": 1
       },
-      "instance_key": 22,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "fork",
-      "instance_key": 22,
+      "instance_key": 24,
       "to": "join"
     }
   },
@@ -1277,97 +1370,97 @@
         "from": "fork",
         "ordinal": 0
       },
-      "instance_key": 22,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "ElementActivating": {
       "element_id": "join",
-      "element_instance_key": 25,
-      "instance_key": 22,
+      "element_instance_key": 27,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "join",
-      "element_instance_key": 25,
-      "instance_key": 22,
+      "element_instance_key": 27,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "ParallelJoinFired": {
       "element_id": "join",
-      "instance_key": 22,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "join",
-      "element_instance_key": 25,
-      "instance_key": 22
+      "element_instance_key": 27,
+      "instance_key": 24
     }
   },
   {
     "ElementCompleted": {
       "element_id": "join",
-      "element_instance_key": 25,
-      "instance_key": 22
+      "element_instance_key": 27,
+      "instance_key": 24
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "join",
-      "instance_key": 22,
+      "instance_key": 24,
       "to": "e"
     }
   },
   {
     "ElementActivating": {
       "element_id": "e",
-      "element_instance_key": 26,
-      "instance_key": 22,
+      "element_instance_key": 28,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "e",
-      "element_instance_key": 26,
-      "instance_key": 22,
+      "element_instance_key": 28,
+      "instance_key": 24,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "e",
-      "element_instance_key": 26,
-      "instance_key": 22
+      "element_instance_key": 28,
+      "instance_key": 24
     }
   },
   {
     "ElementCompleted": {
       "element_id": "e",
-      "element_instance_key": 26,
-      "instance_key": 22
+      "element_instance_key": 28,
+      "instance_key": 24
     }
   },
   {
     "ProcessInstanceCompleted": {
-      "instance_key": 22
+      "instance_key": 24
     }
   },
   {
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000010,
-      "instance_key": 27,
+      "instance_key": 29,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 21,
+      "process_definition_key": 23,
       "process_id": "sync",
       "tags": [],
       "variables": {},
@@ -1377,74 +1470,74 @@
   {
     "ElementActivating": {
       "element_id": "s",
-      "element_instance_key": 28,
-      "instance_key": 27,
+      "element_instance_key": 30,
+      "instance_key": 29,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "s",
-      "element_instance_key": 28,
-      "instance_key": 27,
+      "element_instance_key": 30,
+      "instance_key": 29,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "s",
-      "element_instance_key": 28,
-      "instance_key": 27
+      "element_instance_key": 30,
+      "instance_key": 29
     }
   },
   {
     "ElementCompleted": {
       "element_id": "s",
-      "element_instance_key": 28,
-      "instance_key": 27
+      "element_instance_key": 30,
+      "instance_key": 29
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "s",
-      "instance_key": 27,
+      "instance_key": 29,
       "to": "fork"
     }
   },
   {
     "ElementActivating": {
       "element_id": "fork",
-      "element_instance_key": 29,
-      "instance_key": 27,
+      "element_instance_key": 31,
+      "instance_key": 29,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "fork",
-      "element_instance_key": 29,
-      "instance_key": 27,
+      "element_instance_key": 31,
+      "instance_key": 29,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "fork",
-      "element_instance_key": 29,
-      "instance_key": 27
+      "element_instance_key": 31,
+      "instance_key": 29
     }
   },
   {
     "ElementCompleted": {
       "element_id": "fork",
-      "element_instance_key": 29,
-      "instance_key": 27
+      "element_instance_key": 31,
+      "instance_key": 29
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "fork",
-      "instance_key": 27,
+      "instance_key": 29,
       "to": "join"
     }
   },
@@ -1455,38 +1548,38 @@
         "from": "fork",
         "ordinal": 0
       },
-      "instance_key": 27,
+      "instance_key": 29,
       "scope": 0
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "fork",
-      "instance_key": 27,
+      "instance_key": 29,
       "to": "t"
     }
   },
   {
     "ParallelJoinOpened": {
       "element_id": "join",
-      "element_instance_key": 30,
-      "instance_key": 27,
+      "element_instance_key": 32,
+      "instance_key": 29,
       "scope": 0
     }
   },
   {
     "ElementActivating": {
       "element_id": "t",
-      "element_instance_key": 31,
-      "instance_key": 27,
+      "element_instance_key": 33,
+      "instance_key": 29,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "t",
-      "element_instance_key": 31,
-      "instance_key": 27,
+      "element_instance_key": 33,
+      "instance_key": 29,
       "scope": 0
     }
   },
@@ -1494,9 +1587,9 @@
     "JobCreated": {
       "created_at": 1700000000010,
       "element_id": "t",
-      "element_instance_key": 31,
-      "instance_key": 27,
-      "job_key": 32,
+      "element_instance_key": 33,
+      "instance_key": 29,
+      "job_key": 34,
       "job_type": "sync-task",
       "priority": 50,
       "retries": 3
@@ -1504,12 +1597,12 @@
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 33
+      "deployment_key": 35
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 33,
+      "deployment_key": 35,
       "process": {
         "adhoc": [],
         "elements": {
@@ -1663,7 +1756,7 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 34,
+      "process_definition_key": 36,
       "version": 1
     }
   },
@@ -1671,10 +1764,10 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000011,
-      "instance_key": 35,
+      "instance_key": 37,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 34,
+      "process_definition_key": 36,
       "process_id": "trip",
       "tags": [],
       "variables": {},
@@ -1684,77 +1777,77 @@
   {
     "ElementActivating": {
       "element_id": "s",
-      "element_instance_key": 36,
-      "instance_key": 35,
+      "element_instance_key": 38,
+      "instance_key": 37,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "s",
-      "element_instance_key": 36,
-      "instance_key": 35,
+      "element_instance_key": 38,
+      "instance_key": 37,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "s",
-      "element_instance_key": 36,
-      "instance_key": 35
+      "element_instance_key": 38,
+      "instance_key": 37
     }
   },
   {
     "ElementCompleted": {
       "element_id": "s",
-      "element_instance_key": 36,
-      "instance_key": 35
+      "element_instance_key": 38,
+      "instance_key": 37
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "s",
-      "instance_key": 35,
+      "instance_key": 37,
       "to": "book"
     }
   },
   {
     "ElementActivating": {
       "element_id": "book",
-      "element_instance_key": 37,
-      "instance_key": 35,
+      "element_instance_key": 39,
+      "instance_key": 37,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "book",
-      "element_instance_key": 37,
-      "instance_key": 35,
+      "element_instance_key": 39,
+      "instance_key": 37,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "book",
-      "element_instance_key": 37,
-      "instance_key": 35
+      "element_instance_key": 39,
+      "instance_key": 37
     }
   },
   {
     "ElementCompleted": {
       "element_id": "book",
-      "element_instance_key": 37,
-      "instance_key": 35
+      "element_instance_key": 39,
+      "instance_key": 37
     }
   },
   {
     "CompensationSubscriptionCreated": {
       "boundary_id": "book-comp",
       "element_id": "book",
-      "element_instance_key": 37,
+      "element_instance_key": 39,
       "handler": "cancel",
-      "instance_key": 35,
+      "instance_key": 37,
       "multi_instance_body": false,
       "scope": 0,
       "scope_subscription": false
@@ -1763,33 +1856,33 @@
   {
     "SequenceFlowTaken": {
       "from": "book",
-      "instance_key": 35,
+      "instance_key": 37,
       "to": "throw"
     }
   },
   {
     "ElementActivating": {
       "element_id": "throw",
-      "element_instance_key": 38,
-      "instance_key": 35,
+      "element_instance_key": 40,
+      "instance_key": 37,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "throw",
-      "element_instance_key": 38,
-      "instance_key": 35,
+      "element_instance_key": 40,
+      "instance_key": 37,
       "scope": 0
     }
   },
   {
     "CompensationTriggered": {
       "consumed": [
-        37
+        39
       ],
       "handler_instance_keys": [
-        40
+        42
       ],
       "handler_scopes": [
         0
@@ -1797,71 +1890,71 @@
       "handlers": [
         "cancel"
       ],
-      "instance_key": 35,
+      "instance_key": 37,
       "scope": 0,
       "scope_subscription_parents": [],
       "scope_subscriptions": [],
       "throw_element_id": "throw",
-      "throw_element_instance_key": 38
+      "throw_element_instance_key": 40
     }
   },
   {
     "ElementActivating": {
       "element_id": "book-comp",
-      "element_instance_key": 39,
-      "instance_key": 35,
+      "element_instance_key": 41,
+      "instance_key": 37,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "book-comp",
-      "element_instance_key": 39,
-      "instance_key": 35,
+      "element_instance_key": 41,
+      "instance_key": 37,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "book-comp",
-      "element_instance_key": 39,
-      "instance_key": 35
+      "element_instance_key": 41,
+      "instance_key": 37
     }
   },
   {
     "ElementCompleted": {
       "element_id": "book-comp",
-      "element_instance_key": 39,
-      "instance_key": 35
+      "element_instance_key": 41,
+      "instance_key": 37
     }
   },
   {
     "ElementActivating": {
       "element_id": "cancel",
-      "element_instance_key": 40,
-      "instance_key": 35,
+      "element_instance_key": 42,
+      "instance_key": 37,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "cancel",
-      "element_instance_key": 40,
-      "instance_key": 35,
+      "element_instance_key": 42,
+      "instance_key": 37,
       "scope": 0
     }
   },
   {
     "VariableScopeCreated": {
-      "instance_key": 35,
+      "instance_key": 37,
       "parent_scope_key": 0,
-      "scope_key": 40
+      "scope_key": 42
     }
   },
   {
     "ScopedVariablesUpdated": {
-      "instance_key": 35,
-      "scope_key": 40,
+      "instance_key": 37,
+      "scope_key": 42,
       "variables": {
         "mapped": "Null"
       }
@@ -1871,9 +1964,9 @@
     "JobCreated": {
       "created_at": 1700000000011,
       "element_id": "cancel",
-      "element_instance_key": 40,
-      "instance_key": 35,
-      "job_key": 41,
+      "element_instance_key": 42,
+      "instance_key": 37,
+      "job_key": 43,
       "job_type": "cancel-job",
       "priority": 50,
       "retries": 3
@@ -1881,12 +1974,12 @@
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 42
+      "deployment_key": 44
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 42,
+      "deployment_key": 44,
       "process": {
         "adhoc": [],
         "elements": {
@@ -2110,7 +2203,7 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 43,
+      "process_definition_key": 45,
       "version": 1
     }
   },
@@ -2118,10 +2211,10 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000013,
-      "instance_key": 44,
+      "instance_key": 46,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 43,
+      "process_definition_key": 45,
       "process_id": "whole",
       "tags": [],
       "variables": {},
@@ -2131,200 +2224,200 @@
   {
     "ElementActivating": {
       "element_id": "s",
-      "element_instance_key": 45,
-      "instance_key": 44,
+      "element_instance_key": 47,
+      "instance_key": 46,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "s",
-      "element_instance_key": 45,
-      "instance_key": 44,
+      "element_instance_key": 47,
+      "instance_key": 46,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "s",
-      "element_instance_key": 45,
-      "instance_key": 44
+      "element_instance_key": 47,
+      "instance_key": 46
     }
   },
   {
     "ElementCompleted": {
       "element_id": "s",
-      "element_instance_key": 45,
-      "instance_key": 44
+      "element_instance_key": 47,
+      "instance_key": 46
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "s",
-      "instance_key": 44,
+      "instance_key": 46,
       "to": "sub"
     }
   },
   {
     "ElementActivating": {
       "element_id": "sub",
-      "element_instance_key": 46,
-      "instance_key": 44,
+      "element_instance_key": 48,
+      "instance_key": 46,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "sub",
-      "element_instance_key": 46,
-      "instance_key": 44,
+      "element_instance_key": 48,
+      "instance_key": 46,
       "scope": 0
     }
   },
   {
     "VariableScopeCreated": {
-      "instance_key": 44,
+      "instance_key": 46,
       "parent_scope_key": 0,
-      "scope_key": 46
+      "scope_key": 48
     }
   },
   {
     "ElementActivating": {
       "element_id": "sub_start",
-      "element_instance_key": 47,
-      "instance_key": 44,
-      "scope": 46
+      "element_instance_key": 49,
+      "instance_key": 46,
+      "scope": 48
     }
   },
   {
     "ElementActivated": {
       "element_id": "sub_start",
-      "element_instance_key": 47,
-      "instance_key": 44,
-      "scope": 46
+      "element_instance_key": 49,
+      "instance_key": 46,
+      "scope": 48
     }
   },
   {
     "ElementCompleting": {
       "element_id": "sub_start",
-      "element_instance_key": 47,
-      "instance_key": 44
+      "element_instance_key": 49,
+      "instance_key": 46
     }
   },
   {
     "ElementCompleted": {
       "element_id": "sub_start",
-      "element_instance_key": 47,
-      "instance_key": 44
+      "element_instance_key": 49,
+      "instance_key": 46
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "sub_start",
-      "instance_key": 44,
+      "instance_key": 46,
       "to": "book"
     }
   },
   {
     "ElementActivating": {
       "element_id": "book",
-      "element_instance_key": 48,
-      "instance_key": 44,
-      "scope": 46
+      "element_instance_key": 50,
+      "instance_key": 46,
+      "scope": 48
     }
   },
   {
     "ElementActivated": {
       "element_id": "book",
-      "element_instance_key": 48,
-      "instance_key": 44,
-      "scope": 46
+      "element_instance_key": 50,
+      "instance_key": 46,
+      "scope": 48
     }
   },
   {
     "ElementCompleting": {
       "element_id": "book",
-      "element_instance_key": 48,
-      "instance_key": 44
+      "element_instance_key": 50,
+      "instance_key": 46
     }
   },
   {
     "ElementCompleted": {
       "element_id": "book",
-      "element_instance_key": 48,
-      "instance_key": 44
+      "element_instance_key": 50,
+      "instance_key": 46
     }
   },
   {
     "CompensationSubscriptionCreated": {
       "boundary_id": "book-comp",
       "element_id": "book",
-      "element_instance_key": 48,
+      "element_instance_key": 50,
       "handler": "cancel",
-      "instance_key": 44,
+      "instance_key": 46,
       "multi_instance_body": false,
-      "scope": 46,
+      "scope": 48,
       "scope_subscription": false
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "book",
-      "instance_key": 44,
+      "instance_key": 46,
       "to": "sub_end"
     }
   },
   {
     "ElementActivating": {
       "element_id": "sub_end",
-      "element_instance_key": 49,
-      "instance_key": 44,
-      "scope": 46
+      "element_instance_key": 51,
+      "instance_key": 46,
+      "scope": 48
     }
   },
   {
     "ElementActivated": {
       "element_id": "sub_end",
-      "element_instance_key": 49,
-      "instance_key": 44,
-      "scope": 46
+      "element_instance_key": 51,
+      "instance_key": 46,
+      "scope": 48
     }
   },
   {
     "ElementCompleting": {
       "element_id": "sub_end",
-      "element_instance_key": 49,
-      "instance_key": 44
+      "element_instance_key": 51,
+      "instance_key": 46
     }
   },
   {
     "ElementCompleted": {
       "element_id": "sub_end",
-      "element_instance_key": 49,
-      "instance_key": 44
+      "element_instance_key": 51,
+      "instance_key": 46
     }
   },
   {
     "ElementCompleting": {
       "element_id": "sub",
-      "element_instance_key": 46,
-      "instance_key": 44
+      "element_instance_key": 48,
+      "instance_key": 46
     }
   },
   {
     "ElementCompleted": {
       "element_id": "sub",
-      "element_instance_key": 46,
-      "instance_key": 44
+      "element_instance_key": 48,
+      "instance_key": 46
     }
   },
   {
     "CompensationSubscriptionCreated": {
       "boundary_id": "",
       "element_id": "sub",
-      "element_instance_key": 46,
+      "element_instance_key": 48,
       "handler": "",
-      "instance_key": 44,
+      "instance_key": 46,
       "multi_instance_body": false,
       "scope": 0,
       "scope_subscription": true
@@ -2333,110 +2426,110 @@
   {
     "SequenceFlowTaken": {
       "from": "sub",
-      "instance_key": 44,
+      "instance_key": 46,
       "to": "throw"
     }
   },
   {
     "ElementActivating": {
       "element_id": "throw",
-      "element_instance_key": 50,
-      "instance_key": 44,
+      "element_instance_key": 52,
+      "instance_key": 46,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "throw",
-      "element_instance_key": 50,
-      "instance_key": 44,
+      "element_instance_key": 52,
+      "instance_key": 46,
       "scope": 0
     }
   },
   {
     "CompensationTriggered": {
       "consumed": [
-        46,
-        48
+        48,
+        50
       ],
       "handler_instance_keys": [
-        52
+        54
       ],
       "handler_scopes": [
-        46
+        48
       ],
       "handlers": [
         "cancel"
       ],
-      "instance_key": 44,
+      "instance_key": 46,
       "scope": 0,
       "scope_subscription_parents": [
         0
       ],
       "scope_subscriptions": [
-        46
+        48
       ],
       "throw_element_id": "throw",
-      "throw_element_instance_key": 50
+      "throw_element_instance_key": 52
     }
   },
   {
     "ElementActivating": {
       "element_id": "book-comp",
-      "element_instance_key": 51,
-      "instance_key": 44,
+      "element_instance_key": 53,
+      "instance_key": 46,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "book-comp",
-      "element_instance_key": 51,
-      "instance_key": 44,
+      "element_instance_key": 53,
+      "instance_key": 46,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "book-comp",
-      "element_instance_key": 51,
-      "instance_key": 44
+      "element_instance_key": 53,
+      "instance_key": 46
     }
   },
   {
     "ElementCompleted": {
       "element_id": "book-comp",
-      "element_instance_key": 51,
-      "instance_key": 44
+      "element_instance_key": 53,
+      "instance_key": 46
     }
   },
   {
     "ElementActivating": {
       "element_id": "cancel",
-      "element_instance_key": 52,
-      "instance_key": 44,
+      "element_instance_key": 54,
+      "instance_key": 46,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "cancel",
-      "element_instance_key": 52,
-      "instance_key": 44,
+      "element_instance_key": 54,
+      "instance_key": 46,
       "scope": 0
     }
   },
   {
     "VariableScopeCreated": {
-      "instance_key": 44,
+      "instance_key": 46,
       "parent_scope_key": 0,
-      "scope_key": 52
+      "scope_key": 54
     }
   },
   {
     "ScopedVariablesUpdated": {
-      "instance_key": 44,
-      "scope_key": 52,
+      "instance_key": 46,
+      "scope_key": 54,
       "variables": {
         "mapped": "Null"
       }
@@ -2446,9 +2539,9 @@
     "JobCreated": {
       "created_at": 1700000000013,
       "element_id": "cancel",
-      "element_instance_key": 52,
-      "instance_key": 44,
-      "job_key": 53,
+      "element_instance_key": 54,
+      "instance_key": 46,
+      "job_key": 55,
       "job_type": "whole-cancel-job",
       "priority": 50,
       "retries": 3
@@ -2456,12 +2549,12 @@
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 54
+      "deployment_key": 56
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 54,
+      "deployment_key": 56,
       "process": {
         "adhoc": [],
         "elements": {
@@ -2673,7 +2766,7 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 55,
+      "process_definition_key": 57,
       "version": 1
     }
   },
@@ -2681,10 +2774,10 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000015,
-      "instance_key": 56,
+      "instance_key": 58,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 55,
+      "process_definition_key": 57,
       "process_id": "whole-done",
       "tags": [],
       "variables": {},
@@ -2694,200 +2787,200 @@
   {
     "ElementActivating": {
       "element_id": "s",
-      "element_instance_key": 57,
-      "instance_key": 56,
+      "element_instance_key": 59,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "s",
-      "element_instance_key": 57,
-      "instance_key": 56,
+      "element_instance_key": 59,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "s",
-      "element_instance_key": 57,
-      "instance_key": 56
+      "element_instance_key": 59,
+      "instance_key": 58
     }
   },
   {
     "ElementCompleted": {
       "element_id": "s",
-      "element_instance_key": 57,
-      "instance_key": 56
+      "element_instance_key": 59,
+      "instance_key": 58
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "s",
-      "instance_key": 56,
+      "instance_key": 58,
       "to": "sub"
     }
   },
   {
     "ElementActivating": {
       "element_id": "sub",
-      "element_instance_key": 58,
-      "instance_key": 56,
+      "element_instance_key": 60,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "sub",
-      "element_instance_key": 58,
-      "instance_key": 56,
+      "element_instance_key": 60,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "VariableScopeCreated": {
-      "instance_key": 56,
+      "instance_key": 58,
       "parent_scope_key": 0,
-      "scope_key": 58
+      "scope_key": 60
     }
   },
   {
     "ElementActivating": {
       "element_id": "sub_start",
-      "element_instance_key": 59,
-      "instance_key": 56,
-      "scope": 58
+      "element_instance_key": 61,
+      "instance_key": 58,
+      "scope": 60
     }
   },
   {
     "ElementActivated": {
       "element_id": "sub_start",
-      "element_instance_key": 59,
-      "instance_key": 56,
-      "scope": 58
+      "element_instance_key": 61,
+      "instance_key": 58,
+      "scope": 60
     }
   },
   {
     "ElementCompleting": {
       "element_id": "sub_start",
-      "element_instance_key": 59,
-      "instance_key": 56
+      "element_instance_key": 61,
+      "instance_key": 58
     }
   },
   {
     "ElementCompleted": {
       "element_id": "sub_start",
-      "element_instance_key": 59,
-      "instance_key": 56
+      "element_instance_key": 61,
+      "instance_key": 58
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "sub_start",
-      "instance_key": 56,
+      "instance_key": 58,
       "to": "book"
     }
   },
   {
     "ElementActivating": {
       "element_id": "book",
-      "element_instance_key": 60,
-      "instance_key": 56,
-      "scope": 58
+      "element_instance_key": 62,
+      "instance_key": 58,
+      "scope": 60
     }
   },
   {
     "ElementActivated": {
       "element_id": "book",
-      "element_instance_key": 60,
-      "instance_key": 56,
-      "scope": 58
+      "element_instance_key": 62,
+      "instance_key": 58,
+      "scope": 60
     }
   },
   {
     "ElementCompleting": {
       "element_id": "book",
-      "element_instance_key": 60,
-      "instance_key": 56
+      "element_instance_key": 62,
+      "instance_key": 58
     }
   },
   {
     "ElementCompleted": {
       "element_id": "book",
-      "element_instance_key": 60,
-      "instance_key": 56
+      "element_instance_key": 62,
+      "instance_key": 58
     }
   },
   {
     "CompensationSubscriptionCreated": {
       "boundary_id": "book-comp",
       "element_id": "book",
-      "element_instance_key": 60,
+      "element_instance_key": 62,
       "handler": "cancel",
-      "instance_key": 56,
+      "instance_key": 58,
       "multi_instance_body": false,
-      "scope": 58,
+      "scope": 60,
       "scope_subscription": false
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "book",
-      "instance_key": 56,
+      "instance_key": 58,
       "to": "sub_end"
     }
   },
   {
     "ElementActivating": {
       "element_id": "sub_end",
-      "element_instance_key": 61,
-      "instance_key": 56,
-      "scope": 58
+      "element_instance_key": 63,
+      "instance_key": 58,
+      "scope": 60
     }
   },
   {
     "ElementActivated": {
       "element_id": "sub_end",
-      "element_instance_key": 61,
-      "instance_key": 56,
-      "scope": 58
+      "element_instance_key": 63,
+      "instance_key": 58,
+      "scope": 60
     }
   },
   {
     "ElementCompleting": {
       "element_id": "sub_end",
-      "element_instance_key": 61,
-      "instance_key": 56
+      "element_instance_key": 63,
+      "instance_key": 58
     }
   },
   {
     "ElementCompleted": {
       "element_id": "sub_end",
-      "element_instance_key": 61,
-      "instance_key": 56
+      "element_instance_key": 63,
+      "instance_key": 58
     }
   },
   {
     "ElementCompleting": {
       "element_id": "sub",
-      "element_instance_key": 58,
-      "instance_key": 56
+      "element_instance_key": 60,
+      "instance_key": 58
     }
   },
   {
     "ElementCompleted": {
       "element_id": "sub",
-      "element_instance_key": 58,
-      "instance_key": 56
+      "element_instance_key": 60,
+      "instance_key": 58
     }
   },
   {
     "CompensationSubscriptionCreated": {
       "boundary_id": "",
       "element_id": "sub",
-      "element_instance_key": 58,
+      "element_instance_key": 60,
       "handler": "",
-      "instance_key": 56,
+      "instance_key": 58,
       "multi_instance_body": false,
       "scope": 0,
       "scope_subscription": true
@@ -2896,193 +2989,193 @@
   {
     "SequenceFlowTaken": {
       "from": "sub",
-      "instance_key": 56,
+      "instance_key": 58,
       "to": "throw"
     }
   },
   {
     "ElementActivating": {
       "element_id": "throw",
-      "element_instance_key": 62,
-      "instance_key": 56,
+      "element_instance_key": 64,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "throw",
-      "element_instance_key": 62,
-      "instance_key": 56,
+      "element_instance_key": 64,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "CompensationTriggered": {
       "consumed": [
-        58,
-        60
+        60,
+        62
       ],
       "handler_instance_keys": [
-        64
+        66
       ],
       "handler_scopes": [
-        58
+        60
       ],
       "handlers": [
         "cancel"
       ],
-      "instance_key": 56,
+      "instance_key": 58,
       "scope": 0,
       "scope_subscription_parents": [
         0
       ],
       "scope_subscriptions": [
-        58
+        60
       ],
       "throw_element_id": "throw",
-      "throw_element_instance_key": 62
+      "throw_element_instance_key": 64
     }
   },
   {
     "ElementActivating": {
       "element_id": "book-comp",
-      "element_instance_key": 63,
-      "instance_key": 56,
+      "element_instance_key": 65,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "book-comp",
-      "element_instance_key": 63,
-      "instance_key": 56,
+      "element_instance_key": 65,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "book-comp",
-      "element_instance_key": 63,
-      "instance_key": 56
+      "element_instance_key": 65,
+      "instance_key": 58
     }
   },
   {
     "ElementCompleted": {
       "element_id": "book-comp",
-      "element_instance_key": 63,
-      "instance_key": 56
+      "element_instance_key": 65,
+      "instance_key": 58
     }
   },
   {
     "ElementActivating": {
       "element_id": "cancel",
-      "element_instance_key": 64,
-      "instance_key": 56,
+      "element_instance_key": 66,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "cancel",
-      "element_instance_key": 64,
-      "instance_key": 56,
+      "element_instance_key": 66,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "cancel",
-      "element_instance_key": 64,
-      "instance_key": 56
+      "element_instance_key": 66,
+      "instance_key": 58
     }
   },
   {
     "ElementCompleted": {
       "element_id": "cancel",
-      "element_instance_key": 64,
-      "instance_key": 56
+      "element_instance_key": 66,
+      "instance_key": 58
     }
   },
   {
     "CompensationHandlerCompleted": {
       "handler_element_id": "cancel",
-      "handler_element_instance_key": 64,
-      "instance_key": 56,
-      "throw_element_instance_key": 62
+      "handler_element_instance_key": 66,
+      "instance_key": 58,
+      "throw_element_instance_key": 64
     }
   },
   {
     "CompensationScopeSubscriptionCompleted": {
-      "instance_key": 56,
-      "scope_subscription_key": 58,
-      "throw_element_instance_key": 62
+      "instance_key": 58,
+      "scope_subscription_key": 60,
+      "throw_element_instance_key": 64
     }
   },
   {
     "ElementCompleting": {
       "element_id": "throw",
-      "element_instance_key": 62,
-      "instance_key": 56
+      "element_instance_key": 64,
+      "instance_key": 58
     }
   },
   {
     "ElementCompleted": {
       "element_id": "throw",
-      "element_instance_key": 62,
-      "instance_key": 56
+      "element_instance_key": 64,
+      "instance_key": 58
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "throw",
-      "instance_key": 56,
+      "instance_key": 58,
       "to": "done"
     }
   },
   {
     "ElementActivating": {
       "element_id": "done",
-      "element_instance_key": 65,
-      "instance_key": 56,
+      "element_instance_key": 67,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "done",
-      "element_instance_key": 65,
-      "instance_key": 56,
+      "element_instance_key": 67,
+      "instance_key": 58,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "done",
-      "element_instance_key": 65,
-      "instance_key": 56
+      "element_instance_key": 67,
+      "instance_key": 58
     }
   },
   {
     "ElementCompleted": {
       "element_id": "done",
-      "element_instance_key": 65,
-      "instance_key": 56
+      "element_instance_key": 67,
+      "instance_key": 58
     }
   },
   {
     "ProcessInstanceCompleted": {
-      "instance_key": 56
+      "instance_key": 58
     }
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 66
+      "deployment_key": 68
     }
   },
   {
     "DecisionRequirementsDeployed": {
-      "decision_requirements_key": 67,
-      "deployment_key": 66,
+      "decision_requirements_key": 69,
+      "deployment_key": 68,
       "drg": {
         "decisions": [
           {
@@ -3166,31 +3259,31 @@
   {
     "DecisionDeployed": {
       "decision_id": "base",
-      "decision_key": 68,
+      "decision_key": 70,
       "decision_name": "Base",
-      "decision_requirements_key": 67,
-      "deployment_key": 66,
+      "decision_requirements_key": 69,
+      "deployment_key": 68,
       "version": 1
     }
   },
   {
     "DecisionDeployed": {
       "decision_id": "root",
-      "decision_key": 69,
+      "decision_key": 71,
       "decision_name": "Root",
-      "decision_requirements_key": 67,
-      "deployment_key": 66,
+      "decision_requirements_key": 69,
+      "deployment_key": 68,
       "version": 1
     }
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 70
+      "deployment_key": 72
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 70,
+      "deployment_key": 72,
       "process": {
         "adhoc": [],
         "elements": {
@@ -3272,7 +3365,7 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 71,
+      "process_definition_key": 73,
       "version": 1
     }
   },
@@ -3280,10 +3373,10 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000012,
-      "instance_key": 72,
+      "instance_key": 74,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 71,
+      "process_definition_key": 73,
       "process_id": "decide",
       "tags": [],
       "variables": {
@@ -3297,87 +3390,87 @@
   {
     "ElementActivating": {
       "element_id": "s",
-      "element_instance_key": 73,
-      "instance_key": 72,
+      "element_instance_key": 75,
+      "instance_key": 74,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "s",
-      "element_instance_key": 73,
-      "instance_key": 72,
+      "element_instance_key": 75,
+      "instance_key": 74,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "s",
-      "element_instance_key": 73,
-      "instance_key": 72
+      "element_instance_key": 75,
+      "instance_key": 74
     }
   },
   {
     "ElementCompleted": {
       "element_id": "s",
-      "element_instance_key": 73,
-      "instance_key": 72
+      "element_instance_key": 75,
+      "instance_key": 74
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "s",
-      "instance_key": 72,
+      "instance_key": 74,
       "to": "brt"
     }
   },
   {
     "ElementActivating": {
       "element_id": "brt",
-      "element_instance_key": 74,
-      "instance_key": 72,
+      "element_instance_key": 76,
+      "instance_key": 74,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "brt",
-      "element_instance_key": 74,
-      "instance_key": 72,
+      "element_instance_key": 76,
+      "instance_key": 74,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "brt",
-      "element_instance_key": 74,
-      "instance_key": 72
+      "element_instance_key": 76,
+      "instance_key": 74
     }
   },
   {
     "ElementCompleted": {
       "element_id": "brt",
-      "element_instance_key": 74,
-      "instance_key": 72
+      "element_instance_key": 76,
+      "instance_key": 74
     }
   },
   {
     "DecisionEvaluated": {
-      "decision_evaluation_key": 75,
+      "decision_evaluation_key": 77,
       "decision_id": "root",
-      "decision_key": 69,
+      "decision_key": 71,
       "decision_output": {
         "Str": "b"
       },
       "decision_requirements_id": "greet",
-      "decision_requirements_key": 67,
+      "decision_requirements_key": 69,
       "element_id": "brt",
-      "element_instance_key": 74,
+      "element_instance_key": 76,
       "evaluated_at": 1700000000012,
       "evaluated_decisions": [
         {
           "decision_id": "base",
-          "decision_key": 68,
+          "decision_key": 70,
           "decision_name": "Base",
           "decision_output": {
             "Str": "b"
@@ -3389,7 +3482,7 @@
         },
         {
           "decision_id": "root",
-          "decision_key": 69,
+          "decision_key": 71,
           "decision_name": "Root",
           "decision_output": {
             "Str": "b"
@@ -3423,12 +3516,12 @@
         }
       ],
       "failure": null,
-      "instance_key": 72
+      "instance_key": 74
     }
   },
   {
     "VariablesUpdated": {
-      "instance_key": 72,
+      "instance_key": 74,
       "variables": {
         "out": {
           "Str": "b"
@@ -3439,53 +3532,53 @@
   {
     "SequenceFlowTaken": {
       "from": "brt",
-      "instance_key": 72,
+      "instance_key": 74,
       "to": "e"
     }
   },
   {
     "ElementActivating": {
       "element_id": "e",
-      "element_instance_key": 76,
-      "instance_key": 72,
+      "element_instance_key": 78,
+      "instance_key": 74,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "e",
-      "element_instance_key": 76,
-      "instance_key": 72,
+      "element_instance_key": 78,
+      "instance_key": 74,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "e",
-      "element_instance_key": 76,
-      "instance_key": 72
+      "element_instance_key": 78,
+      "instance_key": 74
     }
   },
   {
     "ElementCompleted": {
       "element_id": "e",
-      "element_instance_key": 76,
-      "instance_key": 72
+      "element_instance_key": 78,
+      "instance_key": 74
     }
   },
   {
     "ProcessInstanceCompleted": {
-      "instance_key": 72
+      "instance_key": 74
     }
   },
   {
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000013,
-      "instance_key": 77,
+      "instance_key": 79,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 71,
+      "process_definition_key": 73,
       "process_id": "decide",
       "tags": [],
       "variables": {
@@ -3499,71 +3592,71 @@
   {
     "ElementActivating": {
       "element_id": "s",
-      "element_instance_key": 78,
-      "instance_key": 77,
+      "element_instance_key": 80,
+      "instance_key": 79,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "s",
-      "element_instance_key": 78,
-      "instance_key": 77,
+      "element_instance_key": 80,
+      "instance_key": 79,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "s",
-      "element_instance_key": 78,
-      "instance_key": 77
+      "element_instance_key": 80,
+      "instance_key": 79
     }
   },
   {
     "ElementCompleted": {
       "element_id": "s",
-      "element_instance_key": 78,
-      "instance_key": 77
+      "element_instance_key": 80,
+      "instance_key": 79
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "s",
-      "instance_key": 77,
+      "instance_key": 79,
       "to": "brt"
     }
   },
   {
     "ElementActivating": {
       "element_id": "brt",
-      "element_instance_key": 79,
-      "instance_key": 77,
+      "element_instance_key": 81,
+      "instance_key": 79,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "brt",
-      "element_instance_key": 79,
-      "instance_key": 77,
+      "element_instance_key": 81,
+      "instance_key": 79,
       "scope": 0
     }
   },
   {
     "DecisionEvaluated": {
-      "decision_evaluation_key": 80,
+      "decision_evaluation_key": 82,
       "decision_id": "root",
-      "decision_key": 69,
+      "decision_key": 71,
       "decision_output": "Null",
       "decision_requirements_id": "greet",
-      "decision_requirements_key": 67,
+      "decision_requirements_key": 69,
       "element_id": "brt",
-      "element_instance_key": 79,
+      "element_instance_key": 81,
       "evaluated_at": 1700000000013,
       "evaluated_decisions": [
         {
           "decision_id": "base",
-          "decision_key": 68,
+          "decision_key": 70,
           "decision_name": "Base",
           "decision_output": {
             "Str": "b"
@@ -3575,7 +3668,7 @@
         },
         {
           "decision_id": "root",
-          "decision_key": 69,
+          "decision_key": 71,
           "decision_name": "Root",
           "decision_output": "Null",
           "decision_type": "DecisionTable",
@@ -3588,16 +3681,16 @@
         "failed_decision_id": "root",
         "message": "hit policy UNIQUE requires at most one matching rule, but 2 rules matched"
       },
-      "instance_key": 77
+      "instance_key": 79
     }
   },
   {
     "IncidentRaised": {
       "created_at": 1700000000013,
       "element_id": "brt",
-      "element_instance_key": 79,
-      "incident_key": 81,
-      "instance_key": 77,
+      "element_instance_key": 81,
+      "incident_key": 83,
+      "instance_key": 79,
       "job_key": null,
       "kind": "DecisionEvaluation",
       "reason": "failed to evaluate decision 'root' at business rule task 'brt': hit policy UNIQUE requires at most one matching rule, but 2 rules matched",
@@ -3606,21 +3699,21 @@
   },
   {
     "DecisionEvaluated": {
-      "decision_evaluation_key": 82,
+      "decision_evaluation_key": 84,
       "decision_id": "root",
-      "decision_key": 69,
+      "decision_key": 71,
       "decision_output": {
         "Str": "b"
       },
       "decision_requirements_id": "greet",
-      "decision_requirements_key": 67,
+      "decision_requirements_key": 69,
       "element_id": "",
       "element_instance_key": 0,
       "evaluated_at": 1700000000014,
       "evaluated_decisions": [
         {
           "decision_id": "base",
-          "decision_key": 68,
+          "decision_key": 70,
           "decision_name": "Base",
           "decision_output": {
             "Str": "b"
@@ -3632,7 +3725,7 @@
         },
         {
           "decision_id": "root",
-          "decision_key": 69,
+          "decision_key": 71,
           "decision_name": "Root",
           "decision_output": {
             "Str": "b"
@@ -3673,7 +3766,7 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000015,
-      "instance_key": 83,
+      "instance_key": 85,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
       "process_definition_key": 2,
@@ -3686,53 +3779,53 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 84,
-      "instance_key": 83,
+      "element_instance_key": 86,
+      "instance_key": 85,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 84,
-      "instance_key": 83,
+      "element_instance_key": 86,
+      "instance_key": 85,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 84,
-      "instance_key": 83
+      "element_instance_key": 86,
+      "instance_key": 85
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 84,
-      "instance_key": 83
+      "element_instance_key": 86,
+      "instance_key": 85
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 83,
+      "instance_key": 85,
       "to": "charge"
     }
   },
   {
     "ElementActivating": {
       "element_id": "charge",
-      "element_instance_key": 85,
-      "instance_key": 83,
+      "element_instance_key": 87,
+      "instance_key": 85,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "charge",
-      "element_instance_key": 85,
-      "instance_key": 83,
+      "element_instance_key": 87,
+      "instance_key": 85,
       "scope": 0
     }
   },
@@ -3740,9 +3833,9 @@
     "JobCreated": {
       "created_at": 1700000000015,
       "element_id": "charge",
-      "element_instance_key": 85,
-      "instance_key": 83,
-      "job_key": 86,
+      "element_instance_key": 87,
+      "instance_key": 85,
+      "job_key": 88,
       "job_type": "payment",
       "priority": 50,
       "retries": 3
@@ -3753,8 +3846,8 @@
       "activated_at": 1700000000016,
       "deadline": 1700000030016,
       "durable": true,
-      "instance_key": 83,
-      "job_key": 86,
+      "instance_key": 85,
+      "job_key": 88,
       "worker": "worker-3"
     }
   },
@@ -3762,8 +3855,8 @@
     "JobErrorThrown": {
       "error_code": "CARD_DECLINED",
       "error_message": "card declined",
-      "instance_key": 83,
-      "job_key": 86,
+      "instance_key": 85,
+      "job_key": 88,
       "worker": "worker-3"
     }
   },
@@ -3771,9 +3864,9 @@
     "IncidentRaised": {
       "created_at": 1700000000017,
       "element_id": "charge",
-      "element_instance_key": 85,
-      "incident_key": 87,
-      "instance_key": 83,
+      "element_instance_key": 87,
+      "incident_key": 89,
+      "instance_key": 85,
       "job_key": null,
       "kind": "UnhandledError",
       "reason": "unhandled BPMN error 'CARD_DECLINED': card declined",
@@ -3784,7 +3877,7 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000018,
-      "instance_key": 88,
+      "instance_key": 90,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
       "process_definition_key": 2,
@@ -3797,53 +3890,53 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 89,
-      "instance_key": 88,
+      "element_instance_key": 91,
+      "instance_key": 90,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 89,
-      "instance_key": 88,
+      "element_instance_key": 91,
+      "instance_key": 90,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 89,
-      "instance_key": 88
+      "element_instance_key": 91,
+      "instance_key": 90
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 89,
-      "instance_key": 88
+      "element_instance_key": 91,
+      "instance_key": 90
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 88,
+      "instance_key": 90,
       "to": "charge"
     }
   },
   {
     "ElementActivating": {
       "element_id": "charge",
-      "element_instance_key": 90,
-      "instance_key": 88,
+      "element_instance_key": 92,
+      "instance_key": 90,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "charge",
-      "element_instance_key": 90,
-      "instance_key": 88,
+      "element_instance_key": 92,
+      "instance_key": 90,
       "scope": 0
     }
   },
@@ -3851,9 +3944,9 @@
     "JobCreated": {
       "created_at": 1700000000018,
       "element_id": "charge",
-      "element_instance_key": 90,
-      "instance_key": 88,
-      "job_key": 91,
+      "element_instance_key": 92,
+      "instance_key": 90,
+      "job_key": 93,
       "job_type": "payment",
       "priority": 50,
       "retries": 3
@@ -3861,12 +3954,12 @@
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 92
+      "deployment_key": 94
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 92,
+      "deployment_key": 94,
       "process": {
         "adhoc": [],
         "elements": {
@@ -3950,7 +4043,7 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 93,
+      "process_definition_key": 95,
       "version": 1
     }
   },
@@ -3965,11 +4058,11 @@
           "charge2"
         ]
       ],
-      "instance_key": 88,
+      "instance_key": 90,
       "join_scoped": true,
       "migrated_flow_scopes": [],
       "subscriptions": [],
-      "target_process_definition_key": 93,
+      "target_process_definition_key": 95,
       "target_process_id": "order-v2"
     }
   },
@@ -3977,7 +4070,7 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000022,
-      "instance_key": 94,
+      "instance_key": 96,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
       "process_definition_key": 2,
@@ -3990,53 +4083,53 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 95,
-      "instance_key": 94,
+      "element_instance_key": 97,
+      "instance_key": 96,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 95,
-      "instance_key": 94,
+      "element_instance_key": 97,
+      "instance_key": 96,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 95,
-      "instance_key": 94
+      "element_instance_key": 97,
+      "instance_key": 96
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 95,
-      "instance_key": 94
+      "element_instance_key": 97,
+      "instance_key": 96
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 94,
+      "instance_key": 96,
       "to": "charge"
     }
   },
   {
     "ElementActivating": {
       "element_id": "charge",
-      "element_instance_key": 96,
-      "instance_key": 94,
+      "element_instance_key": 98,
+      "instance_key": 96,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "charge",
-      "element_instance_key": 96,
-      "instance_key": 94,
+      "element_instance_key": 98,
+      "instance_key": 96,
       "scope": 0
     }
   },
@@ -4044,9 +4137,9 @@
     "JobCreated": {
       "created_at": 1700000000022,
       "element_id": "charge",
-      "element_instance_key": 96,
-      "instance_key": 94,
-      "job_key": 97,
+      "element_instance_key": 98,
+      "instance_key": 96,
+      "job_key": 99,
       "job_type": "payment",
       "priority": 50,
       "retries": 3
@@ -4056,9 +4149,9 @@
     "IncidentRaised": {
       "created_at": 1700000000023,
       "element_id": "order",
-      "element_instance_key": 94,
-      "incident_key": 98,
-      "instance_key": 94,
+      "element_instance_key": 96,
+      "incident_key": 100,
+      "instance_key": 96,
       "job_key": null,
       "kind": "VariablesLost",
       "reason": "variables lost: spill row missing",
@@ -4069,7 +4162,7 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000024,
-      "instance_key": 99,
+      "instance_key": 101,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
       "process_definition_key": 2,
@@ -4082,53 +4175,53 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 100,
-      "instance_key": 99,
+      "element_instance_key": 102,
+      "instance_key": 101,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 100,
-      "instance_key": 99,
+      "element_instance_key": 102,
+      "instance_key": 101,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 100,
-      "instance_key": 99
+      "element_instance_key": 102,
+      "instance_key": 101
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 100,
-      "instance_key": 99
+      "element_instance_key": 102,
+      "instance_key": 101
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 99,
+      "instance_key": 101,
       "to": "charge"
     }
   },
   {
     "ElementActivating": {
       "element_id": "charge",
-      "element_instance_key": 101,
-      "instance_key": 99,
+      "element_instance_key": 103,
+      "instance_key": 101,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "charge",
-      "element_instance_key": 101,
-      "instance_key": 99,
+      "element_instance_key": 103,
+      "instance_key": 101,
       "scope": 0
     }
   },
@@ -4136,9 +4229,9 @@
     "JobCreated": {
       "created_at": 1700000000024,
       "element_id": "charge",
-      "element_instance_key": 101,
-      "instance_key": 99,
-      "job_key": 102,
+      "element_instance_key": 103,
+      "instance_key": 101,
+      "job_key": 104,
       "job_type": "payment",
       "priority": 50,
       "retries": 3
@@ -4148,7 +4241,7 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000025,
-      "instance_key": 103,
+      "instance_key": 105,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
       "process_definition_key": 2,
@@ -4161,53 +4254,53 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 104,
-      "instance_key": 103,
+      "element_instance_key": 106,
+      "instance_key": 105,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 104,
-      "instance_key": 103,
+      "element_instance_key": 106,
+      "instance_key": 105,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 104,
-      "instance_key": 103
+      "element_instance_key": 106,
+      "instance_key": 105
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 104,
-      "instance_key": 103
+      "element_instance_key": 106,
+      "instance_key": 105
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 103,
+      "instance_key": 105,
       "to": "charge"
     }
   },
   {
     "ElementActivating": {
       "element_id": "charge",
-      "element_instance_key": 105,
-      "instance_key": 103,
+      "element_instance_key": 107,
+      "instance_key": 105,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "charge",
-      "element_instance_key": 105,
-      "instance_key": 103,
+      "element_instance_key": 107,
+      "instance_key": 105,
       "scope": 0
     }
   },
@@ -4215,9 +4308,9 @@
     "JobCreated": {
       "created_at": 1700000000025,
       "element_id": "charge",
-      "element_instance_key": 105,
-      "instance_key": 103,
-      "job_key": 106,
+      "element_instance_key": 107,
+      "instance_key": 105,
+      "job_key": 108,
       "job_type": "payment",
       "priority": 50,
       "retries": 3
@@ -4227,9 +4320,9 @@
     "IncidentRaised": {
       "created_at": 1700000000026,
       "element_id": "order",
-      "element_instance_key": 99,
-      "incident_key": 107,
-      "instance_key": 99,
+      "element_instance_key": 101,
+      "incident_key": 109,
+      "instance_key": 101,
       "job_key": null,
       "kind": "VariablesLost",
       "reason": "variables lost: spill row missing",
@@ -4238,16 +4331,16 @@
   },
   {
     "VariablesLostQuarantined": {
-      "episode": 107,
-      "incident_key": 107,
-      "instance_key": 99
+      "episode": 109,
+      "incident_key": 109,
+      "instance_key": 101
     }
   },
   {
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000027,
-      "instance_key": 108,
+      "instance_key": 110,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
       "process_definition_key": 2,
@@ -4260,53 +4353,53 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 109,
-      "instance_key": 108,
+      "element_instance_key": 111,
+      "instance_key": 110,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 109,
-      "instance_key": 108,
+      "element_instance_key": 111,
+      "instance_key": 110,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 109,
-      "instance_key": 108
+      "element_instance_key": 111,
+      "instance_key": 110
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 109,
-      "instance_key": 108
+      "element_instance_key": 111,
+      "instance_key": 110
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 108,
+      "instance_key": 110,
       "to": "charge"
     }
   },
   {
     "ElementActivating": {
       "element_id": "charge",
-      "element_instance_key": 110,
-      "instance_key": 108,
+      "element_instance_key": 112,
+      "instance_key": 110,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "charge",
-      "element_instance_key": 110,
-      "instance_key": 108,
+      "element_instance_key": 112,
+      "instance_key": 110,
       "scope": 0
     }
   },
@@ -4314,9 +4407,9 @@
     "JobCreated": {
       "created_at": 1700000000027,
       "element_id": "charge",
-      "element_instance_key": 110,
-      "instance_key": 108,
-      "job_key": 111,
+      "element_instance_key": 112,
+      "instance_key": 110,
+      "job_key": 113,
       "job_type": "payment",
       "priority": 50,
       "retries": 3
@@ -4324,8 +4417,8 @@
   },
   {
     "OrphanStampSuperseded": {
-      "episode": 108,
-      "instance_key": 103,
+      "episode": 110,
+      "instance_key": 105,
       "kind": "Cold"
     }
   },
@@ -4333,7 +4426,7 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000029,
-      "instance_key": 112,
+      "instance_key": 114,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
       "process_definition_key": 2,
@@ -4346,53 +4439,53 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 113,
-      "instance_key": 112,
+      "element_instance_key": 115,
+      "instance_key": 114,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 113,
-      "instance_key": 112,
+      "element_instance_key": 115,
+      "instance_key": 114,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 113,
-      "instance_key": 112
+      "element_instance_key": 115,
+      "instance_key": 114
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 113,
-      "instance_key": 112
+      "element_instance_key": 115,
+      "instance_key": 114
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 112,
+      "instance_key": 114,
       "to": "charge"
     }
   },
   {
     "ElementActivating": {
       "element_id": "charge",
-      "element_instance_key": 114,
-      "instance_key": 112,
+      "element_instance_key": 116,
+      "instance_key": 114,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "charge",
-      "element_instance_key": 114,
-      "instance_key": 112,
+      "element_instance_key": 116,
+      "instance_key": 114,
       "scope": 0
     }
   },
@@ -4400,9 +4493,9 @@
     "JobCreated": {
       "created_at": 1700000000029,
       "element_id": "charge",
-      "element_instance_key": 114,
-      "instance_key": 112,
-      "job_key": 115,
+      "element_instance_key": 116,
+      "instance_key": 114,
+      "job_key": 117,
       "job_type": "payment",
       "priority": 50,
       "retries": 3
@@ -4412,9 +4505,9 @@
     "IncidentRaised": {
       "created_at": 1700000000030,
       "element_id": "order",
-      "element_instance_key": 112,
-      "incident_key": 116,
-      "instance_key": 112,
+      "element_instance_key": 114,
+      "incident_key": 118,
+      "instance_key": 114,
       "job_key": null,
       "kind": "VariablesLost",
       "reason": "variables lost: spill row missing",
@@ -4423,9 +4516,9 @@
   },
   {
     "VariablesLostQuarantined": {
-      "episode": 116,
-      "incident_key": 116,
-      "instance_key": 112
+      "episode": 118,
+      "incident_key": 118,
+      "instance_key": 114
     }
   },
   {
@@ -4433,8 +4526,8 @@
       "activated_at": 1700000000031,
       "deadline": 1700000030031,
       "durable": true,
-      "instance_key": 112,
-      "job_key": 115,
+      "instance_key": 114,
+      "job_key": 117,
       "worker": "worker-1"
     }
   },
@@ -4443,8 +4536,8 @@
       "completed_at": 1700000000031,
       "created_at": 1700000000029,
       "deadline": 1700000030031,
-      "instance_key": 112,
-      "job_key": 115,
+      "instance_key": 114,
+      "job_key": 117,
       "job_type": "payment",
       "worker": "worker-1"
     }
@@ -4452,67 +4545,315 @@
   {
     "ElementCompleting": {
       "element_id": "charge",
-      "element_instance_key": 114,
-      "instance_key": 112
+      "element_instance_key": 116,
+      "instance_key": 114
     }
   },
   {
     "ElementCompleted": {
       "element_id": "charge",
-      "element_instance_key": 114,
-      "instance_key": 112
+      "element_instance_key": 116,
+      "instance_key": 114
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "charge",
-      "instance_key": 112,
+      "instance_key": 114,
       "to": "end"
     }
   },
   {
     "ElementActivating": {
       "element_id": "end",
-      "element_instance_key": 117,
-      "instance_key": 112,
+      "element_instance_key": 119,
+      "instance_key": 114,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "end",
-      "element_instance_key": 117,
-      "instance_key": 112,
+      "element_instance_key": 119,
+      "instance_key": 114,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "end",
-      "element_instance_key": 117,
-      "instance_key": 112
+      "element_instance_key": 119,
+      "instance_key": 114
     }
   },
   {
     "ElementCompleted": {
       "element_id": "end",
-      "element_instance_key": 117,
-      "instance_key": 112
+      "element_instance_key": 119,
+      "instance_key": 114
     }
   },
   {
     "ProcessInstanceCompleted": {
-      "instance_key": 112
+      "instance_key": 114
     }
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 118
+      "deployment_key": 120
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 118,
+      "deployment_key": 120,
+      "process": {
+        "adhoc": [],
+        "elements": {
+          "e": {
+            "end_listeners": [],
+            "id": "e",
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "kind": "EndEvent",
+            "multi_instance": null,
+            "name": null,
+            "outgoing": [],
+            "parent": null,
+            "properties": {},
+            "retries": null,
+            "start_listeners": [],
+            "task_listeners": [],
+            "timer": null
+          },
+          "review": {
+            "end_listeners": [],
+            "id": "review",
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "kind": {
+              "UserTask": {
+                "assignee": null,
+                "candidate_groups": null,
+                "candidate_users": null,
+                "due_date": null,
+                "external_form_reference": null,
+                "follow_up_date": null,
+                "form_binding_type": "Latest",
+                "form_id": null,
+                "form_version_tag": null,
+                "priority": null
+              }
+            },
+            "multi_instance": null,
+            "name": null,
+            "outgoing": [
+              {
+                "condition": null,
+                "is_default": false,
+                "to": "e"
+              }
+            ],
+            "parent": null,
+            "properties": {},
+            "retries": null,
+            "start_listeners": [],
+            "task_listeners": [],
+            "timer": null
+          },
+          "s": {
+            "end_listeners": [],
+            "id": "s",
+            "io": {
+              "inputs": [],
+              "outputs": []
+            },
+            "kind": "StartEvent",
+            "multi_instance": null,
+            "name": null,
+            "outgoing": [
+              {
+                "condition": null,
+                "is_default": false,
+                "to": "review"
+              }
+            ],
+            "parent": null,
+            "properties": {},
+            "retries": null,
+            "start_listeners": [],
+            "task_listeners": [],
+            "timer": null
+          }
+        },
+        "id": "approval",
+        "name": null,
+        "start_event": "s",
+        "start_form_id": null,
+        "xml": ""
+      },
+      "process_definition_key": 121,
+      "version": 1
+    }
+  },
+  {
+    "ProcessInstanceCreated": {
+      "business_id": null,
+      "created_at": 1700000000033,
+      "instance_key": 122,
+      "parent_element_instance_key": null,
+      "parent_process_instance_key": null,
+      "process_definition_key": 121,
+      "process_id": "approval",
+      "tags": [],
+      "variables": {},
+      "version": 1
+    }
+  },
+  {
+    "ElementActivating": {
+      "element_id": "s",
+      "element_instance_key": 123,
+      "instance_key": 122,
+      "scope": 0
+    }
+  },
+  {
+    "ElementActivated": {
+      "element_id": "s",
+      "element_instance_key": 123,
+      "instance_key": 122,
+      "scope": 0
+    }
+  },
+  {
+    "ElementCompleting": {
+      "element_id": "s",
+      "element_instance_key": 123,
+      "instance_key": 122
+    }
+  },
+  {
+    "ElementCompleted": {
+      "element_id": "s",
+      "element_instance_key": 123,
+      "instance_key": 122
+    }
+  },
+  {
+    "SequenceFlowTaken": {
+      "from": "s",
+      "instance_key": 122,
+      "to": "review"
+    }
+  },
+  {
+    "ElementActivating": {
+      "element_id": "review",
+      "element_instance_key": 124,
+      "instance_key": 122,
+      "scope": 0
+    }
+  },
+  {
+    "ElementActivated": {
+      "element_id": "review",
+      "element_instance_key": 124,
+      "instance_key": 122,
+      "scope": 0
+    }
+  },
+  {
+    "UserTaskCreated": {
+      "assignee": null,
+      "candidate_groups": [],
+      "candidate_users": [],
+      "created_at": 1700000000033,
+      "due_date": null,
+      "element_id": "review",
+      "element_instance_key": 124,
+      "external_form_reference": null,
+      "follow_up_date": null,
+      "form_key": null,
+      "instance_key": 122,
+      "priority": 50,
+      "user_task_key": 125
+    }
+  },
+  {
+    "UserTaskCompleted": {
+      "completed_at": 1700000000034,
+      "instance_key": 122,
+      "user_task_key": 125
+    }
+  },
+  {
+    "ElementCompleting": {
+      "element_id": "review",
+      "element_instance_key": 124,
+      "instance_key": 122
+    }
+  },
+  {
+    "ElementCompleted": {
+      "element_id": "review",
+      "element_instance_key": 124,
+      "instance_key": 122
+    }
+  },
+  {
+    "SequenceFlowTaken": {
+      "from": "review",
+      "instance_key": 122,
+      "to": "e"
+    }
+  },
+  {
+    "ElementActivating": {
+      "element_id": "e",
+      "element_instance_key": 126,
+      "instance_key": 122,
+      "scope": 0
+    }
+  },
+  {
+    "ElementActivated": {
+      "element_id": "e",
+      "element_instance_key": 126,
+      "instance_key": 122,
+      "scope": 0
+    }
+  },
+  {
+    "ElementCompleting": {
+      "element_id": "e",
+      "element_instance_key": 126,
+      "instance_key": 122
+    }
+  },
+  {
+    "ElementCompleted": {
+      "element_id": "e",
+      "element_instance_key": 126,
+      "instance_key": 122
+    }
+  },
+  {
+    "ProcessInstanceCompleted": {
+      "instance_key": 122
+    }
+  },
+  {
+    "DeploymentCreated": {
+      "deployment_key": 127
+    }
+  },
+  {
+    "ProcessDeployed": {
+      "deployment_key": 127,
       "process": {
         "adhoc": [],
         "elements": {
@@ -4675,7 +5016,7 @@
         "start_form_id": null,
         "xml": "<bpmn:definitions xmlns:bpmn=\"http://www.omg.org/spec/BPMN/20100524/MODEL\"\n                      xmlns:zeebe=\"http://camunda.org/schema/zeebe/1.0\">\n         <bpmn:message id=\"Msg\" name=\"esp-msg\">\n           <bpmn:extensionElements><zeebe:subscription correlationKey=\"=orderId\" /></bpmn:extensionElements>\n         </bpmn:message>\n         <bpmn:process id=\"esp-held\" isExecutable=\"true\">\n           <bpmn:startEvent id=\"s\" />\n           <bpmn:intermediateCatchEvent id=\"work\">\n             <bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition>\n           </bpmn:intermediateCatchEvent>\n           <bpmn:endEvent id=\"e\" />\n           <bpmn:sequenceFlow id=\"f1\" sourceRef=\"s\" targetRef=\"work\" />\n           <bpmn:sequenceFlow id=\"f2\" sourceRef=\"work\" targetRef=\"e\" />\n           <bpmn:subProcess id=\"esp\" triggeredByEvent=\"true\">\n             <bpmn:extensionElements>\n               <zeebe:executionListeners>\n                 <zeebe:executionListener eventType=\"start\" type=\"esp-gate\" />\n               </zeebe:executionListeners>\n             </bpmn:extensionElements>\n             <bpmn:startEvent id=\"esp_start\" isInterrupting=\"false\">\n               <bpmn:extensionElements>\n                 <zeebe:ioMapping><zeebe:output source=\"=payload\" target=\"mapped\" /></zeebe:ioMapping>\n               </bpmn:extensionElements>\n               <bpmn:messageEventDefinition messageRef=\"Msg\" />\n             </bpmn:startEvent>\n             <bpmn:endEvent id=\"esp_end\" />\n             <bpmn:sequenceFlow id=\"ef1\" sourceRef=\"esp_start\" targetRef=\"esp_end\" />\n           </bpmn:subProcess>\n         </bpmn:process>\n       </bpmn:definitions>"
       },
-      "process_definition_key": 119,
+      "process_definition_key": 128,
       "version": 1
     }
   },
@@ -4683,10 +5024,10 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000025,
-      "instance_key": 120,
+      "instance_key": 129,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 119,
+      "process_definition_key": 128,
       "process_id": "esp-held",
       "tags": [],
       "variables": {
@@ -4700,16 +5041,16 @@
   {
     "ElementActivating": {
       "element_id": "s",
-      "element_instance_key": 121,
-      "instance_key": 120,
+      "element_instance_key": 130,
+      "instance_key": 129,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "s",
-      "element_instance_key": 121,
-      "instance_key": 120,
+      "element_instance_key": 130,
+      "instance_key": 129,
       "scope": 0
     }
   },
@@ -4718,7 +5059,7 @@
       "correlation_key": "7",
       "element_id": "esp_start",
       "element_instance_key": 0,
-      "instance_key": 120,
+      "instance_key": 129,
       "kind": {
         "EventSubProcess": {
           "esp_element_id": "esp",
@@ -4726,43 +5067,43 @@
         }
       },
       "message_name": "esp-msg",
-      "subscription_key": 122
+      "subscription_key": 131
     }
   },
   {
     "ElementCompleting": {
       "element_id": "s",
-      "element_instance_key": 121,
-      "instance_key": 120
+      "element_instance_key": 130,
+      "instance_key": 129
     }
   },
   {
     "ElementCompleted": {
       "element_id": "s",
-      "element_instance_key": 121,
-      "instance_key": 120
+      "element_instance_key": 130,
+      "instance_key": 129
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "s",
-      "instance_key": 120,
+      "instance_key": 129,
       "to": "work"
     }
   },
   {
     "ElementActivating": {
       "element_id": "work",
-      "element_instance_key": 123,
-      "instance_key": 120,
+      "element_instance_key": 132,
+      "instance_key": 129,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "work",
-      "element_instance_key": 123,
-      "instance_key": 120,
+      "element_instance_key": 132,
+      "instance_key": 129,
       "scope": 0
     }
   },
@@ -4770,16 +5111,16 @@
     "TimerCreated": {
       "due_at": 1700003600025,
       "element_id": "work",
-      "element_instance_key": 123,
-      "instance_key": 120,
+      "element_instance_key": 132,
+      "instance_key": 129,
       "kind": "IntermediateCatch",
-      "timer_key": 124
+      "timer_key": 133
     }
   },
   {
     "MessagePublished": {
       "correlation_key": "7",
-      "message_key": 125,
+      "message_key": 134,
       "message_name": "esp-msg"
     }
   },
@@ -4787,9 +5128,9 @@
     "MessageCorrelated": {
       "element_id": "esp_start",
       "element_instance_key": 0,
-      "instance_key": 120,
-      "message_key": 125,
-      "subscription_key": 122,
+      "instance_key": 129,
+      "message_key": 134,
+      "subscription_key": 131,
       "variables": {
         "payload": {
           "Int": 42
@@ -4800,22 +5141,22 @@
   {
     "ElementActivating": {
       "element_id": "esp",
-      "element_instance_key": 126,
-      "instance_key": 120,
+      "element_instance_key": 135,
+      "instance_key": 129,
       "scope": 0
     }
   },
   {
     "VariableScopeCreated": {
-      "instance_key": 120,
+      "instance_key": 129,
       "parent_scope_key": 0,
-      "scope_key": 126
+      "scope_key": 135
     }
   },
   {
     "EventSubProcessPayloadHeld": {
-      "instance_key": 120,
-      "scope_key": 126,
+      "instance_key": 129,
+      "scope_key": 135,
       "variables": {
         "payload": {
           "Int": 42
@@ -4827,10 +5168,10 @@
     "ExecutionListenerJobCreated": {
       "created_at": 1700000000026,
       "element_id": "esp",
-      "element_instance_key": 126,
+      "element_instance_key": 135,
       "event_type": "Start",
-      "instance_key": 120,
-      "job_key": 127,
+      "instance_key": 129,
+      "job_key": 136,
       "job_type": "esp-gate",
       "listener_index": 0,
       "retries": 3,
@@ -4854,12 +5195,12 @@
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 128
+      "deployment_key": 137
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 128,
+      "deployment_key": 137,
       "process": {
         "adhoc": [],
         "elements": {
@@ -5052,7 +5393,7 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 129,
+      "process_definition_key": 138,
       "version": 1
     }
   },
@@ -5060,10 +5401,10 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000029,
-      "instance_key": 130,
+      "instance_key": 139,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 129,
+      "process_definition_key": 138,
       "process_id": "twins",
       "tags": [],
       "variables": {
@@ -5077,191 +5418,191 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 131,
-      "instance_key": 130,
+      "element_instance_key": 140,
+      "instance_key": 139,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 131,
-      "instance_key": 130,
+      "element_instance_key": 140,
+      "instance_key": 139,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 131,
-      "instance_key": 130
+      "element_instance_key": 140,
+      "instance_key": 139
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 131,
-      "instance_key": 130
+      "element_instance_key": 140,
+      "instance_key": 139
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 130,
+      "instance_key": 139,
       "to": "fork"
     }
   },
   {
     "ElementActivating": {
       "element_id": "fork",
-      "element_instance_key": 132,
-      "instance_key": 130,
+      "element_instance_key": 141,
+      "instance_key": 139,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "fork",
-      "element_instance_key": 132,
-      "instance_key": 130,
+      "element_instance_key": 141,
+      "instance_key": 139,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "fork",
-      "element_instance_key": 132,
-      "instance_key": 130
+      "element_instance_key": 141,
+      "instance_key": 139
     }
   },
   {
     "ElementCompleted": {
       "element_id": "fork",
-      "element_instance_key": 132,
-      "instance_key": 130
+      "element_instance_key": 141,
+      "instance_key": 139
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "fork",
-      "instance_key": 130,
+      "instance_key": 139,
       "to": "merge"
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "fork",
-      "instance_key": 130,
+      "instance_key": 139,
       "to": "merge"
     }
   },
   {
     "ElementActivating": {
       "element_id": "merge",
-      "element_instance_key": 133,
-      "instance_key": 130,
+      "element_instance_key": 142,
+      "instance_key": 139,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "merge",
-      "element_instance_key": 133,
-      "instance_key": 130,
+      "element_instance_key": 142,
+      "instance_key": 139,
       "scope": 0
     }
   },
   {
     "GatewayRouteSelected": {
       "element_id": "merge",
-      "element_instance_key": 133,
+      "element_instance_key": 142,
       "flows": [
         0
       ],
-      "instance_key": 130
+      "instance_key": 139
     }
   },
   {
     "ElementCompleting": {
       "element_id": "merge",
-      "element_instance_key": 133,
-      "instance_key": 130
+      "element_instance_key": 142,
+      "instance_key": 139
     }
   },
   {
     "ElementCompleted": {
       "element_id": "merge",
-      "element_instance_key": 133,
-      "instance_key": 130
+      "element_instance_key": 142,
+      "instance_key": 139
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "merge",
-      "instance_key": 130,
+      "instance_key": 139,
       "to": "gw"
     }
   },
   {
     "ElementActivating": {
       "element_id": "merge",
-      "element_instance_key": 134,
-      "instance_key": 130,
+      "element_instance_key": 143,
+      "instance_key": 139,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "merge",
-      "element_instance_key": 134,
-      "instance_key": 130,
+      "element_instance_key": 143,
+      "instance_key": 139,
       "scope": 0
     }
   },
   {
     "GatewayRouteSelected": {
       "element_id": "merge",
-      "element_instance_key": 134,
+      "element_instance_key": 143,
       "flows": [
         0
       ],
-      "instance_key": 130
+      "instance_key": 139
     }
   },
   {
     "ElementCompleting": {
       "element_id": "merge",
-      "element_instance_key": 134,
-      "instance_key": 130
+      "element_instance_key": 143,
+      "instance_key": 139
     }
   },
   {
     "ElementCompleted": {
       "element_id": "merge",
-      "element_instance_key": 134,
-      "instance_key": 130
+      "element_instance_key": 143,
+      "instance_key": 139
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "merge",
-      "instance_key": 130,
+      "instance_key": 139,
       "to": "gw"
     }
   },
   {
     "ElementActivating": {
       "element_id": "gw",
-      "element_instance_key": 135,
-      "instance_key": 130,
+      "element_instance_key": 144,
+      "instance_key": 139,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "gw",
-      "element_instance_key": 135,
-      "instance_key": 130,
+      "element_instance_key": 144,
+      "instance_key": 139,
       "scope": 0
     }
   },
@@ -5277,45 +5618,45 @@
         "onM2"
       ],
       "gateway_element_id": "gw",
-      "gateway_element_instance_key": 135,
-      "instance_key": 130
+      "gateway_element_instance_key": 144,
+      "instance_key": 139
     }
   },
   {
     "MessageSubscriptionCreated": {
       "correlation_key": "k",
       "element_id": "onM1",
-      "element_instance_key": 135,
-      "instance_key": 130,
+      "element_instance_key": 144,
+      "instance_key": 139,
       "kind": "IntermediateCatch",
       "message_name": "M1",
-      "subscription_key": 136
+      "subscription_key": 145
     }
   },
   {
     "MessageSubscriptionCreated": {
       "correlation_key": "k",
       "element_id": "onM2",
-      "element_instance_key": 135,
-      "instance_key": 130,
+      "element_instance_key": 144,
+      "instance_key": 139,
       "kind": "IntermediateCatch",
       "message_name": "M2",
-      "subscription_key": 137
+      "subscription_key": 146
     }
   },
   {
     "ElementActivating": {
       "element_id": "gw",
-      "element_instance_key": 138,
-      "instance_key": 130,
+      "element_instance_key": 147,
+      "instance_key": 139,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "gw",
-      "element_instance_key": 138,
-      "instance_key": 130,
+      "element_instance_key": 147,
+      "instance_key": 139,
       "scope": 0
     }
   },
@@ -5326,40 +5667,40 @@
         "onM2"
       ],
       "gateway_element_id": "gw",
-      "gateway_element_instance_key": 138,
-      "instance_key": 130
+      "gateway_element_instance_key": 147,
+      "instance_key": 139
     }
   },
   {
     "MessageSubscriptionCreated": {
       "correlation_key": "k",
       "element_id": "onM1",
-      "element_instance_key": 138,
-      "instance_key": 130,
+      "element_instance_key": 147,
+      "instance_key": 139,
       "kind": "IntermediateCatch",
       "message_name": "M1",
-      "subscription_key": 139
+      "subscription_key": 148
     }
   },
   {
     "MessageSubscriptionCreated": {
       "correlation_key": "k",
       "element_id": "onM2",
-      "element_instance_key": 138,
-      "instance_key": 130,
+      "element_instance_key": 147,
+      "instance_key": 139,
       "kind": "IntermediateCatch",
       "message_name": "M2",
-      "subscription_key": 140
+      "subscription_key": 149
     }
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 141
+      "deployment_key": 150
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 141,
+      "deployment_key": 150,
       "process": {
         "adhoc": [],
         "elements": {
@@ -5505,7 +5846,7 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 142,
+      "process_definition_key": 151,
       "version": 1
     }
   },
@@ -5513,10 +5854,10 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000031,
-      "instance_key": 143,
+      "instance_key": 152,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 142,
+      "process_definition_key": 151,
       "process_id": "paused_gw",
       "tags": [],
       "variables": {
@@ -5530,61 +5871,61 @@
   {
     "ElementActivating": {
       "element_id": "start",
-      "element_instance_key": 144,
-      "instance_key": 143,
+      "element_instance_key": 153,
+      "instance_key": 152,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "start",
-      "element_instance_key": 144,
-      "instance_key": 143,
+      "element_instance_key": 153,
+      "instance_key": 152,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "start",
-      "element_instance_key": 144,
-      "instance_key": 143
+      "element_instance_key": 153,
+      "instance_key": 152
     }
   },
   {
     "ElementCompleted": {
       "element_id": "start",
-      "element_instance_key": 144,
-      "instance_key": 143
+      "element_instance_key": 153,
+      "instance_key": 152
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "start",
-      "instance_key": 143,
+      "instance_key": 152,
       "to": "gw"
     }
   },
   {
     "ElementActivating": {
       "element_id": "gw",
-      "element_instance_key": 145,
-      "instance_key": 143,
+      "element_instance_key": 154,
+      "instance_key": 152,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "gw",
-      "element_instance_key": 145,
-      "instance_key": 143,
+      "element_instance_key": 154,
+      "instance_key": 152,
       "scope": 0
     }
   },
   {
     "VariableScopeCreated": {
-      "instance_key": 143,
+      "instance_key": 152,
       "parent_scope_key": 0,
-      "scope_key": 145
+      "scope_key": 154
     }
   },
   {
@@ -5594,79 +5935,79 @@
         "onM2"
       ],
       "gateway_element_id": "gw",
-      "gateway_element_instance_key": 145,
-      "instance_key": 143
+      "gateway_element_instance_key": 154,
+      "instance_key": 152
     }
   },
   {
     "MessageSubscriptionCreated": {
       "correlation_key": "p",
       "element_id": "onM1",
-      "element_instance_key": 145,
-      "instance_key": 143,
+      "element_instance_key": 154,
+      "instance_key": 152,
       "kind": "IntermediateCatch",
       "message_name": "P1",
-      "subscription_key": 146
+      "subscription_key": 155
     }
   },
   {
     "MessageSubscriptionCreated": {
       "correlation_key": "p",
       "element_id": "onM2",
-      "element_instance_key": 145,
-      "instance_key": 143,
+      "element_instance_key": 154,
+      "instance_key": 152,
       "kind": "IntermediateCatch",
       "message_name": "P2",
-      "subscription_key": 147
+      "subscription_key": 156
     }
   },
   {
     "MessagePublished": {
       "correlation_key": "p",
-      "message_key": 148,
+      "message_key": 157,
       "message_name": "P1"
     }
   },
   {
     "MessageCorrelated": {
       "element_id": "onM1",
-      "element_instance_key": 145,
-      "instance_key": 143,
-      "message_key": 148,
-      "subscription_key": 146
+      "element_instance_key": 154,
+      "instance_key": 152,
+      "message_key": 157,
+      "subscription_key": 155
     }
   },
   {
     "EventGatewayTriggered": {
       "catch_element_id": "onM1",
-      "catch_element_instance_key": 149,
-      "gateway_element_instance_key": 145,
-      "instance_key": 143
+      "catch_element_instance_key": 158,
+      "gateway_element_instance_key": 154,
+      "instance_key": 152
     }
   },
   {
     "MessageSubscriptionCanceled": {
       "element_id": "onM2",
-      "element_instance_key": 145,
-      "instance_key": 143,
-      "subscription_key": 147
+      "element_instance_key": 154,
+      "instance_key": 152,
+      "subscription_key": 156
     }
   },
   {
     "ElementCompleting": {
       "element_id": "gw",
-      "element_instance_key": 145,
-      "instance_key": 143
+      "element_instance_key": 154,
+      "instance_key": 152
     }
   },
   {
     "ExecutionListenerJobCreated": {
       "created_at": 1700000000032,
       "element_id": "gw",
-      "element_instance_key": 145,
+      "element_instance_key": 154,
       "event_type": "End",
-      "instance_key": 143,
-      "job_key": 150,
+      "instance_key": 152,
+      "job_key": 159,
       "job_type": "gw-end-audit",
       "listener_index": 0,
       "retries": 3,
@@ -5675,12 +6016,12 @@
   },
   {
     "DeploymentCreated": {
-      "deployment_key": 151
+      "deployment_key": 160
     }
   },
   {
     "ProcessDeployed": {
-      "deployment_key": 151,
+      "deployment_key": 160,
       "process": {
         "adhoc": [],
         "elements": {
@@ -5766,14 +6107,14 @@
         "start_form_id": null,
         "xml": ""
       },
-      "process_definition_key": 152,
+      "process_definition_key": 161,
       "version": 1
     }
   },
   {
     "MessageStartSubscriptionCreated": {
       "message_name": "kick",
-      "process_definition_key": 152,
+      "process_definition_key": 161,
       "process_id": "kicked",
       "start_element_id": "ms",
       "tool_name": null,
@@ -5783,14 +6124,14 @@
   {
     "MessagePublished": {
       "correlation_key": "o-1",
-      "message_key": 153,
+      "message_key": 162,
       "message_name": "kick"
     }
   },
   {
     "MessageStartLockAcquired": {
       "correlation_key": "o-1",
-      "message_key": 153,
+      "message_key": 162,
       "partition": 0,
       "process_id": "kicked"
     }
@@ -5799,10 +6140,10 @@
     "ProcessInstanceCreated": {
       "business_id": null,
       "created_at": 1700000000034,
-      "instance_key": 154,
+      "instance_key": 163,
       "parent_element_instance_key": null,
       "parent_process_instance_key": null,
-      "process_definition_key": 152,
+      "process_definition_key": 161,
       "process_id": "kicked",
       "tags": [],
       "variables": {
@@ -5817,65 +6158,65 @@
     "MessageStartEventCorrelated": {
       "correlation_key": "o-1",
       "element_id": "ms",
-      "instance_key": 154,
+      "instance_key": 163,
       "lock_partition": 0,
-      "message_key": 153,
+      "message_key": 162,
       "message_name": "kick",
-      "process_definition_key": 152,
+      "process_definition_key": 161,
       "process_id": "kicked",
-      "subscription_key": 152
+      "subscription_key": 161
     }
   },
   {
     "ElementActivating": {
       "element_id": "ms",
-      "element_instance_key": 155,
-      "instance_key": 154,
+      "element_instance_key": 164,
+      "instance_key": 163,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "ms",
-      "element_instance_key": 155,
-      "instance_key": 154,
+      "element_instance_key": 164,
+      "instance_key": 163,
       "scope": 0
     }
   },
   {
     "ElementCompleting": {
       "element_id": "ms",
-      "element_instance_key": 155,
-      "instance_key": 154
+      "element_instance_key": 164,
+      "instance_key": 163
     }
   },
   {
     "ElementCompleted": {
       "element_id": "ms",
-      "element_instance_key": 155,
-      "instance_key": 154
+      "element_instance_key": 164,
+      "instance_key": 163
     }
   },
   {
     "SequenceFlowTaken": {
       "from": "ms",
-      "instance_key": 154,
+      "instance_key": 163,
       "to": "await"
     }
   },
   {
     "ElementActivating": {
       "element_id": "await",
-      "element_instance_key": 156,
-      "instance_key": 154,
+      "element_instance_key": 165,
+      "instance_key": 163,
       "scope": 0
     }
   },
   {
     "ElementActivated": {
       "element_id": "await",
-      "element_instance_key": 156,
-      "instance_key": 154,
+      "element_instance_key": 165,
+      "instance_key": 163,
       "scope": 0
     }
   },
@@ -5883,12 +6224,12 @@
     "MessageSubscriptionCreated": {
       "correlation_key": "o-1",
       "element_id": "await",
-      "element_instance_key": 156,
-      "instance_key": 154,
+      "element_instance_key": 165,
+      "instance_key": 163,
       "kind": "IntermediateCatch",
       "message_name": "kick",
-      "start_message_key": 153,
-      "subscription_key": 157
+      "start_message_key": 162,
+      "subscription_key": 166
     }
   }
 ]

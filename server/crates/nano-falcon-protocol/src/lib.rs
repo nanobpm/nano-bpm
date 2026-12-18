@@ -18,6 +18,7 @@
 #[cfg(test)]
 mod boundary_ledger;
 pub mod cluster_join;
+pub mod install_transfer;
 
 use nanobpmn_engine_core::{Event, InstallStage};
 use serde::{Deserialize, Serialize};
@@ -222,6 +223,26 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
+    /// #2925: the leader-quorum probe round-trips on the wire in its camelCase
+    /// spelling.
+    #[test]
+    fn confirm_leader_quorum_round_trips_on_the_wire() {
+        let wire = serde_json::json!({
+            "type": "confirmLeaderQuorum", "corr": 4, "partition": 2, "deadlineMs": 900
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::ConfirmLeaderQuorum {
+            corr,
+            partition,
+            deadline_ms,
+        } = &frame
+        else {
+            panic!("decodes as a leader-quorum probe");
+        };
+        assert_eq!((*corr, *partition, *deadline_ms), (4, 2, 900));
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #1954: the resource-deletion forward round-trips its exact wire shape.
     #[test]
     fn delete_resource_wire_shape() {
@@ -232,13 +253,20 @@ mod lease_contract_tests {
             resource_key,
             operation_reference,
             delete_history,
+            history_disposition,
         } = &frame
         else {
             panic!("decodes as a resource-deletion forward");
         };
         assert_eq!(
-            (*corr, *resource_key, *operation_reference, *delete_history),
-            (5, 42, None, false)
+            (
+                *corr,
+                *resource_key,
+                *operation_reference,
+                *delete_history,
+                *history_disposition
+            ),
+            (5, 42, None, false, false)
         );
         assert!(!frame.is_public());
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
@@ -266,6 +294,20 @@ mod lease_contract_tests {
         };
         assert!(*delete_history);
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // #3476: the disposition request rides additively too.
+        let wire = serde_json::json!({
+            "type": "deleteResource", "corr": 5, "resourceKey": 42, "historyDisposition": true
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::DeleteResource {
+            history_disposition,
+            ..
+        } = &frame
+        else {
+            panic!("decodes as a resource-deletion forward");
+        };
+        assert!(*history_disposition);
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
     /// #1954: the per-partition resource-deletion copy round-trips its exact
@@ -285,9 +327,21 @@ mod lease_contract_tests {
                 resource_key: 42,
                 kind: nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
                 operation_reference: None,
+                drain: false,
             }
         ));
         assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // #3209: a drain-stamped copy carries the stamp on the wire.
+        let wire = serde_json::json!({
+            "type": "applyResourceDeletion", "corr": 5, "partition": 2,
+            "resourceKey": 42, "kind": "Process", "drain": true
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ApplyResourceDeletion { drain: true, .. }
+        ));
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -309,6 +363,7 @@ mod lease_contract_tests {
                 release: true,
                 operation_reference: None,
                 attempt: 0,
+                drain: false,
             }
         ));
         assert!(!frame.is_public());
@@ -316,7 +371,7 @@ mod lease_contract_tests {
         // #2447: an attempt-scoped fence carries its attempt on the wire.
         let wire = serde_json::json!({
             "type": "applyResourceDeletionFence", "corr": 7, "partition": 2,
-            "resourceKey": 42, "release": false, "attempt": 3
+            "resourceKey": 42, "release": false, "attempt": 3, "drain": true
         });
         let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
         assert!(matches!(
@@ -324,6 +379,7 @@ mod lease_contract_tests {
             ClientFrame::ApplyResourceDeletionFence {
                 attempt: 3,
                 release: false,
+                drain: true,
                 ..
             }
         ));
@@ -431,6 +487,70 @@ mod lease_contract_tests {
             }
         ));
         assert_eq!(serde_json::to_value(&frame_e).unwrap(), wire_e);
+    }
+
+    /// #2478 review: the cluster-wide DRD evaluation listing round-trips its
+    /// exact wire shape and stays intra-cluster.
+    #[test]
+    fn list_decision_requirements_evaluations_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "listDecisionRequirementsEvaluations", "corr": 4,
+            "decisionRequirementsKey": 11
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ListDecisionRequirementsEvaluations {
+                corr: 4,
+                decision_requirements_key: 11
+            }
+        ));
+        assert_eq!(frame.corr(), 4);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
+    /// #3282: the all-owners instance fact collection round-trips its exact
+    /// wire shape and stays intra-cluster.
+    #[test]
+    fn collect_instance_facts_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "collectInstanceFacts", "corr": 6,
+            "query": {"kind": "activeInstances"}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            &frame,
+            ClientFrame::CollectInstanceFacts { corr: 6, query }
+                if query["kind"] == "activeInstances"
+        ));
+        assert_eq!(frame.corr(), 6);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
+    /// #3206 review: the filtered decision evaluation listing round-trips its
+    /// exact wire shape and stays intra-cluster; the statistics read kind
+    /// has a stable camelCase tag.
+    #[test]
+    fn list_decision_evaluations_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "listDecisionEvaluations", "corr": 5,
+            "filter": {"decisionDefinitionId": "d"}
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            &frame,
+            ClientFrame::ListDecisionEvaluations { corr: 5, filter }
+                if filter["decisionDefinitionId"] == "d"
+        ));
+        assert_eq!(frame.corr(), 5);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        assert_eq!(
+            serde_json::to_value(ReadKind::ProcessInstanceElementStatistics).unwrap(),
+            "processInstanceElementStatistics"
+        );
     }
 
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
@@ -724,6 +844,140 @@ pub fn install_into_partition_version_for(
     }
 }
 
+/// Tenant-scoping strategy of a job subscription — the REST
+/// `TenantFilterEnum` of `JobActivationRequest` (#2620).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum TenantFilter {
+    /// Use the tenant ids carried on the frame.
+    Provided,
+    /// Use the tenants assigned to the authenticated principal.
+    Assigned,
+}
+
+/// Whether a job subscription scoped by `tenant_ids` / `filter` receives jobs
+/// owned by `job_tenant` (#2620), with REST `activateJobs` semantics:
+/// `PROVIDED` (the default) admits the listed tenants, or only `default_tenant`
+/// when the list is absent or empty; `ASSIGNED` admits the principal's assigned
+/// tenants. `assigned` is that membership set when tenant checks are enforced
+/// for the subscriber (`Some`, possibly empty: no membership admits nothing),
+/// or `None` when they are not, in which case `ASSIGNED` is exactly
+/// `default_tenant`.
+pub fn tenant_scope_admits(
+    tenant_ids: Option<&[String]>,
+    filter: Option<TenantFilter>,
+    assigned: Option<&[String]>,
+    default_tenant: &str,
+    job_tenant: &str,
+) -> bool {
+    match (
+        filter.unwrap_or(TenantFilter::Provided),
+        tenant_ids,
+        assigned,
+    ) {
+        (TenantFilter::Provided, Some(ids), _) if !ids.is_empty() => {
+            ids.iter().any(|t| t == job_tenant)
+        }
+        (TenantFilter::Assigned, _, Some(members)) => members.iter().any(|t| t == job_tenant),
+        _ => job_tenant == default_tenant,
+    }
+}
+
+/// Keeps a present field as its raw JSON, `null` included: absent is `None`,
+/// any present value (even `null` or a wrongly-typed one) is `Some`. The frame
+/// decoder never type-checks these fields — a typing failure there would lose
+/// the frame's `corr` and leave the client's request pending — so the REST
+/// decoder validates them and answers a correlated 400, exactly as REST does
+/// (#2619).
+fn present_raw<'de, D>(deserializer: D) -> Result<Option<Value>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Value::deserialize(deserializer).map(Some)
+}
+
+/// The REST `createProcessInstance` (`ProcessInstanceCreationInstruction`)
+/// fields a `createInstance` frame carries beyond the stream fast-path ones
+/// (#2619). A frame that sets any of them is decoded as the REST request and
+/// applied through the REST create path, so FALCON and REST share one
+/// behaviour; a frame that sets none keeps the stream fast path.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub struct CreateInstanceRestFields {
+    /// Business id of the new instance (REST `businessId`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<String>>")]
+    pub business_id: Option<Value>,
+    /// Caller operation reference stamped on every produced record (REST
+    /// `operationReference`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<i64>>")]
+    pub operation_reference: Option<Value>,
+    /// Definition version for a by-id create (REST `processDefinitionVersion`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<i32>>")]
+    pub process_definition_version: Option<Value>,
+    /// Definition version tag (REST `processDefinitionVersionTag`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<String>>")]
+    pub process_definition_version_tag: Option<Value>,
+    /// Instance tags (REST `tags`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<Vec<String>>>")]
+    pub tags: Option<Value>,
+    /// Tenant of the new instance (REST `tenantId`).
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<String>>")]
+    pub tenant_id: Option<Value>,
+    /// REST `startInstructions`, passed to the REST decoder verbatim.
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<Vec<Value>>>")]
+    pub start_instructions: Option<Value>,
+    /// REST `runtimeInstructions`, passed to the REST decoder verbatim.
+    #[serde(
+        default,
+        deserialize_with = "present_raw",
+        skip_serializing_if = "Option::is_none"
+    )]
+    #[schemars(with = "Option<Option<Vec<Value>>>")]
+    pub runtime_instructions: Option<Value>,
+}
+
+impl CreateInstanceRestFields {
+    /// Whether no REST-only field is set (the stream fast path applies).
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
 /// Client → server frames.
 ///
 /// `Serialize` is derived so a node can act as a falcon *client* to its
@@ -746,6 +1000,15 @@ pub enum ClientFrame {
         timeout: Option<u64>,
         #[serde(default)]
         worker: Option<String>,
+        /// Tenants whose jobs this subscription receives (REST
+        /// `JobActivationRequest.tenantIds`, #2620). Absent or empty means the
+        /// default tenant. Read only under [`TenantFilter::Provided`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_ids: Option<Vec<String>>,
+        /// Tenant-scoping strategy (REST `JobActivationRequest.tenantFilter`,
+        /// #2620). Absent means [`TenantFilter::Provided`].
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tenant_filter: Option<TenantFilter>,
     },
     /// Replenish job-push demand for a type.
     #[serde(rename_all = "camelCase")]
@@ -769,6 +1032,9 @@ pub enum ClientFrame {
         fetch_variables: Option<Vec<String>>,
         #[serde(default)]
         request_timeout: Option<i64>,
+        /// The remaining REST `createProcessInstance` fields (#2619).
+        #[serde(flatten)]
+        rest: CreateInstanceRestFields,
     },
     /// Complete an activated job (unmetered drain).
     #[serde(rename_all = "camelCase")]
@@ -939,6 +1205,36 @@ pub enum ClientFrame {
         #[schemars(with = "Option<serde_json::Value>")]
         fragment: Option<nanobpmn_engine_core::InstallFragment>,
     },
+    /// **Intra-cluster only.** One slice of an [`ClientFrame::InstallDeployment`]
+    /// too large for one cluster WebSocket frame (#3166): the identity
+    /// whole-state sync travels as ONE `IdentityChanged` record, which no
+    /// event batching can split. The sender serializes the install's event
+    /// vector to JSON and cuts it into slices ([`install_transfer`]); the
+    /// receiver appends slice `seq` of `transfer` (strictly in order, from
+    /// `seq` 0) and, on the `last` one, decodes the whole vector and installs
+    /// it exactly like `InstallDeployment`, atomically. Nothing is installed
+    /// before the last slice, so an interrupted transfer leaves no partial
+    /// state; a retry starts a fresh `transfer`. A distinct frame type, sent
+    /// only to a peer advertising
+    /// [`cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER`]: an older peer
+    /// cannot decode the tag and rejects it rather than acknowledging it.
+    #[serde(rename_all = "camelCase")]
+    InstallDeploymentSlice {
+        corr: u64,
+        /// The transfer's id, fresh per attempt.
+        transfer: u64,
+        /// The slice's position in its transfer, from 0.
+        seq: u64,
+        /// A slice of the event vector's serialized JSON, cut on a char
+        /// boundary.
+        bytes: String,
+        /// Whether this slice completes the transfer.
+        #[serde(default)]
+        last: bool,
+        /// As on [`ClientFrame::InstallDeployment`]; read from the last slice.
+        #[serde(default)]
+        operation_reference: Option<i64>,
+    },
     /// **Intra-cluster only.** A gateway fans a published message out to this peer
     /// so it correlates the message against the subscriptions on *its* owned
     /// partitions (open message subscriptions are spread across the cluster with
@@ -1079,6 +1375,31 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
     },
+    /// **Intra-cluster only.** A gateway forwards a decision-instance deletion
+    /// (#2478) to the Raft leader of the partition that owns the evaluation,
+    /// with the owning `instance_key` (`0` for a standalone evaluation) it
+    /// resolved from its read model — or an empty `instance_key` when the
+    /// gateway holds no row of the evaluation, sent to the partition's static
+    /// owner, which resolves it from its own read model. Answered by a `CommandResult` (204 on
+    /// success, 5xx otherwise). Only sent to a leader advertising
+    /// `FEATURE_DECISION_INSTANCE_DELETION_FORWARD`, so an older peer never
+    /// receives a variant it cannot decode (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    DeleteDecisionInstance {
+        corr: u64,
+        decision_evaluation_key: String,
+        instance_key: String,
+        /// The REST request's `operationReference` (#1606).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        operation_reference: Option<i64>,
+        /// #3140: the receiver must resolve the evaluation from its OWN read
+        /// model only and answer 404 on a miss, never fan the deletion out to
+        /// its peers again — set by a gateway's archive-aware holder
+        /// discovery so two rowless nodes cannot ping-pong the frame. Absent
+        /// (`false`) from an older gateway, which never fans out.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        no_fan_out: bool,
+    },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a process-definition suspend (`suspended = true`)
     /// or resume (#2177, #2179) to its owner, which applies it like a
@@ -1123,6 +1444,52 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ended: bool,
     },
+    /// **Intra-cluster only.** A gateway collecting the `DELETE_DECISION_INSTANCE`
+    /// batch of a `deleteHistory` deletion of a decision requirements
+    /// definition (#2478) asks a peer for the decision evaluation keys its read
+    /// model holds (its own partitions, live store AND terminal archive) for
+    /// any decision of `decision_requirements_key`. The peer first proves
+    /// every partition it owns is applied through a leader-confirmed Raft
+    /// position and drains its projection, and answers a non-200 rather than
+    /// a partial list. Answered by a `CommandResult`: 200 with a JSON array of
+    /// evaluation keys. Only sent to a peer advertising
+    /// `FEATURE_DECISION_REQUIREMENTS_HISTORY_LISTING` (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    ListDecisionRequirementsEvaluations {
+        corr: u64,
+        decision_requirements_key: u64,
+    },
+    /// **Intra-cluster only.** A gateway collecting a filtered
+    /// `DELETE_DECISION_INSTANCE` batch (#3206 review) asks each peer for the
+    /// decision evaluation keys whose decision instances match `filter` (a
+    /// REST `DecisionInstanceFilter` as JSON) in its read model — live store
+    /// AND terminal archive — after its owned-partition Raft fence and
+    /// projection barrier, answering a non-200 rather than a partial list.
+    /// Answered by a `CommandResult`: 200 with a JSON array of evaluation
+    /// keys. Only sent to a peer advertising `FEATURE_REST_PARITY_READS`
+    /// (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    ListDecisionEvaluations {
+        corr: u64,
+        #[schemars(with = "serde_json::Map<String, Value>")]
+        filter: Value,
+    },
+    /// **Intra-cluster only.** A gateway answering a process-instance
+    /// statistics endpoint or minting a filter-based process-instance batch
+    /// (#3282) asks each peer for the facts its owned shards hold for `query`
+    /// (a server-defined, tagged JSON query: a batch selection under a
+    /// process-instance filter, a definition's element facts, the active
+    /// instances, or the active incident errors), behind the peer's
+    /// owned-partition Raft fence and projection barrier, answering a non-200
+    /// rather than a partial list. Answered by a `CommandResult`: 200 with a
+    /// JSON array of facts. Only sent to a peer advertising
+    /// `FEATURE_CLUSTER_INSTANCE_COLLECTION` (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    CollectInstanceFacts {
+        corr: u64,
+        #[schemars(with = "serde_json::Map<String, Value>")]
+        query: Value,
+    },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which
     /// applies `Command::DeleteResource` like a deployment and fans the
@@ -1144,6 +1511,14 @@ pub enum ClientFrame {
         /// serde-defaulted: an older peer's frame decodes as `false`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         delete_history: bool,
+        /// The gateway asks for the owner's `deleteHistory` cleanup
+        /// disposition (#3476): the 200 body is then
+        /// `{"kind": .., "historyCleanupDeferred": bool}` instead of the bare
+        /// kind. Additive and serde-defaulted: an older gateway's frame
+        /// decodes as `false` (bare kind reply), and an older owner ignores
+        /// the flag and answers the bare kind, which the gateway accepts.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        history_disposition: bool,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key process-instance
     /// resumption to the peer that owns the instance's partition. Answered by a
@@ -1217,6 +1592,18 @@ pub enum ClientFrame {
         name: String,
         #[serde(default)]
         correlation_key: String,
+        deadline_ms: u64,
+    },
+    /// **Intra-cluster only.** Leader-quorum probe (#2863, #2925 review): asks
+    /// the peer whether it currently leads Raft partition `partition` AND a
+    /// quorum round-trip confirms a live majority, bounded by `deadlineMs`.
+    /// Local-only: the peer never re-forwards. Answered by a `CommandResult`:
+    /// 200 when confirmed, 503 otherwise. Sent only to peers advertising
+    /// [`cluster_join::FEATURE_LEADER_QUORUM_PROBE`].
+    #[serde(rename_all = "camelCase")]
+    ConfirmLeaderQuorum {
+        corr: u64,
+        partition: u64,
         deadline_ms: u64,
     },
     /// **Intra-cluster only.** A gateway forwards a by-key job-retries update to
@@ -1667,6 +2054,13 @@ pub enum ClientFrame {
         kind: nanobpmn_engine_core::DeletedResourceKind,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         operation_reference: Option<i64>,
+        /// #3209: the copy's drain stamp (`Command::DeleteResource::drain`):
+        /// a partition with live instances drains instead of deleting. Set
+        /// only while every peer advertises
+        /// [`cluster_join::FEATURE_RESOURCE_DELETION_DRAIN`]; absent (`false`)
+        /// is the legacy copy.
+        #[serde(default, skip_serializing_if = "is_false")]
+        drain: bool,
     },
     /// **Intra-cluster only.** Installs (`release: false`) or lifts
     /// (`release: true`) the cross-partition start fence of a resource
@@ -1688,6 +2082,12 @@ pub enum ClientFrame {
         operation_reference: Option<i64>,
         #[serde(default, skip_serializing_if = "is_zero_attempt")]
         attempt: u64,
+        /// #3209: the fence's drain stamp
+        /// (`Command::FenceResourceDeletion::drain`): it ignores live
+        /// instances (the deletion drains them). Absent (`false`) is the
+        /// legacy fence, answered 409 while instances are live.
+        #[serde(default, skip_serializing_if = "is_false")]
+        drain: bool,
     },
 }
 
@@ -1711,19 +2111,25 @@ impl ClientFrame {
             Self::Deploy { corr, .. } => *corr,
             Self::InstallDeployment { corr, .. } => *corr,
             Self::InstallDeploymentIntoPartition { corr, .. } => *corr,
+            Self::InstallDeploymentSlice { corr, .. } => *corr,
             Self::PublishMessage { corr, .. } => *corr,
             Self::BroadcastSignal { corr, .. } => *corr,
             Self::CancelInstance { corr, .. } => *corr,
             Self::SuspendInstance { corr, .. } => *corr,
             Self::DeleteInstanceHistory { corr, .. } => *corr,
+            Self::DeleteDecisionInstance { corr, .. } => *corr,
             Self::SetProcessDefinitionSuspension { corr, .. } => *corr,
             Self::ListDefinitionInstances { corr, .. } => *corr,
+            Self::ListDecisionRequirementsEvaluations { corr, .. } => *corr,
+            Self::ListDecisionEvaluations { corr, .. } => *corr,
+            Self::CollectInstanceFacts { corr, .. } => *corr,
             Self::DeleteResource { corr, .. } => *corr,
             Self::ResumeInstance { corr, .. } => *corr,
             Self::MigrateInstance { corr, .. } => *corr,
             Self::ModifyInstance { corr, .. } => *corr,
             Self::RouteSubscription { corr, .. } => *corr,
             Self::AwaitPendingOpens { corr, .. } => *corr,
+            Self::ConfirmLeaderQuorum { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,
@@ -1874,6 +2280,13 @@ pub enum ReadKind {
     /// `FEATURE_PROCESS_INSTANCE_HISTORY_DELETION`, so an older peer never
     /// receives a variant it cannot decode.
     ProcessInstanceHistory,
+    /// Per-element statistics over one owned process instance's element
+    /// instances (#3206 review), answered as a
+    /// `ProcessInstanceElementStatisticsQueryResult`; 404 when the owner holds
+    /// no such instance. Only sent to a peer advertising
+    /// `FEATURE_REST_PARITY_READS`, so an older peer never receives a variant
+    /// it cannot decode.
+    ProcessInstanceElementStatistics,
 }
 
 /// The user-task mutation a [`ClientFrame::ForwardUserTask`] carries.
@@ -2021,6 +2434,108 @@ mod caller_member_tests {
         ));
         assert_eq!(decode_frame_caller(&text).unwrap(), Some(alice));
         assert!(decode_frame_caller(r#"{"type":"heartbeat","caller":7}"#).is_err());
+    }
+
+    #[test]
+    fn subscribe_decodes_rest_tenant_scoping() {
+        // #2620: the frame carries REST `activateJobs` tenant scoping instead
+        // of silently dropping it.
+        let f: ClientFrame = serde_json::from_str(
+            r#"{"type":"subscribe","jobType":"t","tenantIds":["acme"],"tenantFilter":"ASSIGNED"}"#,
+        )
+        .unwrap();
+        match f {
+            ClientFrame::Subscribe {
+                tenant_ids,
+                tenant_filter,
+                ..
+            } => {
+                assert_eq!(tenant_ids, Some(vec!["acme".to_string()]));
+                assert_eq!(tenant_filter, Some(TenantFilter::Assigned));
+            }
+            other => panic!("expected subscribe, got {other:?}"),
+        }
+        assert!(
+            serde_json::from_str::<ClientFrame>(
+                r#"{"type":"subscribe","jobType":"t","tenantFilter":"BOGUS"}"#
+            )
+            .is_err(),
+            "an unknown tenantFilter is rejected, not ignored"
+        );
+    }
+
+    #[test]
+    fn tenant_scope_admits_follows_rest_semantics() {
+        let d = "<default>";
+        let ids = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        // Absent / empty list: the default tenant only.
+        assert!(tenant_scope_admits(None, None, None, d, d));
+        assert!(!tenant_scope_admits(None, None, None, d, "acme"));
+        assert!(tenant_scope_admits(
+            Some(&[]),
+            Some(TenantFilter::Provided),
+            None,
+            d,
+            d
+        ));
+        // Provided list: exactly the listed tenants.
+        let acme = ids(&["acme"]);
+        assert!(tenant_scope_admits(Some(&acme), None, None, d, "acme"));
+        assert!(!tenant_scope_admits(Some(&acme), None, None, d, d));
+        let both = ids(&["acme", d]);
+        assert!(tenant_scope_admits(
+            Some(&both),
+            Some(TenantFilter::Provided),
+            None,
+            d,
+            d
+        ));
+        // Assigned: the principal's tenants (the default tenant), ignoring the list.
+        assert!(tenant_scope_admits(
+            Some(&acme),
+            Some(TenantFilter::Assigned),
+            None,
+            d,
+            d
+        ));
+        assert!(!tenant_scope_admits(
+            Some(&acme),
+            Some(TenantFilter::Assigned),
+            None,
+            d,
+            "acme"
+        ));
+        // Assigned with tenant checks enforced: exactly the memberships (#2620).
+        assert!(!tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&acme),
+            d,
+            d
+        ));
+        assert!(tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&acme),
+            d,
+            "acme"
+        ));
+        assert!(!tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&[]),
+            d,
+            d
+        ));
+        assert!(tenant_scope_admits(
+            None,
+            Some(TenantFilter::Assigned),
+            Some(&both),
+            d,
+            d
+        ));
+        // The membership set never widens a PROVIDED scope.
+        assert!(!tenant_scope_admits(Some(&acme), None, Some(&both), d, d));
     }
 }
 

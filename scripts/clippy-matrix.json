@@ -288,6 +288,13 @@
       "trackedIn": 2827
     },
     {
+      "file": "engine-core/src/identity/revision.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the identity-revision kernel Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 2803
+    },
+    {
       "file": "engine-core/src/identity/authz_kernel.rs",
       "pred": "kani",
       "count": 1,
@@ -348,6 +355,13 @@
       "pred": "kani",
       "count": 1,
       "reason": "gates the compensation-target decision Kani harnesses (engine/compensation_target/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 1960
+    },
+    {
+      "file": "engine-core/src/engine/equal_write.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the equal-write decision Kani harnesses, which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
       "trackedIn": 1960
     },
     {

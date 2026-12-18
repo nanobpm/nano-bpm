@@ -58,7 +58,7 @@ fn collection(segment: &str) -> Option<ResourceType> {
 }
 
 /// Every query route the API registers (POST `search` / `lookup` /
-/// `statistics` endpoints, plus the GET statistics ones), as spec path
+/// `statistics` / `list` endpoints, plus the GET statistics ones), as spec path
 /// templates under `/v2` with each `{param}` written as `{}`. A request is a
 /// query only when its path matches one of these exactly, never because its
 /// last segment merely *equals* `search` / `lookup` / `statistics`: a
@@ -111,6 +111,7 @@ const QUERY_ROUTES: &[&str] = &[
     "/process-instances/{}/statistics/wait-states",
     "/resources/search",
     "/roles/search",
+    "/secrets/list",
     "/roles/{}/clients/search",
     "/roles/{}/groups/search",
     "/roles/{}/mapping-rules/search",
@@ -195,6 +196,10 @@ fn rest_action(method: &Method, kind: ResourceType, path: &str) -> Action {
         (ResourceType::Incident, "resolution") => Action::Update,
         // `POST /v2/resources/{key}/deletion` deletes, like Falcon `DeleteResource`.
         (ResourceType::Resource, "deletion") => Action::Delete,
+        // Deleting one decision instance or a batch of them deletes history,
+        // like the Falcon `DeleteDecisionInstance` frame: never DECISION/CREATE
+        // (review of https://github.com/nanobpm/nano-bpm/pull/3264).
+        (ResourceType::Decision, "deletion") => Action::Delete,
         (ResourceType::Job, "batch-update") => Action::Update,
         // Suspending/resuming modifies existing definitions: same action as
         // the Falcon `SetProcessDefinitionSuspension` frame.
@@ -284,6 +289,13 @@ pub fn grant_free(method: &Method, path: &str) -> bool {
 /// Maps one REST request. `None` = a path this gateway does not register.
 pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
     let path = path.trim_end_matches('/');
+    // The default physical tenant's alias (`/physical-tenants/default/v2/...`)
+    // is the same resource as its unprefixed `/v2` twin; any other tenant is
+    // unmapped (a 404, guarded by the fallback).
+    let path = match path.strip_prefix("/physical-tenants/default") {
+        Some(aliased) if aliased.starts_with("/v2/") => aliased,
+        _ => path,
+    };
     if let Some(rest) = path.strip_prefix("/v2/") {
         let segment = rest.split('/').next().unwrap_or_default();
         let kind = collection(segment)?;
@@ -337,7 +349,9 @@ pub fn rest(method: &Method, path: &str) -> Option<(Action, Resource)> {
 fn read_kind_resource(kind: ReadKind) -> ResourceType {
     use ResourceType as R;
     match kind {
-        ReadKind::ProcessInstance | ReadKind::ProcessInstanceHistory => R::ProcessInstance,
+        ReadKind::ProcessInstance
+        | ReadKind::ProcessInstanceHistory
+        | ReadKind::ProcessInstanceElementStatistics => R::ProcessInstance,
         ReadKind::Incident => R::Incident,
         ReadKind::UserTask => R::UserTask,
         ReadKind::Variable => R::Variable,
@@ -363,6 +377,10 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         F::AwaitInstance { .. } | F::ListDefinitionInstances { .. } => {
             (Action::Read, R::ProcessInstance)
         }
+        F::ListDecisionRequirementsEvaluations { .. } | F::ListDecisionEvaluations { .. } => {
+            (Action::Read, R::Decision)
+        }
+        F::CollectInstanceFacts { .. } => (Action::Read, R::ProcessInstance),
         F::GetByKey { kind, .. } => (Action::Read, read_kind_resource(*kind)),
         F::Heartbeat => (Action::Read, R::System),
         F::Deploy { .. } => (Action::Create, R::Deployment),
@@ -370,6 +388,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         F::BroadcastSignal { .. } => (Action::Correlate, R::Signal),
         F::CancelInstance { .. } => (Action::CancelProcessInstance, R::ProcessInstance),
         F::DeleteInstanceHistory { .. } => (Action::DeleteProcessInstance, R::ProcessInstance),
+        F::DeleteDecisionInstance { .. } => (Action::Delete, R::Decision),
         F::SuspendInstance { .. }
         | F::ResumeInstance { .. }
         | F::MigrateInstance { .. }
@@ -384,8 +403,10 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         // Intra-cluster control/data plane (only on the `/cluster` channel).
         F::InstallDeployment { .. }
         | F::InstallDeploymentIntoPartition { .. }
+        | F::InstallDeploymentSlice { .. }
         | F::RouteSubscription { .. }
         | F::AwaitPendingOpens { .. }
+        | F::ConfirmLeaderQuorum { .. }
         | F::Raft { .. }
         | F::LeaseDigest { .. }
         | F::RetirementDigest { .. }
@@ -458,6 +479,18 @@ mod tests {
             }
         }
         assert!(unmapped.is_empty(), "unmapped REST routes: {unmapped:#?}");
+    }
+
+    #[test]
+    fn default_tenant_alias_maps_like_its_v2_twin() {
+        for p in ["/status", "/license", "/process-instances/search"] {
+            for m in [Method::GET, Method::POST] {
+                assert_eq!(
+                    rest(&m, &format!("/physical-tenants/default/v2{p}")),
+                    rest(&m, &format!("/v2{p}")),
+                );
+            }
+        }
     }
 
     #[test]
@@ -667,6 +700,8 @@ mod tests {
                 Action::Read,
                 R::ProcessInstance,
             ),
+            // #3242 review: listing secret names is a read, not SYSTEM/ADMIN.
+            ("/v2/secrets/list", Action::Read, R::System),
             ("/v2/incidents/1/resolution", Action::Update, R::Incident),
             (
                 "/v2/process-definitions/suspension",
@@ -710,6 +745,29 @@ mod tests {
         assert_eq!(
             Some(falcon(&frame)),
             rest(&Method::POST, "/v2/incidents/1/resolution")
+        );
+    }
+
+    /// Every `.../deletion` route deletes: none may fall through to `Create`
+    /// (a DECISION/CREATE-only caller must not delete decision history).
+    #[test]
+    fn deletion_routes_never_map_to_create() {
+        for p in [
+            "/v2/decision-instances/deletion",
+            "/v2/decision-instances/1/deletion",
+            "/v2/process-instances/deletion",
+            "/v2/process-instances/1/deletion",
+            "/v2/resources/1/deletion",
+        ] {
+            let (a, _) = rest(&Method::POST, p).expect(p);
+            assert!(
+                matches!(a, Action::Delete | Action::DeleteProcessInstance),
+                "POST {p} mapped to {a:?}"
+            );
+        }
+        assert_eq!(
+            rest(&Method::POST, "/v2/decision-instances/deletion"),
+            Some((Action::Delete, Resource::of(ResourceType::Decision)))
         );
     }
 
@@ -871,7 +929,7 @@ mod tests {
                     continue;
                 };
                 if p.split('/')
-                    .any(|s| matches!(s, "search" | "lookup" | "statistics"))
+                    .any(|s| matches!(s, "search" | "lookup" | "statistics" | "list"))
                 {
                     let norm: Vec<&str> = p
                         .split('/')
@@ -944,6 +1002,10 @@ mod tests {
             (ReadKind::ProcessInstance, ResourceType::ProcessInstance),
             (
                 ReadKind::ProcessInstanceHistory,
+                ResourceType::ProcessInstance,
+            ),
+            (
+                ReadKind::ProcessInstanceElementStatistics,
                 ResourceType::ProcessInstance,
             ),
             (ReadKind::Incident, ResourceType::Incident),

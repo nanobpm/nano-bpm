@@ -88,6 +88,10 @@ fn cancel_outcome_maps_to_http_status() {
         StatusCode::SERVICE_UNAVAILABLE
     );
     assert_eq!(
+        snapshot_blocker_cancel_status(&CancelInstanceOutcome::Forbidden("x".into())),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(
         snapshot_blocker_cancel_status(&CancelInstanceOutcome::Internal("x".into())),
         StatusCode::INTERNAL_SERVER_ERROR
     );

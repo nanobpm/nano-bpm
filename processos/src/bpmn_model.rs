@@ -65,6 +65,7 @@ fn kind_label(kind: &ElementKind) -> &'static str {
         ElementKind::LinkIntermediateThrowEvent { .. } => "linkIntermediateThrowEvent",
         ElementKind::LinkIntermediateCatchEvent { .. } => "linkIntermediateCatchEvent",
         ElementKind::Task => "task",
+        ElementKind::ReceiveTask { .. } => "receiveTask",
         ElementKind::ScriptTask { .. } => "scriptTask",
         ElementKind::CallActivity { .. } => "callActivity",
         ElementKind::SignalIntermediateCatchEvent { .. } => "signalIntermediateCatchEvent",
@@ -141,6 +142,10 @@ fn kind_extras(kind: &ElementKind) -> serde_json::Map<String, Value> {
             m.insert("repeating".into(), json!(repeating));
         }
         ElementKind::MessageIntermediateCatchEvent {
+            message_name,
+            correlation_key,
+        }
+        | ElementKind::ReceiveTask {
             message_name,
             correlation_key,
         } => {
@@ -2386,6 +2391,10 @@ fn collect_messages(def: &ProcessDefinition, registry: &mut DeclRegistry) -> Mes
                 message_name,
                 correlation_key,
             }
+            | ElementKind::ReceiveTask {
+                message_name,
+                correlation_key,
+            }
             | ElementKind::MessageBoundaryEvent {
                 message_name,
                 correlation_key,
@@ -2802,6 +2811,24 @@ fn emit_element(
                 emit_multi_instance(el, out);
                 out.push_str("    </bpmn:task>\n");
             }
+        }
+        // A message receive task (#2751): `messageRef` on the task itself,
+        // plus any shared extensions and multi-instance characteristics.
+        ElementKind::ReceiveTask {
+            message_name,
+            correlation_key,
+        } => {
+            let mref = messages
+                .get(&(message_name.clone(), Some(correlation_key.clone())))
+                .cloned()
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "    <bpmn:receiveTask id=\"{eid}\"{na} messageRef=\"{}\">\n",
+                xml_escape(&mref)
+            ));
+            emit_shared_extensions(el, out);
+            emit_multi_instance(el, out);
+            out.push_str("    </bpmn:receiveTask>\n");
         }
         ElementKind::ScriptTask {
             expression,
@@ -3824,6 +3851,13 @@ fn restore_adhoc_catalog_elements(def: &mut ProcessDefinition) {
                     linked_resources: Vec::new(),
                 },
                 AdHocToolKind::UserTask(props) => ElementKind::UserTask(props.clone()),
+                AdHocToolKind::ScriptTask {
+                    expression,
+                    result_variable,
+                } => ElementKind::ScriptTask {
+                    expression: expression.clone(),
+                    result_variable: result_variable.clone(),
+                },
                 AdHocToolKind::CallActivity {
                     process_id,
                     propagate_all_parent_variables,
@@ -4195,6 +4229,7 @@ fn node_dims(kind: &ElementKind) -> (f64, f64) {
         ElementKind::ServiceTask { .. }
         | ElementKind::UserTask(_)
         | ElementKind::Task
+        | ElementKind::ReceiveTask { .. }
         | ElementKind::CallActivity { .. }
         // An event sub-process is a container box like an embedded sub-process.
         | ElementKind::EventSubProcess { .. }
@@ -4694,6 +4729,7 @@ fn apply_edit_op(
             // into it. So: after -> NEW -> (original targets, conditions preserved).
             let moved: Vec<SequenceFlow> = std::mem::take(&mut anchor.outgoing);
             anchor.outgoing.push(SequenceFlow {
+                id: None,
                 to: id.to_string(),
                 condition: None,
                 is_default: false,
@@ -4767,6 +4803,7 @@ fn apply_edit_op(
                     },
                     name: None,
                     outgoing: vec![SequenceFlow {
+                        id: None,
                         to: target.to_string(),
                         condition: None,
                         is_default: false,
@@ -4830,6 +4867,7 @@ fn apply_edit_op(
                     if flow.to == id {
                         for succ in &successors {
                             rewired.push(SequenceFlow {
+                                id: None,
                                 to: succ.to.clone(),
                                 condition: flow.condition.clone(),
                                 is_default: flow.is_default,
@@ -4901,6 +4939,7 @@ fn apply_edit_op(
                     ));
                 }
                 outgoing.push(SequenceFlow {
+                    id: None,
                     to: to.to_string(),
                     condition: condition_from(b.get("condition").and_then(|v| v.as_str())),
                     is_default: false,
@@ -4915,6 +4954,7 @@ fn apply_edit_op(
                 .ok_or_else(|| format!("add_exclusive_gateway: no node '{after}'"))?;
             let original: Vec<SequenceFlow> = std::mem::take(&mut anchor.outgoing);
             anchor.outgoing.push(SequenceFlow {
+                id: None,
                 to: id.to_string(),
                 condition: None,
                 is_default: false,
@@ -4927,6 +4967,7 @@ fn apply_edit_op(
                 // gateway validation will reject — the anchor is spliced on its single outgoing edge,
                 // so in practice there is exactly one preserved path.
                 outgoing.push(SequenceFlow {
+                    id: None,
                     to: f.to,
                     condition: None,
                     is_default: i == 0,
@@ -5550,6 +5591,10 @@ mod tests {
             let mut m = els.clone();
             for el in m.values_mut() {
                 el.name = None;
+                // Flow ids are synthesized by the serializer too (#3241).
+                for f in &mut el.outgoing {
+                    f.id = None;
+                }
             }
             m
         };
@@ -5648,7 +5693,11 @@ mod tests {
             assert!(xml.contains(&format!("agentType=\"{}\"", marker.as_str())));
             assert!(xml.contains("<bpmn:serviceTask id=\"Agent\""));
             let mut parsed = parse_bpmn(&xml).unwrap();
-            parsed[0].elements.get_mut("Agent").unwrap().name = None;
+            let agent = parsed[0].elements.get_mut("Agent").unwrap();
+            agent.name = None;
+            for f in &mut agent.outgoing {
+                f.id = None;
+            }
             assert_eq!(parsed[0].elements["Agent"], def.elements["Agent"]);
         }
     }
@@ -6185,6 +6234,68 @@ mod tests {
         assert_eq!(work.io.inputs.len(), 1, "input mapping preserved");
         assert_eq!(work.io.outputs.len(), 1, "output mapping preserved");
         assert!(work.multi_instance.is_some(), "multi-instance preserved");
+    }
+
+    #[test]
+    fn definition_to_xml_round_trips_a_receive_task_with_io_and_multi_instance() {
+        // r4903743149: the receive-task emitter (#2751) must preserve the
+        // message reference + declaration, the correlation key, I/O mappings
+        // and multi-instance settings across IR -> BPMN -> parse.
+        use nanobpmn_engine_core::{Mapping, MultiInstance};
+        let mut def = nanobpmn_engine_core::ProcessBuilder::new("Receiving")
+            .start_event("Start")
+            .receive_task("Wait", "OrderPaid", "order.id")
+            .end_event("Done")
+            .connect("Start", "Wait")
+            .connect("Wait", "Done")
+            .build()
+            .unwrap();
+        let mi = MultiInstance {
+            input_collection: "= items".to_string(),
+            input_element: Some("item".to_string()),
+            ..Default::default()
+        };
+        {
+            let wait = def.elements.get_mut("Wait").unwrap();
+            wait.io.inputs.push(Mapping {
+                source: "= order.id".to_string(),
+                target: "orderId".to_string(),
+            });
+            wait.io.outputs.push(Mapping {
+                source: "= payment".to_string(),
+                target: "paid".to_string(),
+            });
+            wait.multi_instance = Some(mi.clone());
+        }
+
+        let xml = definition_to_xml(&def);
+        assert!(
+            xml.contains("<bpmn:receiveTask id=\"Wait\"") && xml.contains("</bpmn:receiveTask>"),
+            "receive task must emit an OPEN tag, got:\n{xml}"
+        );
+        assert!(
+            xml.contains("<bpmn:message "),
+            "message declaration:\n{xml}"
+        );
+
+        let reparsed = parse_bpmn(&xml).expect("serialized receive task re-parses");
+        assert_same_structure(&def, &reparsed[0]);
+        let wait = &reparsed[0].elements["Wait"];
+        assert_eq!(
+            wait.kind,
+            ElementKind::ReceiveTask {
+                message_name: "OrderPaid".to_string(),
+                correlation_key: "order.id".to_string(),
+            }
+        );
+        assert_eq!(wait.io.inputs, def.elements["Wait"].io.inputs);
+        assert_eq!(wait.io.outputs, def.elements["Wait"].io.outputs);
+        let got = wait
+            .multi_instance
+            .as_ref()
+            .expect("multi-instance preserved");
+        assert_eq!(got.input_collection, mi.input_collection);
+        assert_eq!(got.input_element, mi.input_element);
     }
 
     #[test]

@@ -515,6 +515,14 @@ pub enum JobState {
     Completed,
 }
 
+impl JobState {
+    /// Whether the job is still live (not terminal): `Created`, `Activated`
+    /// or `Failed` (parked on an incident).
+    pub fn is_live(self) -> bool {
+        matches!(self, Self::Created | Self::Activated | Self::Failed)
+    }
+}
+
 /// What a job represents. Ordinary service-task jobs are [`JobKind::BpmnElement`]
 /// (the default, so records serialized before this field existed load as such);
 /// [`JobKind::ExecutionListener`] jobs are the sequential execution-listener
@@ -907,6 +915,13 @@ pub struct UserTask {
     /// flight; serialized-before-task-listeners records load as `None`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub pending: Option<PendingUserTaskTransition>,
+    /// The logical instant the task reached its terminal state (the
+    /// `completed_at` / `canceled_at` of its first terminal event, #3026), so a
+    /// snapshot-seeded read model derives the same `completionDate` as the
+    /// event-driven projection. `None` while open, and for snapshots (or
+    /// terminal events) written before this field existed.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub terminal_at: Option<u64>,
 }
 /// A running (or completed) process instance.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -1211,6 +1226,215 @@ pub struct ProcessInstance {
     /// `agent_instances`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub agent_history: BTreeMap<Key, Vec<crate::agent::AgentHistoryRecord>>,
+    /// Migration provenance (#3391): one entry per `ProcessInstanceMigrated`
+    /// applied to this instance, oldest first. Each entry lists the dependent
+    /// rows that migration re-homed, exactly as the event projection does:
+    /// the ACTIVE element instances, and every job, user task and incident of
+    /// the instance (any state) whose element the migration maps, each with
+    /// its mapped element id. A snapshot-adopting read model then re-homes a
+    /// row exactly where replaying the events would — see
+    /// [`ProcessInstance::migrated_identity_of`].
+    ///
+    /// Bounded: a key still live at a later migration is dropped from every
+    /// earlier entry (the latest entry naming it decides), and an earlier
+    /// entry left empty is dropped. So each row key is stored at most once,
+    /// in the last migration it was live for, and the log never outgrows
+    /// the rows the instance ever had live across its migrations.
+    ///
+    /// Additive: `serde(default)` and omitted when empty, so snapshots written
+    /// before #3391 (and instances never migrated) decode with an empty log
+    /// and serialize byte-identically. An empty log means "no provenance":
+    /// consumers fall back to the pre-#3391 behaviour.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub migrations: Vec<InstanceMigrationRecord>,
+}
+
+/// One entry of [`ProcessInstance::migrations`] (#3391).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct InstanceMigrationRecord {
+    /// The process id the migration moved the instance to.
+    pub target_process_id: String,
+    /// The definition key the migration moved the instance to.
+    pub target_process_definition_key: Key,
+    /// The rows this migration re-homed and not re-homed by any later one,
+    /// sorted by key, each with the element id it carries AFTER this
+    /// migration's remap (a renamed element names its target id).
+    pub carried: Vec<CarriedRow>,
+    /// The process id the instance had BEFORE this migration (#3391 review).
+    /// Empty in a record written before the field existed.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source_process_id: String,
+    /// The definition key the instance had BEFORE this migration.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub source_process_definition_key: Key,
+    /// The jobs, user tasks and incidents of the instance this migration did
+    /// NOT re-home (their element is unmapped), sorted by key, each with its
+    /// unchanged element id: replay keeps them on the source identity, so a
+    /// snapshot-adopting read model that never saw them must not seed them
+    /// under the instance's later identity (#3391 review). Pruned like
+    /// `carried`: the latest entry naming a key decides.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub kept: Vec<CarriedRow>,
+}
+
+/// One dependent row a logged migration re-homed (#3391).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct CarriedRow {
+    /// The row's key (element instance, job, user task or incident).
+    pub key: Key,
+    /// The row's element id after the migration's remap.
+    pub element_id: ElementId,
+}
+
+/// What [`ProcessInstance::migrated_identity_of`] reports for a row: the
+/// identity and element id the latest logged migration that re-homed it gave
+/// it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MigratedIdentity<'a> {
+    /// The target process id.
+    pub process_id: &'a str,
+    /// The target definition key.
+    pub definition_key: Key,
+    /// The row's element id after that migration's remap.
+    pub element_id: &'a str,
+    /// `true` when the entry is a `kept` row (left on the source identity,
+    /// not moved): its provenance only seeds a row that carries the
+    /// instance's current identity, never overwrites a known one (#3391 review).
+    pub kept: bool,
+}
+
+impl ProcessInstance {
+    /// Records a migration from the instance's CURRENT identity to
+    /// `(target_process_id, target_definition_key)` that re-homed the `rows`
+    /// `(key, mapped element id)` and left the `kept` rows `(key, element id)`
+    /// on the source identity (#3391), pruning those keys from every earlier
+    /// entry and dropping earlier entries left empty. A duplicate key keeps
+    /// its first element id; a key in both lists counts as re-homed.
+    ///
+    /// A `kept` row an earlier entry already names keeps that earlier
+    /// provenance: the migration did not move it, so replay leaves it where
+    /// the earlier entry put it (#3391 review). `source_process_definition_key`
+    /// is the instance's RESOLVED current definition key (a legacy unpinned
+    /// instance stores `0`); when it is `0` (unresolvable) the new `kept`
+    /// rows are not logged, so snapshot adoption never overwrites a row's
+    /// known source key with `0`.
+    pub fn record_migration(
+        &mut self,
+        target_process_id: &str,
+        target_process_definition_key: Key,
+        source_process_definition_key: Key,
+        rows: Vec<(Key, ElementId)>,
+        kept: Vec<(Key, ElementId)>,
+    ) {
+        let sorted = |rows: Vec<(Key, ElementId)>| {
+            let mut v: Vec<CarriedRow> = rows
+                .into_iter()
+                .map(|(key, element_id)| CarriedRow { key, element_id })
+                .collect();
+            v.sort_by_key(|r| r.key);
+            v.dedup_by_key(|r| r.key);
+            v
+        };
+        let carried = sorted(rows);
+        let mut kept = sorted(kept);
+        let named = |v: &[CarriedRow], k: Key| v.binary_search_by_key(&k, |c| c.key).is_ok();
+        // Every key an earlier entry names, collected once (#3391 review): a
+        // per-row scan of the log is quadratic in the number of migrations.
+        let earlier: std::collections::BTreeSet<Key> = self
+            .migrations
+            .iter()
+            .flat_map(|e| e.carried.iter().chain(e.kept.iter()).map(|r| r.key))
+            .collect();
+        kept.retain(|r| {
+            source_process_definition_key != 0
+                && !named(&carried, r.key)
+                && !earlier.contains(&r.key)
+        });
+        for entry in &mut self.migrations {
+            entry.carried.retain(|r| !named(&carried, r.key));
+            entry.kept.retain(|r| !named(&carried, r.key));
+        }
+        self.migrations
+            .retain(|e| !e.carried.is_empty() || !e.kept.is_empty());
+        self.migrations.push(InstanceMigrationRecord {
+            target_process_id: target_process_id.to_string(),
+            target_process_definition_key,
+            carried,
+            source_process_id: self.process_id.clone(),
+            source_process_definition_key,
+            kept,
+        });
+    }
+
+    /// Every row the migration log names, with the identity it takes
+    /// (#3391): built in one pass, oldest entry first so the latest entry
+    /// naming a key wins. Use this instead of repeated
+    /// [`Self::migrated_identity_of`] calls when resolving many rows.
+    pub fn migrated_identities(&self) -> BTreeMap<Key, MigratedIdentity<'_>> {
+        let mut out = BTreeMap::new();
+        for e in &self.migrations {
+            for c in &e.carried {
+                out.insert(
+                    c.key,
+                    MigratedIdentity {
+                        process_id: e.target_process_id.as_str(),
+                        definition_key: e.target_process_definition_key,
+                        element_id: c.element_id.as_str(),
+                        kept: false,
+                    },
+                );
+            }
+            for c in &e.kept {
+                out.insert(
+                    c.key,
+                    MigratedIdentity {
+                        process_id: e.source_process_id.as_str(),
+                        definition_key: e.source_process_definition_key,
+                        element_id: c.element_id.as_str(),
+                        kept: true,
+                    },
+                );
+            }
+        }
+        out
+    }
+
+    /// The identity a dependent row `key` takes per the migration log
+    /// (#3391): that of the latest migration that re-homed it, with the
+    /// element id that migration mapped it to; `None` when no logged
+    /// migration re-homed it (or the log is empty).
+    pub fn migrated_identity_of(&self, key: Key) -> Option<MigratedIdentity<'_>> {
+        fn find(v: &[CarriedRow], key: Key) -> Option<&CarriedRow> {
+            v.binary_search_by_key(&key, |c| c.key)
+                .ok()
+                .and_then(|i| v.get(i))
+        }
+        self.migrations.iter().rev().find_map(|e| {
+            find(&e.carried, key)
+                .map(|c| MigratedIdentity {
+                    process_id: e.target_process_id.as_str(),
+                    definition_key: e.target_process_definition_key,
+                    element_id: c.element_id.as_str(),
+                    kept: false,
+                })
+                .or_else(|| {
+                    find(&e.kept, key).map(|c| MigratedIdentity {
+                        process_id: e.source_process_id.as_str(),
+                        definition_key: e.source_process_definition_key,
+                        element_id: c.element_id.as_str(),
+                        kept: true,
+                    })
+                })
+        })
+    }
 }
 
 /// An instance's compensable subscriptions, in completion order (oldest
@@ -1558,6 +1782,15 @@ pub struct AdHocState {
     /// `ElementInstance#isCompletionConditionFulfilled`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub completion_condition_fulfilled: bool,
+    /// Execution-path seeds keyed by the tool's `#innerInstance` key (#2906):
+    /// the activate-element variables a tool was started with, before its own
+    /// input mappings. Reconstructed from `AdHocToolActivated::path_seed`; an
+    /// entry is dropped when its inner instance completes or terminates (#3082).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub path_seeds: BTreeMap<Key, BTreeMap<String, Value>>,
 }
 
 /// Why an incident was raised. Maps to a recovery story and to the REST
@@ -3200,6 +3433,18 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub staged_identity_ever_used: bool,
+    /// The model-shape capabilities (#2750) of every definition EVER
+    /// deployed here and every install record EVER staged here (whole, or as
+    /// a fragment's stamp). One-way and snapshot-persisted: it outlives the
+    /// staging buffer (a replacement unit clears it), compaction and
+    /// restart, and it is the O(1) cache the per-tick peer requirement
+    /// reads instead of rescanning every retained definition. Omitted when
+    /// empty.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+    )]
+    pub model_capabilities_ever_used: BTreeSet<String>,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never
@@ -3249,6 +3494,61 @@ pub struct State {
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_release_outbox:
         BTreeMap<Key, BTreeMap<u64, crate::engine::resource_deletion::ReleaseOutboxEntry>>,
+    /// #3209 (Zeebe `DRAINING`): deletions accepted on this partition while
+    /// instances of the process definition were still live here, by resource
+    /// key. The definition refuses new instances while it drains; the
+    /// partition's `ResourceDeleted` (emitted by
+    /// `Command::FinalizeResourceDeletion` once no local instance is live)
+    /// removes the entry. Per-partition, maintained by
+    /// `ResourceDeletionDraining`. Omitted when empty, so older snapshots
+    /// deserialize with none and unaffected snapshots keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub draining_resource_deletions:
+        BTreeMap<Key, crate::engine::resource_deletion::DrainingDeletion>,
+    /// One-way latch (#3209): this partition has applied a
+    /// `ResourceDeletionDraining` record. See
+    /// `Engine::resource_deletion_drain_ever_used`. Omitted while unlatched,
+    /// so older snapshots deserialize unlatched and unaffected snapshots
+    /// keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub resource_deletion_drain_used: bool,
+    /// #3273: the drain-stamped `deleteHistory` deletions whose history
+    /// cleanup the deployment partition deferred until every partition has
+    /// finalized the drain (`HistoryCleanupDeferral { pending: true }`), and
+    /// not yet completed (`pending: false`). Only ever populated on the
+    /// deployment partition. Omitted when empty, so older snapshots
+    /// deserialize with none and unaffected snapshots keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+    )]
+    pub deferred_history_cleanups: BTreeSet<Key>,
+    /// #3480: the `operationReference` of each pending deferred cleanup in
+    /// [`Self::deferred_history_cleanups`] whose deletion request carried
+    /// one, so the deferred history batch and its completion carry it.
+    /// Omitted when empty, so older snapshots deserialize with none and
+    /// unaffected snapshots keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub deferred_history_cleanup_references: BTreeMap<Key, i64>,
+    /// One-way latch (#3273): this partition has applied a
+    /// `HistoryCleanupDeferral` record. See
+    /// `Engine::resource_deletion_deferred_history_ever_used`. Omitted while
+    /// unlatched, so older snapshots deserialize unlatched and unaffected
+    /// snapshots keep their bytes.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub resource_deletion_deferred_history_used: bool,
     /// One-way latch (#2279): this partition has applied a
     /// `ResourceDeletionFenceChanged` record. See
     /// `Engine::resource_deletion_fence_ever_used`. `serde(default)` so older
@@ -3457,6 +3757,23 @@ pub struct State {
     /// [`State::rebuild_buffered_message_id_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub buffered_by_deadline: BTreeSet<(u64, Key)>,
+    /// Due index of armed timers (#3215): `(due_at, timer key)` for every
+    /// [`State::timers`] entry in [`TimerState::Created`], so the tick
+    /// precheck ([`State::has_due_timer`]) is `O(log n)` instead of a scan
+    /// of every timer ever created (fired/cancelled ones are retained).
+    /// Maintained by [`State::index_timer`] / [`State::deindex_timer`];
+    /// in-memory only: rebuilt by [`State::rebuild_armed_timer_index`].
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub armed_timers_by_due: BTreeSet<(u64, Key)>,
+    /// Element-instance index of every job, timer and message / signal /
+    /// conditional subscription record (#3349): `(element_instance_key,
+    /// record key)` pairs, so the per-completion boundary and event
+    /// sub-process disarm reads `O(log n + records on that element)` instead
+    /// of scanning every resource ever created. Maintained by the
+    /// `State::put_*` writers and [`State::forget_element_resources`];
+    /// in-memory only: rebuilt by [`State::rebuild_element_resource_index`].
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub element_resources: super::element_index::ElementResourceIndex,
     /// Next [`BufferedMessage::seq`] to assign (#1874): bumped by every
     /// applied `MessageBuffered`, never reused (an expired or removed message
     /// leaves its slot behind), so enqueue order is total and replayable.
@@ -3566,6 +3883,43 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub enforcement_policy_latched: bool,
+    /// Whether this partition has EVER applied or staged (whole or as a
+    /// fragment) a record carrying partition 0's identity revisions
+    /// (#2803). Never cleared, so the host re-derives the
+    /// `identity-revision-v1` peer requirement after a restart even when
+    /// the stamped entries were compacted into a snapshot. Read through
+    /// [`Self::identity_revision_required`]. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub identity_revision_latched: bool,
+    /// Whether this partition has EVER applied or staged a process definition
+    /// carrying an inline-FEEL script-task ad-hoc tool (#2906,
+    /// [`crate::Event::carries_adhoc_script_tools`]). Never cleared (sticky
+    /// across resource deletion, compaction and restart), so journal replay
+    /// restores it too. A snapshot of a latched state is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 10, which a pre-#2906 reader refuses
+    /// (`FormatMismatch`) instead of failing to decode the unknown tool kind;
+    /// the host also re-derives the `adhoc-script-tools-v1` peer requirement
+    /// from it after a restart. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub adhoc_script_tools_latched: bool,
+    /// Whether this partition has EVER applied or staged a process definition
+    /// holding an [`crate::model::ElementKind::ReceiveTask`] (#2751). Never
+    /// cleared (a deleted definition still sits in a retained snapshot or log
+    /// prefix), so the host re-derives the `receive-task-v1` peer requirement
+    /// from it after a restart or snapshot install. A pre-#2751 build refuses
+    /// such a snapshot on the unknown variant. Read through
+    /// [`Self::receive_task_required`]. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub receive_task_latched: bool,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a
@@ -3632,6 +3986,17 @@ pub struct State {
     /// [`State::rebuild_children_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub children_by_parent: BTreeMap<Key, std::collections::BTreeSet<Key>>,
+    /// Reverse index of agent-instance key → the process instance whose
+    /// [`ProcessInstance::agent_instances`] holds it (#3123). Lets
+    /// `PATCH /v2/agent-instances/{key}` resolve its agent instance in
+    /// `O(log n)` instead of scanning every resident instance. Derived from
+    /// `instances[*].agent_instances`, maintained by [`State::insert_instance`],
+    /// [`State::remove_instance`] and the agent-instance apply arms. Readers
+    /// validate a hit against `instances`, so the index is a fast path, never
+    /// a source of truth. In-memory only: rebuilt by
+    /// [`State::rebuild_children_index`] on snapshot restore.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub agent_instance_owners: BTreeMap<Key, Key>,
     /// Per-process-definition **in-flight instance count** (created but not yet
     /// terminal), keyed by BPMN process id. Maintained by [`apply_event`] at
     /// `ProcessInstanceCreated` (+1) and the terminal transitions
@@ -4492,6 +4857,55 @@ impl State {
             .any(|t| t.due_at.is_some_and(|d| d <= now))
     }
 
+    /// Whether any armed (`Created`) timer is due at `now` — the same filter
+    /// `TriggerTimers` fires on — read from [`State::armed_timers_by_due`]
+    /// in `O(log n)` (#3215).
+    pub fn has_due_timer(&self, now: u64) -> bool {
+        self.armed_timers_by_due
+            .first()
+            .is_some_and(|&(due_at, _)| due_at <= now)
+    }
+
+    /// Adds `timer` to the armed-timer due index when it is armed. Callers
+    /// overwriting an existing key deindex the old value first.
+    pub fn index_timer(&mut self, timer: &Timer) {
+        if timer.state == TimerState::Created {
+            self.armed_timers_by_due.insert((timer.due_at, timer.key));
+        }
+    }
+
+    /// Removes `timer` from the armed-timer due index (it was removed from
+    /// [`State::timers`] or left `Created`).
+    pub fn deindex_timer(&mut self, timer: &Timer) {
+        self.armed_timers_by_due.remove(&(timer.due_at, timer.key));
+    }
+
+    /// The armed-timer due index derived from [`State::timers`]: the single
+    /// derivation shared by the rebuild and the drift assertion.
+    fn derive_armed_timer_index(&self) -> BTreeSet<(u64, Key)> {
+        self.timers
+            .values()
+            .filter(|t| t.state == TimerState::Created)
+            .map(|t| (t.due_at, t.key))
+            .collect()
+    }
+
+    /// Re-derives the serde-skipped armed-timer due index (#3215).
+    pub fn rebuild_armed_timer_index(&mut self) {
+        self.armed_timers_by_due = self.derive_armed_timer_index();
+    }
+
+    /// Test-build drift assertion (#3215): the armed-timer due index equals
+    /// its derivation from [`State::timers`].
+    #[cfg(test)]
+    pub(crate) fn assert_armed_timer_index_consistent(&self) {
+        assert_eq!(
+            self.armed_timers_by_due,
+            self.derive_armed_timer_index(),
+            "armed-timer due index (#3215) drifted from the timers"
+        );
+    }
+
     /// Whether any deferred message start (#2137) has passed its TTL at
     /// `now` — the same `deadline <= now` boundary the `TriggerTimers` sweep
     /// expires on. Hosts that gate `TriggerTimers` on due work must include
@@ -4729,6 +5143,19 @@ impl State {
                 .or_default()
                 .insert(key);
         }
+        // Drop the overwritten instance's owner entries first: a replacement
+        // with fewer agents (e.g. a snapshot restore) must not leave stale
+        // owners that a later `remove_instance` can no longer see (#3123).
+        if let Some(previous) = self.instances.get(&key) {
+            for agent_instance_key in previous.agent_instances.keys() {
+                if self.agent_instance_owners.get(agent_instance_key) == Some(&key) {
+                    self.agent_instance_owners.remove(agent_instance_key);
+                }
+            }
+        }
+        for agent_instance_key in instance.agent_instances.keys() {
+            self.agent_instance_owners.insert(*agent_instance_key, key);
+        }
         if let Some(previous) = self.instances.insert(key, instance) {
             // An overwrite that re-parented the instance (never expected, but
             // keep the index exact rather than leak the old link).
@@ -4762,6 +5189,11 @@ impl State {
                 for job_key in job_keys {
                     if let Some(job) = self.jobs.remove(&job_key) {
                         self.deindex_job(&job.job_type, job_key, job.priority);
+                        self.element_resources.jobs.remove(&(
+                            job.element_instance_key,
+                            job.instance_key,
+                            job_key,
+                        ));
                     }
                 }
             }
@@ -4770,14 +5202,45 @@ impl State {
             .retain(|_, t| !victims.contains(&t.instance_key));
         self.incidents
             .retain(|_, i| !victims.contains(&i.instance_key));
-        self.timers
-            .retain(|_, t| !victims.contains(&t.instance_key));
-        self.message_subscriptions
-            .retain(|_, s| !victims.contains(&s.instance_key));
-        self.signal_subscriptions
-            .retain(|_, s| !victims.contains(&s.instance_key));
-        self.conditional_subscriptions
-            .retain(|_, s| !victims.contains(&s.instance_key));
+        let ix = &mut self.element_resources;
+        self.timers.retain(|_, t| {
+            let keep = !victims.contains(&t.instance_key);
+            if !keep {
+                ix.timers
+                    .remove(&(t.element_instance_key, t.instance_key, t.key));
+            }
+            keep
+        });
+        let timers = &self.timers;
+        self.armed_timers_by_due
+            .retain(|(_, key)| timers.contains_key(key));
+        self.message_subscriptions.retain(|_, s| {
+            let keep = !victims.contains(&s.instance_key);
+            if !keep {
+                ix.message_subscriptions
+                    .remove(&(s.element_instance_key, s.instance_key, s.key));
+            }
+            keep
+        });
+        self.signal_subscriptions.retain(|_, s| {
+            let keep = !victims.contains(&s.instance_key);
+            if !keep {
+                ix.signal_subscriptions
+                    .remove(&(s.element_instance_key, s.instance_key, s.key));
+            }
+            keep
+        });
+        self.conditional_subscriptions.retain(|_, s| {
+            let keep = !victims.contains(&s.instance_key);
+            if !keep {
+                ix.conditional_subscriptions.remove(&(
+                    s.element_instance_key,
+                    s.instance_key,
+                    s.key,
+                ));
+            }
+            keep
+        });
     }
 
     /// `root` plus every call-activity descendant reachable through
@@ -4803,6 +5266,11 @@ impl State {
     /// removed, so an entry empties (and is dropped) with its last child.
     pub fn remove_instance(&mut self, key: Key) -> Option<ProcessInstance> {
         let instance = self.instances.remove(&key)?;
+        for agent_instance_key in instance.agent_instances.keys() {
+            if self.agent_instance_owners.get(agent_instance_key) == Some(&key) {
+                self.agent_instance_owners.remove(agent_instance_key);
+            }
+        }
         if let Some(parent) = instance.parent_process_instance_key {
             self.unlink_child(parent, key);
         }
@@ -4912,8 +5380,17 @@ impl State {
 
     /// Re-derives [`State::children_by_parent`] from `instances` in one pass.
     /// The index is serde-skipped, so a restored snapshot carries it empty.
+    /// Also re-derives [`State::agent_instance_owners`] (#3123), the other
+    /// serde-skipped index over `instances`.
     pub fn rebuild_children_index(&mut self) {
         self.children_by_parent.clear();
+        self.agent_instance_owners.clear();
+        for instance in self.instances.values() {
+            for agent_instance_key in instance.agent_instances.keys() {
+                self.agent_instance_owners
+                    .insert(*agent_instance_key, instance.key);
+            }
+        }
         for instance in self.instances.values() {
             if let Some(parent) = instance.parent_process_instance_key {
                 self.children_by_parent
@@ -5150,6 +5627,19 @@ impl State {
     /// instance was created on, even after a newer version is redeployed (Zeebe
     /// parity). Falls back to the latest-by-id index for instances (or snapshots)
     /// created before version pinning, whose `process_definition_key` is `0`.
+    /// The source definition key a migration logs for `instance` (#3391):
+    /// the pinned key whenever it is nonzero — even when that definition was
+    /// deleted, so a later version is never logged as the source — and the
+    /// latest deployment by process id only for a legacy unpinned instance.
+    pub fn migration_source_key(&self, instance: &ProcessInstance) -> Key {
+        if instance.process_definition_key != 0 {
+            return instance.process_definition_key;
+        }
+        self.processes
+            .get(&instance.process_id)
+            .map_or(0, |d| d.key)
+    }
+
     pub fn definition_for(&self, instance: &ProcessInstance) -> Option<&DeployedProcess> {
         if instance.process_definition_key != 0 {
             if let Some(deployed) = self.process_versions.get(&instance.process_definition_key) {
@@ -5239,6 +5729,29 @@ impl State {
         }
     }
 
+    /// Whether a new instance of the definition `key` is refused here because
+    /// a deletion fence is held on it (#2279) or its deletion is draining
+    /// (#3209). The single gather for the `creation_fenced` kernel.
+    pub fn creation_blocked_by_deletion(&self, key: &Key) -> bool {
+        crate::engine::resource_deletion::creation_fenced(
+            self.deletion_fenced_resources.contains(key),
+            self.draining_resource_deletions.contains_key(key),
+        )
+    }
+
+    /// The kind of the deletion this partition has decided or applied for
+    /// `key` (#3209): its tombstone, else its draining record. `None` when
+    /// no deletion of `key` was decided here.
+    pub fn decided_deletion_kind(
+        &self,
+        key: &Key,
+    ) -> Option<crate::engine::resource_deletion::DeletedResourceKind> {
+        match self.deleted_resources.get(key) {
+            Some(kind) => Some(*kind),
+            None => self.draining_resource_deletions.get(key).map(|d| d.kind),
+        }
+    }
+
     /// The attempt of the deletion fence held on `key` (#2447): `None` when
     /// no fence is held, `Some(0)` for a legacy, attempt-less fence.
     pub fn deletion_fence_held_attempt(&self, key: Key) -> Option<u64> {
@@ -5286,6 +5799,52 @@ impl State {
                             && process_id == Some(i.process_id.as_str())))
             })
             .count()
+    }
+
+    /// The single deferred-history-cleanup decision for `resource_key` at
+    /// this log position (#3273): gathers the deferral, the tombstone and
+    /// whether a deletion copy (another partition's finalize) is still owed
+    /// in the release outbox, and asks the pure kernel.
+    pub fn deferred_history_cleanup_step(
+        &self,
+        resource_key: Key,
+    ) -> crate::engine::resource_deletion::DeferredCleanupStep {
+        let copy_owed = self
+            .deletion_release_outbox
+            .get(&resource_key)
+            .is_some_and(|targets| targets.values().any(|e| e.tombstone));
+        crate::engine::resource_deletion::deferred_cleanup_step(
+            self.deferred_history_cleanups.contains(&resource_key),
+            self.deleted_resources.contains_key(&resource_key),
+            copy_owed,
+        )
+    }
+
+    /// The deferred history cleanups whose drain has finalized on every
+    /// partition (#3273): the host schedules each one's history batch, then
+    /// completes it with `Command::CompleteDeferredHistoryCleanup`.
+    pub fn deferred_history_cleanups_ready(&self) -> Vec<Key> {
+        self.deferred_history_cleanups
+            .iter()
+            .copied()
+            .filter(|k| {
+                self.deferred_history_cleanup_step(*k)
+                    == crate::engine::resource_deletion::DeferredCleanupStep::Complete
+            })
+            .collect()
+    }
+
+    /// Whether the history cleanup of `resource_key` is deferred (#3273).
+    pub fn has_deferred_history_cleanup(&self, resource_key: Key) -> bool {
+        self.deferred_history_cleanups.contains(&resource_key)
+    }
+
+    /// The `operationReference` of the deletion request that deferred the
+    /// history cleanup of `resource_key` (#3480), if it carried one.
+    pub fn deferred_history_cleanup_reference(&self, resource_key: Key) -> Option<i64> {
+        self.deferred_history_cleanup_references
+            .get(&resource_key)
+            .copied()
     }
 
     /// Whether the deletion of `resource_key` recorded a durable
@@ -5615,20 +6174,24 @@ pub fn restore_instance_snapshot(state: &mut State, snapshot: InstanceSnapshot) 
             .entry(key)
             .or_default()
             .insert(job_key);
-        state.jobs.insert(job_key, job);
+        state.put_job(job);
         resync_job_index(state, job_key);
     }
     for timer in timers {
-        state.timers.insert(timer.key, timer);
+        if let Some(old) = state.timers.get(&timer.key).cloned() {
+            state.deindex_timer(&old);
+        }
+        state.index_timer(&timer);
+        state.put_timer(timer);
     }
     for sub in message_subscriptions {
-        state.message_subscriptions.insert(sub.key, sub);
+        state.put_message_subscription(sub);
     }
     for sub in signal_subscriptions {
-        state.signal_subscriptions.insert(sub.key, sub);
+        state.put_signal_subscription(sub);
     }
     for sub in conditional_subscriptions {
-        state.conditional_subscriptions.insert(sub.key, sub);
+        state.put_conditional_subscription(sub);
     }
     for task in user_tasks {
         state.user_tasks.insert(task.key, task);

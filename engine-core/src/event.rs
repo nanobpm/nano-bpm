@@ -552,6 +552,18 @@ pub enum Event {
         target: u64,
         through: u64,
         tombstone: bool,
+        /// #3209: the deciding deletion was drain-stamped. Applying a
+        /// stamped entry latches `resource_deletion_drain_used`, so the
+        /// `resource-deletion-drain-v1` peer requirement is re-derived after
+        /// a restart even when partition 0 itself deleted immediately (no
+        /// `ResourceDeletionDraining` here) and the owed copy must still
+        /// drain the target's live instances. Additive: `serde(default)`,
+        /// omitted when `false` so older records keep their bytes.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
     },
 
     /// #2447: `target` acknowledged the release (or deletion copy) the
@@ -567,6 +579,52 @@ pub enum Event {
         tombstone: bool,
     },
 
+    /// #3209 (Camunda 8.10 parity, Zeebe `DRAINING`): the deletion of the
+    /// process definition `resource_key` was accepted on `partition` while
+    /// instances of it are still live there. The definition refuses new
+    /// instances on that partition from this log position, its live instances
+    /// run to their end, and `Command::FinalizeResourceDeletion` emits the
+    /// partition's `ResourceDeleted` (with this `kind` and `delete_history`)
+    /// once the last of them has ended. Per-partition, routed by the explicit
+    /// `partition`. Additive, replay-safe new variant.
+    ResourceDeletionDraining {
+        partition: u64,
+        resource_key: Key,
+        kind: crate::engine::resource_deletion::DeletedResourceKind,
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        delete_history: bool,
+    },
+
+    /// #3273: the deployment partition (`partition`) deferred, or (with
+    /// `pending: false`) completed, the `deleteHistory` cleanup of the
+    /// drain-stamped deletion of process definition `resource_key`. Emitted
+    /// `pending: true` by the deciding `DeleteResource` (see
+    /// `resource_deletion::defers_history_cleanup`), so the deferral is
+    /// durable with the decision; emitted `pending: false` by
+    /// `Command::CompleteDeferredHistoryCleanup` once every partition has
+    /// finalized the drain and the host has scheduled the history batch.
+    /// Additive, replay-safe new variant, gated on
+    /// `resource-deletion-deferred-history-v1`.
+    HistoryCleanupDeferral {
+        partition: u64,
+        resource_key: Key,
+        pending: bool,
+        /// #3480: the `operationReference` of the deletion request that
+        /// deferred the cleanup, persisted with the deferral (`pending:
+        /// true`) so the deferred history batch and its completion carry it
+        /// across a restart or leader change (spec/keys.yaml). `None` on
+        /// completion records and on requests without a reference. Additive:
+        /// absent (and omitted when `None`) in older records.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        operation_reference: Option<i64>,
+    },
+
     /// An identity state change (ADR 0071, #2701), written on partition 0
     /// by [`crate::Command::Identity`] and installed on every other partition
     /// through [`crate::Command::InstallDeployment`]. Keyed by the entity key
@@ -574,6 +632,13 @@ pub enum Event {
     /// belongs to partition 0. Additive, replay-safe new variant.
     IdentityChanged {
         record: crate::identity::IdentityRecord,
+        /// Partition 0's monotonic identity revision of this change (#2803),
+        /// so a partition skips a delayed copy older than what it holds.
+        /// 0 = unstamped (written before #2803, or a whole-state seed, whose
+        /// revision rides inside the synced state); omitted when 0, so
+        /// older records keep their encoding. Additive.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        revision: u64,
     },
 
     /// A cluster variable was created (#1657; Zeebe `ClusterVariableIntent.CREATED`)
@@ -881,6 +946,15 @@ pub enum Event {
         instance_key: Key,
         from: ElementId,
         to: ElementId,
+        /// The taken flow's BPMN `sequenceFlow` id (#3241), so flows sharing
+        /// endpoints stay distinct and the id is the one in force when the
+        /// flow was taken. Additive: `None` in a journal written before the
+        /// field, or for a flow defined without an id.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        flow_id: Option<ElementId>,
     },
 
     /// A parallel- or inclusive-gateway join was opened on the first arriving
@@ -1333,11 +1407,22 @@ pub enum Event {
     UserTaskCompleted {
         user_task_key: Key,
         instance_key: Key,
+        /// The logical instant of the completion (the completing command's
+        /// `now`, #3026), so every projection of the same log derives the same
+        /// `completionDate` instead of stamping its own wall clock. `0` for
+        /// events serialized before this field existed (unknown).
+        #[cfg_attr(feature = "serde", serde(default))]
+        completed_at: u64,
     },
     /// A user task was cancelled because its activity/instance was terminated.
     UserTaskCanceled {
         user_task_key: Key,
         instance_key: Key,
+        /// The logical instant of the cancellation (the canceling command's
+        /// `now`, #3026); see `Event::UserTaskCompleted::completed_at`. `0` for
+        /// events serialized before this field existed (unknown).
+        #[cfg_attr(feature = "serde", serde(default))]
+        canceled_at: u64,
     },
 
     /// A task-listener job was created for one listener in a user task's
@@ -1556,6 +1641,24 @@ pub enum Event {
             serde(default, skip_serializing_if = "std::ops::Not::not")
         )]
         identity: bool,
+        /// The model-shape capabilities (#2750) of the record `bytes` is a
+        /// slice of, copied from
+        /// [`crate::InstallFragment::model_capabilities`]. Additive: older
+        /// records decode as empty.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Vec::is_empty")
+        )]
+        model_capabilities: Vec<String>,
+        /// Whether `bytes` is a slice of a record carrying identity
+        /// revisions (#2803), copied from
+        /// [`crate::InstallFragment::revision`]. Additive: older records
+        /// decode as `false`.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        revision: bool,
     },
 
     /// The deployment partition recorded that this cluster crossed the
@@ -2482,6 +2585,17 @@ pub enum Event {
         container_key: Key,
         child_key: Key,
         local_variables: BTreeMap<String, Value>,
+        /// The tool's execution-path seed (#2906): the activate-element
+        /// variables BEFORE the tool's own input mappings run. Zeebe holds
+        /// these on the tool's `#innerInstance`, which a chained follow-up
+        /// shares, so they (not the tool's task-local inputs/results) are what
+        /// an inner-flow hand-off carries. Empty below the
+        /// `adhoc-script-tools-v1` gate and in records written before #2906.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        )]
+        path_seed: BTreeMap<String, Value>,
     },
     /// An ad-hoc tool child completed: its `output` (the container's evaluated
     /// `output_element`, if any) is appended to the container's accumulated
@@ -2984,6 +3098,22 @@ pub enum Event {
 }
 
 impl Event {
+    /// Whether this event carries partition 0's identity revisions (#2803),
+    /// directly or nested in a staged install: see
+    /// [`crate::Command::carries_identity_revision`].
+    pub fn carries_identity_revision(&self) -> bool {
+        match self {
+            Event::IdentityChanged { record, revision } => {
+                *revision != 0 || record.carries_identity_revision()
+            }
+            Event::DeploymentInstallStaged { records, .. } => {
+                records.iter().any(Event::carries_identity_revision)
+            }
+            Event::DeploymentInstallFragmentStaged { revision, .. } => *revision,
+            _ => false,
+        }
+    }
+
     /// Whether this record carries the replicated authorization enforcement
     /// policy (#2827): an `IdentityChanged` whose record carries it, or a
     /// staged install batch holding such a record (at any nesting). The
@@ -2992,9 +3122,43 @@ impl Event {
     /// the install chunk sizing.
     pub fn carries_enforcement_policy(&self) -> bool {
         match self {
-            Event::IdentityChanged { record } => record.carries_enforcement_policy(),
+            Event::IdentityChanged { record, .. } => record.carries_enforcement_policy(),
             Event::DeploymentInstallStaged { records, .. } => {
                 records.iter().any(Event::carries_enforcement_policy)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this record carries a process definition with an inline-FEEL
+    /// script-task ad-hoc tool (#2906): a `ProcessDeployed` whose definition
+    /// has one, or a staged install batch holding such a record (at any
+    /// nesting). The single record-level derivation behind
+    /// [`crate::Command::carries_adhoc_script_tools`] and the state latch.
+    pub fn carries_adhoc_script_tools(&self) -> bool {
+        match self {
+            Event::ProcessDeployed { process, .. } => process.has_adhoc_script_tools(),
+            Event::DeploymentInstallStaged { records, .. } => {
+                records.iter().any(Event::carries_adhoc_script_tools)
+            }
+            // Seeded execution state (a marked activation's path seed) is
+            // only readable by a script-tools-aware build, whatever the tool
+            // kind, so it latches the fence too (#2911 review).
+            Event::AdHocToolActivated { path_seed, .. } => !path_seed.is_empty(),
+            _ => false,
+        }
+    }
+
+    /// Whether this record carries a process definition holding an
+    /// [`crate::model::ElementKind::ReceiveTask`] (#2751): a `ProcessDeployed`
+    /// whose definition has one, or a staged install batch holding such a
+    /// record (at any nesting). The single record-level derivation behind
+    /// [`crate::Command::carries_receive_task`] and the receive-task latch.
+    pub fn carries_receive_task(&self) -> bool {
+        match self {
+            Event::ProcessDeployed { process, .. } => process.carries_receive_task(),
+            Event::DeploymentInstallStaged { records, .. } => {
+                records.iter().any(Event::carries_receive_task)
             }
             _ => false,
         }
@@ -3010,7 +3174,7 @@ impl Event {
             Event::ProcessDeployed { process, .. } => process.xml.len() as u64,
             Event::FormDeployed { schema, .. } => schema.len() as u64,
             Event::GenericResourceDeployed { content, .. } => content.len() as u64,
-            Event::IdentityChanged { record } => record.approx_bytes(),
+            Event::IdentityChanged { record, .. } => record.approx_bytes(),
             _ => 64,
         }
     }
@@ -3033,8 +3197,9 @@ impl Event {
     pub fn redacted_for_export(&self) -> std::borrow::Cow<'_, Event> {
         use std::borrow::Cow;
         match self {
-            Event::IdentityChanged { record } => Cow::Owned(Event::IdentityChanged {
+            Event::IdentityChanged { record, revision } => Cow::Owned(Event::IdentityChanged {
                 record: record.redacted(),
+                revision: *revision,
             }),
             Event::DeploymentInstallStaged {
                 records,
@@ -3063,11 +3228,15 @@ impl Event {
                 seq,
                 bytes,
                 identity,
+                model_capabilities,
+                revision,
             } if !bytes.is_empty() => Cow::Owned(Event::DeploymentInstallFragmentStaged {
                 unit: *unit,
                 seq: *seq,
                 bytes: String::new(),
                 identity: *identity,
+                model_capabilities: model_capabilities.clone(),
+                revision: *revision,
             }),
             _ => Cow::Borrowed(self),
         }
@@ -3274,6 +3443,8 @@ impl Event {
             | Event::ResourceDeletionFenceReleasedThrough { .. }
             | Event::ResourceDeletionReleaseQueued { .. }
             | Event::ResourceDeletionReleaseAcked { .. }
+            | Event::ResourceDeletionDraining { .. }
+            | Event::HistoryCleanupDeferral { .. }
             | Event::MessageStartLockAcquired { .. }
             | Event::MessageStartDeferred { .. }
             | Event::MessageStartDeferredRemoved { .. }
@@ -3501,7 +3672,9 @@ impl Event {
             | Event::ResourceDeletionFenceChanged { partition, .. }
             | Event::ResourceDeletionFenceReleasedThrough { partition, .. }
             | Event::ResourceDeletionReleaseQueued { partition, .. }
-            | Event::ResourceDeletionReleaseAcked { partition, .. } => *partition,
+            | Event::ResourceDeletionReleaseAcked { partition, .. }
+            | Event::ResourceDeletionDraining { partition, .. }
+            | Event::HistoryCleanupDeferral { partition, .. } => *partition,
             // The acknowledgement is recorded on the SENDER, which minted the
             // delivery key; `partition` names the target (r4786571419).
             Event::StartInstanceDispatchAcknowledged { delivery_key, .. } => {
@@ -3613,7 +3786,7 @@ impl Event {
                 process_definition_key,
                 ..
             } => m = m.max(*process_definition_key),
-            Event::IdentityChanged { record } => m = m.max(record.key()),
+            Event::IdentityChanged { record, .. } => m = m.max(record.key()),
             // Staged install records (#2387) carry the keys of the records
             // they stage, exactly as the published records will.
             Event::DeploymentInstallStaged { records, .. } => {

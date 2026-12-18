@@ -1,6 +1,6 @@
 # FORKED FROM camunda/sdk-infra — .github/workflows/sdk-security-gate.yml
-#   upstream: https://github.com/camunda/sdk-infra/blob/1a4d2e5be00d9abddff565b73c64ce954b60e246/.github/workflows/sdk-security-gate.yml
-#   commit:   1a4d2e5be00d9abddff565b73c64ce954b60e246
+#   upstream: https://github.com/camunda/sdk-infra/blob/be7dff4a340a41241f960f028d469fa03b21c358/.github/workflows/sdk-security-gate.yml
+#   commit:   be7dff4a340a41241f960f028d469fa03b21c358
 # The pinned commit is recorded once, in scripts/security-gate-upstream.json
 # (scripts/security-gate-upstream.test.mjs pins these headers to it), and
 # security-gate-upstream-drift.yml reports upstream changes weekly. Why a fork
@@ -153,6 +153,15 @@ on:
         required: false
         default: ''
         type: string
+    outputs:
+      superseded:
+        description: >-
+          'true' when a newer push to the same branch supersedes this run: the
+          ref has moved on to a descendant, whose release run gates and publishes
+          it. The gate passes (unless another alert type blocks); a publish job
+          that would not skip a commit behind its branch on its own should skip
+          when this is 'true'.
+        value: ${{ jobs.gate.outputs.superseded }}
     secrets:
       RELEASE_APP_PRIVATE_KEY:
         description: Private key of the nanobpm-release App (its id is vars.RELEASE_APP_ID).
@@ -378,6 +387,8 @@ jobs:
     permissions:
       contents: read
       security-events: read
+    outputs:
+      superseded: ${{ steps.evaluate.outputs.superseded }}
     env:
       REF: ${{ inputs.ref || github.ref }}
       SHA: ${{ inputs.sha || github.sha }}
@@ -405,6 +416,7 @@ jobs:
         run: node scripts/security-gate.mjs code-scanning
 
       - name: Evaluate
+        id: evaluate
         env:
           MODE: ${{ inputs.mode }}
           THRESHOLD: ${{ inputs.severity-threshold }}

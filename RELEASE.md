@@ -307,6 +307,17 @@ Typical durations:
 - engine-wasm: 5–10 min.
 - Gateway + ProcessOS: 15–40 min (matrix cross-compilation).
 
+### 3a. Pull-request dry runs of the gateway build (#2451, #2974)
+
+`publish-c8ctl-binaries.yml` also runs, without publishing, on pull requests that touch `server/Cargo.lock`, `server/crates/nano-tls/**`, `rust-toolchain.toml` or the workflow itself. On a PR:
+
+- The Linux and Windows cross-build legs always run.
+- The darwin targets run only when `scripts/darwin-dry-run-gate.mjs` says the change can break a darwin build: the workflow file, `rust-toolchain.toml`, `server/crates/nano-tls/**`, or a lockfile diff that adds or changes a native crate (a `*-sys` crate, `cc`/`cmake`/`bindgen`, or a crate that depends on them, such as `aws-lc-sys` or `ring`). They then build in one `macos-15` job, with `--release`, because LTO-stage link failures only show in a release build.
+- A new push stops the previous run's darwin build: `scripts/run-unless-superseded.sh` exits 0 when the PR head moves, so no CANCELLED check blocks the merge.
+- Skipped darwin work reports as skipped. None of these jobs is a required check.
+
+Tag pushes and `workflow_dispatch` always build the full release matrix.
+
 ### 4. Verify
 
 - **Gateway binaries**: the workflow uploads them, with `SHA256SUMS`, to the immutable `nanobpmn-<tag>` release of `jwulf/c8ctl-plugin-nano` (#2288; earlier versions used a rolling `binaries` release). It then merges a `fix(binary): bundle nanobpmn <version>` PR that bumps `nanobpmn-binary.json`, and that PR triggers the plugin's semantic-release to publish its own version (for example v0.0.24 shipped as plugin **v1.69.4**). Check: `gh api repos/jwulf/c8ctl-plugin-nano/contents/nanobpmn-binary.json -q .content | base64 -d`. These binaries are not mirrored to S3.

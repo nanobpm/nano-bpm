@@ -78,6 +78,7 @@ mod event;
 pub mod identity;
 mod json;
 mod model;
+pub mod model_capability;
 mod problem;
 mod read_query;
 mod state;
@@ -126,9 +127,11 @@ pub use command::{OrphanIncidentStamp, OrphanKind};
 pub use engine::resource_deletion::{fence_frame_command, DeletedResourceKind, ReleaseOutboxEntry};
 #[cfg(feature = "serde")]
 pub use engine::EngineSnapshot;
+pub use engine::STRANDED_AUDIT_BUDGET;
 pub use engine::{
-    snapshot_format_version, PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
-    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
+    snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+    PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 mod lease;
@@ -143,8 +146,10 @@ pub use engine::{
     EngineError, BUSINESS_ID_MAX_CHARS,
 };
 pub use engine::{
-    limit_error_message, BudgetScope, MAX_ACTIVATIONS_PER_COMMAND, MAX_ERROR_MESSAGE_LEN,
+    limit_error_message, BudgetScope, ENTRY_OUTPUT_AMPLIFICATION, LEGACY_FANOUT_BYTE_BUDGET,
+    MAX_ACTIVATIONS_PER_COMMAND, MAX_ERROR_MESSAGE_LEN, MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
     MAX_FANOUT_PER_COMMAND, MAX_JOB_TYPE_LENGTH, MAX_MULTI_INSTANCE_CARDINALITY,
+    UNBOUNDED_FANOUT_BYTE_BUDGET,
 };
 pub use engine::{BreakCondition, DebugSession};
 pub use engine::{ColdTopology, NoColdTopology};
@@ -176,13 +181,13 @@ pub use problem::{EngineProblem, ProblemKind};
 pub use read_query::ReadQuery;
 pub use state::{
     compose_key, local_of, partition_of, restore_instance_snapshot, stable_hash,
-    subscription_partition, AwaitingAck, BufferedMessage, ConditionalSubscription, DeployedProcess,
-    DeployedResource, FanoutContinuation, Incident, IncidentKind, IncidentState, InstanceSnapshot,
-    IoMappingRedrive, Job, JobKind, JobSettlement, JobSettlementOutcome, JobState, JobTerminalEnd,
-    JoinKey, Key, MessageStartSubscription, MessageSubscription, MessageSubscriptionKind,
-    MessageSubscriptionState, ProcessInstance, ProcessInstanceState, SecretProvenance,
-    SignalSubscription, StartTimer, State, Timer, TimerKind, TimerState, UserTask, UserTaskState,
-    VariablesLostTombstone, DEFAULT_JOB_PRIORITY, DEFAULT_JOB_RETRIES, LOCAL_BITS, LOCAL_MASK,
-    MAX_PARTITION_ID, PARTITION_BITS, ROUTED_DELIVERY_LEDGER_CAP, SETTLED_JOB_LEDGER_CAP,
-    SETTLED_TOKENS_PER_JOB_CAP,
+    subscription_partition, AwaitingAck, BufferedMessage, CarriedRow, ConditionalSubscription,
+    DeployedProcess, DeployedResource, FanoutContinuation, Incident, IncidentKind, IncidentState,
+    InstanceMigrationRecord, InstanceSnapshot, IoMappingRedrive, Job, JobKind, JobSettlement,
+    JobSettlementOutcome, JobState, JobTerminalEnd, JoinKey, Key, MessageStartSubscription,
+    MessageSubscription, MessageSubscriptionKind, MessageSubscriptionState, MigratedIdentity,
+    ProcessInstance, ProcessInstanceState, SecretProvenance, SignalSubscription, StartTimer, State,
+    Timer, TimerKind, TimerState, UserTask, UserTaskState, VariablesLostTombstone,
+    DEFAULT_JOB_PRIORITY, DEFAULT_JOB_RETRIES, LOCAL_BITS, LOCAL_MASK, MAX_PARTITION_ID,
+    PARTITION_BITS, ROUTED_DELIVERY_LEDGER_CAP, SETTLED_JOB_LEDGER_CAP, SETTLED_TOKENS_PER_JOB_CAP,
 };

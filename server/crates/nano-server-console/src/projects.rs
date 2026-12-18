@@ -266,7 +266,8 @@ const STATUS_PREFIX: &str = "@@NBPM_STATUS@@";
 const LISTENING_PREFIX: &str = "@@NBPM_LISTENING@@";
 const LOG_RING_CAP: usize = 1000;
 
-/// Upper bound on how long [`ProjectSupervisor::stop_all`] waits for every
+/// Upper bound on how long [`ProjectSupervisor::stop_all`] (and, per
+/// project, [`ProjectSupervisor::stop`]) waits for every
 /// supervised child process group to be reaped on shutdown. Kept comfortably
 /// under c8ctl's 8s SIGTERM→SIGKILL grace window so the reap (plus the HTTP
 /// graceful shutdown) completes before c8ctl escalates to SIGKILL.
@@ -284,6 +285,70 @@ const STOP_ALL_TIMEOUT_MS: u64 = 250;
 /// Total budget for draining every project's on-disk app log in `stop_all`.
 /// With `STOP_ALL_TIMEOUT_MS` it stays under c8ctl's 8s SIGKILL grace.
 const APP_LOG_FLUSH_TIMEOUT_MS: u64 = 1_000;
+
+/// Waits until `inner` reaches a terminal phase, polling until `deadline`
+/// (the run task owns the `Child`, so we poll rather than join). On timeout
+/// the run task is stuck or was dropped without reaping, so hard-kill the
+/// child's process group via the stored leader pid. With `forge_on_timeout`
+/// (shutdown) mark the project `Stopped` ourselves; without it, wait a short
+/// grace for the run task to reap and leave the phase live otherwise.
+/// Returns whether the project ended terminal. Shared
+/// by [`ProjectSupervisor::stop`] and [`ProjectSupervisor::stop_all`] (#3092).
+async fn await_terminal_or_hard_kill(
+    name: &str,
+    inner: &ProjectInner,
+    deadline: std::time::Instant,
+    caller: &'static str,
+    forge_on_timeout: bool,
+) -> bool {
+    loop {
+        if inner.phase.lock().await.is_terminal() {
+            return true;
+        }
+        if std::time::Instant::now() >= deadline {
+            let pid = inner.pid.load(Ordering::Relaxed);
+            tracing::warn!(
+                project = %name,
+                pid,
+                caller,
+                "reap timed out before terminal phase; hard-killing process group"
+            );
+            // On Windows `kill_group_by_pid` blocks waiting for `taskkill`,
+            // so run it on a blocking thread (a no-op cost on Unix).
+            tokio::task::spawn_blocking(move || kill_group_by_pid(pid))
+                .await
+                .ok();
+            if !forge_on_timeout {
+                // Fail closed (#3092): the run task may still be mid-startup
+                // (pid 0, e.g. npm install / auto-deploy) or the kill may have
+                // failed, so we cannot prove the child is gone. Give the run
+                // task a short grace to reap after the kill, and otherwise
+                // leave the phase live (the project stays busy) and report
+                // failure instead of forging `Stopped`.
+                let grace = std::time::Instant::now()
+                    + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
+                while std::time::Instant::now() < grace {
+                    if inner.phase.lock().await.is_terminal() {
+                        return true;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+                return inner.phase.lock().await.is_terminal();
+            }
+            // The reap task never ran, so nothing else will clear the pid or
+            // advance the phase: do it here so introspection doesn't report a
+            // process we just killed as `Running`.
+            inner.pid.store(0, Ordering::Relaxed);
+            inner.detected_port.store(0, Ordering::Relaxed);
+            *inner.last_error.lock().await = Some(format!(
+                "{caller}: reap timed out; process group hard-killed"
+            ));
+            *inner.phase.lock().await = Phase::Stopped;
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+}
 
 /// The config file name at the root of every project.
 pub const CONFIG_FILE: &str = "nanobpm.project.json";
@@ -1053,6 +1118,298 @@ pub fn safe_project_path(name: &str, rel: &str) -> Option<PathBuf> {
         return None;
     }
     Some(out)
+}
+
+/// Whether `path` (as resolved by [`safe_project_path`]) is the project config
+/// file [`CONFIG_FILE`] of project `name` (issue #3085). The config holds the
+/// project `env` map, which may carry secrets; the generic file API must not
+/// read or overwrite it (that would bypass the redaction and write-only rules
+/// of the config API). Compared case-insensitively so a case-insensitive
+/// filesystem cannot alias it.
+pub fn is_project_config_path(name: &str, path: &std::path::Path) -> bool {
+    let Some(dir) = project_dir(name) else {
+        return false;
+    };
+    let is_config_name = |p: &std::path::Path| {
+        p.file_name()
+            .and_then(|f| f.to_str())
+            .is_some_and(|f| f.eq_ignore_ascii_case(CONFIG_FILE))
+    };
+    if path.parent() == Some(dir.as_path()) && is_config_name(path) {
+        return true;
+    }
+    // The whole checkpoint tree (#3085): a checkpoint copies every authored
+    // file, so a config alias (a hard link such as `config-alias.json`) lands
+    // there as an independent copy with the same plaintext secrets that no
+    // name or identity check can recognise. Checkpoints are internal restore
+    // points, so the file API refuses all of them.
+    if is_checkpoint_entry(&dir, path) {
+        return true;
+    }
+    // Aliases: an in-project file or directory symlink (`alias.json ->
+    // nanobpm.project.json`, `d -> .`) passes the lexical check above, so
+    // compare the resolved identity too. A path that does not exist yet is
+    // judged by its resolved parent (creating through a directory alias).
+    let Ok(dir_c) = dir.canonicalize() else {
+        return false;
+    };
+    if let Ok(resolved) = path.canonicalize() {
+        if resolved.parent() == Some(dir_c.as_path()) && is_config_name(&resolved) {
+            return true;
+        }
+        if is_checkpoint_entry(&dir_c, &resolved) {
+            return true;
+        }
+        return same_file(&resolved, &dir_c.join(CONFIG_FILE));
+    }
+    match path.parent().map(std::path::Path::canonicalize) {
+        Some(Ok(parent)) => parent == dir_c && is_config_name(path),
+        _ => false,
+    }
+}
+
+/// Whether `path` is a template-update checkpoint copy of the config,
+/// `<dir>/.nano/checkpoints/<id>/nanobpm.project.json` (#3085). Those copies
+/// carry the same plaintext secret env as the live config, so the file API
+/// and project export must treat them like it. Case-insensitive, like the
+/// live-config check.
+fn is_checkpoint_config(dir: &std::path::Path, path: &std::path::Path) -> bool {
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let parts: Vec<&std::ffi::OsStr> = rel.iter().collect();
+    let eq = |i: usize, want: &str| {
+        parts
+            .get(i)
+            .and_then(|c| c.to_str())
+            .is_some_and(|c| c.eq_ignore_ascii_case(want))
+    };
+    parts.len() == 4 && eq(0, ".nano") && eq(1, "checkpoints") && eq(3, CONFIG_FILE)
+}
+
+/// Whether `path` is anything under `<dir>/.nano/checkpoints/` (the
+/// checkpoint root itself included), case-insensitively (#3085).
+fn is_checkpoint_entry(dir: &std::path::Path, path: &std::path::Path) -> bool {
+    let Ok(rel) = path.strip_prefix(dir) else {
+        return false;
+    };
+    let mut parts = rel.iter().map(|c| c.to_str());
+    matches!(parts.next(), Some(Some(a)) if a.eq_ignore_ascii_case(".nano"))
+        && matches!(parts.next(), Some(Some(b)) if b.eq_ignore_ascii_case("checkpoints"))
+}
+
+/// Whether `bytes` are a project config, so a checkpoint copy of a config
+/// alias is redacted on export even though its name says nothing (#3085).
+/// It must deserialize as [`ProjectConfig`] AND carry at least one env entry
+/// (project `env` or any `toolchain.runConfigs[*].env`) — the only thing
+/// redaction rewrites. A lenient parse alone is not enough: `name` is the only
+/// required field, so e.g. a checkpointed `package.json` would match and be
+/// clobbered on export. A config with no env entry holds nothing to redact,
+/// so exporting it verbatim is safe.
+fn looks_like_config(bytes: &[u8]) -> bool {
+    let Ok(cfg) = serde_json::from_slice::<ProjectConfig>(bytes) else {
+        return false;
+    };
+    !cfg.env.is_empty()
+        || cfg
+            .toolchain
+            .as_ref()
+            .is_some_and(|tc| tc.run_configs.iter().any(|rc| !rc.env.is_empty()))
+}
+
+/// Whether two existing paths are the same file, by file identity
+/// (device+inode on Unix, volume serial+file index on Windows), so a hard-link
+/// alias of the config file is detected on every platform (#3085). Any error
+/// (e.g. a missing path) means "not the same".
+fn same_file(a: &std::path::Path, b: &std::path::Path) -> bool {
+    same_file::is_same_file(a, b).unwrap_or(false)
+}
+
+/// Why the generic file API refused a path.
+#[derive(Debug, PartialEq, Eq)]
+pub enum FileApiPathError {
+    /// Not a safe in-project path (traversal, bad segment, symlink escape).
+    Invalid,
+    /// The project config file, which only the config API may touch (#3085).
+    ConfigFile,
+}
+
+/// The single path guard for the generic project file API (read, save,
+/// create, delete): [`safe_project_path`] plus the [`CONFIG_FILE`] deny, so
+/// every file route inherits the deny (#3085).
+pub fn file_api_path(name: &str, rel: &str) -> Result<PathBuf, FileApiPathError> {
+    let path = safe_project_path(name, rel).ok_or(FileApiPathError::Invalid)?;
+    if is_project_config_path(name, &path) {
+        return Err(FileApiPathError::ConfigFile);
+    }
+    Ok(path)
+}
+
+/// The job secret store prefix for env redaction. An invalid (empty) prefix
+/// fails closed: the empty string makes every name count as secret.
+fn redaction_secret_prefix() -> String {
+    use nano_server_runtime::secret_env::{SECRET_ENV_PREFIX_ENV, secret_env_prefix};
+    secret_env_prefix(std::env::var(SECRET_ENV_PREFIX_ENV).ok().as_deref()).unwrap_or_default()
+}
+
+/// The echo-safe view of one env value (#3085): a secret-named entry becomes
+/// [`REDACTED`](nano_server_runtime::secret_env::REDACTED); any other value
+/// goes through `redact_value` (URL userinfo, credential query params).
+fn redact_env_value(key: &str, value: &str, prefix: &str) -> String {
+    use nano_server_runtime::secret_env::{REDACTED, env_name_is_secret, redact_value};
+    if env_name_is_secret(key, prefix) {
+        REDACTED.to_string()
+    } else {
+        redact_value(value)
+    }
+}
+
+fn redact_env_map(env: &mut std::collections::BTreeMap<String, String>, prefix: &str) {
+    for (k, v) in env.iter_mut() {
+        *v = redact_env_value(k, v, prefix);
+    }
+}
+
+/// The echo-safe copy of a project config (#3085): the project `env` and
+/// every run-config `env` redacted. Every console route that returns a
+/// [`ProjectConfig`] (or its run configs) goes through this one helper.
+pub fn redacted_config(cfg: &ProjectConfig) -> ProjectConfig {
+    redacted_config_with_prefix(cfg, &redaction_secret_prefix())
+}
+
+fn redacted_config_with_prefix(cfg: &ProjectConfig, prefix: &str) -> ProjectConfig {
+    let mut out = cfg.clone();
+    redact_env_map(&mut out.env, prefix);
+    if let Some(tc) = out.toolchain.as_mut() {
+        for rc in &mut tc.run_configs {
+            redact_env_map(&mut rc.env, prefix);
+        }
+    }
+    out
+}
+
+/// Write-only secrets (#3085): an incoming env value equal to the redacted
+/// view of the stored value (e.g. `***`, or a URL with `***` userinfo) means
+/// "keep the stored value", so a GET → edit → PUT round trip is lossless.
+/// A new value replaces it; a key absent from `incoming` is deleted.
+///
+/// Fails closed: any other value still carrying the placeholder (a redacted
+/// view of a stored value that changed since the client read it) is a stale
+/// edit and is refused with an error, never persisted as literal `***`.
+fn merge_env_write_only(
+    incoming: &mut std::collections::BTreeMap<String, String>,
+    stored: Option<&std::collections::BTreeMap<String, String>>,
+    prefix: &str,
+) -> Result<(), String> {
+    use nano_server_runtime::secret_env::{REDACTED, env_name_is_secret};
+    let mut drop = Vec::new();
+    for (k, v) in incoming.iter_mut() {
+        match stored.and_then(|s| s.get(k)) {
+            Some(old) if *v == redact_env_value(k, old, prefix) => v.clone_from(old),
+            // A placeholder for a key with no stored value is not a value.
+            None if v == REDACTED => drop.push(k.clone()),
+            // A secret-named key only ever redacts to exactly `***` (handled
+            // above), so embedded asterisks in its new value are a genuine
+            // replacement, not a partial-redaction echo. Only keys that can
+            // echo a partial redaction (URL userinfo) are checked.
+            _ if !env_name_is_secret(k, prefix) && placeholder_in_credential_position(v) => {
+                return Err(format!(
+                    "env `{k}` carries a redacted placeholder that no longer matches the \
+                     stored value (changed since it was read); reload the config and retry"
+                ));
+            }
+            _ => {}
+        }
+    }
+    for k in drop {
+        incoming.remove(&k);
+    }
+    Ok(())
+}
+
+/// Whether `v` carries the redaction placeholder in a position redaction
+/// would rewrite (URL userinfo, credential query params) — i.e. it can be a
+/// redacted echo. A literal `***` elsewhere (`left***right`, a URL path, a
+/// non-credential query param) is an ordinary value and must stay writable
+/// verbatim (#3085), even when the same value also carries fresh credentials
+/// that redaction would rewrite (#3160). Probe: put a unique neutral token
+/// where each placeholder is; a placeholder sat in a credential position iff
+/// redaction erases one of those tokens.
+fn placeholder_in_credential_position(v: &str) -> bool {
+    use nano_server_runtime::secret_env::{REDACTED, redact_value};
+    if !v.contains(REDACTED) {
+        return false;
+    }
+    // A compact token absent from `v`, so every occurrence after the swap is
+    // one we placed. Shape `Z<n>Y`: no proper prefix equals a proper suffix,
+    // so no spurious match can straddle a token boundary. `n` is the smallest
+    // number not already used as `Z<n>Y` in `v` (one linear scan), so the
+    // token stays O(log len) long and the probe stays O(len) (#3160 review).
+    let token = unused_probe_token(v);
+    let probe = v.replace(REDACTED, &token);
+    redact_value(&probe).matches(&token).count() < probe.matches(&token).count()
+}
+
+/// Smallest `Z<n>Y` (decimal `n`) not occurring in `v`. At most one `n` per
+/// `Z` in `v` is taken, so a free one is found within `count('Z') + 1`.
+fn unused_probe_token(v: &str) -> String {
+    let b = v.as_bytes();
+    let mut used = std::collections::BTreeSet::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'Z' {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
+            }
+            if j > i + 1
+                && j < b.len()
+                && b[j] == b'Y'
+                && let Ok(n) = v[i + 1..j].parse::<u64>()
+                && v[i + 1..j] == n.to_string()
+            {
+                used.insert(n);
+            }
+            i = j.max(i + 1);
+        } else {
+            i += 1;
+        }
+    }
+    let mut n = 0u64;
+    while used.contains(&n) {
+        n = n.saturating_add(1);
+    }
+    format!("Z{n}Y")
+}
+
+/// Restores write-only secret values in a config submitted by the console
+/// from the `stored` config (#3085); see [`merge_env_write_only`]. Run-config
+/// envs are matched by run-config id.
+/// Errors when a submitted value still carries a stale redacted placeholder.
+pub fn restore_redacted_secrets(
+    incoming: &mut ProjectConfig,
+    stored: &ProjectConfig,
+) -> Result<(), String> {
+    restore_redacted_secrets_with_prefix(incoming, stored, &redaction_secret_prefix())
+}
+
+fn restore_redacted_secrets_with_prefix(
+    incoming: &mut ProjectConfig,
+    stored: &ProjectConfig,
+    prefix: &str,
+) -> Result<(), String> {
+    merge_env_write_only(&mut incoming.env, Some(&stored.env), prefix)?;
+    if let Some(tc) = incoming.toolchain.as_mut() {
+        for rc in &mut tc.run_configs {
+            let old = stored
+                .toolchain
+                .as_ref()
+                .and_then(|t| t.run_configs.iter().find(|o| o.id == rc.id))
+                .map(|o| &o.env);
+            merge_env_write_only(&mut rc.env, old, prefix)?;
+        }
+    }
+    Ok(())
 }
 
 /// True when `path` — after resolving symlinks in its deepest existing
@@ -6406,6 +6763,14 @@ fn checkpoint_before_update(dir: &Path) -> Result<String, String> {
             Ok(md) if md.file_type().is_file() => {}
             _ => continue,
         }
+        // A hard-link alias of the config (#3085) is the config itself, which
+        // is already snapshotted under its own name; copying it would mint an
+        // unrecognisable plaintext-secret copy.
+        if !relf.as_os_str().eq_ignore_ascii_case(CONFIG_FILE)
+            && same_file(&src, &dir.join(CONFIG_FILE))
+        {
+            continue;
+        }
         let dst = dest_root.join(relf);
         if let Some(parent) = dst.parent() {
             std::fs::create_dir_all(parent)
@@ -7055,11 +7420,108 @@ pub fn export_zip(name: &str, opts: ExportOptions) -> Result<Vec<u8>, String> {
     let _ = ensure_project_sdk(name);
     let mut entries = Vec::new();
     collect_files(&dir, name, opts, &mut entries);
+    redact_exported_config(name, &mut entries);
     if entries.is_empty() {
         return Err("project is empty".into());
     }
     entries.sort_by(|a, b| a.0.cmp(&b.0));
     Ok(worker_export::build_stored_zip(&entries))
+}
+
+/// Redacts a config-shaped JSON document in place, preserving every other
+/// field (#3085): only the project `env` and each `toolchain.runConfigs[*].env`
+/// map are rewritten, so a checkpointed non-config document that merely looks
+/// like a config (e.g. `{"name":..,"script":..,"env":..}`) keeps its unknown
+/// fields. Unchanged documents keep their original bytes. `None` when the
+/// bytes are not JSON (the caller ships nothing rather than plaintext).
+fn redact_config_json(bytes: &[u8], prefix: &str) -> Option<Vec<u8>> {
+    use serde_json::Value;
+    fn redact_env(v: Option<&mut Value>, prefix: &str, changed: &mut bool) {
+        let Some(Value::Object(env)) = v else { return };
+        for (k, val) in env.iter_mut() {
+            if let Value::String(s) = val {
+                let r = redact_env_value(k, s, prefix);
+                if r != *s {
+                    *s = r;
+                    *changed = true;
+                }
+            }
+        }
+    }
+    let mut doc: Value = serde_json::from_slice(bytes).ok()?;
+    let mut changed = false;
+    redact_env(doc.get_mut("env"), prefix, &mut changed);
+    if let Some(Value::Array(rcs)) = doc
+        .get_mut("toolchain")
+        .and_then(|tc| tc.get_mut("runConfigs"))
+    {
+        for rc in rcs.iter_mut() {
+            redact_env(rc.get_mut("env"), prefix, &mut changed);
+        }
+    }
+    if !changed {
+        return Some(bytes.to_vec());
+    }
+    serde_json::to_string_pretty(&doc)
+        .ok()
+        .map(|json| format!("{json}\n").into_bytes())
+}
+
+/// A project export is a raw download: its copy of [`CONFIG_FILE`] carries
+/// the redacted config, never the stored secret env values (#3085).
+fn redact_exported_config(name: &str, entries: &mut [(String, Vec<u8>)]) {
+    let config_entry = format!("{name}/{CONFIG_FILE}");
+    for (path, bytes) in entries.iter_mut() {
+        // Case-insensitive, like the file-API guard: on a case-insensitive
+        // filesystem `NANOBPM.project.JSON` is the same config file.
+        // Also by file identity: a hard-linked alias (`config-alias.json`)
+        // is a regular file `collect_files` includes, and carries the same
+        // plaintext bytes as the config (#3085).
+        let is_alias = || {
+            path.strip_prefix(&format!("{name}/"))
+                .and_then(|rel| project_dir(name).map(|d| d.join(rel)))
+                .is_some_and(|fs| is_project_config_path(name, &fs))
+        };
+        let fs_path = path
+            .strip_prefix(&format!("{name}/"))
+            .and_then(|rel| project_dir(name).map(|d| (d.join(rel), d)));
+        // A checkpoint copy (#3085) is redacted from its OWN bytes, so the
+        // export stays a faithful (but secret-free) restore point.
+        // So is any other checkpoint file that carries a config `env` (a
+        // copied hard-link alias of the config).
+        if fs_path.as_ref().is_some_and(|(fs, d)| {
+            is_checkpoint_config(d, fs) || (is_checkpoint_entry(d, fs) && looks_like_config(bytes))
+        }) {
+            *bytes = redact_config_json(bytes, &redaction_secret_prefix())
+                .unwrap_or_else(|| b"{}\n".to_vec());
+            continue;
+        }
+        // Every other checkpoint file is exported verbatim: the file API's
+        // whole-tree deny must not turn ordinary restore-point files into
+        // the live config (#3085).
+        if fs_path
+            .as_ref()
+            .is_some_and(|(fs, d)| is_checkpoint_entry(d, fs))
+        {
+            continue;
+        }
+        if !path.eq_ignore_ascii_case(&config_entry) && !is_alias() {
+            continue;
+        }
+        *bytes = match read_config(name)
+            .and_then(|cfg| serde_json::to_string_pretty(&redacted_config(&cfg)).ok())
+        {
+            Some(json) => format!("{json}\n").into_bytes(),
+            // Unparseable config: ship nothing rather than unredacted bytes.
+            None => b"{}\n".to_vec(),
+        };
+    }
+}
+
+/// Test hook for [`redact_exported_config`].
+#[cfg(test)]
+pub(crate) fn redact_exported_config_for_test(name: &str, entries: &mut [(String, Vec<u8>)]) {
+    redact_exported_config(name, entries);
 }
 
 /// The download filename for a project export.
@@ -8559,6 +9021,21 @@ impl ProjectSupervisor {
         ui
     }
 
+    /// The identity of `name`'s current run — its process id and start
+    /// time — or `None` when it is not tracked, not running, or has no pid
+    /// yet. Two equal identities name the same supervised run, so a caller
+    /// can bind a decision taken against one run to a later action on it
+    /// (issue #2917: the agentic mode probe and the WebSocket upgrade).
+    pub async fn run_identity(&self, name: &str) -> Option<(u32, u64)> {
+        let inner = self.existing_entry(name).await?;
+        if inner.phase.lock().await.is_terminal() {
+            return None;
+        }
+        let pid = inner.pid.load(Ordering::Relaxed);
+        let started = (*inner.started_at_ms.lock().await)?;
+        (pid != 0).then_some((pid, started))
+    }
+
     pub async fn is_running(&self, name: &str) -> bool {
         // Read-only probe: use `existing_entry` rather than `entry` so gating an
         // arbitrary/nonexistent project name (e.g. via `console_app_running_guard`)
@@ -8599,6 +9076,12 @@ impl ProjectSupervisor {
         inner
             .detected_port
             .store(u32::from(port), Ordering::Relaxed);
+        // Each forced start is a distinct run (see `run_identity`).
+        static NEXT_RUN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+        inner
+            .pid
+            .store(NEXT_RUN.fetch_add(1, Ordering::Relaxed), Ordering::Relaxed);
+        *inner.started_at_ms.lock().await = Some(now_ms());
     }
 
     /// Test-only: return `name` to the stopped state seeded by
@@ -9187,7 +9670,23 @@ impl ProjectSupervisor {
         }
         inner.desired_running.store(false, Ordering::Relaxed);
         inner.stop.notify_waiters();
-        Ok(())
+        // #3092: wait, bounded, for the run task to reap the child and land a
+        // terminal phase before returning, so a caller that stops and then
+        // immediately edits the project (e.g. `PUT …/config`, delete, rename)
+        // never races a still-`Running` phase. Shares `stop_all`'s wait and
+        // hard-kill backstop but, unlike shutdown, never forges `Stopped`: if
+        // the run task does not reach a terminal phase (startup still in
+        // flight with no pid, or a failed kill) `stop` returns an error and
+        // the project stays busy, so edits/deletes remain refused.
+        let deadline =
+            std::time::Instant::now() + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
+        if await_terminal_or_hard_kill(name, &inner, deadline, "stop", false).await {
+            Ok(())
+        } else {
+            Err(format!(
+                "project '{name}' did not stop in time; it is still shutting down"
+            ))
+        }
     }
 
     /// Stops **every** supervised project and waits, bounded, for each child
@@ -9234,45 +9733,7 @@ impl ProjectSupervisor {
         let deadline =
             std::time::Instant::now() + std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS);
         for (name, inner) in &entries {
-            loop {
-                if inner.phase.lock().await.is_terminal() {
-                    break;
-                }
-                if std::time::Instant::now() >= deadline {
-                    // Backstop: the run task is stuck or was dropped without
-                    // reaping, so the notify never drove it to a terminal phase.
-                    // Hard-kill the child's process group directly via the stored
-                    // leader pid so we don't orphan the subtree — the exact
-                    // failure this shutdown reap exists to prevent.
-                    let pid = inner.pid.load(Ordering::Relaxed);
-                    tracing::warn!(
-                        project = %name,
-                        pid,
-                        "stop_all: reap timed out before terminal phase; hard-killing process group"
-                    );
-                    // On Windows `kill_group_by_pid` blocks waiting for
-                    // `taskkill` to exit, so run it on a blocking thread to
-                    // avoid stalling the async runtime (a no-op cost on Unix,
-                    // where it is just a `libc::kill` syscall).
-                    tokio::task::spawn_blocking(move || kill_group_by_pid(pid))
-                        .await
-                        .ok();
-                    // Uphold `stop_all`'s "drive every project to a terminal
-                    // phase" contract even on this hard-kill path: the reap task
-                    // never ran, so nothing else will clear the pid or advance
-                    // the phase. Do it here, otherwise `stop_all()` can return
-                    // with the project still marked `Running`, making any
-                    // post-shutdown introspection/logging lie about a process we
-                    // just killed.
-                    inner.pid.store(0, Ordering::Relaxed);
-                    inner.detected_port.store(0, Ordering::Relaxed);
-                    *inner.last_error.lock().await =
-                        Some("stop_all: reap timed out; process group hard-killed".to_string());
-                    *inner.phase.lock().await = Phase::Stopped;
-                    break;
-                }
-                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-            }
+            await_terminal_or_hard_kill(name, inner, deadline, "stop_all", true).await;
         }
         // Children are reaped, so no new lines arrive: drain each on-disk app
         // log (#962) with a bounded wait so accepted records survive a
@@ -9418,6 +9879,147 @@ impl ProjectSupervisor {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn placeholder_probe_stays_linear_and_collision_free() {
+        // #3160 review: a long `x` run plus many placeholders must not blow
+        // up the probe (the old growing-`x` token made it quadratic).
+        let v = format!(
+            "https://u:p@h/{}{}",
+            "x".repeat(100_000),
+            "***".repeat(100_000)
+        );
+        assert_eq!(super::unused_probe_token(&v), "Z0Y");
+        assert!(!super::placeholder_in_credential_position(&v));
+        // Tokens already in the value are skipped.
+        assert_eq!(super::unused_probe_token("Z0Y Z1Y Z01Y Z2"), "Z2Y");
+        assert!(super::placeholder_in_credential_position(
+            "https://***:***@h/Z0Y"
+        ));
+        assert!(!super::placeholder_in_credential_position(
+            "https://h/Z0Y/***"
+        ));
+    }
+
+    /// #3085: a secret-named key only ever redacts to exactly `***`, so a new
+    /// value with embedded asterisks is a real replacement, not a stale echo.
+    #[test]
+    fn secret_key_replacement_with_embedded_asterisks_is_accepted() {
+        use std::collections::BTreeMap;
+        let prefix = "NANO_SECRET_";
+        let stored = BTreeMap::from([("API_TOKEN".to_string(), "old".to_string())]);
+        let mut incoming =
+            BTreeMap::from([("API_TOKEN".to_string(), "new***credential".to_string())]);
+        merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
+        assert_eq!(incoming["API_TOKEN"], "new***credential");
+        // Also for a newly added secret key.
+        let mut incoming = BTreeMap::from([("API_TOKEN".to_string(), "a***b".to_string())]);
+        merge_env_write_only(&mut incoming, None, prefix).unwrap();
+        assert_eq!(incoming["API_TOKEN"], "a***b");
+    }
+
+    /// #3085: template-update checkpoint copies of the config are recognised
+    /// (case-insensitively) so the file API and export protect them too.
+    #[test]
+    fn checkpoint_config_copies_are_recognised() {
+        let d = std::path::Path::new("/p");
+        assert!(is_checkpoint_config(
+            d,
+            &d.join(".nano/checkpoints/123/nanobpm.project.json")
+        ));
+        assert!(is_checkpoint_config(
+            d,
+            &d.join(".NANO/Checkpoints/1/NANOBPM.project.JSON")
+        ));
+        assert!(!is_checkpoint_config(
+            d,
+            &d.join(".nano/checkpoints/1/sub/nanobpm.project.json")
+        ));
+        assert!(!is_checkpoint_config(
+            d,
+            &d.join(".nano/checkpoints/1/other.json")
+        ));
+        assert!(!is_checkpoint_config(d, &d.join("nanobpm.project.json")));
+    }
+
+    #[test]
+    fn stale_redacted_env_value_is_refused_not_persisted() {
+        use std::collections::BTreeMap;
+        let prefix = "NANO_SECRET_";
+        // Client read `https://alice:pw@gw.test/v1` (shown as `***` userinfo);
+        // another client then rotated it to a different URL.
+        let read = BTreeMap::from([("GW".to_string(), "https://alice:pw@gw.test/v1".to_string())]);
+        let shown = redact_env_value("GW", &read["GW"], prefix);
+        assert!(shown.contains("***"));
+        let stored = BTreeMap::from([(
+            "GW".to_string(),
+            "https://bob:rotated@gw.test/v2".to_string(),
+        )]);
+        let mut incoming = BTreeMap::from([("GW".to_string(), shown.clone())]);
+        assert!(merge_env_write_only(&mut incoming, Some(&stored), prefix).is_err());
+        // Same for a stale placeholder against a removed key in a run config.
+        let mut incoming = BTreeMap::from([("GW".to_string(), shown)]);
+        assert!(merge_env_write_only(&mut incoming, None, prefix).is_err());
+        // An unchanged echo is still restored losslessly.
+        let mut incoming = BTreeMap::from([(
+            "GW".to_string(),
+            redact_env_value("GW", &stored["GW"], prefix),
+        )]);
+        merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
+        assert_eq!(incoming, stored);
+    }
+
+    #[test]
+    fn literal_asterisks_in_non_secret_values_are_writable() {
+        use std::collections::BTreeMap;
+        let prefix = "NANO_SECRET_";
+        let stored = BTreeMap::from([("BANNER".to_string(), "old".to_string())]);
+        for v in [
+            "left***right",
+            "https://gw.test/a***b",
+            "https://gw.test/?note=a***",
+            // Fresh credentials plus a literal `***` elsewhere (#3160): the
+            // placeholder is not in a credential position, so this is a
+            // genuine replacement, not a stale echo.
+            "https://alice:fresh@gw.test/a***b",
+            "https://alice:fresh@gw.test/?note=a***",
+            "https://gw.test/?token=fresh&note=***",
+        ] {
+            let mut incoming = BTreeMap::from([("BANNER".to_string(), v.to_string())]);
+            merge_env_write_only(&mut incoming, Some(&stored), prefix).unwrap();
+            assert_eq!(incoming["BANNER"], v);
+            let mut incoming = BTreeMap::from([("NEW".to_string(), v.to_string())]);
+            merge_env_write_only(&mut incoming, None, prefix).unwrap();
+            assert_eq!(incoming["NEW"], v);
+        }
+        // Placeholders in credential positions are still stale echoes.
+        for v in [
+            "https://***@gw.test/v1",
+            "https://gw.test/?token=***",
+            "https://***@gw.test/a***b",
+            "https://gw.test/?token=***&note=***",
+        ] {
+            let mut incoming = BTreeMap::from([("GW".to_string(), v.to_string())]);
+            assert!(
+                merge_env_write_only(&mut incoming, None, prefix).is_err(),
+                "{v}"
+            );
+        }
+    }
+
+    #[test]
+    fn config_json_redaction_preserves_unknown_fields() {
+        let prefix = "NANO_SECRET_";
+        let doc = br#"{"name":"worker","script":"worker.js","env":{"NODE_ENV":"production"}}"#;
+        assert_eq!(redact_config_json(doc, prefix).unwrap(), doc.to_vec());
+        let doc = br#"{"name":"w","script":"w.js","env":{"NANO_SECRET_X":"PLAIN"},
+            "toolchain":{"runConfigs":[{"id":"a","extra":1,"env":{"NANO_SECRET_Y":"PLAIN2"}}]}}"#;
+        let out = String::from_utf8(redact_config_json(doc, prefix).unwrap()).unwrap();
+        assert!(!out.contains("PLAIN"));
+        assert!(out.contains("\"script\": \"w.js\""));
+        assert!(out.contains("\"extra\": 1"));
+        assert!(redact_config_json(b"not json", prefix).is_none());
+    }
+
     use std::sync::MutexGuard;
     use std::sync::atomic::{AtomicU64, Ordering as AOrd};
 
@@ -12499,6 +13101,125 @@ mod tests {
         .to_string();
         assert!(with_dot.contains("DOTENV-SECRET"));
         assert!(!with_dot.contains("VCS-CONFIG"));
+    }
+
+    /// #3085: a hard-linked alias of the config is a regular file the export
+    /// includes, so it must be redacted by identity, not only by name.
+    #[cfg(unix)]
+    #[test]
+    fn export_redacts_hard_linked_config_alias() {
+        let _g = lock();
+        let root = temp_root();
+        create_project("zhard", "", "starter").unwrap();
+        let dir = root.join("zhard");
+        let mut cfg = read_config("zhard").unwrap();
+        cfg.env
+            .insert("NANO_AGENTIC_SECRET".into(), "HARDLINK-PLAINTEXT".into());
+        std::fs::write(
+            dir.join(CONFIG_FILE),
+            serde_json::to_string_pretty(&cfg).unwrap(),
+        )
+        .unwrap();
+        std::fs::hard_link(dir.join(CONFIG_FILE), dir.join("config-alias.json")).unwrap();
+        let blob = String::from_utf8_lossy(&export_zip("zhard", ExportOptions::default()).unwrap())
+            .to_string();
+        assert!(blob.contains("zhard/config-alias.json"));
+        assert!(
+            !blob.contains("HARDLINK-PLAINTEXT"),
+            "hard-linked config leaked"
+        );
+    }
+
+    /// #3085: a checkpoint taken after a hard-link config alias exists must
+    /// not mint an unprotected plaintext copy; and a pre-existing checkpoint
+    /// copy of an alias (from an older build) is refused by the file API and
+    /// redacted on a dotfile export.
+    #[cfg(unix)]
+    #[test]
+    fn checkpoint_config_alias_copies_are_protected() {
+        let _g = lock();
+        let root = temp_root();
+        create_project("zckal", "", "starter").unwrap();
+        let dir = root.join("zckal");
+        let mut cfg = read_config("zckal").unwrap();
+        cfg.env
+            .insert("NANO_AGENTIC_SECRET".into(), "CKPT-ALIAS-PLAINTEXT".into());
+        let json = serde_json::to_string_pretty(&cfg).unwrap();
+        std::fs::write(dir.join(CONFIG_FILE), &json).unwrap();
+        std::fs::hard_link(dir.join(CONFIG_FILE), dir.join("config-alias.json")).unwrap();
+        // New checkpoints skip the alias (the config itself is snapshotted).
+        let rel = checkpoint_before_update(&dir).unwrap();
+        assert!(!dir.join(&rel).join("config-alias.json").exists());
+        assert!(dir.join(&rel).join(CONFIG_FILE).is_file());
+        // An older checkpoint that already holds an alias copy.
+        let old = dir.join(".nano/checkpoints/1/sub");
+        std::fs::create_dir_all(&old).unwrap();
+        std::fs::write(old.join("config-alias.json"), &json).unwrap();
+        std::fs::write(old.join("plain.txt"), "PLAIN-CKPT-KEPT").unwrap();
+        // A name-bearing non-config JSON must not be mistaken for a config.
+        let pkg = r#"{"name":"x","dependencies":{"a":"1"}}"#;
+        std::fs::write(old.join("package.json"), pkg).unwrap();
+        // A config alias whose only secret is in a run-config env (the empty
+        // project env is omitted on write).
+        let mut rc_cfg = read_config("zckal").unwrap();
+        rc_cfg.env.clear();
+        rc_cfg.toolchain = Some(ProjectToolchain {
+            run: vec![],
+            compile: vec![],
+            run_configs: vec![ProjectRunConfig {
+                id: "a".into(),
+                label: "A".into(),
+                env: [(
+                    "NANO_AGENTIC_TOKEN".to_string(),
+                    "RUNCFG-ALIAS-PLAINTEXT".to_string(),
+                )]
+                .into(),
+                ..Default::default()
+            }],
+            active_run_config: None,
+        });
+        let rc_json = serde_json::to_string_pretty(&rc_cfg).unwrap();
+        assert!(!rc_json.contains("\"env\": {}"));
+        std::fs::write(old.join("rc-alias.json"), &rc_json).unwrap();
+        for p in [
+            ".nano/checkpoints/1/sub/config-alias.json",
+            ".nano/checkpoints/1/sub/plain.txt",
+            ".NANO/Checkpoints/1/sub/config-alias.json",
+        ] {
+            assert_eq!(
+                file_api_path("zckal", p),
+                Err(FileApiPathError::ConfigFile),
+                "{p}"
+            );
+        }
+        let blob = String::from_utf8_lossy(
+            &export_zip(
+                "zckal",
+                ExportOptions {
+                    include_dotfiles: true,
+                    ..Default::default()
+                },
+            )
+            .unwrap(),
+        )
+        .to_string();
+        assert!(blob.contains("zckal/.nano/checkpoints/1/sub/config-alias.json"));
+        assert!(
+            !blob.contains("CKPT-ALIAS-PLAINTEXT"),
+            "checkpoint alias copy leaked"
+        );
+        assert!(
+            !blob.contains("RUNCFG-ALIAS-PLAINTEXT"),
+            "run-config-only checkpoint alias leaked"
+        );
+        assert!(
+            blob.contains("PLAIN-CKPT-KEPT"),
+            "ordinary checkpoint file was replaced on export"
+        );
+        assert!(
+            blob.contains(r#"{"name":"x","dependencies":{"a":"1"}}"#),
+            "checkpoint package.json was mistaken for a config on export"
+        );
     }
 
     /// Guard for the containment defect class (issue #2299): a symlink inside
@@ -17327,9 +18048,16 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
 
         // The production reap task: SIGKILL the group on stop, then settle phase.
         let reap_inner = inner.clone();
+        // Registration handshake (not a sleep): enable the `Notified` before
+        // signalling `parked`, so the test never signals an unregistered waiter.
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
         tokio::spawn(async move {
+            let notified = reap_inner.stop.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = parked_tx.send(());
             let status = tokio::select! {
-                _ = reap_inner.stop.notified() => {
+                _ = &mut notified => {
                     kill_process_group(&mut child);
                     child.wait().await.ok()
                 }
@@ -17345,8 +18073,9 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             .await
             .insert("proj".to_string(), inner.clone());
 
-        // Let the reap task park on `stop.notified()` before we signal.
-        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        parked_rx
+            .await
+            .expect("reap task registered its stop waiter");
 
         sup.stop_all().await;
 
@@ -17452,6 +18181,106 @@ case \"$*\" in *--help*) {help_prelude}printf 'urban data [--serve]\\n'; exit 0;
             "late reader line lost: {text}"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3092: `stop` must not return while the child is still being reaped,
+    /// otherwise an immediate config save / delete sees a `Running` project.
+    /// The reap task here takes a moment after the kill before settling.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_waits_for_terminal_phase() {
+        use std::process::Stdio;
+
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::new();
+        *inner.phase.lock().await = Phase::Running;
+        inner.desired_running.store(true, Ordering::Relaxed);
+        let mut cmd = tokio::process::Command::new("sleep");
+        cmd.arg("60")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        cmd.process_group(0);
+        let mut child = cmd.spawn().expect("spawn sleep");
+        inner
+            .pid
+            .store(child.id().expect("child pid"), Ordering::Relaxed);
+        let reap_inner = inner.clone();
+        // Registration handshake (not a sleep): `notify_waiters` only wakes
+        // waiters already registered, so the task enables its `Notified`
+        // before signalling `parked`, and the test waits on that signal.
+        let (parked_tx, parked_rx) = tokio::sync::oneshot::channel::<()>();
+        tokio::spawn(async move {
+            let notified = reap_inner.stop.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            let _ = parked_tx.send(());
+            notified.await;
+            kill_process_group(&mut child);
+            let _ = child.wait().await;
+            // A slow teardown, but well inside the stop bound.
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            reap_inner.pid.store(0, Ordering::Relaxed);
+            *reap_inner.phase.lock().await = Phase::Stopped;
+        });
+        sup.projects
+            .lock()
+            .await
+            .insert("stop-waits".to_string(), inner.clone());
+        parked_rx
+            .await
+            .expect("reap task registered its stop waiter");
+
+        sup.stop("stop-waits").await.expect("stop");
+        assert!(
+            inner.phase.lock().await.is_terminal(),
+            "stop must return only once the project is terminal"
+        );
+        assert!(
+            inner.last_error.lock().await.is_none(),
+            "a timely reap must not take the hard-kill backstop"
+        );
+        assert!(!sup.is_busy("stop-waits").await);
+    }
+
+    /// #3092: stopping a project that is not running stays an immediate no-op.
+    #[tokio::test]
+    async fn stop_of_not_running_project_is_noop() {
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let started = std::time::Instant::now();
+        sup.stop("never-ran").await.expect("stop");
+        assert!(started.elapsed() < std::time::Duration::from_millis(STOP_ALL_TIMEOUT_MS));
+        assert!(!sup.is_busy("never-ran").await);
+    }
+
+    /// #3092 timeout path: a run task that never reaches a terminal phase
+    /// (here: startup still in flight, pid 0, so there is nothing to kill)
+    /// must make `stop` fail closed — an error, the phase left live and the
+    /// project still busy — rather than forge `Stopped` and unlock edits
+    /// while startup could still spawn the child.
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn stop_timeout_fails_closed_and_stays_busy() {
+        let sup = ProjectSupervisor {
+            projects: tokio::sync::Mutex::new(HashMap::new()),
+        };
+        let inner = ProjectInner::new();
+        *inner.phase.lock().await = Phase::Running;
+        // pid 0 ⇒ no process to kill; nothing will ever reap.
+        sup.projects
+            .lock()
+            .await
+            .insert("stuck".to_string(), inner.clone());
+        let res = sup.stop("stuck").await;
+        assert!(res.is_err(), "stop must fail closed on timeout: {res:?}");
+        assert_eq!(*inner.phase.lock().await, Phase::Running);
+        assert!(sup.is_busy("stuck").await, "project must stay busy");
+        assert!(inner.last_error.lock().await.is_none());
     }
 
     /// When the run task is stuck or was dropped without reaping (so the stop

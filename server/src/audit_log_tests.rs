@@ -484,3 +484,254 @@ async fn batch_execution_keeps_its_caller() {
     assert!(is_alice(cancel), "attributed to alice: {cancel:?}");
     assert_eq!(cancel.entity_key, instance_key.to_string());
 }
+
+/// #2815 (ADR 0071 required test 3): a deployment the gateway refuses before
+/// any engine sees it — its resource does not parse — is still a rejected
+/// command with a caller, so it is a `FAIL` `CREATE` / `RESOURCE` entry, once.
+/// A successful process deployment names its process definition (Camunda
+/// 8.9 `ProcessAuditLogTransformer`), so the definition filters find it.
+#[tokio::test]
+async fn gateway_refused_deployments_are_fail_entries() {
+    let server = ServerImpl::default();
+    let refused = caller_scope::scope(
+        alice(),
+        server.deploy_centralized(
+            vec![("broken.bpmn".into(), "<not-bpmn".into())],
+            "<default>".into(),
+        ),
+    )
+    .await;
+    assert!(matches!(refused, Err((400, _))), "{refused:?}");
+    caller_scope::scope(
+        alice(),
+        server.deploy_centralized(
+            vec![("audit-review.bpmn".into(), USER_TASK_BPMN.into())],
+            "<default>".into(),
+        ),
+    )
+    .await
+    .expect("deploy");
+    let items = search_until(&server, |items| items.len() >= 2).await;
+    let ops: Vec<_> = items.iter().map(op).collect();
+    assert_eq!(items.len(), 2, "{ops:?}");
+    let fail = items
+        .iter()
+        .find(|r| r.result == models::AuditLogResultEnum::Fail)
+        .unwrap_or_else(|| panic!("no FAIL entry: {ops:?}"));
+    assert_eq!(
+        op(fail),
+        (
+            "CREATE".to_string(),
+            "RESOURCE".to_string(),
+            "FAIL".to_string()
+        )
+    );
+    assert_eq!(fail.actor_id, types::Nullable::Present("alice".to_string()));
+    let ok = items
+        .iter()
+        .find(|r| r.result == models::AuditLogResultEnum::Success)
+        .unwrap_or_else(|| panic!("no SUCCESS entry: {ops:?}"));
+    assert_eq!(
+        ok.process_definition_id,
+        types::Nullable::Present("audit-review".to_string())
+    );
+    let types::Nullable::Present(pdk) = &ok.process_definition_key else {
+        panic!("the deployment names no process definition key: {ok:?}");
+    };
+    // The filter a Camunda client uses to find a definition's entries.
+    let filter: models::AuditLogFilter =
+        serde_json::from_value(serde_json::json!({"processDefinitionId": "audit-review"}))
+            .expect("filter");
+    let found: Vec<_> = items
+        .iter()
+        .filter(|r| {
+            server
+                .store
+                .audit_log(r.audit_log_key.0.parse().expect("key"))
+                .is_some_and(|row| {
+                    nanobpmn_search::audit_log::match_audit_log_filter(&row, &filter)
+                })
+        })
+        .collect();
+    assert_eq!(found.len(), 1, "{ops:?}");
+    assert_eq!(
+        found[0].process_definition_key,
+        types::Nullable::Present(pdk.clone())
+    );
+}
+
+/// A deployment refused without a caller is not audited.
+#[tokio::test]
+async fn gateway_refused_deployments_without_a_caller_are_not_audited() {
+    let server = ServerImpl::default();
+    let refused = server
+        .deploy_centralized(
+            vec![("broken.bpmn".into(), "<not-bpmn".into())],
+            "<default>".into(),
+        )
+        .await;
+    assert!(refused.is_err());
+    assert!(search(&server).await.is_empty());
+}
+
+/// #2703 review: a deletion refused by the authorization preflight (the
+/// caller lacks `DELETE_PROCESS`) never reaches the deciding apply, yet must
+/// still leave an attributed `FAIL` `DELETE` / `RESOURCE` entry.
+#[tokio::test]
+async fn deletion_denied_by_the_authorization_preflight_is_a_fail_entry() {
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    let server = ServerImpl::default();
+    server
+        .deploy_centralized(
+            vec![("audit-review.bpmn".into(), USER_TASK_BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let def = loop {
+        if let Some(d) = server
+            .store
+            .process_definitions()
+            .into_iter()
+            .find(|d| d.process_id == "audit-review")
+        {
+            break d.key;
+        }
+        assert!(std::time::Instant::now() < deadline, "definition projects");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    let resp = caller_scope::scope(
+        alice(),
+        server.delete_resource_impl(
+            &models::DeleteResourcePathParams {
+                resource_key: def.to_string(),
+            },
+            &None,
+        ),
+    )
+    .await;
+    assert!(
+        format!("{resp:?}").contains("DELETE_PROCESS"),
+        "denied for DELETE_PROCESS: {resp:?}"
+    );
+    let is_denied_delete = |r: &models::AuditLogResult| {
+        r.operation_type == models::AuditLogOperationTypeEnum::Delete
+            && r.entity_type == models::AuditLogEntityTypeEnum::Resource
+            && r.result == models::AuditLogResultEnum::Fail
+            && r.actor_id == types::Nullable::Present("alice".to_string())
+    };
+    let items = search_until(&server, |items| items.iter().any(is_denied_delete)).await;
+    let ops: Vec<_> = items.iter().map(op).collect();
+    assert_eq!(
+        items.iter().filter(|r| is_denied_delete(r)).count(),
+        1,
+        "one attributed FAIL DELETE RESOURCE: {ops:?}"
+    );
+}
+
+/// #2703 review: the deletion preflight reads grants only AFTER partition
+/// 0's read barrier. A newly elected leader that has not yet applied its
+/// predecessor's committed revocation catches up inside the barrier (here
+/// the revocation applies in it), so a revoked caller is denied; a failed
+/// barrier fails closed (503) instead of deciding on stale grants.
+#[tokio::test]
+async fn deletion_preflight_rechecks_grants_after_the_read_barrier() {
+    use nanobpmn_engine_core::Event;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    use nanobpmn_engine_core::identity::{
+        AuthorizationResourceType, AuthorizationSpec, IdentityCommand, IdentityRecord, OwnerType,
+        PermissionType, ResourceMatcher,
+    };
+    let server = ServerImpl::default();
+    server
+        .deploy_centralized(
+            vec![("audit-review.bpmn".into(), USER_TASK_BPMN.into())],
+            "<default>".into(),
+        )
+        .await
+        .expect("deploy");
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    let def = loop {
+        if let Some(d) = server
+            .store
+            .process_definitions()
+            .into_iter()
+            .find(|d| d.process_id == "audit-review")
+        {
+            break d.key;
+        }
+        assert!(std::time::Instant::now() < deadline, "definition projects");
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    };
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    let events = server
+        .apply_identity_command(IdentityCommand::CreateAuthorization(AuthorizationSpec {
+            owner_type: OwnerType::User,
+            owner_id: "alice".into(),
+            resource_type: AuthorizationResourceType::Resource,
+            resource: ResourceMatcher::Id("audit-review".into()),
+            permissions: [PermissionType::DeleteProcess].into_iter().collect(),
+        }))
+        .await
+        .expect("grant applies");
+    let authorization_key = events
+        .iter()
+        .find_map(|e| match e {
+            Event::IdentityChanged {
+                record: IdentityRecord::AuthorizationCreated(a),
+                ..
+            } => Some(a.key),
+            _ => None,
+        })
+        .expect("authorization created");
+    let caller = alice();
+    // Granted: the preflight allows.
+    assert_eq!(
+        server
+            .preflight_deletion_authorization_with(def, false, false, caller.as_ref(), async {
+                true
+            })
+            .await,
+        Ok(())
+    );
+    // A failed barrier fails closed, even for a granted caller.
+    assert_eq!(
+        server
+            .preflight_deletion_authorization_with(def, false, false, caller.as_ref(), async {
+                false
+            })
+            .await
+            .map_err(|(code, _)| code),
+        Err(503)
+    );
+    // Revoked, then a new leader: its barrier applies the predecessor's
+    // committed revocation before the grants are read, so the delete is denied.
+    let denied = server
+        .preflight_deletion_authorization_with(def, false, false, caller.as_ref(), async {
+            server
+                .apply_identity_command(IdentityCommand::DeleteAuthorization { authorization_key })
+                .await
+                .expect("revocation applies");
+            true
+        })
+        .await;
+    assert!(
+        matches!(&denied, Err((403, m)) if m.contains("DELETE_PROCESS")),
+        "revoked caller denied: {denied:?}"
+    );
+}

@@ -42,6 +42,8 @@ use nanobpmn_engine_core::{
     partition_of,
 };
 
+use crate::migration_progress::{MigrationProgress, SnapshotOutcome};
+
 /// The active segment keeps the historical journal name so an existing
 /// single-file data dir is adopted unchanged.
 pub const ACTIVE_NAME: &str = "journal.jsonl";
@@ -1535,7 +1537,7 @@ pub fn multi_snapshot_format_version<'a>(
         .map(nanobpmn_engine_core::State::snapshot_format_version)
         .max()
         .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
-            false, false, false,
+            false, false, false, false, false,
         ))
 }
 
@@ -2122,34 +2124,43 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
             verify_replayed_chain(None, &events, crate::digest::Coverage::Complete)?;
             (Engine::replay_partition(0, events.iter().cloned()), fresh)
         }
-        Ok(None) => match migrate_by_replay(dir, 0, first_index, total_events, &events)? {
-            Some(engine) => {
-                tracing::warn!(
-                    "no snapshot but the journal starts at {first_index}; reconstructed by \
-                     replaying the cold archive + surviving tail and rewriting a fresh v{} \
-                     snapshot",
-                    SNAPSHOT_FORMAT_VERSION
-                );
-                if let Err(we) = write_snapshot(dir, engine.snapshot(), total_events) {
-                    tracing::warn!("post-reconstruction snapshot write failed: {we}");
-                } else {
-                    prune_cold_archive(dir, total_events);
+        Ok(None) => {
+            let mut progress = MigrationProgress::start(
+                "cold-archive reconstruction",
+                &format!(
+                    "no snapshot but the journal starts at {first_index}; replaying the cold \
+                     archive + surviving tail"
+                ),
+                None,
+                total_events,
+            );
+            match migrate_by_replay(dir, 0, first_index, total_events, &events, &mut progress)? {
+                Some(engine) => {
+                    let outcome =
+                        if let Err(we) = write_snapshot(dir, engine.snapshot(), total_events) {
+                            tracing::warn!("post-reconstruction snapshot write failed: {we}");
+                            SnapshotOutcome::WriteFailed
+                        } else {
+                            prune_cold_archive(dir, total_events);
+                            SnapshotOutcome::Written
+                        };
+                    progress.finish(outcome);
+                    (engine, false)
                 }
-                (engine, false)
-            }
-            // The cold archive cannot rebuild `[0, first_index)`: fail closed
-            // (#1066) rather than replaying only the tail and rewinding (#1065).
-            None => {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    format!(
-                        "no snapshot and the cold archive cannot reconstruct \
+                // The cold archive cannot rebuild `[0, first_index)`: fail closed
+                // (#1066) rather than replaying only the tail and rewinding (#1065).
+                None => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!(
+                            "no snapshot and the cold archive cannot reconstruct \
                          [0, {first_index}); refusing to replay only the surviving tail \
                          (would rewind)"
-                    ),
-                ));
+                        ),
+                    ));
+                }
             }
-        },
+        }
         Err(e) => {
             // A non-typed io error (a real read failure) just propagates, as
             // does an unmigratable typed one (#2003 legacy event-gateway race:
@@ -2161,23 +2172,28 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
             {
                 return Err(e);
             }
-            match migrate_by_replay(dir, 0, first_index, total_events, &events)? {
+            let mut progress = MigrationProgress::start(
+                "snapshot-format migration",
+                &format!("snapshot unreadable ({e})"),
+                None,
+                total_events,
+            );
+            match migrate_by_replay(dir, 0, first_index, total_events, &events, &mut progress)? {
                 Some(engine) => {
-                    tracing::warn!(
-                        "snapshot unreadable ({e}); migrated by replaying the journal \
-                         (cold archive + surviving tail) and rewriting a fresh v{} snapshot",
-                        SNAPSHOT_FORMAT_VERSION
-                    );
                     // Persist the migrated engine as a fresh new-format snapshot
                     // covering the whole replayed history (this also deletes the
                     // superseded incompatible snapshot), then prune the cold
                     // archive up to it. Best-effort: a write failure just means the
                     // next boot migrates again.
-                    if let Err(we) = write_snapshot(dir, engine.snapshot(), total_events) {
-                        tracing::warn!("post-migration snapshot write failed: {we}");
-                    } else {
-                        prune_cold_archive(dir, total_events);
-                    }
+                    let outcome =
+                        if let Err(we) = write_snapshot(dir, engine.snapshot(), total_events) {
+                            tracing::warn!("post-migration snapshot write failed: {we}");
+                            SnapshotOutcome::WriteFailed
+                        } else {
+                            prune_cold_archive(dir, total_events);
+                            SnapshotOutcome::Written
+                        };
+                    progress.finish(outcome);
                     (engine, false)
                 }
                 // Replay cannot reconstruct without rewinding: fail-closed (#1066).
@@ -2223,19 +2239,7 @@ fn recover_unchecked(dir: &Path) -> io::Result<(Engine, SegRecovery)> {
 /// [`write_snapshot_streaming`], which additionally never materializes the
 /// whole cold set in the first place.
 pub fn write_snapshot(dir: &Path, snap: EngineSnapshot, covered_events: u64) -> io::Result<()> {
-    let (control_state, resident) = Engine::decompose_state_for_streaming(snap.state);
-    let capture = crate::snapstream::StreamingCapture {
-        control: EngineSnapshot {
-            state: control_state,
-            partition_id: snap.partition_id,
-            next_local: snap.next_local,
-            num_partitions: snap.num_partitions,
-            now: snap.now,
-            start_dispatch_rr: snap.start_dispatch_rr,
-            raft_applied: snap.raft_applied,
-        },
-        resident,
-    };
+    let capture = crate::snapstream::StreamingCapture::deferred(snap);
     write_snapshot_parts(
         dir,
         capture,
@@ -2274,7 +2278,7 @@ fn write_snapshot_parts(
 ) -> io::Result<()> {
     let final_path = dir.join(format!("{SNAP_PREFIX}{covered_events:020}{SNAP_SUFFIX}"));
     let header_line =
-        snapshot_envelope_header_line(dir, capture.control.state.snapshot_format_version())?;
+        snapshot_envelope_header_line(dir, capture.state().snapshot_format_version())?;
     let base_id = floor_stamp(dir, None, covered_events)?;
     crate::snapstream::write_streaming_snapshot_from_stores(
         &final_path,
@@ -2307,35 +2311,84 @@ fn write_snapshot_parts(
 /// longer need it. The active segment is never touched. Returns the number of
 /// segments removed.
 pub fn compact(shared: &SegShared, watermark: u64) -> usize {
-    let mut sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
-    let mut removed = 0usize;
-    // Sealed segments are kept ascending; remove the covered prefix — but ARCHIVE
-    // each covered segment into the bounded cold store first, so a later snapshot
-    // format-version migration can still REPLAY it (see the cold-archive section
-    // and [`recover`]'s migrator). A segment is only removed from the hot log once
-    // its events are durably in the cold store; if archiving fails we KEEP the
-    // segment (deletion never precedes a durable archive), so we can never lose
-    // the covered prefix — the #1065 retention gap that let a snapshot-format
-    // mismatch rewind durable state.
-    while let Some(seg) = sealed.first() {
-        if seg.end <= watermark {
-            if let Err(e) = archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end) {
-                tracing::warn!(
-                    "cold-archiving sealed segment {} failed: {e}; keeping it (not deleting)",
-                    seg.path.display()
-                );
-                break;
-            }
-            let _ = fs::remove_file(&seg.path);
-            sealed.remove(0);
-            removed += 1;
-        } else {
+    compact_prefix_with(
+        shared,
+        |seg| seg.end <= watermark,
+        |seg| archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end),
+        |_| {},
+    )
+}
+
+/// The one compaction loop behind [`compact`] and [`compact_multi`] (#3270).
+///
+/// Removes the longest ascending prefix of sealed segments for which `covered`
+/// holds, archiving each one with `archive` BEFORE deleting it (if archiving
+/// fails the segment and everything after it are kept), and calling
+/// `remove_extra` after each deletion for per-path sidecars.
+///
+/// The [`SegShared::sealed`] registry lock is held only to READ the candidate
+/// prefix and to DROP the removed entries — never across the archive, which
+/// decodes and deflates whole multi-GB segments and can take minutes under a
+/// large backlog. Holding it there stalled every other registry user (the
+/// writer's seal, durable history reads) for the whole archive. This is safe
+/// without the lock because compaction is the only remover (it runs under the
+/// checkpoint gate, one cycle at a time) and the writer only APPENDS newer
+/// segments to the tail, so the snapshotted prefix is still the registry's
+/// prefix when the lock is re-taken.
+fn compact_prefix_with(
+    shared: &SegShared,
+    covered: impl Fn(&SealedSeg) -> bool,
+    archive: impl Fn(&SealedSeg) -> io::Result<()>,
+    remove_extra: impl Fn(&SealedSeg),
+) -> usize {
+    let started = std::time::Instant::now();
+    let candidates: Vec<SealedSeg> = {
+        let sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
+        sealed
+            .iter()
+            .take_while(|seg| covered(seg))
+            .cloned()
+            .collect()
+    };
+    if candidates.is_empty() {
+        return 0;
+    }
+    tracing::debug!(
+        candidates = candidates.len(),
+        "journal compaction: archiving covered sealed segments"
+    );
+    let mut done: Vec<u64> = Vec::with_capacity(candidates.len());
+    for seg in &candidates {
+        let seg_started = std::time::Instant::now();
+        if let Err(e) = archive(seg) {
+            tracing::warn!(
+                "cold-archiving sealed segment {} failed: {e}; keeping it (not deleting)",
+                seg.path.display()
+            );
             break;
         }
+        let _ = fs::remove_file(&seg.path);
+        remove_extra(seg);
+        tracing::trace!(
+            start = seg.start,
+            end = seg.end,
+            elapsed_ms = seg_started.elapsed().as_millis() as u64,
+            "journal compaction: archived and removed sealed segment"
+        );
+        done.push(seg.start);
     }
+    let removed = done.len();
     if removed > 0 {
+        let mut sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
+        sealed.retain(|seg| !done.contains(&seg.start));
+        drop(sealed);
         fsync_dir(&shared.dir);
     }
+    tracing::debug!(
+        removed,
+        elapsed_ms = started.elapsed().as_millis() as u64,
+        "journal compaction finished"
+    );
     removed
 }
 
@@ -2802,6 +2855,7 @@ fn migrate_by_replay(
     first_index: u64,
     total_events: u64,
     hot_events: &[Event],
+    progress: &mut MigrationProgress,
 ) -> io::Result<Option<Engine>> {
     // Assemble the full history. The cold archive holds the compacted prefix as a
     // VALIDATED contiguous `[0, cold_end)` (gaps/overlaps/mis-sized files truncate
@@ -2832,7 +2886,10 @@ fn migrate_by_replay(
     verify_replayed_chain(cold_chain, hot_events, crate::digest::Coverage::Complete)?;
     let engine = Engine::replay_partition(
         partition_id,
-        cold_events.into_iter().chain(hot_events.iter().cloned()),
+        cold_events
+            .into_iter()
+            .chain(hot_events.iter().cloned())
+            .inspect(|_| progress.observe()),
     );
     Ok(Some(engine))
 }
@@ -2970,22 +3027,10 @@ fn decompose_multi_entries(
     entries
         .into_iter()
         .map(|(partition, covered, snap)| {
-            let (control_state, resident) = Engine::decompose_state_for_streaming(snap.state);
             (
                 partition,
                 covered,
-                crate::snapstream::StreamingCapture {
-                    control: EngineSnapshot {
-                        state: control_state,
-                        partition_id: snap.partition_id,
-                        next_local: snap.next_local,
-                        num_partitions: snap.num_partitions,
-                        now: snap.now,
-                        start_dispatch_rr: snap.start_dispatch_rr,
-                        raft_applied: snap.raft_applied,
-                    },
-                    resident,
-                },
+                crate::snapstream::StreamingCapture::deferred(snap),
                 Vec::new(),
                 crate::snapstream::SpillStores::default(),
                 control_only,
@@ -3043,11 +3088,8 @@ fn write_multi_snapshot_streaming_based(
     base_ids: &crate::snapstream::MultiBaseIds,
 ) -> io::Result<()> {
     let final_path = dir.join(MULTI_SNAP_NAME);
-    let format_version = multi_snapshot_format_version(
-        entries
-            .iter()
-            .map(|(_, _, capture, ..)| &capture.control.state),
-    );
+    let format_version =
+        multi_snapshot_format_version(entries.iter().map(|(_, _, capture, ..)| capture.state()));
     let header_line = snapshot_envelope_header_line(dir, format_version)?;
     crate::snapstream::write_multi_streaming_snapshot(&final_path, &header_line, entries, base_ids)
 }
@@ -3401,6 +3443,9 @@ fn recover_multi_scoped_unchecked(
     // The full tagged history for a migration replay (cold-archived prefix +
     // surviving tail), populated only when we fall into the migrator below.
     let mut cold_tagged: Vec<(u64, Event)> = Vec::new();
+    // Set when `migrate` is: which path and why, for the #3394 progress lines.
+    let mut migrate_kind = "";
+    let mut migrate_reason = String::new();
     // The retained cold prefix for the settlement backfill, each event with
     // its GLOBAL journal index (so each partition can apply its own backfill
     // floor). Populated only on the snapshot branch.
@@ -3449,6 +3494,10 @@ fn recover_multi_scoped_unchecked(
         // unreadable snapshot.
         Ok(None) if first_index == 0 => false,
         Ok(None) => {
+            crate::migration_progress::announce_preparation(
+                "cold-archive reconstruction",
+                &format!("no multi snapshot but the journal starts at {first_index}"),
+            );
             match full_cold_prefix_tagged(
                 dir,
                 num_partitions,
@@ -3458,11 +3507,10 @@ fn recover_multi_scoped_unchecked(
             )? {
                 Some(cold) => {
                     cold_tagged = cold;
-                    tracing::warn!(
-                        "no multi snapshot but the journal starts at {first_index}; \
-                         reconstructing by replaying the cold archive + surviving tail and \
-                         writing a fresh v{} snapshot",
-                        SNAPSHOT_FORMAT_VERSION
+                    migrate_kind = "cold-archive reconstruction";
+                    migrate_reason = format!(
+                        "no multi snapshot but the journal starts at {first_index}; replaying \
+                         the cold archive + surviving tail"
                     );
                     true
                 }
@@ -3486,6 +3534,10 @@ fn recover_multi_scoped_unchecked(
             {
                 return Err(e);
             }
+            crate::migration_progress::announce_preparation(
+                "snapshot-format migration",
+                &format!("multi snapshot unreadable ({e})"),
+            );
             match full_cold_prefix_tagged(
                 dir,
                 num_partitions,
@@ -3495,11 +3547,8 @@ fn recover_multi_scoped_unchecked(
             )? {
                 Some(cold) => {
                     cold_tagged = cold;
-                    tracing::warn!(
-                        "multi snapshot unreadable ({e}); migrating by replaying the journal \
-                         (cold archive + surviving tail) and rewriting a fresh v{} snapshot",
-                        SNAPSHOT_FORMAT_VERSION
-                    );
+                    migrate_kind = "snapshot-format migration";
+                    migrate_reason = format!("multi snapshot unreadable ({e})");
                     true
                 }
                 // A pruned gap (or unreadable frame): fail closed with the
@@ -3609,6 +3658,7 @@ fn recover_multi_scoped_unchecked(
         vs.discard_pending(discard_pending_for)
             .map_err(io::Error::other)?;
     }
+    let mut partition_progress: Vec<MigrationProgress> = Vec::new();
     let engines: Vec<(u64, Engine)> = owned
         .iter()
         .map(|&p| {
@@ -3630,7 +3680,16 @@ fn recover_multi_scoped_unchecked(
                     .collect();
                 verify_replayed_chain(None, &p_full, crate::digest::Coverage::Complete)?;
                 shape = (0, p_full.len());
-                Engine::replay_partition(p, p_full)
+                let mut progress = MigrationProgress::start(
+                    migrate_kind,
+                    &migrate_reason,
+                    Some(p),
+                    p_full.len() as u64,
+                );
+                let engine =
+                    Engine::replay_partition(p, p_full.into_iter().inspect(|_| progress.observe()));
+                partition_progress.push(progress);
+                engine
             } else {
                 match combined.as_ref().and_then(|m| m.get(&p)) {
                     Some((covered, snap)) => {
@@ -3732,6 +3791,7 @@ fn recover_multi_scoped_unchecked(
     // in-format lean snapshot + prune — idempotent, and the cold archive stays
     // bounded via that same loop. The migration simply re-runs on any crash-boot
     // before then, which is safe because we did not prune.
+    let mut snapshot_outcome = SnapshotOutcome::Deferred;
     if migrate && varstore.is_none() {
         let entries: Vec<(u64, u64, EngineSnapshot)> = engines
             .iter()
@@ -3742,9 +3802,14 @@ fn recover_multi_scoped_unchecked(
             .collect();
         if let Err(we) = write_multi_snapshot(dir, entries) {
             tracing::warn!("post-migration multi snapshot write failed: {we}");
+            snapshot_outcome = SnapshotOutcome::WriteFailed;
         } else {
             prune_cold_archive(dir, total_events);
+            snapshot_outcome = SnapshotOutcome::Written;
         }
+    }
+    for progress in partition_progress {
+        progress.finish(snapshot_outcome);
     }
 
     let shared = Arc::new(SegShared {
@@ -3794,45 +3859,31 @@ fn recover_multi_scoped_unchecked(
 ///
 /// Removes each segment's per-partition sidecar with it. Returns the count removed.
 pub fn compact_multi(shared: &SegShared, covered: &[u64], exported: &[u64]) -> usize {
-    let mut sealed = shared.sealed.lock().unwrap_or_else(|e| e.into_inner());
-    let mut removed = 0usize;
-    while let Some(seg) = sealed.first() {
-        let export_ok = seg
-            .per_partition_end
-            .iter()
-            .enumerate()
-            .all(|(p, end)| exported.get(p).copied().unwrap_or(0) >= *end);
-        let snap_ok = seg.per_partition_end.len() <= covered.len()
-            && seg
+    // Archive the covered prefix into the cold store instead of hard-deleting
+    // it (same rolling-window retention as the single-partition `compact`), so
+    // a snapshot-format migration can still replay it; a segment is removed
+    // only after its events are durably in the cold store.
+    compact_prefix_with(
+        shared,
+        |seg| {
+            let export_ok = seg
                 .per_partition_end
                 .iter()
                 .enumerate()
-                .all(|(p, end)| covered.get(p).copied().unwrap_or(0) >= *end);
-        if export_ok && snap_ok {
-            // Archive the covered prefix into the cold store instead of hard-
-            // deleting it (same rolling-window retention as the single-partition
-            // `compact`), so a snapshot-format migration can still replay it. The
-            // segment is removed only after its events are durably in the cold
-            // store; if archiving fails we KEEP it rather than lose it.
-            if let Err(e) = archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end) {
-                tracing::warn!(
-                    "cold-archiving sealed segment {} failed: {e}; keeping it (not deleting)",
-                    seg.path.display()
-                );
-                break;
-            }
-            let _ = fs::remove_file(&seg.path);
+                .all(|(p, end)| exported.get(p).copied().unwrap_or(0) >= *end);
+            let snap_ok = seg.per_partition_end.len() <= covered.len()
+                && seg
+                    .per_partition_end
+                    .iter()
+                    .enumerate()
+                    .all(|(p, end)| covered.get(p).copied().unwrap_or(0) >= *end);
+            export_ok && snap_ok
+        },
+        |seg| archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end),
+        |seg| {
             let _ = fs::remove_file(shared.pp_meta_path(seg.start));
-            sealed.remove(0);
-            removed += 1;
-        } else {
-            break;
-        }
-    }
-    if removed > 0 {
-        fsync_dir(&shared.dir);
-    }
-    removed
+        },
+    )
 }
 
 /// How a boot read-model catch-up must treat one shard, given its persisted
@@ -3904,6 +3955,9 @@ pub fn catch_up_shard_legacy(
     if shard.backfill_retained_definition_versions(state)? {
         log_definition_versions_backfill();
     }
+    if shard.backfill_sequence_flows(events)? {
+        log_sequence_flows_backfill();
+    }
     let backfilled = shard.backfill_pending_event_waits(state)?;
     if backfilled {
         tracing::info!(
@@ -3922,6 +3976,14 @@ pub fn catch_up_shard_legacy(
         backfilled,
         redeliver,
     })
+}
+
+/// Logs the one-time taken-flow backfill of an upgraded read model (#3241).
+fn log_sequence_flows_backfill() {
+    tracing::info!(
+        "backfilled taken sequence flows from the surviving journal after the \
+         read-model schema upgrade (flows below the compaction floor stay unknown)"
+    );
 }
 
 /// Where boot catch-up sends the unexported journal tail (#2634).
@@ -4009,6 +4071,12 @@ pub fn catch_up_shard(
                     "backfilled open timer/signal/conditional waits from the engine snapshot \
                      after the read-model schema upgrade"
                 );
+            }
+            // #3241: a store upgraded from before `sequence_flows_taken`
+            // backfills its taken flows from the surviving journal (the tail
+            // replay below then retracts any instance it deletes).
+            if shard.backfill_sequence_flows(surviving.iter().copied())? {
+                log_sequence_flows_backfill();
             }
             if skip < surviving.len() {
                 redeliver = route_tail(shard, &surviving[skip..], route)?;
@@ -4123,6 +4191,434 @@ fn log_definition_versions_backfill() {
     );
 }
 
+/// Reconciles a live shard with an engine `state` adopted from a leader's Raft
+/// snapshot at runtime (#2589). The exporter runs it in channel order, so every
+/// event journaled before the adoption is already projected and the cursor
+/// already counts it. Non-destructive and atomic
+/// ([`crate::readstore::ReadStore::reconcile_from_engine_state`]): no reset, so
+/// the event-derived history the snapshot cannot rebuild (completed element
+/// instances, job update timestamps, terminal history) survives, and the cursor
+/// is never touched — a failed attempt leaves the shard exactly as it was, so a
+/// retry is safe. Returns the net change in Active instance rows.
+pub fn reseed_from_adopted_state(
+    shard: &crate::readstore::ReadStore,
+    state: &nanobpmn_engine_core::State,
+) -> rusqlite::Result<i64> {
+    // The adopted state's instances never flowed through this shard, so the
+    // correlation GC can no longer prove absence (#2291 review).
+    shard.disable_correlation_gc()?;
+    // One transaction, deletions and tombstones included (#2278, #2589
+    // review): a second transaction here could fail after the first
+    // committed, and the retry would then report a zero gauge delta.
+    shard.reconcile_from_engine_state(state)
+}
+
+/// The prefix of a durable "read-model reconciliation pending" marker file
+/// (#2589): written in the journal directory before a runtime snapshot
+/// adoption is published, removed once the exporter has reconciled the shard.
+/// A marker that survives a restart makes boot catch-up reconcile the shard
+/// from the recovered engine state, so a crash between adoption and the
+/// exporter's reconcile never leaves the snapshot-only state unprojected.
+const RESEED_PENDING_PREFIX: &str = "read-model-reseed-pending-p";
+
+/// Durably records that `partition`'s read model must be reconciled with an
+/// adopted snapshot (#2589), together with the adopted `state` itself: the
+/// adoption evicts the snapshot's terminal shells from memory right after, so
+/// a later checkpoint no longer holds them and boot could not project them
+/// from the recovered state alone. Each adoption gets its own file, so the
+/// exporter clearing one adoption's marker never clears a later one's. The
+/// file appears atomically (written and fsynced under a temporary name, then
+/// renamed), so a crash never leaves a torn marker. Returns the path to hand
+/// to [`clear_reseed_pending`] once reconciled.
+///
+/// `fence` is the journal position the adopted snapshot covers: `partition`'s
+/// cumulative event count at the adoption (the unit of the shard's
+/// `exported_position`). Every event below it is already reflected in
+/// `state`; boot uses it to skip them (see
+/// [`restore_pending_reseeds_before_tail`]).
+pub fn mark_reseed_pending(
+    dir: &Path,
+    partition: u64,
+    fence: u64,
+    state: &nanobpmn_engine_core::State,
+) -> io::Result<PathBuf> {
+    // The name orders adoptions durably (#2589 review): by fence, then by a
+    // generation one past every marker of this partition still on disk. Both
+    // survive a restart and neither depends on the wall clock, so a clock
+    // stepping backwards can never reorder two adoptions.
+    // Surviving `.based` sidecars count too (#2589 review): a crash between
+    // removing a marker and its sidecar leaves a confirmation behind, and a
+    // new marker reusing that name would look checkpointed prematurely.
+    let generation = next_reseed_generation(dir, partition)?;
+    let name = format!("{RESEED_PENDING_PREFIX}{partition}-{fence:020}-{generation:020}");
+    let path = dir.join(&name);
+    // Defence in depth: never inherit a confirmation for this pathname.
+    remove_if_present(&based_path(&path))?;
+    let tmp = dir.join(format!(".{name}.tmp"));
+    let written = (|| {
+        let file = fs::File::create(&tmp)?;
+        let mut out = io::BufWriter::new(file);
+        let marker = ReseedMarkerRef { fence, state };
+        serde_json::to_writer(&mut out, &marker).map_err(io::Error::other)?;
+        let file = out.into_inner().map_err(|e| e.into_error())?;
+        file.sync_all()?;
+        fs::rename(&tmp, &path)?;
+        sync_marker_dir(dir)
+    })();
+    if let Err(e) = written {
+        let _ = fs::remove_file(&tmp);
+        let _ = fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
+}
+
+/// The on-disk form of a reconcile marker (#2589): the adopted state plus the
+/// journal position it covers.
+#[derive(serde::Serialize)]
+struct ReseedMarkerRef<'a> {
+    fence: u64,
+    state: &'a nanobpmn_engine_core::State,
+}
+
+/// A reconcile marker read back from disk (#2589).
+#[derive(serde::Deserialize)]
+pub struct ReseedMarker {
+    /// The journal position (cumulative partition event count) the adopted
+    /// snapshot covers.
+    pub fence: u64,
+    /// The adopted engine state.
+    pub state: nanobpmn_engine_core::State,
+}
+
+/// Makes a marker's rename durable (#2589). On Unix a directory fsync failure
+/// is fatal: the marker might not survive a crash, so the adoption must not
+/// proceed. Windows cannot open a directory as a file to fsync it (the rename
+/// is durable by other means there), so the step is skipped, as
+/// `history_archive.rs` does.
+fn sync_marker_dir(dir: &Path) -> io::Result<()> {
+    #[cfg(unix)]
+    {
+        fs::File::open(dir)?.sync_all()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = dir;
+        Ok(())
+    }
+}
+
+/// Every pending reconciliation marker of `partition` in `dir` (#2589), in
+/// creation order. A missing directory holds no markers; any other directory
+/// or entry read error is returned, since treating it as "nothing pending"
+/// would let boot skip a required reconcile.
+pub fn pending_reseeds(dir: &Path, partition: u64) -> io::Result<Vec<PathBuf>> {
+    Ok(pending_reseed_entries(dir, partition)?
+        .into_iter()
+        .map(|(_, _, p)| p)
+        .collect())
+}
+
+/// Every pending marker of `partition` as `(fence, generation, path)`, sorted
+/// in adoption order (#2589 review). Generations rise strictly with each
+/// adoption while its predecessors' markers remain, and fences never fall, so
+/// the sort by `(generation, fence)` is the adoption order.
+fn pending_reseed_entries(dir: &Path, partition: u64) -> io::Result<Vec<(u64, u64, PathBuf)>> {
+    let prefix = format!("{RESEED_PENDING_PREFIX}{partition}-");
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut found: Vec<(u64, u64, PathBuf)> = Vec::new();
+    for entry in entries {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let Some((fence, generation)) = rest.split_once('-') else {
+            continue;
+        };
+        if let (Ok(fence), Ok(generation)) = (fence.parse(), generation.parse()) {
+            found.push((fence, generation, entry.path()));
+        }
+    }
+    found.sort_by_key(|(fence, generation, _)| (*generation, *fence));
+    Ok(found)
+}
+
+/// The generation for `partition`'s next marker (#2589 review): one past the
+/// highest generation any marker OR leftover `.based` sidecar of the partition
+/// still on disk carries, so a fresh marker never reuses a pathname whose
+/// orphaned confirmation survived a crash.
+fn next_reseed_generation(dir: &Path, partition: u64) -> io::Result<u64> {
+    let prefix = format!("{RESEED_PENDING_PREFIX}{partition}-");
+    let entries = match fs::read_dir(dir) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(0),
+        Err(e) => return Err(e),
+    };
+    let mut next = 0u64;
+    for entry in entries {
+        let name = entry?.file_name().to_string_lossy().into_owned();
+        let Some(rest) = name.strip_prefix(&prefix) else {
+            continue;
+        };
+        let rest = rest.strip_suffix(RESEED_BASED_SUFFIX).unwrap_or(rest);
+        let Some((fence, generation)) = rest.split_once('-') else {
+            continue;
+        };
+        if let (Ok(_), Ok(generation)) = (fence.parse::<u64>(), generation.parse::<u64>()) {
+            next = next.max(generation.saturating_add(1));
+        }
+    }
+    Ok(next)
+}
+
+/// Reads the adopted state and fence a pending marker carries (#2589). An
+/// unreadable marker is an error: silently skipping it would drop its
+/// snapshot-only rows.
+pub fn read_reseed_pending(path: &Path) -> io::Result<ReseedMarker> {
+    let reader = io::BufReader::new(fs::File::open(path)?);
+    serde_json::from_reader(reader).map_err(|e| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!(
+                "unreadable read-model reconcile marker {}: {e}",
+                path.display()
+            ),
+        )
+    })
+}
+
+/// Removes a reconciliation marker once its reconcile committed (#2589),
+/// together with every EARLIER marker of the same partition: the committed
+/// reconcile brought the shard to a newer adoption, so an older marker whose
+/// own removal failed is superseded and replaying it at boot would regress
+/// the shard (#2589 review). A marker already gone is fine.
+pub fn clear_reseed_pending(path: &Path) -> io::Result<()> {
+    if let (Some(dir), Some(name)) = (path.parent(), path.file_name()) {
+        let name = name.to_string_lossy();
+        if let Some(rest) = name.strip_prefix(RESEED_PENDING_PREFIX)
+            && let Some((partition, _)) = rest.split_once('-')
+            && let Ok(partition) = partition.parse::<u64>()
+        {
+            let entries = pending_reseed_entries(dir, partition)?;
+            if let Some(pos) = entries.iter().position(|(_, _, p)| p == path) {
+                for (_, _, older) in &entries[..pos] {
+                    remove_marker(older)?;
+                }
+            }
+        }
+    }
+    remove_marker(path)
+}
+
+fn remove_marker(path: &Path) -> io::Result<()> {
+    remove_if_present(path)?;
+    remove_if_present(&based_path(path))
+}
+
+fn remove_if_present(path: &Path) -> io::Result<()> {
+    match fs::remove_file(path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e),
+    }
+}
+
+/// The suffix of a marker's "adoption checkpointed" sidecar (#2589 review).
+/// It never parses as a marker generation, so the marker scan skips it.
+const RESEED_BASED_SUFFIX: &str = ".based";
+
+fn based_path(marker: &Path) -> PathBuf {
+    let mut name = marker.as_os_str().to_owned();
+    name.push(RESEED_BASED_SUFFIX);
+    PathBuf::from(name)
+}
+
+/// Durably records that the adoption behind `marker` is checkpointed as the
+/// journal's recovery base (#2589 review), so the recovered boot engine state
+/// covers it and boot may reconcile against it
+/// ([`finish_pending_reseeds`]). A marker the exporter already cleared needs
+/// no confirmation.
+pub fn confirm_reseed_based(marker: &Path) -> io::Result<()> {
+    if !marker.exists() {
+        return Ok(());
+    }
+    let based = based_path(marker);
+    fs::File::create(&based)?.sync_all()?;
+    if let Some(dir) = marker.parent() {
+        sync_marker_dir(dir)?;
+    }
+    // The exporter may have cleared the marker meanwhile: drop the sidecar
+    // rather than leave it orphaned.
+    if !marker.exists() {
+        remove_if_present(&based)?;
+    }
+    Ok(())
+}
+
+/// Whether the adoption behind `marker` was checkpointed as the recovery
+/// base (see [`confirm_reseed_based`]).
+fn reseed_is_based(marker: &Path) -> bool {
+    based_path(marker).exists()
+}
+
+/// Boot step that must run BEFORE [`catch_up_shard`] replays the surviving
+/// tail (#2589 review): finishes every runtime snapshot adoption whose
+/// reconcile never committed before the restart (its marker survived), in
+/// adoption order. Each marker's full adopted state (definitions, instances,
+/// element instances, jobs, ...) is reconciled into the shard, exactly as the
+/// exporter would have at the adoption, and the shard's cursor is then raised
+/// to the marker's fence, so the tail replay skips every event at or below the
+/// position the snapshot covers. That holds whether or not pre-adoption
+/// events are still in the tail: none of them is ever projected over the
+/// newer snapshot rows.
+///
+/// A marker whose fence is already behind the cursor is skipped: the exporter
+/// only projects events past an adoption after that adoption's reconcile
+/// committed, so its state is already in the shard, and restoring it again
+/// would regress rows later events moved on. A no-op with
+/// [`TailRoute::Redeliver`], whose local shard is not the projection.
+pub fn restore_pending_reseeds_before_tail(
+    shard: &crate::readstore::ReadStore,
+    dir: &Path,
+    partition: u64,
+    floor: u64,
+    surviving: &[&Event],
+    route: TailRoute,
+) -> io::Result<()> {
+    if route != TailRoute::Local {
+        return Ok(());
+    }
+    let end = floor.saturating_add(surviving.len() as u64);
+    for path in pending_reseeds(dir, partition)? {
+        let marker = read_reseed_pending(&path)?;
+        let cursor = shard.exported_position() as u64;
+        if cursor > marker.fence {
+            continue;
+        }
+        // #2589 review: first project every still-available event below the
+        // fence. The adopted state cannot carry what those events did to
+        // rows it no longer holds (a completion, a history deletion between
+        // two adoptions), and the reconcile below overrides whatever they
+        // set on rows it does hold.
+        let from = cursor.max(floor);
+        let to = marker.fence.min(end);
+        if cursor < floor {
+            // #2589 review: the shard sits below the compaction floor (it was
+            // reset), and planting the cursor at this fence bypasses the
+            // `CompactedGap` path that would restore completed history from
+            // the durable terminal archive. Restore it here, exactly as that
+            // path does, then retract every deletion in the skipped interval
+            // so the archive never resurrects history deleted there.
+            restore_terminal_archive_below_floor(shard, &surviving[..span(floor, to)?])
+                .map_err(io::Error::other)?;
+        }
+        if from == cursor && from < to {
+            // #2589 review: an event in the interval may reference a
+            // deployment only an earlier adoption supplied (a migration to
+            // it); after a shard reset that definition exists nowhere but in
+            // this marker's state. Restore the definitions first -- upserts
+            // only, so no snapshot deletion or runtime row lands before its
+            // adoption boundary.
+            shard
+                .restore_definition_prerequisites(&marker.state)
+                .map_err(io::Error::other)?;
+            let lo = usize::try_from(from - floor).map_err(io::Error::other)?;
+            let hi = usize::try_from(to - floor).map_err(io::Error::other)?;
+            shard.export(&surviving[lo..hi]).map_err(io::Error::other)?;
+        }
+        reseed_from_adopted_state(shard, &marker.state).map_err(io::Error::other)?;
+        let cursor = shard.exported_position() as u64;
+        let skip =
+            usize::try_from(marker.fence.saturating_sub(cursor)).map_err(io::Error::other)?;
+        shard.advance_exported(skip).map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
+/// Offset of absolute position `to` into a surviving tail starting at `floor`.
+fn span(floor: u64, to: u64) -> io::Result<usize> {
+    usize::try_from(to.saturating_sub(floor)).map_err(io::Error::other)
+}
+
+/// Restores completed history from the durable terminal-audit archive into a
+/// shard recovering from below the compaction floor, then retracts the
+/// deletions in `skipped` (events the cursor will be planted past without
+/// exporting). Shared by the engine-state reprojection and the pending-adoption
+/// boot path so neither drops archived history (#831, #1948, #2589).
+fn restore_terminal_archive_below_floor(
+    shard: &crate::readstore::ReadStore,
+    skipped: &[&Event],
+) -> rusqlite::Result<()> {
+    // Best-effort: an archive read failure must not abort boot recovery of
+    // the live state.
+    match shard.replay_terminal_archive() {
+        Ok(restored) if restored > 0 => tracing::info!(
+            restored,
+            "restored {restored} terminal/completed process instances from the durable \
+             terminal-audit archive during below-floor recovery (issue #831)"
+        ),
+        Ok(_) => {}
+        Err(e) => tracing::warn!(
+            error = %e,
+            "could not replay the durable terminal-audit archive during below-floor \
+             recovery (issue #831); live instances are still recovered"
+        ),
+    }
+    shard.retract_deleted_history(skipped.iter().copied())
+}
+
+/// Boot half of the #2589 adoption reconcile, run after [`catch_up_shard`]
+/// projected the tail past every marker's fence: reconciles the shard with
+/// the recovered boot engine `state` (idempotent) and clears the markers,
+/// only after that commits. With [`TailRoute::Redeliver`] the local shard is
+/// not the projection (the tail is re-shipped to the remote sink, whose
+/// reconcile is a no-op), so the markers are only cleared. Returns whether a
+/// reconcile ran.
+pub fn finish_pending_reseeds(
+    shard: &crate::readstore::ReadStore,
+    dir: &Path,
+    partition: u64,
+    state: Option<&nanobpmn_engine_core::State>,
+    route: TailRoute,
+) -> io::Result<bool> {
+    let pending = pending_reseeds(dir, partition)?;
+    if pending.is_empty() {
+        return Ok(false);
+    }
+    // #2589 review: a crash after the marker was written but before its
+    // adoption became the recovery base boots an engine OLDER than the
+    // adopted state the marker restored. Reconciling that state would
+    // terminate the adoption's active elements, and a later re-adoption
+    // cannot reopen terminal rows, so defer: keep the markers (the restored
+    // snapshot rows stand) until an authoritative adoption supersedes them.
+    if route == TailRoute::Local
+        && pending
+            .last()
+            .is_some_and(|newest| !reseed_is_based(newest))
+    {
+        tracing::warn!(
+            partition,
+            "read-model reconcile deferred: the newest adopted snapshot was never \
+             checkpointed as the recovery base (#2589)"
+        );
+        return Ok(false);
+    }
+    let mut ran = false;
+    if let (TailRoute::Local, Some(state)) = (route, state) {
+        reseed_from_adopted_state(shard, state).map_err(io::Error::other)?;
+        ran = true;
+    }
+    for path in &pending {
+        clear_reseed_pending(path)?;
+    }
+    Ok(ran)
+}
+
 /// Resets a shard and reprojects it from the authoritative boot engine `state`,
 /// then plants the absolute cursor at `total` (== `floor + surviving.len()`, the
 /// full projected event count this state already reflects). Setting the cursor is
@@ -4137,33 +4633,15 @@ fn reseed_from_engine_state(
 ) -> rusqlite::Result<()> {
     shard.reset_for_reseed()?;
     shard.seed_from_engine_state(state)?;
+    // #3206 review: the snapshot carries no traversal history, so the
+    // surviving tail's taken flows are projected here, before the tail's
+    // history deletions are retracted below.
+    shard.restore_surviving_sequence_flows(surviving.iter().copied())?;
     // Replay the durable terminal-audit archive on top of the live snapshot
-    // (issue #831): the snapshot only carries live instances, so completed/
-    // terminal history — which lived only in the read model — is restored here
-    // from its durable home. Best-effort: an archive read failure must not abort
-    // boot recovery of the (already reprojected) live state.
-    match shard.replay_terminal_archive() {
-        Ok(restored) if restored > 0 => tracing::info!(
-            restored,
-            "restored {restored} terminal/completed process instances from the durable \
-             terminal-audit archive on top of the engine-snapshot reprojection (issue #831)"
-        ),
-        Ok(_) => {}
-        Err(e) => tracing::warn!(
-            error = %e,
-            "could not replay the durable terminal-audit archive during reprojection \
-             (issue #831); live instances are still recovered from the engine snapshot"
-        ),
-    }
-    // #1948: the cursor is planted past the surviving tail WITHOUT exporting it,
-    // so a history deletion committed in that tail but never exported would
-    // otherwise leave the just-restored archive history searchable. Retract
-    // every surviving deletion from both the live store and the archive before
-    // advancing. Deletions already compacted below the floor are not visible
-    // here; the normal export path retracts the archive before the cursor
-    // advances, so those were retracted unless the read model lagged behind
-    // compaction itself.
-    shard.retract_deleted_history(surviving.iter().copied())?;
+    // (issue #831): the snapshot only carries live instances. #1948: the
+    // cursor is planted past the surviving tail WITHOUT exporting it, so every
+    // surviving deletion is retracted from the live store and the archive.
+    restore_terminal_archive_below_floor(shard, surviving)?;
     if total > 0 {
         shard.advance_exported(total as usize)?;
     }
@@ -4226,8 +4704,10 @@ mod tests {
     use std::os::unix::fs::PermissionsExt;
 
     use nanobpmn_engine_core::{
-        Command, PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+        Command, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+        PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
+        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
     };
 
@@ -5457,6 +5937,156 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+    /// #3270: compaction must not hold the sealed-segment registry lock while
+    /// it archives (decodes + deflates) a segment — that can take minutes on a
+    /// multi-GB segment and stalled every other registry user meanwhile.
+    #[test]
+    fn compaction_does_not_hold_the_sealed_registry_across_the_archive() {
+        let dir = temp_dir("compact-unlocked");
+        let (mut journal, recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let shared = Arc::clone(&recovery.shared);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let (_snap, covered) = journal.snapshot_and_rotate().expect("snapshot+rotate");
+        let archived = std::cell::Cell::new(0usize);
+        let removed = compact_prefix_with(
+            &shared,
+            |seg| seg.end <= covered,
+            |seg| {
+                assert!(
+                    shared.sealed.try_lock().is_ok(),
+                    "sealed registry is locked during the archive"
+                );
+                archived.set(archived.get() + 1);
+                archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end)
+            },
+            |_| {},
+        );
+        assert_eq!((removed, archived.get()), (1, 1));
+        assert!(shared.sealed.lock().unwrap().is_empty());
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// A failed archive keeps that segment and every later one (never a gap).
+    #[test]
+    fn compaction_keeps_the_segment_whose_archive_fails() {
+        let dir = temp_dir("compact-archive-fail");
+        let (mut journal, recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let shared = Arc::clone(&recovery.shared);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let (_snap, covered) = journal.snapshot_and_rotate().expect("snapshot+rotate");
+        let removed = compact_prefix_with(
+            &shared,
+            |seg| seg.end <= covered,
+            |_| Err(io::Error::other("injected")),
+            |_| {},
+        );
+        assert_eq!(removed, 0);
+        let sealed = shared.sealed.lock().unwrap();
+        assert_eq!(sealed.len(), 1);
+        assert!(sealed[0].path.exists(), "the hot segment must survive");
+        drop(sealed);
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3270: the sustained-backlog stall. While a compaction cycle holds the
+    /// checkpoint permit and is stuck archiving a (multi-GB, in production)
+    /// sealed segment, the writer must keep appending, acking durable writes and
+    /// sealing (snapshot + rotate) under load. On `main` the archive ran under
+    /// the sealed-registry lock, so the writer's next seal blocked on it and every
+    /// later append's durable ack stalled until the archive finished.
+    #[test]
+    fn appends_acks_and_seals_progress_while_compaction_archives() {
+        use std::sync::mpsc;
+        use std::time::Duration;
+
+        let dir = temp_dir("compact-concurrent");
+        let (mut journal, recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let shared = Arc::clone(&recovery.shared);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        // A backlog of sealed segments, all covered by the latest snapshot.
+        let mut covered = 0;
+        for _ in 0..3 {
+            for _ in 0..20 {
+                let _ = journal
+                    .apply_synced(Command::create_instance("demo"))
+                    .unwrap();
+            }
+            covered = journal.snapshot_and_rotate().expect("snapshot+rotate").1;
+        }
+        assert_eq!(shared.sealed.lock().unwrap().len(), 3);
+
+        let (entered_tx, entered_rx) = mpsc::channel::<()>();
+        let (release_tx, release_rx) = mpsc::channel::<()>();
+        let compactor = {
+            let shared = Arc::clone(&shared);
+            std::thread::spawn(move || {
+                let _permit = shared.try_checkpoint_permit().expect("gate free");
+                let release = std::sync::Mutex::new(Some(release_rx));
+                compact_prefix_with(
+                    &shared,
+                    |seg| seg.end <= covered,
+                    |seg| {
+                        // The first archive stands in for a minutes-long
+                        // multi-GB deflate: hold it until the load has run.
+                        if let Some(rx) = release.lock().unwrap().take() {
+                            let _ = entered_tx.send(());
+                            let _ = rx.recv_timeout(Duration::from_secs(60));
+                        }
+                        archive_cold_segment(&shared.dir, &seg.path, seg.start, seg.end)
+                    },
+                    |_| {},
+                )
+            })
+        };
+        entered_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("compaction reached the archive");
+        assert!(
+            shared.try_checkpoint_permit().is_none(),
+            "compaction holds the checkpoint gate"
+        );
+
+        // Sustained load on another thread: durable appends plus snapshot +
+        // rotate (each rotate seals a segment: the writer's registry write).
+        let (done_tx, done_rx) = mpsc::channel();
+        let load = std::thread::spawn(move || {
+            for _ in 0..3 {
+                for _ in 0..20 {
+                    let _ = journal
+                        .apply_synced(Command::create_instance("demo"))
+                        .unwrap();
+                }
+                let _ = journal.snapshot_and_rotate().expect("snapshot+rotate");
+            }
+            let _ = done_tx.send(());
+            journal
+        });
+        let progressed = done_rx.recv_timeout(Duration::from_secs(30));
+        let _ = release_tx.send(());
+        let removed = compactor.join().unwrap();
+        let journal = load.join().unwrap();
+        assert!(
+            progressed.is_ok(),
+            "appends/acks/seals stalled while compaction archived"
+        );
+        assert_eq!(removed, 3);
+        // The three segments sealed under load survive compaction's drop.
+        assert_eq!(shared.sealed.lock().unwrap().len(), 3);
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn compaction_respects_the_watermark() {
         let dir = temp_dir("watermark");
@@ -7032,6 +7662,77 @@ mod tests {
     /// snapshot, so an older version the engine retains is visible again and
     /// deleting the latest restores it — WITHOUT resetting any other projected
     /// history (a standalone decision evaluation lives only in the read model).
+    /// #3241: a read model written before `sequence_flows_taken` (v38) is
+    /// warm-resumed with its cursor past every `SequenceFlowTaken`; the boot
+    /// catch-up backfills the taken flows from the surviving journal.
+    #[test]
+    fn v38_read_model_backfills_taken_flows_on_resume() {
+        let dir = temp_dir("readmodel-schema38-flows");
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let store_path = dir.join("read-model.sqlite");
+        let mut engine = crate::journal::Journal::in_memory_partition(0);
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .flow_id("f1")
+            .build()
+            .unwrap();
+        let mut events = Vec::new();
+        events.extend(
+            engine
+                .apply_synced(Command::DeployProcess(def))
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        events.extend(
+            engine
+                .apply_synced(Command::create_instance("p"))
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        let instance = events
+            .iter()
+            .find_map(|e| match e {
+                Event::SequenceFlowTaken { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .expect("a flow is taken");
+        {
+            let store = crate::readstore::ReadStore::open(Some(&store_path)).expect("read store");
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).expect("export");
+        }
+        {
+            // Rewind to v38: no taken-flow tables, cursor kept.
+            let conn = rusqlite::Connection::open(&store_path).expect("raw open");
+            conn.execute_batch(
+                "DROP TABLE sequence_flows_taken; DROP TABLE sequence_flow_ids_taken; \
+                 UPDATE meta SET v = 38 WHERE k = 'schema_version';",
+            )
+            .expect("rewind to v38");
+        }
+        let store = crate::readstore::ReadStore::open(Some(&store_path)).expect("migrated store");
+        assert!(store.sequence_flow_ids_taken(instance).is_empty());
+        let refs: Vec<&Event> = events.iter().collect();
+        catch_up_shard(
+            &store,
+            0,
+            &refs,
+            Some(engine.engine_state()),
+            TailRoute::Local,
+        )
+        .expect("catch up");
+        assert_eq!(store.exported_position(), events.len());
+        assert_eq!(
+            store.sequence_flow_ids_taken(instance),
+            vec!["f1".to_string()]
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn schema_28_upgrade_backfills_older_retained_drg_versions() {
         use crate::readstore::ReadStore;
@@ -7117,6 +7818,7 @@ mod tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .unwrap();
         let refs: Vec<&Event> = deleted.iter().collect();
@@ -7127,6 +7829,1168 @@ mod tests {
         assert_eq!(drgs.len(), 1, "v1 is visible after the backfill: {drgs:?}");
         assert_eq!(drgs[0].drg_key, v1);
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589: a runtime Raft snapshot adoption must reconcile the live read
+    /// model with the adopted state (snapshot-only deployments and instances
+    /// were never projected), keep the cursor at the already-projected
+    /// position, report the Active-row change for the in-flight gauge, and
+    /// close the rows of the superseded state the snapshot proves settled.
+    #[test]
+    fn adopted_snapshot_reconciles_the_live_read_model_and_keeps_the_cursor() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        // The leader's state: a deployment and two live instances this
+        // follower never projected.
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let _ = leader.apply_synced(Command::DeployProcess(demo())).unwrap();
+        let _ = leader
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let _ = leader
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+
+        // The follower's read model: an unrelated projection.
+        let mut stale = crate::journal::Journal::in_memory_partition(0);
+        let events = stale.apply_synced(Command::DeployProcess(demo())).unwrap();
+        let mut all: Vec<Event> = events.to_vec();
+        all.extend(
+            stale
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+        let cursor = store.exported_position();
+        assert_eq!(store.active_instance_count(), 1);
+
+        let delta = ProjectionSink::reseed_from_adopted_state(&store, leader.engine_state())
+            .expect("reconcile");
+
+        let leader_keys: Vec<_> = leader.engine_state().instances.keys().copied().collect();
+        for key in &leader_keys {
+            assert!(
+                store.process_instance(*key).is_some(),
+                "the read model must hold the adopted instance {key}"
+            );
+        }
+        assert_eq!(
+            delta,
+            store.active_instance_count() as i64 - 1,
+            "the reconcile reports the net Active-row change for the gauge"
+        );
+        assert_eq!(
+            store.exported_position(),
+            cursor,
+            "the reconcile must keep the cursor at the already-projected position"
+        );
+    }
+
+    fn two_task_demo() -> nanobpmn_engine_core::ProcessDefinition {
+        ProcessBuilder::new("demo")
+            .start_event("start")
+            .service_task("first", "first-work")
+            .service_task("second", "second-work")
+            .end_event("end")
+            .connect("start", "first")
+            .connect("first", "second")
+            .connect("second", "end")
+            .build()
+            .expect("valid two-task process")
+    }
+
+    /// #2589 review (data loss): adopting a snapshot must not delete the
+    /// event-derived history the snapshot cannot rebuild. A completed task
+    /// followed by a waiting task keeps its completed element-instance and job
+    /// rows, and a job whose lock expired keeps its `last_update_ms` (the
+    /// snapshot only knows its creation instant), even when the adopted state
+    /// is the very state the read model already reflects.
+    #[test]
+    fn adoption_reconcile_keeps_event_derived_history() {
+        use nanobpmn_engine_core::{Command, JobState};
+        use nanobpmn_read_model::ElementInstanceState;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut all: Vec<Event> = Vec::new();
+        let run = |j: &mut crate::journal::Journal, c: Command, all: &mut Vec<Event>| {
+            all.extend(j.apply_synced(c).unwrap().iter().cloned());
+        };
+        run(&mut j, Command::DeployProcess(two_task_demo()), &mut all);
+        run(&mut j, Command::create_instance("demo"), &mut all);
+        let first = j.activate_jobs("first-work", "w", 1, 1_000, 0);
+        run(&mut j, Command::complete_job(first[0].key), &mut all);
+        // The waiting task's job: activated, then its lock expires.
+        let second = j.activate_jobs("second-work", "w", 1, 1_000, 10);
+        run(&mut j, Command::ExpireJobs { now: 50_000 }, &mut all);
+
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+        let elements_before = store.element_instances();
+        let completed_before: Vec<_> = elements_before
+            .iter()
+            .filter(|e| e.state == ElementInstanceState::Completed)
+            .map(|e| (e.element_instance_key, e.end_date_ms))
+            .collect();
+        assert!(
+            !completed_before.is_empty(),
+            "the completed first task is projected"
+        );
+        let jobs_before = store.jobs();
+        let expired_before = jobs_before
+            .iter()
+            .find(|r| r.key == second[0].key)
+            .expect("the expired job's row");
+        assert_eq!(expired_before.state, JobState::Created);
+
+        let delta =
+            ProjectionSink::reseed_from_adopted_state(&store, j.engine_state()).expect("reconcile");
+        assert_eq!(delta, 0, "an unchanged snapshot moves no Active row");
+
+        let completed_after: Vec<_> = store
+            .element_instances()
+            .iter()
+            .filter(|e| e.state == ElementInstanceState::Completed)
+            .map(|e| (e.element_instance_key, e.end_date_ms))
+            .collect();
+        assert_eq!(
+            completed_after, completed_before,
+            "completed element-instance history must survive the adoption"
+        );
+        let jobs_after = store.jobs();
+        let first_after = jobs_after
+            .iter()
+            .find(|r| r.key == first[0].key)
+            .expect("the completed job's row survives");
+        assert_eq!(first_after.state, JobState::Completed);
+        assert_eq!(
+            first_after.worker.as_deref(),
+            Some("w"),
+            "a completed job keeps its worker attribution on adoption"
+        );
+        let expired_after = jobs_after
+            .iter()
+            .find(|r| r.key == second[0].key)
+            .expect("the expired job's row");
+        assert_eq!(
+            expired_after.last_update_ms, expired_before.last_update_ms,
+            "a job's last_update_ms must never move backwards on adoption"
+        );
+        assert_eq!(expired_after.state, JobState::Created);
+        assert_eq!(
+            expired_after.worker, None,
+            "a released job sheds its stale owner"
+        );
+    }
+
+    /// #2589 review: rows of an instance the adopted snapshot retains, which
+    /// the snapshot proves settled (an element no longer open, a job no longer
+    /// held), are closed; the instance state follows the snapshot.
+    #[test]
+    fn adoption_reconcile_closes_rows_the_snapshot_settled() {
+        use nanobpmn_engine_core::{Command, JobState};
+        use nanobpmn_read_model::ElementInstanceState;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut projected: Vec<Event> = Vec::new();
+        projected.extend(
+            j.apply_synced(Command::DeployProcess(two_task_demo()))
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        projected.extend(
+            j.apply_synced(Command::create_instance("demo"))
+                .unwrap()
+                .iter()
+                .cloned(),
+        );
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&projected.iter().collect::<Vec<_>>())
+            .expect("export");
+        // The leader moves on: the first task completes (never projected here).
+        let first = j.activate_jobs("first-work", "w", 1, 1_000, 0);
+        let _ = j.apply_synced(Command::complete_job(first[0].key)).unwrap();
+        // Keep the snapshot's view that the first job is gone.
+        let mut adopted = j.engine_state().clone();
+        adopted.jobs.remove(&first[0].key);
+
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+
+        let first_row = store
+            .element_instances()
+            .into_iter()
+            .find(|e| e.element_id == "first")
+            .expect("the first task row");
+        assert_eq!(first_row.state, ElementInstanceState::Terminated);
+        assert!(first_row.end_date_ms.is_some());
+        assert!(
+            store
+                .element_instances()
+                .iter()
+                .any(|e| e.element_id == "second" && e.state == ElementInstanceState::Active),
+            "the snapshot's open element is projected"
+        );
+        let job = store
+            .jobs()
+            .into_iter()
+            .find(|r| r.key == first[0].key)
+            .expect("the first job row");
+        assert_eq!(job.state, JobState::Canceled);
+        assert!(job.end_ms.is_some());
+    }
+
+    /// #2589 review: a crash after the marker was written but before the
+    /// adoption was checkpointed boots an engine older than the adopted
+    /// state. Boot must not reconcile that stale state (it would terminate
+    /// the adoption's active rows) and keeps the marker; once confirmed, the
+    /// reconcile runs and clears it together with its sidecar.
+    #[test]
+    fn boot_defers_reconcile_of_an_uncheckpointed_adoption() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-unbased-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let _ = leader.apply_synced(Command::DeployProcess(demo())).unwrap();
+        let stale = leader.engine_state().clone();
+        let _ = leader
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let marker = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
+        let store = ReadStore::open(None).expect("read store");
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local).unwrap();
+        assert_eq!(store.process_instances().len(), 1);
+        assert!(
+            !finish_pending_reseeds(&store, &dir, 0, Some(&stale), TailRoute::Local).unwrap(),
+            "a stale boot state is never reconciled"
+        );
+        assert_eq!(
+            store.process_instances()[0].state,
+            nanobpmn_engine_core::ProcessInstanceState::Active,
+            "the adopted active instance is not terminated"
+        );
+        assert_eq!(pending_reseeds(&dir, 0).unwrap(), vec![marker.clone()]);
+
+        confirm_reseed_based(&marker).unwrap();
+        assert!(based_path(&marker).exists());
+        assert!(
+            finish_pending_reseeds(
+                &store,
+                &dir,
+                0,
+                Some(leader.engine_state()),
+                TailRoute::Local
+            )
+            .unwrap()
+        );
+        assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
+        assert!(!based_path(&marker).exists(), "the sidecar is cleared too");
+        confirm_reseed_based(&marker).expect("confirming a cleared marker is a no-op");
+        assert!(!based_path(&marker).exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: an adoption whose exporter reconcile never committed
+    /// before a restart left its durable marker; boot catch-up reconciles the
+    /// shard with the recovered engine state and clears the marker. With the
+    /// remote tail route the marker is only cleared.
+    #[test]
+    fn boot_finishes_a_pending_adoption_reconcile() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let _ = leader.apply_synced(Command::DeployProcess(demo())).unwrap();
+        let _ = leader
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let store = ReadStore::open(None).expect("read store");
+
+        // No marker: nothing to do.
+        assert!(
+            !finish_pending_reseeds(
+                &store,
+                &dir,
+                0,
+                Some(leader.engine_state()),
+                TailRoute::Local
+            )
+            .unwrap()
+        );
+        assert!(store.process_instances().is_empty());
+
+        let other = mark_reseed_pending(&dir, 1, 0, leader.engine_state()).unwrap();
+        let first = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
+        let second = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
+        assert_ne!(first, second, "each adoption gets its own marker");
+        confirm_reseed_based(&second).unwrap();
+        assert!(
+            finish_pending_reseeds(
+                &store,
+                &dir,
+                0,
+                Some(leader.engine_state()),
+                TailRoute::Local
+            )
+            .unwrap()
+        );
+        assert_eq!(store.process_instances().len(), 1);
+        assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
+        assert!(other.exists(), "another partition's marker is untouched");
+
+        let third = mark_reseed_pending(&dir, 0, 0, leader.engine_state()).unwrap();
+        confirm_reseed_based(&third).unwrap();
+        let fresh = ReadStore::open(None).expect("read store");
+        assert!(
+            !finish_pending_reseeds(
+                &fresh,
+                &dir,
+                0,
+                Some(leader.engine_state()),
+                TailRoute::Redeliver
+            )
+            .unwrap()
+        );
+        assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
+        clear_reseed_pending(&other).unwrap();
+        clear_reseed_pending(&other).expect("clearing a gone marker is fine");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: the live reconcile aligns every snapshot-owned field of
+    /// a retained instance with the adopted state, not only rows it inserts:
+    /// a resolved incident clears its flags, a reassigned user task moves, a
+    /// settled timer wait disappears, a suspension and a migration land on the
+    /// instance row, and a resource deletion is applied.
+    #[test]
+    fn adoption_reconcile_refreshes_snapshot_owned_fields() {
+        use nanobpmn_engine_core::{Command, DeletedResourceKind, IncidentState};
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let task = ProcessBuilder::new("task")
+            .start_event("start")
+            .user_task("ut")
+            .end_event("end")
+            .connect("start", "ut")
+            .connect("ut", "end")
+            .build()
+            .expect("valid user-task process");
+        let wait = ProcessBuilder::new("wait")
+            .start_event("start")
+            .timer_intermediate_catch_event("t", 60_000)
+            .end_event("end")
+            .connect("start", "t")
+            .connect("t", "end")
+            .build()
+            .expect("valid timer process");
+        let target = ProcessBuilder::new("target")
+            .start_event("start")
+            .user_task("ut2")
+            .end_event("end")
+            .connect("start", "ut2")
+            .connect("ut2", "end")
+            .build()
+            .expect("valid target process");
+        let doomed = ProcessBuilder::new("doomed")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .expect("valid doomed process");
+
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut all: Vec<Event> = Vec::new();
+        let run = |j: &mut crate::journal::Journal, c: Command, all: &mut Vec<Event>| {
+            all.extend(j.apply_synced(c).unwrap().iter().cloned());
+        };
+        for def in [demo(), task, wait, target, doomed] {
+            run(&mut j, Command::DeployProcess(def), &mut all);
+        }
+        run(&mut j, Command::create_instance("task"), &mut all);
+        run(&mut j, Command::create_instance("wait"), &mut all);
+        run(&mut j, Command::create_instance("demo"), &mut all);
+        let job = j.activate_jobs("demo-work", "w", 1, 1_000, 0);
+        run(&mut j, Command::fail_job(job[0].key, 0, "boom"), &mut all);
+
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+        let incident = store.incidents().into_iter().next().expect("an incident");
+        assert_eq!(incident.state, IncidentState::Active);
+        assert!(
+            store
+                .process_instance(incident.instance_key)
+                .unwrap()
+                .has_incident
+        );
+        assert_eq!(store.event_waits().len(), 1, "the timer wait is projected");
+
+        // The adopted state differs only in snapshot-owned fields.
+        let mut adopted = j.engine_state().clone();
+        for inc in adopted.incidents.values_mut() {
+            inc.state = IncidentState::Resolved;
+        }
+        let ut = adopted.user_tasks.values_mut().next().expect("a user task");
+        ut.assignee = Some("bob".into());
+        ut.priority = 80;
+        let task_instance = ut.instance_key;
+        let wait_instance = adopted.timers.values().next().unwrap().instance_key;
+        adopted.timers.clear();
+        let target_key = adopted.processes["target"].key;
+        let doomed_key = adopted.processes["doomed"].key;
+        adopted
+            .deleted_resources
+            .insert(doomed_key, DeletedResourceKind::Process);
+        let wait_inst = adopted.instances.get_mut(&wait_instance).unwrap();
+        wait_inst.suspended_at = Some(123);
+        let task_inst = adopted.instances.get_mut(&task_instance).unwrap();
+        task_inst.process_id = "target".into();
+        task_inst.process_definition_key = target_key;
+        // A non-identity element mapping `ut` -> `ut2`.
+        for id in task_inst.active.values_mut() {
+            if id.as_str() == "ut" {
+                *id = "ut2".into();
+            }
+        }
+        for t in adopted.user_tasks.values_mut() {
+            t.element_id = "ut2".into();
+        }
+        for job in adopted.jobs.values_mut() {
+            if job.instance_key == task_instance {
+                job.element_id = "ut2".into();
+            }
+        }
+
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+
+        let incident = store.incidents().into_iter().next().unwrap();
+        assert_eq!(incident.state, IncidentState::Resolved);
+        assert!(
+            !store
+                .process_instance(incident.instance_key)
+                .unwrap()
+                .has_incident
+        );
+        assert!(
+            store
+                .element_instances()
+                .iter()
+                .all(|e| !e.has_incident && e.incident_key.is_none()),
+            "a resolved incident leaves no element flag"
+        );
+        let task_row = store.user_tasks().into_iter().next().unwrap();
+        assert_eq!(task_row.assignee.as_deref(), Some("bob"));
+        assert_eq!(task_row.priority, 80);
+        assert_eq!(task_row.process_definition_key, target_key.to_string());
+        assert_eq!(
+            task_row.element_id, "ut2",
+            "the mapped id lands on the task"
+        );
+        let el = store
+            .element_instances()
+            .into_iter()
+            .find(|e| e.element_instance_key == task_row.element_instance_key)
+            .expect("the task's element row");
+        assert_eq!(el.element_id, "ut2", "the mapped id lands on the element");
+        assert_eq!(el.element_type, "USER_TASK");
+        assert!(store.event_waits().is_empty(), "a settled wait is removed");
+        assert_eq!(
+            store
+                .process_instance(wait_instance)
+                .unwrap()
+                .suspended_date_ms,
+            Some(123)
+        );
+        assert_eq!(
+            store
+                .process_instance(task_instance)
+                .unwrap()
+                .process_definition_key,
+            target_key.to_string()
+        );
+        assert!(
+            store
+                .process_definitions()
+                .iter()
+                .all(|d| d.key != doomed_key),
+            "a snapshot-only deletion is applied"
+        );
+    }
+
+    /// #2589 review (round 5): an adoption reconcile must not blank or leave
+    /// stale any event-derived column the snapshot projection also owns — a
+    /// DRG's synthesized resource name on an unchanged snapshot, the
+    /// retry/ownership flags of an absent (now canceled) failed job, the
+    /// name/type of an element an identity-mapped migration re-homed, and the
+    /// definition identity of the migrated instance's variables.
+    #[test]
+    fn adoption_reconcile_keeps_derived_columns_consistent() {
+        use nanobpmn_engine_core::{Command, JobState};
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let src = ProcessBuilder::new("src")
+            .start_event("start")
+            .user_task("ut")
+            .end_event("end")
+            .connect("start", "ut")
+            .connect("ut", "end")
+            .build()
+            .expect("valid source process");
+        let dst = ProcessBuilder::new("dst")
+            .start_event("start")
+            .service_task("ut", "dst-work")
+            .end_event("end")
+            .connect("start", "ut")
+            .connect("ut", "end")
+            .build()
+            .expect("valid target process");
+        let drg = nanobpmn_engine_core::dmn::parse_dmn(
+            r#"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="greet" name="greet">
+              <decision id="base" name="Base">
+                <literalExpression id="bl"><text>"v1"</text></literalExpression>
+              </decision>
+            </definitions>"#,
+        )
+        .unwrap();
+
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut all: Vec<Event> = Vec::new();
+        let run = |j: &mut crate::journal::Journal, c: Command, all: &mut Vec<Event>| {
+            all.extend(j.apply_synced(c).unwrap().iter().cloned());
+        };
+        for def in [demo(), src, dst] {
+            run(&mut j, Command::DeployProcess(def), &mut all);
+        }
+        run(
+            &mut j,
+            Command::DeployDecisionRequirements(vec![drg]),
+            &mut all,
+        );
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("x".to_string(), nanobpmn_engine_core::Value::Bool(true));
+        run(&mut j, Command::create_instance_with("src", vars), &mut all);
+        run(&mut j, Command::create_instance("demo"), &mut all);
+        let job = j.activate_jobs("demo-work", "w", 1, 1_000, 0);
+        run(&mut j, Command::fail_job(job[0].key, 1, "boom"), &mut all);
+
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+        assert_eq!(store.decision_requirements()[0].resource_name, "greet.dmn");
+        let failed = store
+            .jobs()
+            .into_iter()
+            .find(|r| r.key == job[0].key)
+            .unwrap();
+        assert!(failed.has_failed_with_retries_left);
+
+        let mut adopted = j.engine_state().clone();
+        adopted.jobs.remove(&job[0].key);
+        let dst_key = adopted.processes["dst"].key;
+        let src_instance = *adopted
+            .instances
+            .iter()
+            .find(|(_, i)| i.process_id == "src")
+            .unwrap()
+            .0;
+        let inst = adopted.instances.get_mut(&src_instance).unwrap();
+        inst.process_id = "dst".into();
+        inst.process_definition_key = dst_key;
+
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+
+        assert_eq!(
+            store.decision_requirements()[0].resource_name,
+            "greet.dmn",
+            "an unchanged snapshot keeps the DRG resource name"
+        );
+        let canceled = store
+            .jobs()
+            .into_iter()
+            .find(|r| r.key == job[0].key)
+            .unwrap();
+        assert_eq!(canceled.state, JobState::Canceled);
+        assert!(
+            !canceled.has_failed_with_retries_left,
+            "no longer retry-eligible"
+        );
+        assert!(canceled.worker.is_none());
+        let el = store
+            .element_instances()
+            .into_iter()
+            .find(|e| e.instance_key == src_instance && e.element_id == "ut")
+            .expect("the migrated element row");
+        assert_eq!(
+            el.element_type, "SERVICE_TASK",
+            "target metadata on an unchanged id"
+        );
+        let var = store
+            .variables()
+            .into_iter()
+            .find(|v| v.instance_key == src_instance)
+            .expect("the instance variable");
+        assert_eq!(var.process_definition_id, "dst");
+        assert_eq!(var.process_definition_key, dst_key.to_string());
+    }
+
+    /// #2589 review: a job the snapshot re-homed to a target element, whose
+    /// row already went terminal before the adoption, takes the target
+    /// definition identity with the target element id, never pairing the new
+    /// id with the source definition.
+    #[test]
+    fn adoption_reconcile_rehomes_terminal_mapped_rows() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let dst = ProcessBuilder::new("dst")
+            .start_event("start")
+            .service_task("work2", "demo-work")
+            .end_event("end")
+            .connect("start", "work2")
+            .connect("work2", "end")
+            .build()
+            .expect("valid target process");
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut all = journal_events(
+            &mut j,
+            vec![
+                Command::DeployProcess(demo()),
+                Command::DeployProcess(dst),
+                Command::create_instance("demo"),
+                activate_demo_work(),
+            ],
+        );
+        let job = activated_job_key(&all);
+        let mut adopted = j.engine_state().clone();
+        all.extend(journal_events(&mut j, vec![Command::complete_job(job)]));
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+
+        let dst_key = adopted.processes["dst"].key;
+        for inst in adopted.instances.values_mut() {
+            inst.process_id = "dst".into();
+            inst.process_definition_key = dst_key;
+        }
+        adopted.jobs.get_mut(&job).unwrap().element_id = "work2".into();
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+
+        let row = store.jobs().into_iter().find(|r| r.key == job).unwrap();
+        assert_eq!(row.element_id, "work2");
+        assert_eq!(row.process_definition_id, "dst");
+        assert_eq!(row.process_definition_key, dst_key.to_string());
+    }
+
+    /// #2589 review: a business id only the adopted snapshot assigned to an
+    /// existing instance row lands on it, as the assignment event would.
+    #[test]
+    fn adoption_reconcile_applies_snapshot_business_id() {
+        use nanobpmn_engine_core::Command;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let mut j = crate::journal::Journal::in_memory_partition(0);
+        let mut all: Vec<Event> = Vec::new();
+        for c in [
+            Command::DeployProcess(demo()),
+            Command::create_instance("demo"),
+        ] {
+            all.extend(j.apply_synced(c).unwrap().iter().cloned());
+        }
+        let store = ReadStore::open(None).expect("read store");
+        store
+            .export(&all.iter().collect::<Vec<_>>())
+            .expect("export");
+        let mut adopted = j.engine_state().clone();
+        let inst = adopted.instances.values_mut().next().unwrap();
+        let key = inst.key;
+        assert!(store.process_instance(key).unwrap().business_id.is_none());
+        inst.business_id = Some("order-7".into());
+        ProjectionSink::reseed_from_adopted_state(&store, &adopted).expect("reconcile");
+        assert_eq!(
+            store.process_instance(key).unwrap().business_id.as_deref(),
+            Some("order-7")
+        );
+    }
+
+    /// Runs `commands` on `journal`, returning every journaled event.
+    fn journal_events(
+        journal: &mut crate::journal::Journal,
+        commands: Vec<nanobpmn_engine_core::Command>,
+    ) -> Vec<Event> {
+        let mut out = Vec::new();
+        for command in commands {
+            out.extend(journal.apply_synced(command).unwrap().iter().cloned());
+        }
+        out
+    }
+
+    fn activate_demo_work() -> nanobpmn_engine_core::Command {
+        nanobpmn_engine_core::Command::ActivateJobs {
+            job_type: "demo-work".into(),
+            worker: "w".into(),
+            max_jobs: 1,
+            timeout: 1_000,
+            now: 0,
+            fetch_variables: Vec::new(),
+            with_lease: false,
+        }
+    }
+
+    fn activated_job_key(events: &[Event]) -> u64 {
+        events
+            .iter()
+            .find_map(|e| match e {
+                Event::JobActivated { job_key, .. } => Some(*job_key),
+                _ => None,
+            })
+            .expect("a job was activated")
+    }
+
+    /// #2589 review: a restart with a pending adoption whose pre-adoption
+    /// journal events were never projected. Boot restores the marker's full
+    /// state (instances, element instances, jobs) before the tail and skips
+    /// every event below the marker's fence, so no row is duplicated or
+    /// regressed by an older event, and the post-adoption tail lands on top.
+    #[test]
+    fn boot_restores_marker_state_and_skips_pre_adoption_events() {
+        use nanobpmn_engine_core::{Command, ProcessInstanceState};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-fence-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let mut tail = journal_events(
+            &mut leader,
+            vec![
+                Command::DeployProcess(demo()),
+                Command::create_instance("demo"),
+                activate_demo_work(),
+            ],
+        );
+        let job = activated_job_key(&tail);
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::complete_job(job)],
+        ));
+        let adopted = leader.engine_state().clone();
+        let done: Vec<u64> = adopted.instances.keys().copied().collect();
+        assert_eq!(done.len(), 1);
+        assert_eq!(
+            adopted.instances[&done[0]].state,
+            ProcessInstanceState::Completed
+        );
+        // The snapshot covers every event so far; none was projected.
+        let fence = tail.len() as u64;
+        let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+        // Post-adoption: a second instance, its job activated.
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::create_instance("demo"), activate_demo_work()],
+        ));
+        // The recovered state: the adopted shell evicted.
+        let mut recovered = leader.engine_state().clone();
+        recovered.instances.retain(|k, _| !done.contains(k));
+
+        let store = ReadStore::open(None).expect("read store");
+        let surviving: Vec<&Event> = tail.iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Redeliver)
+            .unwrap();
+        assert_eq!(store.exported_position(), 0, "redeliver: no-op");
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
+        assert_eq!(
+            store.exported_position() as u64,
+            fence,
+            "cursor at the fence"
+        );
+        catch_up_shard(&store, 0, &surviving, Some(&recovered), TailRoute::Local).unwrap();
+        assert!(
+            finish_pending_reseeds(&store, &dir, 0, Some(&recovered), TailRoute::Local).unwrap()
+        );
+        assert_eq!(store.exported_position(), tail.len());
+        assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
+
+        let instances = store.process_instances();
+        assert_eq!(instances.len(), 2, "no duplicate instance rows");
+        let first = store.process_instance(done[0]).expect("adopted instance");
+        assert_eq!(
+            first.state,
+            ProcessInstanceState::Completed,
+            "the adopted completion is not regressed by its older creation event"
+        );
+        let jobs = store.jobs();
+        assert_eq!(jobs.len(), 2, "one job per instance, none duplicated");
+        let mut keys: Vec<u64> = store
+            .element_instances()
+            .iter()
+            .map(|e| e.element_instance_key)
+            .collect();
+        let n = keys.len();
+        keys.sort_unstable();
+        keys.dedup();
+        assert_eq!(keys.len(), n, "no duplicate element instance rows");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: the journal interval below a marker's fence is replayed
+    /// before the marker's state is reconciled. When the shard was reset after
+    /// an earlier adoption supplied a snapshot-only deployment, a migration to
+    /// it in that interval must still find its target definition: boot restores
+    /// the marker's definitions first instead of failing.
+    #[test]
+    fn boot_replays_a_migration_to_a_snapshot_only_definition() {
+        use nanobpmn_engine_core::{Command, ProcessInstanceState};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-migrate-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let mut tail = journal_events(&mut leader, vec![Command::DeployProcess(demo())]);
+        // The target deployment reached this node only inside an earlier
+        // adopted snapshot (whose marker already cleared), and the shard was
+        // reset since: its deploy events are in no journal this boot reads.
+        let mut target_def = demo();
+        target_def.id = "demo-v2".into();
+        let _snapshot_only = journal_events(&mut leader, vec![Command::DeployProcess(target_def)]);
+        let target = leader.engine_state().processes["demo-v2"].key;
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::create_instance("demo")],
+        ));
+        let instance = *leader.engine_state().instances.keys().next().unwrap();
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::migrate_instance(
+                instance,
+                target,
+                vec![("work".into(), "work".into())],
+            )],
+        ));
+        let adopted = leader.engine_state().clone();
+        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+
+        let store = ReadStore::open(None).expect("read store");
+        let surviving: Vec<&Event> = tail.iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .expect("the interval replays over the restored target definition");
+        assert_eq!(store.exported_position(), tail.len());
+        let row = store.process_instance(instance).expect("migrated instance");
+        assert_eq!(row.state, ProcessInstanceState::Active);
+        assert_eq!(row.process_definition_key, target.to_string());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: as above, but the migrated instance then completes and
+    /// the target version is deleted before the adoption, so the marker's
+    /// state holds it only in the deletion archive. The interval must still
+    /// replay (the archived version is restored as a prerequisite), and the
+    /// deleted version must not survive the adoption boundary.
+    #[test]
+    fn boot_replays_a_migration_to_a_definition_deleted_in_the_interval() {
+        use nanobpmn_engine_core::{Command, ProcessInstanceState};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-migrate-deleted-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let mut tail = journal_events(&mut leader, vec![Command::DeployProcess(demo())]);
+        let mut target_def = demo();
+        target_def.id = "demo-v2".into();
+        let _snapshot_only = journal_events(&mut leader, vec![Command::DeployProcess(target_def)]);
+        let target = leader.engine_state().processes["demo-v2"].key;
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::create_instance("demo")],
+        ));
+        let instance = *leader.engine_state().instances.keys().next().unwrap();
+        tail.extend(journal_events(
+            &mut leader,
+            vec![
+                Command::migrate_instance(instance, target, vec![("work".into(), "work".into())]),
+                activate_demo_work(),
+            ],
+        ));
+        let job = activated_job_key(&tail);
+        tail.extend(journal_events(
+            &mut leader,
+            vec![
+                Command::complete_job(job),
+                Command::DeleteResource {
+                    resource_key: target,
+                    distributed: None,
+                    attempt: 0,
+                    delete_history: false,
+                    drain: true,
+                },
+            ],
+        ));
+        let adopted = leader.engine_state().clone();
+        assert!(
+            adopted
+                .deleted_resource_archive
+                .processes
+                .contains_key(&target),
+            "the target survives only in the deletion archive"
+        );
+        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+
+        let store = ReadStore::open(None).expect("read store");
+        let surviving: Vec<&Event> = tail.iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .expect("the interval replays over the restored archived definition");
+        assert_eq!(store.exported_position(), tail.len());
+        let row = store.process_instance(instance).expect("migrated instance");
+        assert_eq!(row.state, ProcessInstanceState::Completed);
+        assert!(
+            store.process_definition_by_key(target).is_none(),
+            "the deleted version does not outlive the adoption"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: a crash between removing a marker and its `.based`
+    /// sidecar leaves an orphaned confirmation. A later adoption at the same
+    /// fence must not reuse that pathname, or it would look checkpointed
+    /// before its adoption became the recovery base.
+    #[test]
+    fn a_new_marker_never_inherits_an_orphaned_confirmation() {
+        let dir = temp_dir("pending-reseed-orphan-based-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let state = nanobpmn_engine_core::State::default();
+        let first = mark_reseed_pending(&dir, 0, 7, &state).unwrap();
+        confirm_reseed_based(&first).unwrap();
+        // Crash mid-`remove_marker`: the marker is gone, its sidecar is not.
+        fs::remove_file(&first).unwrap();
+        assert!(based_path(&first).exists());
+        assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
+
+        let second = mark_reseed_pending(&dir, 0, 7, &state).unwrap();
+        assert_ne!(
+            second, first,
+            "the orphaned sidecar's generation is skipped"
+        );
+        assert!(
+            !reseed_is_based(&second),
+            "an unconfirmed adoption never looks checkpointed"
+        );
+        assert_eq!(pending_reseeds(&dir, 0).unwrap(), vec![second.clone()]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: two adoptions pending at restart are restored in
+    /// adoption order, so an instance only the first snapshot held (absent
+    /// from the second and from the recovered state) keeps its row. A marker
+    /// whose fence is behind the cursor (its reconcile already committed) is
+    /// skipped, so later projected rows never regress.
+    #[test]
+    fn boot_restores_every_pending_adoption_in_order() {
+        use nanobpmn_engine_core::{Command, ProcessInstanceState};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-two-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let mut tail = journal_events(
+            &mut leader,
+            vec![
+                Command::DeployProcess(demo()),
+                Command::create_instance("demo"),
+                activate_demo_work(),
+            ],
+        );
+        let job = activated_job_key(&tail);
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::complete_job(job)],
+        ));
+        let first_state = leader.engine_state().clone();
+        let first_key = *first_state.instances.keys().next().unwrap();
+        mark_reseed_pending(&dir, 0, tail.len() as u64, &first_state).unwrap();
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::create_instance("demo")],
+        ));
+        let mut second_state = leader.engine_state().clone();
+        second_state.instances.remove(&first_key);
+        let marker = mark_reseed_pending(&dir, 0, tail.len() as u64, &second_state).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+
+        let store = ReadStore::open(None).expect("read store");
+        let surviving: Vec<&Event> = tail.iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
+        catch_up_shard(&store, 0, &surviving, Some(&second_state), TailRoute::Local).unwrap();
+        finish_pending_reseeds(&store, &dir, 0, Some(&second_state), TailRoute::Local).unwrap();
+        assert_eq!(store.process_instances().len(), 2);
+        assert_eq!(
+            store.process_instance(first_key).unwrap().state,
+            ProcessInstanceState::Completed,
+            "the first snapshot's instance survives the second adoption"
+        );
+
+        // A stale marker behind the cursor is skipped, not re-applied.
+        let mut stale = first_state.clone();
+        stale.instances.get_mut(&first_key).unwrap().state = ProcessInstanceState::Active;
+        mark_reseed_pending(&dir, 0, 1, &stale).unwrap();
+        let cursor = store.exported_position();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
+        assert_eq!(store.exported_position(), cursor);
+        assert_eq!(
+            store.process_instance(first_key).unwrap().state,
+            ProcessInstanceState::Completed
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: adoption order is durable and clock-free. Markers sort
+    /// by a generation persisted in their names, a committed reconcile
+    /// clears every older marker of its partition (so a superseded marker
+    /// whose removal failed can never regress a newer adoption at boot), and
+    /// the marker round-trips through the buffered writer and reader.
+    #[test]
+    fn reseed_markers_order_durably_and_clear_superseded() {
+        let dir = temp_dir("pending-reseed-order-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let state = crate::journal::Journal::in_memory_partition(0)
+            .engine_state()
+            .clone();
+        let a = mark_reseed_pending(&dir, 0, 5, &state).unwrap();
+        let b = mark_reseed_pending(&dir, 0, 5, &state).unwrap();
+        let c = mark_reseed_pending(&dir, 0, 9, &state).unwrap();
+        assert_eq!(
+            pending_reseeds(&dir, 0).unwrap(),
+            vec![a.clone(), b.clone(), c.clone()]
+        );
+        assert_eq!(read_reseed_pending(&b).unwrap().fence, 5);
+        // B's reconcile commits while A's marker removal had failed: A is
+        // superseded and goes with B, C (newer) stays.
+        clear_reseed_pending(&b).unwrap();
+        assert_eq!(pending_reseeds(&dir, 0).unwrap(), vec![c.clone()]);
+        // A marker made after the others were cleared still sorts last.
+        let d = mark_reseed_pending(&dir, 0, 9, &state).unwrap();
+        assert_eq!(pending_reseeds(&dir, 0).unwrap(), vec![c, d]);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: with two adoptions pending, the journal interval between
+    /// them is projected before the second reconcile, so an instance the
+    /// first snapshot held that completed before the second (absent from it)
+    /// does not keep its stale live rows.
+    #[test]
+    fn boot_projects_the_interval_between_pending_adoptions() {
+        use nanobpmn_engine_core::{Command, ProcessInstanceState};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-interval-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let mut tail = journal_events(
+            &mut leader,
+            vec![
+                Command::DeployProcess(demo()),
+                Command::create_instance("demo"),
+                activate_demo_work(),
+            ],
+        );
+        let job = activated_job_key(&tail);
+        let first_state = leader.engine_state().clone();
+        let key = *first_state.instances.keys().next().unwrap();
+        mark_reseed_pending(&dir, 0, tail.len() as u64, &first_state).unwrap();
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::complete_job(job)],
+        ));
+        let mut second_state = leader.engine_state().clone();
+        second_state.instances.remove(&key);
+        mark_reseed_pending(&dir, 0, tail.len() as u64, &second_state).unwrap();
+
+        let store = ReadStore::open(None).expect("read store");
+        let surviving: Vec<&Event> = tail.iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
+        assert_eq!(store.exported_position(), tail.len());
+        assert_eq!(
+            store.process_instance(key).unwrap().state,
+            ProcessInstanceState::Completed,
+            "the completion between the adoptions is projected"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #2589 review: a marker directory that cannot be listed is an error, not
+    /// "nothing pending"; only a missing directory means no markers.
+    #[test]
+    fn pending_reseeds_propagates_directory_errors() {
+        let base = temp_dir("pending-reseed-dir-err-2589");
+        fs::create_dir_all(&base).unwrap();
+        assert!(pending_reseeds(&base.join("absent"), 0).unwrap().is_empty());
+        let not_dir = base.join("file");
+        fs::write(&not_dir, b"x").unwrap();
+        assert!(pending_reseeds(&not_dir, 0).is_err());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    /// #2589 review: a marker that cannot be made durable fails rather than
+    /// reporting success, and an unreadable marker fails boot rather than
+    /// being skipped.
+    #[test]
+    fn reseed_marker_failures_fail_closed() {
+        use crate::readstore::ReadStore;
+
+        let state = crate::journal::Journal::in_memory_partition(0)
+            .engine_state()
+            .clone();
+        let missing = temp_dir("pending-reseed-missing-2589").join("absent");
+        assert!(mark_reseed_pending(&missing, 0, 0, &state).is_err());
+
+        let dir = temp_dir("pending-reseed-torn-2589");
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join(format!("{RESEED_PENDING_PREFIX}0-1-0")), b"{torn").unwrap();
+        let store = ReadStore::open(None).expect("read store");
+        assert!(
+            restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local).is_err()
+        );
+        assert_eq!(
+            pending_reseeds(&dir, 0).unwrap().len(),
+            1,
+            "the marker is kept"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 
@@ -7227,12 +9091,156 @@ mod tests {
         let _ = fs::remove_dir_all(&dir0);
     }
 
+    /// #2589 review: a shard reset below a nonzero compaction floor, with a
+    /// pending adoption whose fence reaches the floor, has its cursor planted
+    /// by the marker and so never takes the `CompactedGap` archive restore.
+    /// Completed history absent from the marker must still come back from the
+    /// durable terminal archive.
+    #[test]
+    fn pending_adoption_below_floor_restores_terminal_archive() {
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-archive-2589");
+        fs::create_dir_all(&dir).unwrap();
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        let created = Event::ProcessInstanceCreated {
+            instance_key: 999,
+            process_id: "demo".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let done = Event::ProcessInstanceCompleted { instance_key: 999 };
+        store.export(&[&created, &done]).unwrap();
+        store.reset().unwrap();
+        assert!(store.process_instance(999).is_none());
+
+        let engine_dir = temp_dir("pending-reseed-archive-2589-engine");
+        let (engine, _) = crate::journal::Journal::open_segmented(&engine_dir).unwrap();
+        let marker = mark_reseed_pending(&dir, 0, 100, engine.engine_state()).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 100, &[], TailRoute::Local).unwrap();
+        assert_eq!(store.exported_position(), 100);
+        assert_eq!(
+            store.process_instance(999).map(|r| r.state),
+            Some(nanobpmn_engine_core::ProcessInstanceState::Completed),
+            "archived completed history survives a below-floor pending adoption"
+        );
+        let _ = fs::remove_dir_all(&dir);
+        let _ = fs::remove_dir_all(&engine_dir);
+    }
+
+    /// #3247: a below-floor reseed races a definition deletion that is
+    /// committed (the engine state no longer holds the definition) but not yet
+    /// projected (the shard still has it live). An instance of that definition
+    /// was pruned into the terminal archive, so the reseed restores it from the
+    /// archive — and it must still resolve its taken flows against the
+    /// definition XML, or its endpoint flow ids are lost.
+    #[test]
+    fn reseed_racing_an_unprojected_deletion_keeps_archived_instance_xml() {
+        use nanobpmn_engine_core::{Engine, ProcessInstanceState};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("reseed-unprojected-deletion-3247");
+        fs::create_dir_all(&dir).unwrap();
+        let store = ReadStore::open(Some(&dir.join("read-model.sqlite"))).unwrap();
+        let mut def = ProcessBuilder::new("demo")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .unwrap();
+        def.xml = "<definitions id=\"demo-3247\"/>".to_string();
+        let mut engine = Engine::new();
+        let mut journal = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let def_key = journal
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .expect("definition deployed");
+        let started = engine
+            .apply_command(Command::create_instance("demo"))
+            .unwrap();
+        let instance = started.iter().find_map(|e| e.instance_key()).unwrap();
+        journal.extend(started);
+        // A newer completed instance of a *different* definition, so a
+        // keep-one prune evicts `instance` and leaves no projected instance
+        // referencing `def_key`: its XML is needed only by the archive.
+        let other = ProcessBuilder::new("other")
+            .start_event("start")
+            .end_event("end")
+            .connect("start", "end")
+            .build()
+            .unwrap();
+        journal.extend(engine.apply_command(Command::DeployProcess(other)).unwrap());
+        journal.extend(
+            engine
+                .apply_command(Command::create_instance("other"))
+                .unwrap(),
+        );
+        store.export(&journal.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(
+            store.process_instance(instance).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        let taken = store.sequence_flows_taken(instance);
+        assert!(!taken.is_empty(), "the instance took a flow");
+        // Prune the terminal instance: it now lives only in the archive.
+        store.prune_terminal_instances(1, 16).unwrap();
+        assert!(store.process_instance(instance).is_none());
+
+        // Commit the deletion on the engine, but never project it.
+        let deleted = engine
+            .apply_command(Command::DeleteResource {
+                resource_key: def_key,
+                distributed: None,
+                attempt: 0,
+                delete_history: false,
+                drain: true,
+            })
+            .unwrap();
+        assert!(!deleted.is_empty(), "deletion committed");
+        assert!(store.process_definition_xml(def_key).is_some());
+        // The host evicts the projected completed instance from hot state, so
+        // the reseed can only recover it from the terminal archive.
+        assert!(
+            engine.evict_instance(instance),
+            "completed instance evicted"
+        );
+        assert!(!engine.state().instances.contains_key(&instance));
+
+        reseed_from_engine_state(&store, 100, engine.state(), &[]).unwrap();
+        assert_eq!(
+            store.process_instance(instance).map(|r| r.state),
+            Some(ProcessInstanceState::Completed),
+            "the archived instance is restored"
+        );
+        assert_eq!(store.sequence_flows_taken(instance), taken);
+        assert_eq!(
+            store.history_definition_xml(def_key).as_deref(),
+            Some("<definitions id=\"demo-3247\"/>"),
+            "the restored instance's definition XML survives the reseed"
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn reprojection_restores_terminal_history_from_durable_archive() {
         // Issue #831 end-to-end at the reprojection entrypoint: a terminal instance
         // is archived durably when it completes, and a below-floor reprojection
         // (whose engine snapshot holds only live state) restores that completed
-        // history from the archive rather than losing it (the merlin.local defect).
+        // history from the archive rather than losing it (the production defect).
         use crate::readstore::ReadStore;
 
         let dir = temp_dir("readmodel-archive-reproject-831");
@@ -7396,7 +9404,15 @@ mod tests {
     #[test]
     fn latched_snapshot_is_written_at_the_format_its_latch_requires() {
         const {
-            assert!(SNAPSHOT_FORMAT_VERSION > PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION);
+            assert!(SNAPSHOT_FORMAT_VERSION > PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION);
+            assert!(
+                PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+                    > PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
+            );
+            assert!(
+                PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
+                    > PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
+            );
             assert!(
                 PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
                     > PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION
@@ -7407,7 +9423,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 5] = [
+        let cases: [(&str, Latch, u32); 8] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -7432,11 +9448,33 @@ mod tests {
             (
                 "policy-latch",
                 |s| s.state.enforcement_policy_latched = true,
-                SNAPSHOT_FORMAT_VERSION,
+                PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
             ),
             (
                 "policy-in-force",
                 |s| s.state.identity.enforcement.multi_tenancy_checks_enabled = true,
+                PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #2803: identity revisions (latched, or merely held as after a
+            // snapshot-only recovery once the stamped log was compacted)
+            // select the pre-#2906 format, which a pre-#2803 build refuses
+            // instead of dropping them.
+            (
+                "revision-latch",
+                |s| s.state.identity_revision_latched = true,
+                PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "revision-held",
+                |s| s.state.identity.revision = 3,
+                PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #2906: a script-task ad-hoc tool definition ever deployed or
+            // staged selects the current format, which a pre-#2906 build
+            // refuses instead of failing to decode the tool kind.
+            (
+                "script-tools",
+                |s| s.state.adhoc_script_tools_latched = true,
                 SNAPSHOT_FORMAT_VERSION,
             ),
         ];
@@ -8228,6 +10266,88 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #3394: a migration-by-replay over a journal spanning many progress
+    /// ticks logs a start line (why + event count), time-based progress lines
+    /// (replayed/total, percent, rate, ETA) and a finish line (duration, events
+    /// replayed, snapshot written). A zero tick interval makes every event a tick.
+    #[test]
+    fn migration_by_replay_logs_start_progress_and_finish() {
+        let dir = temp_dir("migrate-progress");
+        {
+            let (mut journal, recovery) =
+                crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+            let shared = Arc::clone(&recovery.shared);
+            let _ = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            for _ in 0..10 {
+                let _ = journal
+                    .apply_synced(Command::create_instance("demo"))
+                    .unwrap();
+            }
+            let (snap, covered) = journal.snapshot_and_rotate().expect("snapshot");
+            write_snapshot(&dir, snap, covered).expect("write snapshot");
+            assert_eq!(compact(&shared, covered), 1);
+            for _ in 0..10 {
+                let _ = journal
+                    .apply_synced(Command::create_instance("demo"))
+                    .unwrap();
+            }
+            bump_snapshot_to_future(&dir, covered);
+        }
+
+        let (reopened, lines) =
+            crate::migration_progress::test_capture::capture(std::time::Duration::ZERO, || {
+                crate::journal::Journal::open_segmented(&dir)
+            });
+        let (_journal, recovery) = reopened.expect("migrating reopen");
+        let total = recovery.shared.total_events.load(Ordering::SeqCst);
+        assert!(total > 20, "journal spans many ticks: {total}");
+
+        let start = &lines[0];
+        assert!(
+            start.starts_with("snapshot-format migration starting: snapshot unreadable ("),
+            "{start}"
+        );
+        assert!(
+            start.contains(&format!("replaying {total} events")),
+            "{start}"
+        );
+        assert!(
+            start.contains(&format!("v{SNAPSHOT_FORMAT_VERSION}")),
+            "{start}"
+        );
+
+        let progress: Vec<&String> = lines.iter().filter(|l| l.contains(" progress: ")).collect();
+        assert_eq!(progress.len() as u64, total, "{lines:#?}");
+        assert!(progress[0].starts_with(&format!(
+            "snapshot-format migration progress: 1/{total} events ("
+        )));
+        let last = progress[progress.len() - 1];
+        assert!(
+            last.contains(&format!("{total}/{total} events (100.0%)")),
+            "{last}"
+        );
+        assert!(last.contains("events/s, ETA "), "{last}");
+
+        let finish = lines.last().unwrap();
+        assert!(
+            finish.starts_with("snapshot-format migration finished in "),
+            "{finish}"
+        );
+        assert!(
+            finish.ends_with(&format!("{total} events replayed, new snapshot written")),
+            "{finish}"
+        );
+        assert_eq!(
+            lines.len() as u64,
+            total + 2,
+            "nothing else logged per event"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// #1463 upgrade path: a snapshot written at the PREVIOUS format version (v2,
     /// the monolithic `PersistedSnapshot`) must still load under this build and
     /// recover every instance — the payload *shape* did not change at v3, only
@@ -8708,7 +10828,41 @@ mod tests {
         let _ = (covered0, covered1);
 
         // Boot: replay-migrate every owned partition from the cold archive.
-        let recovery = recover_multi(&dir, &[0, 1], 2, None).expect("migrating reopen multi");
+        // #3394: every partition logs start / per-tick progress / finish.
+        let (recovery, lines) =
+            crate::migration_progress::test_capture::capture(std::time::Duration::ZERO, || {
+                recover_multi(&dir, &[0, 1], 2, None)
+            });
+        let recovery = recovery.expect("migrating reopen multi");
+        // Review #3420: the migration is announced before the cold archive is
+        // read, so the preparation phase is never silent.
+        assert!(
+            lines
+                .first()
+                .is_some_and(|l| l.starts_with("snapshot-format migration preparing:")),
+            "{lines:#?}"
+        );
+        for p in [0, 1] {
+            let tag = format!("snapshot-format migration (partition {p})");
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{tag} starting: multi snapshot unreadable"))),
+                "{lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&format!("{tag} progress: 1/"))),
+                "{lines:#?}"
+            );
+            assert!(
+                lines
+                    .iter()
+                    .any(|l| l.starts_with(&tag) && l.ends_with("new snapshot written")),
+                "{lines:#?}"
+            );
+        }
         assert!(!recovery.fresh);
         let engines: std::collections::BTreeMap<u64, Engine> =
             recovery.engines.into_iter().collect();
@@ -10352,7 +12506,7 @@ mod tests {
         let _ = journal
             .apply_synced(Command::DeployProcess(demo()))
             .unwrap();
-        journal.restore_engine_from_snapshot(snap);
+        journal.restore_engine_from_snapshot(snap).expect("restore");
         // The permit is mandatory on a segmented journal.
         assert!(journal.checkpoint_base(None).is_err());
         let seg = journal.seg_shared().expect("segmented");
@@ -10445,7 +12599,7 @@ mod tests {
                 true,
                 &writer,
             );
-            j0.restore_engine_from_snapshot(snap);
+            j0.restore_engine_from_snapshot(snap).expect("restore");
             let permit = seg.try_checkpoint_permit().expect("gate free");
             j0.checkpoint_base(Some(&permit)).expect("checkpoint base");
         }
@@ -10603,7 +12757,10 @@ mod tests {
             };
 
             captured.wait();
-            j0.lock().unwrap().restore_engine_from_snapshot(snap);
+            j0.lock()
+                .unwrap()
+                .restore_engine_from_snapshot(snap)
+                .expect("restore");
             assert!(
                 seg.try_checkpoint_permit().is_none(),
                 "the adoption must wait for the in-flight periodic cycle"
@@ -10660,7 +12817,7 @@ mod tests {
             write_multi_snapshot(&dir, vec![(0, covered, base), (1, 0, engine1)])
                 .expect("old lean snapshot");
 
-            j0.restore_engine_from_snapshot(snap);
+            j0.restore_engine_from_snapshot(snap).expect("restore");
             let seg = j0.seg_shared().expect("segmented");
             let permit = seg.try_checkpoint_permit().expect("gate free");
             crate::journal::FAIL_AFTER_FLOOR.with(|f| f.set(true));

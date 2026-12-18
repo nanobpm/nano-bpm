@@ -4,7 +4,11 @@ import { readFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { renderToStaticMarkup } from "react-dom/server";
-import { ConfigModal } from "./ConfigModal.tsx";
+import {
+  ConfigModal,
+  CREDENTIAL_WORDS,
+  isRedactedEnvValue,
+} from "./ConfigModal.tsx";
 import type { ProjectConfig } from "../gen";
 
 // Issue #1350: the configuration-save gate. While the app runs, the Configure
@@ -109,4 +113,114 @@ test("the configuration save affordance is gated on appRunning, not on busy", ()
     /if \(appRunning\) return/.test(src),
     "save() must short-circuit on appRunning",
   );
+});
+
+// Issue #3085: secret env values are write-only. The server echoes them as
+// `***`; the editor shows "set (hidden)" with Replace, never the placeholder
+// as an editable value.
+test("a redacted secret env value renders as set (hidden) with Replace", () => {
+  const html = renderToStaticMarkup(
+    <ConfigModal
+      config={{ ...baseConfig, env: { API_TOKEN: "***", FOO: "bar" } }}
+      appRunning={false}
+      onClose={noop}
+      onSaved={noop}
+      onSave={neverCalled}
+    />,
+  );
+  assert.ok(html.includes("set (hidden)"), html);
+  assert.ok(html.includes(">Replace<"), html);
+  assert.ok(!html.includes('value="***"'), "placeholder must not be editable");
+  assert.ok(html.includes('value="bar"'), "non-secret values stay editable");
+  // A hidden secret's key cannot be renamed (that would drop the secret).
+  const keyInput = (k: string) =>
+    html.match(new RegExp(`<input[^>]*value="${k}"[^>]*>`))?.[0] ?? "";
+  assert.ok(keyInput("API_TOKEN").includes("readonly"), html);
+  assert.ok(!keyInput("FOO").includes("readonly"), "plain keys stay editable");
+});
+
+// Issue #3085: a partially redacted value (URL userinfo, credential query
+// param) is locked too — editing its text or renaming its key would stop the
+// server matching it and save the literal placeholder over the credentials.
+test("a partially redacted env value is locked until Replace", () => {
+  const html = renderToStaticMarkup(
+    <ConfigModal
+      config={{ ...baseConfig, env: { GW: "https://***@gw.test/x" } }}
+      appRunning={false}
+      onClose={noop}
+      onSaved={noop}
+      onSave={neverCalled}
+    />,
+  );
+  assert.ok(html.includes("(partly hidden)"), html);
+  assert.ok(html.includes(">Replace<"), html);
+  assert.ok(
+    !html.includes('value="https://***@gw.test/x"'),
+    "partially redacted value must not be an editable input",
+  );
+  const keyInput = html.match(/<input[^>]*value="GW"[^>]*>/)?.[0] ?? "";
+  assert.ok(keyInput.includes("readonly"), html);
+});
+
+// Issue #3128: a literal value containing `***` is not a redacted echo; it
+// stays an ordinary editable value.
+test("a literal env value containing *** stays editable", () => {
+  const html = renderToStaticMarkup(
+    <ConfigModal
+      config={{
+        ...baseConfig,
+        env: { BANNER: "left***right", DOC: "https://gw.test/a***b" },
+      }}
+      appRunning={false}
+      onClose={noop}
+      onSaved={noop}
+      onSave={neverCalled}
+    />,
+  );
+  assert.ok(!html.includes("hidden)"), html);
+  assert.ok(html.includes('value="left***right"'), html);
+  assert.ok(html.includes('value="https://gw.test/a***b"'), html);
+});
+
+test("isRedactedEnvValue matches placeholders, not substrings", () => {
+  for (const v of [
+    "***",
+    "https://***@gw.test/x",
+    "https://gw.test/?token=***",
+    "https://gw.test/?%74oken=***#f",
+    "https://h/?%74oken%FF=***",
+    "https://h/?%74oken%zz=***",
+    "a://h, https://gw.test/?api_key=***",
+    // Rust `trim_start` treats U+0085 as whitespace (JS `trimStart` does not).
+    "https://a/,\u0085https://***@b/",
+  ])
+    assert.ok(isRedactedEnvValue(v), v);
+  for (const v of [
+    "left***right",
+    "a***",
+    "https://gw.test/a***b",
+    "x=***y",
+    "http://h/?mode=***",
+    "foo?token=***",
+    "https://***x@gw.test",
+    "https://gw.test/?paſſ=***",
+    // ...and does not treat U+FEFF as whitespace (JS `trimStart` does).
+    "https://a/,\uFEFFhttps://***@b/",
+  ])
+    assert.ok(!isRedactedEnvValue(v), v);
+});
+
+// No drift surface: the client's credential words are the server's.
+test("CREDENTIAL_WORDS matches the server's secret_env list", () => {
+  const rs = readFileSync(
+    join(
+      dirname(fileURLToPath(import.meta.url)),
+      "../../../server/crates/nano-server-runtime/src/secret_env.rs",
+    ),
+    "utf8",
+  );
+  const block = rs.match(/const CREDENTIAL_WORDS[^=]*=\s*\[([^\]]*)\]/)?.[1];
+  assert.ok(block, "CREDENTIAL_WORDS not found in secret_env.rs");
+  const words = [...block.matchAll(/"([^"]*)"/g)].map((m) => m[1]);
+  assert.deepEqual([...CREDENTIAL_WORDS], words);
 });

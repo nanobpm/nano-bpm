@@ -288,6 +288,7 @@ fn def_with_flow_into_esp() -> crate::model::ProcessDefinition {
         .unwrap()
         .outgoing
         .push(crate::model::SequenceFlow {
+            id: None,
             to: "esp".into(),
             condition: None,
             is_default: false,
@@ -2709,6 +2710,8 @@ fn migration_keeps_an_armed_trigger_when_a_sibling_hosts_consumed_counterpart_mo
         .get_mut(&fired_key)
         .expect("the timer exists")
         .state = crate::state::TimerState::Triggered;
+    // Direct test mutation bypasses the appliers: re-derive the due index (#3215).
+    engine.state.rebuild_armed_timer_index();
     assert_eq!(
         armed(&engine, inst),
         2,
@@ -2829,6 +2832,7 @@ fn two_host_inner_move(
             .expect("host timer armed");
         engine.state.timers.get_mut(&key).expect("timer").state =
             crate::state::TimerState::Triggered;
+        engine.state.rebuild_armed_timer_index();
     }
     let target_key = deploy_for_migration(&mut engine, model(inner_id, inner_parent));
     let mut mappings: Vec<(ElementId, ElementId)> = vec![
@@ -2966,6 +2970,8 @@ fn migration_resolves_destination_by_the_unchanged_target_parent_id() {
             t.state = crate::state::TimerState::Triggered;
         }
     }
+    // Direct test mutation bypasses the appliers: re-derive the due index (#3215).
+    engine.state.rebuild_armed_timer_index();
     assert_eq!(armed(&engine, inst), 0);
     let target_key = deploy_for_migration(&mut engine, model(Some("subB")));
     engine
@@ -3042,6 +3048,8 @@ fn migration_does_not_rearm_a_consumed_timer_moved_between_live_siblings() {
             t.state = crate::state::TimerState::Triggered;
         }
     }
+    // Direct test mutation bypasses the appliers: re-derive the due index (#3215).
+    engine.state.rebuild_armed_timer_index();
     assert_eq!(armed(&engine, inst), 0);
     let target_key = deploy_for_migration(&mut engine, model("subB"));
     engine
@@ -3145,6 +3153,8 @@ fn migration_bounds_destination_search_to_the_mapped_common_ancestor_instance() 
         .map(|t| t.key)
         .expect("host 0 timer armed");
     engine.state.timers.get_mut(&key).expect("timer").state = crate::state::TimerState::Triggered;
+    // Direct test mutation bypasses the appliers: re-derive the due index (#3215).
+    engine.state.rebuild_armed_timer_index();
     // Host 1 completes `subA` and enters its `subB` (host 0 never does).
     let b_w_job = engine
         .activate_jobs("aw", "test-worker", 10, 60_000, 0)
@@ -3241,6 +3251,8 @@ fn migration_cyclic_containment_in_unused_target_scope_does_not_hang() {
         .map(|t| t.key)
         .expect("esp timer armed");
     engine.state.timers.get_mut(&key).expect("timer").state = crate::state::TimerState::Triggered;
+    // Direct test mutation bypasses the appliers: re-derive the due index (#3215).
+    engine.state.rebuild_armed_timer_index();
     // Target: the ESP moves under `sub`, whose containment is CYCLIC
     // (`sub` inside `sub`). `sub` is never entered, so no live scope maps to
     // it. This must terminate (not hang) and re-arm nothing.

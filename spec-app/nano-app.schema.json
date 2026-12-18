@@ -86,6 +86,7 @@
       "additionalProperties": { "$ref": "#/$defs/llmBinding" }
     },
     "network": { "$ref": "#/$defs/network" },
+    "agentic": { "$ref": "#/$defs/agentic" },
     "security": { "$ref": "#/$defs/security" },
     "ui": { "$ref": "#/$defs/appUi" }
   },
@@ -496,6 +497,11 @@
           "enum": ["auto", "cards"],
           "default": "auto",
           "description": "How every dataGrid lays out (nanobpm/nano-ide#572). \"auto\": a table, flipping to a stacked card list below the mobile breakpoint. \"cards\": the card list at every width, so wide grids are never clipped by a fixed-max-width shell."
+        },
+        "pageWidth": {
+          "enum": ["narrow", "wide", "full"],
+          "default": "narrow",
+          "description": "App-wide default page-width cap (nanobpm/nano-ide#699); a page overrides it with `layout.width`. \"narrow\": 64rem (the default). \"wide\": 96rem. \"full\": uncapped. Same vocabulary as PAGE_WIDTHS in @nanobpm/nano-app-schema."
         }
       }
     },
@@ -623,6 +629,19 @@
           "type": "array",
           "items": { "type": "string" },
           "description": "Action-API tools the agent may call (e.g. start-process, complete-task, query-data)."
+        }
+      }
+    },
+    "agentic": {
+      "type": "object",
+      "additionalProperties": false,
+      "description": "The app's agentic visibility channel (the `/agentic` WebSocket, issue #2917). The gateway lets a remote (non-loopback) peer reach it through the app-view proxy without gateway credentials only when `mode` is \"secure\"; a missing block or `mode` means \"local\" (remote access needs gateway credentials).",
+      "properties": {
+        "mode": {
+          "type": "string",
+          "enum": ["local", "secure"],
+          "default": "local",
+          "description": "\"local\" (default): the app accepts the well-known `nano-local` token, so the gateway refuses remote peers that lack gateway credentials. \"secure\": the app checks its own `NANO_AGENTIC_SECRET`, so a remote peer may reach the channel and the app authenticates it."
         }
       }
     },

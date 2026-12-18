@@ -54,9 +54,11 @@ ALL_HARNESSES=(
   resource_deletion_successor_latest_is_max_of_rest
   resource_deletion_dispatched_start_exact
   resource_deletion_fence_step_exact
+  resource_deletion_finalize_step_exact
   resource_deletion_fence_attempts_exact
   resource_deletion_release_outbox_exact
   resource_deletion_cleanup_intent_iff_committed
+  resource_deletion_deferred_cleanup_waits_for_drain
   resource_deletion_release_step_tombstone_wins
   inclusive_join_ready_iff_no_active_path
   gateway_route_exclusive_total_and_sound
@@ -69,6 +71,7 @@ ALL_HARNESSES=(
   step_guard_total_and_exact
   step_budget_bounds_activations
   fanout_chunk_is_bounded_and_progresses
+  fanout_byte_cap_fits_the_budget
   fanout_capped_charge_matches_full_count
   tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
@@ -80,6 +83,8 @@ ALL_HARNESSES=(
   compensation_target_total_and_exact
   interrupted_tool_picks_newest_dead_member
   dead_tool_release_is_consistent
+  script_result_route_follows_scope_captures
+  seeded_result_scope_follows_scope_captures
   message_start_publish_decision_total_and_sound
   start_message_guard_exact
   publication_decision_kernel_is_safe
@@ -94,6 +99,7 @@ ALL_HARNESSES=(
   authorizer_decide_sound_and_complete
   engine_authz_decide_sound_and_complete
   policy_transition_rolls_forward_only
+  identity_revision_admission_never_rewinds
   cluster_tls_select_mode_is_fail_closed
   cluster_tls_scalar_check_is_sound
   cluster_tls_expiry_is_total

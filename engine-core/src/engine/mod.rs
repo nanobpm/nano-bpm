@@ -27,6 +27,7 @@ mod api;
 mod boundary;
 mod call_activity;
 mod command;
+pub(crate) mod command_authz;
 mod compensation_escalation;
 mod compensation_order;
 pub(crate) mod compensation_target;
@@ -34,6 +35,8 @@ pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
 mod deploy;
+pub(crate) mod drain_watch;
+pub(crate) mod equal_write;
 mod event_gateway_trigger;
 mod event_subprocess;
 mod expression;
@@ -59,6 +62,7 @@ mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
 mod setup;
+pub(crate) mod spill_index;
 pub(crate) mod start_admission;
 pub(crate) mod start_dispatch;
 mod start_message_guard;
@@ -66,6 +70,8 @@ mod step_budget;
 mod step_guard;
 pub(crate) mod stranded_completion;
 mod stranded_repair;
+mod stranded_watch;
+pub use stranded_watch::STRANDED_AUDIT_BUDGET;
 pub(crate) mod timer_cycle;
 mod timers_catch;
 #[cfg(any(test, kani))]
@@ -87,6 +93,10 @@ use command::{
 use debug::Paused;
 pub use debug::{BreakCondition, DebugSession};
 use event_subprocess::sorted_referenced_vars;
+pub use fanout::{
+    ENTRY_OUTPUT_AMPLIFICATION, LEGACY_FANOUT_BYTE_BUDGET, MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+    UNBOUNDED_FANOUT_BYTE_BUDGET,
+};
 pub use fanout_budget::MAX_FANOUT_PER_COMMAND;
 pub(crate) use incidents::IoMappingFailure;
 pub use jobs::LEASE_DIGEST_WORKER;
@@ -98,8 +108,9 @@ pub use limits::{
 #[cfg(feature = "serde")]
 pub use memory::EngineSnapshot;
 pub use memory::{
-    snapshot_format_version, PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
-    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
+    snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+    PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
@@ -143,6 +154,9 @@ impl StepDriver for RunToCompletion {
 #[derive(Debug, Default)]
 pub struct Engine {
     state: State,
+    /// Maintained variable-spill candidate set (#3214). Host-side
+    /// bookkeeping derived from `state`; never snapshotted.
+    spill_index: spill_index::SpillIndex,
     /// Id of the partition this engine instance owns. Mints keys in its own
     /// namespace (see [`crate::partition_of`]); `0` for a single-partition host,
     /// which yields the historical `1, 2, 3, …` key sequence.
@@ -195,6 +209,9 @@ pub struct Engine {
     /// planning and cleared on every exit so a rejected command's stamps can
     /// never leak into a later one. Never snapshotted.
     terminal_deadline_stamps: BTreeMap<Key, u64>,
+    /// Leader-local candidate index of the stranded-completion sweep (#3216):
+    /// dirty marks from every applied instance event. Never snapshotted.
+    stranded_watch: stranded_watch::StrandedWatch,
     /// The current command's caller `operationReference` (#1556), set ONLY by
     /// [`Engine::apply_command_records_at`] — the single seam that stamps it on
     /// every [`Record`](crate::Record) the command produces — and read at the
@@ -311,6 +328,19 @@ pub struct Engine {
     /// before the next, mirroring Zeebe's one-TRIGGER-command-per-timer
     /// processing. Per-command scratch: cleared by every `plan_command_at`.
     pending_timer_fires: VecDeque<PendingTimerFire>,
+    /// The byte-bounded `BroadcastSignal` chunk being delivered one
+    /// recipient at a time (#2584): the fixpoint loop admits its next
+    /// recipient at quiescence while the command's measured output is below
+    /// the budget. Per-command scratch: cleared by every `plan_command_at`.
+    pending_signal_delivery: Option<Box<fanout::PendingSignalDelivery>>,
+    /// Open conditional subscriptions grouped by instance, built lazily while a
+    /// byte-bounded signal chunk drains (r4908279999), so each recipient's
+    /// conditional re-evaluation visits only its own instance's subscriptions
+    /// plus any minted after the index (keys are monotonic), never all of them.
+    /// Lives for one broadcast's continuation chain: kept across its
+    /// `ContinueFanout` commands, dropped by any other command's plan and by
+    /// every rejected command (`discard_rejected_command_state`).
+    conditional_index: Option<Box<timers_catch::ConditionalIndex>>,
     /// Instances whose due timers the NEXT `TriggerTimers` skips (they stay
     /// armed for a later tick). Set by a host that cannot safely fire them
     /// yet — e.g. part of the instance's call-activity tree is unreadable in
@@ -361,6 +391,16 @@ pub struct Engine {
     /// backlog scan and its activation latch wait for the next command.
     /// Per-command scratch, cleared on every exit.
     defer_gate_follow_ons: bool,
+    /// #3209: whether a command that leaves a draining process definition
+    /// with no live instance finalizes its deletion inline (Zeebe
+    /// `finalizeDeletionIfDraining`). True for an in-memory engine, where
+    /// every instance is resident. A host that spills instances out of
+    /// memory (the storage journal) turns it off: resident state cannot
+    /// prove a definition has no cold instance, so the host proposes the
+    /// live-gated [`crate::Command::FinalizeResourceDeletion`] instead. A
+    /// host setting, never replicated state: every replica of a log runs
+    /// the same host.
+    inline_drain_finalize: bool,
     /// The CURRENT replicated envelope's remote-buffered-delivery bit (#1949),
     /// as last passed to [`Engine::set_remote_buffered_delivery`]. Drives the
     /// one-time [`Event::RemoteBufferedDeliveryActivated`] record.
@@ -404,6 +444,14 @@ pub struct Engine {
     /// Test-only upper bound on [`Self::fanout_cap`] (#2578); `usize::MAX`
     /// in production. Host-local, never persisted.
     fanout_cap_ceiling: usize,
+    /// The emitted-bytes budget one fan-out chunk is sized under (#2584;
+    /// see [`fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`]): a
+    /// `BroadcastSignal` chunk takes only as many recipients as their
+    /// payload copies fit, so a large payload broadcast to many catches is
+    /// split across journal frames instead of overflowing one. `u64::MAX`
+    /// (unbounded) for an entry a pre-#2584 leader wrote. Host-set per
+    /// command from the Raft entry, never persisted.
+    fanout_byte_budget: u64,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the
@@ -414,6 +462,17 @@ pub struct Engine {
     /// identically on every replica. `true` unless a Raft entry says
     /// otherwise; host-set per command, never persisted.
     adhoc_tool_boundaries: bool,
+    /// Whether commands run the #2906 ad-hoc script-tool semantics: a
+    /// deployment may carry an inline-FEEL script-task tool, and a job result
+    /// of an ad-hoc tool lands in the tool's own scope (the stand-in for
+    /// Zeebe's `AD_HOC_SUB_PROCESS_INNER_INSTANCE`), so `outputElement` reads
+    /// it. `false` keeps the previous release's behaviour bit-for-bit (a
+    /// script-tool deployment is rejected, a tool's job result routes to the
+    /// container's flow scope), so a replicated entry written before every
+    /// member supports the semantics applies identically on every replica.
+    /// `true` unless a Raft entry says otherwise; host-set per command, never
+    /// persisted.
+    adhoc_script_tools: bool,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.
@@ -442,6 +501,11 @@ pub struct Engine {
     /// its key into the new window. Keeps an N-timer batch linear instead of
     /// rescanning the growing prefix after every fire. Per-command scratch.
     sweep_from: usize,
+    /// Drain candidates of the current sweep window and the child counts of
+    /// the instance last swept (#3075), so a per-recipient sweep of a large
+    /// instance visits what the recipient changed, not the whole instance.
+    /// Per-command scratch.
+    drain_watch: drain_watch::DrainWatch,
 }
 
 /// A unit of internal work in the processing loop — one transition of the BPMN
@@ -853,6 +917,11 @@ pub enum EngineError {
     /// completes (the definition is then gone) or is rejected and lifts the
     /// fence.
     ResourceDeletionInProgress { resource_key: Key },
+    /// #3209: a per-partition copy of a deletion this partition is still
+    /// draining (instances of the definition are live here). Deterministic:
+    /// the deployment partition's release outbox keeps the copy owed, and
+    /// re-delivers it, until this partition has finalized the deletion.
+    ResourceDeletionDraining { resource_key: Key },
     /// `EvaluateDecision` referenced a decision (by id or key) that was never
     /// deployed. `reference` describes it (`id 'x'` / `key 123`).
     DecisionNotFound { reference: String },
@@ -862,6 +931,14 @@ pub enum EngineError {
     /// Camunda's reason.
     IdentityRejected {
         kind: crate::identity::RejectionKind,
+        message: String,
+    },
+    /// A client command was refused by the engine authorization check
+    /// (ADR 0071 slice E, #2828) under the replicated enforcement policy:
+    /// Camunda's rejection type (`FORBIDDEN` 403, or `NOT_FOUND` 404 for a
+    /// tenant check that hides existence) and reason.
+    AuthorizationRejected {
+        kind: crate::identity::authz::AuthorizationRejectionType,
         message: String,
     },
     /// `CreateClusterVariable` named a `(tenant, name)` that already exists
@@ -1510,6 +1587,7 @@ impl std::fmt::Display for EngineError {
                 "{MESSAGE_RETRY_MISMATCH_MARKER}a message with id '{message_id}' named '{message_name}' and correlation key '{correlation_key}' is already published{MESSAGE_RETRY_MISMATCH_FIELD}{field}"
             ),
             EngineError::IdentityRejected { message, .. } => write!(f, "{message}"),
+            EngineError::AuthorizationRejected { message, .. } => write!(f, "{message}"),
             EngineError::ClusterVariableAlreadyExists { tenant_id, name } => match tenant_id {
                 None => write!(f, "a global cluster variable named '{name}' already exists"),
                 Some(t) => write!(
@@ -1598,6 +1676,13 @@ impl std::fmt::Display for EngineError {
                 write!(
                     f,
                     "process definition {resource_key} is being deleted; retry"
+                )
+            }
+            EngineError::ResourceDeletionDraining { resource_key } => {
+                write!(
+                    f,
+                    "process definition {resource_key} is deleted once its running \
+                     instances on this partition end"
                 )
             }
             EngineError::StartAdmissionShed { delivery_key } => {
@@ -1969,6 +2054,8 @@ impl EngineError {
             EngineError::PartitionFenced { .. } => true,
             // A rejected identity command is decided from replicated state.
             EngineError::IdentityRejected { .. } => false,
+            // So is an authorization rejection (identity state + policy).
+            EngineError::AuthorizationRejected { .. } => false,
             // Everything else is a deterministic function of the command and the
             // replicated state: every replica that has applied the same log
             // prefix reaches the same verdict, so the rejection itself is
@@ -1976,6 +2063,7 @@ impl EngineError {
             EngineError::ProcessNotFound { .. }
             | EngineError::DefinitionNotYetInstalled { .. }
             | EngineError::ResourceDeletionInProgress { .. }
+            | EngineError::ResourceDeletionDraining { .. }
             | EngineError::StartDispatchAckPending { .. }
             | EngineError::StartAdmissionShed { .. }
             | EngineError::ProcessDefinitionSuspended { .. }

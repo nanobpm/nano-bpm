@@ -99,18 +99,41 @@ jobs:
     steps:
       # Base-branch script only; the run's own (possibly untrusted) code is
       # never checked out or executed.
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      # Under a workflow_run trigger (this repo's own, or a caller's — a
+      # reusable workflow keeps the caller's event_name) the job is privileged,
+      # so it always checks out nano-bpm's default branch and never an
+      # input-chosen ref before running npm ci. watcher-ref is honoured only
+      # for other triggers (e.g. a workflow_dispatch caller).
+      - if: github.event_name == 'workflow_run'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          repository: nanobpm/nano-bpm
+          ref: main
+          sparse-checkout: |
+            scripts/intermittent-tests.mjs
+            scripts/package.json
+            scripts/package-lock.json
+            .github/workflows/intermittent-test-watcher.yml
+          sparse-checkout-cone-mode: false
+          persist-credentials: false
+      - if: github.event_name != 'workflow_run'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: nanobpm/nano-bpm
           ref: ${{ inputs.watcher-ref || 'main' }}
           sparse-checkout: |
             scripts/intermittent-tests.mjs
+            scripts/package.json
+            scripts/package-lock.json
             .github/workflows/intermittent-test-watcher.yml
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+      # The pinned TypeScript parser reads Playwright configs (#2888).
+      - name: Install the watcher's pinned parser
+        run: npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
       - name: Open or update intermittent-test issues
         env:
           GH_TOKEN: ${{ github.token }}

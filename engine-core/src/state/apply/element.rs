@@ -90,8 +90,17 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                 instance.active.remove(element_instance_key);
                 instance.activating.remove(element_instance_key);
                 instance.latched_activations.remove(element_instance_key);
-                instance.scopes.remove(element_instance_key);
+                let parent_scope = instance.scopes.remove(element_instance_key);
                 instance.parked_joins.remove(element_instance_key);
+                // An ad-hoc tool's `#innerInstance` ending drops its path seed
+                // (#2906) at teardown (#3082). The inner wrapper's scope is its
+                // owning container, so one keyed lookup suffices: O(log n), not
+                // a probe of every container per teardown.
+                if let Some(adhoc) =
+                    parent_scope.and_then(|parent| instance.adhoc_instances.get_mut(&parent))
+                {
+                    adhoc.path_seeds.remove(element_instance_key);
+                }
                 // Zeebe drops a scope's local variables (an activity's input
                 // mappings, a sub-process's or multi-instance child's locals) when
                 // the element completes. A no-op for elements that never opened a
@@ -646,6 +655,7 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                         active: std::collections::BTreeSet::new(),
                         iterations: 0,
                         completion_condition_fulfilled: false,
+                        path_seeds: std::collections::BTreeMap::new(),
                     },
                 );
             }
@@ -659,8 +669,19 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
             container_key,
             child_key,
             local_variables,
+            path_seed,
         } => {
             if let Some(instance) = state.instances.get_mut(instance_key) {
+                // The tool's flow scope is its `#innerInstance` (set by its
+                // `ElementActivating`): key the path seed by it, so the tool and
+                // any boundary parked in that inner instance share it (#2906).
+                if !path_seed.is_empty() {
+                    if let Some(inner) = instance.scopes.get(child_key).copied() {
+                        if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
+                            adhoc.path_seeds.insert(inner, path_seed.clone());
+                        }
+                    }
+                }
                 instance.scope_parents.insert(*child_key, *container_key);
                 instance
                     .scope_variables
@@ -696,6 +717,8 @@ pub(super) fn apply_element(state: &mut State, event: &Event) {
                     .and_then(|a| a.output_collection.clone());
                 if let Some(adhoc) = instance.adhoc_instances.get_mut(container_key) {
                     adhoc.active.remove(child_key);
+                    // Path seeds are dropped when their inner instance ends
+                    // (`ElementCompleted`/`ElementTerminated`), not swept here (#3082).
                 }
                 if let (Some(name), Some(value)) = (name, output) {
                     if let Some(Value::List(list)) = instance

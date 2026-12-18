@@ -40,7 +40,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use nanobpmn_engine_core::{
     Command, Engine, Event, InstanceSnapshot, Key, ProcessBuilder, ProcessDefinition,
-    ProcessInstanceState, Value,
+    ProcessInstanceState, Value, STRANDED_AUDIT_BUDGET,
 };
 
 fn child_model() -> ProcessDefinition {
@@ -99,8 +99,41 @@ struct History {
 /// completion's events only up to `cut`. The parent already holds a
 /// `result` the child's output overwrites, so the release REPLACES output.
 fn history(cut: Cut, propagate_child_output: bool) -> History {
+    history_with_backlog(cut, propagate_child_output, 0)
+}
+
+/// A healthy, untouched instance parked on a service task (backlog filler).
+fn backlog_model() -> ProcessDefinition {
+    ProcessBuilder::new("bk")
+        .start_event("s")
+        .service_task("t", "bk-work")
+        .end_event("e")
+        .connect("s", "t")
+        .connect("t", "e")
+        .build()
+        .unwrap()
+}
+
+/// [`history`], preceded by `backlog` healthy instances whose keys all sort
+/// BEFORE the parent/child pair, so a rotating audit window starting after
+/// the backlog's first [`STRANDED_AUDIT_BUDGET`] keys cannot see the pair.
+fn history_with_backlog(cut: Cut, propagate_child_output: bool, backlog: usize) -> History {
     let mut engine = Engine::new();
     let mut events = Vec::new();
+    if backlog > 0 {
+        events.extend(
+            engine
+                .apply_command(Command::DeployProcess(backlog_model()))
+                .unwrap(),
+        );
+        for _ in 0..backlog {
+            events.extend(
+                engine
+                    .apply_command(Command::create_instance("bk"))
+                    .unwrap(),
+            );
+        }
+    }
     events.extend(
         engine
             .apply_command(Command::DeployProcess(child_model()))
@@ -1054,4 +1087,649 @@ fn a_migration_to_an_output_consuming_call_repairs_with_the_child_output() {
             .and_then(|p| p.variables.get("result").cloned());
         assert_eq!(result, Some(Value::Int(42)), "evict={evict}");
     }
+}
+
+// ---- #3216: the indexed sweep ----------------------------------------------
+
+/// The indexed sweep (#3216) decides exactly what the full scan decides, at
+/// every journal prefix — including when the engine was primed BEFORE the
+/// stranded shape appeared, so only its dirty marks can surface it.
+#[test]
+fn indexed_sweep_agrees_with_full_scan_at_every_prefix() {
+    for (cut, propagate) in CUTS.into_iter().chain([(Cut::None, true)]) {
+        let h = history(cut, propagate);
+        let mut engine = Engine::new();
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        for event in h.events.clone() {
+            engine.apply_replayed_events([event]);
+            assert_eq!(
+                engine.stranded_completion_command_indexed(),
+                engine.stranded_completion_command(),
+                "{cut:?}"
+            );
+        }
+        if cut != Cut::None {
+            let command = engine.stranded_completion_command_indexed().unwrap();
+            engine.apply_command(command).unwrap();
+            assert!(parent_released(&engine, h.parent), "{cut:?}");
+        }
+        assert_eq!(
+            engine.stranded_completion_command_indexed(),
+            None,
+            "{cut:?}"
+        );
+        assert_eq!(engine.stranded_completion_command(), None, "{cut:?}");
+    }
+}
+
+/// A stranded instance paged back in from the cold tier after the index was
+/// primed is still found: rehydration marks it dirty.
+#[test]
+fn indexed_sweep_sees_rehydrated_instances() {
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+        let mut engine = replica(&h);
+        let expected = engine.stranded_completion_command();
+        let spillable = engine.cold_spillable_instances(usize::MAX);
+        let cold: Vec<InstanceSnapshot> = spillable
+            .into_iter()
+            .filter_map(|k| engine.snapshot_instance(k))
+            .collect();
+        engine.stranded_completion_command_indexed();
+        for snapshot in cold {
+            engine.rehydrate_instance(snapshot);
+        }
+        assert_eq!(
+            engine.stranded_completion_command_indexed(),
+            expected,
+            "{cut:?}"
+        );
+    }
+}
+
+/// Classified instances of one steady-state sweep over a stranded history
+/// plus `backlog` healthy instances parked on a service task.
+fn steady_sweep_cost(backlog: usize) -> usize {
+    let h = history(Cut::ChildOnEndEvent, true);
+    let mut engine = replica(&h);
+    for _ in 0..backlog {
+        engine
+            .apply_command(Command::create_instance("ic"))
+            .unwrap();
+    }
+    // Startup sweep: classifies everything once.
+    let first = engine.stranded_completion_command_indexed();
+    assert_eq!(first, engine.stranded_completion_command());
+    assert!(first.is_some());
+    // Steady state: a handful of commands touch a few instances.
+    engine
+        .apply_command(Command::create_instance("ic"))
+        .unwrap();
+    let steady = engine.stranded_completion_command_indexed();
+    assert_eq!(steady, engine.stranded_completion_command());
+    assert!(steady.is_some(), "the stranded child is still found");
+    assert!(
+        engine.stranded_last_decided() < 16,
+        "decided {}",
+        engine.stranded_last_decided()
+    );
+    engine.stranded_last_classified()
+}
+
+/// #3216: after the startup sweep, a sweep's cost is bounded by the touched
+/// instances plus a fixed audit window — it does not grow with the backlog.
+#[test]
+fn steady_state_sweep_cost_is_independent_of_backlog() {
+    let small = steady_sweep_cost(1_000);
+    let large = steady_sweep_cost(4_000);
+    assert_eq!(small, large, "sweep cost must not scale with the backlog");
+    assert!(small < 1_000, "sweep classified {small} instances");
+}
+
+/// #3216: instance removal (eviction, cold spill) bypasses the dirty marks,
+/// so a suspect that leaves residency must still leave the suspect set —
+/// otherwise every completed call-activity child ever seen leaks into it and
+/// each sweep costs O(history).
+#[test]
+fn removed_instances_leave_the_suspect_set() {
+    for (cut, propagate) in CUTS {
+        let h = history(cut, propagate);
+        let mut engine = replica(&h);
+        engine.stranded_completion_command_indexed();
+        let suspects = engine.stranded_suspects();
+        assert!(
+            suspects.contains(&h.child) || suspects.contains(&h.parent),
+            "{cut:?}: the stranded pair is suspected"
+        );
+        recover(&mut engine);
+        // Evict, then spill (remove) everything the host may lift to cold.
+        let cold = force_eviction(&mut engine);
+        let cold_keys: Vec<Key> = cold.iter().map(|s| s.instance.key).collect();
+        engine.evict_instances(&cold_keys);
+        assert!(engine.instance(h.child).is_none(), "{cut:?}: child evicted");
+        let suspects = engine.stranded_suspects();
+        assert!(
+            suspects.iter().all(|k| engine.instance(*k).is_some()),
+            "{cut:?}: non-resident suspects leaked: {suspects:?}"
+        );
+        assert_eq!(engine.stranded_suspect_count(), suspects.len(), "{cut:?}");
+        assert!(!suspects.contains(&h.child), "{cut:?}");
+    }
+}
+
+/// Backlog size for the isolation tests: enough that, after the startup
+/// sweep, the next audit window (backlog keys `BUDGET..2*BUDGET`) cannot
+/// reach the parent/child pair, whose keys sort after the whole backlog.
+const ISOLATING_BACKLOG: usize = 2 * STRANDED_AUDIT_BUDGET + 8;
+
+/// Where the job completion (the stranding tail) starts in `h.events`.
+fn tail_start(h: &History) -> usize {
+    h.events
+        .iter()
+        .position(
+            |e| matches!(e, Event::JobCompleted { instance_key, .. } if *instance_key == h.child),
+        )
+        .unwrap()
+}
+
+/// #3216 review: replayed transitions alone must surface a stranded
+/// instance — the pair sits outside the audit window of the sweep that runs
+/// after the stranding tail, so only the replay dirty marks can find it.
+#[test]
+fn replayed_transitions_surface_strands_outside_the_audit_window() {
+    for (cut, propagate) in CUTS {
+        let h = history_with_backlog(cut, propagate, ISOLATING_BACKLOG);
+        let split = tail_start(&h);
+        let mut engine = Engine::new();
+        engine.apply_replayed_events(h.events[..split].to_vec());
+        // Startup sweep (full) + one sweep: the cursor now points past the
+        // backlog's first page.
+        engine.stranded_suspects();
+        engine.stranded_suspects();
+        engine.apply_replayed_events(h.events[split..].to_vec());
+        let suspects = engine.stranded_suspects();
+        assert!(
+            engine.stranded_last_classified() < ISOLATING_BACKLOG,
+            "{cut:?}: the sweep must be incremental, not a full pass"
+        );
+        assert!(suspects.contains(&h.child), "{cut:?}: {suspects:?}");
+        let indexed = engine.stranded_completion_command_indexed();
+        assert!(indexed.is_some(), "{cut:?}");
+        assert_eq!(indexed, engine.stranded_completion_command(), "{cut:?}");
+    }
+}
+
+/// #3216 review: runtime-emitted transitions mark dirty too. The healthy
+/// run completes the child at runtime after priming, outside the audit
+/// window; the runtime mark classifies it, and because the parent already
+/// left the calling token the completed child is NOT kept as a suspect.
+#[test]
+fn runtime_transitions_mark_instances_outside_the_audit_window() {
+    let h = history_with_backlog(Cut::None, true, ISOLATING_BACKLOG);
+    let split = tail_start(&h);
+    let mut engine = Engine::new();
+    engine.apply_replayed_events(h.events[..split].to_vec());
+    engine.stranded_suspects();
+    engine.stranded_suspects();
+    let job = h.events[split..]
+        .iter()
+        .find_map(|e| match e {
+            Event::JobCompleted { job_key, .. } => Some(*job_key),
+            _ => None,
+        })
+        .unwrap();
+    engine
+        .apply_command(Command::complete_job_with(
+            job,
+            BTreeMap::from([("result".to_string(), Value::Int(42))]),
+        ))
+        .unwrap();
+    let suspects = engine.stranded_suspects();
+    assert!(engine.stranded_last_classified() < ISOLATING_BACKLOG);
+    assert!(!suspects.contains(&h.child), "{suspects:?}");
+    // Healthy: the parent was released, so nothing is repaired.
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert_eq!(engine.stranded_completion_command(), None);
+}
+
+/// #3216 review: a stranded child lifted out of residency BEFORE priming
+/// and paged back in outside the next audit window is found only through the
+/// rehydration dirty mark.
+#[test]
+fn rehydrated_strands_outside_the_audit_window_are_found() {
+    let h = history_with_backlog(Cut::ChildOnEndEvent, true, ISOLATING_BACKLOG);
+    let mut engine = replica(&h);
+    let expected = engine.stranded_completion_command();
+    assert!(expected.is_some());
+    let snapshot = engine.snapshot_instance_unpinned(h.child).unwrap();
+    assert!(engine.instance(h.child).is_none(), "child left residency");
+    engine.stranded_suspects();
+    engine.stranded_suspects();
+    engine.rehydrate_instance(snapshot);
+    let suspects = engine.stranded_suspects();
+    assert!(engine.stranded_last_classified() < ISOLATING_BACKLOG);
+    assert!(suspects.contains(&h.child), "{suspects:?}");
+    assert_eq!(engine.stranded_completion_command_indexed(), expected);
+}
+
+/// #3216 review: a replica that applies events but never sweeps (a
+/// follower, or a demoted leader) must not accumulate dirty marks for
+/// instances that have left residency.
+#[test]
+fn dirty_marks_stay_bounded_without_sweeps() {
+    let h = history(Cut::None, true);
+    let mut engine = replica(&h);
+    engine.stranded_suspects(); // primed, as a leader would be
+    engine
+        .apply_command(Command::DeployProcess(backlog_model()))
+        .unwrap();
+    for _ in 0..(4 * STRANDED_AUDIT_BUDGET) {
+        let created = engine
+            .apply_command(Command::create_instance("bk"))
+            .unwrap();
+        let key = created
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .unwrap();
+        assert!(engine.snapshot_instance_unpinned(key).is_some());
+    }
+    assert!(
+        engine.stranded_dirty_count() <= STRANDED_AUDIT_BUDGET,
+        "dirty marks leaked: {}",
+        engine.stranded_dirty_count()
+    );
+}
+
+/// Runs `n` healthy parent/child call-activity pairs to completion in one
+/// engine (every child completes and its parent is released).
+fn healthy_completed_children(n: usize) -> Engine {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(child_model()))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(parent_model(true)))
+        .unwrap();
+    for _ in 0..n {
+        engine
+            .apply_command(Command::create_instance("feature"))
+            .unwrap();
+    }
+    engine.stranded_completion_command_indexed(); // prime
+    let jobs = engine
+        .apply_command(Command::activate_jobs("work", "w", n, 60_000, 0))
+        .unwrap();
+    for job in jobs.iter().filter_map(|e| match e {
+        Event::JobActivated { job_key, .. } => Some(*job_key),
+        _ => None,
+    }) {
+        engine
+            .apply_command(Command::complete_job_with(
+                job,
+                BTreeMap::from([("result".to_string(), Value::Int(1))]),
+            ))
+            .unwrap();
+    }
+    engine
+}
+
+/// #3216 review: a completed child whose parent already left the calling
+/// token is healthy, so it must leave the suspect set; otherwise a backlog
+/// of resident completed children makes every sweep O(backlog) decisions.
+#[test]
+fn released_completed_children_are_not_suspects() {
+    let mut costs = Vec::new();
+    for n in [50, 200] {
+        let mut engine = healthy_completed_children(n);
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_completion_command(), None);
+        // Steady sweep: nothing touched.
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_suspect_count(), 0, "n={n}");
+        costs.push(engine.stranded_last_decided());
+    }
+    assert_eq!(costs[0], costs[1], "decisions must not scale: {costs:?}");
+}
+
+/// #3216 review: suspending a parked parent keeps its call token, so its
+/// legacy completed child must stay a suspect across a sweep; resuming only
+/// dirties the parent, and a child pruned meanwhile would wait for the
+/// rotating audit (backlog-dependent delay).
+#[test]
+fn a_suspended_parents_completed_child_stays_a_suspect_across_sweeps() {
+    let h = legacy(history_with_backlog(
+        Cut::ChildCompletedParentParked,
+        false,
+        ISOLATING_BACKLOG,
+    ));
+    let mut engine = replica(&h);
+    assert!(engine.stranded_completion_command_indexed().is_some());
+    engine
+        .apply_command(Command::suspend_instance(h.parent))
+        .unwrap();
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert!(engine.stranded_suspect_count() >= 1);
+    engine
+        .apply_command(Command::resume_instance(h.parent))
+        .unwrap();
+    let cmd = engine
+        .stranded_completion_command_indexed()
+        .expect("resumed parent's completed child must be repaired at once");
+    assert_eq!(Some(cmd), engine.stranded_completion_command());
+}
+
+/// #3216 review: a sweep runs after `CallReleaseOutputsRetained`, then the
+/// child's completion is replayed and the child is evicted before the next
+/// sweep. The eviction must not drop the only mark that re-queues the
+/// retained-release parent, which sits outside the audit window.
+#[test]
+fn evicting_a_completed_child_keeps_its_retained_release_parent_queued() {
+    let h = history_with_backlog(Cut::ChildCompletedParentParked, true, ISOLATING_BACKLOG);
+    let split = 1 + h
+        .events
+        .iter()
+        .position(|e| matches!(e, Event::CallReleaseOutputsRetained { .. }))
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_replayed_events(h.events[..split].to_vec());
+    engine.stranded_suspects();
+    engine.stranded_suspects();
+    engine.apply_replayed_events(h.events[split..].to_vec());
+    engine.evict_completed();
+    assert!(engine.instance(h.child).is_none(), "child must be evicted");
+    let full = engine.stranded_completion_command();
+    assert!(full.is_some(), "full scan finds the retained release");
+    assert_eq!(engine.stranded_completion_command_indexed(), full);
+}
+
+/// `n` listener-free instances resting on an end event whose output mapping
+/// failed: each holds an open incident, so none is repairable.
+fn incident_held_end_events(n: usize) -> Engine {
+    let def = ProcessBuilder::new("end-inc")
+        .start_event("s")
+        .end_event("e")
+        .with_io(
+            "e",
+            nanobpmn_engine_core::IoMapping {
+                inputs: Vec::new(),
+                outputs: vec![nanobpmn_engine_core::Mapping {
+                    source: "=assert(bad, bad instance of number) + 1".to_string(),
+                    target: "out".to_string(),
+                }],
+            },
+        )
+        .connect("s", "e")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    for _ in 0..n {
+        engine
+            .apply_command(Command::create_instance_with(
+                "end-inc",
+                BTreeMap::from([("bad".to_string(), Value::Str("x".into()))]),
+            ))
+            .unwrap();
+    }
+    engine
+}
+
+/// #3216 review: an end event held by an open incident is not repairable,
+/// so it must not stay a suspect — otherwise every sweep re-decides the
+/// whole incident backlog.
+#[test]
+fn incident_held_end_events_are_not_suspects() {
+    let mut costs = Vec::new();
+    for n in [50, 200] {
+        let mut engine = incident_held_end_events(n);
+        assert_eq!(
+            engine.active_incidents().len(),
+            n,
+            "setup: one incident each"
+        );
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_completion_command(), None);
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_suspect_count(), 0, "n={n}");
+        costs.push(engine.stranded_last_decided());
+    }
+    assert_eq!(costs[0], costs[1], "decisions must not scale: {costs:?}");
+}
+
+/// A parent whose call activity's output mapping always fails, so each
+/// completed child leaves its parent's call token held by an incident.
+fn held_parent_model() -> ProcessDefinition {
+    ProcessBuilder::new("held")
+        .start_event("hs")
+        .call_activity_with_propagation("hc", "hchild", false, false)
+        .with_io(
+            "hc",
+            nanobpmn_engine_core::IoMapping {
+                inputs: Vec::new(),
+                outputs: vec![nanobpmn_engine_core::Mapping {
+                    source: "=assert(bad, bad instance of number) + 1".to_string(),
+                    target: "y".to_string(),
+                }],
+            },
+        )
+        .end_event("he")
+        .connect("hs", "hc")
+        .connect("hc", "he")
+        .build()
+        .unwrap()
+}
+
+fn held_child_model() -> ProcessDefinition {
+    ProcessBuilder::new("hchild")
+        .start_event("cs")
+        .end_event("ce")
+        .connect("cs", "ce")
+        .build()
+        .unwrap()
+}
+
+/// #3244: incident-held instances (a completed child whose parent's call
+/// token is held by an output-mapping incident) can not be repaired, so a
+/// steady-state sweep must not revisit them: its work stays bounded no matter
+/// how many are held, and a held one is revisited after its incident resolves.
+#[test]
+fn incident_held_end_events_do_not_cost_steady_state_sweeps() {
+    let cost = |held: usize| {
+        let mut engine = Engine::new();
+        engine
+            .apply_command(Command::DeployProcess(held_child_model()))
+            .unwrap();
+        engine
+            .apply_command(Command::DeployProcess(held_parent_model()))
+            .unwrap();
+        let mut parents = Vec::new();
+        for _ in 0..held {
+            let events = engine
+                .apply_command(Command::create_instance_with(
+                    "held",
+                    BTreeMap::from([("bad".to_string(), Value::Str("x".into()))]),
+                ))
+                .unwrap();
+            parents.extend(events.iter().find_map(|e| match e {
+                Event::ProcessInstanceCreated {
+                    instance_key,
+                    process_id,
+                    ..
+                } if process_id == "held" => Some(*instance_key),
+                _ => None,
+            }));
+        }
+        assert_eq!(parents.len(), held);
+        let incidents = engine.active_incidents();
+        assert_eq!(incidents.len(), held, "every call token is incident-held");
+        // Startup sweep, then steady state with nothing touched.
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_completion_command(), None);
+        let suspects = engine.stranded_suspect_count();
+        let classified = engine.stranded_last_classified();
+        let decided = engine.stranded_last_decided();
+        assert_eq!(engine.stranded_held_count(), held, "held children indexed");
+        // Resolving the incidents changes the parents: the held children are
+        // revisited and, the call tokens released, leave the index.
+        for parent in &parents {
+            engine
+                .apply_command(Command::set_variables(
+                    *parent,
+                    BTreeMap::from([("bad".to_string(), Value::Int(1))]),
+                ))
+                .unwrap();
+        }
+        for incident in engine
+            .active_incidents()
+            .iter()
+            .map(|i| i.key)
+            .collect::<Vec<_>>()
+        {
+            engine
+                .apply_command(Command::resolve_incident(incident))
+                .unwrap();
+        }
+        assert_eq!(engine.stranded_completion_command_indexed(), None);
+        assert_eq!(engine.stranded_completion_command(), None);
+        assert!(engine.active_incidents().is_empty(), "incidents resolved");
+        assert_eq!(engine.stranded_held_count(), 0, "revisited on resolution");
+        (suspects, classified, decided)
+    };
+    let small = cost(64);
+    let large = cost(1_024);
+    assert_eq!(small.0, 0, "held instances are not suspects");
+    assert_eq!(large.0, 0, "held instances are not suspects");
+    // The steady sweep only touches the bounded rotating audit window: no
+    // dirty marks, no suspects, so its work is capped by the audit budget
+    // however many end events are held.
+    assert!(large.1 <= STRANDED_AUDIT_BUDGET, "classified {}", large.1);
+    assert!(large.2 <= STRANDED_AUDIT_BUDGET, "decided {}", large.2);
+    assert!(small.2 <= large.2, "{small:?} vs {large:?}");
+}
+
+/// #3244 review: many incident-held children sharing one parent cost one scan
+/// of that parent's pending work per refresh, not one per child.
+#[test]
+fn shared_parent_held_children_scan_the_parent_once_per_refresh() {
+    const K: usize = 32;
+    let mut b = ProcessBuilder::new("fan")
+        .start_event("fs")
+        .parallel_gateway("fork")
+        .connect("fs", "fork");
+    for i in 0..K {
+        let id = format!("c{i}");
+        b = b
+            .call_activity_with_propagation(id.clone(), "hchild", false, false)
+            .with_io(
+                &id,
+                nanobpmn_engine_core::IoMapping {
+                    inputs: Vec::new(),
+                    outputs: vec![nanobpmn_engine_core::Mapping {
+                        source: "=assert(bad, bad instance of number) + 1".to_string(),
+                        target: "y".to_string(),
+                    }],
+                },
+            )
+            .end_event(format!("e{i}"))
+            .connect("fork", id.clone())
+            .connect(id, format!("e{i}"));
+    }
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(held_child_model()))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(b.build().unwrap()))
+        .unwrap();
+    let events = engine
+        .apply_command(Command::create_instance_with(
+            "fan",
+            BTreeMap::from([("bad".to_string(), Value::Str("x".into()))]),
+        ))
+        .unwrap();
+    let parent = events
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated {
+                instance_key,
+                process_id,
+                ..
+            } if process_id == "fan" => Some(*instance_key),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(engine.active_incidents().len(), K);
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert_eq!(engine.stranded_held_count(), K);
+    assert_eq!(engine.stranded_last_work_scans(), 1, "startup: one scan");
+    // A parent-only change re-classifies all K held children.
+    engine
+        .apply_command(Command::set_variables(
+            parent,
+            BTreeMap::from([("other".to_string(), Value::Int(1))]),
+        ))
+        .unwrap();
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert_eq!(engine.stranded_held_count(), K, "still held");
+    assert_eq!(
+        engine.stranded_last_work_scans(),
+        1,
+        "one scan for K children"
+    );
+}
+
+/// #3244 review: deleting a completed held child's history while its parent
+/// is unchanged drops the child from the held index, identically on the live
+/// apply path and on replay (replay determinism).
+#[test]
+fn deleting_a_held_childs_history_unholds_it_live_and_on_replay() {
+    let mut engine = Engine::new();
+    let mut setup = Vec::new();
+    for cmd in [
+        Command::DeployProcess(held_child_model()),
+        Command::DeployProcess(held_parent_model()),
+        Command::create_instance_with(
+            "held",
+            BTreeMap::from([("bad".to_string(), Value::Str("x".into()))]),
+        ),
+    ] {
+        setup.extend(engine.apply_command(cmd).unwrap());
+    }
+    let child = setup
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated {
+                instance_key,
+                process_id,
+                ..
+            } if process_id == "hchild" => Some(*instance_key),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert_eq!(engine.stranded_held_count(), 1, "child held");
+
+    // Live: the delete names only the child; the parent is unchanged.
+    let deleted = engine
+        .apply_command(Command::DeleteProcessInstanceHistory {
+            instance_key: child,
+        })
+        .unwrap();
+    assert_eq!(engine.stranded_held_count(), 0, "live apply unholds");
+    assert_eq!(engine.stranded_completion_command_indexed(), None);
+    assert_eq!(engine.stranded_held_count(), 0, "after the sweep too");
+
+    // Replay: a primed replica replays the same deletion.
+    let mut replica = Engine::new();
+    replica.apply_replayed_events(setup);
+    assert_eq!(replica.stranded_completion_command_indexed(), None);
+    assert_eq!(replica.stranded_held_count(), 1, "replica holds the child");
+    replica.apply_replayed_events(deleted);
+    assert_eq!(replica.stranded_held_count(), 0, "replay unholds");
+    assert_eq!(replica.stranded_completion_command_indexed(), None);
+    assert_eq!(replica.stranded_held_count(), 0, "after the sweep too");
 }

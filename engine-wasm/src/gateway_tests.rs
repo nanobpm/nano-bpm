@@ -983,7 +983,7 @@ fn optional_and_absent_bodies_follow_the_native_media_type_rule() {
 /// as the native gateway does (a blank one falls back to `<default>`).
 #[test]
 fn deployment_echoes_the_multipart_tenant_id() {
-    for (part, want) in [("acme", "acme"), ("  ", "<default>")] {
+    for (part, want) in [("<default>", "<default>"), ("  ", "<default>")] {
         let mut eng = TestEngine::new();
         let body = format!(
             "--b\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\n{part}\r\n--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"order.bpmn\"\r\n\r\n{BPMN}\r\n--b--\r\n"
@@ -1003,7 +1003,9 @@ fn deployment_echoes_the_multipart_tenant_id() {
 /// #2020: the shared REST parity fixtures (`server/conformance/rest-parity.json`,
 /// also run against the native gateway by
 /// `server/src/wasm_conformance_tests.rs`, which compares the two answers)
-/// produce the expected status and process-instance count through `handle()`.
+/// produce the expected status, media type, `expect`ed body values and
+/// process-instance count through `handle()` (the `/v2/documents` fixtures
+/// included, #3200).
 #[test]
 fn rest_parity_fixtures_match_the_native_gateway_expectations() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../server/conformance");
@@ -1030,7 +1032,12 @@ fn rest_parity_fixtures_match_the_native_gateway_expectations() {
                 &h,
                 st["body"].as_str().unwrap(),
             );
-            assert_eq!(r.status, 200, "{name}: setup step {i}: {}", r.body);
+            assert_eq!(
+                Some(u64::from(r.status)),
+                Some(st["status"].as_u64().unwrap_or(200)),
+                "{name}: setup step {i}: {}",
+                r.body
+            );
         }
         let headers = f["contentType"].as_str().map_or(String::new(), |ct| {
             json!({ "content-type": ct }).to_string()
@@ -1048,6 +1055,17 @@ fn rest_parity_fixtures_match_the_native_gateway_expectations() {
             "{name}: {}",
             res.body
         );
+        if let Some(want) = f.get("responseContentType") {
+            assert_eq!(
+                res.headers.get("content-type").map(String::as_str),
+                want.as_str(),
+                "{name}: content type"
+            );
+        }
+        for (pointer, value) in f["expect"].as_object().into_iter().flatten() {
+            let v: J = serde_json::from_str(&res.body).unwrap();
+            assert_eq!(v.pointer(pointer), Some(value), "{name}: {pointer}");
+        }
         let count = call(&mut eng, "POST", "/v2/process-instances/search", &json!({}));
         assert_eq!(
             json_body(&count)["page"]["totalItems"],
@@ -1259,5 +1277,316 @@ fn path_captures_are_percent_decoded() {
         let res = call(&mut eng, "GET", path, &json!(null));
         assert_eq!(res.status, 200, "{path}: {}", res.body);
         assert_eq!(json_body(&res)["username"], json!(username), "{path}");
+    }
+}
+
+/// #3207: with multi-tenancy disabled, a non-default tenant is rejected with
+/// the shared wording — on a deployment, a signal broadcast and a decision evaluation.
+#[test]
+fn non_default_tenant_is_rejected_when_multi_tenancy_is_disabled() {
+    let mut eng = TestEngine::new();
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\nacme\r\n--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"order.bpmn\"\r\n\r\n{BPMN}\r\n--b--\r\n"
+    );
+    let headers = json!({ "Content-Type": "multipart/form-data; boundary=b" });
+    let res = eng.handle_request("POST", "/v2/deployments", &headers.to_string(), &body);
+    assert_eq!(res.status, 400, "{}", res.body);
+    assert!(
+        res.body.contains("multi-tenancy is disabled"),
+        "{}",
+        res.body
+    );
+    let headers = json!({ "Content-Type": "application/json" });
+    let res = eng.handle_request(
+        "POST",
+        "/v2/signals/broadcast",
+        &headers.to_string(),
+        r#"{"signalName":"go","tenantId":"acme"}"#,
+    );
+    assert_eq!(res.status, 400, "{}", res.body);
+    assert!(
+        res.body.contains("multi-tenancy is disabled"),
+        "{}",
+        res.body
+    );
+    let res = eng.handle_request(
+        "POST",
+        "/v2/decision-definitions/evaluation",
+        &headers.to_string(),
+        r#"{"decisionDefinitionId":"d","tenantId":"acme"}"#,
+    );
+    assert_eq!(res.status, 400, "{}", res.body);
+    assert!(
+        res.body.contains("multi-tenancy is disabled"),
+        "{}",
+        res.body
+    );
+}
+
+/// #3200: the documents API round-trips through `handle()`: a generated id,
+/// download, a signed link that resolves (and a tampered one that does not),
+/// a partial batch (207), delete, and `reset` emptying the store.
+#[test]
+fn documents_round_trip_through_handle() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let file = |name: &str, content: &str| {
+        format!(
+            "--b\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\n{content}\r\n"
+        )
+    };
+    let up = eng.handle_request(
+        "POST",
+        "/v2/documents",
+        &mp,
+        &format!("{}--b--\r\n", file("file", "hello")),
+    );
+    assert_eq!(up.status, 201, "{}", up.body);
+    let r: J = serde_json::from_str(&up.body).unwrap();
+    let id = r["documentId"].as_str().unwrap().to_string();
+    assert_eq!(id, "document-1");
+
+    let get = eng.handle_request("GET", &format!("/v2/documents/{id}"), "", "");
+    assert_eq!((get.status, get.body.as_str()), (200, "hello"));
+
+    let link = eng.handle_request(
+        "POST",
+        &format!("/v2/documents/{id}/links"),
+        &json!({ "content-type": "application/json" }).to_string(),
+        "{}",
+    );
+    assert_eq!(link.status, 201, "{}", link.body);
+    let url = json_body(&link)["url"].as_str().unwrap().to_string();
+    let target = url.strip_prefix("http://localhost").unwrap();
+    let served = eng.handle_request("GET", target, "", "");
+    assert_eq!((served.status, served.body.as_str()), (200, "hello"));
+    assert_eq!(
+        served.headers.get("content-type").map(String::as_str),
+        Some("text/plain")
+    );
+    let forged = eng.handle_request("GET", &format!("{target}x"), "", "");
+    assert_eq!(forged.status, 404);
+
+    // A file with invalid metadata fails alone.
+    let batch = format!(
+        "{}--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"b.txt\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"metadataList\"\r\n\r\n[{{}},{{\"processInstanceKey\":\"not-a-key\"}}]\r\n--b--\r\n",
+        file("files", "one")
+    );
+    let b = eng.handle_request("POST", "/v2/documents/batch", &mp, &batch);
+    assert_eq!(b.status, 207, "{}", b.body);
+    let v: J = serde_json::from_str(&b.body).unwrap();
+    assert_eq!(v["createdDocuments"].as_array().unwrap().len(), 1);
+    assert_eq!(v["failedDocuments"][0]["fileName"], "b.txt");
+
+    let del = eng.handle_request("DELETE", &format!("/v2/documents/{id}"), "", "");
+    assert_eq!(del.status, 204);
+    assert_eq!(
+        eng.handle_request("GET", &format!("/v2/documents/{id}"), "", "")
+            .status,
+        404
+    );
+    assert_eq!(eng.handle_request("GET", target, "", "").status, 404);
+
+    eng.reset();
+    assert_eq!(
+        eng.handle_request("GET", "/v2/documents/document-2", "", "")
+            .status,
+        404
+    );
+}
+
+/// #3358 review: a generated id skips an id a caller supplied explicitly,
+/// in a single upload and in a batch.
+#[test]
+fn generated_document_ids_skip_explicit_ids() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let part = |name: &str| {
+        format!("--b\r\nContent-Disposition: form-data; name=\"{name}\"; filename=\"a.txt\"\r\n\r\nx\r\n")
+    };
+    let one = format!("{}--b--\r\n", part("file"));
+    let explicit = eng.handle_request("POST", "/v2/documents?documentId=document-1", &mp, &one);
+    assert_eq!(explicit.status, 201, "{}", explicit.body);
+    let explicit = eng.handle_request("POST", "/v2/documents?documentId=document-3", &mp, &one);
+    assert_eq!(explicit.status, 201, "{}", explicit.body);
+    let auto = eng.handle_request("POST", "/v2/documents", &mp, &one);
+    assert_eq!(auto.status, 201, "{}", auto.body);
+    assert_eq!(json_body(&auto)["documentId"], "document-2");
+    let batch = format!("{}{}--b--\r\n", part("files"), part("files"));
+    let b = eng.handle_request("POST", "/v2/documents/batch", &mp, &batch);
+    assert_eq!(b.status, 201, "{}", b.body);
+    let ids: Vec<_> = json_body(&b)["createdDocuments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|d| d["documentId"].as_str().unwrap().to_string())
+        .collect();
+    assert_eq!(ids, ["document-4", "document-5"]);
+}
+
+/// #3358 review: downloads carry the native `Content-Disposition` (the
+/// sanitized stored file name), through `getDocument` and a signed link.
+#[test]
+fn document_downloads_carry_content_disposition() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"r\\\"e.txt\"\r\n\r\nhi\r\n--b--\r\n";
+    let up = eng.handle_request("POST", "/v2/documents", &mp, body);
+    assert_eq!(up.status, 201, "{}", up.body);
+    let id = json_body(&up)["documentId"].as_str().unwrap().to_string();
+    let name = json_body(&up)["metadata"]["fileName"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let want = nanobpmn_document_store::content_disposition(&name);
+    let get = eng.handle_request("GET", &format!("/v2/documents/{id}"), "", "");
+    assert_eq!(get.headers.get("content-disposition"), Some(&want));
+    let link = eng.handle_request(
+        "POST",
+        &format!("/v2/documents/{id}/links"),
+        &json!({ "content-type": "application/json" }).to_string(),
+        "{}",
+    );
+    let url = json_body(&link)["url"].as_str().unwrap().to_string();
+    let served = eng.handle_request("GET", url.strip_prefix("http://localhost").unwrap(), "", "");
+    assert_eq!(served.status, 200);
+    assert_eq!(served.headers.get("content-disposition"), Some(&want));
+}
+
+/// #3358 review: the whole upload body is held to the shared upload limit
+/// before it is buffered, and an ignored part is never kept.
+#[test]
+fn document_uploads_enforce_the_body_limit() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let limit = nanobpmn_document_store::upload_body_limit(
+        nanobpmn_document_store::DEFAULT_MAX_SIZE_BYTES,
+        false,
+    ) as usize;
+    let big = "y".repeat(limit);
+    let body = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"junk\"\r\n\r\n{big}\r\n--b--\r\n"
+    );
+    let r = eng.handle_request("POST", "/v2/documents", &mp, &body);
+    assert_eq!(r.status, 400, "{}", r.body);
+    assert!(r.body.contains("length limit exceeded"), "{}", r.body);
+    // Within the limit, an ignored part is accepted (and dropped).
+    let small = format!(
+        "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"junk\"\r\n\r\n{}\r\n--b--\r\n",
+        "y".repeat(1024)
+    );
+    assert_eq!(
+        eng.handle_request("POST", "/v2/documents", &mp, &small)
+            .status,
+        201
+    );
+}
+
+/// #3358 review: expired payloads are dropped when the virtual clock moves
+/// and before an upload, not held until `reset`.
+#[test]
+fn expired_documents_are_swept() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let expiring = |at: &str| {
+        format!(
+            "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n{{\"expiresAt\":\"{at}\"}}\r\n--b--\r\n"
+        )
+    };
+    let at = |ms: i64| {
+        nanobpmn_document_store::chrono::DateTime::from_timestamp_millis(ms)
+            .unwrap()
+            .to_rfc3339()
+    };
+    let now = eng.now as i64;
+    let up = eng.handle_request("POST", "/v2/documents", &mp, &expiring(&at(now + 1_000)));
+    assert_eq!(up.status, 201, "{}", up.body);
+    assert_eq!(eng.documents.len(), 1);
+    eng.advance_time(2_000.0).unwrap();
+    assert_eq!(eng.documents.len(), 0, "advancing the clock sweeps");
+
+    let now = eng.now as i64;
+    let up = eng.handle_request("POST", "/v2/documents", &mp, &expiring(&at(now + 1_000)));
+    assert_eq!(up.status, 201, "{}", up.body);
+    eng.now += 2_000;
+    let up = eng.handle_request("POST", "/v2/documents", &mp, &expiring(&at(now + 10_000)));
+    assert_eq!(up.status, 201, "{}", up.body);
+    assert_eq!(eng.documents.len(), 1, "an upload sweeps");
+}
+
+/// #3358 adversarial review: the batch route takes the batch body limit, so
+/// a batch larger than one document's upload limit is accepted.
+#[test]
+fn document_batch_uses_the_batch_body_limit() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let single = nanobpmn_document_store::upload_body_limit(
+        nanobpmn_document_store::DEFAULT_MAX_SIZE_BYTES,
+        false,
+    ) as usize;
+    let half = "y".repeat(single / 2 + 1024);
+    let part = |n: &str| {
+        format!(
+            "--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"{n}\"\r\n\r\n{half}\r\n"
+        )
+    };
+    let body = format!("{}{}--b--\r\n", part("a.txt"), part("b.txt"));
+    assert!(body.len() > single);
+    let r = eng.handle_request("POST", "/v2/documents/batch", &mp, &body);
+    assert_eq!(r.status, 201, "{}", r.body);
+}
+
+/// #3358 review: a link whose token separator is percent-encoded (`%2E`)
+/// resolves, as the native `Path<String>` capture decodes it.
+#[test]
+fn document_link_token_is_percent_decoded() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let body = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nhi\r\n--b--\r\n";
+    let up = eng.handle_request("POST", "/v2/documents", &mp, body);
+    let id = json_body(&up)["documentId"].as_str().unwrap().to_string();
+    let link = eng.handle_request(
+        "POST",
+        &format!("/v2/documents/{id}/links"),
+        &json!({ "content-type": "application/json" }).to_string(),
+        "{}",
+    );
+    let url = json_body(&link)["url"].as_str().unwrap().to_string();
+    let target = url.strip_prefix("http://localhost").unwrap();
+    let encoded = target.replacen('.', "%2E", 1);
+    assert_ne!(encoded, target);
+    let served = eng.handle_request("GET", &encoded, "", "");
+    assert_eq!((served.status, served.body.as_str()), (200, "hi"));
+}
+
+/// #3358 review: parts are checked in body order, as the native handlers
+/// stream them, so an early bad part wins over a later malformed tail.
+#[test]
+fn document_upload_errors_follow_native_part_order() {
+    let mut eng = TestEngine::new();
+    let mp = json!({ "content-type": "multipart/form-data; boundary=b" }).to_string();
+    let tail = "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nunterminated";
+    let cases = [
+        (
+            "/v2/documents",
+            format!("--b\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{{not json\r\n{tail}"),
+            "--b\r\nContent-Disposition: form-data; name=\"metadata\"\r\n\r\n{not json\r\n--b--\r\n".to_string(),
+        ),
+        (
+            "/v2/documents",
+            format!("--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ny\r\n{tail}"),
+            "--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\nx\r\n--b\r\nContent-Disposition: form-data; name=\"file\"\r\n\r\ny\r\n--b--\r\n".to_string(),
+        ),
+        (
+            "/v2/documents/batch",
+            format!("--b\r\nContent-Disposition: form-data; name=\"metadataList\"\r\n\r\n{{not json\r\n{tail}"),
+            "--b\r\nContent-Disposition: form-data; name=\"metadataList\"\r\n\r\n{not json\r\n--b--\r\n".to_string(),
+        ),
+    ];
+    for (path, malformed, wellformed) in cases {
+        let early = eng.handle_request("POST", path, &mp, &wellformed);
+        assert_eq!(early.status, 400, "{}", early.body);
+        let r = eng.handle_request("POST", path, &mp, &malformed);
+        assert_eq!((r.status, &r.body), (400, &early.body), "{path}");
     }
 }

@@ -118,3 +118,73 @@ fn default_role_grant_sets_match_upstream_exactly() {
         ])
     );
 }
+
+/// #2805: a synced identity state decodes when it is buffered by an
+/// internally tagged envelope (the falcon `installDeployment` frame), where
+/// serde hands the JSON object keys of `authorizations` over as strings.
+/// Before the fix every non-Raft seed or sync carrying an authorization was
+/// refused by the receiving peer as a malformed frame.
+#[cfg(feature = "serde")]
+#[test]
+fn identity_state_decodes_inside_an_internally_tagged_envelope() {
+    #[derive(serde::Serialize, serde::Deserialize)]
+    #[serde(tag = "type")]
+    enum Envelope {
+        Install { records: Vec<IdentityRecord> },
+    }
+    let mut state = IdentityState::default();
+    state.authorizations.insert(
+        5,
+        Authorization {
+            key: 5,
+            owner_type: OwnerType::Role,
+            owner_id: "admin".into(),
+            resource_type: AuthorizationResourceType::ALL[0],
+            resource: ResourceMatcher::Any,
+            permissions: BTreeSet::new(),
+        },
+    );
+    let wire = serde_json::to_string(&Envelope::Install {
+        records: state.sync_records(),
+    })
+    .expect("encodes");
+    let Envelope::Install { records } = serde_json::from_str(&wire).expect("decodes");
+    match records.first() {
+        Some(IdentityRecord::Synced(decoded)) => {
+            assert_eq!(decoded.authorizations, state.authorizations)
+        }
+        other => panic!("expected a sync, got {other:?}"),
+    }
+}
+
+/// #3207: the shared multi-tenancy-disabled rule.
+#[test]
+fn multi_tenancy_disabled_rejection_rule() {
+    use super::multi_tenancy_disabled_rejection as r;
+    let mut state = IdentityState::default();
+    assert_eq!(r(&state, None, "X"), None);
+    assert_eq!(r(&state, Some(crate::DEFAULT_TENANT), "X"), None);
+    let detail = r(&state, Some("acme"), "Deploy Resources").expect("rejected");
+    assert!(detail.contains("multi-tenancy is disabled"), "{detail}");
+    assert!(detail.contains("'acme'"), "{detail}");
+    state.enforcement.multi_tenancy_checks_enabled = true;
+    assert_eq!(r(&state, Some("acme"), "X"), None);
+}
+
+/// #3169: `project` folds a command's records into a copy without touching
+/// the original, and a rejected command projects nothing.
+#[test]
+fn project_previews_the_post_command_state_without_committing() {
+    let state = IdentityState::default();
+    let create = IdentityCommand::CreateGroup {
+        group_id: "g".into(),
+        name: "G".into(),
+        description: "d".repeat(100),
+    };
+    let projected = state.project(&create, false).expect("accepted");
+    assert!(state.groups.is_empty(), "the original is untouched");
+    assert_eq!(projected.groups.get("g").map(|g| g.key), Some(Key::MAX));
+    assert!(projected.approx_bytes() > state.approx_bytes());
+    // A duplicate is rejected exactly as `decide` would reject it.
+    assert!(projected.project(&create, false).is_err());
+}

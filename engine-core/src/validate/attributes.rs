@@ -122,11 +122,14 @@ pub(crate) const ATTRIBUTE_TABLE: &[(&str, &[AttrGroup])] = &[
         ],
     ),
     (
-        // A receive task is parsed as an inert pass-through (it does not wait
-        // for a message yet), so its `messageRef` is not listed: rejecting it
-        // beats deploying a task that silently never waits.
+        // A receive task with a `messageRef` waits for that message (#2751):
+        // it opens a message subscription and completes on correlation.
         "receiveTask",
-        &[ACTIVITY, IMPLEMENTED_TASK],
+        &[
+            ACTIVITY,
+            IMPLEMENTED_TASK,
+            &[("messageRef", Rule::Modelled)],
+        ],
     ),
     (
         "callActivity",
@@ -474,22 +477,29 @@ mod tests {
     }
 
     #[test]
-    fn receive_task_message_ref_is_rejected() {
-        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL">
+    fn receive_task_message_ref_is_modelled() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+             <bpmn:message id="M" name="go">
+               <bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements>
+             </bpmn:message>
              <bpmn:process id="p" isExecutable="true">
                <bpmn:startEvent id="s"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
                <bpmn:receiveTask id="r" messageRef="M"><bpmn:incoming>f1</bpmn:incoming></bpmn:receiveTask>
                <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="r" />
              </bpmn:process>
            </bpmn:definitions>"#;
-        assert!(
-            matches!(
-                parse_bpmn(xml),
-                Err(ParseError::UnsupportedAttribute { ref attribute, ref element_id, .. })
-                    if attribute == "messageRef" && element_id == "r"
-            ),
-            "{:?}",
-            parse_bpmn(xml)
+        let defs = parse_bpmn(xml).expect("a receive task's messageRef is modelled (#2751)");
+        let kind = defs
+            .first()
+            .and_then(|d| d.element("r"))
+            .map(|e| e.kind.clone())
+            .expect("receive task is built");
+        assert_eq!(
+            kind,
+            crate::model::ElementKind::ReceiveTask {
+                message_name: "go".into(),
+                correlation_key: "k".into(),
+            }
         );
     }
 

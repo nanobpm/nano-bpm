@@ -387,6 +387,8 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
     state.deletion_fenced_resources.remove(&key);
     state.deletion_fence_attempt.remove(&key);
     state.deletion_fence_released.remove(&key);
+    // A draining deletion (#3209) is finalized by this very record.
+    state.draining_resource_deletions.remove(&key);
     match kind {
         crate::engine::resource_deletion::DeletedResourceKind::Process => {
             let removed = remove_version(

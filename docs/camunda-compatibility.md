@@ -53,11 +53,11 @@ documentation, foreign `zeebe:*`/`nano:*` extension children — is still ignore
 |---|---|---|
 | `serviceTask` | **executed** | `walk.rs` `serviceTask` arm; job created at the `JobCreated` emission in the service-task activation path (`engine/lifecycle.rs`, `engine/jobs.rs`). |
 | `businessRuleTask` (DMN) | **executed** | `walk.rs` `businessRuleTask` arm; bound via `zeebe:calledDecision` and evaluated in-engine, no job (`ElementKind::BusinessRuleTask`). |
-| `scriptTask` | **executed** | `walk.rs` `scriptTask` arm; inline FEEL, no job (`ElementKind::ScriptTask`). |
+| `scriptTask` | **executed** | `walk.rs` `scriptTask` arm; two modes, as in Camunda (`build.rs`, `NodeKind::Service` dispatch). With a `zeebe:script` carrying both `expression` and `resultVariable`, it is inline FEEL evaluated on activation, no job (`ElementKind::ScriptTask`). With a `zeebe:taskDefinition` instead, it is a job-based task handled by a job worker, like a service task. **Deviations:** a script task with neither is not rejected at deploy (Camunda rejects it); it becomes a job-based task whose job type is the element id. Inside an ad-hoc sub-process every script task tool is a job-based tool, even one with an inline `zeebe:script` (see `adHocSubProcess` below). |
 | `userTask` | **executed** | `walk.rs` `userTask` arm; user-task record + listeners (`engine/user_task.rs`). |
 | `sendTask` | **executed** | `walk.rs` `sendTask` arm; a job-based service task, like a message throw with a `zeebe:taskDefinition` (#1168). |
 | `manualTask` / `task` | **executed** | Built as the abstract `ElementKind::Task` pass-through: activates and immediately completes. |
-| `receiveTask` | **parsed-not-executed** | `walk.rs` `receiveTask` arm builds an inert `ElementKind::IntermediateThrowEvent` pass-through; it does **not** wait for a message. Use a message intermediate **catch** event to wait for a message instead. |
+| `receiveTask` | **executed** | With a `messageRef`: `walk.rs` `receiveTask` arm builds `ElementKind::ReceiveTask`, which opens a message subscription (name + `zeebe:subscription` correlation key, like a message catch event) and waits until the message correlates (#2751). Boundary events and multi-instance are supported (each multi-instance child subscribes with its own correlation key; the payload is routed as the task's completion variables, so output mappings and `outputElement` see it). A receive task placed directly in an ad-hoc sub-process is rejected at deploy. A receive task **without** a `messageRef` (which Zeebe rejects at deploy) is still an inert pass-through. |
 
 ### Gateways
 
@@ -110,7 +110,7 @@ event) — are rejected at deploy.
 | `subProcess triggeredByEvent="true"` (event sub-process) | **executed** | `ElementKind::EventSubProcess { trigger, interrupting }` (`engine/event_subprocess.rs`). Triggers: message, timer, signal, conditional, escalation (interrupting or non-interrupting) and error (interrupting only, as in BPMN). The start must carry exactly one trigger (`build.rs` `resolve_esp_trigger`). A compensation event sub-process is rejected (see above). |
 | `multiInstanceLoopCharacteristics` (sequential + parallel) | **executed** | `engine/multi_instance.rs`, `engine/mi_start.rs`; driven by `zeebe:loopCharacteristics inputCollection` (without one the activity runs once). `completionCondition`, `outputCollection` / `outputElement` honoured. |
 | `callActivity` | **executed (native child instance)** | A token reaching a call activity spawns a distinct **child process instance** of its `calledElement` / `zeebe:calledElement processId`, linked back via `parentProcessInstanceKey` / `parentElementInstanceKey`, and completes when the child finishes (`engine/call_activity.rs`, #808/#868). Variables cross the boundary per Zeebe parity (#1057): `propagateAllParentVariables` / `propagateAllChildVariables` both default to `true` (child wins on collision); `="false"` narrows each direction, and `zeebe:ioMapping` input/output mappings apply on top. A missing/misdeployed callee raises a recoverable `CalledElementError` incident. Legacy inline expansion (`ProcessDefinition::inline_call_activities`) is used only by the `processos` replay harness. |
-| `adHocSubProcess` | **executed** (see the gaps below) | Container parsed by the `walk.rs` `adHocSubProcess` arm; runtime in `engine/adhoc.rs` ([ADR 0023](adr/0023-adhoc-subprocess-execution-parity.md)). Two modes, as in Camunda: **declarative** — `zeebe:adHoc activeElementsCollection` selects the tools to activate (`eval_adhoc_active_elements`); and **job-worker / AI Agent** — the container carries a `zeebe:taskDefinition`, and its worker completes the container job with `activateElements`, `completionConditionFulfilled` and `cancelRemainingInstances`, so the loop runs turn by turn (`enqueue_adhoc_turn`, `activate_adhoc_tool`, `adhoc_completion_after_tool`). Tools can also be activated over REST with `POST /v2/element-instances/ad-hoc-activities/{adHocSubProcessInstanceKey}/activation` (`activateAdHocSubProcessActivities`). `completionCondition` and `cancelRemainingInstances` (default `true`) are honoured; `outputCollection` / `outputElement` collect each tool's result; tools may be tasks, embedded sub-processes (run by token flow), call activities or **nested ad-hoc sub-processes**. Boundary events on tools (service/user task, call activity and embedded sub-process tools; timer, message, signal, conditional and error, interrupting or not) arm on tool activation; an interrupting boundary releases the tool with no output and continues its execution path through the boundary's inner flows, a non-interrupting one spawns its targets as additional tools (#632; an escalation boundary, or one carrying listeners, on a tool is still rejected at deploy; a boundary on a script / send / business-rule / other leaf tool is a gap: it is not armed and is dropped at deploy). Deploy rules: at least one activity, no start/end events, `outputCollection` and `outputElement` set together. |
+| `adHocSubProcess` | **executed** (see the gaps below) | Container parsed by the `walk.rs` `adHocSubProcess` arm; runtime in `engine/adhoc.rs` ([ADR 0023](adr/0023-adhoc-subprocess-execution-parity.md)). Two modes, as in Camunda: **declarative** — `zeebe:adHoc activeElementsCollection` selects the tools to activate (`eval_adhoc_active_elements`); and **job-worker / AI Agent** — the container carries a `zeebe:taskDefinition`, and its worker completes the container job with `activateElements`, `completionConditionFulfilled` and `cancelRemainingInstances`, so the loop runs turn by turn (`enqueue_adhoc_turn`, `activate_adhoc_tool`, `adhoc_completion_after_tool`). Tools can also be activated over REST with `POST /v2/element-instances/ad-hoc-activities/{adHocSubProcessInstanceKey}/activation` (`activateAdHocSubProcessActivities`). `completionCondition` and `cancelRemainingInstances` (default `true`) are honoured; `outputCollection` / `outputElement` collect each tool's result; tools may be tasks, embedded sub-processes (run by token flow), call activities or **nested ad-hoc sub-processes**. Boundary events on tools (service/user task, call activity and embedded sub-process tools; timer, message, signal, conditional and error, interrupting or not) arm on tool activation; an interrupting boundary releases the tool with no output and continues its execution path through the boundary's inner flows, a non-interrupting one spawns its targets as additional tools (#632; an escalation boundary, or one carrying listeners, on a tool is still rejected at deploy; script, send and business-rule task tools are classified as job-based service-task tools, so their boundaries are armed too; a boundary on any other leaf tool, such as a manual task, is a gap: it is not armed and is dropped at deploy). **Deviation:** a script or business-rule task tool always runs as a job (its job type is the `zeebe:taskDefinition` type, or the element id), so an inline `zeebe:script` or a `zeebe:calledDecision` on a tool is not evaluated in-engine. Pinned by `adhoc_script_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept` (`bpmn/tests.rs`). Deploy rules: at least one activity, no start/end events, `outputCollection` and `outputElement` set together. |
 
 Ad-hoc sub-process gaps (real, still open):
 
@@ -163,7 +163,8 @@ land without this document being updated.
 | `eventSubProcess` | `subProcess triggeredByEvent="true"` |
 | `escalationThrowEvent` | escalation `intermediateThrowEvent` / `endEvent` |
 | `escalationBoundaryEvent` | escalation `boundaryEvent` |
-| `intermediateThrowEvent` | none `intermediateThrowEvent`, `receiveTask`, inert message/signal throw |
+| `intermediateThrowEvent` | none `intermediateThrowEvent`, `receiveTask` without `messageRef`, inert message/signal throw |
+| `receiveTask` | `receiveTask` with `messageRef` (#2751) |
 | `linkIntermediateThrowEvent` | link `intermediateThrowEvent` |
 | `linkIntermediateCatchEvent` | link `intermediateCatchEvent` |
 | `task` | `task`, `manualTask` |
@@ -251,8 +252,9 @@ keeps working against Nano. A settlement bearing a stale or superseded fence
 > at the API boundary to `jobLeaseToken` everywhere (previously `leaseToken` on
 > job activation/commands and `jobLease` on agent-instance requests/history).
 > Nano now implements the `jobLeaseToken` name. During a transition window, the
-> pre-8.10 names are still accepted on requests and emitted alongside the new
-> name on responses, so workers that have not yet migrated keep working. If a
+> pre-8.10 names are still accepted on requests, and `jobLease` is still emitted
+> alongside the new name on agent-instance history. The `activateJobs`
+> `jobs[].leaseToken` response alias was removed (#3230): read `jobLeaseToken`. If a
 > request supplies both the new and the legacy name with different values it is
 > rejected with HTTP 400. Migrate to `jobLeaseToken`; the legacy aliases will be
 > removed once every deployed worker has moved.
@@ -310,7 +312,7 @@ served set below is the `OVERRIDES` map; the handlers are the checked-in
 | **Identity** (#2702) | Users, groups, roles, tenants, mapping rules, authorizations: create / get / update / delete / search; every membership assign / unassign (users, clients, groups, roles, mapping rules to groups, roles and tenants) and its search; `getAuthentication` (`GET /v2/authentication/me`) and `searchOwnAuthorizations` | `server/src/identity_api.rs` over `nano-search/src/identity/` (request → `Command::Identity`, state → response, searches with filter, sort and paging), shared with the in-browser engine's `handle()` gateway. Every operation of the identity tags is delegated by derivation (`IDENTITY_MODULES` in `scripts/gen-stub-server.py`) and contract-validated. See §5 *Identity REST deviations*. |
 | **Cluster** | `getTopology` | `get_topology_impl` (`OVERRIDES` module `cluster`). |
 | **Cluster variables** | create / update / get / delete / search (global and tenant-scoped), incl. the `SECRET_REFERENCE` kind | `main.rs` `*_cluster_variable_impl` (#1296). A `SECRET_REFERENCE` value is stored and returned as its `camunda.secrets.<name>` reference text — create/get/search never resolve it, and nothing resolved is ever written to the journal, a snapshot, events or instance variables. **Job activation (#1640):** trusted references are resolved into the activated-job payload only (`server/src/secrets.rs`, one choke point for REST, stream, Raft and peer activation). Trusted = a job element's `zeebe:input` mapping whose FEEL source is structurally a `camunda.secrets.<name>` literal path or a direct read of a `SECRET_REFERENCE` cluster variable (the same fail-closed attribution as `referencedSecrets`). Trust is captured **when the input mappings run** and journaled on `JobCreated` as `secret_provenance` (target path + secret names, never plaintext); activation never re-derives it from the live cluster variables. Resolution happens only at that exact target path. References from process/request variables, a process or parent-scope variable shadowing a `SECRET_REFERENCE` root, JSON-kind cluster variables (including a JSON-kind tenant variable shadowing a trusted global), static (non-`=`) mapping literals, the bare cluster-variable overlay, a sibling path holding equal text, or a target overwritten by a later untrusted mapping stay reference text. Jobs created on a deferred path (start execution listeners, incident re-drive, multi-instance / ad-hoc children) and jobs journaled before #1640 carry no provenance and resolve nothing (fail closed). Secret store: env-pointer (ADR 0027 §5) — secret `<name>` is env var `NANOBPMN_SECRET_<name>` (prefix overridable via `NANOBPMN_SECRET_ENV_PREFIX`), store id `default`. **Operator opt-in (#2303):** resolution is OFF by default while the API is unauthenticated — set `NANOBPMN_SECRET_RESOLUTION_ENABLED=true` to enable it; when off, activated jobs carry the unresolved reference text (no incident) and startup logs why. When enabled, a missing secret raises an incident on the element (job failed with no retries) with Zeebe's message: *Failed to resolve secret '<name>' from default. Ensure the secret exists and the store is available, then resolve the incident to retry.* |
-| **Expression** | `evaluateExpression` (`POST /v2/expression/evaluation`) | `main.rs` `evaluate_expression_impl` (#908, #1296). Stateless FEEL evaluation against the request-body variables layered over the cluster variables. **`referencedSecrets` semantics are deliberately conservative (fail-closed, PR #1636 round-8):** a secret is reported only when the expression's result is *structurally* a trusted reference — (1) a bare `camunda.secrets.<name>` literal path as the whole result, (2) a direct read (name, member path, or numeric index) of a `SECRET_REFERENCE`-kind cluster variable whose selected value carries the reference, or (3) a list/context literal composed of those. Anything else — a conditional, a call, an operator, a filter, a concatenation — reports nothing, even when its result happens to be a trusted reference's text. This chooses false negatives over false positives: an unreported reference stays unresolved (visible and safe), while an untrusted request-body value reported as trusted would let caller-side secret resolution be steered by attacker-controlled input (an exfiltration vector). A reference string arriving via a request-body or JSON-kind variable is never trusted, even when its text matches a trusted reference. |
+| **Expression** | `evaluateExpression` (`POST /v2/expression/evaluation`) | `main.rs` `evaluate_expression_impl` (#908, #1296). As in Camunda, only an expression with a leading `=` is FEEL; any other value is a static literal returned as its own text, never parsed (#3208). Stateless FEEL evaluation against the request-body variables layered over the cluster variables. **`referencedSecrets` semantics are deliberately conservative (fail-closed, PR #1636 round-8):** a secret is reported only when the expression's result is *structurally* a trusted reference — (1) a bare `camunda.secrets.<name>` literal path as the whole result, (2) a direct read (name, member path, or numeric index) of a `SECRET_REFERENCE`-kind cluster variable whose selected value carries the reference, or (3) a list/context literal composed of those. Anything else — a conditional, a call, an operator, a filter, a concatenation — reports nothing, even when its result happens to be a trusted reference's text. This chooses false negatives over false positives: an unreported reference stays unresolved (visible and safe), while an untrusted request-body value reported as trusted would let caller-side secret resolution be steered by attacker-controlled input (an exfiltration vector). A reference string arriving via a request-body or JSON-kind variable is never trusted, even when its text matches a trusted reference. |
 
 ### Stubbed (501) or absent
 
@@ -319,6 +321,48 @@ served set below is the `OVERRIDES` map; the handlers are the checked-in
 | Process definitions | all statistics endpoints | **stubbed (501)** (not in `OVERRIDES`) |
 | User tasks | search user-task variables | **stubbed (501)** |
 | Setup | `createAdminUser` | **stubbed (501)** — Nano bootstraps admins from `[security.initialization]` (§5). |
+
+### Deliberate response extensions
+
+Nano adds a few response fields that the upstream spec does not declare. They are
+deliberate nano extensions, declared in `spec-patches/patches.yaml` (the single
+source of truth), so a strict response-schema validator run against the
+**upstream** spec (for example the suite generated by
+[camunda/api-test-generator](https://github.com/camunda/api-test-generator))
+reports them as undeclared. Any other undeclared field is a real defect.
+
+The allowance is derived from the overlay. `node scripts/nano-response-extensions.mjs
+--out allowance.json` lists it (`{ "<schema>": ["<field>", ...] }`), but that list
+is for people: the generator's validator,
+[camunda/assert-json-body](https://github.com/camunda/assert-json-body), has no
+allowance input. It flags (`[EXTRA]`) every field missing from the
+`responses.json` it extracts from a spec, keyed by route rather than schema name
+(#3232). Give it the allowance as a spec instead:
+
+```bash
+node scripts/nano-response-extensions.mjs --apply-to-spec <upstream-spec-dir> --out nano-spec
+npx assert-json-body extract --specFile=nano-spec/rest-api.yaml
+```
+
+`--apply-to-spec` copies the upstream multi-file spec and declares only the fields
+below (and the `NanoEngineInfo` schema that `nano` references), copied unchanged
+from the overlay. Every other undeclared field is still flagged, including one
+nested in an extension (for example `/nano/bogus`). Verified against
+assert-json-body 1.8.1: with the upstream schema, `processCompleted` and `nano` fail
+as `[EXTRA]`. With the derived schema they pass. The retired `jobs/0/leaseToken`
+alias is not declared, so the derived schema still rejects it.
+`scripts/assert-json-body-consumer.test.mjs` runs these cases in CI with the
+consumer's own validator (assert-json-body pinned to 1.8.1 in
+`scripts/package.json`, extracting from both specs).
+`scripts/nano-response-extensions.test.mjs` keeps this table, the allowance and
+the overlay in sync.
+
+| Schema | Field | Operation(s) | Why |
+|---|---|---|---|
+| `CreateProcessInstanceResult` | `processCompleted` | `createProcessInstance` | Tells the caller whether the instance completed (an `awaitCompletion` timeout returns `200` + `false`, not `504`). |
+| `AgentInstanceHistoryItemResult` | `jobLease` | `searchAgentInstanceHistory` | Deprecated alias of `jobLeaseToken`, kept for workers that still read it. (The `activateJobs` `leaseToken` alias was retired in https://github.com/nanobpm/nano-bpm/issues/3230.) |
+| `TopologyResponse` | `nano` | `getTopology` | Optional; its presence tells an SDK it talks to a nanobpmn gateway (Falcon upgrade). |
+| `JobSearchResult` | `fetchedVariables` | `searchJobs` | The worker's declared read-set (#986), engine-native read provenance. |
 
 ---
 
@@ -446,8 +490,19 @@ cannot be updated or deleted nor their authorizations deleted
   `USER`/`CLIENT`/`GROUP`/`ROLE`/`MAPPING_RULE` owners), they never grant
   access in the engine authorization check (`ResolvedCaller::owns`). Grant
   tenant members access through a group or role instead.
-- **Mapping rules** are stored and joinable; claim evaluation lands with the
-  engine-side enforcement slice of ADR 0071.
+- **Mapping rules** are stored and joinable, and matched against the
+  command's token claims by the engine authorization check (#2828).
+- **Engine authorization deviations (#2828).** Under the replicated
+  enforcement policy the engine checks each client command as Camunda's
+  processors do (see `docs/security/authorizations.md`), with these
+  differences: job activation is not filtered by process permission (the
+  gateway grant still gates it); signal broadcasts, ad-hoc activations and
+  Nano-only surfaces (agent instances) have no engine check; a command
+  without caller claims is treated as engine-internal rather than refused
+  with `No authenticated user or client could be determined` (the gateway
+  refuses unauthenticated requests first); deletion of a non-process
+  resource checks `RESOURCE` `DELETE_RESOURCE` on `*`; and, with no tenancy
+  model for process execution, no command carries a tenant check yet.
 
 ### The command caller — a lead record, not a record-envelope field
 
@@ -525,6 +580,24 @@ recorded as a `FAIL` entry. Where Nano differs:
   `batchOperation*`, `formKey`, `agentElementId`, `relatedEntity*` and
   `inboundChannel*` fields are always null. Filters on them match only
   `$exists: false`.
+- **Rejections and failures.** Camunda audits only some rejections (for
+  example a cancel or a migration refused as `INVALID_STATE`); Nano records a
+  `FAIL` entry for every audited command it refuses with a caller (ADR 0071,
+  required test 3), including a deployment the gateway refuses before any
+  engine sees it (a resource that does not parse, an empty or malformed
+  multipart body, a deployment too large to replicate). A deployment shed as
+  transiently unavailable (a saturated deploy queue, no partition leader) is
+  not a refused command and is not audited. A failed standalone decision
+  evaluation is `EVALUATE` / `DECISION` / `FAIL`, as Camunda's
+  `DecisionEvaluation:FAILED`; Camunda writes the event's rejection type
+  (`NULL_VAL`) into `entityDescription`, Nano leaves it null.
+- **Process definition metadata.** A process deployment entry carries
+  `processDefinitionKey` and `processDefinitionId`, as Camunda's. Every
+  instance-scoped entry (cancel, suspension, variables, incidents, jobs,
+  user tasks; `SUCCESS` or `FAIL`) takes them from its process instance, so
+  the definition filters of `searchAuditLogs` find it. One deployment is one
+  entry in Nano (Camunda writes one per deployed resource), naming its first
+  process.
 - **Retention.** Entries of a process instance are deleted with that
   instance's history (history retention and explicit deletion). A shard also
   keeps at most `AUDIT_LOG_MAX_ROWS` (100 000) entries, dropping the oldest
@@ -628,6 +701,19 @@ Camunda 8.8/8.9:
 - **Identity changes are eventually visible across partitions**, as in Camunda;
   a command racing a revocation on another partition may pass once. The owner
   has accepted this window.
+- **Default roles are seeded only with `[security.initialization]`.** Camunda
+  8.10 always seeds its default roles and their authorizations (admin,
+  readonly-admin, connectors, app-integrations, rpa, task-worker) on a fresh
+  cluster, so `POST /v2/authorizations/search` returns items with an empty
+  filter. Nano creates the same roles and grants
+  (`engine-core/src/identity/permissions.rs::default_roles`) only through the
+  one-shot `Initialize` command, which the server submits only when
+  `[security.initialization]` is enabled (ADR 0071 §5, "Default roles at
+  bootstrap"). The default configuration is single-user with unlimited
+  access, so on it `searchAuthorizations` returns no items. This is a
+  deliberate divergence
+  ([#3227](https://github.com/nanobpm/nano-bpm/issues/3227)); enable
+  `[security.initialization]` to get Camunda's seeded roles.
 
 ## 6. What is deliberately absent
 
@@ -643,8 +729,8 @@ Camunda 8 platform. The following are intentionally not present:
 - **Elasticsearch / an exporter data lake.** Nano keeps a built-in read model; there
   is no Elasticsearch dependency and no Camunda exporter protocol.
 - **Authorization enforcement, multi-tenancy.** The C8 identity-management
-  endpoints are served (§4) but grants are not yet enforced by the engine
-  (ADR 0071). There is no tenancy
+  endpoints are served (§4); the engine enforces grants per command once the
+  replicated enforcement policy is on (ADR 0071, #2828). There is no tenancy
   model for process execution or isolation; tenancy exists only as a scope for
   cluster variables (§4). Treat Nano as single-tenant.
 - **Zeebe gRPC.** Nano serves the **v2 REST** API (and a Falcon WebSocket command

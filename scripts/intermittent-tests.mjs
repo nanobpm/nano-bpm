@@ -39,6 +39,7 @@
 //   node scripts/intermittent-tests.mjs gate --repo OWNER/NAME [--pr N] [--event NAME] [--head-ref REF] [--max-age-days 3] [--enforce true|false]
 // `gh` must be authenticated (GH_TOKEN) with actions:read and issues:write.
 import { execFileSync } from "node:child_process";
+import { createRequire } from "node:module";
 import { appendFileSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -464,6 +465,25 @@ export function namesPath(text, f) {
 }
 
 /**
+ * Whether `text` names the directory holding the repo path `f` as a whole
+ * path, repo-relative with or without a leading `/` (Dependabot's form), or
+ * under a GitHub runner checkout. A whole-tree guard can report the offending
+ * directory rather than the file (the dependabot coverage guard, #3425). The
+ * repository root is never matched: it would tie every failure to every change.
+ * A single-component directory (`server`) is also an ordinary word, so it
+ * matches only as a path: with a leading `/` or under a runner checkout, never
+ * bare (`Error: server closed the connection` names no directory).
+ */
+export function namesDir(text, f) {
+  const i = f.lastIndexOf("/");
+  if (i <= 0) return false;
+  const dir = f.slice(0, i);
+  const lead = dir.includes("/") ? "/?" : "/";
+  const re = new RegExp(`(?:^|[\\s'"\`(\\[=])${lead}${escapeRe(dir)}/?(?=$|[\\s'"\`:),\\]])|/home/runner/work/[^/\\s]+/[^/\\s]+/${escapeRe(dir)}/?(?=$|[\\s'"\`:),\\]])`, "m");
+  return re.test(text);
+}
+
+/**
  * The failure output of one test in a run log: the lines after its nextest
  * `FAIL` line, or after its node:test `✖ <leaf>` line, up to the next test
  * result. A guard test that scans the whole tree (lint matrix, TLS provider
@@ -672,7 +692,9 @@ export function harnessSource(workflowText, readAction) {
  * valid package (returned as ""). `readFile(path)` returns a file's text or
  * null. Returns [] when unknown or not a Playwright package.
  */
-const PLAYWRIGHT_CONFIGS = ["ts", "js", "mjs", "cjs", "mts", "cts"].map((e) => `playwright.config.${e}`);
+const PLAYWRIGHT_CONFIG_RE = /^playwright(\.[\w-]+)?\.config\.(ts|js|mjs|cjs|mts|cts)$/;
+/** A Playwright config file name: `playwright.config.<ext>` or `playwright.<name>.config.<ext>`. */
+export const isPlaywrightConfigName = (name) => PLAYWRIGHT_CONFIG_RE.test(name);
 /** `rel` resolved against repo dir `d`; null when it escapes the repository. */
 function resolveRel(d, rel) {
   const parts = d === "" ? [] : d.split("/");
@@ -686,30 +708,590 @@ function resolveRel(d, rel) {
   return parts.join("/");
 }
 const inDir = (d, name) => (d === "" ? name : `${d}/${name}`);
+let tsModule;
+/** The error raised when scripts/ dependencies are not installed (#3248). */
+export const MISSING_SCRIPTS_DEPS = "scripts/ dependencies are missing: run `cd scripts && npm ci`";
+/** An environment fault (scripts/ deps not installed): never folded into a verdict by `failSafe`. */
+export class MissingScriptsDepsError extends Error {}
+let tsSpecifier = "@typescript/typescript6";
+/** Test seam: override the parser module specifier (pass null to restore). */
+export function __setTypescriptModuleForTest(specifier) {
+  tsSpecifier = specifier ?? "@typescript/typescript6";
+  tsModule = undefined;
+}
+/**
+ * The TypeScript 6 compiler API (`@typescript/typescript6`, pinned in
+ * scripts/package.json; TypeScript 7 ships no JS API). A missing install is an
+ * environment fault, not an uncertain classification: it throws one clear
+ * error instead of falling back to "uncertain" (#3248).
+ */
+function typescript() {
+  if (tsModule === undefined) {
+    try {
+      tsModule = createRequire(import.meta.url)(tsSpecifier);
+    } catch (e) {
+      if (e?.code === "MODULE_NOT_FOUND") throw new MissingScriptsDepsError(`${MISSING_SCRIPTS_DEPS} (cannot load ${tsSpecifier})`, { cause: e });
+      throw e;
+    }
+  }
+  return tsModule;
+}
+
+/**
+ * True when a module may expose the shared `devices` registry: the trusted
+ * modules plus `playwright` / `playwright-core` (where the registry lives) and
+ * any of their subpaths (#3076).
+ */
+export function aliasesDeviceRegistry(spec) {
+  return PLAYWRIGHT_MODULES.has(spec) || /^(?:@playwright\/test|playwright|playwright-core)(?:\/.*)?$/.test(spec);
+}
+
+/**
+ * True when the file holds a handle on the device registry other than a
+ * trusted named import from an exact Playwright module (#3076).
+ */
+function playwrightModuleHandle(ts, sf) {
+  let found = false;
+  const isPw = (a) => !a || !ts.isStringLiteralLike(a) || aliasesDeviceRegistry(a.text);
+  const visit = (n) => {
+    if (found) return;
+    if (ts.isImportDeclaration(n) && ts.isStringLiteral(n.moduleSpecifier) && aliasesDeviceRegistry(n.moduleSpecifier.text)) {
+      const c = n.importClause;
+      const trustedModule = PLAYWRIGHT_MODULES.has(n.moduleSpecifier.text);
+      const defaultBinding = (b) => !b.isTypeOnly && (b.propertyName ?? b.name).text === "default";
+      const nb = c?.namedBindings;
+      if (c && !c.isTypeOnly && (c.name || (nb && (ts.isNamespaceImport(nb) || !trustedModule || nb.elements.some(defaultBinding))))) found = true;
+    } else if (ts.isImportEqualsDeclaration(n) && !n.isTypeOnly) {
+      const r = n.moduleReference;
+      if (ts.isExternalModuleReference(r) && isPw(r.expression)) found = true;
+    } else if (ts.isCallExpression(n) && n.expression.kind === ts.SyntaxKind.ImportKeyword && isPw(n.arguments[0])) {
+      found = true;
+    } else if (ts.isIdentifier(n) && LOADER_NAMES.has(n.text)) {
+      // Any mention of a CommonJS loader (a direct, wrapped, aliased or
+      // `createRequire`-made call, or `module.require`) can reach the registry
+      // through a computed specifier: fail closed instead of tracking it.
+      found = true;
+    } else if ((ts.isImportSpecifier(n) || ts.isExportSpecifier(n)) && [n.propertyName, n.name].some((x) => x && ts.isStringLiteralLike(x) && LOADER_NAMES.has(x.text))) {
+      // A string-named binding (`import { "createRequire" as mk } from
+      // "node:module"`) names a loader without an identifier: the local alias
+      // `mk` is the same handle, so fail closed (#3413).
+      found = true;
+    } else if (ts.isElementAccessExpression(n) && loaderKey(ts, n.argumentExpression)) {
+      // A string-keyed loader access (`module["require"](…)`) is the same
+      // handle, and so is any computed key we cannot read statically
+      // (`module[k](…)`): fail closed. A plain string value elsewhere (a
+      // project named "require") is data, not a loader access.
+      found = true;
+    }
+    ts.forEachChild(n, visit);
+  };
+  visit(sf);
+  return found;
+}
+
+/** True when an element-access key may name a loader: a loader-named string, or any non-literal key. */
+function loaderKey(ts, k) {
+  if (ts.isStringLiteralLike(k)) return LOADER_NAMES.has(k.text);
+  return !ts.isNumericLiteral(k);
+}
+
+/** Identifiers that name a CommonJS module loader. */
+const LOADER_NAMES = new Set(["require", "createRequire", "_load", "mainModule"]);
+
+/** The exact module specifiers whose `defineConfig` / `devices` we trust (no suffix match: `./playwright/test` is a local helper). */
+const PLAYWRIGHT_MODULES = new Set(["@playwright/test", "playwright/test"]);
+
+/**
+ * Every `testDir` a Playwright config can select specs from (paths relative to
+ * the config's directory), or null when that cannot be determined with
+ * certainty. The config is parsed with the TypeScript compiler API, never
+ * scanned as text: a regex literal, string or comment that merely mentions
+ * `testDir` is not the setting.
+ *
+ * The reader is an allow-list, not a deny-list: it resolves only a small,
+ * fully understood subset (object/array literals, string literals, `const`
+ * bindings, spreads of those, the real Playwright `defineConfig`, `devices[…]`
+ * spreads, and a side-effect-free `.filter(arrow)` over a projects array whose
+ * members all share one directory set). Anything else that can affect the
+ * effective `testDir`/`projects` — an import, a call, a computed key, a getter,
+ * a `let`/`var`, an alias, any reference to a followed object outside a
+ * read-only position (mutation, helper call), a second or nested write to
+ * `module.exports`, a cyclic spread — yields null, so the caller fails safe
+ * and never suppresses a failure (#2888, #2889).
+ */
+export function playwrightTestDirs(text) {
+  if (typeof text !== "string") return null;
+  const ts = typescript();
+  const sf = ts.createSourceFile("playwright.config.ts", text, ts.ScriptTarget.Latest, true, ts.ScriptKind.TS);
+  if ((sf.parseDiagnostics ?? []).length > 0) return null;
+  class Unknown extends Error {}
+  const fail = () => {
+    throw new Unknown();
+  };
+  try {
+    return evaluate();
+  } catch (e) {
+    if (e instanceof Unknown || e instanceof RangeError) return null;
+    throw e;
+  }
+  function evaluate() {
+    const consts = new Map(); // top-level `const x = …` → initializer
+    const trusted = new Map(); // local name → "defineConfig" | "devices" (from an exact Playwright module)
+    let exported;
+    let exportCount = 0;
+    for (const st of sf.statements) {
+      if (ts.isImportDeclaration(st)) {
+        const from = ts.isStringLiteral(st.moduleSpecifier) ? st.moduleSpecifier.text : "";
+        const nb = st.importClause?.namedBindings;
+        if (PLAYWRIGHT_MODULES.has(from) && nb && ts.isNamedImports(nb) && !st.importClause.isTypeOnly)
+          for (const e of nb.elements) {
+            const orig = (e.propertyName ?? e.name).text;
+            if (!e.isTypeOnly && (orig === "defineConfig" || orig === "devices")) trusted.set(e.name.text, orig);
+          }
+      } else if (ts.isVariableStatement(st)) {
+        const isConst = (st.declarationList.flags & ts.NodeFlags.Const) !== 0;
+        for (const d of st.declarationList.declarations)
+          if (isConst && ts.isIdentifier(d.name) && d.initializer) consts.set(d.name.text, d.initializer);
+      } else if (ts.isExportAssignment(st)) {
+        if (st.isExportEquals) fail();
+        exported = st.expression;
+        exportCount++;
+      } else if (ts.isExportDeclaration(st)) {
+        if (!st.isTypeOnly) fail(); // `export { x as default }` / re-exports
+      } else if (ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && st.expression.operatorToken.kind === ts.SyntaxKind.EqualsToken && isModuleExports(st.expression.left)) {
+        exported = st.expression.right;
+        exportCount++;
+      }
+    }
+    if (exportCount !== 1) fail();
+    // Every reference to `module`/`exports` must be that single top-level write:
+    // a nested or conditional `module.exports = …`, `exports.x = …` or
+    // `Object.assign(module.exports, …)` makes the export unknown.
+    const refsOf = new Map(); // name → identifier reference nodes (anywhere in the file)
+    const collect = (n) => {
+      if (ts.isIdentifier(n) && isReference(n)) {
+        if (!refsOf.has(n.text)) refsOf.set(n.text, []);
+        refsOf.get(n.text).push(n);
+      }
+      ts.forEachChild(n, collect);
+    };
+    collect(sf);
+    const moduleRefs = [...(refsOf.get("module") ?? []), ...(refsOf.get("exports") ?? [])];
+    const topWrite = sf.statements.some((st) => ts.isExpressionStatement(st) && ts.isBinaryExpression(st.expression) && isModuleExports(st.expression.left));
+    if (moduleRefs.length > (topWrite ? 1 : 0)) fail();
+    // Dynamic code (`eval("c.testDir = …")`, `new Function(…)`) can mutate a
+    // followed binding without any identifier reference to it: unknown.
+    // The same holds when it is reached through a property or computed access
+    // (`globalThis.eval`, `globalThis["ev" + "al"]`): fail on any mention of
+    // `eval`/`Function` as an identifier or property name, and on any
+    // reference to a global object at all.
+    if (["eval", "Function", "globalThis", "global", "window", "self"].some((g) => refsOf.has(g))) fail();
+    const dynamicName = (n) => {
+      if ((ts.isIdentifier(n) || ts.isPrivateIdentifier(n) || ts.isStringLiteralLike(n)) && (n.text === "eval" || n.text === "Function")) fail();
+      ts.forEachChild(n, dynamicName);
+    };
+    dynamicName(sf);
+
+    const unwrap = (e) => {
+      while (e && (ts.isParenthesizedExpression(e) || ts.isAsExpression(e) || ts.isSatisfiesExpression(e) || ts.isTypeAssertionExpression(e) || ts.isNonNullExpression(e))) e = e.expression;
+      return e;
+    };
+    // A followed object/array binding is trusted only when every reference to
+    // it, anywhere in the file, is a read-only position (spread, property
+    // value, array element, the export itself). Anything else — a call
+    // argument (mutating helper), member access (`c.x = …`), alias
+    // (`const a = c`), delete — may change it.
+    const readOnlyRef = (ref) => {
+      let cur = ref;
+      while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent) || ts.isSatisfiesExpression(cur.parent) || ts.isNonNullExpression(cur.parent))) cur = cur.parent;
+      const q = cur.parent;
+      if (!q) return false;
+      // A position inside a containing literal/call is read-only only when that
+      // container is itself on the followed path (visited while evaluating the
+      // export); otherwise the binding escapes into an unchecked container
+      // (`const box = [c]; box[0].testDir = …`, `mutate({ c })`) — fail.
+      const onPath = (container) => visited.has(container);
+      if (ts.isExportAssignment(q)) return true;
+      if (ts.isSpreadAssignment(q) || ts.isSpreadElement(q)) return onPath(q.parent);
+      if (ts.isArrayLiteralExpression(q)) return onPath(q);
+      if (ts.isPropertyAssignment(q) && q.initializer === cur) return onPath(q.parent);
+      if (ts.isShorthandPropertyAssignment(q)) return onPath(q.parent);
+      // `x.filter(pureArrow)` reads x and returns a new array.
+      if (ts.isPropertyAccessExpression(q) && q.expression === cur && q.name.text === "filter" && ts.isCallExpression(q.parent) && q.parent.expression === q && q.parent.arguments.length === 1 && pureArrow(q.parent.arguments[0])) return onPath(q.parent);
+      if (ts.isBinaryExpression(q) && q.right === cur && isModuleExports(q.left) && ts.isExpressionStatement(q.parent) && q.parent.parent === sf) return true;
+      if (ts.isCallExpression(q) && q.arguments.length === 1 && q.arguments[0] === cur && ts.isIdentifier(q.expression) && trusted.get(q.expression.text) === "defineConfig") return onPath(q);
+      return false;
+    };
+    const constRef = (name) => {
+      if (!consts.has(name) || trusted.has(name)) fail();
+      // Shadowing or redeclaration anywhere makes the binding ambiguous.
+      if (declCount(name) !== 1) fail();
+      return consts.get(name);
+    };
+    const followObject = (name) => {
+      const init = constRef(name);
+      followed.add(name); // refs are checked once evaluation has marked the followed path
+      return init;
+    };
+    const followed = new Set(); // const bindings the evaluation followed
+    const visited = new Set(); // literal/call nodes the evaluation read (the followed path)
+    const active = new Set(); // nodes being expanded: a cycle is unknown, never a RangeError
+    const enter = (node, f) => {
+      if (active.has(node)) fail();
+      active.add(node);
+      try {
+        return f();
+      } finally {
+        active.delete(node);
+      }
+    };
+    const str = (e) => {
+      e = unwrap(e);
+      if (e && (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e))) return e.text;
+      if (e && ts.isIdentifier(e)) return enter(e, () => str(constRef(e.text))); // strings are immutable; `const` cannot be reassigned
+      return fail();
+    };
+    const isDevicesEntry = (e) => {
+      e = unwrap(e);
+      return ts.isElementAccessExpression(e) && ts.isIdentifier(e.expression) && trusted.get(e.expression.text) === "devices" && declCount(e.expression.text) === 1;
+    };
+    // An expression → the object literal it denotes.
+    const toObject = (e) => {
+      e = unwrap(e);
+      if (!e) fail();
+      if (ts.isObjectLiteralExpression(e)) return e;
+      if (ts.isIdentifier(e)) return enter(e, () => toObject(followObject(e.text)));
+      if (ts.isCallExpression(e) && ts.isIdentifier(e.expression) && trusted.get(e.expression.text) === "defineConfig" && e.arguments.length === 1) {
+        visited.add(e);
+        return toObject(e.arguments[0]);
+      }
+      return fail();
+    };
+    const propName = (p) => {
+      const n = p.name;
+      if (ts.isIdentifier(n) || ts.isStringLiteral(n) || ts.isNoSubstitutionTemplateLiteral(n) || ts.isNumericLiteral(n)) return n.text;
+      if (ts.isComputedPropertyName(n)) {
+        const x = unwrap(n.expression);
+        if (ts.isStringLiteral(x) || ts.isNoSubstitutionTemplateLiteral(x)) return x.text;
+      }
+      return fail(); // unresolved key: it may be `testDir` or `projects`
+    };
+    // The effective own properties of an object literal, in property order (a
+    // later property or spread overrides an earlier one): name → value node.
+    // Memoized per literal node: a binding spread repeatedly (`{ ...c, ...c }`
+    // nested N deep) is expanded once, not 2^N times. Cycle detection stays in
+    // `enter`, which runs before a result is cached.
+    const effectiveMemo = new Map();
+    const withDevice = new Set(); // effective maps that spread a device descriptor: an absent key is not provably absent
+    const effective = (obj) => {
+      if (effectiveMemo.has(obj)) return effectiveMemo.get(obj);
+      const r = effectiveUncached(obj);
+      effectiveMemo.set(obj, r);
+      return r;
+    };
+    // A device descriptor may overwrite any earlier key except testDir/projects
+    // (which it never carries): an earlier literal value is no longer known, so
+    // drop it and let the opacity flag make it UNKNOWN (#3076).
+    const forgetDeviceOverwritable = (out) => {
+      for (const k of [...out.keys()]) if (k !== "testDir" && k !== "projects") out.delete(k);
+    };
+    const effectiveUncached = (obj) =>
+      enter(obj, () => {
+        visited.add(obj);
+        const out = new Map();
+        for (const p of obj.properties) {
+          if (ts.isSpreadAssignment(p)) {
+            if (isDevicesEntry(p.expression)) {
+              withDevice.add(out); // device descriptors carry no testDir/projects (refs checked unmutated below)
+              forgetDeviceOverwritable(out);
+              continue;
+            }
+            const inner = effective(toObject(p.expression));
+            if (withDevice.has(inner)) {
+              withDevice.add(out); // opacity survives nested/indirect spreads
+              forgetDeviceOverwritable(out); // the nested descriptor may overwrite earlier keys too
+            }
+            for (const [k, v] of inner) out.set(k, v);
+            continue;
+          }
+          const name = propName(p);
+          // `__proto__: x` sets the prototype: inherited getters/keys (`testDir`,
+          // `projects`, …) are invisible to an own-property reading (#3076).
+          if (name === "__proto__") fail();
+          if (ts.isPropertyAssignment(p)) out.set(name, p.initializer);
+          else if (ts.isShorthandPropertyAssignment(p)) out.set(name, p.name);
+          else if (ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p)) fail(); // any accessor runs code on spread/read (`this.testDir = …`)
+          else if (name === "testDir" || name === "projects") fail(); // method
+          else out.set(name, null);
+        }
+        return out;
+      });
+    // An expression → the array of element expressions it denotes.
+    const elementsMemo = new Map();
+    const toElements = (e) => {
+      e = unwrap(e);
+      if (ts.isArrayLiteralExpression(e) && elementsMemo.has(e)) return elementsMemo.get(e);
+      if (ts.isArrayLiteralExpression(e))
+        return enter(e, () => {
+          visited.add(e);
+          const out = [];
+          for (const el of e.elements) {
+            if (ts.isSpreadElement(el)) out.push(...toElements(el.expression));
+            else out.push(el);
+            if (out.length > 10000) fail(); // `[...a, ...a]` nested: a genuinely exponential list is unknown, not a stall
+          }
+          elementsMemo.set(e, out);
+          return out;
+        });
+      if (ts.isIdentifier(e)) return enter(e, () => toElements(followObject(e.text)));
+      return fail();
+    };
+    // Every reference to a followed binding, anywhere in the file, must be a
+    // read-only position on the followed path.
+    const checkFollowed = () => {
+      for (const name of followed) for (const r of refsOf.get(name) ?? []) if (!readOnlyRef(r)) fail();
+      // A device descriptor is trusted to carry no testDir/projects only while
+      // nothing can mutate it: every reference to a trusted `devices` must be
+      // `devices[…]` spread directly into an object literal (#3076).
+      // Any other handle on a Playwright module (namespace/default import,
+      // `import x = require(…)`, `require(…)`, `import(…)`) reaches the same
+      // `devices` object unchecked, so it voids that trust (#3076).
+      if ([...trusted.values()].includes("devices") && playwrightModuleHandle(ts, sf)) fail();
+      for (const [local, orig] of trusted) {
+        if (orig !== "devices") continue;
+        for (const r of refsOf.get(local) ?? []) {
+          const q = r.parent;
+          if (!q || !ts.isElementAccessExpression(q) || q.expression !== r) fail();
+          let cur = q;
+          while (cur.parent && (ts.isParenthesizedExpression(cur.parent) || ts.isAsExpression(cur.parent) || ts.isSatisfiesExpression(cur.parent) || ts.isNonNullExpression(cur.parent))) cur = cur.parent;
+          if (!cur.parent || !ts.isSpreadAssignment(cur.parent)) fail();
+        }
+      }
+    };
+    const top = effective(toObject(exported));
+    const topDir = top.has("testDir") ? str(top.get("testDir")) : ".";
+    if (!top.has("projects")) {
+      checkFollowed();
+      return [topDir];
+    }
+    // projects: each project's own effective testDir, inheriting the top-level
+    // one only when it sets none (the top-level dir is a default, not a project).
+    const projectDirs = (elements) => {
+      const dirs = new Set();
+      for (const el of elements) {
+        const p = effective(toObject(el));
+        dirs.add(p.has("testDir") ? str(p.get("testDir")) : topDir);
+      }
+      return dirs;
+    };
+    let pv = unwrap(top.get("projects"));
+    let predicate = null;
+    if (pv && ts.isCallExpression(pv) && ts.isPropertyAccessExpression(pv.expression) && pv.expression.name.text === "filter" && pv.arguments.length === 1 && pureArrow(pv.arguments[0])) {
+      visited.add(pv);
+      predicate = pv.arguments[0];
+      pv = pv.expression.expression;
+    }
+    const elements = toElements(pv);
+    // An empty project list selects no spec at all; reading it as a known
+    // non-match could tie an unrelated failure to the change (#3076).
+    if (elements.length === 0) fail();
+    const dirs = projectDirs(elements);
+    if (predicate) {
+      // A filter keeps an unknown subset — possibly none, in which case no
+      // project selects any spec and the unfiltered dirs would tie an
+      // unrelated failure to the change. So it is resolved only when every
+      // project agrees on one dir AND at least one project provably survives
+      // the predicate; otherwise unresolved (fail safe; review of
+      // https://github.com/nanobpm/nano-bpm/pull/3062).
+      if (dirs.size !== 1) fail();
+      let survivor = false;
+      for (const el of elements) {
+        const p = effective(toObject(el));
+        if (predicateTruth(predicate, p, str, withDevice.has(p)) === true) survivor = true;
+      }
+      if (!survivor) fail();
+    }
+    checkFollowed();
+    return [...dirs];
+  }
+  function isModuleExports(e) {
+    return ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === "module" && e.name.text === "exports";
+  }
+  function isReference(n) {
+    const p = n.parent;
+    if (!p) return false;
+    if ((ts.isPropertyAccessExpression(p) || ts.isQualifiedName(p)) && p.name === n) return false;
+    if ((ts.isPropertyAssignment(p) || ts.isMethodDeclaration(p) || ts.isPropertyDeclaration(p) || ts.isGetAccessorDeclaration(p) || ts.isSetAccessorDeclaration(p) || ts.isPropertySignature(p)) && p.name === n) return false;
+    if ((ts.isVariableDeclaration(p) || ts.isFunctionDeclaration(p) || ts.isParameter(p) || ts.isBindingElement(p) || ts.isClassDeclaration(p) || ts.isImportSpecifier(p) || ts.isImportClause(p) || ts.isNamespaceImport(p) || ts.isTypeAliasDeclaration(p) || ts.isInterfaceDeclaration(p)) && (p.name === n || p.propertyName === n)) return false;
+    if (ts.isTypeReferenceNode(p)) return false;
+    return true;
+  }
+  function declCount(name) {
+    let c = 0;
+    const walk = (n) => {
+      if ((ts.isVariableDeclaration(n) || ts.isFunctionDeclaration(n) || ts.isParameter(n) || ts.isBindingElement(n) || ts.isClassDeclaration(n) || ts.isImportSpecifier(n) || ts.isImportClause(n) || ts.isNamespaceImport(n) || ts.isImportEqualsDeclaration(n)) && n.name && ts.isIdentifier(n.name) && n.name.text === name) c++;
+      ts.forEachChild(n, walk);
+    };
+    walk(sf);
+    return c;
+  }
+  /**
+   * Three-valued truth of a pure filter predicate for one project (its
+   * effective literal properties): true / false when provable, undefined when
+   * not. Only literals, `param.key` reads of a literal string property, `!`,
+   * `===`/`!==`/`==`/`!=` and `&&`/`||` are understood; anything else (free
+   * identifiers such as env flags, calls) is unknown.
+   */
+  function predicateTruth(f, project, str, opaque) {
+    if (f.parameters.length !== 1 || !ts.isIdentifier(f.parameters[0].name)) return undefined;
+    const param = f.parameters[0].name.text;
+    let body = f.body;
+    if (ts.isBlock(body)) {
+      if (body.statements.length !== 1 || !ts.isReturnStatement(body.statements[0]) || !body.statements[0].expression) return undefined;
+      body = body.statements[0].expression;
+    }
+    const UNKNOWN = Symbol("unknown");
+    const val = (e) => {
+      while (ts.isParenthesizedExpression(e)) e = e.expression;
+      if (ts.isStringLiteral(e) || ts.isNoSubstitutionTemplateLiteral(e)) return e.text;
+      if (e.kind === ts.SyntaxKind.TrueKeyword) return true;
+      if (e.kind === ts.SyntaxKind.FalseKeyword) return false;
+      if (ts.isPropertyAccessExpression(e) && ts.isIdentifier(e.expression) && e.expression.text === param) {
+        const k = e.name.text;
+        if (!project.has(k)) return opaque ? UNKNOWN : undefined; // provably absent on a literal project (not when a device descriptor may supply it)
+        const v = project.get(k);
+        if (v === null) return UNKNOWN;
+        try {
+          return str(v);
+        } catch (err) {
+          if (err instanceof Unknown) return UNKNOWN;
+          throw err;
+        }
+      }
+      if (ts.isPrefixUnaryExpression(e) && e.operator === ts.SyntaxKind.ExclamationToken) {
+        const v = val(e.operand);
+        return v === UNKNOWN ? UNKNOWN : !v;
+      }
+      if (ts.isBinaryExpression(e)) {
+        const op = e.operatorToken.kind;
+        if (op === ts.SyntaxKind.BarBarToken || op === ts.SyntaxKind.AmpersandAmpersandToken) {
+          const or = op === ts.SyntaxKind.BarBarToken;
+          const a = val(e.left);
+          const b = val(e.right);
+          const ta = a === UNKNOWN ? UNKNOWN : Boolean(a);
+          const tb = b === UNKNOWN ? UNKNOWN : Boolean(b);
+          if (or) return ta === true || tb === true ? true : ta === false && tb === false ? false : UNKNOWN;
+          return ta === false || tb === false ? false : ta === true && tb === true ? true : UNKNOWN;
+        }
+        const eq = op === ts.SyntaxKind.EqualsEqualsEqualsToken || op === ts.SyntaxKind.EqualsEqualsToken;
+        const ne = op === ts.SyntaxKind.ExclamationEqualsEqualsToken || op === ts.SyntaxKind.ExclamationEqualsToken;
+        if (eq || ne) {
+          const a = val(e.left);
+          const b = val(e.right);
+          if (a === UNKNOWN || b === UNKNOWN) return UNKNOWN;
+          return eq ? a === b : a !== b;
+        }
+      }
+      return UNKNOWN;
+    };
+    const v = val(body);
+    return v === UNKNOWN ? undefined : Boolean(v);
+  }
+  /** An arrow/function whose body assigns, deletes, updates and calls nothing (cannot mutate a project). */
+  function pureArrow(f) {
+    if (!ts.isArrowFunction(f) && !ts.isFunctionExpression(f)) return false;
+    let pure = true;
+    const walk = (n) => {
+      if (ts.isCallExpression(n) || ts.isNewExpression(n) || ts.isDeleteExpression(n) || ts.isTaggedTemplateExpression(n)) pure = false;
+      else if (ts.isBinaryExpression(n) && n.operatorToken.kind >= ts.SyntaxKind.FirstAssignment && n.operatorToken.kind <= ts.SyntaxKind.LastAssignment) pure = false;
+      else if ((ts.isPrefixUnaryExpression(n) || ts.isPostfixUnaryExpression(n)) && (n.operator === ts.SyntaxKind.PlusPlusToken || n.operator === ts.SyntaxKind.MinusMinusToken)) pure = false;
+      if (pure) ts.forEachChild(n, walk);
+    };
+    ts.forEachChild(f, walk);
+    return pure;
+  }
+}
+/**
+ * The Rust crate a browser e2e spec drives, or undefined (#2855, #3445).
+ *
+ * An e2e package declares the crates its suites drive in its own
+ * `package.json` — the single source of truth, next to the suite — as
+ * `"nanobpm": { "e2eCrates": { "<testDir>": "<crate>" } }`, where `<testDir>`
+ * is relative to the package (`"."` for every spec in it). A spec under such a
+ * testDir is attributed to the crate's whole Cargo path-dependency closure as
+ * well as its package's subject dirs, so a gateway (`server/`) change that
+ * breaks it is the change's own, never filed as intermittent. The deepest
+ * matching testDir wins. A declaration that cannot be read with certainty (an
+ * unreadable or malformed manifest, a malformed `e2eCrates`) THROWS (to
+ * failSafe: a real red), never silently drops the tie.
+ */
+export function e2eSuiteCrate(srcPath, repoFiles, readFile) {
+  if (!srcPath) return undefined;
+  const files = new Set(repoFiles ?? []);
+  let d = dirOf(srcPath);
+  while (d !== "" && !files.has(inDir(d, "package.json"))) d = dirOf(d);
+  const manifestPath = inDir(d, "package.json");
+  if (!files.has(manifestPath)) return undefined;
+  const text = readFile(manifestPath);
+  if (typeof text !== "string") throw new Error(`cannot read ${manifestPath}: e2e crate attribution is uncertain`);
+  let manifest;
+  try {
+    manifest = JSON.parse(text);
+  } catch {
+    throw new Error(`cannot parse ${manifestPath}: e2e crate attribution is uncertain`);
+  }
+  const decl = manifest?.nanobpm?.e2eCrates;
+  if (decl === undefined) return undefined;
+  if (!decl || typeof decl !== "object" || Array.isArray(decl)) throw new Error(`${manifestPath}: nanobpm.e2eCrates must be an object of testDir -> crate`);
+  let best;
+  for (const [rel, crate] of Object.entries(decl)) {
+    if (typeof crate !== "string" || crate === "") throw new Error(`${manifestPath}: nanobpm.e2eCrates["${rel}"] must be a crate name`);
+    const td = resolveRel(d, rel);
+    if (td === null) throw new Error(`${manifestPath}: nanobpm.e2eCrates testDir "${rel}" leaves the repository`);
+    if (!(td === "" || srcPath.startsWith(`${td}/`))) continue;
+    if (!best || td.length > best.td.length) best = { td, crate };
+  }
+  return best?.crate;
+}
+
 export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   if (!srcPath) return [];
   const files = new Set(repoFiles ?? []);
   let d = dirOf(srcPath);
   while (d !== "" && !files.has(inDir(d, "package.json"))) d = dirOf(d);
   if (!files.has(inDir(d, "package.json"))) return [];
-  const config = PLAYWRIGHT_CONFIGS.map((c) => inDir(d, c)).find((c) => files.has(c));
-  if (!config) return [];
+  // Every Playwright config in the package counts: `playwright.config.*` and
+  // named variants such as `playwright.tls.config.ts` (#2855).
+  const configs = [...files].filter((f) => dirOf(f) === d && isPlaywrightConfigName(f.slice(d === "" ? 0 : d.length + 1))).sort();
+  if (configs.length === 0) return [];
   // Only a spec Playwright selects is a browser test: a package's node:test or
   // vitest junit failures share it but are not (review of PR 2919). The spec
-  // must lie under the config's `testDir` (default: the config's directory).
-  // An unreadable config or a non-literal testDir fails closed to [].
-  const cfgText = readFile(config);
-  if (typeof cfgText !== "string") return [];
-  const td = cfgText.match(/\btestDir\s*:\s*(?:(["'`])([^"'`$]*)\1(?=\s*(?:[,}\n]|\/\/|$))|(\S))/);
-  // A literal followed by anything but `,`/`}`/EOL (e.g. `"./a" + x`) is an
-  // expression we cannot evaluate: fail closed.
-  if (td && td[3] !== undefined) return [];
-  const testDir = resolveRel(d, td ? td[2] : ".");
-  if (testDir === null || !(testDir === "" || srcPath.startsWith(`${testDir}/`))) return [];
+  // must lie under one of the config's `testDir`s (default: the config's
+  // directory). The config is read with a real parser (playwrightTestDirs);
+  // when its testDirs cannot be determined with certainty (unreadable,
+  // unparseable, computed, or possibly overridden by an imported spread) we
+  // fail SAFE: we THROW (to failSafe: a real red). Collapsing the unknown to
+  // `[]` would be a known non-match, and classify would then still call the
+  // failure intermittent when the change touches nothing else — uncertainty
+  // must stay a real red (never suppress a failure; #2888, #2889, #2991).
+  const testDirs = [];
+  for (const config of configs) {
+    const t = playwrightTestDirs(readFile(config));
+    if (t === null) throw new Error(`cannot determine the Playwright testDirs of ${config}: classification is uncertain`);
+    testDirs.push(...t);
+  }
+  const under = testDirs.some((rel) => {
+    const td = resolveRel(d, rel);
+    return td !== null && (td === "" || srcPath.startsWith(`${td}/`));
+  });
+  if (!under) return [];
   const dirs = [d];
+  // A failed lookup THROWS out (to failSafe: a real red); only a missing or
+  // malformed manifest degrades to the spec's own package (#2744).
+  const manifestText = readFile(inDir(d, "package.json"));
   let manifest = null;
   try {
-    manifest = JSON.parse(readFile(inDir(d, "package.json")) ?? "null");
+    manifest = JSON.parse(manifestText ?? "null");
   } catch {
     manifest = null;
   }
@@ -725,7 +1307,195 @@ export function e2eSubjectDirs(srcPath, repoFiles, readFile) {
   return dirs;
 }
 
-function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs }) {
+/**
+ * The directories of every crate a Rust test's crate builds against (#2816):
+ * the crate's own directory plus the transitive closure of its Cargo `path`
+ * dependencies. An engine-core change broke a nano-server-storage unit test
+ * (it depends on engine-core by `path`), and the watcher filed it as
+ * intermittent because the test's own crate was untouched. `readFile(path)`
+ * returns a file's text or null. Returns undefined when unknown (no crate
+ * directory found, or a manifest is unreadable): no dependency tie is made.
+ */
+export function rustPathDepDirs(crate, repoFiles, readFile) {
+  const manifests = new Set((repoFiles ?? []).filter((f) => f === "Cargo.toml" || f.endsWith("/Cargo.toml")));
+  // The repository root ("") is a valid package directory: keep it for the
+  // `[package] name` lookup, but not for the directory-name fallback, which
+  // would match every crate at the root (review of PR 2934).
+  const dirs = [...manifests].map(dirOf);
+  // Prefer the manifest's declared `[package] name` (`nanobpmn-search` lives in
+  // `nano-search`); fall back to the directory-name heuristic.
+  const norm = (n) => n.replace(/_/g, "-");
+  const byName = [];
+  for (const d of dirs) {
+    const text = readFile(inDir(d, "Cargo.toml"));
+    const pkg = typeof text === "string" ? text.match(/^\[package\]\s*$(?:(?!^\s*\[)[\s\S])*?^\s*name\s*=\s*(?:"([^"]+)"|'([^']+)')/m) : null;
+    if (pkg && norm(pkg[1] ?? pkg[2]) === norm(crate)) byName.push(d);
+  }
+  const roots = byName.length > 0 ? byName : dirs.filter((d) => d !== "" && crateDirMatches(d, crate));
+  if (roots.length === 0) return undefined;
+  // Parse each manifest once into its dependency tables, so a workspace
+  // root's own `[dependencies]` never leak into a member's closure (review of
+  // PR 2934): only `[dependencies]`-family tables of crates in the closure,
+  // `workspace = true` entries resolved through `[workspace.dependencies]`, and
+  // `[patch.*]` entries for packages a closure crate actually depends on count.
+  const parsed = new Map();
+  const parse = (d) => {
+    if (parsed.has(d)) return parsed.get(d);
+    const text = readFile(inDir(d, "Cargo.toml"));
+    const out = typeof text === "string" ? parseCargoDeps(text) : null;
+    parsed.set(d, out);
+    return out;
+  };
+  const ancestors = (d) => {
+    const out = [];
+    if (d === "") return out;
+    for (let a = dirOf(d); ; a = dirOf(a)) {
+      if (manifests.has(inDir(a, "Cargo.toml"))) out.push(a);
+      if (a === "") break;
+    }
+    return out;
+  };
+  // Cargo applies `[patch]` only from the build's root manifest (the test
+  // crate's own, or its enclosing workspace root), never from a dependency's
+  // manifest: resolve that effective patch set once per test crate and apply
+  // it throughout traversal (review of PR 2934).
+  const rootPatches = [];
+  for (const r of roots) {
+    for (const a of [r, ...ancestors(r)]) {
+      const am = parse(a);
+      if (am === null) return undefined;
+      for (const pt of am.patches) rootPatches.push({ dir: a, pt });
+    }
+  }
+  const seen = new Set();
+  const queue = [...roots];
+  const push = (r) => {
+    if (r !== null && manifests.has(inDir(r, "Cargo.toml")) && !seen.has(r)) queue.push(r);
+  };
+  while (queue.length > 0) {
+    const d = queue.shift();
+    if (seen.has(d)) continue;
+    seen.add(d);
+    const m = parse(d);
+    if (m === null) return undefined;
+    const anc = ancestors(d);
+    const isRoot = roots.includes(d);
+    for (const dep of m.deps) {
+      // Cargo builds `[dev-dependencies]` only for the crate under test, never
+      // for its dependencies: follow them for root crates only.
+      if (dep.dev && !isRoot) continue;
+      if (dep.path !== undefined) push(resolveRel(d, dep.path));
+      if (dep.workspace) {
+        // The nearest enclosing `[workspace.dependencies]` defining it.
+        // A workspace-root package resolves through its own manifest first.
+        for (const a of [d, ...anc]) {
+          const am = parse(a);
+          if (am === null) return undefined;
+          const wd = am.workspaceDeps.find((w) => w.key === dep.key);
+          if (wd) {
+            if (wd.path !== undefined) push(resolveRel(a, wd.path));
+            dep.pkg = wd.pkg;
+            break;
+          }
+        }
+      }
+      // The test build's effective root patches redirect it.
+      for (const { dir, pt } of rootPatches) {
+        if (norm(pt.pkg) === norm(dep.pkg) && pt.path !== undefined) push(resolveRel(dir, pt.path));
+      }
+    }
+  }
+  return seen;
+}
+
+/**
+ * Section-aware extraction of a Cargo manifest's dependency entries (#2816).
+ * Returns `{ deps, workspaceDeps, patches }`, each a list of
+ * `{ key, pkg, path?, workspace, dev }` (`dev`: from a `[dev-dependencies]` table). `deps` covers `[dependencies]`,
+ * `[dev-dependencies]`, `[build-dependencies]` and their `[target.*.…]`
+ * forms; `[lib]`/`[[bin]]` `path` keys are never dependencies.
+ */
+export function parseCargoDeps(text) {
+  const deps = [];
+  const workspaceDeps = [];
+  const patches = [];
+  let table = null; // the list the current section's entries go to
+  let sub = null; // `[dependencies.foo]`: the entry being filled
+  let dev = false; // the current section is a `[dev-dependencies]` table
+  const entry = (list, key) => {
+    const e = { key, pkg: key, workspace: false, dev: list === deps && dev };
+    list.push(e);
+    return e;
+  };
+  const fill = (e, body) => {
+    const p = body.match(/\bpath\s*=\s*(?:"([^"]+)"|'([^']+)')/);
+    if (p) e.path = p[1] ?? p[2];
+    const pk = body.match(/\bpackage\s*=\s*(?:"([^"]+)"|'([^']+)')/);
+    if (pk) e.pkg = pk[1] ?? pk[2];
+    if (/\bworkspace\s*=\s*true\b/.test(body)) e.workspace = true;
+  };
+  const DEP = "(?:dev-|build-)?dependencies";
+  // A TOML key: bare, basic-quoted or literal-quoted.
+  const KEY = `(?:[A-Za-z0-9_-]+|"[^"]+"|'[^']+')`;
+  const unq = (k) => (/^(["']).*\1$/.test(k) ? k.slice(1, -1) : k);
+  for (const raw of text.split("\n")) {
+    const line = raw.replace(/\s+#.*$/, "").trim();
+    if (line === "" || line.startsWith("#")) continue;
+    const h = line.match(/^\[\s*([^\]]+?)\s*\]$/);
+    if (h) {
+      const name = h[1];
+      table = null;
+      sub = null;
+      dev = new RegExp(`(?:^|\\.)dev-dependencies(?:\\.${KEY})?$`).test(name);
+      let m;
+      if (new RegExp(`^(?:target\\..+\\.)?${DEP}$`).test(name)) table = deps;
+      else if (name === "workspace.dependencies") table = workspaceDeps;
+      else if (/^patch\.[^.]+$/.test(name) || /^patch\.(?:"[^"]+"|'[^']+')$/.test(name)) table = patches;
+      else if ((m = name.match(new RegExp(`^(?:target\\..+\\.)?${DEP}\\.(${KEY})$`)))) sub = entry(deps, unq(m[1]));
+      else if ((m = name.match(new RegExp(`^workspace\\.dependencies\\.(${KEY})$`)))) sub = entry(workspaceDeps, unq(m[1]));
+      else if ((m = name.match(new RegExp(`^patch\\.(?:"[^"]+"|'[^']+'|[^.]+)\\.(${KEY})$`)))) sub = entry(patches, unq(m[1]));
+      continue;
+    }
+    if (line.startsWith("[")) {
+      table = null;
+      sub = null;
+      continue;
+    }
+    if (sub) {
+      fill(sub, line);
+      continue;
+    }
+    if (!table) continue;
+    const kv = line.match(new RegExp(`^(${KEY})(\\.workspace)?\\s*=\\s*(.*)$`));
+    if (!kv) continue;
+    const e = entry(table, unq(kv[1]));
+    if (kv[2]) e.workspace = /^true\b/.test(kv[3]);
+    else fill(e, kv[3]);
+  }
+  return { deps, workspaceDeps, patches };
+}
+
+function classifyByContext(t, changedFiles, { workflowPath, workflowSource, excerpt, repoFiles, source, subjectDirs, crateDirs }) {
+  // A Rust test builds against its crate's whole path-dependency closure.
+  if (crateDirs) {
+    // A file belongs to its nearest enclosing Cargo package: a nested
+    // package outside the closure is not covered by an ancestor (e.g. the
+    // repository-root package) that is in it.
+    const pkgDirs = new Set((repoFiles ?? []).filter((g) => basename(g) === "Cargo.toml").map((g) => dirOf(g)));
+    for (const x of crateDirs) pkgDirs.add(x);
+    const owner = (f) => {
+      let d = dirOf(f);
+      for (;;) {
+        if (pkgDirs.has(d)) return d;
+        if (d === "") return undefined;
+        d = dirOf(d);
+      }
+    };
+    for (const f of changedFiles) {
+      const d = owner(f);
+      if (d !== undefined && crateDirs.has(d)) return `change touches ${f}, in ${d || "repository root"}, a crate the test's crate builds against (Cargo path dependency)`;
+    }
+  }
   // A browser e2e test drives its whole app, bundled local packages included.
   // Playwright failures arrive via parseJunit as "junit"; subjectDirs is only
   // non-empty for a Playwright package, so it carries the provenance.
@@ -742,6 +1512,7 @@ function classifyByContext(t, changedFiles, { workflowPath, workflowSource, exce
       return `change touches ${f}, the CI harness that ran the test`;
     // A whole-tree guard names the offending file in its failure output.
     if (excerpt && namesPath(excerpt, f)) return `the failure output names ${f}, which the change touches`;
+    if (excerpt && namesDir(excerpt, f)) return `the failure output names the directory of ${f}, which the change touches`;
     // A dependency bump of the test's own package (or crate).
     const base = basename(f);
     if (MANIFESTS.has(base)) {
@@ -1004,21 +1775,35 @@ function changedFiles(repo, run) {
   return ghJson(["api", `repos/${repo}/commits/${src.commit}`, "--jq", FILES_JQ]);
 }
 
-/** The repository's file list at `sha` (empty when unavailable: evidence only adds ties). */
+/**
+ * The repository's file list at `sha`. No try/catch: an unavailable tree is
+ * missing evidence, not an empty repository, so it must not let a failure
+ * through as a suspect (#2744); the fail-safe classifier turns it into a red.
+ */
 function repoFilesAt(repo, sha) {
-  try {
-    return ghJson(["api", `repos/${repo}/git/trees/${sha}?recursive=1`, "--jq", "[.tree[] | select(.type == \"blob\") | .path]"]);
-  } catch {
-    return [];
-  }
+  return ghJson(["api", `repos/${repo}/git/trees/${sha}?recursive=1`, "--jq", "[.tree[] | select(.type == \"blob\") | .path]"]);
 }
 
-/** A file's text at `sha`, or null. */
+/**
+ * True when a `gh api` error is a definite 404 (the path does not exist).
+ * Only gh's stderr status is trusted: `execFileSync` echoes the command
+ * arguments into `err.message`, so a path containing "Not Found" or "HTTP 404"
+ * would otherwise turn a 502 into a false absence (#2744).
+ */
+export function isNotFound(err) {
+  return /\(HTTP 404\)/.test(String(err?.stderr ?? ""));
+}
+
+/**
+ * A file's text at `sha`, or null when it definitely does not exist. Any other
+ * lookup error throws: unavailable attribution is not absent evidence (#2744).
+ */
 function fileAt(repo, path, sha) {
   try {
     return gh(["api", `repos/${repo}/contents/${path}?ref=${sha}`, "-H", "Accept: application/vnd.github.raw"]);
-  } catch {
-    return null;
+  } catch (e) {
+    if (isNotFound(e)) return null;
+    throw e;
   }
 }
 
@@ -1177,6 +1962,170 @@ export function collectFailures(junit, logged) {
   return [...byExact.values()];
 }
 
+/**
+ * Build failures in a log (`error: could not compile `crate` …` and
+ * `error: failed to run custom build command for `crate vX` `, and
+ * pre-compilation failures such as `error: failed to parse manifest …` or
+ * `error: no matching package …`), outside
+ * nextest's own failure blocks. A build failure is never a test, so no test
+ * classifier sees it: it is always a real red, reported on its own (#2744).
+ */
+export function parseBuildFailures(log) {
+  const mask = nextestBlockMask(log);
+  const out = [];
+  log.split("\n").forEach((raw, i) => {
+    if (mask[i]) return;
+    // Cargo prints these diagnostics at column 0; test output quoting them
+    // (TAP YAML blocks, spec-reporter messages, panic text) is always
+    // indented, so every matcher below is anchored without leading space.
+    const line = stripAnsi(stripLogPrefix(raw));
+    let crate;
+    let name;
+    const m = line.match(/^error: could not compile `([^`]+)`(.*)$/);
+    const bs = line.match(/^error: failed to run custom build command for `([^`\s]+)[^`]*`/);
+    if (m) {
+      const target = m[2].match(/^ \(([^)]+)\)/);
+      crate = m[1];
+      name = target ? `${m[1]} (${target[1]})` : m[1];
+    } else if (bs) {
+      crate = bs[1];
+      name = `${bs[1]} (build script)`;
+    } else {
+      // Pre-compilation cargo failures (manifest parse/load, dependency
+      // resolution, lock file out of date under --locked, MSRV rejection in
+      // both cargo wordings) emit neither summary above. An allow-list, not
+      // "any `error:` line": TAP/YAML test output also carries `error:` keys. rustc's own diagnostics carry a
+      // code (`error[E…]`) and test-run summaries ("test failed", "N targets
+      // failed", "test run failed") never match these phrasings.
+      const pre = line.match(/^error: ((?:failed to (?!run custom build command)|no matching package |rustc \S+ is not supported by the following packages?|the lock file .* needs to be updated|package `[^`]+` cannot be built because it requires rustc ).*?)\s*$/);
+      // Fatal toolchain errors that may arrive without a `could not compile`
+      // summary (truncated log, OOM-killed cargo): linker failures, a rustc
+      // process that crashed or was killed, a linker that cannot be run
+      // (#3065). A crashed *test binary* also prints "process didn't exit
+      // successfully", so only a `rustc` invocation counts.
+      const fatal = !pre && line.match(/^error: ((?:linking with `[^`]+` failed|could not exec the linker `[^`]+`|could not find `Cargo\.toml`|process didn't exit successfully: `(?:(?:\S*[\\/])?sccache(?:\.exe)?\s+)?(?:\S*[\\/])?rustc(?:\.exe)?(?:\s[^`]*)?` \(([^)]+)\)).*?)\s*$/);
+      if (!pre && !fatal) return;
+      name = pre ? `cargo: ${pre[1]}` : fatal[2] ? `cargo: rustc did not exit successfully (${fatal[2]})` : `cargo: ${fatal[1]}`;
+    }
+    if (!out.some((b) => b.name === name)) out.push({ name, framework: "build", crate });
+  });
+  return out;
+}
+
+/**
+ * Classify one failure, fail-safe: a classifier that cannot decide (throws)
+ * reports a real red, never a suspect (#2744). Suppression into an
+ * intermittent issue needs positive evidence; missing evidence is red.
+ */
+export function failSafe(classifyOne) {
+  return (t) => {
+    try {
+      const c = classifyOne(t);
+      if (!c || typeof c.intermittent !== "boolean") return { intermittent: false, reason: "unattributed: the classifier returned no verdict" };
+      return c;
+    } catch (e) {
+      // A missing install is not an uncertain classification: fail loudly (#3248).
+      if (e instanceof MissingScriptsDepsError) throw e;
+      return { intermittent: false, reason: `unattributed: ${e?.message ?? e}` };
+    }
+  };
+}
+
+/**
+ * Every verdict for one run's log (pure): each test failure classified
+ * fail-safe, plus each build failure as an unconditional real red.
+ * Returns [{ t, c }].
+ */
+export function runVerdicts(logText, failures, classifyOne) {
+  const builds = parseBuildFailures(logText).map((t) => ({ t, c: { intermittent: false, reason: "build failure: always a real red" } }));
+  return [...classifyFailures(failures, failSafe(classifyOne)), ...builds];
+}
+
+/**
+ * One failure's verdict with attribution lookups (injected, so the fail-safe
+ * path is testable). `repoFiles()` and `fileAt(path)` must THROW when the
+ * lookup is unavailable (`fileAt` returns null only for a definite absence):
+ * wrapped by `failSafe` in `runVerdicts`, that throw becomes a real red rather
+ * than a suspect attributed on missing evidence (#2744).
+ */
+export function suspectClassifier({ changed, ctxFor, repoFiles: listFiles, fileAt: readFile }) {
+  // The tree lookup runs at most once per run: a failure is cached and
+  // rethrown for every later suspect (still a real red via `failSafe`)
+  // instead of repeating the failing request per suspect (#2744).
+  let repoFiles = null;
+  let listError = null;
+  // One remote read per file and one closure per crate in this run.
+  const fileCache = new Map();
+  const cachedFileAt = (path) => {
+    if (!fileCache.has(path)) {
+      // A failed lookup is cached too and rethrown for every later suspect
+      // (still a real red via `failSafe`), not re-requested per suspect.
+      try {
+        fileCache.set(path, { ok: readFile(path) });
+      } catch (e) {
+        fileCache.set(path, { err: e });
+      }
+    }
+    const r = fileCache.get(path);
+    if ("err" in r) throw r.err;
+    return r.ok;
+  };
+  const closures = new Map();
+  const closureOf = (crate) => {
+    if (!closures.has(crate)) closures.set(crate, rustPathDepDirs(crate, repoFiles, cachedFileAt));
+    return closures.get(crate);
+  };
+  return (t) => {
+    const ctx = ctxFor(t);
+    const c = classify(t, changed, ctx);
+    if (!c.intermittent) return c;
+    // Only a suspect costs the tree and source lookups.
+    if (listError) throw listError;
+    if (repoFiles === null) {
+      try {
+        repoFiles = listFiles();
+      } catch (e) {
+        listError = e;
+        throw e;
+      }
+    }
+    const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
+    const browser = t.framework === "junit" || t.framework === "playwright";
+    const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, cachedFileAt);
+    const rust = (t.framework === "nextest" || t.framework === "cargo") && t.binary;
+    const suiteCrate = browser && subjectDirs.length > 0 ? e2eSuiteCrate(srcPath, repoFiles, cachedFileAt) : undefined;
+    let crateDirs = rust ? closureOf(t.binary.split("::")[0]) : undefined;
+    if (suiteCrate) {
+      crateDirs = closureOf(suiteCrate);
+      // Unknown closure: uncertain, so fail safe (a real red), never intermittent.
+      if (crateDirs === undefined) throw new Error(`cannot determine the Cargo closure of ${suiteCrate} for ${srcPath}: classification is uncertain`);
+    }
+    return classify(t, changed, { ...ctx, repoFiles, subjectDirs, crateDirs, source: srcPath ? cachedFileAt(srcPath) : null });
+  };
+}
+
+/**
+ * The per-failure context builder for a run's workflow. A failed workflow or
+ * action lookup must not abort the run nor attribute on missing evidence: the
+ * error is captured and rethrown from every `ctxFor` call, so `failSafe`
+ * reports each failure as a real red (#2744).
+ */
+export function workflowContext(workflowPath, readFile, excerptFor) {
+  let workflowSource;
+  let lookupError = null;
+  try {
+    workflowSource = workflowPath
+      ? harnessSource(readFile(workflowPath) ?? undefined, (n) => readFile(`.github/actions/${n}/action.yml`) ?? readFile(`.github/actions/${n}/action.yaml`))
+      : undefined;
+  } catch (e) {
+    lookupError = e;
+  }
+  return (t) => {
+    if (lookupError) throw lookupError;
+    return { workflowPath, workflowSource, excerpt: excerptFor(t) };
+  };
+}
+
 /** Process one failed run. Returns the planned/applied actions. */
 export function processRun(repo, id, { dryRun = false, issues = null, log = console.log } = {}) {
   const run = ghJson(["api", `repos/${repo}/actions/runs/${id}`]);
@@ -1189,6 +2138,7 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   // log aliases must all reach classifyFailures (#2680).
   const all = collectFailures(junitFromArtifacts(repo, id), parseLog(logText));
   if (all.length === 0) {
+    for (const b of parseBuildFailures(logText)) log(`run ${id}: real red: build failure ${b.name}`);
     log(`run ${id}: no failing tests found (non-test failure)`);
     return [];
   }
@@ -1196,23 +2146,15 @@ export function processRun(repo, id, { dryRun = false, issues = null, log = cons
   const ref = { url: run.html_url, branch: run.head_branch, sha: run.head_sha, event: run.event, date: String(run.created_at).slice(0, 10) };
   const known = issues ?? trackedIssues(repo);
   const actions = [];
-  let repoFiles = null;
-  const workflowSource = run.path
-    ? harnessSource(fileAt(repo, run.path, run.head_sha) ?? undefined, (n) => fileAt(repo, `.github/actions/${n}/action.yml`, run.head_sha) ?? fileAt(repo, `.github/actions/${n}/action.yaml`, run.head_sha))
-    : undefined;
+  const ctxFor = workflowContext(run.path, (path) => fileAt(repo, path, run.head_sha), (t) => failureExcerpt(logText, t, all));
   if (!dryRun) ensureLabel(repo);
-  const classifyOne = (t) => {
-    const ctx = { workflowPath: run.path, workflowSource, excerpt: failureExcerpt(logText, t, all) };
-    const c = classify(t, changed, ctx);
-    if (!c.intermittent) return c;
-    // Only a suspect costs the tree and source lookups.
-    repoFiles ??= repoFilesAt(repo, run.head_sha);
-    const srcPath = testSourcePath(inferredIdentity(t, ctx.excerpt), repoFiles);
-    const browser = t.framework === "junit" || t.framework === "playwright";
-    const subjectDirs = !browser ? [] : e2eSubjectDirs(srcPath, repoFiles, (path) => fileAt(repo, path, run.head_sha));
-    return classify(t, changed, { ...ctx, repoFiles, subjectDirs, source: srcPath ? fileAt(repo, srcPath, run.head_sha) : null });
-  };
-  for (const { t, c } of classifyFailures(all, classifyOne)) {
+  const classifyOne = suspectClassifier({
+    changed,
+    ctxFor,
+    repoFiles: () => repoFilesAt(repo, run.head_sha),
+    fileAt: (path) => fileAt(repo, path, run.head_sha),
+  });
+  for (const { t, c } of runVerdicts(logText, all, classifyOne)) {
     if (!c.intermittent) {
       log(`run ${id}: skip ${t.name}: ${c.reason}`);
       continue;
@@ -1255,6 +2197,9 @@ export function drainRuns({ runs, triggerId, workflows, process, log = console.e
     try {
       process(id);
     } catch (e) {
+      // A missing scripts/ install is an environment fault, not a per-run one:
+      // swallowing it here would degrade the watcher to a warning (#3248).
+      if (e instanceof MissingScriptsDepsError) throw e;
       log(`drain: run ${id} failed: ${String(e?.stderr || e?.message || e)}`);
       failed.push(id);
     }

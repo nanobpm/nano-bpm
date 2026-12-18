@@ -197,7 +197,10 @@ fn principal_kinds(id: &str) -> Option<&'static [EntityType]> {
         id.strip_prefix(prefix)
             .is_some_and(|r| !r.trim().is_empty())
     };
-    if qualified("static:") {
+    // `cert:` (the client-certificate identity source, #2630) is a non-human
+    // caller, like a static token: a CLIENT.
+    let cert_prefix = format!("{}:", nano_server_net::security::client_cert::NAMESPACE);
+    if qualified("static:") || qualified(&cert_prefix) {
         Some(&[EntityType::Client])
     } else if qualified("oidc:") {
         Some(&[EntityType::User, EntityType::Client])
@@ -289,6 +292,46 @@ impl std::fmt::Display for InitError {
 /// and report it instead of looping silently.
 pub fn bootstrap_retryable(status: u16) -> bool {
     status >= 500 || status == 408 || status == 429
+}
+
+/// What the identity bootstrap does after one `Initialize` submission
+/// (#2804). The pure decision behind `spawn_identity_bootstrap`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BootstrapStep {
+    /// The submission committed and was distributed: done.
+    Done,
+    /// The submission was a no-op (initialization already committed, maybe
+    /// by an earlier attempt whose distribution was skipped after a
+    /// submission timeout): repair the committed state onto every other
+    /// partition, then done; a failed repair retries the whole step.
+    RepairThenDone,
+    /// A transient failure: submit again.
+    Retry,
+    /// A deterministic engine rejection: stop and report (fail closed).
+    FailClosed,
+}
+
+/// Classifies one submission outcome: `Ok(records)` committed `records`
+/// events, `Err(status)` was refused with `status`.
+pub fn bootstrap_step(outcome: Result<usize, u16>) -> BootstrapStep {
+    match outcome {
+        Ok(0) => BootstrapStep::RepairThenDone,
+        Ok(_) => BootstrapStep::Done,
+        Err(status) if bootstrap_retryable(status) => BootstrapStep::Retry,
+        Err(_) => BootstrapStep::FailClosed,
+    }
+}
+
+/// Whether an identity submission's outcome is unknown (#2804): refused
+/// with `ambiguous_status` and no engine rejection class, so it may still
+/// commit on partition 0 while its distribution was skipped. Such an
+/// outcome must schedule the other partitions' repair.
+pub fn submission_uncertain(
+    status: u16,
+    kind: Option<nanobpmn_engine_core::ProblemKind>,
+    ambiguous_status: u16,
+) -> bool {
+    status == ambiguous_status && kind.is_none()
 }
 
 /// Builds the initialization. `hash` turns a plaintext initial password
@@ -669,6 +712,29 @@ mod tests {
     }
 
     #[test]
+    fn a_no_op_initialize_repairs_before_exiting() {
+        // #2804: a retry after a timed-out-but-committed Initialize returns
+        // no events; the bootstrap must repair, not just exit.
+        assert_eq!(bootstrap_step(Ok(0)), BootstrapStep::RepairThenDone);
+        assert_eq!(bootstrap_step(Ok(3)), BootstrapStep::Done);
+        assert_eq!(bootstrap_step(Err(503)), BootstrapStep::Retry);
+        assert_eq!(bootstrap_step(Err(500)), BootstrapStep::Retry);
+        assert_eq!(bootstrap_step(Err(409)), BootstrapStep::FailClosed);
+    }
+
+    #[test]
+    fn only_an_unclassified_ambiguous_refusal_is_uncertain() {
+        use nanobpmn_engine_core::ProblemKind;
+        assert!(submission_uncertain(500, None, 500));
+        assert!(!submission_uncertain(503, None, 500));
+        assert!(!submission_uncertain(
+            500,
+            Some(ProblemKind::InvalidArgument),
+            500
+        ));
+    }
+
+    #[test]
     fn id_restricted_grants_are_not_migrated() {
         let cfg = parse(
             r#"
@@ -972,6 +1038,45 @@ member = "mapping-rule:basic:eng"
         assert!(!has(EntityType::Group, "ops"), "{ms:?}");
     }
 
+    /// `cert:` principals (the client-certificate identity source) are
+    /// CLIENT owners in admins, role memberships and migrated grants (#2630).
+    #[test]
+    fn certificate_principals_are_clients() {
+        let cfg = parse(
+            r#"
+[security.initialization]
+enabled = true
+admins = ["cert:root-ca/admin"]
+
+[[security.initialization.role-memberships]]
+role-id = "task-worker"
+member = "cert:root-ca/worker"
+
+[[security.authorizations.grants]]
+owner-type = "principal"
+owner-id = "cert:root-ca/worker"
+resource-type = "PROCESS_INSTANCE"
+permissions = ["CANCEL_PROCESS_INSTANCE"]
+"#,
+        );
+        let m = build(&cfg, None, &[], fake_hash).unwrap();
+        let ms = &m.init.memberships;
+        let client = |id: &str| {
+            ms.iter()
+                .any(|x| matches!(x.entity_type, EntityType::Client) && x.entity_id == id)
+        };
+        assert!(client("cert:root-ca/admin"), "{ms:?}");
+        assert!(client("cert:root-ca/worker"), "{ms:?}");
+        assert!(
+            m.init
+                .authorizations
+                .iter()
+                .any(|a| a.owner_type == OwnerType::Client && a.owner_id == "cert:root-ca/worker"),
+            "{:?}",
+            m.init.authorizations
+        );
+    }
+
     #[test]
     fn grants_users_and_tokens_migrate() {
         let cfg = parse(
@@ -1187,6 +1292,7 @@ permissions = ["READ", "UPDATE"]
             .apply_command(nanobpmn_engine_core::Command::Identity {
                 command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(m.init),
                 local_users_enabled: false,
+                stamp_revisions: true,
             })
             .unwrap();
         assert!(engine.state().identity.initialized);
@@ -1209,6 +1315,7 @@ permissions = ["READ", "UPDATE"]
             .apply_command(nanobpmn_engine_core::Command::Identity {
                 command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(m.init),
                 local_users_enabled: false,
+                stamp_revisions: true,
             })
             .unwrap();
         let seed = crate::deployment_replication_events_from_state(engine.state());
@@ -1220,6 +1327,9 @@ permissions = ["READ", "UPDATE"]
                 fragment: None,
             })
             .unwrap();
-        assert_eq!(replica.state().identity, engine.state().identity);
+        assert_eq!(
+            replica.state().identity.replicated(),
+            engine.state().identity.replicated()
+        );
     }
 }

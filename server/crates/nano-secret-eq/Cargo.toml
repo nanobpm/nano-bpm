@@ -1,0 +1,17 @@
+[package]
+name = "nanobpmn-secret-eq"
+version = "0.1.0"
+edition = "2024"
+publish = false
+description = "The single canonical constant-time shared-secret comparison (#2302), dependency-light so both the gateway and the in-browser engine-wasm (#3200) use it."
+
+[dependencies]
+sha2 = "0.10"
+subtle = "2"
+
+[lints.rust]
+warnings = "deny"
+
+[lints.clippy]
+unwrap_used = "deny"
+expect_used = "deny"

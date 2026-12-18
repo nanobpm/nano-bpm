@@ -125,6 +125,19 @@ pub trait ProjectionSink: Send + Sync {
         Ok(())
     }
 
+    /// Reconciles this shard's projection with an engine `state` adopted from
+    /// a leader's Raft snapshot at runtime (#2589), non-destructively and
+    /// without moving the cursor (every event before the adoption is already
+    /// projected). Returns the net change in Active instance rows, for the
+    /// in-flight gauge. A no-op (`0`) for sinks that hold no local projection.
+    fn reseed_from_adopted_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> anyhow::Result<i64> {
+        let _ = state;
+        Ok(0)
+    }
+
     /// Called once the boot-staged tail has been fully redelivered (#2634),
     /// before the first live batch. A no-op for sinks with no boot state.
     fn boot_redelivered(&self) {}
@@ -151,6 +164,13 @@ impl ProjectionSink for ReadStore {
 
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {
         Ok(ReadStore::disable_correlation_gc(self)?)
+    }
+
+    fn reseed_from_adopted_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> anyhow::Result<i64> {
+        Ok(crate::seglog::reseed_from_adopted_state(self, state)?)
     }
 }
 
@@ -397,11 +417,34 @@ impl ReadModel {
     }
 
     /// Routes [`ReadStore::try_is_instance_history_deleted`] (#1783) to the
-    /// key's owning shard; a key no local shard owns is not tombstoned here.
-    pub fn try_is_instance_history_deleted(&self, key: Key) -> rusqlite::Result<bool> {
+    /// key's owning shard. `None` when no local shard owns the key: its
+    /// deletion state lives on the owning node and is *unknown* here, never
+    /// "not deleted" (#2717).
+    pub fn try_is_instance_history_deleted(&self, key: Key) -> rusqlite::Result<Option<bool>> {
         match self.shard_for(key) {
-            Some(shard) => shard.try_is_instance_history_deleted(key),
-            None => Ok(false),
+            Some(shard) => shard.try_is_instance_history_deleted(key).map(Some),
+            None => Ok(None),
+        }
+    }
+
+    /// Whether this node holds partition `pid`'s read-model shard, and with it
+    /// that partition's deletion tombstones (#2717).
+    pub fn owns_partition(&self, pid: u64) -> bool {
+        self.slot_by_partition.contains_key(&pid)
+    }
+
+    /// Routes [`ReadStore::try_instance_history_deletion_covers`] (#2715) to
+    /// `key`'s owning shard: whether that shard's tombstones cover a history
+    /// archive record of `key` appended at `archived_at_ms`. A key no local
+    /// shard owns has no tombstones here to be incomplete.
+    pub fn try_instance_history_deletion_covers(
+        &self,
+        key: Key,
+        archived_at_ms: u64,
+    ) -> rusqlite::Result<bool> {
+        match self.shard_for(key) {
+            Some(shard) => shard.try_instance_history_deletion_covers(archived_at_ms),
+            None => Ok(true),
         }
     }
 
@@ -455,6 +498,23 @@ impl ReadModel {
             .unwrap_or_default()
     }
 
+    /// The BPMN ids of the sequence flows one process instance took (#3241),
+    /// routed to its owning shard.
+    pub fn sequence_flow_ids_taken(&self, instance_key: Key) -> Vec<String> {
+        self.shard_for(instance_key)
+            .map(|s| s.sequence_flow_ids_taken(instance_key))
+            .unwrap_or_default()
+    }
+
+    /// The distinct `(source, target)` element-id pairs of the sequence flows
+    /// one process instance took by a legacy event without a flow id (#3206),
+    /// routed to its owning shard.
+    pub fn sequence_flows_taken(&self, instance_key: Key) -> Vec<(String, String)> {
+        self.shard_for(instance_key)
+            .map(|s| s.sequence_flows_taken(instance_key))
+            .unwrap_or_default()
+    }
+
     /// The `Active` element instances for one process instance, routed to the
     /// instance's owning shard and selected by the `instance_key` index.
     pub fn active_element_instances(&self, instance_key: Key) -> Vec<ElementInstanceRow> {
@@ -496,6 +556,15 @@ impl ReadModel {
             }
         }
         None
+    }
+
+    /// The XML of definition `key` for resolving retained instance history:
+    /// live, else retained at its deletion (#3206 review). Fans out like
+    /// [`Self::process_definition_xml`].
+    pub fn history_definition_xml(&self, key: Key) -> Option<String> {
+        self.shards
+            .iter()
+            .find_map(|s| s.history_definition_xml(key))
     }
 
     pub fn process_definition_start_form_id(&self, key: Key) -> Option<Option<String>> {
@@ -750,6 +819,45 @@ impl ReadModel {
         self.shards.iter().flat_map(|s| s.event_waits()).collect()
     }
 
+    /// The JOB / USER_TASK / MESSAGE / event wait sources and element
+    /// instances of ONE process instance (#3206 review), each selected by its
+    /// `instance_key` index on every shard — so per-instance wait polling
+    /// costs O(that instance's rows), not O(all retained history).
+    pub fn jobs_of_instance(&self, key: Key) -> Vec<JobRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.jobs_of_instance(key))
+            .collect()
+    }
+
+    pub fn user_tasks_of_instance(&self, key: Key) -> Vec<UserTaskRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.user_tasks_of_instance(key))
+            .collect()
+    }
+
+    pub fn element_instances_of_instance(&self, key: Key) -> Vec<ElementInstanceRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.element_instances_of_instance(key))
+            .collect()
+    }
+
+    pub fn message_subscriptions_of_instance(&self, key: Key) -> Vec<MessageSubscriptionRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.message_subscriptions_of_instance(key))
+            .collect()
+    }
+
+    pub fn event_waits_of_instance(&self, key: Key) -> Vec<EventWaitRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.event_waits_of_instance(key))
+            .collect()
+    }
+
     /// Every correlated (historical) message subscription across all shards.
     pub fn correlated_message_subscriptions(&self) -> Vec<CorrelatedMessageSubscriptionRow> {
         self.shards
@@ -782,6 +890,33 @@ impl ReadModel {
             .into_iter()
             .flat_map(|(pid, s)| globalise(pid, s.audit_logs()))
             .collect()
+    }
+
+    /// Records the `FAIL` audit entry (#2815) of a `command_kind` command the
+    /// gateway refused before any engine saw it (a deployment whose resources
+    /// do not parse, or that is too large to replicate). Such a refusal has no
+    /// owning partition, so it lands in the deployment partition's shard when
+    /// this node holds it, else in this node's first shard: like every `FAIL`
+    /// entry, it is kept by the node that refused the command. Returns whether
+    /// an entry was written.
+    pub fn record_gateway_audit_rejection(
+        &self,
+        command_kind: &str,
+        caller: &nanobpmn_engine_core::CallerClaims,
+        now_ms: u64,
+    ) -> bool {
+        let shard = self
+            .shard_for_partition(0)
+            .or_else(|| self.shards.first().map(Arc::clone));
+        shard.is_some_and(|s| {
+            s.record_audit_failure(
+                command_kind,
+                nanobpmn_read_model::audit_log::AuditFacts::default(),
+                caller,
+                None,
+                now_ms,
+            )
+        })
     }
 
     /// The audit entries of one user task, across all shards.
@@ -836,6 +971,60 @@ impl ReadModel {
             .iter()
             .flat_map(|s| s.decision_instances_by_evaluation_key(decision_evaluation_key))
             .collect()
+    }
+
+    /// The distinct decision evaluation keys evaluated from
+    /// `decision_requirements_key` across shards, ascending (#2478): each
+    /// shard answers through its index, never a decision-table scan.
+    pub fn decision_evaluation_keys_by_requirements(
+        &self,
+        decision_requirements_key: Key,
+    ) -> Vec<Key> {
+        let keys: std::collections::BTreeSet<Key> = self
+            .shards
+            .iter()
+            .flat_map(|s| s.decision_evaluation_keys_by_requirements(decision_requirements_key))
+            .collect();
+        keys.into_iter().collect()
+    }
+
+    /// Archive-aware [`Self::decision_instances_by_evaluation_key`] across
+    /// shards (#2478 review); any shard's archive-read failure fails the call.
+    pub fn try_decision_instances_by_evaluation_key(
+        &self,
+        decision_evaluation_key: Key,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let mut out = Vec::new();
+        for s in &self.shards {
+            out.extend(s.try_decision_instances_by_evaluation_key(decision_evaluation_key)?);
+        }
+        Ok(out)
+    }
+
+    /// Archive-aware [`Self::decision_instances`] across shards (#3206
+    /// review); any shard's archive-read failure fails the call.
+    pub fn try_decision_instances_with_archive(
+        &self,
+    ) -> rusqlite::Result<Vec<DecisionInstanceRow>> {
+        let mut out = Vec::new();
+        for s in &self.shards {
+            out.extend(s.try_decision_instances_with_archive()?);
+        }
+        Ok(out)
+    }
+
+    /// Archive-aware [`Self::decision_evaluation_keys_by_requirements`]
+    /// across shards (#2478 review), ascending; fails closed on any shard's
+    /// archive-read error.
+    pub fn try_decision_evaluation_keys_by_requirements(
+        &self,
+        decision_requirements_key: Key,
+    ) -> rusqlite::Result<Vec<Key>> {
+        let mut keys = std::collections::BTreeSet::new();
+        for s in &self.shards {
+            keys.extend(s.try_decision_evaluation_keys_by_requirements(decision_requirements_key)?);
+        }
+        Ok(keys.into_iter().collect())
     }
 
     pub fn variables(&self) -> Vec<VariableRow> {
@@ -910,6 +1099,11 @@ impl ReadModel {
     /// most `offset + limit` rows via its indexed `key DESC LIMIT` query, so the
     /// merge is bounded by `shards * (offset + limit)`, never the whole table.
     pub fn newest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        // A count-only page (limit 0) needs no rows: never materialize the
+        // `offset`-sized per-shard window just to discard it.
+        if limit == 0 {
+            return Vec::new();
+        }
         if let [only] = self.shards.as_slice() {
             return only.newest_process_instances(offset, limit);
         }
@@ -920,6 +1114,29 @@ impl ReadModel {
             .flat_map(|s| s.newest_process_instances(0, window))
             .collect();
         all.sort_by_key(|r| std::cmp::Reverse(r.key));
+        all.into_iter().skip(offset).take(limit).collect()
+    }
+
+    /// Routes [`ReadStore::oldest_process_instances`] (#3103): each shard
+    /// contributes its first `offset + limit` rows by ascending key, and the
+    /// merge keeps the global window — the ascending twin of
+    /// [`Self::newest_process_instances`].
+    pub fn oldest_process_instances(&self, offset: usize, limit: usize) -> Vec<ProcessInstanceRow> {
+        // A count-only page (limit 0) needs no rows: never materialize the
+        // `offset`-sized per-shard window just to discard it.
+        if limit == 0 {
+            return Vec::new();
+        }
+        if let [only] = self.shards.as_slice() {
+            return only.oldest_process_instances(offset, limit);
+        }
+        let window = offset.saturating_add(limit);
+        let mut all: Vec<ProcessInstanceRow> = self
+            .shards
+            .iter()
+            .flat_map(|s| s.oldest_process_instances(0, window))
+            .collect();
+        all.sort_by_key(|r| r.key);
         all.into_iter().skip(offset).take(limit).collect()
     }
 
@@ -945,11 +1162,31 @@ impl ReadModel {
     /// never reconciled. Returns the total rows reconciled — the amount by which
     /// the in-flight gauge was over-counting. See
     /// [`ReadStore::reconcile_orphaned_active`].
-    pub fn reconcile_orphaned_active(&self, live: &std::collections::BTreeSet<Key>) -> usize {
+    pub fn reconcile_orphaned_active(
+        &self,
+        candidates: &OrphanCandidates,
+        live: &std::collections::BTreeSet<Key>,
+    ) -> usize {
+        // Each shard reconciles only the candidates it captured itself, so a
+        // shard never runs UPDATEs for keys another shard owns (2·O, not 2·S·O).
         self.shards
             .iter()
-            .map(|s| s.reconcile_orphaned_active(live))
+            .zip(candidates.per_shard.iter())
+            .map(|(s, keys)| s.reconcile_orphaned_active(keys, live))
             .sum()
+    }
+
+    /// Every shard's `Active` row keys, grouped by owning shard — the retire
+    /// candidates for [`Self::reconcile_orphaned_active`]; capture BEFORE the
+    /// live set (#3106).
+    pub fn active_instance_candidates(&self) -> OrphanCandidates {
+        OrphanCandidates {
+            per_shard: self
+                .shards
+                .iter()
+                .map(|s| s.active_instance_candidates())
+                .collect(),
+        }
     }
 
     /// Sum of every shard's `exported_position`. Monotonic across all shards, so
@@ -972,6 +1209,26 @@ impl ReadModel {
             }
         }
         v
+    }
+}
+
+/// Orphan-retire candidates captured by [`ReadModel::active_instance_candidates`],
+/// kept grouped by the shard that owns them (index-aligned with the shards) so
+/// reconciliation dispatches each key only to its own shard.
+#[derive(Debug, Clone, Default)]
+pub struct OrphanCandidates {
+    per_shard: Vec<Vec<Key>>,
+}
+
+impl OrphanCandidates {
+    /// Total captured candidates across all shards.
+    pub fn len(&self) -> usize {
+        self.per_shard.iter().map(Vec::len).sum()
+    }
+
+    /// Whether no candidate was captured.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 }
 
@@ -1077,6 +1334,34 @@ mod tests {
         assert!(model.take_boot_redelivery(0).is_empty());
         assert_eq!(model.take_boot_redelivery(1), vec![ev(1), ev(2)]);
         assert!(model.take_boot_redelivery(1).is_empty());
+    }
+
+    /// #3364 review: orphan candidates stay grouped by owning shard, so each
+    /// shard reconciles only its own keys (2·O UPDATEs, not 2·S·O).
+    #[test]
+    fn orphan_candidates_are_dispatched_only_to_their_owning_shard() {
+        let created = |k| Event::ProcessInstanceCreated {
+            instance_key: k,
+            process_id: "p".to_string(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let (s0, s1) = (shard(), shard());
+        s0.export(&[&created(10), &created(11)]).unwrap();
+        s1.export(&[&created(20)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, s0), (1, s1)]);
+        let candidates = model.active_instance_candidates();
+        assert_eq!(candidates.per_shard, vec![vec![10, 11], vec![20]]);
+        assert_eq!(candidates.len(), 3);
+        let live = std::collections::BTreeSet::from([11]);
+        assert_eq!(model.reconcile_orphaned_active(&candidates, &live), 2);
+        assert_eq!(model.active_instance_count(), 1);
     }
 
     #[test]
@@ -1445,6 +1730,13 @@ mod tests {
                     .collect();
                 let want: Vec<u64> = all.iter().copied().skip(offset).take(limit).collect();
                 assert_eq!(got, want, "offset {offset} limit {limit}");
+                let got: Vec<u64> = model
+                    .oldest_process_instances(offset, limit)
+                    .iter()
+                    .map(|r| r.key)
+                    .collect();
+                let want: Vec<u64> = all.iter().rev().copied().skip(offset).take(limit).collect();
+                assert_eq!(got, want, "oldest: offset {offset} limit {limit}");
             }
         }
     }

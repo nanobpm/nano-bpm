@@ -17,7 +17,7 @@
 use std::ops::ControlFlow;
 
 use nano_server_storage::history_cold::{
-    self, ArchivedAt, ColdBudget, ColdSource, Coverage, Truncation,
+    self, ArchivedAt, ColdArchive, ColdBudget, ColdSource, Coverage, Truncation,
 };
 use nano_server_storage::readstore::ProcessInstanceRow;
 use serde::Serialize;
@@ -81,6 +81,11 @@ pub(crate) struct ArchiveCompletenessDto {
     partitions: Vec<ArchivePartitionDto>,
     unavailable: Vec<ArchiveUnavailableDto>,
     corrupt_records: u64,
+    /// When the archive only starts recording at a known point (an exporter
+    /// archive dir created after history was already being written), the
+    /// start of that coverage; anything archived earlier is missing, so the
+    /// notice is never `complete` while this is set.
+    coverage_starts_at: Option<String>,
 }
 
 impl ArchiveCompletenessDto {
@@ -95,14 +100,20 @@ impl ArchiveCompletenessDto {
             partitions: Vec::new(),
             unavailable: Vec::new(),
             corrupt_records: 0,
+            coverage_starts_at: None,
         }
     }
 
     fn from_coverage(c: &Coverage) -> Self {
         Self {
-            complete: c.complete(),
-            available: true,
-            reason: None,
+            // Same rule as the point lookup: a coverage start means earlier
+            // history may be absent, so the result is not definitive.
+            complete: c.definitive_miss(),
+            coverage_starts_at: c.coverage_starts_at_ms.map(ms_to_rfc3339),
+            // An archive that could not be opened or listed at all is not
+            // available (a partially readable one is, with gaps listed).
+            available: c.archive_unreadable.is_none(),
+            reason: c.archive_unreadable.clone(),
             truncated: c.truncated.is_some(),
             truncated_by: c.truncated.map(|t| t.as_str().to_string()),
             partitions: c
@@ -133,8 +144,31 @@ impl ArchiveCompletenessDto {
 /// the blocking cold read (which stops itself at the budget's deadline).
 const COLD_READ_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 
-/// Cold reads allowed in flight on this node at once.
-const MAX_COLD_READS: usize = 4;
+/// Cold reads allowed in flight on this node at once, unless
+/// `NANOBPMN_HISTORY_COLD_READS_MAX` overrides it.
+pub const DEFAULT_MAX_COLD_READS: usize = 4;
+
+/// Upper bound for `NANOBPMN_HISTORY_COLD_READS_MAX`: well under Tokio's
+/// default blocking-pool size (512), so admitted archive reads can never
+/// saturate the pool that the rest of the server shares.
+pub const MAX_COLD_READS_CEILING: usize = 64;
+
+/// Parses `NANOBPMN_HISTORY_COLD_READS_MAX`. Unset, blank, unparsable or `0`
+/// falls back to [`DEFAULT_MAX_COLD_READS`]; larger values are clamped to
+/// [`MAX_COLD_READS_CEILING`]. Pure.
+pub fn parse_max_cold_reads(v: Option<&str>) -> usize {
+    match v.map(str::trim).and_then(|s| s.parse::<usize>().ok()) {
+        Some(0) | None => DEFAULT_MAX_COLD_READS,
+        Some(n) => n.min(MAX_COLD_READS_CEILING),
+    }
+}
+
+/// Sets the node-wide cold-read admission limit (called once at startup
+/// from `NANOBPMN_HISTORY_COLD_READS_MAX`). Reads already admitted keep
+/// their slots; the new limit applies to the next admission.
+pub fn set_max_cold_reads(max: usize) {
+    COLD_READS.set_max(max);
+}
 
 /// Admission for cold reads. A slot is held by the blocking task itself and
 /// released only when that task actually returns — not when the request gives
@@ -143,22 +177,32 @@ const MAX_COLD_READS: usize = 4;
 /// pool.
 pub(crate) struct ColdAdmission {
     in_flight: std::sync::atomic::AtomicUsize,
-    max: usize,
+    max: std::sync::atomic::AtomicUsize,
 }
 
 impl ColdAdmission {
     pub(crate) const fn new(max: usize) -> Self {
         Self {
             in_flight: std::sync::atomic::AtomicUsize::new(0),
-            max,
+            max: std::sync::atomic::AtomicUsize::new(max),
         }
+    }
+
+    fn set_max(&self, max: usize) {
+        self.max.store(max, std::sync::atomic::Ordering::Release);
+    }
+
+    #[cfg(test)]
+    fn in_flight(&self) -> usize {
+        self.in_flight.load(std::sync::atomic::Ordering::Acquire)
     }
 
     fn try_acquire(&'static self) -> Option<ColdSlot> {
         use std::sync::atomic::Ordering;
+        let max = self.max.load(Ordering::Acquire);
         let mut n = self.in_flight.load(Ordering::Acquire);
         loop {
-            if n >= self.max {
+            if n >= max {
                 return None;
             }
             match self.in_flight.compare_exchange_weak(
@@ -185,7 +229,7 @@ impl Drop for ColdSlot {
     }
 }
 
-static COLD_READS: ColdAdmission = ColdAdmission::new(MAX_COLD_READS);
+static COLD_READS: ColdAdmission = ColdAdmission::new(DEFAULT_MAX_COLD_READS);
 
 /// The notice served for `include=archive` while cold reads are switched off.
 pub(crate) const COLD_READS_DISABLED: &str = "archive reads are disabled (experimental: deletion \
@@ -194,7 +238,7 @@ pub(crate) const COLD_READS_DISABLED: &str = "archive reads are disabled (experi
 /// Why a cold read produced no result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum ColdFailure {
-    /// [`MAX_COLD_READS`] reads are still running; this one was not started.
+    /// The admission limit's worth of reads are still running; this one was not started.
     Busy,
     /// The outer timeout fired (or the task failed).
     TimedOut,
@@ -252,37 +296,80 @@ pub(crate) async fn archived_instance_detail(
     server: &dyn ConsoleServer,
     key: u64,
 ) -> Result<Option<InstanceDetailDto>, ArchiveLookupIncomplete> {
-    let Some(dir) = lookup_dir(server.history_cold())? else {
+    let Some(archive) = lookup_archive(server.history_cold())? else {
         return Ok(None);
     };
-    // The archive is append-only: explicitly deleted history (#1948) stays in
-    // its segments, so the read model's deletion tombstone decides (#1783).
-    if instance_history_deleted(server.store(), key).map_err(|e| {
-        ArchiveLookupIncomplete(format!(
-            "deletion tombstone lookup for instance {key} failed: {e}"
-        ))
-    })? {
+    // A tombstoned key is authoritatively deleted (404) whatever the archive
+    // holds, so decide it before a cold read that may be unavailable (503).
+    // An unowned partition (`None`) is decided after the read (#2717).
+    if server
+        .store()
+        .try_is_instance_history_deleted(key)
+        .map_err(|e| {
+            ArchiveLookupIncomplete(format!(
+                "deletion tombstone lookup for instance {key} failed: {e}"
+            ))
+        })?
+        == Some(true)
+    {
         return Ok(None);
     }
+    let store = server.store().clone();
+    // Decoding the archived child rows (per-row binding) runs on the admitted
+    // blocking task under the read's deadline too, not on the async worker
+    // after it (#2734).
     let (found, coverage) = run_cold(ColdBudget::default(), move |b| {
-        history_cold::find_instance(&dir, key, b)
+        let (found, coverage) =
+            history_cold::find_instance_in(&archive, &|p| store.owns_partition(p), key, b);
+        (
+            found.map(|(rec, at)| (decode_archived(key, &rec, &at), at)),
+            coverage,
+        )
     })
     .await
     .unwrap_or_else(|f| (None, f.coverage()));
     if !coverage.complete() {
         tracing::warn!(key, ?coverage, "archive lookup incomplete");
     }
-    let Some((rec, at)) = lookup_verdict(found, &coverage)? else {
+    let Some((decoded, at)) = lookup_verdict(found, &coverage)? else {
         return Ok(None);
     };
+    // The archive is append-only: explicitly deleted history (#1948) stays in
+    // its segments, so the read model's deletion tombstone decides (#1783).
+    if instance_history_deleted(server.store(), key, at.archived_at_ms)
+        .map_err(ArchiveLookupIncomplete)?
+    {
+        return Ok(None);
+    }
+    let (row, variables, incidents) = decoded?;
+    let mut instance = InstanceDto::from(&row);
+    instance.archived = Some(ArchiveLocationDto::from(&at));
+    Ok(Some(InstanceDetailDto {
+        instance,
+        variables,
+        // An archived instance is terminal: no live jobs or token positions.
+        jobs: Vec::new(),
+        incidents,
+        active_elements: Vec::new(),
+        called_instances: Vec::new(),
+    }))
+}
+
+/// An archived record decoded for the detail view: its instance row,
+/// variables and incidents. Runs inside the admitted cold read.
+type DecodedArchived = (ProcessInstanceRow, Vec<VariableDto>, Vec<IncidentDto>);
+
+fn decode_archived(
+    key: u64,
+    rec: &nanobpmn_read_model::ArchivedInstance,
+    at: &ArchivedAt,
+) -> Result<DecodedArchived, ArchiveLookupIncomplete> {
     let Some(row) = rec.process_instance_row() else {
         return Err(ArchiveLookupIncomplete(format!(
             "archived record for instance {key} in {} has no readable process instance row",
             at.segment
         )));
     };
-    let mut instance = InstanceDto::from(&row);
-    instance.archived = Some(ArchiveLocationDto::from(&at));
     let undecodable = |e: nanobpmn_read_model::UndecodableRows| {
         ArchiveLookupIncomplete(format!(
             "archived record for instance {key} in {} has {} unreadable {} row(s)",
@@ -305,38 +392,58 @@ pub(crate) async fn archived_instance_detail(
         .into_iter()
         .map(|i| IncidentDto::from(&i))
         .collect();
-    Ok(Some(InstanceDetailDto {
-        instance,
-        variables,
-        // An archived instance is terminal: no live jobs or token positions.
-        jobs: Vec::new(),
-        incidents,
-        active_elements: Vec::new(),
-        called_instances: Vec::new(),
-    }))
+    Ok((row, variables, incidents))
 }
 
-/// Whether `key`'s history was explicitly deleted (#1783). Every cold read
-/// path goes through this one check, so deleted history cannot reappear from
-/// the append-only archive on any of them.
+/// Whether the archived record of `key`, appended at `archived_at_ms`, is
+/// explicitly deleted history (#1783). Every cold read path goes through this
+/// one check, so deleted history cannot reappear from the append-only archive
+/// on any of them. `Err` when it cannot be decided: the tombstone lookup
+/// failed, or the record predates the store's deletion coverage (archived
+/// before a v31->v32 upgrade, whose earlier deletions left no tombstone,
+/// #2715) — callers report such a record as unavailable, never serve it.
 fn instance_history_deleted(
     store: &nano_server_storage::readstore::ReadModel,
     key: u64,
+    archived_at_ms: u64,
 ) -> Result<bool, String> {
-    store
-        .try_is_instance_history_deleted(key)
-        .map_err(|e| e.to_string())
+    match store.try_is_instance_history_deleted(key) {
+        Ok(Some(true)) => return Ok(true),
+        Ok(Some(false)) => {}
+        // Another node owns the key's partition: its tombstone is not here,
+        // so "not deleted" cannot be claimed (#2717).
+        Ok(None) => {
+            return Err(format!(
+                "instance {key}'s partition is not owned by this node; its deletion state is unknown"
+            ));
+        }
+        Err(e) => {
+            return Err(format!(
+                "deletion tombstone lookup for instance {key} failed: {e}"
+            ));
+        }
+    }
+    let covered = store
+        .try_instance_history_deletion_covers(key, archived_at_ms)
+        .map_err(|e| format!("deletion coverage lookup for instance {key} failed: {e}"))?;
+    if !covered {
+        return Err(format!(
+            "instance {key} was archived before this read model recorded deletions \
+             (a v31->v32 upgrade); whether its history was deleted cannot be verified"
+        ));
+    }
+    Ok(false)
 }
 
 /// Where a get-by-key fallback reads: `Ok(None)` when no archive is
 /// configured (a definitive 404); `Err` when an archive exists but this node
 /// cannot read it — a hot miss then says nothing about the archive. Pure.
-fn lookup_dir(source: ColdSource) -> Result<Option<std::path::PathBuf>, ArchiveLookupIncomplete> {
+fn lookup_archive(source: ColdSource) -> Result<Option<ColdArchive>, ArchiveLookupIncomplete> {
     match source {
         // Disabled: hot-only, exactly as with no archive (#1783).
         ColdSource::Off | ColdSource::Disabled => Ok(None),
         ColdSource::Unreadable(reason) => Err(ArchiveLookupIncomplete(reason)),
-        ColdSource::Dir(dir) => Ok(Some(dir)),
+        readable @ (ColdSource::Dir(_) | ColdSource::Exporter(_)) => Ok(readable.archive()),
     }
 }
 
@@ -347,10 +454,17 @@ fn lookup_verdict<T>(
     found: Option<T>,
     coverage: &Coverage,
 ) -> Result<Option<T>, ArchiveLookupIncomplete> {
-    if coverage.complete() {
-        Ok(found)
-    } else {
-        Err(ArchiveLookupIncomplete(incomplete_reason(coverage)))
+    if !coverage.complete() {
+        return Err(ArchiveLookupIncomplete(incomplete_reason(coverage)));
+    }
+    match (found, coverage.coverage_starts_at_ms) {
+        // The archive covers only records from `from` on (#2678): a miss
+        // may be an instance archived earlier, held only downstream.
+        (None, Some(from)) if !coverage.definitive_miss() => Err(ArchiveLookupIncomplete(format!(
+            "the readable history archive covers only records archived from {from} (unix ms); \
+             the instance may have been archived before that, outside it"
+        ))),
+        (found, _) => Ok(found),
     }
 }
 
@@ -464,15 +578,23 @@ fn merge_page(
     cold.sort_by_key(|(r, _)| std::cmp::Reverse(r.key));
     let end = offset.saturating_add(limit);
     let mut all: Vec<(usize, InstanceDto)> = Vec::new();
+    // Both sides are newest first, so each "newer rows on the other side"
+    // count only grows: one pointer per side keeps the merge linear (#2734).
+    let mut newer_cold = 0usize;
     for (w, r) in hot.iter().enumerate() {
-        let newer_cold = cold.iter().take_while(|(c, _)| c.key > r.key).count();
+        while newer_cold < cold.len() && cold[newer_cold].0.key > r.key {
+            newer_cold += 1;
+        }
         let pos = hot_start.saturating_add(w).saturating_add(newer_cold);
         if pos >= offset && pos < end {
             all.push((pos, InstanceDto::from(r)));
         }
     }
+    let mut newer_hot = 0usize;
     for (j, (r, at)) in cold.iter().enumerate() {
-        let newer_hot = hot.iter().take_while(|h| h.key > r.key).count();
+        while newer_hot < hot.len() && hot[newer_hot].key > r.key {
+            newer_hot += 1;
+        }
         let pos = j.saturating_add(hot_start).saturating_add(newer_hot);
         if pos >= offset && pos < end {
             let mut dto = InstanceDto::from(r);
@@ -533,55 +655,75 @@ pub async fn instances_with_archive(
             ArchiveCompletenessDto::not_available(reason),
             None,
         ),
-        ColdSource::Dir(dir) => {
-            let store = server.store().clone();
-            let gen_dir = dir.clone();
-            let read = run_cold(ColdBudget::default(), move |b| {
-                // Taken before the scan: compared after the hot fetch below.
-                let generation = history_cold::archive_generation(&dir);
-                let mut rows = Vec::new();
-                let mut deferred = Vec::new();
-                let mut undecodable = 0u64;
-                let mut coverage = history_cold::scan(&dir, b, |rec, at| {
-                    match rec.process_instance_row() {
-                        Some(row) => match instance_history_deleted(&store, row.key) {
-                            // Deleted history (#1948) is not archive history.
-                            Ok(true) => {}
-                            // Unknown: never show it; count it as unreadable so
-                            // the notice reports the page as incomplete.
-                            Err(_) => undecodable += 1,
-                            Ok(false) => {
-                                if cold_row_matches(&row, state.as_deref(), has_incident)
-                                    && definition(&row)
-                                {
-                                    // Hot wins: the two overlap until pruning commits.
-                                    // A hot-held row is deferred, not dropped: pruning
-                                    // can delete it before the hot fetch below.
-                                    if store.process_instance(row.key).is_none() {
-                                        rows.push((row, at));
-                                    } else {
-                                        deferred.push((row, at));
+        readable @ (ColdSource::Dir(_) | ColdSource::Exporter(_)) => match readable.archive() {
+            None => (
+                Vec::new(),
+                Vec::new(),
+                ArchiveCompletenessDto::not_available("no readable history archive".to_string()),
+                None,
+            ),
+            Some(dir) => {
+                let store = server.store().clone();
+                let gen_dir = dir.clone();
+                let read = run_cold(ColdBudget::default(), move |b| {
+                    let mut rows = Vec::new();
+                    let mut deferred = Vec::new();
+                    let mut undecodable = 0u64;
+                    let owned = |p| store.owns_partition(p);
+                    // The generation is taken before the scan, under the scan's
+                    // own deadline (one listing for an exporter): compared after
+                    // the hot fetch below.
+                    let (mut coverage, generation) =
+                        history_cold::scan_in_with_generation(&dir, &owned, b, |rec, at| {
+                            match rec.process_instance_row() {
+                                Some(row) => {
+                                    match instance_history_deleted(
+                                        &store,
+                                        row.key,
+                                        at.archived_at_ms,
+                                    ) {
+                                        // Deleted history (#1948) is not archive history.
+                                        Ok(true) => {}
+                                        // Unknown: never show it; count it as unreadable so
+                                        // the notice reports the page as incomplete.
+                                        Err(_) => undecodable += 1,
+                                        Ok(false) => {
+                                            if cold_row_matches(
+                                                &row,
+                                                state.as_deref(),
+                                                has_incident,
+                                            ) && definition(&row)
+                                            {
+                                                // Hot wins: the two overlap until pruning commits.
+                                                // A hot-held row is deferred, not dropped: pruning
+                                                // can delete it before the hot fetch below.
+                                                if store.process_instance(row.key).is_none() {
+                                                    rows.push((row, at));
+                                                } else {
+                                                    deferred.push((row, at));
+                                                }
+                                            }
+                                        }
                                     }
                                 }
+                                None => undecodable += 1,
                             }
-                        },
-                        None => undecodable += 1,
-                    }
-                    ControlFlow::Continue(())
-                });
-                coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
-                (rows, deferred, coverage, generation)
-            })
-            .await;
-            let (rows, deferred, coverage, generation) =
-                read.unwrap_or_else(|f| (Vec::new(), Vec::new(), f.coverage(), None));
-            (
-                rows,
-                deferred,
-                ArchiveCompletenessDto::from_coverage(&coverage),
-                Some((gen_dir, generation)),
-            )
-        }
+                            ControlFlow::Continue(())
+                        });
+                    coverage.corrupt_records = coverage.corrupt_records.saturating_add(undecodable);
+                    (rows, deferred, coverage, generation)
+                })
+                .await;
+                let (rows, deferred, coverage, generation) =
+                    read.unwrap_or_else(|f| (Vec::new(), Vec::new(), f.coverage(), None));
+                (
+                    rows,
+                    deferred,
+                    ArchiveCompletenessDto::from_coverage(&coverage),
+                    Some((gen_dir, generation)),
+                )
+            }
+        },
     };
     let (mut cold, deferred, notice, handoff) = cold;
     // The window is sized for every cold row that may join the page (deferred
@@ -601,7 +743,9 @@ pub async fn instances_with_archive(
     );
     // A deferred row's history may have been deleted after the scan: it then
     // left the hot store, but must not rejoin from the archive (#1783).
-    let (kept, unknown) = filter_deleted(back, |k| instance_history_deleted(store, k));
+    let (kept, unknown) = filter_deleted(back, |k, at| {
+        instance_history_deleted(store, k, at.archived_at_ms)
+    });
     cold.extend(kept);
     let mut notice = notice;
     if unknown > 0 {
@@ -626,8 +770,8 @@ pub async fn instances_with_archive(
     if let Some((dir, before)) = handoff {
         // Same admitted, timed path as the scan: a wedged mount must not hang
         // the request. A failed snapshot reads as a move (incomplete).
-        let after = run_cold(ColdBudget::default(), move |_| {
-            history_cold::archive_generation(&dir)
+        let after = run_cold(ColdBudget::default(), move |b| {
+            history_cold::archive_generation_in(&dir, b.timeout)
         })
         .await
         .ok()
@@ -664,12 +808,12 @@ pub async fn instances_with_archive(
 /// rather than silently under-report (#1783).
 fn filter_deleted<T, E>(
     rows: Vec<(ProcessInstanceRow, T)>,
-    mut deleted: impl FnMut(u64) -> Result<bool, E>,
+    mut deleted: impl FnMut(u64, &T) -> Result<bool, E>,
 ) -> (Vec<(ProcessInstanceRow, T)>, u64) {
     let mut kept = Vec::with_capacity(rows.len());
     let mut unknown = 0u64;
     for (row, at) in rows {
-        match deleted(row.key) {
+        match deleted(row.key, &at) {
             Ok(false) => kept.push((row, at)),
             Ok(true) => {}
             Err(_) => unknown = unknown.saturating_add(1),
@@ -745,10 +889,19 @@ mod tests {
 
     #[test]
     fn an_unreadable_archive_makes_a_hot_miss_inconclusive_not_404() {
-        assert_eq!(lookup_dir(ColdSource::Off), Ok(None));
+        assert_eq!(lookup_archive(ColdSource::Off), Ok(None));
         assert_eq!(
-            lookup_dir(ColdSource::Unreadable("held by exporter".into())),
+            lookup_archive(ColdSource::Unreadable("held by exporter".into())),
             Err(ArchiveLookupIncomplete("held by exporter".into()))
+        );
+        // An exporter-held archive is read, not reported unreadable (#2678).
+        let source = history_cold::ExporterSource {
+            endpoint: "http://exporter:9700/archive".into(),
+            secret: None,
+        };
+        assert_eq!(
+            lookup_archive(ColdSource::Exporter(source.clone())),
+            Ok(Some(ColdArchive::Exporter(source)))
         );
     }
 
@@ -772,6 +925,21 @@ mod tests {
             assert!(lookup_verdict(Some(1), c).is_err());
             assert!(lookup_verdict::<u8>(None, c).is_err());
         }
+    }
+
+    /// #2678: an archive whose coverage starts late (an exporter archive dir
+    /// enabled after history already reached Elasticsearch) still serves a
+    /// hit, but a miss is unavailable (503), never a definitive 404.
+    #[test]
+    fn a_miss_before_the_archive_coverage_start_is_inconclusive() {
+        let late = Coverage {
+            coverage_starts_at_ms: Some(1_700_000_000_000),
+            ..Coverage::default()
+        };
+        assert!(!late.definitive_miss());
+        assert_eq!(lookup_verdict(Some(1), &late), Ok(Some(1)));
+        let miss = lookup_verdict::<u8>(None, &late).unwrap_err();
+        assert!(miss.0.contains("1700000000000"), "{}", miss.0);
     }
 
     #[test]
@@ -848,6 +1016,8 @@ mod tests {
             }],
             truncated: Some(Truncation::Bytes),
             corrupt_records: 0,
+            archive_unreadable: None,
+            coverage_starts_at_ms: None,
         };
         let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&c)).unwrap();
         assert_eq!(json["complete"], false);
@@ -858,10 +1028,35 @@ mod tests {
         assert_eq!(json["partitions"][0]["from"], "2023-11-14T22:13:20+00:00");
         assert_eq!(json["unavailable"][0]["reason"], "gone");
 
+        // An archive that could not be listed at all (e.g. an exporter
+        // answering 501/401, or unreachable) is not available.
+        let unlisted = Coverage {
+            archive_unreadable: Some("archive listing unavailable: 501".into()),
+            ..Coverage::default()
+        };
+        let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&unlisted)).unwrap();
+        assert_eq!(json["available"], false);
+        assert_eq!(json["reason"], "archive listing unavailable: 501");
+
         let off = serde_json::to_value(ArchiveCompletenessDto::not_available("x".into())).unwrap();
         assert_eq!(off["available"], false);
         assert_eq!(off["complete"], false);
         assert!(off["truncatedBy"].is_null());
+
+        // A late-created archive (coverage starts at a marker) is not
+        // complete even when every segment read cleanly.
+        let late = Coverage {
+            coverage_starts_at_ms: Some(1_700_000_000_000),
+            ..Coverage::default()
+        };
+        let json = serde_json::to_value(ArchiveCompletenessDto::from_coverage(&late)).unwrap();
+        assert_eq!(json["complete"], false);
+        assert_eq!(json["coverageStartsAt"], "2023-11-14T22:13:20+00:00");
+        let clean =
+            serde_json::to_value(ArchiveCompletenessDto::from_coverage(&Coverage::default()))
+                .unwrap();
+        assert_eq!(clean["complete"], true);
+        assert!(clean["coverageStartsAt"].is_null());
     }
 
     #[test]
@@ -918,7 +1113,7 @@ mod tests {
         let started = std::time::Instant::now();
         let scan_dir = dir.clone();
         let cov = run_cold_in(&ADMISSION, budget, move |b| {
-            nano_server_storage::history_cold::scan(&scan_dir, b, |_, _| {
+            nano_server_storage::history_cold::scan(&scan_dir, &|_| true, b, |_, _| {
                 std::ops::ControlFlow::Continue(())
             })
         })
@@ -975,6 +1170,212 @@ mod tests {
             }
             assert!(std::time::Instant::now() < deadline, "slot never released");
             tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    }
+
+    #[test]
+    fn the_cold_read_limit_parses_with_a_safe_default_and_ceiling() {
+        for v in [None, Some(""), Some("  "), Some("x"), Some("-1"), Some("0")] {
+            assert_eq!(parse_max_cold_reads(v), DEFAULT_MAX_COLD_READS, "{v:?}");
+        }
+        assert_eq!(parse_max_cold_reads(Some(" 9 ")), 9);
+        assert_eq!(parse_max_cold_reads(Some("1")), 1);
+        assert_eq!(parse_max_cold_reads(Some("100000")), MAX_COLD_READS_CEILING);
+    }
+
+    /// Load test (#2734): many concurrent reads against a small limit. The
+    /// in-flight count never exceeds the limit, the overflow is refused as
+    /// `Busy` (surfaced as the `busy` truncation), and every slot is
+    /// released once the reads return.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn concurrent_cold_reads_are_capped_and_overflow_is_busy() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static ADMISSION: ColdAdmission = ColdAdmission::new(64);
+        const LIMIT: usize = 3;
+        ADMISSION.set_max(LIMIT);
+        static PEAK: AtomicUsize = AtomicUsize::new(0);
+        // Per-task release channels (#3159), not a shared barrier: if an
+        // assertion below panics before the release, unwinding drops
+        // `releases`, every blocked read's `recv` returns `Err`, and the
+        // blocking tasks exit — so runtime shutdown cannot hang.
+        let mut releases = Vec::new();
+        let mut tasks = Vec::new();
+        for _ in 0..LIMIT {
+            let (release, gate) = std::sync::mpsc::channel::<()>();
+            releases.push(release);
+            tasks.push(tokio::spawn(run_cold_in(
+                &ADMISSION,
+                ColdBudget::default(),
+                move |_| {
+                    PEAK.fetch_max(ADMISSION.in_flight(), Ordering::AcqRel);
+                    let _ = gate.recv();
+                },
+            )));
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ADMISSION.in_flight() < LIMIT {
+            assert!(std::time::Instant::now() < deadline, "reads never admitted");
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+        // Every further read under contention is refused, not queued.
+        let overflow: Vec<_> = (0..32)
+            .map(|_| tokio::spawn(run_cold_in(&ADMISSION, ColdBudget::default(), |_| ())))
+            .collect();
+        for t in overflow {
+            let err = t.await.unwrap().unwrap_err();
+            assert_eq!(err, ColdFailure::Busy);
+            let notice = ArchiveCompletenessDto::from_coverage(&err.coverage());
+            assert!(!notice.complete);
+            assert_eq!(
+                err.coverage().truncated.map(|t| t.as_str()),
+                Some(Truncation::Busy.as_str())
+            );
+        }
+        drop(releases);
+        for t in tasks {
+            assert!(t.await.unwrap().is_ok());
+        }
+        assert!(PEAK.load(Ordering::Acquire) <= LIMIT);
+        assert_eq!(ADMISSION.in_flight(), 0);
+        assert!(
+            run_cold_in(&ADMISSION, ColdBudget::default(), |_| ())
+                .await
+                .is_ok()
+        );
+    }
+
+    /// #2734: a read that outlives the request's outer timeout returns
+    /// `TimedOut`, and its slot comes back as soon as the read returns.
+    #[tokio::test]
+    async fn a_slot_is_released_after_an_outer_timeout_once_the_read_returns() {
+        static ADMISSION: ColdAdmission = ColdAdmission::new(1);
+        let budget = ColdBudget {
+            timeout: std::time::Duration::ZERO,
+            ..ColdBudget::default()
+        };
+        // Held on a channel until the timeout is observed, so the outcome
+        // does not depend on scheduling.
+        let (release, held) = std::sync::mpsc::channel::<()>();
+        let res = run_cold_in(&ADMISSION, budget, move |_| {
+            let _ = held.recv();
+        })
+        .await;
+        assert_eq!(res.unwrap_err(), ColdFailure::TimedOut);
+        assert_eq!(ADMISSION.in_flight(), 1, "slot held while the read runs");
+        drop(release);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while ADMISSION.in_flight() != 0 {
+            assert!(std::time::Instant::now() < deadline, "slot never released");
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert!(run_cold_in(&ADMISSION, budget, |_| ()).await.is_ok());
+    }
+
+    /// Where an instance is when a `include=archive` page is served (#2734).
+    #[derive(Clone, Copy, Debug)]
+    enum Where {
+        /// Hot only, never archived.
+        Hot,
+        /// Archived but not yet pruned: a duplicate key on both sides.
+        Both,
+        /// Archived and pruned before the cold scan.
+        Cold,
+        /// Archived; pruned between the scan and the hot fetch.
+        PrunedBeforeFetch,
+        /// Archived; pruned after the hot fetch, before the rejoin check.
+        PrunedAfterFetch,
+    }
+
+    /// Runs the pure half of [`instances_with_archive`] for one placement.
+    fn simulate(
+        placement: &[(u64, Where)],
+        offset: usize,
+        limit: usize,
+    ) -> (Vec<u64>, usize, usize) {
+        let cold: Vec<(ProcessInstanceRow, ArchivedAt)> = placement
+            .iter()
+            .filter(|(_, w)| matches!(w, Where::Cold))
+            .map(|&(k, _)| (row(k, ProcessInstanceState::Completed, false), at(0)))
+            .collect();
+        let deferred: Vec<(ProcessInstanceRow, ArchivedAt)> = placement
+            .iter()
+            .filter(|(_, w)| {
+                matches!(
+                    w,
+                    Where::Both | Where::PrunedBeforeFetch | Where::PrunedAfterFetch
+                )
+            })
+            .map(|&(k, _)| (row(k, ProcessInstanceState::Completed, false), at(0)))
+            .collect();
+        let mut hot_at_fetch: Vec<u64> = placement
+            .iter()
+            .filter(|(_, w)| matches!(w, Where::Hot | Where::Both | Where::PrunedAfterFetch))
+            .map(|&(k, _)| k)
+            .collect();
+        hot_at_fetch.sort_unstable_by(|a, b| b.cmp(a));
+        let hot_after: Vec<u64> = placement
+            .iter()
+            .filter(|(_, w)| matches!(w, Where::Hot | Where::Both))
+            .map(|&(k, _)| k)
+            .collect();
+        let (start, len) = hot_window(offset, limit, cold.len() + deferred.len());
+        let window: Vec<u64> = hot_at_fetch.iter().copied().skip(start).take(len).collect();
+        let (back, ambiguous) =
+            rejoin_pruned(deferred, |k| hot_after.contains(&k), &window, start, len);
+        let mut cold = cold;
+        cold.extend(back);
+        cold.retain(|(r, _)| !window.contains(&r.key));
+        let hot: Vec<ProcessInstanceRow> = window
+            .iter()
+            .map(|&k| row(k, ProcessInstanceState::Active, false))
+            .collect();
+        let (items, total) = merge_page(offset, limit, start, hot, hot_at_fetch.len(), cold);
+        let keys = items.into_iter().map(|d| d.key.parse().unwrap()).collect();
+        (keys, total, ambiguous)
+    }
+
+    /// Exhaustive over every placement of up to 5 instances across the hot
+    /// store, the archive, both (duplicates) and both prune races, and every
+    /// page: pages are newest first with no duplicates, and whenever the
+    /// read reports nothing ambiguous the page and total are exactly the
+    /// truth (no gaps, no double counts) and consecutive pages tile it.
+    #[test]
+    fn hot_cold_paging_is_exact_across_prunes_and_duplicates_exhaustively() {
+        const WHERE: [Where; 5] = [
+            Where::Hot,
+            Where::Both,
+            Where::Cold,
+            Where::PrunedBeforeFetch,
+            Where::PrunedAfterFetch,
+        ];
+        for n in 0..=5u32 {
+            for code in 0..WHERE.len().pow(n) {
+                let mut c = code;
+                let placement: Vec<(u64, Where)> = (1..=u64::from(n))
+                    .map(|k| {
+                        let w = WHERE[c % WHERE.len()];
+                        c /= WHERE.len();
+                        (k, w)
+                    })
+                    .collect();
+                let truth: Vec<u64> = (1..=u64::from(n)).rev().collect();
+                for limit in 1..=(n as usize + 1) {
+                    for offset in 0..=(n as usize + 1) {
+                        let (got, total, ambiguous) = simulate(&placement, offset, limit);
+                        assert!(
+                            got.windows(2).all(|w| w[0] > w[1]),
+                            "not strictly newest first: {got:?} {placement:?}"
+                        );
+                        assert!(got.len() <= limit);
+                        if ambiguous == 0 {
+                            let want: Vec<u64> =
+                                truth.iter().copied().skip(offset).take(limit).collect();
+                            assert_eq!(got, want, "{placement:?} offset {offset} limit {limit}");
+                            assert_eq!(total, n as usize, "{placement:?} offset {offset}");
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -1035,6 +1436,19 @@ mod tests {
         assert_eq!(hot_window(500, 50, 0), (500, 50));
     }
 
+    /// #2717: a key whose partition another node owns has an unknown
+    /// deletion state here — never "not deleted".
+    #[test]
+    fn an_unowned_partitions_deletion_state_is_unknown_not_live() {
+        let store = nano_server_storage::readstore::ReadModel::in_memory_partitions(&[1]);
+        let owned = nanobpmn_engine_core::compose_key(1, 7);
+        let foreign = nanobpmn_engine_core::compose_key(2, 7);
+        assert_eq!(nanobpmn_engine_core::partition_of(foreign), 2);
+        assert_eq!(instance_history_deleted(&store, owned, u64::MAX), Ok(false));
+        let err = instance_history_deleted(&store, foreign, u64::MAX).unwrap_err();
+        assert!(err.contains("not owned"), "{err}");
+    }
+
     #[test]
     fn filter_deleted_counts_failed_tombstone_lookups() {
         let rows = vec![
@@ -1042,7 +1456,7 @@ mod tests {
             (row(2, ProcessInstanceState::Completed, false), ()),
             (row(3, ProcessInstanceState::Completed, false), ()),
         ];
-        let (kept, unknown) = filter_deleted(rows, |k| match k {
+        let (kept, unknown) = filter_deleted(rows, |k, _| match k {
             1 => Ok(false),
             2 => Ok(true),
             _ => Err("io"),

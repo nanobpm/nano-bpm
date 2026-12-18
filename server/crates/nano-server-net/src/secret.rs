@@ -6,19 +6,10 @@
 
 use std::sync::{Arc, RwLock};
 
-/// Compares a `presented` credential against the `expected` secret.
-///
-/// Both sides are reduced to fixed-size SHA-256 digests, which are compared
-/// with `subtle`'s constant-time equality. The comparison itself is therefore
-/// independent of where the inputs differ and of either length; only the
-/// hashing cost scales (in 64-byte blocks) with the input sizes.
-pub fn secret_eq(presented: &[u8], expected: &[u8]) -> bool {
-    use sha2::{Digest, Sha256};
-    use subtle::ConstantTimeEq;
-    let p = Sha256::digest(presented);
-    let e = Sha256::digest(expected);
-    bool::from(p.as_slice().ct_eq(e.as_slice()))
-}
+/// The canonical comparison lives in the dependency-light, wasm-compatible
+/// `nanobpmn-secret-eq` crate so the in-browser engine's document links
+/// (#3200) share it; re-exported here for every gateway caller.
+pub use nanobpmn_secret_eq::secret_eq;
 
 /// The environment variable holding the single intra-cluster shared secret
 /// (ADR 0039). The shorthand for a one-secret [`ClusterSecretSet`].
@@ -161,59 +152,44 @@ impl ClusterSecretSet {
     }
 }
 
-/// Parses a `[cluster.secret] file`: a strict TOML subset of two keys,
+/// Parses a `[cluster.secret] file`: a TOML document (parsed by the `toml`
+/// crate, so quoting, escapes, comments and duplicate keys follow the TOML
+/// spec) with exactly two keys,
 ///
 /// ```toml
 /// current = "s3cr3t-presented-and-accepted"
 /// next    = "s3cr3t-also-accepted-optional"
 /// ```
 ///
-/// with blank lines and `#` comment lines allowed. Values are double-quoted
-/// basic strings of visible ASCII (0x21..=0x7E) without `"` or `\`, so
-/// every value round-trips through the cluster-secret HTTP header. `current` is required and
-/// non-empty; each key appears at most once. The error never quotes the file.
+/// Values are strings (basic or literal, escapes allowed) whose decoded value
+/// is visible ASCII (0x21..=0x7E), so every value round-trips through the
+/// cluster-secret HTTP header. `current` is required and non-empty; `next` is
+/// optional and non-empty; any other key or a duplicate key is refused. The
+/// error never quotes the file (TOML parse errors carry a source snippet, so
+/// only the line number is kept).
 pub fn parse_secret_file(bytes: &[u8]) -> Result<ClusterSecretSet, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| "not UTF-8".to_string())?;
+    let table: toml::Table = toml::from_str(text).map_err(|e| match e.span() {
+        Some(span) => {
+            let upto = text.get(..span.start).unwrap_or("");
+            let lineno = upto.matches('\n').count().saturating_add(1);
+            format!("line {lineno}: invalid TOML")
+        }
+        None => "invalid TOML".to_string(),
+    })?;
     let mut current: Option<&str> = None;
     let mut next: Option<&str> = None;
-    for (i, raw) in text.lines().enumerate() {
-        let line = raw.trim();
-        if line.is_empty() || line.starts_with('#') {
-            continue;
-        }
-        let lineno = i.saturating_add(1);
-        let (key, value) = line
-            .split_once('=')
-            .ok_or_else(|| format!("line {lineno}: expected `key = \"value\"`"))?;
-        let value = value.trim();
-        let inner = value
-            .strip_prefix('"')
-            .and_then(|v| v.strip_suffix('"'))
-            .filter(|v| {
-                // Header-safe: visible ASCII only, so the secret round-trips
-                // through the cluster-secret HTTP header (no NUL/control,
-                // space or non-ASCII byte that dialing or `to_str` rejects).
-                v.bytes()
-                    .all(|b| (0x21..=0x7e).contains(&b) && b != b'"' && b != b'\\')
-            })
-            .ok_or_else(|| {
-                format!(
-                    "line {lineno}: value must be a double-quoted string of visible ASCII \
-                     without `\"`, `\\` or spaces"
-                )
-            })?;
-        let slot = match key.trim() {
+    for (key, value) in &table {
+        let slot = match key.as_str() {
             "current" => &mut current,
             "next" => &mut next,
-            _ => {
-                return Err(format!(
-                    "line {lineno}: unknown key (expected current/next)"
-                ));
-            }
+            _ => return Err("unknown key (expected current/next)".to_string()),
         };
-        if slot.replace(inner).is_some() {
-            return Err(format!("line {lineno}: duplicate key"));
-        }
+        let s = value
+            .as_str()
+            .filter(|v| v.bytes().all(|b| (0x21..=0x7e).contains(&b)))
+            .ok_or_else(|| format!("`{key}` must be a string of visible ASCII without spaces"))?;
+        *slot = Some(s);
     }
     let current = current
         .filter(|c| !c.is_empty())
@@ -454,7 +430,11 @@ mod tests {
             b"current = \"a\"\nnext = \"\"\n",
             b"current = \"a\"\ncurrent = \"b\"\n",
             b"current = a-secret-value\n",
-            b"current = \"a\\\"b\"\n",
+            b"current = \"a-secret-value\\t\"\n",
+            b"current = \"a-secret-value\\u0020x\"\n",
+            b"current = 'a-secret-value'\ncurrent = 'b'\n",
+            b"current = 7\n",
+            b"[cluster]\ncurrent = \"a-secret-value\"\n",
             b"previous = \"a-secret-value\"\n",
             b"a-secret-value\n",
             b"\xff\xfe",
@@ -470,22 +450,60 @@ mod tests {
         }
     }
 
-    /// Every file the strict parser accepts is valid TOML with the same
-    /// meaning, so operators can treat it as TOML.
+    /// The file is real TOML: quoting styles, escapes and trailing comments
+    /// decode as the spec says (the old hand-written subset parser refused
+    /// these), and duplicate keys are refused by TOML itself.
     #[test]
-    fn secret_file_format_is_a_toml_subset() {
+    fn secret_file_is_parsed_as_toml() {
         use super::parse_secret_file;
-        for ok in [
-            "current = \"c\"\n",
-            "  current=\"c-1_2\"  \n# x\nnext = \"n\"\n",
-            "next = \"n\"\ncurrent = \"c\"\n",
+        for (ok, cur, nxt) in [
+            ("current = \"c\"\n", "c", None),
+            (
+                "  current=\"c-1_2\"  \n# x\nnext = \"n\"\n",
+                "c-1_2",
+                Some("n"),
+            ),
+            ("next = \"n\"\ncurrent = \"c\"\n", "c", Some("n")),
+            ("current = \"c\" # trailing comment\n", "c", None),
+            ("current = 'lit\\eral'\n", "lit\\eral", None),
+            ("current = \"a\\u0041\\\"q\"\n", "aA\"q", None),
+            ("current = \"\"\"\nmulti\"\"\"\n", "multi", None),
+            ("\"current\" = \"quoted-key\"\n", "quoted-key", None),
         ] {
-            let ours = parse_secret_file(ok.as_bytes()).unwrap();
-            let t: toml::Table = toml::from_str(ok).unwrap();
-            let cur = t["current"].as_str().unwrap();
-            assert_eq!(ours.current(), cur.as_bytes());
-            if let Some(n) = t.get("next") {
-                assert!(ours.accept(n.as_str().unwrap().as_bytes()));
+            let set = parse_secret_file(ok.as_bytes()).unwrap_or_else(|e| panic!("{ok:?}: {e}"));
+            assert_eq!(set.current(), cur.as_bytes(), "{ok:?}");
+            match nxt {
+                Some(n) => assert!(set.accept(n.as_bytes()), "{ok:?}"),
+                None => assert_eq!(set.accepted().len(), 1, "{ok:?}"),
+            }
+        }
+    }
+
+    proptest::proptest! {
+        /// Any header-safe secret pair, serialized by the `toml` crate in
+        /// whatever quoting it picks, parses back to the same set; errors
+        /// never echo arbitrary file content.
+        #[test]
+        fn secret_file_round_trips_and_never_quotes(
+            cur in "[!-~]{1,24}",
+            nxt in proptest::option::of("[!-~]{1,24}"),
+            junk in "[ -~\n]{0,64}",
+        ) {
+            use super::parse_secret_file;
+            let mut t = toml::Table::new();
+            t.insert("current".into(), toml::Value::String(cur.clone()));
+            if let Some(n) = &nxt {
+                t.insert("next".into(), toml::Value::String(n.clone()));
+            }
+            let text = toml::to_string(&t).unwrap();
+            let set = parse_secret_file(text.as_bytes()).unwrap();
+            proptest::prop_assert_eq!(set.current(), cur.as_bytes());
+            if let Some(n) = &nxt {
+                proptest::prop_assert!(set.accept(n.as_bytes()));
+            }
+            let marker = format!("{junk}ZZsecretZZ");
+            if let Err(e) = parse_secret_file(marker.as_bytes()) {
+                proptest::prop_assert!(!e.contains("ZZsecretZZ"), "{}", e);
             }
         }
     }

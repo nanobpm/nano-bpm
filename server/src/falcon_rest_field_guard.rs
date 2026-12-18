@@ -72,21 +72,11 @@ const EXCEPTIONS: &[(&str, &str, &str)] = &[
         "requestTimeout",
         "push model: a subscription is open-ended, there is no long-poll to time out",
     ),
-    ("subscribe", "tenantIds", "#2620"),
-    ("subscribe", "tenantFilter", "#2620"),
     (
         "completeJob",
         "result",
         "the Camunda JobResult union is carried as the typed adhocResult / taskResult fields",
     ),
-    ("createInstance", "businessId", "#2619"),
-    ("createInstance", "operationReference", "#2619"),
-    ("createInstance", "processDefinitionVersion", "#2619"),
-    ("createInstance", "processDefinitionVersionTag", "#2619"),
-    ("createInstance", "runtimeInstructions", "#2619"),
-    ("createInstance", "startInstructions", "#2619"),
-    ("createInstance", "tags", "#2619"),
-    ("createInstance", "tenantId", "#2619"),
 ];
 
 /// Frame tag → its field names, from the schema derived from `ClientFrame`.

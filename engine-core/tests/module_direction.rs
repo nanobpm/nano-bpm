@@ -6,7 +6,7 @@
 //! `model` from importing `engine`, or `event` from importing `state::apply`
 //! again. The layering is therefore held by a checked-in table plus this test,
 //! exactly like the repo's other structural guards (golden serde-drift,
-//! `console/scripts/merge-gates.test.mjs`, the `processos` spec-parity test):
+//! `scripts/merge-gates.test.mjs`, the `processos` spec-parity test):
 //! the table below is the **single source of truth**, and CI fails on any edge
 //! that does not respect it.
 //!
@@ -82,6 +82,7 @@ const MODULES: &[&str] = &[
     "lease",
     "validate",
     "bpmn",
+    "model_capability",
     "engine",
     "ffi",
     "problem",
@@ -96,7 +97,9 @@ fn module_level(module: &str) -> Option<u32> {
         "state" => 2,
         "event" => 3,
         "command" | "agent" | "lease" => 4,
-        "validate" | "bpmn" => 5,
+        // model_capability classifies definitions carried by events,
+        // commands and retained state (#2750).
+        "validate" | "bpmn" | "model_capability" => 5,
         "engine" | "ffi" | "problem" => 6,
         _ => return None,
     })

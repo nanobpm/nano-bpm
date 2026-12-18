@@ -77,6 +77,7 @@ jobs:
       parityruntime: ${{ steps.filter.outputs.parityruntime }}
       paritycoverage: ${{ steps.filter.outputs.paritycoverage }}
       code: ${{ steps.filter.outputs.code }}
+      consoletls: ${{ steps.filter.outputs.consoletls }}
       site: ${{ steps.filter.outputs.site }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -129,6 +130,10 @@ jobs:
               # `gen:api` preloads this hook, so a hook-only change must rerun
               # the API regeneration + generated-client drift check.
               - 'scripts/ts6-api-hook.mjs'
+              # The CI cache-budget guard and what it checks (#3087).
+              - 'scripts/ci-cache-budget.test.mjs'
+              - 'scripts/cache-usage.mjs'
+              - 'formal/feel-scala/fetch-feel-scala.sh'
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'
               - '.mergify.yml'
@@ -156,6 +161,8 @@ jobs:
               - 'engine-core/**'
               - 'engine-wasm/**'
               - 'read-model/**'
+              - 'server/crates/nano-document-store/**'
+              - 'server/crates/nano-secret-eq/**'
               - 'Makefile'
               - 'scripts/wasm-cc-env.sh'
               - 'scripts/engine-parity.mjs'
@@ -195,6 +202,8 @@ jobs:
               - 'engine-core/**'
               - 'engine-wasm/**'
               - 'read-model/**'
+              - 'server/crates/nano-document-store/**'
+              - 'server/crates/nano-secret-eq/**'
               - 'Makefile'
               - 'scripts/wasm-cc-env.sh'
               - '.github/actions/engine-wasm-pkg/**'
@@ -247,6 +256,8 @@ jobs:
               - 'engine-core/**'
               - 'engine-wasm/**'
               - 'read-model/**'
+              - 'server/crates/nano-document-store/**'
+              - 'server/crates/nano-secret-eq/**'
               - 'Makefile'
               - 'scripts/wasm-cc-env.sh'
               - '.github/actions/engine-wasm-pkg/**'
@@ -272,6 +283,8 @@ jobs:
               - 'engine-core/**'
               - '.github/actions/engine-wasm-pkg/**'
               - 'read-model/**'
+              - 'server/crates/nano-document-store/**'
+              - 'server/crates/nano-secret-eq/**'
               - 'spec/**'
               - 'Makefile'
               - 'scripts/**'
@@ -319,6 +332,15 @@ jobs:
               - '!spec-app/**'
               - '!docs/**/*.md'
               - '!USERGUIDE.md'
+            # The console login TLS e2e suite (#2855): `code` excludes console/**,
+            # so this filter re-adds the suite's own files to its gate (and to
+            # server-build's, which produces the binary it runs).
+            consoletls:
+              - 'console/e2e-tls/**'
+              - 'console/playwright.tls.config.ts'
+              # The suite's Playwright runner is installed from these.
+              - 'console/package.json'
+              - 'console/package-lock.json'
       - name: Guard landing.html removal while still referenced by include_str!
         run: |
           set -euo pipefail
@@ -347,7 +369,7 @@ jobs:
           sparse-checkout: scripts/intermittent-tests.mjs
           sparse-checkout-cone-mode: false
           persist-credentials: false
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Report intermittent-test issues older than 3 days (blocks only if enforced)
@@ -359,6 +381,30 @@ jobs:
           HEAD_REF: ${{ github.event.pull_request.head.ref || github.event.merge_group.head_ref }}
           ENFORCE: ${{ vars.INTERMITTENT_GATE_ENFORCE }}
         run: node scripts/intermittent-tests.mjs gate --repo "$REPO" --pr "$PR" --event "$EVENT" --head-ref "$HEAD_REF" --max-age-days 3 --enforce "$ENFORCE"
+
+  merge-gates:
+    # REQUIRED merge gate (#3307): every job of every pull_request workflow
+    # must be in AGENTS.md's merge-protocol requiredChecks or optionalChecks,
+    # and .mergify.yml must match requiredChecks (scripts/merge-gates.test.mjs).
+    # Deliberately no `needs: changes` / `if:`: a guard behind a path filter
+    # skips on exactly the PR that adds an unclassified job (#3281).
+    name: merge-gates (CI job classification)
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - name: Install guard dependencies (locked)
+        working-directory: scripts
+        run: npm ci
+      - name: Every PR workflow job is required or explicitly optional
+        working-directory: scripts
+        run: node --test merge-gates.test.mjs
 
   fmt:
     name: rustfmt (pinned nightly)
@@ -374,7 +420,7 @@ jobs:
       # Keep this version in lockstep with FMT_TOOLCHAIN in the Makefile. The
       # canonical style uses unstable rustfmt options, so a specific nightly is
       # pinned; bump it deliberately in a single style commit.
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: nightly-2026-06-26
           components: rustfmt
@@ -389,6 +435,12 @@ jobs:
         run: ./scripts/fmt-stub-codegen.sh
       - name: Format check
         run: make fmt-check
+      # The curl-retry guard scans every shell script and workflow under
+      # .github, formal and scripts. It also runs in parity-coverage, but that
+      # job is path-filtered, so a PR adding a curl elsewhere (formal/reflex,
+      # PR 3263) skipped it and broke main. This job runs for any code change.
+      - name: Every curl download retries on all errors (repo-wide guard)
+        run: node --test formal/parity/coverage/pinned-fetch.test.mjs
       # #1716: a checkout path containing a space must not break the Makefile
       # (word-splitting of unquoted path expansions). The guard scans the
       # Makefile for unquoted path-derived shell words; with
@@ -414,12 +466,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-core
       - name: Install mold linker
         uses: ./.github/actions/build-tools
@@ -473,16 +528,24 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-24.04, ubuntu-24.04-arm, macos-15]
+        # macOS runners are the CI bottleneck (#3149): the macos-15 cells run
+        # only on Mergify batch drafts (`mergify/merge-queue/*` pull_request
+        # runs), push to main, merge_group, workflow_dispatch, or a PR labelled
+        # `ci:macos`. Elsewhere the leg is ABSENT from the matrix (never
+        # skipped/cancelled), so the aggregate compares the Linux digests only.
+        os: ${{ fromJSON((github.event_name != 'pull_request' || startsWith(github.head_ref, 'mergify/merge-queue/') || contains(github.event.pull_request.labels.*.name, 'ci:macos')) && '["ubuntu-24.04","ubuntu-24.04-arm","macos-15"]' || '["ubuntu-24.04","ubuntu-24.04-arm"]') }}
         profile: [debug, release]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-core
           key: determinism-${{ matrix.profile }}
       - name: Install mold linker
@@ -521,11 +584,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-core
           key: determinism-debug
       - name: Install mold linker
@@ -556,7 +622,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Release-tagging script (one tag per push, derived tags, workflow drift)
@@ -612,19 +678,39 @@ jobs:
         run: node --test scripts/deploy-guards.test.mjs
       - name: Pages deploy-failure alert opens, updates and closes one issue (#2592)
         run: node --test scripts/pages-deploy-alert.test.mjs
+      - name: Gateway darwin dry run is gated and supersedable (#2974)
+        # scripts/darwin-dry-run-gate.mjs decides when a PR runs the macOS
+        # build; run-unless-superseded.sh stops a superseded one without a
+        # CANCELLED check. Pins both and their workflow wiring.
+        run: node --test scripts/darwin-dry-run-gate.test.mjs
       - name: Operator docs name only env vars the code reads (#2438)
         # README.md, docs/upgrading.md and docs/releases/*.md document
         # settings; a renamed or misspelled variable there is silently ignored
         # by a deployment that follows the docs.
         run: node --test scripts/docs-env-drift.test.mjs
+      - name: Nano response extensions are an explicit, documented allowance (#3212)
+        # Derived from spec-patches/patches.yaml; strict schema validators get
+        # it from scripts/nano-response-extensions.mjs (--apply-to-spec, #3232).
+        run: |
+          npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
+          node --test scripts/nano-response-extensions.test.mjs
+          # #3368: run the consumer's own validator (assert-json-body, pinned)
+          # against the upstream and the derived spec.
+          node --test scripts/assert-json-body-consumer.test.mjs
       - name: make fmt works in a fresh clone and leaves the tree clean (#2222)
         # with-fmt-stubs.sh must provide the codegen stubs, remove only the ones
         # it created (even on failure), and defer to an outer owner.
         run: node --test scripts/with-fmt-stubs.test.mjs
+      - name: with-codegen-stubs.sh keeps the tree clean (#3390)
+        # Stubs, console/dist placeholder and server/Cargo.lock are restored and
+        # the exit status kept; the live cargo check runs in server (clippy).
+        run: node --test scripts/with-codegen-stubs.test.mjs
       - name: Rust toolchain pin (every workflow uses rust-toolchain.toml)
         # Fails if any workflow installs an unpinned/other Rust toolchain
         # (`@stable` let Rust 1.99 break clippy + the armv6 release link).
         run: node --test scripts/rust-toolchain-pin.test.mjs
+      - name: CI cache budget (main-only big caches, dependency keepalive, #3087)
+        run: node --test scripts/ci-cache-budget.test.mjs
       - name: Cargo build-dir layout (no pre-1.100-only globs, #2540)
         run: node --test scripts/cargo-build-dir-layout.test.mjs
       - name: Codegen postprocess fails closed on infallible FromStr
@@ -642,14 +728,23 @@ jobs:
         run: node --test scripts/ci-needs-gate.test.mjs
       - name: Dependabot auto-queue decision (#2483)
         run: node --test scripts/dependabot-auto-queue.test.mjs
+      - name: Closed-PR run cancellation selects only that PR's runs (#3146)
+        run: node --test scripts/cancel-closed-pr-runs.test.mjs
       - name: Intermittent-test watcher parsing, classification and upsert (#2528)
         # Every test failure on any branch is tracked as an `intermittent-test`
         # issue unless the change touches the test or its subject.
-        run: node --test scripts/intermittent-tests.test.mjs
+        # Playwright configs are parsed with the pinned `@typescript/typescript6` API (scripts/package.json, #2888).
+        run: |
+          npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
+          node --test scripts/intermittent-tests.test.mjs
       - name: No workflow is rejected at startup (#2505)
         # pull_request_target is restricted on public repos and ends in a
         # silent startup_failure; the scheduled guard's logic is tested here.
         run: node --test scripts/workflow-startup-guard.test.mjs
+      - name: Every scheduled workflow keeps firing (#3179)
+        # A cron GitHub never fires leaves no failed run; the daily guard's
+        # logic and the no-workflow_run-on-schedule rule are tested here.
+        run: node --test scripts/schedule-liveness.test.mjs
       - name: No uncached GitHub Releases downloads in gates (#1461)
         # binaryen/wasm-bindgen (wasm-pack) and libduckdb must come through the
         # cached composites (.github/actions/wasm-pack-cache, libduckdb), so a
@@ -663,7 +758,10 @@ jobs:
         # Every third-party `uses:` must be a 40-hex SHA (version in a trailing
         # comment) and every workflow must declare top-level `permissions:`.
         # Also: no dispatch/caller input reaches a run: script via ${{ }}.
-        run: node --test scripts/workflow-hardening.test.mjs
+        # Trigger maps are decoded with the pinned `yaml` parser (#3068).
+        run: |
+          npm ci --prefix scripts --no-audit --no-fund
+          node --test scripts/workflow-hardening.test.mjs
       - name: Bootstrap never runs a failed/partial installer download (#2286)
         run: node --test scripts/bootstrap-fetch-installer.test.mjs
       - name: armv6 ARM-RTABI shim wired into every zigbuild (#1322)
@@ -715,7 +813,7 @@ jobs:
         # from a branch once shipped a side-branch server in the plugin.
         # Workflows are decoded with the pinned `yaml` parser (scripts/package.json).
         run: |
-          npm ci --prefix scripts --no-audit --no-fund
+          npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
           node --test scripts/release-ref-gate.test.mjs
       - name: Release artifacts are verifiable, no long-lived publish credentials (#2288)
         # Binary releases carry SHA256SUMS + build-provenance attestations, are
@@ -723,7 +821,7 @@ jobs:
         # (not a PAT) for the plugin repo; npm provenance is never disabled.
         # Workflows are decoded with the pinned `yaml` parser (scripts/package.json, #2462).
         run: |
-          npm ci --prefix scripts --no-audit --no-fund
+          npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
           node --test scripts/release-supply-chain.test.mjs
       - name: Every publish job needs the release security gate; the gate fork stays pinned (#2673)
         # Any job that publishes (scripts/lib-publish-jobs.mjs) must transitively
@@ -734,13 +832,16 @@ jobs:
           node --test scripts/security-gate.test.mjs
           node --test scripts/security-gate-wiring.test.mjs
           node --test scripts/security-gate-upstream.test.mjs
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
           components: clippy
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: |
             engine-core
             engine-wasm
@@ -888,6 +989,9 @@ jobs:
           retention-days: 14
 
   engine-wasm-read-model:
+    # REQUIRED merge gate (#3086): the only run of the read-model search-parity
+    # tests. Every ci.yml job must be in AGENTS.md's merge-protocol
+    # requiredChecks or optionalChecks (scripts/merge-gates.test.mjs).
     name: engine-wasm (read-model wasm32 type-check)
     runs-on: ubuntu-24.04
     needs: changes
@@ -895,12 +999,15 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-wasm
           # Cache-key rider so this job doesn't fight the feature-off wasm caches
           # (same crate, different feature set + a C toolchain build).
@@ -941,7 +1048,7 @@ jobs:
         working-directory: clients/nano-bernd
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Download engine-wasm-ffi artifact
@@ -962,7 +1069,7 @@ jobs:
     # Deliberately NOT '@nanobpm/engine-testkit (build + test)': Mergify parses a
     # leading @scope/name as an app-qualified check from the wrong publisher and
     # never matches the GitHub Actions result (#1138), so a required check must
-    # not start with @ (guarded by console/scripts/merge-gates.test.mjs).
+    # not start with @ (guarded by scripts/merge-gates.test.mjs).
     name: 'engine-testkit (build + test)'
     runs-on: ubuntu-24.04
     needs: [changes]
@@ -972,7 +1079,7 @@ jobs:
         working-directory: clients/engine-testkit
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Install
@@ -1009,14 +1116,22 @@ jobs:
       # exact key would be a permanent exact hit that never heals.
       # dependency:go-offline is not used: it misses plugin dependencies, so
       # `mvn -o` would fail on a cold cache.
+      # The key also carries the runner's Maven version (#3109): the pom pins
+      # every plugin (enforced by requirePluginVersions), but a Maven update
+      # must still be a cache miss that saves, never an exact hit that skips
+      # the save and leaves new artifacts fetched from Central on every run.
+      - name: Maven version for the cache key
+        id: mvnver
+        run: echo "v=$(mvn --version | head -1 | sha256sum | cut -c1-12)" >> "$GITHUB_OUTPUT"
       - name: Restore Maven repository
         id: m2
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository
-          key: m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-ok
+          key: m2-${{ runner.os }}-nano-bernd-${{ steps.mvnver.outputs.v }}-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-ok
           restore-keys: |
-            m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-
+            m2-${{ runner.os }}-nano-bernd-${{ steps.mvnver.outputs.v }}-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-
+            m2-${{ runner.os }}-nano-bernd-${{ steps.mvnver.outputs.v }}-
             m2-${{ runner.os }}-nano-bernd-
       - name: Download engine-wasm-ffi artifact
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
@@ -1026,6 +1141,8 @@ jobs:
       - name: Sync wasm into resources
         run: bash scripts/sync-wasm.sh
       - name: Verify + test
+        # Cold-Central fallback (#3087): the retry/back-off policy lives in
+        # clients/nano-bernd-jvm/.mvn/maven.config (single source of truth).
         run: mvn --batch-mode --no-transfer-progress verify
       - name: Upload JUnit on failure
         # Read by the intermittent-test watcher (#2528); `junit*` by name.
@@ -1047,7 +1164,7 @@ jobs:
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository
-          key: m2-${{ runner.os }}-nano-bernd-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
+          key: m2-${{ runner.os }}-nano-bernd-${{ steps.mvnver.outputs.v }}-${{ hashFiles('clients/nano-bernd-jvm/pom.xml') }}-partial-${{ github.run_id }}-${{ github.run_attempt }}
 
   ai-assert-npm:
     name: '@nanobpm/ai-assert (build + test)'
@@ -1059,7 +1176,7 @@ jobs:
         working-directory: clients/ai-assert
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Install
@@ -1085,7 +1202,7 @@ jobs:
         working-directory: spec-app
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # test:unit runs `node --test` importing the `.ts` source directly, so
           # this job needs a Node with TypeScript type-stripping on by default
@@ -1112,7 +1229,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # website/build.mjs imports the .ts moddle descriptor directly, so it
           # needs a Node with TypeScript type-stripping on by default (>= 23.6).
@@ -1138,8 +1255,8 @@ jobs:
         # The tests above build offline (NANO_CODER_DOCS_OFFLINE=1, fixture
         # docs). This is the same live fetch pages.yml deploys with: CI=true
         # makes a failed fetch of nano-coder's latest release docs/ fatal.
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        # No GITHUB_TOKEN: the fetch uses no REST API (web redirect + codeload),
+        # so it never draws on the installation's shared core quota (#3035).
         run: node website/build.mjs
       - name: Fail if the console landscape/videos artifacts are stale
         # website/build.mjs also renders the shared landscape table into
@@ -1164,8 +1281,6 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/site-build
-        with:
-          github-token: ${{ secrets.GITHUB_TOKEN }}
       - name: Every demo scenario runs to completion (#2689)
         # site-build installed website/demo's deps; this drives each scripted
         # scenario headless on the real wasm engine, so a script that no longer
@@ -1181,7 +1296,7 @@ jobs:
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Typecheck landing snippets against the published @nanobpm packages
@@ -1210,7 +1325,7 @@ jobs:
         working-directory: dap-adapter
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Download engine-wasm/pkg (built from this run's source)
@@ -1247,7 +1362,7 @@ jobs:
       - name: Resolve pinned TLC version
         id: tla
         run: echo "version=$(sed -n 's/^TLA_VERSION="\(.*\)"$/\1/p' formal/tla/check.sh)" >> "$GITHUB_OUTPUT"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/nanobpm-formal
           key: tla2tools-${{ steps.tla.outputs.version }}
@@ -1255,7 +1370,7 @@ jobs:
         # Keep every model's TLC log (with its -coverage statistics) for the
         # action-coverage gate below (#1248).
         run: FORMAL_LOG_DIR="$RUNNER_TEMP/tlc-logs" formal/tla/check.sh
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Corpus generator + bounded-exhaustive enumeration tests
@@ -1272,7 +1387,7 @@ jobs:
           node --test formal/tla/coverage.test.mjs formal/tla/mutate.test.mjs
           node formal/tla/coverage.mjs "$RUNNER_TEMP/tlc-logs" --extra "$RUNNER_TEMP/tlc-exhaustive-logs" | tee "$RUNNER_TEMP/coverage.txt"
           { echo '### TLC action coverage'; echo '```'; cat "$RUNNER_TEMP/coverage.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/nanobpm-parity
           key: zeebe-${{ hashFiles('formal/parity/zeebe-pin.json') }}
@@ -1352,7 +1467,7 @@ jobs:
       # (engine-wasm/pkg is a gitignored build output since #668).
       - name: Build engine-wasm/pkg (harvest scenarios run on its TestEngine)
         uses: ./.github/actions/engine-wasm-pkg
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/nanobpm-harvest
           key: zeebe-harvest-${{ hashFiles('formal/harvest/zeebe-test-pin.json') }}
@@ -1405,7 +1520,9 @@ jobs:
           echo "${ELAN_INIT_SHA256}  $RUNNER_TEMP/elan-init.sh" | sha256sum -c -
           sh "$RUNNER_TEMP/elan-init.sh" -y --default-toolchain none
           echo "$HOME/.elan/bin" >> "$GITHUB_PATH"
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      # lean/aeneas are multi-GB: restore everywhere, save only on main (#3087).
+      - id: lean-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # elan installs the toolchain pinned in formal/lean/lean-toolchain on
           # first `lake` invocation; cache it plus the Lake build outputs. Key on
@@ -1414,10 +1531,10 @@ jobs:
             ~/.elan
             formal/lean/.lake
           key: lean-${{ hashFiles('formal/lean/lean-toolchain', 'formal/lean/lakefile.lean', 'formal/lean/lake-manifest.json') }}
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           # feel-scala jar (formal/feel-scala/fetch-feel-scala.sh): its version is
           # derived from the Zeebe pin, so the pin's hash is the cache key.
@@ -1433,7 +1550,8 @@ jobs:
       # then build the proof that the extracted `join_ready` equals
       # `ZeebeJoinReady` for all graphs. A separate Lake package with its own
       # Lean/Mathlib pin (the Aeneas library's), so its own cache.
-      - uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      - id: aeneas-cache
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: |
             ~/.cache/nanobpm-aeneas
@@ -1446,6 +1564,22 @@ jobs:
         run: |
           lake exe cache get
           lake build
+      - name: Save Lean cache (main only, #3087)
+        if: github.ref == 'refs/heads/main' && steps.lean-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.elan
+            formal/lean/.lake
+          key: ${{ steps.lean-cache.outputs.cache-primary-key }}
+      - name: Save Aeneas cache (main only, #3087)
+        if: github.ref == 'refs/heads/main' && steps.aeneas-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cache/nanobpm-aeneas
+            formal/lean/Refinement/.lake
+          key: ${{ steps.aeneas-cache.outputs.cache-primary-key }}
 
   # Two-backend runtime parity runner (#1260, slice 5 of #1240). DISTINCT from
   # the `formal` (tlc) job above and deliberately NON-REQUIRED: it is not in
@@ -1473,7 +1607,7 @@ jobs:
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Download engine-wasm/pkg (built from this run's source)
@@ -1535,15 +1669,18 @@ jobs:
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || github.event_name == 'push' || needs.changes.outputs.paritycoverage == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           components: llvm-tools-preview
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: engine-core
       - name: Install mold linker
         # .cargo/config.toml sets `-fuse-ld=mold` for x86_64-unknown-linux-gnu;
@@ -1598,7 +1735,7 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           components: clippy
@@ -1606,6 +1743,9 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: processos
       - name: Install mold linker
         uses: ./.github/actions/build-tools
@@ -1660,11 +1800,12 @@ jobs:
     name: server (clippy)
     runs-on: ubuntu-24.04
     needs: changes
-    if: *code_gate
+    # Also on the console login TLS e2e suite's files (#2855), so `server (clippy + test)` gates every member unconditionally.
+    if: &console_tls_gate ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Vendored spec/ equals the pinned upstream (drift guard)
@@ -1679,8 +1820,8 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           components: clippy
@@ -1688,6 +1829,9 @@ jobs:
           targets: x86_64-pc-windows-msvc
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: server
       - name: Install mold linker
         uses: ./.github/actions/build-tools
@@ -1717,6 +1861,11 @@ jobs:
       # resolved cargo-xwin version.
       - name: cargo-xwin CRT/SDK (cached)
         uses: ./.github/actions/xwin-cache
+      - name: Server crates check in a fresh clone without codegen (#3390)
+        # Runs BEFORE `make generate`, on the clean checkout: the wrapper must
+        # type-check a non-generated member, refuse a generated-dependent one
+        # naming `make generate`, and leave `git status` clean.
+        run: NANO_CODEGEN_STUBS_LIVE=1 node --test scripts/with-codegen-stubs.test.mjs
       - name: Restore the cached openapi-generator JAR (#1684)
         uses: ./.github/actions/openapi-generator-cache
       - name: Generate REST layer + stub impls
@@ -1757,11 +1906,12 @@ jobs:
     name: server (build test archive)
     runs-on: ubuntu-24.04
     needs: changes
-    if: *code_gate
+    # Also on the console login TLS e2e suite's own files (#2855): it runs the binary built here.
+    if: *console_tls_gate
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - uses: ./.github/actions/sccache
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Vendored spec/ equals the pinned upstream (drift guard)
@@ -1776,12 +1926,15 @@ jobs:
         with:
           distribution: temurin
           java-version: '17'
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
-      - uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
+      - uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
+          # Save only on main (#3087): PR-branch caches are restorable only by
+          # that PR and evict main's shared caches; PRs restore main's.
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           workspaces: server
       - name: Install mold linker
         uses: ./.github/actions/build-tools
@@ -1860,13 +2013,14 @@ jobs:
     name: server (test)
     runs-on: ubuntu-24.04
     needs: [changes, server-build]
-    if: *code_gate
+    # Also on the console login TLS e2e suite's files (#2855), so `server (clippy + test)` gates every member unconditionally.
+    if: *console_tls_gate
     env:
       # Pinned MinIO module version for the S3 archive end-to-end tests.
       MINIO_VERSION: v0.0.0-20260212201848-7aac2a2c5b7c
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - uses: ./.github/actions/cargo-tool
@@ -1895,7 +2049,7 @@ jobs:
       # tests fail under CI if NANOBPMN_TEST_S3_ENDPOINT is missing.
       - name: Cache MinIO
         id: minio-cache
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/minio-bin
           key: minio-${{ runner.os }}-${{ env.MINIO_VERSION }}
@@ -1991,15 +2145,157 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
+  console-login-e2e:
+    name: server (console login TLS e2e)
+    # Console login in real Chromium over TLS, behind Caddy, against a mock
+    # OIDC provider on another site (#2855): __Host-/Secure/SameSite cookies,
+    # the cross-site callback, forged state and provenance, session expiry, and
+    # NANOBPM_TRUSTED_PROXIES. Runs the gateway binary from the server-build
+    # archive, so it needs no compiler. A member of `server (clippy + test)`.
+    runs-on: ubuntu-24.04
+    needs: [changes, server-build]
+    # Server code changes (the `code` filter) or the suite's own files (the
+    # `consoletls` filter, since `code` excludes console/**): the binary under
+    # test comes from server-build, which runs on the same gate.
+    if: *console_tls_gate
+    env:
+      CADDY_VERSION: 2.10.2
+      CADDY_SHA256: 5c218bc34c9197369263da7e9317a83acdbd80ef45d94dca5eff76e727c67cdd
+    defaults:
+      run:
+        working-directory: console
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-tests-archive
+          path: ${{ runner.temp }}
+      - name: Extract the gateway binary
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/server-archive"
+          tar --zstd -xf "$RUNNER_TEMP/server-tests.tar.zst" -C "$RUNNER_TEMP/server-archive"
+          bin="$(find "$RUNNER_TEMP/server-archive" -type f -name nanobpm-gateway-rest-server -perm -u+x | head -n 1)"
+          test -n "$bin" || { echo "nanobpm-gateway-rest-server not in the archive"; exit 1; }
+          echo "NANO_GATEWAY_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Cache Caddy
+        id: caddy-cache
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/caddy-bin
+          key: caddy-${{ runner.os }}-${{ env.CADDY_VERSION }}
+      - name: Fetch Caddy
+        if: steps.caddy-cache.outputs.cache-hit != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p ~/.cache/caddy-bin
+          curl --retry 5 --retry-all-errors --fail -sSL -o "$RUNNER_TEMP/caddy.tgz" \
+            "https://github.com/caddyserver/caddy/releases/download/v${CADDY_VERSION}/caddy_${CADDY_VERSION}_linux_amd64.tar.gz"
+          echo "${CADDY_SHA256}  $RUNNER_TEMP/caddy.tgz" | sha256sum -c -
+          tar xzf "$RUNNER_TEMP/caddy.tgz" -C ~/.cache/caddy-bin caddy
+      - name: Point at Caddy
+        run: echo "CADDY_BIN=$HOME/.cache/caddy-bin/caddy" >> "$GITHUB_ENV"
+      - name: Install (locked)
+        # No engine-wasm/pkg here: the suite drives the gateway's own login
+        # pages, not the SPA, so the `file:` engine dep is never loaded.
+        run: npm ci --ignore-scripts
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-${{ hashFiles('console/package-lock.json') }}
+      - name: Install Chromium
+        run: npx playwright install chromium
+      - name: Console login TLS e2e
+        run: npm run test:e2e:tls
+      - name: Upload trace on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-traces-console-login-tls
+          path: console/test-results-tls/
+          retention-days: 7
+      - name: Upload JUnit on failure
+        # Read by the intermittent-test watcher (#2528); `junit*` by name.
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-console-login-tls
+          path: console/junit-results/
+          retention-days: 7
+
+  server-security-e2e:
+    name: server (security e2e)
+    # Live-browser + TLS-proxy validation of the `basic` provider (#2572): the
+    # gateway binary from the server test archive, behind a TLS-terminating
+    # proxy, driven by Chromium (e2e/security-basic). Member of the required
+    # aggregate 'server (clippy + test)', so it gates on the same filter as the
+    # other aggregate members (`console_tls_gate`: code OR console TLS changes).
+    runs-on: ubuntu-24.04
+    needs: [changes, server-build]
+    if: *console_tls_gate
+    defaults:
+      run:
+        working-directory: e2e/security-basic
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: server-tests-archive
+          path: ${{ runner.temp }}
+      - name: Extract the gateway binary from the test archive
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/gw"
+          tar --zstd -xf "$RUNNER_TEMP/server-tests.tar.zst" -C "$RUNNER_TEMP/gw" --wildcards '*/debug/nanobpm-gateway-rest-server'
+          bin="$(find "$RUNNER_TEMP/gw" -type f -name nanobpm-gateway-rest-server | head -n 1)"
+          test -x "$bin"
+          echo "NANOBPM_GATEWAY_BIN=$bin" >> "$GITHUB_ENV"
+      - name: Install (locked)
+        run: npm ci
+      - name: Cache Playwright browsers
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-security-${{ runner.os }}-${{ hashFiles('e2e/security-basic/package-lock.json') }}
+      - name: Install Chromium
+        # No `--with-deps` (#1546): the runner image ships Chrome's libraries.
+        run: npx playwright install chromium
+      - name: Security e2e (basic provider, live browser + TLS proxy)
+        run: npm test
+      - name: Upload trace on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: playwright-traces-security
+          path: e2e/security-basic/test-results/
+          retention-days: 7
+      - name: Upload JUnit on failure
+        # Read by the intermittent-test watcher (#2528); `junit*` by name.
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: junit-security-e2e
+          path: e2e/security-basic/junit-results/
+          retention-days: 7
+
   server:
     name: server (clippy + test)
     runs-on: ubuntu-24.04
-    needs: [changes, server-clippy, server-build, server-test]
+    needs: [changes, server-clippy, server-build, server-test, console-login-e2e, server-security-e2e]
     # always(): a failed/cancelled/skipped member must FAIL this required check,
     # not skip it (a skipped required check counts as satisfied). The gate is
     # skipped only when `changes` SUCCEEDED and said no code changed — a failed
     # or cancelled `changes` still runs it (and it fails, members skipped).
-    if: ${{ always() && (needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true') }}
+    # Also on a TLS-suite-only change (`consoletls`), so a failing console
+    # login TLS e2e fails this required check rather than skipping it.
+    if: ${{ always() && (needs.changes.result != 'success' || github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.consoletls == 'true') }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -2010,7 +2306,7 @@ jobs:
         # Self-tested by scripts/ci-needs-gate.test.mjs.
         env:
           NEEDS: ${{ toJSON(needs) }}
-        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test
+        run: node scripts/ci-needs-gate.mjs changes server-clippy server-build server-test console-login-e2e server-security-e2e
 
   console:
     name: console (typecheck + test)
@@ -2026,7 +2322,7 @@ jobs:
         working-directory: console
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # `npm test` runs `node --test` over the `.ts` unit tests directly, so
           # this job needs a Node with TypeScript type-stripping on by default
@@ -2101,7 +2397,7 @@ jobs:
         working-directory: console
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Download engine-wasm/pkg (built from this run's source)
@@ -2115,7 +2411,7 @@ jobs:
       - name: Install (locked)
         run: npm ci
       - name: Cache Playwright browsers
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.cache/ms-playwright
           # Keyed on the resolved @playwright/test version so a bump refetches.
@@ -2158,7 +2454,7 @@ jobs:
     if: ${{ github.event_name == 'merge_group' || github.event_name == 'workflow_dispatch' || needs.changes.outputs.code == 'true' || needs.changes.outputs.console == 'true' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           # `node --experimental-strip-types --test` imports the `.ts` sources
           # directly, so this job needs a Node with TypeScript type-stripping on

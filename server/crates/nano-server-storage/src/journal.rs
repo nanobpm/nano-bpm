@@ -97,6 +97,18 @@ pub struct ExportBatch {
     /// an instance absent. The exporter permanently disables the shard's
     /// archived-correlation GC before projecting anything queued after it.
     pub disable_correlation_gc: bool,
+    /// #2589: the adopted engine state, set only on the runtime snapshot
+    /// adoption marker. The exporter reseeds the shard's read model from it
+    /// (in channel order: after every batch queued ahead, before every batch
+    /// queued after), so snapshot-only state — deployments, instances, the
+    /// staged deployment-install buffer — reaches the read model without a
+    /// restart. The cursor is kept at its pre-reseed position.
+    pub adopted_state: Option<Arc<nanobpmn_engine_core::State>>,
+    /// #2589: the durable "reconcile pending" marker of this adoption
+    /// ([`crate::seglog::mark_reseed_pending`]), removed by the exporter once
+    /// its reconcile committed. `None` for an in-memory journal (nothing to
+    /// recover across a restart) and on every other batch.
+    pub reseed_pending: Option<std::path::PathBuf>,
 }
 
 impl ExportBatch {
@@ -107,6 +119,8 @@ impl ExportBatch {
             bytes,
             fence: None,
             disable_correlation_gc: false,
+            adopted_state: None,
+            reseed_pending: None,
         }
     }
 
@@ -117,17 +131,25 @@ impl ExportBatch {
             bytes: 0,
             fence: Some(fence),
             disable_correlation_gc: false,
+            adopted_state: None,
+            reseed_pending: None,
         }
     }
 
-    /// The empty marker batch that disables the shard's archived-correlation
-    /// GC after a runtime snapshot adoption (#2291 review).
-    pub fn disable_correlation_gc() -> Self {
+    /// The empty marker batch a runtime snapshot adoption enqueues: it reseeds
+    /// the shard's read model from the adopted `state` (#2589) and disables the
+    /// shard's archived-correlation GC (#2291 review).
+    pub fn snapshot_adopted(
+        state: Arc<nanobpmn_engine_core::State>,
+        reseed_pending: Option<std::path::PathBuf>,
+    ) -> Self {
         Self {
             events: Arc::new(Vec::new()),
             bytes: 0,
             fence: None,
             disable_correlation_gc: true,
+            adopted_state: Some(state),
+            reseed_pending,
         }
     }
 }
@@ -145,10 +167,12 @@ struct WriteRequest {
     /// `exported_position` stays a true global prefix. `None` everywhere else
     /// (those paths forward from `persist()` directly).
     events_arc: Option<Arc<Vec<Event>>>,
-    /// A projection fence (#2395) the shared writer forwards to this
+    /// An ordered exporter marker — a projection fence (#2395) or a snapshot
+    /// adoption reconcile (#2589) — the shared writer forwards to this
     /// partition's exporter AFTER every write ahead of it in the queue has been
-    /// forwarded (see [`Journal::projection_fence`]). `None` on every real write.
-    fence: Option<oneshot::Sender<()>>,
+    /// forwarded (see [`Journal::enqueue_export_marker`]). `None` on every
+    /// real write.
+    marker: Option<ExportBatch>,
     ack: oneshot::Sender<()>,
 }
 
@@ -342,6 +366,160 @@ impl Commit {
     /// Moves the inner state out, disarming the drop bomb.
     fn into_inner(mut self) -> CommitInner {
         std::mem::replace(&mut self.0, CommitInner::Ready)
+    }
+}
+
+/// The outcome of a **bounded** durability wait
+/// ([`Commit::wait_durable_within`], #3270).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DurableWait {
+    /// The writer acknowledged the write's durability point (or it was
+    /// already durable).
+    Durable,
+    /// The writer went away without acknowledging it, or it never reached the
+    /// writer: never durable.
+    NotDurable,
+    /// No answer within the limit. The write may still become durable later;
+    /// the caller must answer with a retryable error, never a success, and
+    /// never wait unboundedly (a stranded ack waiter is the #3270 class).
+    TimedOut,
+}
+
+impl Commit {
+    /// [`wait_durable`](Self::wait_durable) bounded by `limit` (#3270): an ack
+    /// waiter is never stranded behind a writer that stopped answering. The
+    /// write itself is unaffected by a timeout — it stays queued and still
+    /// becomes durable if the writer resumes — so a retried command is
+    /// answered by the idempotent settlement replay (#1181).
+    pub async fn wait_durable_within(self, limit: Duration) -> DurableWait {
+        match tokio::time::timeout(limit, self.wait_durable()).await {
+            Ok(true) => DurableWait::Durable,
+            Ok(false) => DurableWait::NotDurable,
+            Err(_) => DurableWait::TimedOut,
+        }
+    }
+}
+
+/// What the durable journal writer is doing right now (#3270): the stage it is
+/// in and for how long. A bounded ack wait that times out logs it, so a writer
+/// wedged in a syscall (write, fsync, segment seal) is visible in the log and
+/// distinguishable from an idle writer that simply received nothing.
+///
+/// Tracked per writer thread: a multi-partition journal runs one writer per
+/// partition, and a healthy writer keeps transitioning, so a single global slot
+/// would report the healthy writer's stage instead of the wedged one. The
+/// report ([`writer_stage`]) names the writer stuck longest in a non-idle stage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WriterStage {
+    /// Waiting for the next request (no write in progress).
+    Idle,
+    /// Appending a group-commit batch.
+    Write,
+    /// Forcing a durability barrier (`fsync`).
+    Fsync,
+    /// Acknowledging the batch's writers and forwarding to the exporter.
+    Ack,
+    /// Sealing (rotating) the active segment.
+    Seal,
+}
+
+impl WriterStage {
+    fn code(self) -> u8 {
+        match self {
+            WriterStage::Idle => 0,
+            WriterStage::Write => 1,
+            WriterStage::Fsync => 2,
+            WriterStage::Ack => 3,
+            WriterStage::Seal => 4,
+        }
+    }
+
+    fn from_code(code: u8) -> Self {
+        match code {
+            1 => WriterStage::Write,
+            2 => WriterStage::Fsync,
+            3 => WriterStage::Ack,
+            4 => WriterStage::Seal,
+            _ => WriterStage::Idle,
+        }
+    }
+}
+
+static WRITER_EPOCH: std::sync::LazyLock<Instant> = std::sync::LazyLock::new(Instant::now);
+/// One writer thread's stage slot: `(stage code, since-ms on WRITER_EPOCH)`.
+#[derive(Default)]
+struct StageSlot {
+    stage: std::sync::atomic::AtomicU8,
+    since_ms: AtomicU64,
+}
+
+/// Every live writer's slot (weak, so an exited writer drops out).
+static WRITER_SLOTS: std::sync::LazyLock<Mutex<Vec<std::sync::Weak<StageSlot>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(Vec::new()));
+
+thread_local! {
+    static WRITER_SLOT: Arc<StageSlot> = {
+        let slot = Arc::new(StageSlot::default());
+        let mut slots = WRITER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots.retain(|w| w.strong_count() > 0);
+        slots.push(Arc::downgrade(&slot));
+        slot
+    };
+}
+
+fn writer_now_ms() -> u64 {
+    u64::try_from(WRITER_EPOCH.elapsed().as_millis()).unwrap_or(u64::MAX)
+}
+
+fn enter_writer_stage(stage: WriterStage) {
+    let now = writer_now_ms();
+    WRITER_SLOT.with(|slot| {
+        slot.since_ms.store(now, Ordering::Relaxed);
+        slot.stage.store(stage.code(), Ordering::Relaxed);
+    });
+}
+
+/// Pure pick over `(stage, since_ms)` snapshots: the non-idle stage held the
+/// longest, else `Idle` (with the longest idle time; zero with no writers).
+fn most_stuck_stage(slots: &[(WriterStage, u64)], now_ms: u64) -> (WriterStage, Duration) {
+    let mut best: Option<(WriterStage, u64)> = None;
+    for &(stage, since) in slots {
+        let age = now_ms.saturating_sub(since);
+        let better = match best {
+            None => true,
+            Some((b, b_age)) => {
+                let busy = stage != WriterStage::Idle;
+                let b_busy = b != WriterStage::Idle;
+                (busy && !b_busy) || (busy == b_busy && age > b_age)
+            }
+        };
+        if better {
+            best = Some((stage, age));
+        }
+    }
+    let (stage, age) = best.unwrap_or((WriterStage::Idle, 0));
+    (stage, Duration::from_millis(age))
+}
+
+/// The stage of the writer stuck longest in a non-idle stage, and for how long
+/// (#3270); `Idle` when every writer is idle.
+pub fn writer_stage() -> (WriterStage, Duration) {
+    most_stuck_stage(&writer_stage_snapshots(), writer_now_ms())
+}
+
+fn writer_stage_snapshots() -> Vec<(WriterStage, u64)> {
+    {
+        let slots = WRITER_SLOTS.lock().unwrap_or_else(|e| e.into_inner());
+        slots
+            .iter()
+            .filter_map(std::sync::Weak::upgrade)
+            .map(|s| {
+                (
+                    WriterStage::from_code(s.stage.load(Ordering::Relaxed)),
+                    s.since_ms.load(Ordering::Relaxed),
+                )
+            })
+            .collect()
     }
 }
 
@@ -610,7 +788,7 @@ pub struct Journal {
     /// row, is *definitively absent* from a readable store. Its payload is
     /// irrecoverably lost, so the snapshot fold proceeds without it instead of
     /// failing closed forever (which blocked every snapshot — and so all
-    /// compaction — for 23 days on merlin). Held only to log each orphan once
+    /// compaction — for 23 days on the engine host). Held only to log each orphan once
     /// rather than on every snapshot tick.
     quarantined: Mutex<BTreeSet<Key>>,
     /// Count of off-heap rehydration reads that failed as **unreadable**
@@ -672,6 +850,11 @@ pub struct Journal {
     /// persist that partial prefix under the previous applied index, and a
     /// restart would re-execute the entry on top of it.
     fenced: bool,
+    /// #2847: job-lock expiries this journal counted into
+    /// `nanobpm_job_lock_expirations_total` — a per-journal tally so tests can
+    /// assert exact increments per expiry path, independent of the
+    /// process-global counter other tests also feed.
+    job_lock_expirations: u64,
     /// Test-only instrumentation: how many times the cold-descendant traversal
     /// scanned the resident instance set per visited descendant (the O(N × D)
     /// shape Copilot flagged on #1418). The indexed traversal never scans, so a
@@ -815,9 +998,18 @@ fn spill_touched_instances(events: &[Event]) -> usize {
 /// left under the cap, clamped to `cap/8`, at least
 /// [`SPILL_CHECK_INTERVAL`], so a scan runs once per ~cap/8 commands and the
 /// per-create share stays bounded by `N / (cap/8)`.
+///
+/// The low-water shed also applies **between** low-water and the cap (#3188).
+/// Otherwise a scan finding the count just under the cap (a create flood that
+/// stopped mid-window) left only that sliver of headroom as the skip, and a FIFO
+/// drain — which rehydrates one candidate per activation and settles it, so the
+/// count stays flat — re-ran the O(N) scan every few hundred completions for
+/// the whole drain: drain throughput collapsed at backlogs whose flood happened
+/// to stop near the cap. Shedding to low-water leaves the full `cap/8` window
+/// after every scan, whatever the backlog size.
 fn spill_backstop_plan(cap: usize, resident: usize) -> (usize, u32) {
     let low = cap.saturating_sub(cap / 8);
-    let target = if resident > cap { low } else { cap };
+    let target = if resident > low { low } else { cap };
     let after = resident.min(target);
     let headroom = cap.saturating_sub(after);
     // Clamp to cap/8 as well (#2866 review): the skip is a window, so a far-under
@@ -976,6 +1168,8 @@ fn snapshot_can_cascade(command: &Command, snapshot: &InstanceSnapshot) -> bool 
         | Command::BeginResourceDeletion { .. }
         | Command::ReleaseResourceDeletionFenceThrough { .. }
         | Command::AckResourceDeletionRelease { .. }
+        | Command::FinalizeResourceDeletion { .. }
+        | Command::CompleteDeferredHistoryCleanup { .. }
         | Command::FenceResourceDeletion { .. } => false,
         _ => true,
     }
@@ -1036,16 +1230,18 @@ fn forward_shared_export(
     }
 }
 
-/// Forwards a projection fence (#2395) to `partition`'s exporter, behind every
-/// event batch the writer already forwarded for it. With no exporter wired for
-/// the partition the fence is dropped, which the waiter observes as a closed
-/// channel (fail closed, never a false "projected").
-fn forward_shared_fence(
+/// Forwards an ordered exporter marker (a projection fence #2395, a snapshot
+/// adoption reconcile #2589) to `partition`'s exporter, behind every event
+/// batch the writer already forwarded for it. With no exporter wired for the
+/// partition the marker is dropped: a fence's waiter observes a closed channel
+/// (fail closed, never a false "projected"), and an adoption's durable
+/// reconcile marker stays on disk for the next boot.
+fn forward_shared_marker(
     exporter: &Option<ExporterCell>,
     partition: u64,
-    fence: Option<oneshot::Sender<()>>,
+    marker: Option<ExportBatch>,
 ) {
-    let (Some(fence), Some(cell)) = (fence, exporter) else {
+    let (Some(marker), Some(cell)) = (marker, exporter) else {
         return;
     };
     if let Some((tx, _)) = cell
@@ -1053,7 +1249,7 @@ fn forward_shared_fence(
         .unwrap_or_else(|e| e.into_inner())
         .get(&partition)
     {
-        let _ = tx.send(ExportBatch::fence(fence));
+        let _ = tx.send(marker);
     }
 }
 
@@ -1085,7 +1281,9 @@ fn writer_loop(
 ) {
     loop {
         let idle_start = Instant::now();
+        enter_writer_stage(WriterStage::Idle);
         let Ok(first) = rx.recv() else { break };
+        enter_writer_stage(WriterStage::Write);
         let idle = idle_start.elapsed();
         let busy_start = Instant::now();
 
@@ -1149,7 +1347,11 @@ fn writer_loop(
             }
 
             let fsync_start = Instant::now();
-            if let Err(e) = seg.write_all(&buf, events).and_then(|()| seg.fsync()) {
+            enter_writer_stage(WriterStage::Write);
+            if let Err(e) = seg.write_all(&buf, events).and_then(|()| {
+                enter_writer_stage(WriterStage::Fsync);
+                seg.fsync()
+            }) {
                 tracing::error!(
                     "journal write failed: {e}; aborting to avoid serving non-durable state"
                 );
@@ -1165,6 +1367,7 @@ fn writer_loop(
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
 
+            enter_writer_stage(WriterStage::Ack);
             for req in batch {
                 // The receiver is gone for fire-and-forget writes (the background
                 // tick and startup seeding never await their commit); that's fine.
@@ -1176,11 +1379,12 @@ fn writer_loop(
                 // the exporter-queue byte estimate for backpressure accounting.
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
                 forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
-                forward_shared_fence(&exporter, req.partition, req.fence);
+                forward_shared_marker(&exporter, req.partition, req.marker);
             }
 
             // Size-based segment seal (no-op in the legacy single-file path,
             // whose threshold is infinite).
+            enter_writer_stage(WriterStage::Seal);
             if let Err(e) = seg.maybe_seal() {
                 tracing::error!("journal segment seal failed: {e}; aborting");
                 std::process::abort();
@@ -1190,6 +1394,7 @@ fn writer_loop(
         // A rotate seals the active segment at the exact boundary AFTER the
         // preceding writes are durable, then reports it to the snapshot caller.
         if let Some(reply) = pending_rotate {
+            enter_writer_stage(WriterStage::Seal);
             match seg.seal() {
                 Ok(info) => {
                     let _ = reply.send(info);
@@ -1201,6 +1406,42 @@ fn writer_loop(
             }
         }
         crate::metrics::record_writer_cycle(idle, busy_start.elapsed());
+    }
+}
+
+/// A snapshot capture that holds the engine actor at least this long is logged
+/// at WARN with its per-phase breakdown (#3270): no command is served while it
+/// runs, so a long capture looks like a stalled engine from the outside.
+const SLOW_CAPTURE_WARN: Duration = Duration::from_secs(5);
+
+/// Rows between progress lines while a capture validates off-heap rows.
+const VALIDATE_PROGRESS_EVERY: usize = 50_000;
+
+/// Logs the off-heap validation progress of a snapshot capture every
+/// [`VALIDATE_PROGRESS_EVERY`] rows (#3270), at WARN once the capture has held
+/// the engine actor past [`SLOW_CAPTURE_WARN`], so a capture that is still
+/// running names itself in the log instead of leaving it silent.
+fn log_validate_progress(tier: &str, done: usize, total: usize, started: Instant) {
+    if done == 0 || !done.is_multiple_of(VALIDATE_PROGRESS_EVERY) {
+        return;
+    }
+    let elapsed_ms = started.elapsed().as_millis() as u64;
+    if started.elapsed() >= SLOW_CAPTURE_WARN {
+        tracing::warn!(
+            tier,
+            done,
+            total,
+            elapsed_ms,
+            "snapshot capture still validating off-heap rows on the engine actor"
+        );
+    } else {
+        tracing::debug!(
+            tier,
+            done,
+            total,
+            elapsed_ms,
+            "snapshot capture validating off-heap rows"
+        );
     }
 }
 
@@ -1238,6 +1479,7 @@ fn writer_loop_async(
             return;
         }
         let fsync_start = Instant::now();
+        enter_writer_stage(WriterStage::Fsync);
         if let Err(e) = seg.fsync() {
             tracing::error!(
                 "journal fsync failed: {e}; aborting to avoid serving non-durable state"
@@ -1255,6 +1497,7 @@ fn writer_loop_async(
         // bound the wait so a quiet producer can't leave it unflushed past the
         // configured interval.
         let idle_start = Instant::now();
+        enter_writer_stage(WriterStage::Idle);
         let first = if unsynced_bytes > 0 {
             let budget = flush
                 .interval
@@ -1333,6 +1576,7 @@ fn writer_loop_async(
                     deltas[req.partition as usize] += req.events as u64;
                 }
             }
+            enter_writer_stage(WriterStage::Write);
             if let Err(e) = seg.write_all(&buf, events) {
                 tracing::error!(
                     "journal write failed: {e}; aborting to avoid serving non-durable state"
@@ -1351,11 +1595,12 @@ fn writer_loop_async(
             // power-loss-durable.
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
+            enter_writer_stage(WriterStage::Ack);
             for req in batch {
                 let _ = req.ack.send(());
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
                 forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
-                forward_shared_fence(&exporter, req.partition, req.fence);
+                forward_shared_marker(&exporter, req.partition, req.marker);
             }
 
             if unsynced_bytes >= flush.max_bytes || last_fsync.elapsed() >= flush.interval {
@@ -1369,6 +1614,7 @@ fn writer_loop_async(
 
             // A size-based seal flushes the segment it closes (seal fsyncs), so
             // the unsynced tail is now durable; reset the window.
+            enter_writer_stage(WriterStage::Seal);
             match seg.maybe_seal() {
                 Ok(Some(_)) => {
                     unsynced_bytes = 0;
@@ -1387,6 +1633,7 @@ fn writer_loop_async(
         // fsyncs the closed segment, so the unsynced tail (now in that segment)
         // is durable; reset the window.
         if let Some(reply) = pending_rotate {
+            enter_writer_stage(WriterStage::Seal);
             match seg.seal() {
                 Ok(info) => {
                     unsynced_bytes = 0;
@@ -1630,6 +1877,23 @@ impl SharedWriter {
     }
 }
 
+/// A caller-issued, audited command captured before its apply, so a
+/// rejection records its `FAIL` audit entry (#2705, #2815).
+struct AuditedRejection<'c> {
+    command: Command,
+    caller: &'c nanobpmn_engine_core::CallerClaims,
+    store: Arc<nanobpmn_read_model::ReadStore>,
+    owner: Option<nanobpmn_read_model::audit_log::AuditOwner>,
+}
+
+impl AuditedRejection<'_> {
+    /// Writes the `FAIL` entry (best-effort, like every audit write).
+    fn record(self, now: u64) {
+        self.store
+            .record_audit_rejection_owned(&self.command, self.caller, self.owner, now);
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     /// Test-only crash injection for [`Journal::checkpoint_base`]: fail right
@@ -1674,6 +1938,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -1725,6 +1990,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -1776,7 +2042,25 @@ impl Journal {
     /// This does NOT lift the #1405 abort fence: only
     /// [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base) may, and only
     /// once the adopted state is durably checkpointed (#1691).
-    pub fn restore_engine_from_snapshot(&mut self, snapshot: nanobpmn_engine_core::EngineSnapshot) {
+    ///
+    /// Fails when the durable read-model reconcile marker (#2589) cannot be
+    /// written; the engine is then already replaced, so the caller must fence.
+    pub fn restore_engine_from_snapshot(
+        &mut self,
+        snapshot: nanobpmn_engine_core::EngineSnapshot,
+    ) -> io::Result<()> {
+        self.restore_engine_from_snapshot_marked(snapshot)
+            .map(|_| ())
+    }
+
+    /// [`restore_engine_from_snapshot`](Self::restore_engine_from_snapshot),
+    /// returning the durable reconcile marker (#2589) it wrote, if any, so
+    /// [`adopt_snapshot_as_base`](Self::adopt_snapshot_as_base) can confirm it
+    /// once the adopted state is checkpointed.
+    fn restore_engine_from_snapshot_marked(
+        &mut self,
+        snapshot: nanobpmn_engine_core::EngineSnapshot,
+    ) -> io::Result<Option<std::path::PathBuf>> {
         // The REPLICATED lenient flag (#1661) is in the snapshot body; only the
         // pre-cutover legacy host flag is config to re-apply.
         let legacy = self.legacy_lenient_completion;
@@ -1876,14 +2160,63 @@ impl Journal {
         // terminal ring would otherwise have its retained supersede recreated
         // as a pending report the sender's checkpoint does not hold. Still
         // BEFORE the backlog rebuild, which must see only in-flight work.
+        //
+        // #2589: the adopted state never flowed through this shard's exporter,
+        // so the read model must be reseeded from it. Capture it BEFORE the
+        // terminal-shell eviction so the reseed keeps the snapshot's completed
+        // instances too, and queue the reseed on the exporter channel — the
+        // same ordered path as the events (and `projection_fence`) — so it runs
+        // after every batch journaled before the adoption and ahead of every
+        // event journaled after it.
+        //
+        // #2291 review: the same marker disables the shard's correlation GC
+        // (a newer projected creation could otherwise make it treat a
+        // snapshot-only, still live instance as provably absent).
+        //
+        // The marker rides `enqueue_export_marker`, the ordered path every
+        // exporter marker shares: on the shared writer a direct send could
+        // overtake pre-adoption events the writer acked but had not forwarded
+        // yet, and the exporter would then project them over the adopted state.
+        // A durable "reconcile pending" file (written first) covers a restart
+        // before the exporter reconciles: boot catch-up then reconciles from
+        // the recovered engine state (`seglog::finish_pending_reseeds`).
+        // The marker also carries the adopted state itself (#2589 review): the
+        // eviction below drops the snapshot's terminal shells from memory, so
+        // a checkpoint taken after it no longer holds them, and boot would
+        // have nothing to project them from. A marker that cannot be made
+        // durable FAILS the adoption (the caller fences the journal) rather
+        // than publishing a base without reconciliation coverage.
+        let adopted = self
+            .exporter_sender()
+            .map(|_| Arc::new(self.engine.state().clone()));
+        //
+        // The marker also records the journal position the adopted snapshot
+        // covers (#2589 review): this partition's cumulative event count at
+        // the adoption, read through the writer so every event journaled
+        // before the adoption is counted. Boot restores the marker state and
+        // skips every tail event below that fence, so a pre-adoption event can
+        // never be projected over the newer snapshot rows.
+        let pending = match (&adopted, self.seg.clone()) {
+            (Some(state), Some(seg)) => {
+                let fence = self.rotate_sealing().ok_or_else(|| {
+                    io::Error::other(
+                        "could not read the journal position an adopted snapshot covers \
+                         (#2589): the journal writer is gone",
+                    )
+                })?;
+                Some(crate::seglog::mark_reseed_pending(
+                    &seg.dir,
+                    self.partition_id,
+                    fence,
+                    state,
+                )?)
+            }
+            _ => None,
+        };
         self.evict_completed_retaining_cold_parents();
-        // #2291 review: the adopted state's instances never flowed through this
-        // shard's exporter, so a newer projected creation could make the
-        // correlation GC treat a snapshot-only (still live) instance as
-        // provably absent. Fail closed: disable the shard's GC, ahead of every
-        // event projected after the adoption.
-        if let Some((tx, _)) = self.exporter_sender() {
-            let _ = tx.send(ExportBatch::disable_correlation_gc());
+        let marker = pending.clone();
+        if let Some(state) = adopted {
+            let _ = self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, pending));
         }
         // #1608: a report whose supersede is DURABLE survives the adoption —
         // the snapshot the leader sent covers only settled state, so a
@@ -1891,6 +2224,7 @@ impl Journal {
         // surviving tail or the loss is never reported after a failover.
         self.rebuild_orphan_backlog();
         self.fresh = false;
+        Ok(marker)
     }
 
     /// Adopts an AUTHORITATIVE snapshot (a leader's Raft snapshot) and
@@ -1911,12 +2245,27 @@ impl Journal {
         snapshot: nanobpmn_engine_core::EngineSnapshot,
         permit: Option<&crate::seglog::CheckpointPermit>,
     ) -> io::Result<()> {
-        self.restore_engine_from_snapshot(snapshot);
+        let marker = match self.restore_engine_from_snapshot_marked(snapshot) {
+            Ok(marker) => marker,
+            Err(e) => {
+                // The live state is no longer what the durable journal recovers.
+                self.fenced = true;
+                return Err(e);
+            }
+        };
         self.raft_entry = None;
         self.fenced = false;
+        // #2589 review: only once the adopted state is the durable recovery
+        // base may boot reconcile the read model against the recovered engine
+        // state; until then that state predates the marker, and reconciling
+        // it would terminate the adoption's still-active elements.
         let published = self
             .checkpoint_base(permit)
-            .and_then(|()| self.fence_diverged_history());
+            .and_then(|()| self.fence_diverged_history())
+            .and_then(|()| match &marker {
+                Some(path) => crate::seglog::confirm_reseed_based(path),
+                None => Ok(()),
+            });
         if published.is_err() {
             self.fenced = true;
         }
@@ -2073,6 +2422,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -2133,6 +2483,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -2201,6 +2552,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -2263,6 +2615,7 @@ impl Journal {
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
             fenced: false,
+            job_lock_expirations: 0,
             #[cfg(test)]
             resident_child_scans: 0,
             spill_check_skip: 0,
@@ -3038,6 +3391,8 @@ impl Journal {
             | Command::BeginResourceDeletion { .. }
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
+            | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::FenceResourceDeletion { .. } => false,
             Command::CompleteJob { job_key, .. }
             | Command::FailJob { job_key, .. }
@@ -3443,20 +3798,7 @@ impl Journal {
                     .chain(retained)
                     .collect();
                 for key in starts {
-                    let mut hops = BTreeSet::new();
-                    let mut cur = Some(key);
-                    while let Some(k) = cur {
-                        if !hops.insert(k) {
-                            break;
-                        }
-                        keys.push(k);
-                        cur = self
-                            .engine
-                            .state()
-                            .instances
-                            .get(&k)
-                            .and_then(|i| i.parent_process_instance_key);
-                    }
+                    keys.extend(self.instance_and_ancestors(Some(key)));
                 }
                 keys
             }
@@ -3471,22 +3813,28 @@ impl Journal {
             Command::BroadcastSignal { .. } | Command::CorrelateMessage { .. } => {
                 let mut keys = Vec::new();
                 for key in self.resident_trigger_instances(command) {
-                    let mut hops = BTreeSet::new();
-                    let mut cur = Some(key);
-                    while let Some(k) = cur {
-                        if !hops.insert(k) {
-                            break;
-                        }
-                        keys.push(k);
-                        cur = self
-                            .engine
-                            .state()
-                            .instances
-                            .get(&k)
-                            .and_then(|i| i.parent_process_instance_key);
-                    }
+                    keys.extend(self.instance_and_ancestors(Some(key)));
                 }
                 keys
+            }
+            // #3397: completing work in a CHILD runs the completion cascade
+            // into its ancestors (call-activity output mappings, the parent's
+            // continuation — gateways, its next element's input mappings), so
+            // every spilled ancestor must be restored first. Restoring after
+            // the fact would let the cascade evaluate against (and write into)
+            // the empty spill placeholder.
+            //
+            // The owner is resolved through `resident_command_instance`, so a
+            // settled job, a terminal user task or a terminal owner (a retry
+            // that replays or rejects without cascading) restores nothing: an
+            // unreadable spill row must not turn its normal result into
+            // `InstanceUnavailable`.
+            Command::CompleteJob { .. }
+            | Command::FailJob { .. }
+            | Command::ThrowJobError { .. }
+            | Command::CompleteUserTask { .. } => {
+                let owner = self.resident_command_instance(command);
+                self.instance_and_ancestors(owner)
             }
             _ => return Ok(()),
         };
@@ -3494,6 +3842,26 @@ impl Journal {
             self.ensure_instance_variables_resident(instance_key)?;
         }
         Ok(())
+    }
+
+    /// `start` followed by its call-activity ancestor chain (cycle-guarded).
+    fn instance_and_ancestors(&self, start: Option<Key>) -> Vec<Key> {
+        let mut keys = Vec::new();
+        let mut hops = BTreeSet::new();
+        let mut cur = start;
+        while let Some(k) = cur {
+            if !hops.insert(k) {
+                break;
+            }
+            keys.push(k);
+            cur = self
+                .engine
+                .state()
+                .instances
+                .get(&k)
+                .and_then(|i| i.parent_process_instance_key);
+        }
+        keys
     }
 
     /// Parents of named children that carry a retained call-release record
@@ -3711,9 +4079,10 @@ impl Journal {
         // poll) has already lost its routing entry, so `targets` cannot name
         // it; its pending loss is tracked separately and blocks the deletion
         // until the replicated resolution applies.
-        // A distributed copy (`distributed: Some(_)`) applies an
-        // already-decided deletion and bypasses live-instance validation, so
-        // it must never be gated here (matches `ColdIndex::command_targets`).
+        // #3209: a process copy decides drain-or-delete on the live count,
+        // and a finalize removes the definition only once none is live, so
+        // both are gated here exactly like the deciding deletion (matches
+        // `ColdIndex::command_targets`); a non-process copy never is.
         if let Some(resource_key) = gate {
             let process_id = self
                 .engine
@@ -4310,6 +4679,20 @@ impl Journal {
     /// must treat that as "not projected", never as settled.
     pub fn projection_fence(&self) -> Option<oneshot::Receiver<()>> {
         let (fence, rx) = oneshot::channel();
+        self.enqueue_export_marker(ExportBatch::fence(fence))
+            .then_some(rx)
+    }
+
+    /// Enqueues an ordered, eventless exporter `marker` (a projection fence
+    /// #2395, a snapshot adoption reconcile #2589) on this partition's
+    /// exporter channel, behind every event this journal already handed to
+    /// the writer. The single ordered path for every marker: on the shared
+    /// multi-partition writer the marker rides the writer queue (the writer
+    /// acks a write BEFORE forwarding its events, so a direct send could
+    /// overtake them); elsewhere events reach the channel from `persist()`
+    /// synchronously, so a direct send is ordered. Returns whether an
+    /// exporter is wired (`false`: the marker is dropped).
+    fn enqueue_export_marker(&self, marker: ExportBatch) -> bool {
         if let Some(cell) = self.shared_exporter.as_ref() {
             match self.writer.as_ref() {
                 Some(writer) => {
@@ -4320,25 +4703,27 @@ impl Journal {
                             events: 0,
                             partition: self.partition_id,
                             events_arc: None,
-                            fence: Some(fence),
+                            marker: Some(marker),
                             ack,
                         }))
                         .is_ok()
                     {
                         // The writer decrements `inflight` once per processed
-                        // request, fences included.
+                        // request, markers included.
                         crate::metrics::inflight_inc();
                     }
                 }
                 None => {
-                    forward_shared_fence(&Some(Arc::clone(cell)), self.partition_id, Some(fence))
+                    forward_shared_marker(&Some(Arc::clone(cell)), self.partition_id, Some(marker))
                 }
             }
-            return Some(rx);
+            return true;
         }
-        let exporter = self.exporter.as_ref()?;
-        let _ = exporter.send(ExportBatch::fence(fence));
-        Some(rx)
+        let Some(exporter) = self.exporter.as_ref() else {
+            return false;
+        };
+        let _ = exporter.send(marker);
+        true
     }
 
     /// The read-model exporter sender currently wired to this journal's
@@ -4393,7 +4778,7 @@ impl Journal {
             events: 0,
             partition: self.partition_id,
             events_arc: None,
-            fence: None,
+            marker: None,
             ack,
         })) {
             Ok(()) => {
@@ -4415,6 +4800,13 @@ impl Journal {
     /// refcount bump rather than a deep copy of the (up to 50 KB) payloads — the
     /// single command thread never clones them. Empty batches and in-memory
     /// journals are already durable, so they return a ready commit.
+    /// #2847: the single counting step for job-lock expiries — feeds the
+    /// process-global metric and this journal's own tally.
+    fn record_job_lock_expirations(&mut self, events: &[Event]) {
+        let n = crate::metrics::record_job_lock_expirations(events);
+        self.job_lock_expirations = self.job_lock_expirations.saturating_add(n);
+    }
+
     fn persist(&mut self, events: &Arc<Vec<Event>>) -> Result<Commit, EngineError> {
         self.persist_with(events, None)
     }
@@ -4592,7 +4984,7 @@ impl Journal {
             events: events_count,
             partition: self.partition_id,
             events_arc,
-            fence: None,
+            marker: None,
             ack,
         })) {
             Ok(()) => {
@@ -4713,17 +5105,13 @@ impl Journal {
             } => Some(*instance_key),
             _ => None,
         };
-        // #2705: a rejected command a caller issued is a `FAIL` audit entry.
-        // Kept only for an audited command, so nothing else pays the clone.
-        let audited = match (caller, &self.audit_store) {
-            (Some(caller), Some(store))
-                if nanobpmn_read_model::audit_log::audit_descriptor(command.kind()).is_some() =>
-            {
-                let owner = self.engine.command_target_instance(&command);
-                Some((command.clone(), caller, store, owner))
-            }
-            _ => None,
-        };
+        let audited = self.audited_rejection(&command, caller);
+        // #3209: resident state cannot prove a draining definition has no
+        // cold instance, so a hosted engine never finalizes a drained
+        // deletion inline; the host proposes the live-gated
+        // `FinalizeResourceDeletion` (paged witness) instead. Re-asserted on
+        // every apply, so a replaced or restored engine cannot miss it.
+        self.engine.set_inline_drain_finalize(false);
         let records = match self.engine.apply_command_records_attributed_at(
             command,
             now,
@@ -4733,8 +5121,8 @@ impl Journal {
         ) {
             Ok(records) => records,
             Err(e) => {
-                if let Some((command, caller, store, owner)) = audited {
-                    store.record_audit_rejection(&command, caller, owner, now);
+                if let Some(rejection) = audited {
+                    rejection.record(now);
                 }
                 return Err(e);
             }
@@ -4773,6 +5161,9 @@ impl Journal {
                 self.orphan_stamp_superseded(*instance_key);
             }
         }
+        // #2847: durable lock expiries are counted here, the one journal
+        // apply body every command goes through.
+        self.record_job_lock_expirations(&events);
         if let Some(key) = orphan_settled
             && !superseded
         {
@@ -4993,6 +5384,72 @@ impl Journal {
         self.engine.agent_instance_ownership(agent_instance_key)
     }
 
+    /// #2705: the `FAIL` audit entry a rejection of `command` by `caller`
+    /// writes, captured BEFORE the apply (the owning instance is resolved from
+    /// the pre-apply state). `None` for an unattributed or unaudited command,
+    /// so nothing else pays the clone. Every journal apply path records its
+    /// rejections through this one helper (#2815).
+    fn audited_rejection<'c>(
+        &self,
+        command: &Command,
+        caller: Option<&'c nanobpmn_engine_core::CallerClaims>,
+    ) -> Option<AuditedRejection<'c>> {
+        match (caller, &self.audit_store) {
+            (Some(caller), Some(store))
+                if nanobpmn_read_model::audit_log::audit_descriptor(command.kind()).is_some() =>
+            {
+                // The instance the entry is about: the owner of the command's
+                // keyed target, else the instance the command itself names
+                // (a cancel, suspension, ...). Its definition is read from the
+                // engine NOW: the read model trails it, so its instance row
+                // may be missing, deleted, or still pre-migration (#2815).
+                let owner = self
+                    .engine
+                    .command_target_instance(command)
+                    .or_else(|| {
+                        nanobpmn_read_model::audit_log::AuditFacts::of_command(command)
+                            .process_instance_key
+                    })
+                    .map(|key| nanobpmn_read_model::audit_log::AuditOwner {
+                        instance_key: key,
+                        definition: self
+                            .engine
+                            .instance(key)
+                            .filter(|i| i.process_definition_key != 0)
+                            .map(|i| (i.process_definition_key, i.process_id.clone())),
+                    });
+                Some(AuditedRejection {
+                    owner,
+                    command: command.clone(),
+                    caller,
+                    store: Arc::clone(store),
+                })
+            }
+            _ => None,
+        }
+    }
+
+    /// Read-only authorization preflight of `command` for `caller` (#2703
+    /// review), audited exactly as the journaled apply audits a rejection:
+    /// a refused caller leaves the same `FAIL` entry its deciding command
+    /// would have, through the one [`audited_rejection`](Self::audited_rejection)
+    /// path. Nothing is applied or journaled.
+    pub fn preflight_authorization_audited(
+        &self,
+        command: &Command,
+        caller: Option<&nanobpmn_engine_core::CallerClaims>,
+    ) -> Result<(), EngineError> {
+        let verdict = self.engine.preflight_authorization(command, caller);
+        if verdict.is_err()
+            && let Some(rejection) = self.audited_rejection(command, caller)
+        {
+            // The host clock, as `apply_command` stamps a rejection: preflight
+            // never advances the engine clock (the last applied command's).
+            rejection.record(now_millis());
+        }
+        verdict
+    }
+
     /// Applies a durable command using the engine's current clock, journaling its
     /// events on success. Mirrors [`Engine::apply_command`].
     pub fn apply_command(
@@ -5004,10 +5461,28 @@ impl Journal {
         self.arm_local_start_admission(&command);
         // #2700: the ambient caller, as for every other apply.
         let caller = crate::caller_scope::engine_caller();
-        let events = Arc::new(
-            self.engine
-                .apply_command_attributed(command, caller.as_ref())?,
-        );
+        let audited = self.audited_rejection(&command, caller.as_ref());
+        // #3209: as on the shared apply body, a hosted engine never
+        // finalizes a drained deletion inline (a cold instance may remain).
+        self.engine.set_inline_drain_finalize(false);
+        let events = match self
+            .engine
+            .apply_command_attributed(command, caller.as_ref())
+        {
+            Ok(events) => Arc::new(events),
+            Err(e) => {
+                if let Some(rejection) = audited {
+                    // The engine's logical clock is the last supplied time
+                    // (zero on a fresh engine), so this node-local entry is
+                    // stamped with wall-clock time instead (#2815).
+                    rejection.record(now_millis());
+                }
+                return Err(e);
+            }
+        };
+        // #2847: this entry point bypasses the shared apply body, so it
+        // counts its own lock expiries.
+        self.record_job_lock_expirations(&events);
         let commit = self.persist(&events)?;
         self.charge_spill_window(&events);
         self.maybe_spill();
@@ -5096,8 +5571,18 @@ impl Journal {
             ),
             None => {
                 self.spill_scans = self.spill_scans.saturating_add(1);
-                let resident = self.engine.resident_spillable_count();
+                let resident = self.engine.spill_candidate_count();
                 let (target, skip) = spill_backstop_plan(cap, resident);
+                // #3188: lets a perf rerun see the backstop's scan cadence
+                // (`RUST_LOG=nano_server_storage::journal=debug`).
+                tracing::debug!(
+                    scans = self.spill_scans,
+                    instances = self.engine.resident_instance_count(),
+                    candidates = resident,
+                    target,
+                    skip,
+                    "var-spill backstop full scan"
+                );
                 (resident, Key::MIN, target, skip, 0)
             }
         };
@@ -5192,7 +5677,7 @@ impl Journal {
     /// instances were shed. Shared by the per-command cap check and the adaptive
     /// RAM-pressure sweep so the two triggers never diverge on *how* they shed.
     fn shed_variables(&mut self, target: usize) -> usize {
-        let resident = self.engine.resident_spillable_count();
+        let resident = self.engine.spill_candidate_count();
         self.shed_variables_from(resident, target, Key::MIN).0
     }
 
@@ -5216,7 +5701,7 @@ impl Journal {
         let over = resident - target;
         let mut shed = 0;
         let mut next_from = from;
-        for key in self.engine.spillable_instances_from(from, over) {
+        for key in self.engine.spill_candidates_from(from, over) {
             next_from = key.saturating_add(1);
             if let Some(vars) = self.engine.spill_variables(key) {
                 let ok = if let Some(vstore) = varstore.as_ref() {
@@ -5328,7 +5813,7 @@ impl Journal {
         let deadline = std::time::Instant::now() + SPILL_TICK_BUDGET;
         let mut total = 0usize;
         loop {
-            let resident_candidates = self.engine.resident_spillable_count();
+            let resident_candidates = self.engine.spill_candidate_count();
             if resident_candidates == 0 {
                 break;
             }
@@ -5788,26 +6273,43 @@ impl Journal {
         {
             return None;
         }
+        let first_sweep = self.stranded_sweep_at.is_none();
         self.stranded_sweep_at = Some(now);
         if self.cold.is_some() {
-            let parents: BTreeSet<Key> = self
-                .engine
-                .state()
-                .instances
-                .values()
-                .filter(|i| {
-                    matches!(
-                        i.state,
-                        ProcessInstanceState::Active
+            // #3216: only the first (startup) sweep walks every resident
+            // instance — that is where a pre-pin binary's legacy shapes
+            // surface. Later sweeps page in the parents of the stranded
+            // suspects only, so a sweep costs O(stranded work), not
+            // O(backlog); a legacy child paged in later by the cold cursor
+            // below brings its ancestors with it (`rehydrate_cold`).
+            let suspects = (!first_sweep).then(|| self.engine.stranded_suspects());
+            let state = self.engine.state();
+            let parents: BTreeSet<Key> = suspects
+                .as_ref()
+                .map(|keys| {
+                    keys.iter()
+                        .filter_map(|k| state.instances.get(k))
+                        .filter_map(|i| i.parent_process_instance_key)
+                        .collect()
+                })
+                .unwrap_or_else(|| {
+                    state
+                        .instances
+                        .values()
+                        .filter(|i| {
+                            matches!(
+                                i.state,
+                                ProcessInstanceState::Active
                             | ProcessInstanceState::Suspended
                             | ProcessInstanceState::Terminating
                             // #2087 review: a completed child with a cold
                             // parent is the legacy lost-release shape.
                             | ProcessInstanceState::Completed
-                    )
-                })
-                .filter_map(|i| i.parent_process_instance_key)
-                .collect();
+                            )
+                        })
+                        .filter_map(|i| i.parent_process_instance_key)
+                        .collect()
+                });
             // Walk each chain through any residency mix (#2104): a resident
             // parent may sit under a cold grandparent the cascade reaches.
             for parent in parents {
@@ -5836,7 +6338,7 @@ impl Journal {
                 let _ = self.rehydrate_cold(child);
             }
         }
-        let command = self.engine.stranded_completion_command();
+        let command = self.engine.stranded_completion_command_indexed();
         if let Some(command) = &command {
             tracing::warn!(
                 ?command,
@@ -5879,14 +6381,9 @@ impl Journal {
     }
 
     fn has_due_timers_except_start_timers(&self, now: u64) -> bool {
-        // Mirror the engine's own due filter (`TriggerTimers` fires only
-        // `Created` timers — fired ones are retained so they never re-fire).
-        let hot_due = self
-            .engine
-            .state()
-            .timers
-            .values()
-            .any(|t| t.state == nanobpmn_engine_core::TimerState::Created && t.due_at <= now);
+        // Armed (`Created`) timers only — fired ones are retained so they
+        // never re-fire — read from the due index in O(log n) (#3215).
+        let hot_due = self.engine.state().has_due_timer(now);
         hot_due
             // Deferred message starts past their TTL (#2137) are swept by
             // `TriggerTimers` too; without this the Raft tick never issues it
@@ -5909,7 +6406,17 @@ impl Journal {
         if self.admit_write().is_err() {
             return Vec::new();
         }
-        self.engine.expire_jobs_by_durability(now, false)
+        let events = self.engine.expire_jobs_by_durability(now, false);
+        self.record_job_lock_expirations(&events);
+        // #3189: a soft expiry is never journaled, so a journal tap cannot see
+        // why a job was delivered again. Log each key so a per-key trace can
+        // attribute the redelivery to this sweep (`RUST_LOG=nanobpm::job_lock=debug`).
+        for event in &events {
+            if let Event::JobLockExpired { job_key, .. } = event {
+                tracing::debug!(target: "nanobpm::job_lock", job_key, "soft job lock expired (not journaled)");
+            }
+        }
+        events
     }
 
     /// Read-only access to the underlying engine (for projections that take an
@@ -5972,6 +6479,16 @@ impl Journal {
         self.engine.set_fanout_cap(cap);
     }
 
+    /// Sets, for the NEXT applied command, the #2584 fan-out emitted-bytes
+    /// budget marked into its replicated entry (see
+    /// [`Engine::set_fanout_byte_budget`]): an unmarked entry (`u64::MAX`)
+    /// chunks a broadcast by count only, as the previous release did. Reset
+    /// to the bounded budget at the entry boundary, so no local command
+    /// inherits a legacy mark.
+    pub fn set_fanout_byte_budget(&mut self, budget: u64) {
+        self.engine.set_fanout_byte_budget(budget);
+    }
+
     /// Sets, for the NEXT applied command, the #632 ad-hoc tool-boundary
     /// semantics marked into its replicated entry (see
     /// [`Engine::set_adhoc_tool_boundaries`]): applied as written on every
@@ -5981,6 +6498,14 @@ impl Journal {
     /// legacy mark.
     pub fn set_adhoc_tool_boundaries(&mut self, enabled: bool) {
         self.engine.set_adhoc_tool_boundaries(enabled);
+    }
+
+    /// Sets whether the next commands run the #2906 ad-hoc script-tool
+    /// semantics (see
+    /// [`Engine::set_adhoc_script_tools`](nanobpmn_engine_core::Engine::set_adhoc_script_tools)):
+    /// applied as written on every replica from the entry's mark.
+    pub fn set_adhoc_script_tools(&mut self, enabled: bool) {
+        self.engine.set_adhoc_script_tools(enabled);
     }
 
     /// The keys of every pending chunked fan-out (#2578), for the standalone
@@ -6097,8 +6622,11 @@ impl Journal {
             self.engine
                 .set_fanout_cap(nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND);
             self.engine
+                .set_fanout_byte_budget(nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND);
+            self.engine
                 .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
             self.engine.set_adhoc_tool_boundaries(true);
+            self.engine.set_adhoc_script_tools(true);
         }
     }
 
@@ -6355,6 +6883,7 @@ impl Journal {
                 stamp: None,
             }
         };
+        self.engine.set_inline_drain_finalize(false);
         match self.engine.apply_command_at(command, now_millis()) {
             Ok(events) => {
                 // The incident's durability is carried by the writer's ordered
@@ -6615,9 +7144,9 @@ impl Journal {
             .engine
             .state()
             .instances
-            .values()
-            .filter(|i| i.variables_spilled)
-            .map(|i| i.key)
+            .iter()
+            .filter(|(_, i)| i.variables_spilled)
+            .map(|(k, _)| *k)
             .collect();
         let mut orphans = Vec::new();
         for key in spilled {
@@ -6768,23 +7297,19 @@ impl Journal {
         if self.fenced {
             return None;
         }
+        // Only the clone runs here; the O(live state) decomposition into the
+        // control skeleton + per-instance payloads is deferred to the off-actor
+        // writer (#3218, `StreamingCapture::into_parts`).
         let full = self.engine.snapshot();
-        // Move the captured state into decomposition (rather than cloning it):
-        // `Engine::snapshot` already cloned the resident `State` off the live
-        // engine, and `decompose_state_for_streaming` consumes it by value, so a
-        // second clone here would keep an unnecessary extra copy of its maps
-        // alive during decomposition — raising peak memory on exactly the
-        // memory-constrained nodes this change targets (#1464 review).
-        let (control_state, resident) = Engine::decompose_state_for_streaming(full.state);
-        let control = nanobpmn_engine_core::EngineSnapshot {
-            state: control_state,
-            partition_id: full.partition_id,
-            next_local: full.next_local,
-            num_partitions: full.num_partitions,
-            now: full.now,
-            start_dispatch_rr: full.start_dispatch_rr,
-            raft_applied: full.raft_applied,
-        };
+        // The variable-spilled resident instances, whose off-heap rows must be
+        // pinned at capture time (a key scan, not a decomposition).
+        let spilled: Vec<Key> = full
+            .state
+            .instances
+            .values()
+            .filter(|i| i.variables_spilled)
+            .map(|i| i.key)
+            .collect();
         let cold_keys: Vec<Key> = self
             .cold
             .as_ref()
@@ -6806,28 +7331,17 @@ impl Journal {
             // snapshot writer: a definitive absence it hits is reported to the
             // leader-propose machinery (#1447) before the build fails closed.
             absences: self.replicated_apply.then(|| self.orphans.inbox.clone()),
-            pins: self.pin_offheap_rows(
-                cold_keys.iter().copied().chain(
-                    resident
-                        .iter()
-                        .filter(|s| s.instance.variables_spilled)
-                        .map(|s| s.instance.key),
-                ),
-            ),
+            pins: self.pin_offheap_rows(cold_keys.iter().copied().chain(spilled.iter().copied())),
             // Lean mode (#1893): the var store's capture-bound read view over
             // the variable-spilled instances, so a re-spill after capture
             // never leaks a newer payload into the snapshot.
-            varstore_pin: self.varstore.as_ref().map(|vs| {
-                vs.pin_view(
-                    resident
-                        .iter()
-                        .filter(|s| s.instance.variables_spilled)
-                        .map(|s| s.instance.key),
-                )
-            }),
+            varstore_pin: self
+                .varstore
+                .as_ref()
+                .map(|vs| vs.pin_view(spilled.iter().copied())),
         };
         Some((
-            crate::snapstream::StreamingCapture { control, resident },
+            crate::snapstream::StreamingCapture::deferred(full),
             cold_keys,
             stores,
         ))
@@ -7065,13 +7579,53 @@ impl Journal {
         // incident BEFORE the seal), collecting the cold keys proven ABSENT so
         // they are excluded from the streaming write. No whole-set fold happens
         // here — each peeked row is dropped before the next is read.
+        // Every phase runs ON the engine actor, so its duration is time no
+        // command is served. Log each phase so a stalled drain names the phase
+        // it is stuck in (#3270), and warn when the whole capture is slow.
+        let started = std::time::Instant::now();
+        tracing::debug!("snapshot capture: validating off-heap rows");
         let absent_cold = self.validate_offheap_for_streaming()?;
+        let validated = started.elapsed();
+        tracing::debug!(
+            elapsed_ms = validated.as_millis() as u64,
+            "snapshot capture: collecting streaming parts"
+        );
         let (capture, cold_keys, stores) = self.streaming_snapshot_parts()?;
         let cold_keys: Vec<Key> = cold_keys
             .into_iter()
             .filter(|k| !absent_cold.contains(k))
             .collect();
+        let parts = started.elapsed();
+        tracing::debug!(
+            elapsed_ms = parts.as_millis() as u64,
+            "snapshot capture: sealing the active segment"
+        );
         let covered = self.rotate_sealing()?;
+        let total = started.elapsed();
+        let fields = (
+            validated.as_millis() as u64,
+            parts.saturating_sub(validated).as_millis() as u64,
+            total.saturating_sub(parts).as_millis() as u64,
+            cold_keys.len(),
+        );
+        if total >= SLOW_CAPTURE_WARN {
+            tracing::warn!(
+                validate_ms = fields.0,
+                parts_ms = fields.1,
+                seal_ms = fields.2,
+                cold_rows = fields.3,
+                "snapshot capture held the engine actor for {} ms (no commands served meanwhile)",
+                total.as_millis()
+            );
+        } else {
+            tracing::debug!(
+                validate_ms = fields.0,
+                parts_ms = fields.1,
+                seal_ms = fields.2,
+                cold_rows = fields.3,
+                "snapshot capture finished"
+            );
+        }
         Some((capture, cold_keys, stores, covered))
     }
 
@@ -7107,7 +7661,10 @@ impl Journal {
             .filter(|i| i.variables_spilled)
             .map(|i| i.key)
             .collect();
-        for key in spilled_keys {
+        let validate_started = std::time::Instant::now();
+        let spilled_total = spilled_keys.len();
+        for (i, key) in spilled_keys.into_iter().enumerate() {
+            log_validate_progress("spilled", i, spilled_total, validate_started);
             match self.peek_spilled_variables(key) {
                 Ok(Some(_)) => {}
                 Ok(None) if !strict => {
@@ -7150,7 +7707,9 @@ impl Journal {
             .as_ref()
             .map(|c| c.index.keys().collect())
             .unwrap_or_default();
-        for key in cold_keys {
+        let cold_total = cold_keys.len();
+        for (i, key) in cold_keys.into_iter().enumerate() {
+            log_validate_progress("cold", i, cold_total, validate_started);
             match self.peek_cold_instance(key) {
                 Ok(Some(())) => {}
                 Ok(None) if !strict => {
@@ -7680,6 +8239,189 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #2815: a caller's command the engine rejects is a `FAIL` audit entry
+    /// on EVERY journal apply path, the clock-less `apply_command` (the local
+    /// deployment path) as much as `apply_command_at`.
+    #[test]
+    fn every_apply_path_audits_a_rejected_callers_command() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        let bob = Some(Arc::new(CallerClaims::user("bob")));
+        crate::caller_scope::run_as(bob.clone(), || {
+            assert!(
+                journal
+                    .apply_command(Command::cancel_instance(4242))
+                    .is_err()
+            );
+        });
+        crate::caller_scope::run_as(bob, || {
+            assert!(
+                journal
+                    .apply_command_at(Command::cancel_instance(4243), 5)
+                    .is_err()
+            );
+        });
+        let mut keys: Vec<_> = store
+            .audit_logs()
+            .into_iter()
+            .filter(|r| r.result == "FAIL")
+            .filter_map(|r| r.entity_key)
+            .collect();
+        keys.sort_unstable();
+        assert_eq!(keys, vec![4242, 4243]);
+    }
+
+    /// #2815 review: a rejection on a fresh journal (engine clock still zero)
+    /// is stamped with wall-clock time, never 1970.
+    #[test]
+    fn a_rejection_on_a_fresh_journal_carries_wall_clock_time() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        let before = now_millis();
+        crate::caller_scope::run_as(Some(Arc::new(CallerClaims::user("bob"))), || {
+            assert!(
+                journal
+                    .apply_command(Command::cancel_instance(4242))
+                    .is_err()
+            );
+        });
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert!(fail.timestamp_ms >= before, "{fail:?}");
+    }
+
+    /// #3409 review: a preflight denial is stamped with the host clock, not
+    /// the engine clock (here still zero: the last applied command's time).
+    #[test]
+    fn a_preflight_denial_carries_wall_clock_time() {
+        use nanobpmn_engine_core::CallerClaims;
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        journal
+            .apply_command_at(
+                Command::Identity {
+                    command: nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(
+                        nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                            authorizations_enabled: true,
+                            multi_tenancy_checks_enabled: false,
+                        },
+                    ),
+                    local_users_enabled: false,
+                    stamp_revisions: false,
+                },
+                1,
+            )
+            .map(|_| ())
+            .unwrap();
+        let def = nanobpmn_engine_core::ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let before = now_millis();
+        let bob = CallerClaims::user("bob");
+        assert!(
+            journal
+                .preflight_authorization_audited(&Command::DeployProcess(def), Some(&bob))
+                .is_err()
+        );
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert!(fail.timestamp_ms >= before, "{fail:?}");
+    }
+
+    /// #2815 review: a rejected command's `FAIL` entry names the definition
+    /// its instance is on in the ENGINE when refused, attributed to the
+    /// refusing caller, whatever the trailing read model holds: here its
+    /// instance row is exported but still pre-migration, and the migration is
+    /// exported only after the rejection.
+    #[test]
+    fn a_rejection_names_the_engine_definition_despite_a_delayed_migration_export() {
+        use nanobpmn_engine_core::{CallerClaims, ProcessBuilder};
+        let store = Arc::new(nanobpmn_read_model::ReadStore::open(None).unwrap());
+        let mut journal = Journal::in_memory();
+        journal.set_audit_store(Arc::clone(&store));
+        let mut deploy = |id: &str| {
+            let def = ProcessBuilder::new(id)
+                .start_event("s")
+                .service_task("t", "w")
+                .end_event("e")
+                .connect("s", "t")
+                .connect("t", "e")
+                .build()
+                .unwrap();
+            let (events, _) = journal
+                .apply_command_at(Command::DeployProcess(def), 1)
+                .unwrap();
+            let key = events
+                .iter()
+                .find_map(|e| match e {
+                    Event::ProcessDeployed {
+                        process_definition_key,
+                        ..
+                    } => Some(*process_definition_key),
+                    _ => None,
+                })
+                .unwrap();
+            (events.to_vec(), key)
+        };
+        let (mut early, _) = deploy("p");
+        let (more, target) = deploy("q");
+        early.extend(more.iter().cloned());
+        let (created, _) = journal
+            .apply_command_at(Command::create_instance("p"), 2)
+            .unwrap();
+        early.extend(created.iter().cloned());
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        let job = created
+            .iter()
+            .find_map(|e| match e {
+                Event::JobCreated { job_key, .. } => Some(*job_key),
+                _ => None,
+            })
+            .unwrap();
+        // The read model has the instance on `p` ...
+        store.export(&early.iter().collect::<Vec<_>>()).unwrap();
+        // ... while the engine migrates it to `q`, not yet exported.
+        let (migrated, _) = journal
+            .apply_command_at(
+                Command::migrate_instance(pik, target, vec![("t".into(), "t".into())]),
+                3,
+            )
+            .unwrap();
+        let bob = Some(Arc::new(CallerClaims::user("bob")));
+        crate::caller_scope::run_as(bob, || {
+            assert!(
+                journal
+                    .apply_command_at(Command::update_job_retries(job, -1), 4)
+                    .is_err()
+            );
+        });
+        store.export(&migrated.iter().collect::<Vec<_>>()).unwrap();
+        let fails: Vec<_> = store
+            .audit_logs()
+            .into_iter()
+            .filter(|r| r.result == "FAIL")
+            .collect();
+        assert_eq!(fails.len(), 1, "{fails:#?}");
+        assert_eq!(fails[0].facts.process_instance_key, Some(pik));
+        assert_eq!(fails[0].facts.process_definition_key, Some(target));
+        assert_eq!(fails[0].facts.process_definition_id.as_deref(), Some("q"));
+        assert_eq!(fails[0].actor_id.as_deref(), Some("bob"), "{fails:#?}");
+    }
+
     /// #1582: a journal whose writer thread is gone reports non-durable on
     /// `wait_durable` for both real writes and barriers, instead of the
     /// historical "treat as settled" that let a routing gate forward an
@@ -7763,6 +8505,103 @@ mod tests {
             .connect("work", "end")
             .build()
             .expect("valid demo process")
+    }
+
+    /// #3270: the bounded durability wait reports each outcome, and a write
+    /// the writer never answers (a wedged writer) resolves as `TimedOut`
+    /// instead of stranding the waiter.
+    #[tokio::test]
+    async fn bounded_durable_wait_never_strands_the_waiter() {
+        let limit = Duration::from_millis(50);
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).unwrap();
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::Durable
+        );
+        assert_eq!(
+            Commit::ready().wait_durable_within(limit).await,
+            DurableWait::Durable
+        );
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::NotDurable
+        );
+        assert_eq!(
+            Commit::failed().wait_durable_within(limit).await,
+            DurableWait::NotDurable
+        );
+        let (_held, rx) = oneshot::channel::<()>();
+        assert_eq!(
+            Commit::from_ack(rx).wait_durable_within(limit).await,
+            DurableWait::TimedOut
+        );
+    }
+
+    #[test]
+    fn most_stuck_stage_prefers_the_wedged_writer_over_a_fresh_idle_one() {
+        // Partition A wedged in fsync since t=100; partition B just went idle.
+        let slots = [(WriterStage::Fsync, 100), (WriterStage::Idle, 990)];
+        assert_eq!(
+            most_stuck_stage(&slots, 1000),
+            (WriterStage::Fsync, Duration::from_millis(900))
+        );
+        let rev = [(WriterStage::Idle, 990), (WriterStage::Fsync, 100)];
+        assert_eq!(most_stuck_stage(&rev, 1000).0, WriterStage::Fsync);
+        // Even an older idle writer does not mask a busy one.
+        let slots = [(WriterStage::Idle, 0), (WriterStage::Write, 900)];
+        assert_eq!(most_stuck_stage(&slots, 1000).0, WriterStage::Write);
+        assert_eq!(
+            most_stuck_stage(&[], 5),
+            (WriterStage::Idle, Duration::ZERO)
+        );
+    }
+
+    #[test]
+    fn writer_stage_reports_a_wedged_writer_while_another_keeps_transitioning() {
+        let (wedged_tx, wedged_rx) = std::sync::mpsc::channel::<()>();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel::<()>();
+        let wedged = thread::spawn(move || {
+            enter_writer_stage(WriterStage::Fsync);
+            ready_tx.send(()).ok();
+            wedged_rx.recv().ok();
+            enter_writer_stage(WriterStage::Idle);
+        });
+        ready_rx.recv().ok();
+        thread::sleep(Duration::from_millis(5));
+        let healthy = thread::spawn(|| {
+            for _ in 0..100 {
+                enter_writer_stage(WriterStage::Write);
+                enter_writer_stage(WriterStage::Ack);
+                enter_writer_stage(WriterStage::Idle);
+            }
+        });
+        healthy.join().ok();
+        // Other tests' writers share the registry, so assert on membership:
+        // the healthy writer's transitions did not overwrite the wedged slot.
+        assert!(
+            writer_stage_snapshots()
+                .iter()
+                .any(|&(s, _)| s == WriterStage::Fsync)
+        );
+        assert_ne!(writer_stage().0, WriterStage::Idle);
+        wedged_tx.send(()).ok();
+        wedged.join().ok();
+    }
+
+    #[test]
+    fn writer_stage_round_trips_every_stage() {
+        for stage in [
+            WriterStage::Idle,
+            WriterStage::Write,
+            WriterStage::Fsync,
+            WriterStage::Ack,
+            WriterStage::Seal,
+        ] {
+            assert_eq!(WriterStage::from_code(stage.code()), stage);
+        }
     }
 
     /// Epic #1357 failure-injection guard: a poisoned shared-exporter-cell
@@ -7904,6 +8743,122 @@ mod tests {
         assert_eq!(expired.len(), 1);
         assert!(journal.state().jobs[&leased].deadline.is_some());
         assert!(journal.state().jobs[&soft].deadline.is_none());
+    }
+
+    /// #2847: every job-lock expiry — the leader-local soft sweep and the
+    /// journaled durable one — is counted in
+    /// `nanobpm_job_lock_expirations_total`, so 404s on late completes can be
+    /// tied to activation timeouts and re-activation.
+    #[test]
+    fn job_lock_expirations_are_counted_on_both_expiry_paths() {
+        let mut journal = Journal::in_memory();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        for _ in 0..2 {
+            let _ = journal
+                .apply_synced(Command::create_instance("demo"))
+                .unwrap();
+        }
+        let leased = nanobpmn_engine_core::JobActivationOptions {
+            with_lease: true,
+            ..Default::default()
+        };
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_with_options(
+                    "demo-work",
+                    "leased",
+                    1,
+                    10,
+                    0,
+                    leased.clone(),
+                ),
+                0,
+            )
+            .unwrap();
+        let _ = journal.activate_jobs("demo-work", "soft", 1, 10, 0);
+
+        // A second durable lease, expired through `apply_synced` (the
+        // `apply_command` entry point, which bypasses the shared apply body).
+        let _ = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_with_options(
+                    "demo-work",
+                    "leased2",
+                    1,
+                    10,
+                    0,
+                    leased.clone(),
+                ),
+                0,
+            )
+            .unwrap();
+
+        // The per-journal tally is test-local, so each path is asserted to
+        // add EXACTLY its own expiries: a missing or doubled increment on any
+        // one path fails here regardless of concurrent tests.
+        assert_eq!(journal.job_lock_expirations, 0);
+        assert_eq!(journal.expire_jobs(10).len(), 1, "soft lock expires");
+        assert_eq!(journal.job_lock_expirations, 1, "soft sweep counts once");
+        assert!(journal.expire_jobs(10).is_empty(), "nothing left to sweep");
+        assert_eq!(
+            journal.job_lock_expirations, 1,
+            "empty sweep counts nothing"
+        );
+
+        let (durable, _) = journal
+            .apply_command_at(
+                Command::ExpireJobsByDurability {
+                    now: 10,
+                    durable: true,
+                },
+                10,
+            )
+            .unwrap();
+        let durable_n = durable
+            .iter()
+            .filter(|e| matches!(e, Event::JobLockExpired { .. }))
+            .count() as u64;
+        assert_eq!(durable_n, 2, "both durable leases expire");
+        assert_eq!(
+            journal.job_lock_expirations, 3,
+            "durable apply body counts once each"
+        );
+
+        // Re-lease one job, then expire it through `apply_synced`.
+        let _ = journal
+            .apply_command_at(
+                Command::activate_jobs_with_options("demo-work", "leased3", 1, 10, 20, leased),
+                20,
+            )
+            .unwrap();
+        let synced = journal
+            .apply_synced(Command::ExpireJobsByDurability {
+                now: 1_000_000,
+                durable: true,
+            })
+            .unwrap();
+        let synced_n = synced
+            .iter()
+            .filter(|e| matches!(e, Event::JobLockExpired { .. }))
+            .count() as u64;
+        assert_eq!(synced_n, 1, "apply_synced expiry");
+        assert_eq!(journal.job_lock_expirations, 4, "apply_synced counts once");
+        let empty = journal
+            .apply_synced(Command::ExpireJobsByDurability {
+                now: 1_000_000,
+                durable: true,
+            })
+            .unwrap();
+        assert!(empty.is_empty());
+        assert_eq!(
+            journal.job_lock_expirations, 4,
+            "empty durable sweep counts nothing"
+        );
     }
 
     /// #1181 regression: an eventless success (an idempotent settlement replay)
@@ -8104,6 +9059,7 @@ mod tests {
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
         let (events, original) = journal.apply_command_at(copy.clone(), 1).unwrap();
         assert!(!events.is_empty(), "the first copy really deletes");
@@ -9793,12 +10749,12 @@ mod tests {
             .any(|e| matches!(e, Event::ProcessInstanceCompleted { instance_key } if *instance_key == key)));
     }
 
-    /// #1954 review: `DeleteResource`'s live-instance gate is residency
-    /// independent. A replica holding the definition's only live instance
-    /// cold-spilled must reject the deletion exactly as one holding it
-    /// resident does, not accept it against replica-local spill state.
+    /// #1954 review, #3209: `DeleteResource`'s live-instance gate is
+    /// residency independent. A replica holding the definition's only live
+    /// instance cold-spilled must drain the deletion exactly as one holding
+    /// it resident does, never delete it against replica-local spill state.
     #[test]
-    fn resource_deletion_rejects_a_cold_spilled_live_instance_like_a_resident_one() {
+    fn resource_deletion_drains_a_cold_spilled_live_instance_like_a_resident_one() {
         let mut hot = cold_journal();
         let mut cold = cold_journal();
         let mut definition = 0;
@@ -9814,21 +10770,76 @@ mod tests {
             distributed: None,
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
-        let hot_err = hot.apply_synced(delete()).unwrap_err();
-        let cold_err = cold.apply_synced(delete()).unwrap_err();
+        let hot_events = hot.apply_synced(delete()).unwrap();
+        let cold_events = cold.apply_synced(delete()).unwrap();
         assert!(
-            matches!(hot_err, EngineError::ResourceHasLiveInstances { .. }),
-            "{hot_err:?}"
+            matches!(
+                hot_events.as_slice(),
+                [Event::ResourceDeletionDraining { .. }]
+            ),
+            "{hot_events:?}"
         );
-        assert_eq!(format!("{cold_err:?}"), format!("{hot_err:?}"));
+        assert_eq!(cold_events, hot_events);
+        // Hosted: no inline finalize, and the live-gated finalize pages the
+        // cold witness in, so it finalizes nothing on either replica.
+        let finalize = Command::FinalizeResourceDeletion {
+            resource_key: definition,
+        };
+        assert!(hot.apply_synced(finalize.clone()).unwrap().is_empty());
+        assert!(cold.apply_synced(finalize).unwrap().is_empty());
+        assert!(cold.engine.state().process_by_key(definition).is_some());
     }
 
-    /// #2447 review: every live-instance-gated command
-    /// (`Command::live_instance_gate`) — the deciding deletion, the attempt
-    /// begin and an installing fence — rejects a cold-spilled live instance
-    /// exactly as a resident one, and fails closed on a missing cold row, so
-    /// hot and cold replicas never journal different fences.
+    /// #3209 review: `apply_command` / `apply_synced` bypass the shared
+    /// apply body, so they too must never finalize a drained deletion
+    /// inline: ending (here: cancelling) the last RESIDENT instance must not delete the
+    /// definition while another live instance sits cold.
+    #[test]
+    fn apply_synced_never_finalizes_inline_with_a_cold_instance_left() {
+        let mut journal = cold_journal();
+        let cold_key = deploy_and_create(&mut journal);
+        let definition = journal.instance(cold_key).unwrap().process_definition_key;
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        let events = journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        let hot_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        assert!(journal.instance(hot_key).is_some());
+        let drained = journal
+            .apply_synced(Command::DeleteResource {
+                resource_key: definition,
+                distributed: None,
+                attempt: 0,
+                delete_history: false,
+                drain: true,
+            })
+            .unwrap();
+        assert!(
+            matches!(drained.as_slice(), [Event::ResourceDeletionDraining { .. }]),
+            "{drained:?}"
+        );
+        let events = journal
+            .apply_synced(Command::CancelInstance {
+                instance_key: hot_key,
+                terminate_suspended: false,
+            })
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, Event::ResourceDeleted { .. })),
+            "finalized inline with a cold instance still live: {events:?}"
+        );
+        assert!(journal.engine.state().process_by_key(definition).is_some());
+    }
+
+    /// #2447 review, #3209: every live-instance-gated command
+    /// (`Command::live_instance_gate`) — the deciding deletion, a process
+    /// copy and the finalize — decides over a cold-spilled live instance
+    /// exactly as over a resident one, and fails closed on a missing cold
+    /// row, so hot and cold replicas never journal different records.
     #[test]
     fn every_live_instance_gated_command_is_residency_independent() {
         let gated = |definition| {
@@ -9838,14 +10849,17 @@ mod tests {
                     distributed: None,
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 },
-                Command::BeginResourceDeletion {
+                Command::DeleteResource {
                     resource_key: definition,
+                    distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
+                    attempt: 0,
+                    delete_history: false,
+                    drain: true,
                 },
-                Command::FenceResourceDeletion {
+                Command::FinalizeResourceDeletion {
                     resource_key: definition,
-                    release: false,
-                    attempt: 1,
                 },
             ]
         };
@@ -9859,6 +10873,19 @@ mod tests {
                 let key = deploy_and_create(journal);
                 definition = journal.instance(key).unwrap().process_definition_key;
                 lost_key = key;
+                // The finalize reads the live count only while draining:
+                // decide the deletion while the instance is still resident.
+                if index == 2 {
+                    journal
+                        .apply_synced(Command::DeleteResource {
+                            resource_key: definition,
+                            distributed: None,
+                            attempt: 0,
+                            delete_history: false,
+                            drain: true,
+                        })
+                        .unwrap();
+                }
             }
             assert_eq!(cold.force_cold_spill_all(), 1);
             assert_eq!(lost.force_cold_spill_all(), 1);
@@ -9869,17 +10896,15 @@ mod tests {
                 .forget(&[lost_key])
                 .unwrap();
             let command = gated(definition)[index].clone();
-            let hot_err = hot.apply_synced(command.clone()).unwrap_err();
-            let cold_err = cold.apply_synced(command.clone()).unwrap_err();
+            let hot_events = hot.apply_synced(command.clone()).unwrap();
+            let cold_events = cold.apply_synced(command.clone()).unwrap();
             assert!(
-                matches!(hot_err, EngineError::ResourceHasLiveInstances { .. }),
-                "{command:?}: {hot_err:?}"
+                !hot_events
+                    .iter()
+                    .any(|e| matches!(e, Event::ResourceDeleted { .. })),
+                "{command:?}: {hot_events:?}"
             );
-            assert_eq!(
-                format!("{cold_err:?}"),
-                format!("{hot_err:?}"),
-                "{command:?}"
-            );
+            assert_eq!(cold_events, hot_events, "{command:?}");
             let lost_err = lost.apply_synced(command.clone()).unwrap_err();
             assert!(
                 matches!(lost_err, EngineError::InstanceUnavailable { instance_key } if instance_key == lost_key),
@@ -9901,6 +10926,7 @@ mod tests {
             resource_key: definition,
             release: true,
             attempt: 1,
+            drain: true,
         })
         .unwrap();
         assert_eq!(lost.force_cold_spill_all(), 1);
@@ -9915,6 +10941,7 @@ mod tests {
                 resource_key: definition,
                 release: false,
                 attempt: 1,
+                drain: true,
             })
             .unwrap();
         assert!(events.is_empty(), "{events:?}");
@@ -9933,6 +10960,7 @@ mod tests {
             resource_key: definition,
             release: true,
             attempt: 1,
+            drain: true,
         })
         .unwrap();
         assert!(lost.force_cold_spill_all() >= 1);
@@ -9948,6 +10976,7 @@ mod tests {
                 distributed: None,
                 attempt: 1,
                 delete_history: false,
+                drain: true,
             })
             .unwrap_err();
         assert!(
@@ -9973,7 +11002,10 @@ mod tests {
             .forget(&[key])
             .unwrap();
         for resource_key in [0, 0x7fff_ffff_ffff] {
-            let command = Command::BeginResourceDeletion { resource_key };
+            let command = Command::BeginResourceDeletion {
+                resource_key,
+                drain: true,
+            };
             assert_eq!(lost.engine.consulted_live_instance_gate(&command), None);
             let err = lost.apply_synced(command).unwrap_err();
             assert!(
@@ -10000,6 +11032,7 @@ mod tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             },
             &snapshot
         ));
@@ -10030,6 +11063,7 @@ mod tests {
                 distributed: None,
                 attempt: 0,
                 delete_history: false,
+                drain: true,
             })
             .unwrap_err();
         assert!(
@@ -10069,6 +11103,7 @@ mod tests {
             distributed: None,
             attempt: 0,
             delete_history: false,
+            drain: true,
         };
         let err = journal.apply_synced(delete()).unwrap_err();
         assert!(
@@ -10087,11 +11122,13 @@ mod tests {
         );
     }
 
-    /// #2380 (review) — a DISTRIBUTED deletion copy applies an already-decided
-    /// deletion, so a pending cold loss must not make this replica reject it
-    /// while a resident replica applies it (divergence).
+    /// #2380 (review), #3209 — a DISTRIBUTED process deletion copy decides
+    /// drain-or-delete on the live count, so a pending cold loss fails it
+    /// closed exactly like the deciding deletion (a resident replica would
+    /// drain, never delete); a copy of a non-process resource reads no live
+    /// count and is never gated.
     #[test]
-    fn distributed_resource_deletion_is_not_gated_by_a_pending_cold_loss() {
+    fn distributed_resource_deletion_is_gated_by_a_pending_cold_loss_only_for_a_process() {
         let mut journal = cold_journal();
         journal.set_replicated_apply(true);
         let key = deploy_and_create(&mut journal);
@@ -10112,6 +11149,18 @@ mod tests {
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
             attempt: 0,
             delete_history: false,
+            drain: true,
+        });
+        assert!(
+            matches!(result, Err(EngineError::InstanceUnavailable { instance_key }) if instance_key == key),
+            "{result:?}"
+        );
+        let result = journal.apply_synced(Command::DeleteResource {
+            resource_key: definition,
+            distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Form),
+            attempt: 0,
+            delete_history: false,
+            drain: true,
         });
         assert!(
             !matches!(result, Err(EngineError::InstanceUnavailable { .. })),
@@ -10617,7 +11666,9 @@ mod tests {
         let snapshot = journal.engine_snapshot();
         let mut recovered = Journal::in_memory();
         recovered.set_cold_spill(Arc::clone(&store), 1, 0);
-        recovered.restore_engine_from_snapshot(snapshot);
+        recovered
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         assert!(
             recovered.instance(live_key).is_some(),
             "recovery restored the live instance"
@@ -11033,6 +12084,265 @@ mod tests {
         assert!(!journal.engine.is_variables_spilled(key), "rehydrated");
     }
 
+    /// #3397: a call activity's output mapping written into a SPILLED parent
+    /// root scope must be visible to the parent's next job. The spilled set is
+    /// merged with post-spill writes, the newest value winning — never the
+    /// stale spilled payload.
+    #[test]
+    fn call_activity_output_into_spilled_parent_reaches_the_next_job() {
+        use nanobpmn_engine_core::{IoMapping, Mapping, ProcessBuilder, Value};
+
+        fn child() -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("child")
+                .start_event("c_start")
+                .service_task("c_work", "child-work")
+                .end_event("c_end")
+                .connect("c_start", "c_work")
+                .connect("c_work", "c_end")
+                .build()
+                .expect("valid child")
+        }
+        fn parent() -> nanobpmn_engine_core::ProcessDefinition {
+            ProcessBuilder::new("parent")
+                .start_event("start")
+                .call_activity_with_propagation("implement", "child", true, false)
+                .with_io(
+                    "implement",
+                    IoMapping {
+                        inputs: Vec::new(),
+                        outputs: vec![Mapping {
+                            source: "=status".to_string(),
+                            target: "status".to_string(),
+                        }],
+                    },
+                )
+                .service_task("record", "record-work")
+                .end_event("done")
+                .connect("start", "implement")
+                .connect("implement", "record")
+                .connect("record", "done")
+                .build()
+                .expect("valid parent")
+        }
+
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_spill(Arc::clone(&store), 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(child()))
+            .unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent()))
+            .unwrap();
+
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("status".to_string(), Value::Null);
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("parent", vars))
+            .unwrap();
+        let parent_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+
+        // Spill the parent (parked on the call activity) while the child runs.
+        // The sweep may not pick a job-less parent; shed it by hand exactly as
+        // the sweep would (the production incident had such rows on disk).
+        if !journal.engine.is_variables_spilled(parent_key) {
+            let payload = journal
+                .engine
+                .spill_variables(parent_key)
+                .expect("spillable");
+            store.put(parent_key, &payload).expect("row written");
+        }
+        assert!(
+            journal.engine.is_variables_spilled(parent_key),
+            "the call-activity-parked parent spilled its root payload"
+        );
+
+        let child_jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+        assert_eq!(child_jobs.len(), 1, "the child job activates");
+        let mut out = std::collections::BTreeMap::new();
+        out.insert("status".to_string(), Value::Str("opened".to_string()));
+        let _ = journal
+            .apply_synced(Command::complete_job_with(child_jobs[0].key, out))
+            .unwrap();
+        // Re-spill whatever went resident, then activate the parent's next job.
+        journal.force_spill_scan();
+
+        let jobs = journal.activate_jobs("record-work", "w", 1, 60_000, 0);
+        assert_eq!(jobs.len(), 1, "the parent's next job activates");
+        assert_eq!(
+            jobs[0].variables.get("status"),
+            Some(&Value::Str("opened".to_string())),
+            "the child's mapped output wins over the stale spilled value"
+        );
+        assert_eq!(
+            jobs[0].variables.get("data"),
+            Some(&Value::Str("payload".to_string())),
+            "the untouched spilled variable is restored"
+        );
+    }
+
+    /// Parent `parent` calling `child` (a job `child-work`, or a user task),
+    /// propagating `status` back; after the call activity an exclusive
+    /// gateway reads the untouched root variable `data` before any job
+    /// activates, routing to `record` (job `record-work`) or `wrong`.
+    fn spilled_parent_fixture(
+        journal: &mut Journal,
+        store: &Arc<crate::varspill::VarSpillStore>,
+        child_user_task: bool,
+    ) -> Key {
+        use nanobpmn_engine_core::{IoMapping, Mapping, ProcessBuilder, Value};
+
+        let c = ProcessBuilder::new("child").start_event("c_start");
+        let c = if child_user_task {
+            c.user_task("c_work")
+        } else {
+            c.service_task("c_work", "child-work")
+        };
+        let child = c
+            .end_event("c_end")
+            .connect("c_start", "c_work")
+            .connect("c_work", "c_end")
+            .build()
+            .expect("valid child");
+        let parent = ProcessBuilder::new("parent")
+            .start_event("start")
+            .call_activity_with_propagation("implement", "child", true, false)
+            .with_io(
+                "implement",
+                IoMapping {
+                    inputs: Vec::new(),
+                    outputs: vec![Mapping {
+                        source: "=status".to_string(),
+                        target: "status".to_string(),
+                    }],
+                },
+            )
+            .exclusive_gateway("route")
+            .service_task("record", "record-work")
+            .service_task("wrong", "wrong-work")
+            .end_event("done")
+            .end_event("wrong_done")
+            .connect("start", "implement")
+            .connect("implement", "route")
+            .connect_when("route", "record", "=data = \"payload\"")
+            .connect_when("route", "wrong", "=not(data = \"payload\")")
+            .connect("record", "done")
+            .connect("wrong", "wrong_done")
+            .build()
+            .expect("valid parent");
+        let _ = journal.apply_synced(Command::DeployProcess(child)).unwrap();
+        let _ = journal
+            .apply_synced(Command::DeployProcess(parent))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("status".to_string(), Value::Null);
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("parent", vars))
+            .unwrap();
+        let parent_key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        if !journal.engine.is_variables_spilled(parent_key) {
+            let payload = journal
+                .engine
+                .spill_variables(parent_key)
+                .expect("spillable");
+            store.put(parent_key, &payload).expect("row written");
+        }
+        assert!(journal.engine.is_variables_spilled(parent_key));
+        parent_key
+    }
+
+    /// #3397 review: the parent's continuation (a gateway reading an
+    /// untouched spilled root variable) runs inside the child's completion,
+    /// before any job activates, so the activation-time merge cannot mask a
+    /// missing eager restore: without it the gateway sees `data` absent and
+    /// routes to `wrong`.
+    #[test]
+    fn spilled_parent_gateway_reads_restored_variables_during_child_completion() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+        journal.set_spill(Arc::clone(&store), 0);
+        let _parent = spilled_parent_fixture(&mut journal, &store, false);
+
+        let child_jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+        assert_eq!(child_jobs.len(), 1);
+        let mut out = std::collections::BTreeMap::new();
+        out.insert("status".to_string(), Value::Str("opened".to_string()));
+        let _ = journal
+            .apply_synced(Command::complete_job_with(child_jobs[0].key, out))
+            .unwrap();
+        assert!(
+            journal
+                .activate_jobs("wrong-work", "w", 1, 60_000, 0)
+                .is_empty(),
+            "the gateway must not evaluate against the empty spill placeholder"
+        );
+        assert_eq!(
+            journal
+                .activate_jobs("record-work", "w", 1, 60_000, 0)
+                .len(),
+            1,
+            "the gateway read the restored `data`"
+        );
+    }
+
+    /// #3397 review: a retried settlement of an already-settled job or a
+    /// terminal user task resolves without cascading, so an unreadable spill
+    /// row on its (now re-spilled) owner's ancestor must not turn the normal
+    /// replay/terminal result into `InstanceUnavailable`.
+    #[test]
+    fn settled_retry_ignores_unreadable_spill_rows_of_its_ancestors() {
+        use nanobpmn_engine_core::Value;
+
+        for user_task in [false, true] {
+            let path = restart_store_path(if user_task {
+                "retry-ut-3397"
+            } else {
+                "retry-job-3397"
+            });
+            let mut journal = Journal::in_memory();
+            let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&path)).unwrap());
+            journal.set_spill(Arc::clone(&store), 0);
+            let parent = spilled_parent_fixture(&mut journal, &store, user_task);
+
+            let mut out = std::collections::BTreeMap::new();
+            out.insert("status".to_string(), Value::Str("opened".to_string()));
+            let settle = if user_task {
+                let task_key = *journal
+                    .engine
+                    .state()
+                    .user_tasks
+                    .keys()
+                    .next()
+                    .expect("child user task");
+                Command::CompleteUserTask {
+                    user_task_key: task_key,
+                    variables: out,
+                }
+            } else {
+                let jobs = journal.activate_jobs("child-work", "w", 1, 60_000, 0);
+                Command::complete_job_with(jobs[0].key, out)
+            };
+            let _ = journal.apply_synced(settle.clone()).unwrap();
+
+            // Re-spill the parent, then make its row unreadable.
+            if !journal.engine.is_variables_spilled(parent) {
+                let payload = journal.engine.spill_variables(parent).expect("spillable");
+                store.put(parent, &payload).expect("row written");
+            }
+            corrupt_row(&path, "spill", "vars", parent);
+
+            if let Err(EngineError::InstanceUnavailable { .. }) = journal.apply_synced(settle) {
+                panic!(
+                    "a settled retry (user_task={user_task}) must not read its ancestors' spill rows"
+                );
+            }
+        }
+    }
+
     #[test]
     fn migration_of_a_spilled_instance_arms_boundaries_with_restored_variables() {
         use nanobpmn_engine_core::{Event, ProcessBuilder, Value};
@@ -11283,7 +12593,9 @@ mod tests {
             src.engine_snapshot()
         };
 
-        receiver.restore_engine_from_snapshot(captured);
+        receiver
+            .restore_engine_from_snapshot(captured)
+            .expect("restore");
 
         assert!(!receiver.is_fresh());
         assert_eq!(
@@ -11331,6 +12643,75 @@ mod tests {
             journal.engine.resident_spillable_count() <= CAP + super::SPILL_CHECK_INTERVAL as usize,
             "the backstop still bounds resident spill candidates near the cap"
         );
+    }
+
+    /// #3188 ratchet: the drain's backstop scan rate must not depend on where
+    /// the pre-created backlog happened to stop. A FIFO drain rehydrates one
+    /// spilled instance per activation and completes it, so the resident spill
+    /// candidate count stays flat for the whole drain. When the create flood
+    /// stopped with that count just under the cap, the skip window (the headroom
+    /// left under the cap) was tiny, so the drain ran a full O(backlog) scan
+    /// every few hundred completions instead of every `cap/8`: at 750k (cap
+    /// 262,144) the scan rate jumped ~7x over 600k and drain collapsed ~9x.
+    /// Every scan must leave at least the `cap/8` window, whatever the backlog
+    /// size, so drain scans stay bounded by completions / (cap/8).
+    #[test]
+    fn spill_backstop_drain_scan_rate_is_independent_of_backlog_size() {
+        use nanobpmn_engine_core::Value;
+
+        const CAP: usize = 4096;
+        let window = CAP / 8;
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("payload".to_string()));
+        // Sweep where the flood stops inside a shed window, including just short
+        // of the cap (the 750k cell's shape) and right after a shed (600k's).
+        for extra in [0, window / 2, window - 64, window - 8] {
+            let backlog = 2 * CAP + extra;
+            let mut journal = Journal::in_memory();
+            let store =
+                Arc::new(crate::varspill::VarSpillStore::open(None).expect("in-memory store"));
+            journal.set_var_spill_adaptive(
+                Arc::clone(&store),
+                u64::MAX,
+                u64::MAX,
+                u64::MAX,
+                0,
+                CAP,
+            );
+            let _ = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            for _ in 0..backlog {
+                let _ = journal
+                    .apply_synced(Command::create_instance_with("demo", vars.clone()))
+                    .unwrap();
+            }
+            let scans_before = journal.spill_scan_count();
+            let mut completed = 0usize;
+            loop {
+                let jobs = journal.activate_jobs("demo-work", "w", 32, 600_000, 0);
+                if jobs.is_empty() {
+                    break;
+                }
+                for job in jobs {
+                    let _ = journal
+                        .apply_synced(Command::complete_job(job.key))
+                        .unwrap();
+                    completed += 1;
+                }
+            }
+            assert_eq!(completed, backlog, "the drain completes the whole backlog");
+            let scans = journal.spill_scan_count() - scans_before;
+            // A drain job charges the window twice (its activation rehydrates a
+            // candidate, its completion touches it), so a full window lasts
+            // cap/16 jobs.
+            let bound = (2 * completed / window) as u64 + 2;
+            assert!(
+                scans <= bound,
+                "backlog {backlog}: {scans} backstop scans during a {completed}-job drain \
+                 (bound {bound}: one per cap/16 completions)"
+            );
+        }
     }
 
     #[test]
@@ -11560,7 +12941,16 @@ mod tests {
         // cap. The window is also charged by resident-instance growth.
         use nanobpmn_engine_core::Value;
 
-        const CAP: usize = 8192;
+        // #3484: the loop samples the O(resident) reference scan after every
+        // create (and in a debug build each backstop scan re-derives the
+        // candidate index too), so the test is quadratic in CAP: 8192 timed
+        // out at nextest's 180 s debug limit. The smallest cap whose cap/8
+        // skip window is not below the SPILL_CHECK_INTERVAL floor keeps the
+        // property: an uncharged window of cap/8 two-candidate creates
+        // overshoots the cap/8 headroom by cap/8, far over the `+ 2` slack
+        // (verified: with the charge check disabled this fails at 2304).
+        const CAP: usize = 2048;
+        const _: () = assert!(CAP / 8 >= super::SPILL_CHECK_INTERVAL as usize);
         let child = ProcessBuilder::new("mc_child")
             .start_event("cs")
             .service_task("cwork", "child-work")
@@ -11890,7 +13280,9 @@ mod tests {
             if replace {
                 journal.replace_engine(Engine::from_snapshot(source.engine.snapshot()));
             } else {
-                journal.restore_engine_from_snapshot(source.engine.snapshot());
+                journal
+                    .restore_engine_from_snapshot(source.engine.snapshot())
+                    .expect("restore");
             }
             let _ = journal
                 .apply_synced(Command::create_instance_with("demo", vars.clone()))
@@ -11931,6 +13323,10 @@ mod tests {
         assert_eq!(super::spill_backstop_plan(8000, 9000), (7000, 1000));
         // Far under the cap the skip is still clamped to cap/8 (#2866 review).
         assert_eq!(super::spill_backstop_plan(8000, 100), (8000, 1000));
+        // Under the cap but above low-water still sheds to low-water, so the
+        // skip keeps the full cap/8 window (#3188), not the sliver under the cap.
+        assert_eq!(super::spill_backstop_plan(8000, 7900), (7000, 1000));
+        assert_eq!(super::spill_backstop_plan(8000, 7000), (8000, 1000));
         assert_eq!(super::spill_backstop_plan(1, 3), (1, 256));
         assert_eq!(super::spill_backstop_plan(0, 5), (0, 256));
     }
@@ -12002,7 +13398,9 @@ mod tests {
         let mut journal = Journal::in_memory_partition(0);
         journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
 
-        journal.restore_engine_from_snapshot(captured);
+        journal
+            .restore_engine_from_snapshot(captured)
+            .expect("restore");
 
         // The snapshot's terminal shell is shed (it never flows through this node's
         // exporter, so it must not linger in hot state), while the live instance
@@ -12032,6 +13430,13 @@ mod tests {
             .try_recv()
             .expect("snapshot adoption must queue the correlation-GC disable marker");
         assert!(marker.disable_correlation_gc && marker.events.is_empty());
+        // #2589: the marker carries the adopted state (taken before the
+        // terminal-shell eviction) for the read-model reseed.
+        let adopted = marker
+            .adopted_state
+            .as_ref()
+            .expect("the adoption marker must carry the adopted state for the reseed");
+        assert!(adopted.instances.contains_key(&completed_key));
         let batch = rx
             .try_recv()
             .expect("exporter must still receive events after a snapshot install");
@@ -12519,7 +13924,9 @@ mod tests {
         let mut journal = Journal::in_memory();
         let store = Arc::new(crate::varspill::VarSpillStore::open(Some(path)).unwrap());
         journal.set_spill(store, usize::MAX);
-        journal.restore_engine_from_snapshot(snapshot);
+        journal
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         journal
     }
 
@@ -12619,7 +14026,9 @@ mod tests {
         assert_eq!(journal.cold_count(), 1, "live cold state untouched");
 
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(snapshot);
+        rebooted
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         assert!(rebooted.instance(key).is_some(), "recovered after restart");
         assert_eq!(
             rebooted.activate_jobs("demo-work", "w", 1, 60_000, 0).len(),
@@ -12936,6 +14345,73 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// #2589 review: on the shared multi-partition writer the snapshot
+    /// adoption's reconcile marker rides the writer queue like a projection
+    /// fence. The writer acks a write BEFORE forwarding its events, so a marker
+    /// sent straight to the exporter channel could overtake a pre-adoption
+    /// write, and the exporter would then project those older events over the
+    /// adopted state. The adoption also leaves a durable "reconcile pending"
+    /// marker for a restart before the exporter reconciles.
+    #[test]
+    fn adoption_marker_trails_pending_writes_on_the_shared_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-journal-2589-{}-{:?}",
+            std::process::id(),
+            std::thread::current().id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        {
+            let captured = {
+                let mut src = Journal::in_memory_partition(0);
+                let _ = src.apply_synced(Command::DeployProcess(demo())).unwrap();
+                let _ = src.apply_synced(Command::create_instance("demo")).unwrap();
+                src.engine_snapshot()
+            };
+            let (writer, recovery) = SharedWriter::open_segmented(&dir, &[0], 1, None).unwrap();
+            let mut engines: BTreeMap<u64, nanobpmn_engine_core::Engine> =
+                recovery.engines.into_iter().collect();
+            let mut j0 = Journal::from_engine_shared(0, engines.remove(&0).unwrap(), true, &writer);
+            let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+            j0.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+            // Several pre-adoption writes still in the writer's queue.
+            let mut commits = Vec::new();
+            for _ in 0..8 {
+                let (_, commit) = j0
+                    .apply_command(Command::DeployProcess(demo()))
+                    .expect("deploy");
+                commits.push(commit);
+            }
+            j0.restore_engine_from_snapshot(captured).expect("restore");
+            for commit in commits {
+                commit.blocking_wait();
+            }
+            let mut events_before_marker = 0usize;
+            let marker = loop {
+                let batch = rx
+                    .recv_timeout(std::time::Duration::from_secs(10))
+                    .expect("the adoption marker reaches the exporter");
+                if batch.adopted_state.is_some() {
+                    break batch;
+                }
+                events_before_marker += 1;
+            };
+            assert_eq!(
+                events_before_marker, 8,
+                "every pre-adoption write must reach the exporter before the marker"
+            );
+            let pending = marker
+                .reseed_pending
+                .as_ref()
+                .expect("a durable journal persists the reconcile-pending marker");
+            assert!(pending.exists());
+            assert_eq!(
+                crate::seglog::pending_reseeds(&dir, 0).unwrap(),
+                vec![pending.clone()]
+            );
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// #1487 RED/GREEN: a lean variable spill taken while a Raft entry is being
     /// applied (before its frame is durable) must not reach the variables
     /// recovery loads. Crash with the frame torn (never written), restart lean:
@@ -13093,7 +14569,9 @@ mod tests {
 
         let mut rebooted = Journal::in_memory();
         rebooted.set_varstore(Arc::clone(&varstore));
-        rebooted.restore_engine_from_snapshot(snap);
+        rebooted
+            .restore_engine_from_snapshot(snap)
+            .expect("restore");
         if let Some(stored) = varstore.try_get(key).unwrap() {
             rebooted.engine.install_variables(key, stored);
         }
@@ -13660,7 +15138,9 @@ mod tests {
         // backlog — but the journaled supersede in the surviving tail must
         // re-park the still-pending report.
         let adopted = journal.engine_snapshot();
-        journal.restore_engine_from_snapshot(adopted);
+        journal
+            .restore_engine_from_snapshot(adopted)
+            .expect("restore");
         assert_eq!(
             journal.orphan_backlog(),
             vec![keys[0]],
@@ -13718,7 +15198,9 @@ mod tests {
         let sink = Arc::new(RecordingSink::default());
         receiver.set_orphan_sink(sink.clone());
         receiver.set_orphan_leadership(true);
-        receiver.restore_engine_from_snapshot(snap);
+        receiver
+            .restore_engine_from_snapshot(snap)
+            .expect("restore");
         assert_eq!(
             receiver.orphan_backlog(),
             vec![keys[0]],
@@ -13731,7 +15213,7 @@ mod tests {
         other.set_replicated_apply(true);
         other.set_orphan_leadership(true);
         let own = other.engine_snapshot();
-        other.restore_engine_from_snapshot(own);
+        other.restore_engine_from_snapshot(own).expect("restore");
         assert!(other.orphan_backlog().is_empty(), "no cross-partition park");
 
         drop(store);
@@ -13782,7 +15264,7 @@ mod tests {
         );
         // The payload is restored before adoption.
         store.put(keys[0], &saved).unwrap();
-        journal.restore_engine_from_snapshot(snap);
+        journal.restore_engine_from_snapshot(snap).expect("restore");
         assert!(
             journal.orphan_backlog().is_empty(),
             "a restored payload settles the rebuilt report"
@@ -14400,6 +15882,44 @@ mod tests {
         assert!(journal.orphan_backlog().is_empty(), "not yet absorbed");
         journal.drain_orphan_backlog();
         assert_eq!(journal.orphan_backlog(), vec![keys[0]], "reported");
+        drop(journal);
+        let _ = std::fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    // #3218: the engine-actor capture only clones; the O(live state)
+    // decomposition is deferred to the off-actor writer, and the deferred
+    // capture decomposes to exactly what an on-actor decomposition produced.
+    #[test]
+    fn streaming_capture_defers_decomposition_off_the_actor() {
+        let path = restart_store_path("deferred-decompose-3218");
+        let (journal, keys) = spilled_journal(&path, 3);
+        let (capture, _cold_keys, stores) = journal.streaming_snapshot_parts().unwrap();
+        assert!(
+            capture.is_deferred(),
+            "the actor-side capture must not decompose (#3218)"
+        );
+        // The spilled rows are still pinned at capture time, from a key scan.
+        let pinned = stores.varstore_pin.is_some() || !stores.pins.is_empty();
+        assert!(pinned, "spilled instances pinned at capture");
+        assert_eq!(
+            capture.state().snapshot_format_version(),
+            journal.engine.snapshot().state.snapshot_format_version()
+        );
+
+        let full = journal.engine.snapshot();
+        let (want_state, want_resident) = Engine::decompose_state_for_streaming(full.state);
+        let (control, resident) = capture.into_parts();
+        assert_eq!(
+            serde_json::to_value(&control.state).unwrap(),
+            serde_json::to_value(&want_state).unwrap()
+        );
+        assert_eq!(
+            serde_json::to_value(&resident).unwrap(),
+            serde_json::to_value(&want_resident).unwrap()
+        );
+        assert_eq!(resident.len(), keys.len());
+        assert_eq!(control.partition_id, full.partition_id);
+        assert_eq!(control.next_local, full.next_local);
         drop(journal);
         let _ = std::fs::remove_dir_all(path.parent().unwrap());
     }
@@ -15261,7 +16781,7 @@ mod tests {
     // #1383: a spilled instance whose variable row is DEFINITIVELY absent (the
     // store reads fine, the row is gone) must not block snapshots forever — its
     // variables are already lost, and failing closed only stalled compaction for
-    // every other instance (23 days, 5.5 GiB on merlin). The fold quarantines
+    // every other instance (23 days, 5.5 GiB on the engine host). The fold quarantines
     // it: snapshotted resident with an empty variable set; every other spilled
     // instance keeps its payload.
     #[test]
@@ -15518,7 +17038,9 @@ mod tests {
             let mut journal = Journal::open(&journal_path).unwrap();
             let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&new_path)).unwrap());
             journal.set_spill(store, usize::MAX);
-            journal.restore_engine_from_snapshot(legacy);
+            journal
+                .restore_engine_from_snapshot(legacy)
+                .expect("restore");
             assert!(
                 journal.engine.is_variables_spilled(key),
                 "precondition: orphan"
@@ -15722,7 +17244,9 @@ mod tests {
         let mut orphan_journal = Journal::in_memory();
         let store = Arc::new(crate::varspill::VarSpillStore::open(Some(&new_path)).unwrap());
         orphan_journal.set_spill(store, 0);
-        orphan_journal.restore_engine_from_snapshot(legacy);
+        orphan_journal
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
         assert!(orphan_journal.engine.is_variables_spilled(key));
 
         // Activation discovers the orphan, quarantines it and raises the
@@ -15905,7 +17429,9 @@ mod tests {
         let legacy = journal.engine.snapshot();
         drop(journal);
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(legacy);
+        rebooted
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
 
         assert!(rebooted.try_engine_snapshot_quarantining().is_none());
         assert!(rebooted.reconcile_offheap_orphans().is_empty());
@@ -15926,7 +17452,9 @@ mod tests {
         let legacy = journal.engine.snapshot();
         drop(journal);
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(legacy);
+        rebooted
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
 
         for command in [
             Command::migrate_instance(keys[0], 0, Vec::new()),
@@ -15984,7 +17512,9 @@ mod tests {
         drop(journal);
         let vpath = restart_store_path("orphan-lean-unwired-vs");
         let mut rebooted = Journal::in_memory();
-        rebooted.restore_engine_from_snapshot(legacy);
+        rebooted
+            .restore_engine_from_snapshot(legacy)
+            .expect("restore");
         let varstore = Arc::new(crate::varstore::VarStore::open(Some(&vpath)).unwrap());
         rebooted.set_varstore(varstore);
 
@@ -16071,7 +17601,9 @@ mod tests {
         );
 
         // A healthy, self-contained snapshot is installed.
-        journal.restore_engine_from_snapshot(healthy);
+        journal
+            .restore_engine_from_snapshot(healthy)
+            .expect("restore");
         assert!(journal.orphan_backlog().is_empty(), "backlog discarded");
         assert!(
             !journal.orphans.inbox.contains(keys[0] + 1),
@@ -16444,17 +17976,22 @@ mod tests {
         let mut attempt = 0;
         for (i, step) in ["begin", "abort", "begin", "decide"].iter().enumerate() {
             let command = match *step {
-                "begin" => Command::BeginResourceDeletion { resource_key: key },
+                "begin" => Command::BeginResourceDeletion {
+                    resource_key: key,
+                    drain: true,
+                },
                 "abort" => Command::FenceResourceDeletion {
                     resource_key: key,
                     release: true,
                     attempt,
+                    drain: true,
                 },
                 _ => Command::DeleteResource {
                     resource_key: key,
                     distributed: None,
                     attempt,
                     delete_history: false,
+                    drain: true,
                 },
             };
             let (events, c) = j
@@ -17277,7 +18814,9 @@ mod tests {
             .apply_command(Command::DeployProcess(gateway_race()))
             .expect("deploy");
         let snapshot = journal.engine().snapshot();
-        journal.restore_engine_from_snapshot(snapshot);
+        journal
+            .restore_engine_from_snapshot(snapshot)
+            .expect("restore");
         let (events, _) = journal.apply_command(create_race()).expect("create");
         assert!(!latches_gateway_runtime(&events), "{events:?}");
         journal.replace_engine(nanobpmn_engine_core::Engine::new());

@@ -239,6 +239,11 @@ pub enum FieldRule {
     /// and its value projected field by field with the given (drift-guarded)
     /// rules for `S`.
     StructMap(&'static [(&'static str, FieldRule)]),
+    /// `ProcessInstance.migrations` (#3391): a chronological list of records,
+    /// projected like [`FieldRule::Exact`] (record order kept), with each
+    /// record's `carried` and `kept` rows re-sorted by their canonical key (raw-key
+    /// order is permuted by a remint).
+    MigrationLog,
 }
 
 /// Every serialized field of `EngineSnapshot` (`src/engine/memory.rs`).
@@ -283,6 +288,9 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("pending_fanouts", FieldRule::Exact),
     ("fanout_continuations_latched", FieldRule::Exact),
     ("enforcement_policy_latched", FieldRule::Exact),
+    ("adhoc_script_tools_latched", FieldRule::Exact),
+    ("identity_revision_latched", FieldRule::Exact),
+    ("receive_task_latched", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
     ("message_start_subscriptions", FieldRule::Exact),
@@ -305,6 +313,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
         FieldRule::Exact,
     ),
     ("staged_identity_ever_used", FieldRule::Exact),
+    ("model_capabilities_ever_used", FieldRule::Exact),
     (
         "staged_deployment_install_marker_ever_used",
         FieldRule::Exact,
@@ -317,6 +326,11 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("deletion_fence_released", FieldRule::EntityMap),
     ("deletion_release_outbox", FieldRule::EntityMap),
     ("resource_deletion_fence_used", FieldRule::Exact),
+    ("draining_resource_deletions", FieldRule::EntityMap),
+    ("resource_deletion_drain_used", FieldRule::Exact),
+    ("deferred_history_cleanups", FieldRule::KeySet),
+    ("deferred_history_cleanup_references", FieldRule::EntityMap),
+    ("resource_deletion_deferred_history_used", FieldRule::Exact),
     ("deleted_resource_archive", FieldRule::Exact),
     ("jobs_by_instance", FieldRule::KeyIndex),
     ("inflight_by_process", FieldRule::InflightCount),
@@ -385,6 +399,9 @@ pub const INSTANCE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ),
     ("agent_instances", FieldRule::KeyedMap),
     ("agent_history", FieldRule::KeyedMap),
+    // #3391 migration provenance: chronological records, each `carried`/`kept` list
+    // re-sorted by its canonical row key.
+    ("migrations", FieldRule::MigrationLog),
 ];
 
 /// Every serialized field of `MultiInstanceState` (`src/state/types.rs`).
@@ -412,6 +429,7 @@ pub const ADHOC_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("active", FieldRule::KeySet),
     ("iterations", FieldRule::Exact),
     ("completion_condition_fulfilled", FieldRule::Exact),
+    ("path_seeds", FieldRule::KeyedMap),
 ];
 
 /// Every serialized field of `CompensationWait` (`src/state/types.rs`). The
@@ -846,6 +864,10 @@ fn project_fields(
             FieldRule::StructMap(rules) => {
                 project_keyed_map(v, side, &format!("{path}.{k}"), KeyedValues::Struct(rules))?
             }
+            FieldRule::MigrationLog => match project_value(v, side) {
+                Some(p) => sort_carried_rows(p),
+                None => continue,
+            },
             FieldRule::JoinMap => project_join_map(v, side, false),
             FieldRule::JoinKeyMap => project_join_map(v, side, true),
         };
@@ -1094,6 +1116,21 @@ fn project_join_map(v: &Json, side: &ProjectionSide<'_>, keyed_values: bool) -> 
         .collect();
     out.sort_by_key(ToString::to_string);
     Json::Array(out)
+}
+
+/// [`FieldRule::MigrationLog`]: each (already projected) record's `carried`
+/// and `kept` rows re-sorted by their canonical form; record order is kept.
+fn sort_carried_rows(mut log: Json) -> Json {
+    if let Json::Array(records) = &mut log {
+        for record in records {
+            for list in ["carried", "kept"] {
+                if let Some(Json::Array(rows)) = record.get_mut(list) {
+                    rows.sort_by_key(ToString::to_string);
+                }
+            }
+        }
+    }
+    log
 }
 
 /// A SET of keys: canonicalized, ratified-owned keys dropped, and re-sorted
@@ -1432,6 +1469,9 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // `EventGatewayRaceIndex::owners` (moved out of mod.rs, #2265); not
     // serialized, listed so the map-field coverage guard stays a superset.
     include_str!("../../src/engine/timers_catch.rs"),
+    // `StrandedWatch::release_parents` (#3216), leader-local hint; not
+    // serialized, listed so the map-field coverage guard stays a superset.
+    include_str!("../../src/engine/stranded_watch.rs"),
     include_str!("../../src/cluster_vars.rs"),
     include_str!("../../src/identity/mod.rs"),
     include_str!("../../src/identity/permissions.rs"),
@@ -1452,6 +1492,12 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/agent.rs"),
     include_str!("../../src/dmn/model.rs"),
     include_str!("../../src/engine/resource_deletion.rs"),
+    // `SpillIndex::tokens` (#3214); not serialized, listed so the map-field
+    // coverage guard stays a superset.
+    include_str!("../../src/engine/spill_index.rs"),
+    // `ScopeChildren::counts` (#3075), per-command scratch; not serialized,
+    // listed so the map-field coverage guard stays a superset.
+    include_str!("../../src/engine/drain_watch.rs"),
 ];
 
 /// The map field names (`name: BTreeMap<K, _>`, also `HashMap`/`IndexMap`,
@@ -3676,5 +3722,62 @@ mod event_pattern_tests {
             serde_json::from_value(serde_json::json!({"variant": "ProcessInstanceCreated"}))
                 .unwrap();
         assert!(unscoped.matches(&created("parent")));
+    }
+}
+
+#[cfg(test)]
+mod migration_log_tests {
+    use super::{sort_carried_rows, Json};
+
+    fn log(rows: &[(&str, &str)], second_target: &str) -> Json {
+        let carried: Vec<Json> = rows
+            .iter()
+            .map(|(k, e)| serde_json::json!({"key": k, "element_id": e}))
+            .collect();
+        serde_json::json!([
+            {"target_process_id": "pb", "target_process_definition_key": "def#1", "carried": carried},
+            {"target_process_id": second_target, "target_process_definition_key": "def#2", "carried": []},
+        ])
+    }
+
+    /// #3391 review: two releases that mint the carried rows' keys in
+    /// opposite orders store them in opposite raw-key order; once the keys
+    /// are resolved the records must compare equal.
+    #[test]
+    fn carried_rows_compare_equal_whatever_the_raw_key_order() {
+        let a = log(&[("job#1", "t"), ("job#2", "u")], "pc");
+        let b = log(&[("job#2", "u"), ("job#1", "t")], "pc");
+        assert_ne!(a, b, "precondition: raw order differs");
+        assert_eq!(sort_carried_rows(a), sort_carried_rows(b));
+    }
+
+    /// The same holds for the `kept` rows (#3391 review).
+    #[test]
+    fn kept_rows_compare_equal_whatever_the_raw_key_order() {
+        let kept = |rows: &[(&str, &str)]| {
+            let rows: Vec<Json> = rows
+                .iter()
+                .map(|(k, e)| serde_json::json!({"key": k, "element_id": e}))
+                .collect();
+            serde_json::json!([{"target_process_id": "pb", "carried": [], "kept": rows}])
+        };
+        let a = kept(&[("job#1", "t"), ("job#2", "u")]);
+        let b = kept(&[("job#2", "u"), ("job#1", "t")]);
+        assert_ne!(a, b, "precondition: raw order differs");
+        assert_eq!(sort_carried_rows(a), sort_carried_rows(b));
+    }
+
+    /// Record order is chronological and stays significant.
+    #[test]
+    fn record_order_is_kept() {
+        let a = sort_carried_rows(log(&[("job#1", "t")], "pc"));
+        let b = sort_carried_rows(log(&[("job#1", "t")], "pd"));
+        assert_ne!(a, b);
+        let first = a
+            .as_array()
+            .and_then(|r| r.first())
+            .and_then(|r| r.get("target_process_id"))
+            .cloned();
+        assert_eq!(first, Some(Json::from("pb")));
     }
 }

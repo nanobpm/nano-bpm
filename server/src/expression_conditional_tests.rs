@@ -48,26 +48,26 @@ async fn expression_evaluation_covers_the_feel_matrix() {
     let srv = server();
     // Literals + arithmetic (operator precedence + decimal division).
     assert_eq!(
-        eval_ok(&srv, "2 + 3 * 4", None).await,
+        eval_ok(&srv, "=2 + 3 * 4", None).await,
         serde_json::json!(14)
     );
-    assert_eq!(eval_ok(&srv, "10 / 4", None).await, serde_json::json!(2.5));
+    assert_eq!(eval_ok(&srv, "=10 / 4", None).await, serde_json::json!(2.5));
     // String concatenation.
     assert_eq!(
-        eval_ok(&srv, "\"foo\" + \"bar\"", None).await,
+        eval_ok(&srv, "=\"foo\" + \"bar\"", None).await,
         serde_json::json!("foobar")
     );
     // Boolean logic + null handling.
     assert_eq!(
-        eval_ok(&srv, "true and false", None).await,
+        eval_ok(&srv, "=true and false", None).await,
         serde_json::json!(false)
     );
-    assert_eq!(eval_ok(&srv, "null", None).await, serde_json::Value::Null);
+    assert_eq!(eval_ok(&srv, "=null", None).await, serde_json::Value::Null);
     // Variable reads.
     assert_eq!(
         eval_ok(
             &srv,
-            "x + y",
+            "=x + y",
             vars(&[("x", serde_json::json!(10)), ("y", serde_json::json!(20))])
         )
         .await,
@@ -75,29 +75,29 @@ async fn expression_evaluation_covers_the_feel_matrix() {
     );
     // Nested / deep property access.
     assert_eq!(
-        eval_ok(&srv, "a.b", vars(&[("a", serde_json::json!({"b": 5}))])).await,
+        eval_ok(&srv, "=a.b", vars(&[("a", serde_json::json!({"b": 5}))])).await,
         serde_json::json!(5)
     );
     // List filter.
     assert_eq!(
-        eval_ok(&srv, "[1,2,3,4][item > 2]", None).await,
+        eval_ok(&srv, "=[1,2,3,4][item > 2]", None).await,
         serde_json::json!([3, 4])
     );
     // Context literal.
     assert_eq!(
-        eval_ok(&srv, "{p: 1, q: 2}", None).await,
+        eval_ok(&srv, "={p: 1, q: 2}", None).await,
         serde_json::json!({"p": 1, "q": 2})
     );
     // Date function.
     assert_eq!(
-        eval_ok(&srv, "date(\"2020-01-01\")", None).await,
+        eval_ok(&srv, "=date(\"2020-01-01\")", None).await,
         serde_json::json!("2020-01-01")
     );
     // if-then-else.
     assert_eq!(
         eval_ok(
             &srv,
-            "if x > 5 then \"big\" else \"small\"",
+            "=if x > 5 then \"big\" else \"small\"",
             vars(&[("x", serde_json::json!(10))])
         )
         .await,
@@ -112,7 +112,7 @@ async fn invalid_expression_is_a_400_not_a_500() {
     use apis::expression::EvaluateExpressionResponse as Resp;
     let srv = server();
     let body = models::ExpressionEvaluationRequest {
-        expression: "this is not valid $$".to_string(),
+        expression: "=this is not valid $$".to_string(),
         tenant_id: None,
         scope_key: None,
         variables: None,
@@ -136,7 +136,7 @@ async fn expression_variables_null_and_missing_reference() {
     let srv = server();
     // Explicit null variables + a self-contained literal still evaluates.
     let body = models::ExpressionEvaluationRequest {
-        expression: "1 + 1".to_string(),
+        expression: "=1 + 1".to_string(),
         tenant_id: None,
         scope_key: None,
         variables: Some(types::Nullable::Null),
@@ -157,7 +157,7 @@ async fn expression_variables_null_and_missing_reference() {
     // `null` rather than erroring — lock that in so a future change to the
     // embedded evaluator can't silently start returning 400/500 here.
     let body = models::ExpressionEvaluationRequest {
-        expression: "missingVar".to_string(),
+        expression: "=missingVar".to_string(),
         tenant_id: None,
         scope_key: None,
         variables: Some(types::Nullable::Null),
@@ -244,7 +244,7 @@ async fn expression_evaluation_reports_trusted_referenced_secrets() {
 
     // A literal `camunda.secrets.<name>` path in the expression is trusted.
     // The reference evaluates to its own text (Nano never resolves it).
-    let r = eval(&srv, "camunda.secrets.DIRECT", None).await;
+    let r = eval(&srv, "=camunda.secrets.DIRECT", None).await;
     assert_eq!(secret_names(&r), vec!["DIRECT"]);
     assert_eq!(
         match r.result {
@@ -256,7 +256,7 @@ async fn expression_evaluation_reports_trusted_referenced_secrets() {
     );
 
     // Reading a SECRET_REFERENCE cluster variable surfaces its reference.
-    let r = eval(&srv, "token_ref", None).await;
+    let r = eval(&srv, "=token_ref", None).await;
     assert_eq!(secret_names(&r), vec!["TOKEN"]);
     assert_eq!(
         match r.result {
@@ -269,7 +269,7 @@ async fn expression_evaluation_reports_trusted_referenced_secrets() {
 
     // A JSON-kind cluster variable's reference-shaped value is untrusted,
     // and an unread SECRET_REFERENCE variable contributes nothing.
-    let r = eval(&srv, "plain_ref", None).await;
+    let r = eval(&srv, "=plain_ref", None).await;
     assert!(
         r.referenced_secrets.is_empty(),
         "a JSON-kind variable is never a trusted source: {:?}",
@@ -279,7 +279,7 @@ async fn expression_evaluation_reports_trusted_referenced_secrets() {
     // A request-body variable's reference-shaped value is untrusted too.
     let r = eval(
         &srv,
-        "body_ref",
+        "=body_ref",
         vars(&[("body_ref", serde_json::json!("camunda.secrets.BODY"))]),
     )
     .await;
@@ -300,6 +300,8 @@ async fn expression_evaluation_reports_trusted_referenced_secrets() {
 #[tokio::test]
 async fn expression_evaluation_provenance_is_evaluation_driven_and_tenant_aware() {
     let srv = server();
+    // A tenant overlay is only addressable with multi-tenancy enabled (#3207).
+    enable_multi_tenancy(&srv).await;
     // A SECRET_REFERENCE global carrying a STRUCTURED value (reference text
     // nested in an object) — finding: provenance must survive projection.
     let mut cfg = models::CreateClusterVariableRequest {
@@ -355,7 +357,7 @@ async fn expression_evaluation_provenance_is_evaluation_driven_and_tenant_aware(
 
     // (b) A member access into a structured SECRET_REFERENCE value surfaces
     // the nested reference.
-    let r = eval_t(&srv, "cfg.token", None, None).await;
+    let r = eval_t(&srv, "=cfg.token", None, None).await;
     assert_eq!(names(&r), vec!["NESTED"]);
 
     // (a) Fail-closed (PR #1636 round-8): a conditional is never a
@@ -365,7 +367,7 @@ async fn expression_evaluation_provenance_is_evaluation_driven_and_tenant_aware(
     // can launder an untrusted branch value).
     let r = eval_t(
         &srv,
-        "if false then camunda.secrets.SKIPPED else camunda.secrets.TAKEN",
+        "=if false then camunda.secrets.SKIPPED else camunda.secrets.TAKEN",
         None,
         None,
     )
@@ -376,7 +378,7 @@ async fn expression_evaluation_provenance_is_evaluation_driven_and_tenant_aware(
         r.referenced_secrets
     );
     // Short-circuited `or` never surfaces the right operand's reference.
-    let r = eval_t(&srv, "true or camunda.secrets.SKIPPED", None, None).await;
+    let r = eval_t(&srv, "=true or camunda.secrets.SKIPPED", None, None).await;
     assert!(names(&r).is_empty());
 
     // (a) A request-body variable SHADOWING a trusted cluster variable is
@@ -385,7 +387,7 @@ async fn expression_evaluation_provenance_is_evaluation_driven_and_tenant_aware(
     // cluster variable's NESTED reference is NOT surfaced.
     let r = eval_t(
         &srv,
-        "cfg",
+        "=cfg",
         None,
         vars(&[("cfg", serde_json::json!("camunda.secrets.BODY"))]),
     )
@@ -406,11 +408,11 @@ async fn expression_evaluation_provenance_is_evaluation_driven_and_tenant_aware(
 
     // (c) The requested tenant's overlay is applied: evaluating the
     // tenant-scoped variable under tenant `acme` surfaces its reference…
-    let r = eval_t(&srv, "tenant_ref", Some("acme"), None).await;
+    let r = eval_t(&srv, "=tenant_ref", Some("acme"), None).await;
     assert_eq!(names(&r), vec!["ACME"]);
     // …but under another tenant (or none) the variable is invisible, so the
     // expression evaluates to null with no provenance.
-    let r = eval_t(&srv, "tenant_ref", None, None).await;
+    let r = eval_t(&srv, "=tenant_ref", None, None).await;
     assert!(names(&r).is_empty());
     assert_eq!(
         match r.result {
@@ -503,6 +505,68 @@ async fn signal_broadcast_rejects_a_too_deep_payload_with_400() {
     match srv.broadcast_signal_impl(&body(max)).await.unwrap() {
         Resp::Status200_TheSignalWasBroadcast(_) => {}
         other => panic!("expected 200, got {other:?}"),
+    }
+}
+
+/// #2609: the signal FAN-OUT itself (behind the gateway pre-check) reads a
+/// partition's definite refusal as a rejection, not an unknown outcome:
+/// the too-deep payload applied nowhere, so it answers `Rejected`, never
+/// `Unknown` (the 500 "Signal outcome unknown").
+#[tokio::test]
+async fn signal_fanout_reports_a_definite_rejection_not_unknown() {
+    let srv = server();
+    let mut v = serde_json::json!(1);
+    for _ in 0..nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH {
+        v = serde_json::json!([v]);
+    }
+    let vars = serde_json::Map::from_iter([("v".to_string(), v)]);
+    let outcome = srv
+        .broadcast_signal_cluster("go".into(), Some(vars), None)
+        .await;
+    assert!(
+        !outcome.indeterminate,
+        "a definite refusal is not ambiguous"
+    );
+    match outcome.reply() {
+        crate::SignalBroadcastReply::Rejected(detail) => assert!(!detail.is_empty()),
+        other => panic!("expected Rejected, got {other:?}"),
+    }
+}
+
+/// #2609: likewise for the message publish / correlate fan-out: a
+/// deterministic refusal by the target partition is answered as a
+/// rejection (400), not as an ambiguous failure.
+#[tokio::test]
+async fn message_fanout_reports_a_definite_rejection() {
+    use apis::message::{CorrelateMessageResponse as C, PublishMessageResponse as P};
+    let srv = server();
+    let mut v = serde_json::json!(1);
+    for _ in 0..nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH {
+        v = serde_json::json!([v]);
+    }
+    let vars = serde_json::Map::from_iter([("v".to_string(), v.clone())]);
+    let res = srv
+        .correlate_message_cluster("m".into(), "k".into(), Some(vars), None, None)
+        .await;
+    assert!(
+        matches!(res, Err(crate::CorrelateError::Rejected(400, _))),
+        "expected a definite 400 rejection"
+    );
+    let publish: models::MessagePublicationRequest = serde_json::from_value(
+        serde_json::json!({ "name": "m", "correlationKey": "k", "variables": { "v": v } }),
+    )
+    .unwrap();
+    match srv.publish_message_impl(&publish).await.unwrap() {
+        P::Status400_TheProvidedDataIsNotValid(p) => assert_eq!(p.status, 400),
+        other => panic!("expected 400, got {other:?}"),
+    }
+    let correlate: models::MessageCorrelationRequest = serde_json::from_value(
+        serde_json::json!({ "name": "m", "correlationKey": "k", "variables": { "v": v } }),
+    )
+    .unwrap();
+    match srv.correlate_message_impl(&correlate).await.unwrap() {
+        C::Status400_TheProvidedDataIsNotValid(p) => assert_eq!(p.status, 400),
+        other => panic!("expected 400, got {other:?}"),
     }
 }
 
@@ -789,5 +853,145 @@ async fn conditional_evaluation_starts_a_satisfied_conditional_start_event() {
             }
             other => panic!("expected 200, got {other:?}"),
         }
+    }
+}
+
+/// #3208: Camunda 8.10 treats an expression WITHOUT a leading `=` as a static
+/// literal — it evaluates to the expression text itself, never parsed as FEEL
+/// (so FEEL-invalid text like `expressionVar-5di05p` is a 200, not a 400).
+/// With a leading `=` the remainder is FEEL.
+#[tokio::test]
+async fn expression_evaluation_without_equals_is_a_static_literal() {
+    let srv = server();
+    for literal in ["expressionVar-5di05p", "1 + 1", "x", "this is not valid $$"] {
+        assert_eq!(
+            eval_ok(&srv, literal, vars(&[("x", serde_json::json!(7))])).await,
+            serde_json::json!(literal),
+            "a non-`=` expression is the literal string"
+        );
+    }
+    // The FEEL form of the same inputs is evaluated.
+    assert_eq!(eval_ok(&srv, "=1 + 1", None).await, serde_json::json!(2));
+    assert_eq!(
+        eval_ok(&srv, "=x", vars(&[("x", serde_json::json!(7))])).await,
+        serde_json::json!(7)
+    );
+    // Leading whitespace before `=` still marks FEEL.
+    assert_eq!(eval_ok(&srv, "  =1 + 1", None).await, serde_json::json!(2));
+}
+
+async fn enable_multi_tenancy(srv: &ServerImpl) {
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    srv.apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+        authorizations_enabled: false,
+        multi_tenancy_checks_enabled: true,
+    }))
+    .await
+    .expect("policy applies");
+}
+
+fn assert_mt_disabled(p: &models::ProblemDetail) {
+    assert_eq!(p.status, 400);
+    assert!(
+        p.detail.contains("multi-tenancy is disabled"),
+        "detail must name the disabled multi-tenancy: {}",
+        p.detail
+    );
+}
+
+/// #3207: with multi-tenancy disabled, every tenant-scoped endpoint rejects a
+/// non-default `tenantId` with the shared Camunda 8.10 wording.
+#[tokio::test]
+async fn non_default_tenant_is_rejected_when_multi_tenancy_is_disabled() {
+    let srv = server();
+    {
+        use apis::expression::EvaluateExpressionResponse as Resp;
+        let body = models::ExpressionEvaluationRequest {
+            expression: "=1".into(),
+            tenant_id: Some("tenant-a".into()),
+            scope_key: None,
+            variables: None,
+        };
+        match srv.evaluate_expression_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
+    {
+        use apis::message::PublishMessageResponse as Resp;
+        let body: models::MessagePublicationRequest = serde_json::from_value(
+            serde_json::json!({"name": "m", "correlationKey": "k", "tenantId": "tenant-a"}),
+        )
+        .unwrap();
+        match srv.publish_message_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
+    {
+        use apis::signal::BroadcastSignalResponse as Resp;
+        let body = models::SignalBroadcastRequest {
+            signal_name: "go".into(),
+            variables: None,
+            tenant_id: Some("tenant-a".into()),
+        };
+        match srv.broadcast_signal_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
+    {
+        use apis::conditional::EvaluateConditionalsResponse as Resp;
+        let body = models::ConditionalEvaluationInstruction {
+            tenant_id: Some("tenant-a".into()),
+            process_definition_key: None,
+            variables: std::collections::HashMap::new(),
+        };
+        match srv.evaluate_conditionals_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
+    {
+        use apis::decision_definition::EvaluateDecisionResponse as Resp;
+        let body: models::DecisionEvaluationInstruction = serde_json::from_value(
+            serde_json::json!({"decisionDefinitionId": "d", "tenantId": "tenant-a"}),
+        )
+        .unwrap();
+        match srv.evaluate_decision_impl(&body).await.unwrap() {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+            other => panic!("expected 400, got {other:?}"),
+        }
+    }
+}
+
+/// #3207: a multipart deployment naming a non-default `tenantId` is rejected
+/// with the shared wording while multi-tenancy is disabled.
+#[tokio::test]
+async fn deployment_with_non_default_tenant_is_rejected_when_multi_tenancy_is_disabled() {
+    use apis::resource::CreateDeploymentResponse as Resp;
+    use axum::extract::FromRequest;
+    let srv = server();
+    let boundary = "nano3207";
+    let body = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\ntenant-a\r\n\
+         --{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"p.bpmn\"\r\n\
+         Content-Type: application/xml\r\n\r\n<x/>\r\n--{boundary}--\r\n"
+    );
+    let req = axum::http::Request::builder()
+        .method("POST")
+        .header(
+            "content-type",
+            format!("multipart/form-data; boundary={boundary}"),
+        )
+        .body(axum::body::Body::from(body))
+        .unwrap();
+    let multipart = axum::extract::Multipart::from_request(req, &())
+        .await
+        .unwrap();
+    match srv.create_deployment_impl(multipart).await.unwrap() {
+        Resp::Status400_TheProvidedDataIsNotValid(p) => assert_mt_disabled(&p),
+        other => panic!("expected 400, got {other:?}"),
     }
 }

@@ -184,6 +184,7 @@ export interface AppManifest {
     [k: string]: LlmBinding;
   };
   network?: Network;
+  agentic?: Agentic;
   security?: Security;
   ui?: AppUi;
 }
@@ -417,6 +418,10 @@ export interface PagesSurface {
    * How every dataGrid lays out (nanobpm/nano-ide#572). "auto": a table, flipping to a stacked card list below the mobile breakpoint. "cards": the card list at every width, so wide grids are never clipped by a fixed-max-width shell.
    */
   gridLayout?: "auto" | "cards";
+  /**
+   * App-wide default page-width cap (nanobpm/nano-ide#699); a page overrides it with `layout.width`. "narrow": 64rem (the default). "wide": 96rem. "full": uncapped. Same vocabulary as PAGE_WIDTHS in @nanobpm/nano-app-schema.
+   */
+  pageWidth?: "narrow" | "wide" | "full";
 }
 /**
  * An app-authored action handler override (ADR 0055 §3): binds a route to a handler module that default-exports an ActionHandler.
@@ -495,6 +500,15 @@ export interface Network {
    * Which interface the app's embedded HTTP server binds to. Default "loopback" (127.0.0.1 — secure by default, refuses off-box connections); "all" (0.0.0.0) exposes it on the LAN for a distributed worker fleet. The URBAN_BIND env var overrides this at runtime.
    */
   bind?: "loopback" | "all";
+}
+/**
+ * The app's agentic visibility channel (the `/agentic` WebSocket, issue #2917). The gateway lets a remote (non-loopback) peer reach it through the app-view proxy without gateway credentials only when `mode` is "secure"; a missing block or `mode` means "local" (remote access needs gateway credentials).
+ */
+export interface Agentic {
+  /**
+   * "local" (default): the app accepts the well-known `nano-local` token, so the gateway refuses remote peers that lack gateway credentials. "secure": the app checks its own `NANO_AGENTIC_SECRET`, so a remote peer may reach the channel and the app authenticates it.
+   */
+  mode?: "local" | "secure";
 }
 /**
  * App-user auth/identity/authorization policy (ADR 0028). Default (block absent) is single-user, unsecured. Secrets are env templates resolved at boot, never persisted.

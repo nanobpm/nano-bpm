@@ -25,8 +25,25 @@ impl Engine {
     /// its first chunk.
     pub fn new_unbounded_fanout() -> Self {
         let mut engine = Self::new();
-        engine.set_fanout_cap(usize::MAX);
+        engine.unbound_fanout();
         engine
+    }
+
+    /// Lifts every fan-out bound (recipient cap AND emitted-bytes budget,
+    /// #2578/#2584) on an existing engine — the single place a tickless
+    /// driver unbounds fan-out, e.g. after [`Self::replay`] restored the
+    /// bounded defaults. Adding a new fan-out bound here keeps every such
+    /// driver in step (#2584 review).
+    pub fn unbound_fanout(&mut self) {
+        self.set_fanout_cap(usize::MAX);
+        self.set_fanout_byte_budget(super::fanout::UNBOUNDED_FANOUT_BYTE_BUDGET);
+    }
+
+    /// The fan-out bounds the next command runs under: `(recipient cap,
+    /// emitted-bytes budget)` (#2578/#2584). Lets drivers assert they are
+    /// configured as intended.
+    pub fn fanout_bounds(&self) -> (usize, u64) {
+        (self.fanout_cap, self.fanout_byte_budget)
     }
 
     /// Creates an empty engine that mints keys in partition `partition_id`'s
@@ -43,6 +60,7 @@ impl Engine {
         );
         Self {
             state: State::new(),
+            spill_index: Default::default(),
             partition_id,
             next_local: 0,
             num_partitions: 1,
@@ -51,6 +69,7 @@ impl Engine {
             start_dispatch_rr: 0,
             legacy_lenient_completion: false,
             terminal_deadline_stamps: BTreeMap::new(),
+            stranded_watch: Default::default(),
             operation_reference: None,
             #[cfg(test)]
             user_task_scan_count: std::cell::Cell::new(0),
@@ -71,6 +90,8 @@ impl Engine {
             boundary_payloads: BTreeMap::new(),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
+            pending_signal_delivery: None,
+            conditional_index: None,
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
@@ -79,6 +100,7 @@ impl Engine {
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
             defer_gate_follow_ons: false,
+            inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
@@ -88,13 +110,16 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
+            adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
+            drain_watch: Default::default(),
             raft_applied: None,
         }
     }
@@ -109,8 +134,8 @@ impl Engine {
 
     /// The resource whose live instances this command's decision actually
     /// reads at this log position (#2447 review), or `None` when it reads
-    /// none. Refines [`Command::live_instance_gate`]: a stale or tombstoned
-    /// fence (or begin) is a no-op whatever is live, and an inadmissible
+    /// none. Refines [`Command::live_instance_gate`]: a tombstoned or
+    /// draining copy or finalize never reads it, and an inadmissible
     /// deciding `DeleteResource` is rejected before reading it, so the storage layer
     /// must not page in a cold witness for it, or an unreadable witness row
     /// would reject (and, under Raft apply, halt the replica on) a command
@@ -118,37 +143,82 @@ impl Engine {
     pub fn consulted_live_instance_gate(&self, command: &Command) -> Option<Key> {
         let resource_key = command.live_instance_gate()?;
         let tombstoned = self.state.deleted_resources.contains_key(&resource_key);
-        let held = self.state.deletion_fence_held_attempt(resource_key);
-        let released = self.state.deletion_fence_released_attempt(resource_key);
-        let attempt = match command {
-            Command::FenceResourceDeletion { attempt, .. } => *attempt,
-            Command::BeginResourceDeletion { .. } => {
-                // An unknown, untombstoned key is rejected with
-                // `ResourceNotFound` before the count is read (#2447 review).
-                if !tombstoned && self.state.deployed_resource_kind(resource_key).is_none() {
+        let draining = self
+            .state
+            .draining_resource_deletions
+            .contains_key(&resource_key);
+        match command {
+            // A finalize reads the count only while the deletion drains here
+            // (#3209).
+            Command::FinalizeResourceDeletion { .. } => {
+                super::resource_deletion::finalize_consults_live(tombstoned, draining)
+                    .then_some(resource_key)
+            }
+            // A copy reads it only on an untombstoned, not-yet-draining
+            // partition (#3209).
+            Command::DeleteResource {
+                distributed: Some(_),
+                ..
+            } => (!tombstoned && !draining).then_some(resource_key),
+            // An inadmissible or already-draining deciding entry is rejected
+            // before the live count is read, so it consults no witness
+            // either (#2447 review, #3209).
+            Command::DeleteResource { attempt, .. } => {
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                (tombstoned
+                    || (!draining
+                        && super::resource_deletion::decide_admitted(held, released, *attempt)))
+                .then_some(resource_key)
+            }
+            // An unstamped (legacy) fence reads the count only when
+            // `fence_step` could reject on it: a tombstoned, stale or
+            // already-released attempt is a no-op whatever is live (#3209
+            // review).
+            Command::FenceResourceDeletion { attempt, drain, .. } => {
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                super::resource_deletion::fence_consults_live(
+                    tombstoned, held, released, *attempt, *drain,
+                )
+                .then_some(resource_key)
+            }
+            // An unstamped begin: an unknown or draining key is rejected
+            // before the count is read; otherwise as for a fence of the
+            // attempt it would mint.
+            Command::BeginResourceDeletion { drain, .. } => {
+                if !tombstoned
+                    && (draining || self.state.deployed_resource_kind(resource_key).is_none())
+                {
                     return None;
                 }
-                super::resource_deletion::next_attempt(held, released)
+                let held = self.state.deletion_fence_held_attempt(resource_key);
+                let released = self.state.deletion_fence_released_attempt(resource_key);
+                let attempt = super::resource_deletion::next_attempt(held, released);
+                super::resource_deletion::fence_consults_live(
+                    tombstoned, held, released, attempt, *drain,
+                )
+                .then_some(resource_key)
             }
-            // An inadmissible deciding entry (its attempt aborted or never
-            // fenced here) is rejected before the live count is read, so it
-            // consults no witness either (#2447 review).
-            Command::DeleteResource { attempt, .. } => {
-                return if tombstoned
-                    || super::resource_deletion::decide_admitted(held, released, *attempt)
-                {
-                    Some(resource_key)
-                } else {
-                    None
-                };
-            }
-            _ => return Some(resource_key),
-        };
-        if super::resource_deletion::fence_consults_live(tombstoned, held, released, attempt) {
-            Some(resource_key)
-        } else {
-            None
+            _ => Some(resource_key),
         }
+    }
+
+    /// Turns the inline finalize of a draining deletion on or off (#3209; see
+    /// the field docs). A host that spills instances out of memory turns it
+    /// off and proposes [`Command::FinalizeResourceDeletion`] instead.
+    pub fn set_inline_drain_finalize(&mut self, enabled: bool) {
+        self.inline_drain_finalize = enabled;
+    }
+
+    /// The draining deletions on this partition (#3209), for a host that
+    /// proposes [`Command::FinalizeResourceDeletion`] for each.
+    pub fn draining_resource_deletions(&self) -> Vec<Key> {
+        self.state
+            .draining_resource_deletions
+            .keys()
+            .copied()
+            .collect()
     }
 
     /// Read-only access to the full engine state (useful for queries and tests).
@@ -170,6 +240,9 @@ impl Engine {
     /// bounded-ledger entry out from under a live job).
     #[cfg(test)]
     pub(crate) fn state_mut(&mut self) -> &mut State {
+        // Arbitrary direct mutation: the spill index cannot attribute it.
+        self.spill_index.invalidate();
+        self.drain_watch.forget_counts();
         &mut self.state
     }
 
@@ -261,6 +334,16 @@ impl Engine {
         };
     }
 
+    /// Sets the emitted-bytes budget the NEXT commands' fan-out chunks are
+    /// sized under (#2584; see
+    /// [`super::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`]). The Raft apply loop
+    /// sets it from each replicated entry's stamp, so an entry a pre-#2584
+    /// leader wrote replays unbounded (`u64::MAX`) everywhere; tests lower it
+    /// to exercise byte-bounded chunking at small scale.
+    pub fn set_fanout_byte_budget(&mut self, budget: u64) {
+        self.fanout_byte_budget = budget;
+    }
+
     /// Test-only: lowers every bounded fan-out cap this engine is later given
     /// (including the Raft apply loop's per-entry cap; an unbounded cap
     /// stays unbounded), so a replicated test
@@ -303,6 +386,31 @@ impl Engine {
     /// (see [`Self::set_adhoc_tool_boundaries`]).
     pub fn adhoc_tool_boundaries(&self) -> bool {
         self.adhoc_tool_boundaries
+    }
+
+    /// Sets whether the NEXT commands run the #2906 ad-hoc script-tool
+    /// semantics (`CLUSTER_VERSION` 9): script-task tool deployments are
+    /// accepted and an ad-hoc tool's job result lands in the tool's own
+    /// scope. The Raft apply loop sets it from each replicated entry's mark,
+    /// so an entry written before every member supports the semantics applies
+    /// exactly as the previous release did on every replica. Defaults to
+    /// `true` (the current semantics).
+    pub fn set_adhoc_script_tools(&mut self, enabled: bool) {
+        self.adhoc_script_tools = enabled;
+    }
+
+    /// Whether commands currently run the #2906 ad-hoc script-tool semantics
+    /// (see [`Self::set_adhoc_script_tools`]).
+    pub fn adhoc_script_tools(&self) -> bool {
+        self.adhoc_script_tools
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `adhoc-script-tools-v1` (#2906): a script-task ad-hoc tool definition
+    /// was ever deployed or staged here, so a snapshot carries a tool kind a
+    /// pre-#2906 peer cannot decode. One-way.
+    pub fn adhoc_script_tools_required(&self) -> bool {
+        self.state.adhoc_script_tools_latched
     }
 
     /// Sets the replicated envelope's `event-gateway-runtime-v1` bit (#2004).
@@ -479,6 +587,21 @@ impl Engine {
         self.state.enforcement_policy_required()
     }
 
+    /// `identity-revision-v1` (#2803): identity revisions were ever applied
+    /// or staged here, so a snapshot carries them and a pre-#2803 peer
+    /// would drop them. One-way.
+    pub fn identity_revision_required(&self) -> bool {
+        self.state.identity_revision_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `receive-task-v1` (#2751): a process definition holding a receive task
+    /// was ever applied or staged here, so the log and snapshot carry an
+    /// element kind a pre-#2751 peer cannot decode. One-way.
+    pub fn receive_task_required(&self) -> bool {
+        self.state.receive_task_required()
+    }
+
     /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
@@ -560,6 +683,14 @@ impl Engine {
         self.state.staged_deployment_install_fragment_ever_used
     }
 
+    /// The model-shape capabilities (#2750) this partition's retained state
+    /// (and so every snapshot it ships) needs a peer to advertise; see
+    /// [`crate::state::State::latched_model_capabilities`] (a superset of
+    /// the full retained-state scan, without its per-call cost).
+    pub fn model_capabilities_required(&self) -> Vec<&'static str> {
+        self.state.latched_model_capabilities()
+    }
+
     /// Whether this partition's retained state may hold identity records
     /// (#2701): identity was initialized here, or an `IdentityChanged`
     /// record was EVER staged (whole or as a fragment), even if its unit has
@@ -585,6 +716,35 @@ impl Engine {
     /// requirement after a restart while its log may still carry the record.
     pub fn resource_deletion_fence_ever_used(&self) -> bool {
         self.state.resource_deletion_fence_used
+    }
+
+    /// The refusal of a new instance of `key` held back by its deletion: a
+    /// definition still draining (#3209) is refused for good (409, its
+    /// deletion is decided), one fenced by an undecided attempt (#2279)
+    /// retryably.
+    pub(crate) fn creation_refusal(&self, key: Key) -> super::EngineError {
+        if self.state.draining_resource_deletions.contains_key(&key) {
+            super::EngineError::ResourceDeletionDraining { resource_key: key }
+        } else {
+            super::EngineError::ResourceDeletionInProgress { resource_key: key }
+        }
+    }
+
+    /// Whether this partition has EVER drained a resource deletion (#3209).
+    /// One-way (latched by `ResourceDeletionDraining`) and survives snapshot
+    /// recovery, so the server re-derives the `resource-deletion-drain-v1`
+    /// peer requirement after a restart.
+    pub fn resource_deletion_drain_ever_used(&self) -> bool {
+        self.state.resource_deletion_drain_used
+    }
+
+    /// Whether this partition has EVER deferred a `deleteHistory` cleanup
+    /// until a drain finalizes (#3273). One-way and survives snapshot
+    /// recovery, so the server re-derives the
+    /// `resource-deletion-deferred-history-v1` peer requirement after a
+    /// restart.
+    pub fn resource_deletion_deferred_history_ever_used(&self) -> bool {
+        self.state.resource_deletion_deferred_history_used
     }
 
     /// Whether this partition has EVER recorded a `deleteHistory` cleanup
@@ -669,6 +829,7 @@ impl Engine {
         }
         Self {
             state,
+            spill_index: Default::default(),
             partition_id,
             next_local,
             num_partitions: 1,
@@ -677,6 +838,7 @@ impl Engine {
             start_dispatch_rr,
             legacy_lenient_completion: false,
             terminal_deadline_stamps: BTreeMap::new(),
+            stranded_watch: Default::default(),
             operation_reference: None,
             #[cfg(test)]
             user_task_scan_count: std::cell::Cell::new(0),
@@ -697,6 +859,8 @@ impl Engine {
             boundary_payloads: BTreeMap::new(),
             gateway_trigger_payloads: BTreeMap::new(),
             pending_timer_fires: VecDeque::new(),
+            pending_signal_delivery: None,
+            conditional_index: None,
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
@@ -705,6 +869,7 @@ impl Engine {
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
             defer_gate_follow_ons: false,
+            inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
@@ -714,13 +879,16 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
+            adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
             sweep_from: 0,
+            drain_watch: Default::default(),
             raft_applied,
         }
     }

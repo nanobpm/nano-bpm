@@ -51,7 +51,7 @@ use tokio::sync::Notify;
 use tokio::sync::mpsc;
 
 use crate::ServerImpl;
-use crate::settles_a_job;
+use crate::journal::{Commit, DurableWait};
 
 /// Per-connection submission-credit window (creates the client may have in flight
 /// before it must wait for the server to replenish). Overridable via
@@ -245,6 +245,17 @@ struct Subscription {
     /// dispatcher activates jobs outside that frame's caller scope, so each
     /// activation (local or peer-pulled) runs scoped to this caller.
     caller: Option<nanobpmn_engine_core::CallerClaims>,
+    /// Whether the subscription's tenant scope (`tenantIds` / `tenantFilter`,
+    /// #2620) admits the engine's jobs. Every Nano job is owned by
+    /// `DEFAULT_TENANT`; a scope that excludes it is never a dispatch target (no
+    /// job is leased for it). Fixed at subscribe time for an explicit/`PROVIDED`
+    /// scope; re-evaluated before every dispatch pass for an `ASSIGNED` one
+    /// (`assigned`), so a membership or policy change while connected takes
+    /// effect without a resubscribe.
+    serves_tenant: AtomicBool,
+    /// The subscription requested the `ASSIGNED` tenant filter (#2620): its
+    /// eligibility follows the caller's live tenant memberships.
+    assigned: bool,
 }
 
 /// One connected client.
@@ -469,13 +480,48 @@ impl Registry {
     /// fan out to). Feeds the ~1 Hz worker-provisioning monitor so a job type
     /// with waiting jobs but zero workers can be flagged as starved. A cheap
     /// snapshot under the `by_type` lock; called off the hot path.
+    ///
+    /// Only subscriptions whose tenant scope admits the engine's jobs
+    /// (`serves_tenant`, #2620) count: a worker scoped to another tenant is
+    /// never a dispatch target, so counting it would mask a zero-worker type.
+    /// Decided from each connection's *current* subscription, so a re-subscribe
+    /// that changes the scope is reflected immediately.
     pub fn workers_per_type(&self) -> HashMap<String, usize> {
-        self.by_type
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
+        // Lock order `conns → by_type` matches `index` / `dispatch_plan`.
+        let conns = self.conns.lock().unwrap_or_else(|e| e.into_inner());
+        let by_type = self.by_type.lock().unwrap_or_else(|e| e.into_inner());
+        by_type
             .iter()
-            .map(|(job_type, ids)| (job_type.clone(), ids.len()))
+            .map(|(job_type, ids)| {
+                let serving = ids
+                    .iter()
+                    .filter(|id| {
+                        // An indexed id with no recorded subscription keeps the
+                        // roster count (index always follows the subscription
+                        // insert); only an explicit tenant exclusion drops it.
+                        conns.get(id).is_none_or(|conn| {
+                            conn.subs
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(job_type)
+                                .is_none_or(|sub| sub.serves_tenant.load(Ordering::Relaxed))
+                        })
+                    })
+                    .count();
+                (job_type.clone(), serving)
+            })
             .collect()
+    }
+
+    /// Every live `ASSIGNED`-scoped subscription (#2620), served or not, so the
+    /// dispatcher can re-evaluate its eligibility against current memberships.
+    fn assigned_subscriptions(&self) -> Vec<Arc<Subscription>> {
+        let mut out = Vec::new();
+        for conn in self.all_connections() {
+            let subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
+            out.extend(subs.values().filter(|s| s.assigned).cloned());
+        }
+        out
     }
 
     /// Builds a round-robin–ordered dispatch plan: for each job type, up to
@@ -544,6 +590,11 @@ impl Registry {
                     // dead subscriber never replenishes credits, so this is what
                     // drops it from the rotation on its own.
                     if sub.credits.load(Ordering::Relaxed) <= 0 {
+                        continue;
+                    }
+                    // Tenant scope (#2620): a subscription scoped away from the
+                    // engine's tenant must never have a job leased for it.
+                    if !sub.serves_tenant.load(Ordering::Relaxed) {
                         continue;
                     }
                     targets.push((conn.clone(), sub));
@@ -933,7 +984,7 @@ async fn cluster_ws_handler(
         .load(std::sync::atomic::Ordering::Relaxed);
     let worker = params.worker.unwrap_or_default();
     // Bound peer frames (#2302): never buffer an unbounded message from a peer.
-    let ws_cap = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
+    let ws_cap = state.server.cluster_ws_cap();
     let ws = ws.max_message_size(ws_cap).max_frame_size(ws_cap);
     let mut response =
         ws.on_upgrade(move |socket| handle_socket(socket, state, worker, None, None));
@@ -1243,6 +1294,144 @@ async fn reader_loop(
     }
 }
 
+/// The REST `ProcessInstanceCreationInstruction` a `createInstance` frame
+/// stands for (#2619): the frame's fields, under their REST names, decoded by
+/// the REST request decoder and validator. `awaitCompletion` is left out: the
+/// FALCON completion wait is driven by the frame handler, not the REST call.
+fn rest_create_instruction(
+    process_definition_id: Option<String>,
+    process_definition_key: Option<String>,
+    variables: Option<Map<String, Value>>,
+    rest: CreateInstanceRestFields,
+) -> Result<crate::models::ProcessInstanceCreationInstruction, String> {
+    let mut body = match serde_json::to_value(rest) {
+        Ok(Value::Object(map)) => map,
+        Ok(_) | Err(_) => return Err("createInstance fields do not encode".to_string()),
+    };
+    if let Some(id) = process_definition_id {
+        body.insert("processDefinitionId".into(), Value::String(id));
+    }
+    if let Some(key) = process_definition_key {
+        body.insert("processDefinitionKey".into(), Value::String(key));
+    }
+    if let Some(vars) = variables {
+        body.insert("variables".into(), Value::Object(vars));
+    }
+    let instruction: crate::models::ProcessInstanceCreationInstruction =
+        serde_json::from_value(Value::Object(body)).map_err(|e| e.to_string())?;
+    validator::Validate::validate(&instruction).map_err(|e| e.to_string())?;
+    Ok(instruction)
+}
+
+/// Apply a `createInstance` frame carrying REST-only fields through the REST
+/// `createProcessInstance` implementation (#2619), mapped to the stream
+/// result shape: `(instance key, completed synchronously)` or
+/// `(status, message)`.
+async fn create_via_rest_path(
+    server: &ServerImpl,
+    process_definition_id: Option<String>,
+    process_definition_key: Option<String>,
+    variables: Option<Map<String, Value>>,
+    rest: CreateInstanceRestFields,
+    placement: crate::CreatePlacement,
+) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
+    use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
+    let instruction = rest_create_instruction(
+        process_definition_id,
+        process_definition_key,
+        variables,
+        rest,
+    )
+    .map_err(|e| (400, e))?;
+    let resp = server
+        .create_process_instance_impl_placed(&instruction, placement, "stream")
+        .await
+        .map_err(|()| (500, "process instance creation failed".to_string()))?;
+    let problem = rest_create_problem;
+    match resp {
+        Resp::Status200_TheProcessInstanceWasCreated(r) => r
+            .process_instance_key
+            .0
+            .parse()
+            .map(|key| (key, r.process_completed))
+            .map_err(|_| (500, "created instance key is not numeric".to_string())),
+        Resp::Status400_TheProvidedDataIsNotValid(p) => Err(problem(400, p)),
+        Resp::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(
+            p,
+        ) => Err(problem(409, p)),
+        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) => Err(problem(500, p)),
+        Resp::Status503_TheServiceIsCurrentlyUnavailable(p) => Err(problem(503, p)),
+        Resp::Status504_TheProcessInstanceCreationRequestTimedOutInTheGateway(p) => {
+            Err(problem(504, p))
+        }
+    }
+}
+
+/// The stream outcome for a REST create problem answered under
+/// `variant_status`. A FORBIDDEN problem rides the 500 variant (the create
+/// response declares no 403), so its 403 is kept here as the HTTP layer
+/// does (#2828).
+fn rest_create_problem(variant_status: u16, p: crate::models::ProblemDetail) -> (u16, String) {
+    (
+        crate::engine_forbidden::problem_status(variant_status, p.status, &p.title),
+        p.detail,
+    )
+}
+
+/// Placement for a `CreateInstance` carrying REST-only fields (#2619): an
+/// awaited create must stay local because the completion wait reads this
+/// node's read store; a fire-and-forget create is placed cluster-wide.
+fn rest_create_placement(awaiting: bool) -> crate::CreatePlacement {
+    if awaiting {
+        crate::CreatePlacement::Local
+    } else {
+        crate::CreatePlacement::Cluster
+    }
+}
+
+/// Answer a REST-path create (#2619) and start its completion wait if awaited.
+fn finish_rest_create(
+    server: &ServerImpl,
+    conn: &Arc<Connection>,
+    corr: u64,
+    outcome: Result<(nanobpmn_engine_core::Key, bool), (u16, String)>,
+    await_permit: Option<tokio::sync::OwnedSemaphorePermit>,
+    fetch_variables: Option<Vec<String>>,
+    request_timeout: Option<i64>,
+) {
+    match outcome {
+        Ok((instance_key, sync_completed)) => {
+            conn.send(ServerFrame::CommandResult {
+                corr,
+                status: 200,
+                body: Some(serde_json::json!({
+                    "processInstanceKey": instance_key.to_string(),
+                    "processCompleted": sync_completed,
+                })),
+            });
+            if let Some(permit) = await_permit {
+                spawn_await_completion(
+                    permit,
+                    server.clone(),
+                    conn.clone(),
+                    corr,
+                    instance_key,
+                    fetch_variables,
+                    request_timeout,
+                );
+            }
+        }
+        Err((status, message)) => {
+            conn.send(ServerFrame::CommandResult {
+                corr,
+                status,
+                body: Some(Value::String(message)),
+            });
+        }
+    }
+    grant_submission_credit_if_clear(server, conn, 1);
+}
+
 /// Decide whether a `CreateInstance` takes the fire-and-forget **spawn** path
 /// (returns `true`) or the inline **serialized** path (`false`).
 ///
@@ -1298,9 +1487,47 @@ async fn handle_client_frame(
     frame: ClientFrame,
     channel: Channel,
 ) {
-    use std::time::Instant;
-    let start = Instant::now();
+    handle_client_frame_timed(
+        server,
+        registry,
+        conn,
+        default_worker,
+        frame,
+        channel,
+        crate::metrics::record_stream_frame_processing,
+    )
+    .await;
+}
 
+/// Runs [`handle_client_frame_body`] and hands its elapsed time to `record`
+/// exactly once. Recorded around the whole body, so every exit path —
+/// including the early `return`s of inline creates and rejections — is timed
+/// (#3155). `record` is injected so tests observe the recording call itself
+/// (the process-wide histogram is shared by concurrently running tests).
+async fn handle_client_frame_timed(
+    server: &ServerImpl,
+    registry: &Arc<Registry>,
+    conn: &Arc<Connection>,
+    default_worker: &str,
+    frame: ClientFrame,
+    channel: Channel,
+    record: impl FnOnce(std::time::Duration),
+) {
+    let start = std::time::Instant::now();
+    handle_client_frame_body(server, registry, conn, default_worker, frame, channel).await;
+    record(start.elapsed());
+}
+
+/// The frame dispatch behind [`handle_client_frame`]. It may `return` from any
+/// arm: the caller records `nanobpm_stream_frame_processing_seconds` for it.
+async fn handle_client_frame_body(
+    server: &ServerImpl,
+    registry: &Arc<Registry>,
+    conn: &Arc<Connection>,
+    default_worker: &str,
+    frame: ClientFrame,
+    channel: Channel,
+) {
     // Record frame type
     let frame_type = match &frame {
         ClientFrame::Subscribe { .. } => "subscribe",
@@ -1314,19 +1541,27 @@ async fn handle_client_frame(
         ClientFrame::Deploy { .. } => "deploy",
         ClientFrame::InstallDeployment { .. } => "install_deployment",
         ClientFrame::InstallDeploymentIntoPartition { .. } => "install_deployment_into_partition",
+        ClientFrame::InstallDeploymentSlice { .. } => "install_deployment_slice",
         ClientFrame::PublishMessage { .. } => "publish_message",
         ClientFrame::BroadcastSignal { .. } => "broadcast_signal",
         ClientFrame::CancelInstance { .. } => "cancel_instance",
         ClientFrame::SuspendInstance { .. } => "suspend_instance",
         ClientFrame::ResumeInstance { .. } => "resume_instance",
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
+        ClientFrame::DeleteDecisionInstance { .. } => "delete_decision_instance",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
+        ClientFrame::ListDecisionRequirementsEvaluations { .. } => {
+            "list_decision_requirements_evaluations"
+        }
+        ClientFrame::ListDecisionEvaluations { .. } => "list_decision_evaluations",
+        ClientFrame::CollectInstanceFacts { .. } => "collect_instance_facts",
         ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
         ClientFrame::RouteSubscription { .. } => "route_subscription",
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
+        ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
@@ -1366,8 +1601,30 @@ async fn handle_client_frame(
             fetch_variable,
             timeout,
             worker,
+            tenant_ids,
+            tenant_filter,
         } => {
+            let caller = nano_server_raft::caller::current();
+            // `ASSIGNED` admits the subscriber's tenant memberships when tenant
+            // checks are enforced (#2620), resolved from replicated identity.
+            let assigned = match tenant_filter {
+                Some(nano_falcon_protocol::TenantFilter::Assigned) => {
+                    server.subscriber_assigned_tenants(caller.clone()).await
+                }
+                _ => None,
+            };
             let sub = Arc::new(Subscription {
+                serves_tenant: AtomicBool::new(nano_falcon_protocol::tenant_scope_admits(
+                    tenant_ids.as_deref(),
+                    tenant_filter,
+                    assigned.as_deref(),
+                    nanobpmn_engine_core::DEFAULT_TENANT,
+                    nanobpmn_engine_core::DEFAULT_TENANT,
+                )),
+                assigned: matches!(
+                    tenant_filter,
+                    Some(nano_falcon_protocol::TenantFilter::Assigned)
+                ),
                 with_lease,
                 worker: worker.unwrap_or_else(|| {
                     if default_worker.is_empty() {
@@ -1379,7 +1636,7 @@ async fn handle_client_frame(
                 timeout: timeout.filter(|&t| t > 0).unwrap_or(DEFAULT_JOB_LOCK_MS),
                 fetch_variable: fetch_variable.filter(|names| !names.is_empty()),
                 credits: AtomicI64::new(job_credits.max(0)),
-                caller: nano_server_raft::caller::current(),
+                caller,
             });
             {
                 let mut subs = conn.subs.lock().unwrap_or_else(|e| e.into_inner());
@@ -1430,6 +1687,7 @@ async fn handle_client_frame(
             await_completion,
             fetch_variables,
             request_timeout,
+            rest,
         } => {
             // Consume a submission credit (intake metering). The client is
             // expected to hold one; we still account so the top-up pass refills.
@@ -1483,6 +1741,63 @@ async fn handle_client_frame(
             } else {
                 None
             };
+            // A frame carrying any REST-only create field (#2619) is applied
+            // through the REST create path, so businessId, tags,
+            // operationReference, version pinning and the rest behave exactly
+            // as over REST. The completion wait stays FALCON's own.
+            //
+            // Placement mirrors the fast path: an awaited create stays on THIS
+            // node (the completion wait reads this node's read store and cannot
+            // see a peer's instance), while a fire-and-forget create is placed
+            // cluster-wide. Likewise a fire-and-forget create under Raft holds an
+            // in-flight-create slot and is spawned so the reader loop is not
+            // serialized behind the commit; awaited (or slot-starved, or
+            // non-Raft) creates run inline exactly as on the fast path.
+            if !rest.is_empty() {
+                let placement = rest_create_placement(awaiting);
+                let raft_active = server.raft_replicated();
+                let create_permit = if !awaiting && raft_active {
+                    conn.create_slots.clone().try_acquire_owned().ok()
+                } else {
+                    None
+                };
+                let spawn_permit = create_permit
+                    .filter(|_| should_spawn_fire_and_forget(awaiting, raft_active, true));
+                let task = {
+                    let server = server.clone();
+                    let conn = conn.clone();
+                    async move {
+                        let outcome = create_via_rest_path(
+                            &server,
+                            process_definition_id,
+                            process_definition_key,
+                            variables,
+                            rest,
+                            placement,
+                        )
+                        .await;
+                        finish_rest_create(
+                            &server,
+                            &conn,
+                            corr,
+                            outcome,
+                            await_permit,
+                            fetch_variables,
+                            request_timeout,
+                        );
+                    }
+                };
+                if let Some(permit) = spawn_permit {
+                    nano_server_raft::caller::spawn(async move {
+                        // Held until the create resolves (frees the slot on drop).
+                        let _create_permit = permit;
+                        task.await;
+                    });
+                } else {
+                    task.await;
+                }
+                return;
+            }
             let raft_active = server.raft_replicated();
             // Acquire an in-flight-create slot if this create is eligible for the
             // spawn path (non-await, under Raft). The permit is moved into the
@@ -1753,7 +2068,6 @@ async fn handle_client_frame(
                 let vars = to_engine_vars(variables);
                 if !server.raft_replicated() {
                     pipeline_job_command(
-                        server,
                         conn,
                         corr,
                         server
@@ -1784,7 +2098,7 @@ async fn handle_client_frame(
                                 business_id,
                             )
                             .await;
-                        pipeline_job_command(&server, &conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome);
                     });
                 }
             }
@@ -1840,7 +2154,7 @@ async fn handle_client_frame(
                             vars,
                         )
                         .await;
-                    pipeline_job_command(server, conn, corr, outcome);
+                    pipeline_job_command(conn, corr, outcome);
                 } else {
                     let server = server.clone();
                     let conn = conn.clone();
@@ -1855,7 +2169,7 @@ async fn handle_client_frame(
                                 vars,
                             )
                             .await;
-                        pipeline_job_command(&server, &conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome);
                     });
                 }
             }
@@ -1906,7 +2220,7 @@ async fn handle_client_frame(
                             vars,
                         )
                         .await;
-                    pipeline_job_command(server, conn, corr, outcome);
+                    pipeline_job_command(conn, corr, outcome);
                 } else {
                     let server = server.clone();
                     let conn = conn.clone();
@@ -1920,7 +2234,7 @@ async fn handle_client_frame(
                                 vars,
                             )
                             .await;
-                        pipeline_job_command(&server, &conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome);
                     });
                 }
             }
@@ -2021,6 +2335,66 @@ async fn handle_client_frame(
             };
             conn.send(frame);
         }
+        ClientFrame::ListDecisionRequirementsEvaluations {
+            corr,
+            decision_requirements_key,
+        } => {
+            // A gateway collecting a DRD `deleteHistory` batch (#2478
+            // review): this node's evaluations, live and archived, behind its
+            // own Raft fence — or a non-200, never a partial list.
+            let frame = match server
+                .local_decision_requirements_history_keys(decision_requirements_key)
+                .await
+            {
+                Ok(keys) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(Value::from(keys)),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
+        }
+        ClientFrame::ListDecisionEvaluations { corr, filter } => {
+            // A gateway collecting a filtered decision-deletion batch (#3206
+            // review): this node's matching evaluations, live and archived,
+            // behind its own Raft fence — or a non-200, never a partial list.
+            let frame = match server.local_decision_evaluation_keys_json(filter).await {
+                Ok(keys) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(Value::from(keys)),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
+        }
+        ClientFrame::CollectInstanceFacts { corr, query } => {
+            // A gateway collecting statistics or a batch selection across
+            // every owner (#3282): this node's facts, behind its own Raft
+            // fence — or a non-200, never a partial list.
+            let frame = match server.local_instance_facts_json(query).await {
+                Ok(facts) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(facts),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
+        }
         ClientFrame::ListDefinitionInstances {
             corr,
             process_definition_keys,
@@ -2072,18 +2446,23 @@ async fn handle_client_frame(
             resource_key,
             operation_reference,
             delete_history,
+            history_disposition,
         } => {
             // A non-owner gateway forwarded this to the deploy-partition owner
             // (#1954). Apply it locally only: a node that no longer owns
-            // partition 0 answers 503 and never forwards again.
+            // partition 0 answers 503 and never forwards again. The owner's
+            // cleanup disposition rides the reply when asked (#3476).
             let frame = match server
-                .delete_resource_local(resource_key, operation_reference, delete_history)
+                .delete_resource_owned(resource_key, operation_reference, delete_history)
                 .await
             {
-                Ok(kind) => ServerFrame::CommandResult {
+                Ok(outcome) => ServerFrame::CommandResult {
                     corr,
                     status: 200,
-                    body: serde_json::to_value(kind).ok(),
+                    body: crate::resource_deletion_disposition::encode_forwarded_deletion(
+                        outcome,
+                        history_disposition,
+                    ),
                 },
                 Err((status, message)) => ServerFrame::CommandResult {
                     corr,
@@ -2137,6 +2516,31 @@ async fn handle_client_frame(
             };
             conn.send(ServerFrame::CommandResult { corr, status, body });
         }
+        ClientFrame::InstallDeploymentSlice {
+            corr,
+            transfer,
+            seq,
+            bytes,
+            last,
+            operation_reference,
+        } => {
+            // #3166: an install too large for one frame, reassembled here and
+            // installed atomically on its last slice.
+            let (status, body) = match server
+                .install_replicated_deployment_slice(
+                    transfer,
+                    seq,
+                    &bytes,
+                    last,
+                    operation_reference,
+                )
+                .await
+            {
+                Ok(()) => (200, None),
+                Err((status, detail)) => (status, Some(Value::from(detail))),
+            };
+            conn.send(ServerFrame::CommandResult { corr, status, body });
+        }
         ClientFrame::PublishMessage {
             corr,
             name,
@@ -2170,6 +2574,7 @@ async fn handle_client_frame(
                 instance,
                 deadline: message_deadline,
                 failed: local_failed,
+                rejected,
                 ..
             } = match server
                 .correlate_message_local_tracked(
@@ -2202,6 +2607,17 @@ async fn handle_client_frame(
                     return;
                 }
             };
+            // A definite refusal that applied nothing here (#2609): answer its
+            // own 4xx so the originator reports the rejection, not an
+            // ambiguous (possibly committed) outcome.
+            if let Some((status, detail)) = rejected {
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(detail)),
+                });
+                return;
+            }
             // Correlation may have advanced a token onto a service task on one of
             // this peer's partitions, creating an activatable job: wake pollers.
             server.signal_jobs_available();
@@ -2252,7 +2668,12 @@ async fn handle_client_frame(
             let server = server.clone();
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
-                let (events, applied, local_failed) = server
+                let crate::KeyedApply {
+                    events,
+                    applied,
+                    failed: local_failed,
+                    rejected,
+                } = server
                     .broadcast_signal_local(
                         signal_name,
                         to_engine_vars(variables),
@@ -2267,8 +2688,12 @@ async fn handle_client_frame(
                 conn.send(ServerFrame::CommandResult {
                     corr,
                     // A failed local apply is ambiguous: never a 200 (see
-                    // `publish_peer_reply_status`).
-                    status: crate::publish_peer_reply_status(!local_failed.is_empty()),
+                    // `publish_peer_reply_status`); a definite rejection
+                    // answers its own 4xx (#2609).
+                    status: crate::signal_peer_reply_status(
+                        !local_failed.is_empty(),
+                        rejected.as_ref().map(|(status, _)| *status),
+                    ),
                     body: Some(serde_json::json!({
                         "signalKey": signal_key
                             .filter(|_| !applied.is_empty())
@@ -2276,6 +2701,7 @@ async fn handle_client_frame(
                         "appliedPartitions": applied,
                         // Itemised so the originator marks only these indeterminate.
                         "failedPartitions": local_failed,
+                        (crate::SIGNAL_REJECTION_FIELD): rejected.map(|(_, detail)| detail),
                     })),
                 });
             });
@@ -2311,6 +2737,40 @@ async fn handle_client_frame(
                 server
                     .delete_process_instance_history_local(key, operation_reference)
                     .await
+            })
+            .await;
+        }
+        ClientFrame::DeleteDecisionInstance {
+            corr,
+            decision_evaluation_key,
+            instance_key,
+            operation_reference,
+            no_fan_out: _,
+        } => {
+            // #3140 review: an inbound by-key frame is ALWAYS resolved
+            // locally (never fanned out), marker or not — an older peer
+            // ignores `no_fan_out` and can route a probe back here without
+            // it, so honouring a missing marker would recurse. Only the
+            // gateway that received the client request fans out.
+            // An empty `instance_key` (#2478 review): the gateway holds no row
+            // of the evaluation, so this owner resolves it from its read
+            // model (forwarding on to the partition leader if needed).
+            let instance_key = (!instance_key.is_empty()).then(|| instance_key.parse::<u64>());
+            forward_by_key_reply(conn, corr, &decision_evaluation_key, |key| async move {
+                match instance_key {
+                    None => {
+                        server
+                            .delete_decision_instance_resolving(key, operation_reference, false)
+                            .await
+                    }
+                    Some(parsed) => {
+                        let instance_key = parsed
+                            .map_err(|_| (404, "Instance key is not a valid key.".to_string()))?;
+                        server
+                            .delete_decision_instance_local(instance_key, key, operation_reference)
+                            .await
+                    }
+                }
             })
             .await;
         }
@@ -2399,6 +2859,30 @@ async fn handle_client_frame(
                     corr,
                     status: 200,
                     body: Some(serde_json::json!({ "outcome": outcome.as_wire() })),
+                });
+            });
+        }
+        ClientFrame::ConfirmLeaderQuorum {
+            corr,
+            partition,
+            deadline_ms,
+        } => {
+            // Leader-quorum probe (#2925 review): answered from THIS node's
+            // Raft group only (never re-forwarded). Spawned so the bounded
+            // quorum round-trip never stalls the reader loop; the deadline is
+            // capped by this node's own forward budget.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let deadline = std::time::Duration::from_millis(deadline_ms)
+                    .min(crate::write_forward_timeout());
+                let confirmed = server
+                    .confirm_local_leader_quorum(partition, deadline)
+                    .await;
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status: if confirmed { 200 } else { 503 },
+                    body: None,
                 });
             });
         }
@@ -2520,9 +3004,16 @@ async fn handle_client_frame(
             resource_key,
             kind,
             operation_reference,
+            drain,
         } => {
             let reply = match server
-                .apply_resource_deletion_local(partition, resource_key, kind, operation_reference)
+                .apply_resource_deletion_local(
+                    partition,
+                    resource_key,
+                    kind,
+                    operation_reference,
+                    drain,
+                )
                 .await
             {
                 Ok(()) => ServerFrame::CommandResult {
@@ -2545,6 +3036,7 @@ async fn handle_client_frame(
             release,
             operation_reference,
             attempt,
+            drain,
         } => {
             let reply = match server
                 .apply_resource_deletion_fence_local(
@@ -2553,6 +3045,7 @@ async fn handle_client_frame(
                     release,
                     attempt,
                     operation_reference,
+                    drain,
                 )
                 .await
             {
@@ -2965,9 +3458,6 @@ async fn handle_client_frame(
                 .await;
         }
     }
-
-    // Record frame processing time
-    crate::metrics::record_stream_frame_processing(start.elapsed());
 }
 
 /// Completes a job-lifecycle command (completeJob / failJob / throwError) without
@@ -2977,8 +3467,9 @@ async fn handle_client_frame(
 ///
 /// 1. The engine actor has already applied the command and written to the journal,
 ///    establishing the correct ordering (the reader awaits that actor round-trip).
-/// 2. **We return the `Commit` handle without awaiting it** — fsync happens later.
-/// 3. A detached task awaits the fsync, then replies `200` and wakes job pollers.
+/// 2. **We return the `Commit` handle without awaiting it on the read loop.**
+/// 3. A detached task awaits the commit's durability point, then replies `200`
+///    and wakes job pollers.
 ///
 /// ## Why: group-commit efficiency
 ///
@@ -2988,13 +3479,13 @@ async fn handle_client_frame(
 /// single biggest throughput lever on fsync-latency-bound disks. Measured: ~4×
 /// higher throughput (2280 vs 572 writes/s) than awaiting fsync inline.
 ///
-/// ## Durability trade-off (ack-before-fsync)
+/// ## Durability: the `200` follows the durable write (#3189)
 ///
-/// The `200` reply is sent **before** fsync completes (~5ms window). If the server
-/// crashes in that window, the completion is lost from disk and the job re-activates
-/// after restart (lock expires). This **preserves at-least-once semantics** —
-/// handlers must already be idempotent (standard BPMN worker contract) — and the
-/// durability window is negligible vs typical job lock timeouts (30–60s).
+/// The pipelining is between *commands*, not between a command and its reply:
+/// the `200` is sent only once this command's write reached the journal's
+/// durability point ([`Commit::wait_durable`]). A write whose writer went away
+/// without acknowledging it is answered `503` (retryable), never `200`, so a
+/// success reply always implies a journaled event. See [`job_command_reply`].
 ///
 /// ## Safety
 ///
@@ -3002,36 +3493,19 @@ async fn handle_client_frame(
 /// - **Correlation:** Replies are tagged with `corr`, so relaxed reply ordering is safe.
 /// - **Error path:** Apply-time errors (job not found, not active) carry no commit
 ///   and are replied inline (synchronous failure, no durability concern).
-/// - **REST API:** The `/jobs/{key}/completion` REST endpoint still awaits fsync
-///   before replying; only the Falcon protocol pipelines.
 ///
-/// Analogous to Kafka `acks=1` or RabbitMQ async confirms. See README.md "Stream
-/// durability: ack-before-fsync pipelining" for full rationale.
-fn pipeline_job_command(
-    server: &ServerImpl,
-    conn: &Arc<Connection>,
-    corr: u64,
-    outcome: crate::JobStreamOutcome,
-) {
+/// See README.md "Stream durability: pipelined group commit".
+fn pipeline_job_command(conn: &Arc<Connection>, corr: u64, outcome: crate::JobStreamOutcome) {
     match outcome {
-        Ok((events, commit)) => {
-            // An idempotent settlement replay (#1181) is answered 200 but
-            // settles nothing — no terminal job event — so it must not be
-            // counted again in the completion metrics (and the drain guard's
-            // completion-rate estimate).
-            if settles_a_job(&events) {
-                server.note_job_completion("stream");
-            }
-            let server = server.clone();
+        Ok((_events, commit)) => {
+            // Settlement accounting and poller wakes are NOT run here: they ride
+            // on the write's durability inside the stream command itself
+            // (`ServerImpl::stream_job_effects`, #3270), so a write that turns
+            // durable after this reply timed out still settles exactly once.
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
-                commit.wait().await;
-                server.signal_jobs_available();
-                conn.send(ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: None,
-                });
+                let (status, body) = job_command_reply(commit).await;
+                conn.send(ServerFrame::CommandResult { corr, status, body });
             });
         }
         Err((status, message)) => {
@@ -3042,6 +3516,83 @@ fn pipeline_job_command(
             });
         }
     }
+}
+
+/// Detail of the `503` a pipelined job command gets when its write never became
+/// durable (#3189).
+pub(crate) const JOB_COMMAND_NOT_DURABLE: &str =
+    "The command was applied but its journal write was not confirmed durable; retry it.";
+
+/// The `CommandResult` status and body for an applied job-lifecycle command,
+/// once its write settles (#3189). `200` only when the write reached the
+/// journal's durability point; a write whose writer vanished unacknowledged is a
+/// retryable `503`, so a success reply always implies a journaled event (an
+/// at-least-once retry of an applied command is answered by the idempotent
+/// settlement replay, #1181).
+pub(crate) async fn job_command_reply(commit: Commit) -> (u16, Option<Value>) {
+    match await_job_ack(commit, job_ack_timeout()).await {
+        Ok(()) => (200, None),
+        Err(detail) => (503, Some(Value::String(detail.to_string()))),
+    }
+}
+
+/// Detail of the `503` a job command gets when its outcome (Raft commit, apply
+/// or journal durability) was not confirmed within [`job_ack_timeout`] (#3270).
+/// It must not claim the command was applied: a timed-out Raft proposal may
+/// not even be committed yet.
+pub(crate) const JOB_COMMAND_ACK_TIMED_OUT: &str = "The command's outcome was not confirmed in time (it may still complete or be rejected); retry it.";
+
+/// Default bound on a job command's durability wait (#3270).
+const DEFAULT_JOB_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Floor for `NANOBPMN_JOB_ACK_TIMEOUT_MS`: the wait is always bounded, and a
+/// tiny value must not turn ordinary fsync latency into spurious 503s.
+const MIN_JOB_ACK_TIMEOUT: Duration = Duration::from_secs(1);
+
+/// The bound on every job command's durability wait (#3270), from
+/// `NANOBPMN_JOB_ACK_TIMEOUT_MS` (default 30 s, floored at 1 s). There is no
+/// "unbounded" setting: an ack waiter must never be stranded.
+pub(crate) fn job_ack_timeout() -> Duration {
+    static TIMEOUT: std::sync::OnceLock<Duration> = std::sync::OnceLock::new();
+    *TIMEOUT.get_or_init(|| {
+        parse_job_ack_timeout(std::env::var("NANOBPMN_JOB_ACK_TIMEOUT_MS").ok().as_deref())
+    })
+}
+
+fn parse_job_ack_timeout(raw: Option<&str>) -> Duration {
+    raw.and_then(|v| v.trim().parse::<u64>().ok())
+        .map(Duration::from_millis)
+        .unwrap_or(DEFAULT_JOB_ACK_TIMEOUT)
+        .max(MIN_JOB_ACK_TIMEOUT)
+}
+
+/// THE single durability wait behind every job-command success reply, stream
+/// and REST alike (#3189, #3270): `Ok` only when the write became durable,
+/// otherwise the retryable `503` detail. Bounded by `limit`, so a writer that
+/// stops answering yields a visible WARN (naming the writer's stage) and a
+/// retryable error instead of a waiter that hangs forever.
+pub(crate) async fn await_job_ack(commit: Commit, limit: Duration) -> Result<(), &'static str> {
+    match commit.wait_durable_within(limit).await {
+        DurableWait::Durable => Ok(()),
+        DurableWait::NotDurable => Err(JOB_COMMAND_NOT_DURABLE),
+        DurableWait::TimedOut => Err(note_job_ack_timeout(limit)),
+    }
+}
+
+/// Records one job-command ack timeout (#3270) — the counter plus a WARN naming
+/// the writer's stage — and returns the retryable `503` detail. Shared by the
+/// direct-path durability wait ([`await_job_ack`]) and the Raft proposal wait
+/// (`propose_job_command_bounded`), so both timeouts are equally visible.
+pub(crate) fn note_job_ack_timeout(limit: Duration) -> &'static str {
+    let (stage, for_) = crate::journal::writer_stage();
+    crate::metrics::record_job_ack_timeout();
+    tracing::warn!(
+        limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
+        writer_stage = ?stage,
+        writer_stage_ms = u64::try_from(for_.as_millis()).unwrap_or(u64::MAX),
+        "job command durability ack timed out; answering 503 (retryable) (#3270)"
+    );
+    JOB_COMMAND_ACK_TIMED_OUT
 }
 
 /// Reconcile the canonical Camunda 8.10 `jobLeaseToken` with the deprecated
@@ -3387,6 +3938,7 @@ fn now_millis() -> u64 {
 /// because the work is sharded by connection. Bounding the concurrency keeps the
 /// activation (High-priority) load from swamping completions in the engine mailbox.
 async fn dispatch_jobs(server: &ServerImpl, registry: &Arc<Registry>) {
+    refresh_assigned_scopes(server, registry).await;
     // Regroup the round-robin plan by connection so each connection's whole
     // workload (every job type it subscribes to) is handled by a single task,
     // keeping its credit and socket-room mutations race-free across the pass.
@@ -3430,6 +3982,32 @@ async fn dispatch_jobs(server: &ServerImpl, registry: &Arc<Registry>) {
         });
     }
     while set.join_next().await.is_some() {}
+}
+
+/// Re-evaluates every `ASSIGNED` subscription's tenant eligibility against the
+/// current replicated identity state (#2620) before a dispatch pass, so a
+/// membership grant/revoke or a tenant-policy change applies to connected
+/// subscribers — including currently excluded ones — without a resubscribe.
+/// One batched identity read per pass, and none when no `ASSIGNED` scope exists.
+async fn refresh_assigned_scopes(server: &ServerImpl, registry: &Registry) {
+    let subs = registry.assigned_subscriptions();
+    if subs.is_empty() {
+        return;
+    }
+    let callers = subs.iter().map(|s| s.caller.clone()).collect();
+    let resolved = server.subscribers_assigned_tenants(callers).await;
+    for (sub, members) in subs.iter().zip(resolved) {
+        sub.serves_tenant.store(
+            nano_falcon_protocol::tenant_scope_admits(
+                None,
+                Some(nano_falcon_protocol::TenantFilter::Assigned),
+                members.as_deref(),
+                nanobpmn_engine_core::DEFAULT_TENANT,
+                nanobpmn_engine_core::DEFAULT_TENANT,
+            ),
+            Ordering::Relaxed,
+        );
+    }
 }
 
 /// Serializes an activated job exactly once — directly to a raw JSON value,
@@ -4034,6 +4612,19 @@ mod fair_plan_tests {
 mod registry_tests {
     use super::*;
 
+    /// #2619: an awaited REST-field create stays local (the completion wait
+    /// reads this node's read store); fire-and-forget is placed cluster-wide.
+    #[test]
+    fn rest_field_create_placement_keeps_awaited_creates_local() {
+        assert_eq!(rest_create_placement(true), crate::CreatePlacement::Local);
+        assert!(!rest_create_placement(true).may_forward());
+        assert_eq!(
+            rest_create_placement(false),
+            crate::CreatePlacement::Cluster
+        );
+        assert!(rest_create_placement(false).may_forward());
+    }
+
     #[test]
     fn fire_and_forget_spawns_only_with_an_in_flight_slot() {
         // Compliant producer under Raft holding a free in-flight-create slot ->
@@ -4384,6 +4975,8 @@ mod registry_tests {
                 with_lease: false,
                 credits: AtomicI64::new(0),
                 caller: None,
+                serves_tenant: AtomicBool::new(true),
+                assigned: false,
             }),
         );
         registry.register(conn);
@@ -4758,10 +5351,46 @@ mod registry_tests {
                 with_lease: false,
                 credits: AtomicI64::new(credits),
                 caller: None,
+                serves_tenant: AtomicBool::new(true),
+                assigned: false,
             }),
         );
         registry.register(conn.clone());
         registry.index(job, conn.id);
+    }
+
+    #[test]
+    fn workers_per_type_excludes_tenant_excluded_subscriptions() {
+        // #2620: a worker scoped only to another tenant is never a dispatch
+        // target, so it must not mask the zero-worker (starved) condition.
+        let registry = Registry::new();
+        let job = "tenant-type";
+        let scoped = test_connection_with_rx(1, 8).0;
+        subscribe(&registry, &scoped, job, 5);
+        let excluded = |conn: &Arc<Connection>, serves_tenant: bool| {
+            conn.subs.lock().unwrap().insert(
+                job.to_string(),
+                Arc::new(Subscription {
+                    worker: "w".to_string(),
+                    timeout: 0,
+                    fetch_variable: None,
+                    with_lease: false,
+                    credits: AtomicI64::new(5),
+                    serves_tenant: AtomicBool::new(serves_tenant),
+                    assigned: false,
+                    caller: None,
+                }),
+            );
+        };
+        // Initial subscription scoped away from the default tenant.
+        excluded(&scoped, false);
+        assert_eq!(registry.workers_per_type().get(job), Some(&0));
+        // Scope change back to admitting the default tenant.
+        excluded(&scoped, true);
+        assert_eq!(registry.workers_per_type().get(job), Some(&1));
+        // And scoped away again.
+        excluded(&scoped, false);
+        assert_eq!(registry.workers_per_type().get(job), Some(&0));
     }
 
     #[test]
@@ -4886,6 +5515,8 @@ mod registry_tests {
                 fetch_variable: None,
                 credits: AtomicI64::new(5),
                 caller: None,
+                serves_tenant: AtomicBool::new(true),
+                assigned: false,
             }),
         );
 
@@ -6088,6 +6719,9 @@ mod asyncapi_spec_guard {
     /// equal a Rust enum's value set.
     fn ts_literal_set_in(src: &str, ty: &str) -> Option<BTreeSet<String>> {
         let ty = ty.trim();
+        // A nullable alias (`Alias | null`) is a valid optional wire type: the
+        // `null` arm is absence, not a value, so strip it before resolving.
+        let ty = ty.strip_suffix("| null").map_or(ty, str::trim);
         let resolved = src
             .lines()
             .find_map(|l| {
@@ -6117,7 +6751,9 @@ mod asyncapi_spec_guard {
             ts_literal_set_in(src, "'green' | 'red'"),
             Some(want.clone())
         );
+        assert_eq!(ts_literal_set_in(src, "Level | null"), Some(want.clone()));
         assert_eq!(ts_literal_set_in(src, "string"), None);
+        assert_eq!(ts_literal_set_in(src, "string | null"), None);
         assert_ne!(ts_literal_set_in(src, "'red'"), Some(want.clone()));
         assert_ne!(ts_literal_set_in(src, "Wide"), Some(want.clone()));
         assert_ne!(
@@ -6270,6 +6906,8 @@ mod asyncapi_spec_guard {
             bytes: "{".to_string(),
             last: false,
             identity: false,
+            model_capabilities: Vec::new(),
+            revision: false,
         };
         let stage = nanobpmn_engine_core::InstallStage::MarkedContinue { unit: 1, seq: 1 };
         assert_eq!(
@@ -6397,6 +7035,8 @@ mod limits_tests {
             fetch_variable: None,
             timeout: None,
             worker: None,
+            tenant_ids: None,
+            tenant_filter: None,
         }
     }
 
@@ -6486,6 +7126,198 @@ mod limits_tests {
     }
 
     #[tokio::test]
+    async fn subscribe_tenant_scope_gates_job_push() {
+        // #2620: `tenantIds` / `tenantFilter` on `subscribe` scope the job push.
+        // Every Nano job is owned by the default tenant, so a subscription scoped
+        // to other tenants must never be a dispatch target (nothing is leased for
+        // it), while the default / assigned scopes still are.
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, _rx) = conn_with(limits(8), 1);
+        registry.register(conn.clone());
+        let scoped = |job: &str, ids: Option<&[&str]>, filter| ClientFrame::Subscribe {
+            job_type: job.into(),
+            with_lease: false,
+            job_credits: 1,
+            fetch_variable: None,
+            timeout: None,
+            worker: None,
+            tenant_ids: ids.map(|v| v.iter().map(|s| s.to_string()).collect()),
+            tenant_filter: filter,
+        };
+        use nano_falcon_protocol::TenantFilter;
+        let d = nanobpmn_engine_core::DEFAULT_TENANT;
+        for frame in [
+            scoped("other", Some(&["acme"]), None),
+            scoped("default", None, None),
+            scoped("listed", Some(&["acme", d]), Some(TenantFilter::Provided)),
+            scoped("assigned", Some(&["acme"]), Some(TenantFilter::Assigned)),
+        ] {
+            handle_client_frame(&server, &registry, &conn, "w", frame, Channel::Client).await;
+        }
+        let planned: std::collections::BTreeSet<String> = registry
+            .dispatch_plan(0)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(
+            planned,
+            ["assigned", "default", "listed"]
+                .into_iter()
+                .map(String::from)
+                .collect(),
+            "only subscriptions whose tenant scope admits the engine's tenant are served"
+        );
+    }
+
+    #[tokio::test]
+    async fn assigned_tenant_scope_requires_membership_when_checks_are_enforced() {
+        // #2620: with tenant checks enforced, `ASSIGNED` admits the subscriber's
+        // resolved tenant memberships only — a principal not assigned to the
+        // default tenant must not receive default-tenant jobs.
+        use nano_falcon_protocol::TenantFilter;
+        use nanobpmn_engine_core::identity::IdentityCommand;
+        use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+        let server = ServerImpl::default();
+        server
+            .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: false,
+                multi_tenancy_checks_enabled: true,
+            }))
+            .await
+            .expect("policy applies");
+        let registry = Registry::new();
+        let (conn, _rx) = conn_with(limits(8), 1);
+        registry.register(conn.clone());
+        let assigned = |job: &str| ClientFrame::Subscribe {
+            job_type: job.into(),
+            with_lease: false,
+            job_credits: 1,
+            fetch_variable: None,
+            timeout: None,
+            worker: None,
+            tenant_ids: None,
+            tenant_filter: Some(TenantFilter::Assigned),
+        };
+        nano_server_storage::caller_scope::scope(
+            Some(nanobpmn_engine_core::CallerClaims::user("alice")),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                assigned("alice"),
+                Channel::Client,
+            ),
+        )
+        .await;
+        // No principal: tenant checks do not apply, so the default tenant stands.
+        handle_client_frame(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            assigned("nobody"),
+            Channel::Client,
+        )
+        .await;
+        let planned: std::collections::BTreeSet<String> = registry
+            .dispatch_plan(0)
+            .into_iter()
+            .map(|(t, _)| t)
+            .collect();
+        assert_eq!(
+            planned,
+            std::iter::once("nobody".to_string()).collect(),
+            "an ASSIGNED subscriber without default-tenant membership is never served"
+        );
+    }
+
+    #[tokio::test]
+    async fn assigned_tenant_scope_follows_membership_changes_while_connected() {
+        // #2620: `ASSIGNED` eligibility is re-evaluated before each dispatch
+        // pass, so granting default-tenant membership to an excluded subscriber
+        // serves it, and revoking it stops dispatch — without a resubscribe. Driven
+        // through `dispatch_jobs` itself (no manual refresh), so the test fails
+        // if the dispatcher stops refreshing ASSIGNED scopes.
+        use nano_falcon_protocol::TenantFilter;
+        use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+        use nanobpmn_engine_core::identity::{
+            EntityType, IdentityCommand, IdentityInitialization, Membership, MembershipTarget,
+        };
+        let server = ServerImpl::default();
+        for cmd in [
+            IdentityCommand::Initialize(IdentityInitialization::default()),
+            IdentityCommand::CreateUser {
+                username: "alice".into(),
+                name: "Alice".into(),
+                email: "alice@example.com".into(),
+                password_hash: String::new(),
+            },
+            IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: false,
+                multi_tenancy_checks_enabled: true,
+            }),
+        ] {
+            server
+                .apply_identity_command(cmd)
+                .await
+                .expect("identity applies");
+        }
+        let registry = Registry::new();
+        let (conn, _rx) = conn_with(limits(8), 1);
+        registry.register(conn.clone());
+        nano_server_storage::caller_scope::scope(
+            Some(nanobpmn_engine_core::CallerClaims::user("alice")),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                ClientFrame::Subscribe {
+                    job_type: "alice".into(),
+                    with_lease: false,
+                    job_credits: 1,
+                    fetch_variable: None,
+                    timeout: None,
+                    worker: None,
+                    tenant_ids: None,
+                    tenant_filter: Some(TenantFilter::Assigned),
+                },
+                Channel::Client,
+            ),
+        )
+        .await;
+        let planned = |registry: &Registry| registry.dispatch_plan(0).len();
+        dispatch_jobs(&server, &registry).await;
+        assert_eq!(planned(&registry), 0, "not a default-tenant member yet");
+        let membership = Membership {
+            target: MembershipTarget::Tenant,
+            target_id: nanobpmn_engine_core::DEFAULT_TENANT.into(),
+            entity_type: EntityType::User,
+            entity_id: "alice".into(),
+        };
+        server
+            .apply_identity_command(IdentityCommand::AddMember(membership.clone()))
+            .await
+            .expect("grant applies");
+        dispatch_jobs(&server, &registry).await;
+        assert_eq!(planned(&registry), 1, "a grant while connected serves it");
+        assert_eq!(registry.workers_per_type().get("alice"), Some(&1));
+        server
+            .apply_identity_command(IdentityCommand::RemoveMember(membership))
+            .await
+            .expect("revoke applies");
+        dispatch_jobs(&server, &registry).await;
+        assert_eq!(
+            planned(&registry),
+            0,
+            "a revoke while connected stops dispatch"
+        );
+        assert_eq!(registry.workers_per_type().get("alice"), Some(&0));
+    }
+
+    #[tokio::test]
     async fn job_credits_saturate_instead_of_wrapping() {
         let server = ServerImpl::default();
         let registry = Registry::new();
@@ -6537,6 +7369,7 @@ mod limits_tests {
                 await_completion: None,
                 fetch_variables: None,
                 request_timeout: None,
+                rest: Default::default(),
             },
             Channel::Client,
         )
@@ -6564,6 +7397,7 @@ mod limits_tests {
             await_completion: None,
             fetch_variables: None,
             request_timeout: None,
+            rest: Default::default(),
         };
         for _ in 0..3 {
             refuse_forbidden_frame(&server, &conn, &create);
@@ -6626,6 +7460,7 @@ mod limits_tests {
                 await_completion: Some(true),
                 fetch_variables: None,
                 request_timeout: None,
+                rest: Default::default(),
             },
             Channel::Client,
         )
@@ -6795,6 +7630,22 @@ mod reject_frame_tests {
 
     use super::*;
 
+    /// A denied REST-backed create keeps its 403 over Falcon (#2828); a
+    /// genuine internal error stays 500.
+    #[test]
+    fn rest_create_problem_keeps_forbidden() {
+        let p = |status: u16, title: &str| crate::models::ProblemDetail {
+            r_type: "about:blank".into(),
+            title: title.into(),
+            status,
+            detail: "d".into(),
+            instance: String::new(),
+        };
+        assert_eq!(rest_create_problem(500, p(403, "FORBIDDEN")).0, 403);
+        assert_eq!(rest_create_problem(500, p(500, "INTERNAL")).0, 500);
+        assert_eq!(rest_create_problem(400, p(400, "INVALID_ARGUMENT")).0, 400);
+    }
+
     /// A denied, correlated frame keeps its correlation id on the 403; only an
     /// uncorrelated frame gets `0`.
     #[test]
@@ -6899,6 +7750,8 @@ mod subscription_caller_tests {
                     fetch_variable: None,
                     timeout: None,
                     worker: None,
+                    tenant_ids: None,
+                    tenant_filter: None,
                 },
                 Channel::Client,
             ),
@@ -6934,6 +7787,284 @@ mod subscription_caller_tests {
         assert_eq!(callers, vec![alice], "the activation is attributed");
     }
 
+    /// The `ProcessInstanceCreated` events in the journal at `path`, with the
+    /// per-instance key and start instant zeroed so two creates compare.
+    fn created_events(path: &std::path::Path) -> Vec<Event> {
+        Journal::read_events(path)
+            .expect("read journal")
+            .into_iter()
+            .filter_map(|e| match e {
+                Event::ProcessInstanceCreated { .. } => Some(e),
+                _ => None,
+            })
+            .map(|mut e| {
+                if let Event::ProcessInstanceCreated {
+                    instance_key,
+                    created_at,
+                    ..
+                } = &mut e
+                {
+                    *instance_key = 0;
+                    *created_at = 0;
+                }
+                e
+            })
+            .collect()
+    }
+
+    /// #3155: an inline create (here non-Raft, carrying REST-only fields)
+    /// returns early from the frame dispatch; its processing time must still
+    /// land in `nanobpm_stream_frame_processing_seconds`.
+    #[tokio::test]
+    async fn inline_create_records_frame_processing_time() {
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = test_connection(9);
+        conn.submission_outstanding.store(16, Ordering::Relaxed);
+        let frame = ClientFrame::CreateInstance {
+            corr: 1,
+            process_definition_id: Some("missing".into()),
+            process_definition_key: None,
+            variables: None,
+            await_completion: None,
+            fetch_variables: None,
+            request_timeout: None,
+            rest: CreateInstanceRestFields {
+                business_id: Some(serde_json::json!("order-1")),
+                ..Default::default()
+            },
+        };
+        let recorded = std::cell::Cell::new(0u32);
+        handle_client_frame_timed(
+            &server,
+            &registry,
+            &conn,
+            "w",
+            frame,
+            Channel::Client,
+            |_| recorded.set(recorded.get() + 1),
+        )
+        .await;
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(ServerFrame::CommandResult { corr: 1, .. })
+        ));
+        assert_eq!(
+            recorded.get(),
+            1,
+            "inline create must record frame processing time exactly once"
+        );
+    }
+
+    /// #2619: a `createInstance` frame carrying the REST-only create fields
+    /// applies them exactly as REST `createProcessInstance` does — same
+    /// created event (business id, tags, pinned version) and the same
+    /// rejections — instead of silently dropping them.
+    #[tokio::test]
+    async fn create_instance_frame_applies_rest_fields_like_rest() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("p1.journal");
+        let journal = Journal::open(&path).expect("journal");
+        let server =
+            crate::build_server_in_memory(vec![journal], crate::cluster::Topology::single(1));
+        server
+            .deploy_centralized(
+                vec![("sub-caller.bpmn".into(), SERVICE_TASK_BPMN.into())],
+                "<default>".into(),
+            )
+            .await
+            .expect("deploy");
+        let registry = Registry::new();
+        let (conn, mut rx) = test_connection(9);
+        conn.submission_outstanding.store(16, Ordering::Relaxed);
+        let rest = CreateInstanceRestFields {
+            business_id: Some(serde_json::json!("order-42")),
+            operation_reference: Some(serde_json::json!(7)),
+            process_definition_version: Some(serde_json::json!(1)),
+            tags: Some(serde_json::json!(["team:alpha"])),
+            ..Default::default()
+        };
+        let frame = |corr: u64, rest: CreateInstanceRestFields| ClientFrame::CreateInstance {
+            corr,
+            process_definition_id: Some("sub-caller".into()),
+            process_definition_key: None,
+            variables: None,
+            await_completion: None,
+            fetch_variables: None,
+            request_timeout: None,
+            rest,
+        };
+        let mut send = async |f: ClientFrame| {
+            handle_client_frame(&server, &registry, &conn, "w", f, Channel::Client).await;
+            loop {
+                match rx.recv().await {
+                    Some(ServerFrame::CommandResult { status, body, .. }) => {
+                        break (status, body);
+                    }
+                    Some(_) => continue,
+                    None => panic!("connection closed"),
+                }
+            }
+        };
+
+        // Applied: the FALCON create journals the same instance as REST, and is
+        // counted as `stream` traffic, not REST (#2619).
+        let stream_creates = || {
+            crate::metrics::gather()
+                .lines()
+                .find_map(|l| l.strip_prefix("nanobpm_creates_total{protocol=\"stream\"} "))
+                .and_then(|v| v.trim().parse::<f64>().ok())
+                .unwrap_or(0.0)
+        };
+        let before = stream_creates();
+        let frames_before = crate::metrics::stream_frame_processing_count();
+        let (status, body) = send(frame(1, rest.clone())).await;
+        assert_eq!(status, 200, "{body:?}");
+        assert!(stream_creates() > before, "FALCON create counted as stream");
+        // The REST-field create returns early from `handle_client_frame`; its
+        // processing time must still be recorded (#3115).
+        assert!(
+            crate::metrics::stream_frame_processing_count() > frames_before,
+            "REST-field create early return records frame processing time"
+        );
+        let falcon_created = created_events(&path);
+        let body = rest_create_instruction(Some("sub-caller".into()), None, None, rest.clone())
+            .expect("REST instruction");
+        let resp = server
+            .create_process_instance_impl(&body)
+            .await
+            .expect("create");
+        assert!(matches!(
+            resp,
+            crate::apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(_)
+        ));
+        let all = created_events(&path);
+        assert_eq!(all.len(), 2);
+        assert_eq!(falcon_created, all[..1], "FALCON create journaled");
+        assert_eq!(all[0], all[1], "FALCON and REST creates are identical");
+        match &all[0] {
+            Event::ProcessInstanceCreated {
+                tags, business_id, ..
+            } => {
+                assert_eq!(tags, &vec!["team:alpha".to_string()]);
+                assert_eq!(business_id.as_deref(), Some("order-42"));
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+
+        // Rejected the same way as REST: a version-tag create is a 400.
+        let tagged = CreateInstanceRestFields {
+            process_definition_version_tag: Some(serde_json::json!("v1")),
+            ..Default::default()
+        };
+        let (status, body) = send(frame(2, tagged.clone())).await;
+        assert_eq!(status, 400);
+        let rest_body =
+            rest_create_instruction(Some("sub-caller".into()), None, None, tagged).expect("decode");
+        match server.create_process_instance_impl(&rest_body).await.expect("create") {
+            crate::apis::process_instance::CreateProcessInstanceResponse::Status400_TheProvidedDataIsNotValid(p) => {
+                assert_eq!(body, Some(Value::String(p.detail)));
+            }
+            other => panic!("REST answered {other:?}"),
+        }
+
+        // A malformed REST field is a 400, not silently ignored.
+        let bad = CreateInstanceRestFields {
+            start_instructions: Some(serde_json::json!(["not-an-object"])),
+            ..Default::default()
+        };
+        let (status, _) = send(frame(3, bad)).await;
+        assert_eq!(status, 400);
+
+        // An explicit null version tag is a 400 as over REST, not a fast-path
+        // create of the latest version (#2619).
+        let null_tag = CreateInstanceRestFields {
+            process_definition_version_tag: Some(Value::Null),
+            ..Default::default()
+        };
+        let (status, _) = send(frame(4, null_tag)).await;
+        assert_eq!(status, 400);
+
+        // A wrongly-typed field (e.g. a fractional version, which the Node SDK's
+        // `number` permits) still decodes as a frame, so its correlated answer is
+        // the REST 400 rather than an uncorrelated decode error (#2619).
+        for (corr, field, value) in [
+            (5, "processDefinitionVersion", serde_json::json!(1.5)),
+            (6, "operationReference", serde_json::json!("x")),
+            (7, "businessId", serde_json::json!(42)),
+            (8, "tags", serde_json::json!("not-a-list")),
+            (9, "tenantId", serde_json::json!(false)),
+        ] {
+            let decoded: ClientFrame = serde_json::from_value(serde_json::json!({
+                "type": "createInstance", "corr": corr,
+                "processDefinitionId": "sub-caller", field: value,
+            }))
+            .expect("a wrongly-typed REST field must not fail frame decoding");
+            let (status, _) = send(decoded).await;
+            assert_eq!(status, 400, "{field}");
+        }
+        assert_eq!(created_events(&path).len(), 2, "nothing else created");
+    }
+
+    /// A frame with no REST-only field keeps the stream fast path, and the
+    /// fields round-trip on the wire under their REST names.
+    #[test]
+    fn create_instance_rest_fields_use_rest_wire_names() {
+        let frame: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "createInstance",
+            "corr": 1,
+            "processDefinitionId": "p",
+            "businessId": "b",
+            "operationReference": 3,
+            "processDefinitionVersion": 2,
+            "processDefinitionVersionTag": "t",
+            "tags": ["x"],
+            "tenantId": "<default>",
+            "startInstructions": [{"elementId": "a"}],
+            "runtimeInstructions": [],
+        }))
+        .expect("decode");
+        let ClientFrame::CreateInstance { rest, .. } = frame else {
+            panic!("not a create");
+        };
+        assert!(!rest.is_empty());
+        assert_eq!(rest.business_id, Some(serde_json::json!("b")));
+        assert_eq!(rest.operation_reference, Some(serde_json::json!(3)));
+        assert_eq!(rest.process_definition_version, Some(serde_json::json!(2)));
+        assert_eq!(
+            rest.process_definition_version_tag,
+            Some(serde_json::json!("t"))
+        );
+        assert_eq!(rest.tenant_id, Some(serde_json::json!("<default>")));
+        assert_eq!(rest.runtime_instructions, Some(serde_json::json!([])));
+        let plain: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "createInstance", "corr": 1, "processDefinitionId": "p"
+        }))
+        .expect("decode");
+        let ClientFrame::CreateInstance { rest, .. } = plain else {
+            panic!("not a create");
+        };
+        assert!(rest.is_empty());
+        // An explicit `null` is preserved (REST rejects it with 400) rather than
+        // collapsed into "absent" and silently taking the fast path (#2619).
+        let nulled: ClientFrame = serde_json::from_value(serde_json::json!({
+            "type": "createInstance", "corr": 1, "processDefinitionId": "p",
+            "processDefinitionVersionTag": null, "businessId": null
+        }))
+        .expect("decode");
+        let ClientFrame::CreateInstance { rest, .. } = nulled else {
+            panic!("not a create");
+        };
+        assert!(!rest.is_empty());
+        assert_eq!(rest.process_definition_version_tag, Some(Value::Null));
+        let body = serde_json::to_value(&rest).expect("encode");
+        assert_eq!(body["processDefinitionVersionTag"], Value::Null);
+        assert!(
+            body.as_object()
+                .is_some_and(|m| m.contains_key("businessId"))
+        );
+    }
+
     fn test_connection(id: ConnId) -> (Arc<Connection>, mpsc::Receiver<ServerFrame>) {
         let (tx, rx) = mpsc::channel::<ServerFrame>(8);
         let conn = Arc::new(Connection {
@@ -6952,5 +8083,88 @@ mod subscription_caller_tests {
             shutdown: Notify::new(),
         });
         (conn, rx)
+    }
+}
+
+/// #3189: a pipelined job command's `200` must imply a durable journal write.
+#[cfg(test)]
+mod job_command_reply_tests {
+    use serde_json::Value;
+    use tokio::sync::oneshot;
+
+    use super::{JOB_COMMAND_NOT_DURABLE, job_command_reply};
+    use crate::journal::Commit;
+
+    #[tokio::test]
+    async fn acked_write_replies_200() {
+        let (tx, rx) = oneshot::channel();
+        tx.send(()).unwrap();
+        assert_eq!(job_command_reply(Commit::from_ack(rx)).await, (200, None));
+        assert_eq!(job_command_reply(Commit::ready()).await, (200, None));
+    }
+
+    /// The defect class: `Commit::wait` resolves when the writer vanishes
+    /// unacked, so a reply gated on it would answer `200` for a write that is
+    /// not in the journal. The reply must be a retryable `503` instead.
+    #[tokio::test]
+    async fn unacknowledged_write_never_replies_200() {
+        let (tx, rx) = oneshot::channel::<()>();
+        drop(tx);
+        let expected = (
+            503,
+            Some(Value::String(JOB_COMMAND_NOT_DURABLE.to_string())),
+        );
+        assert_eq!(job_command_reply(Commit::from_ack(rx)).await, expected);
+        assert_eq!(job_command_reply(Commit::failed()).await, expected);
+    }
+
+    /// #3270 defect class: a write the writer never answers (neither acked nor
+    /// dropped — a wedged writer) must not strand its ack waiter. On v0.23.0
+    /// this wait never resolved; it must now end in a retryable 503 within the
+    /// bound, and be counted.
+    #[tokio::test(start_paused = true)]
+    async fn unanswered_write_times_out_to_a_retryable_503() {
+        let (_held_tx, rx) = oneshot::channel::<()>();
+        let before = crate::metrics::job_ack_timeouts();
+        let limit = std::time::Duration::from_secs(30);
+        let result = super::await_job_ack(Commit::from_ack(rx), limit).await;
+        assert_eq!(result, Err(super::JOB_COMMAND_ACK_TIMED_OUT));
+        assert!(crate::metrics::job_ack_timeouts() > before);
+    }
+
+    /// The stream reply path itself is bounded (it must use the bounded wait,
+    /// not an unbounded one): a never-answered write ends in a 503.
+    #[tokio::test(start_paused = true)]
+    async fn stream_reply_for_an_unanswered_write_is_bounded() {
+        let (_held_tx, rx) = oneshot::channel::<()>();
+        let (status, body) = job_command_reply(Commit::from_ack(rx)).await;
+        assert_eq!(status, 503);
+        assert_eq!(
+            body,
+            Some(Value::String(super::JOB_COMMAND_ACK_TIMED_OUT.to_string()))
+        );
+    }
+
+    #[test]
+    fn ack_timeout_is_always_bounded() {
+        use std::time::Duration;
+        assert_eq!(super::parse_job_ack_timeout(None), Duration::from_secs(30));
+        assert_eq!(
+            super::parse_job_ack_timeout(Some("garbage")),
+            Duration::from_secs(30)
+        );
+        assert_eq!(
+            super::parse_job_ack_timeout(Some("5000")),
+            Duration::from_secs(5)
+        );
+        // No value disables the bound: 0 and tiny values clamp to the floor.
+        assert_eq!(
+            super::parse_job_ack_timeout(Some("0")),
+            Duration::from_secs(1)
+        );
+        assert_eq!(
+            super::parse_job_ack_timeout(Some("10")),
+            Duration::from_secs(1)
+        );
     }
 }

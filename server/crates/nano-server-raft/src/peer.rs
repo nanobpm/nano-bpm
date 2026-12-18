@@ -186,6 +186,25 @@ pub struct PeerResult {
     pub body: Option<Value>,
 }
 
+/// A fresh id for one sliced install transfer (#3166). The high 32 bits
+/// are a per-process session nonce (wall clock and pid, fixed once at first
+/// use), the low 32 bits a monotonic counter, so two ids minted by one
+/// process never collide (until 2^32 transfers) and a restarted sender's ids
+/// do not continue a stale reassembly on the receiver.
+fn next_install_transfer_id() -> u64 {
+    static SESSION: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    static NEXT: AtomicU64 = AtomicU64::new(0);
+    let session = *SESSION.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or_default();
+        (nanos ^ (u64::from(std::process::id()) << 20)) & 0xFFFF_FFFF
+    });
+    let count = NEXT.fetch_add(1, Ordering::Relaxed) & 0xFFFF_FFFF;
+    (session << 32) | count
+}
+
 /// Outstanding forwarded requests awaiting a `CommandResult`, keyed by `corr`.
 type Pending = Arc<Mutex<HashMap<u64, oneshot::Sender<PeerResult>>>>;
 
@@ -933,6 +952,7 @@ impl PeerLink {
             await_completion: Some(false),
             fetch_variables: None,
             request_timeout: None,
+            rest: Default::default(),
         })
         .await
     }
@@ -1094,7 +1114,9 @@ impl PeerLink {
     /// Forwards a resource deletion (#1954) to this peer (the deploy-partition
     /// owner), which applies it like a deployment and fans it out. A 200 reply
     /// carries the deleted resource's kind. `operation_reference` is stamped
-    /// on every record the deletion produces.
+    /// on every record the deletion produces. It always asks for the owner's
+    /// `deleteHistory` cleanup disposition (#3476): an upgraded owner then
+    /// answers `{"kind", "historyCleanupDeferred"}`, an older one the bare kind.
     pub async fn delete_resource(
         &self,
         resource_key: u64,
@@ -1106,6 +1128,7 @@ impl PeerLink {
             resource_key,
             operation_reference,
             delete_history,
+            history_disposition: true,
         })
         .await
     }
@@ -1131,21 +1154,133 @@ impl PeerLink {
         .await
     }
 
+    /// Asks this peer for the decision evaluation keys of
+    /// `decision_requirements_key` its read model holds, live and archived,
+    /// behind its Raft fence (#2478 review). A 200 reply carries the keys as a
+    /// JSON array.
+    pub async fn list_decision_requirements_evaluations(
+        &self,
+        decision_requirements_key: u64,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::ListDecisionRequirementsEvaluations {
+            corr,
+            decision_requirements_key,
+        })
+        .await
+    }
+
+    /// Asks this peer for the decision evaluation keys whose decision
+    /// instances match `filter` (a REST `DecisionInstanceFilter` as JSON) in
+    /// its read model, live and archived, behind its Raft fence (#3206
+    /// review). A 200 reply carries the keys as a JSON array.
+    pub async fn list_decision_evaluations(
+        &self,
+        filter: serde_json::Value,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter })
+            .await
+    }
+
+    /// Asks this peer for the instance facts its owned shards hold for
+    /// `query` (#3282), behind its Raft fence. A 200 reply carries the facts
+    /// as a JSON array.
+    pub async fn collect_instance_facts(
+        &self,
+        query: serde_json::Value,
+    ) -> Result<PeerResult, PeerError> {
+        self.request(|corr| ClientFrame::CollectInstanceFacts { corr, query })
+            .await
+    }
+
     /// Broadcasts an already-minted deployment's `ProcessDeployed` events to this
     /// peer so it durably installs the definition(s) on its owned partitions.
     /// `operation_reference` is the deploying request's `operationReference`
     /// (#1600), stamped on the peer's durable copies of the records.
-    pub async fn install_deployment(
+    ///
+    /// This is the ONLY install sender (#3166): there is deliberately no
+    /// unsliced variant, so no caller can send an oversized frame the peer
+    /// would reject. Any size is accepted: one `InstallDeployment` frame when it fits `cap`
+    /// (the receiver's cluster WebSocket message cap), else the event
+    /// vector's JSON in ordered `InstallDeploymentSlice` frames that the peer
+    /// reassembles and installs atomically on the last one. A peer that does
+    /// not advertise
+    /// [`FEATURE_INSTALL_DEPLOYMENT_TRANSFER`](nano_falcon_protocol::cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER)
+    /// would reject the oversized frame, so it is answered here with a 413
+    /// and nothing is sent. A non-2xx slice reply ends the transfer with that
+    /// reply; the caller's retry starts a fresh transfer.
+    ///
+    /// `step_limit` bounds each frame's reply (one slice at a time), so the
+    /// whole transfer's deadline scales with its size while a stalled peer
+    /// still fails within one step; `None` uses the default request timeout.
+    pub async fn install_deployment_sized(
         &self,
         events: Vec<nanobpmn_engine_core::Event>,
         operation_reference: Option<i64>,
+        cap: usize,
+        step_limit: Option<Duration>,
     ) -> Result<PeerResult, PeerError> {
-        self.request(|corr| ClientFrame::InstallDeployment {
-            corr,
+        use nano_falcon_protocol::install_transfer::{SLICE_ENVELOPE_BYTES, slice_json};
+        let whole = ClientFrame::InstallDeployment {
+            corr: u64::MAX,
             events,
             operation_reference,
-        })
-        .await
+        };
+        let frame_len = serde_json::to_vec(&whole)
+            .map(|v| v.len())
+            .unwrap_or(usize::MAX);
+        let ClientFrame::InstallDeployment { events, .. } = whole else {
+            return Err(PeerError::NotSent);
+        };
+        let step = step_limit.unwrap_or_else(request_timeout);
+        if frame_len <= cap {
+            return self
+                .request_within(step, |corr| ClientFrame::InstallDeployment {
+                    corr,
+                    events,
+                    operation_reference,
+                })
+                .await;
+        }
+        let too_large = |why: &str| PeerResult {
+            status: 413,
+            body: Some(Value::from(format!(
+                "deployment install of {frame_len} bytes exceeds the {cap}-byte cluster frame \
+                 cap and {why}"
+            ))),
+        };
+        if !self.supports(nano_falcon_protocol::cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER) {
+            return Ok(too_large(
+                "the peer lacks install-deployment-transfer-v1; upgrade every peer",
+            ));
+        }
+        let Ok(json) = serde_json::to_string(&events) else {
+            return Ok(too_large("does not serialize"));
+        };
+        let Some(slices) = slice_json(&json, cap.saturating_sub(SLICE_ENVELOPE_BYTES)) else {
+            return Ok(too_large("the cap leaves no room for a slice"));
+        };
+        let transfer = next_install_transfer_id();
+        let last_seq = slices.len().saturating_sub(1);
+        let mut reply = PeerResult {
+            status: 200,
+            body: None,
+        };
+        for (seq, bytes) in slices.into_iter().enumerate() {
+            reply = self
+                .request_within(step, |corr| ClientFrame::InstallDeploymentSlice {
+                    corr,
+                    transfer,
+                    seq: seq as u64,
+                    bytes: bytes.to_string(),
+                    last: seq == last_seq,
+                    operation_reference,
+                })
+                .await?;
+            if !(200..300).contains(&reply.status) {
+                return Ok(reply);
+            }
+        }
+        Ok(reply)
     }
 
     /// Asks this peer, the leader of `partition`, to propose `events` into
@@ -1340,6 +1475,27 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards a decision-instance deletion (#2478) to the owning
+    /// partition's leader.
+    pub async fn delete_decision_instance(
+        &self,
+        decision_evaluation_key: String,
+        instance_key: String,
+        operation_reference: Option<i64>,
+        no_fan_out: bool,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(fast_forward_timeout(), |corr| {
+            ClientFrame::DeleteDecisionInstance {
+                corr,
+                decision_evaluation_key,
+                instance_key,
+                operation_reference,
+                no_fan_out,
+            }
+        })
+        .await
+    }
+
     /// Forwards a `resumeProcessInstance` to the peer that owns the instance.
     pub async fn resume_instance(
         &self,
@@ -1429,6 +1585,26 @@ impl PeerLink {
                 corr,
                 name,
                 correlation_key,
+                deadline_ms,
+            }
+        })
+        .await
+    }
+
+    /// Leader-quorum probe (#2863, #2925 review): asks this peer whether it
+    /// leads Raft `partition` with a quorum round-trip confirmed within
+    /// `deadline`. The request is bounded by `deadline` plus the fast
+    /// write-forward margin. Answered 200 (confirmed) or 503.
+    pub async fn confirm_leader_quorum(
+        &self,
+        partition: u64,
+        deadline: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
+        self.request_within(await_pending_opens_budget(deadline), |corr| {
+            ClientFrame::ConfirmLeaderQuorum {
+                corr,
+                partition,
                 deadline_ms,
             }
         })
@@ -1571,6 +1747,7 @@ impl PeerLink {
         resource_key: u64,
         kind: nanobpmn_engine_core::DeletedResourceKind,
         operation_reference: Option<i64>,
+        drain: bool,
     ) -> Result<PeerResult, PeerError> {
         self.request_within(fast_forward_timeout(), |corr| {
             ClientFrame::ApplyResourceDeletion {
@@ -1579,6 +1756,7 @@ impl PeerLink {
                 resource_key,
                 kind,
                 operation_reference,
+                drain,
             }
         })
         .await
@@ -1594,6 +1772,7 @@ impl PeerLink {
         release: bool,
         attempt: u64,
         operation_reference: Option<i64>,
+        drain: bool,
     ) -> Result<PeerResult, PeerError> {
         self.request_within(fast_forward_timeout(), |corr| {
             ClientFrame::ApplyResourceDeletionFence {
@@ -1603,6 +1782,7 @@ impl PeerLink {
                 release,
                 operation_reference,
                 attempt,
+                drain,
             }
         })
         .await
@@ -1847,6 +2027,27 @@ impl PeerSet {
             .await
             .get(&peer)
             .is_some_and(|link| link.supports(feature))
+    }
+
+    /// Whether some peer's CURRENT cached link is known NOT to advertise
+    /// `feature` (#3209). Never dials: a peer without a link is unknown and
+    /// does not count, unlike [`all_peers_support`](Self::all_peers_support),
+    /// which counts it as unsupported.
+    pub async fn some_linked_peer_lacks(&self, feature: &str) -> bool {
+        if self
+            .links
+            .lock()
+            .await
+            .values()
+            .any(|link| !link.supports(feature))
+        {
+            return true;
+        }
+        self.retired_raft
+            .lock()
+            .await
+            .values()
+            .any(|link| !link.supports(feature))
     }
 
     /// Whether [`require_feature`](Self::require_feature) recorded `feature`.
@@ -2421,6 +2622,17 @@ mod write_status_tests {
 
 #[cfg(test)]
 mod tests {
+    /// #3166 review: install transfer ids minted by one process never
+    /// collide (a wall-clock term mixed into every id used to let two ids
+    /// coincide, so overlapping reassemblies could mix payloads).
+    #[test]
+    fn install_transfer_ids_are_unique_within_a_process() {
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200_000 {
+            assert!(seen.insert(super::next_install_transfer_id()));
+        }
+    }
+
     use super::*;
 
     /// #1931: every `PeerError` variant is classified as a class — transport

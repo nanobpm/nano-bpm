@@ -18,6 +18,80 @@ is a downgrade, and Nano BPM does not support downgrades.
   that committed the transition, or restore a backup taken before the
   upgrade.
 
+## `activateJobs` no longer returns `jobs[].leaseToken` (#3230)
+
+The deprecated pre-8.10 alias `leaseToken` on each activated job (#1283) has
+been removed. Activated jobs carry the lease token only as `jobLeaseToken`, as
+in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
+that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
+request field on job commands is still accepted.
+
+## Cluster version 12: ad-hoc script tools (#2906)
+
+The release that ships #2906 bumps the supported cluster version to **12**
+(`CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS`, capability `adhoc-script-tools-v1`) and
+the snapshot format to **10**. It adds two things:
+
+- An **inline-FEEL script task** can be an ad-hoc tool. Its script runs
+  inside the engine, without a job. The previous release cannot read such a
+  process definition.
+- A job result of an **ad-hoc tool** (an AI Agent tool call) lands in the
+  tool's own scope, so the container's `outputElement` reads it. The
+  previous release wrote it to the container's scope.
+
+Both are gated per replicated entry:
+
+- **While any member runs the previous release**, the leader does not mark
+  entries. Every replica routes a tool's job result the previous way, and a
+  deployment that contains a script-task tool is rejected (`INVALID_ARGUMENT`)
+  before it reaches the log. Redeploy it after the roll completes.
+- **Once every member advertises `adhoc-script-tools-v1`**, the leader marks
+  each new entry. A marked entry carries cluster version 12, and every replica
+  applies the new routing to it.
+- **Entries already in the log** keep the previous routing on replay.
+
+Once a partition has deployed a script-task tool, its snapshots are written
+at format 10 and are sent only to peers that advertise the capability. After
+the first marked entry commits, a previous-release binary refuses to start on
+that log. Roll the whole cluster forward.
+
+### Read database: ad-hoc containers are retyped on open
+
+This release reports an ad-hoc sub-process container as `AD_HOC_SUB_PROCESS`
+(as Zeebe does). The previous release wrote it to the read database as
+`SERVICE_TASK`. The read model uses a **migration**, not dual-type readers:
+the first open under this release (read-model schema version 37,
+`ADHOC_CONTAINER_TYPE_SCHEMA_VERSION`) retypes the container's `definition_elements` row and all of its `element_instances` rows,
+live and completed, to `AD_HOC_SUB_PROCESS`. A container is the element whose
+synthetic `<container>#innerInstance` row exists in the same definition, so
+genuine service tasks are not touched. Version 37 is the migration boundary:
+a database stored at any earlier version, including 35 and 36, runs the
+retype on its first open. Only the type column changes: history
+and the saved export cursor are kept, and no reprojection runs.
+
+## Cluster version 9: receive tasks (#2751)
+
+The release that ships #2751 bumps the supported cluster version to **9**
+(`CLUSTER_VERSION_RECEIVE_TASK`, capability `receive-task-v1`). A
+`receiveTask` with a `messageRef` now deploys as a message wait, a new
+element kind that the previous release cannot decode in a deployment entry,
+an install record or a snapshot.
+
+- **While any member runs the previous release**, the deploy owner refuses a
+  deployment holding such a receive task with a retryable `503`
+  (`Receive task unavailable`), before anything reaches the log. Other
+  deployments, including a `receiveTask` without `messageRef` (still a
+  pass-through), are unaffected.
+- **Once every member advertises `receive-task-v1`**, the deployment is
+  accepted. Its entry carries cluster version 9, and it never ships to a peer
+  that does not advertise the capability.
+- **After a partition has applied or staged one**, it keeps requiring the
+  capability across restarts and snapshot installs, so a previous-release
+  member can no longer rejoin.
+
+Roll the whole cluster forward before deploying receive tasks. A single-node
+deployment upgrades in one step.
+
 ## Cluster version 8: ad-hoc tool boundaries (#632)
 
 The release that ships #632 bumps the supported cluster version to **8**
@@ -93,9 +167,13 @@ On the first start of v0.16.0:
   happens.
 - A v4 snapshot that does hold such an instance is refused, and the node
   rebuilds its state by replaying the journal (the cold archive plus the hot
-  log), then writes a fresh v5 snapshot. The node logs a `WARN` line:
-  `snapshot unreadable (…); migrated by replaying the journal (cold archive +
-  surviving tail) and rewriting a fresh v5 snapshot`.
+  log), then writes a fresh v5 snapshot. The node logs `INFO` lines: one when
+  the migration starts (`snapshot-format migration starting: snapshot
+  unreadable (…); replaying N events …`), a progress line about every 5
+  seconds (events replayed / total, percent, events per second, ETA), and one
+  when it finishes (`snapshot-format migration finished in …: N events
+  replayed, new snapshot written`). Progress lines mean the node is working,
+  not hung.
 - If the retained journal cannot rebuild the whole history (part of the cold
   archive was pruned), the node refuses to start rather than start with lost
   state. Restore the backup and contact the maintainers.
@@ -208,7 +286,7 @@ container as described in
 
 A request that carries a forwarding header (`X-Forwarded-*`, `Forwarded`,
 `X-Real-IP`) is always treated as remote, even when the proxy connects from
-loopback. For `tailscale serve`, nginx or a similar same-host proxy:
+loopback. For nginx, Caddy or a similar same-host proxy:
 
 1. Set `NANOBPM_API_TOKEN` and have the proxy add
    `Authorization: Bearer <token>` to forwarded requests.
@@ -225,8 +303,8 @@ loopback. For `tailscale serve`, nginx or a similar same-host proxy:
 can reach the proxy full, authenticated API and console access: the gateway
 can no longer tell users apart. The proxy must therefore authenticate users
 itself (for example SSO, basic auth or client certificates), or be reachable
-only by trusted users (for example `tailscale serve` on a private tailnet,
-never `tailscale funnel` or a public listener). Never expose a
+only by trusted users (for example a same-host reverse proxy reachable only over a
+VPN or overlay network, never a relay ingress or a public listener). Never expose a
 token-injecting proxy to the internet without its own authentication.
 
 The complete walk-through is in

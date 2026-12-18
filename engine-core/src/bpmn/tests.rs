@@ -8324,3 +8324,228 @@ fn should_resolve_namespaces_under_a_shared_ancestor_with_many_bindings() {
         }
     );
 }
+
+#[test]
+fn should_skip_a_non_executable_process() {
+    // given: a collaboration-style model whose second process is documentation
+    // only (`isExecutable="false"`) and would not even build (#2771)
+    let xml = r#"<definitions xmlns="x">
+      <process id="a" isExecutable="true">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+      <process id="b" isExecutable="false"><task id="t" /></process>
+      <process id="c">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#;
+
+    // when
+    let defs = parse_bpmn(xml).expect("executable processes deploy");
+
+    // then: only the executable (and unmarked) processes are returned
+    assert_eq!(
+        defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["a", "c"]
+    );
+}
+
+#[test]
+fn should_reject_a_file_whose_processes_are_all_non_executable() {
+    // given
+    let xml = r#"<definitions xmlns="x">
+      <process id="b" isExecutable="false">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+      <process id="d" isExecutable=" FALSE " />
+    </definitions>"#;
+
+    // when / then
+    assert_eq!(parse_bpmn(xml), Err(ParseError::NoProcess));
+}
+
+/// Pins the ad-hoc tool claims in `docs/camunda-compatibility.md` (#2759):
+/// script, business-rule and send-task tools are all classified as job-based
+/// `ServiceTask` tools (an inline `zeebe:script` is NOT evaluated in-engine
+/// inside an ad-hoc sub-process), so a boundary on them is retained and armed;
+/// only a boundary on an `Other` leaf tool (e.g. a `manualTask`) is dropped.
+#[test]
+fn adhoc_script_tools_are_inline_and_send_and_rule_tools_are_job_tools_whose_boundaries_are_kept() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+  <bpmn:process id="p" isExecutable="true">
+    <bpmn:startEvent id="s" />
+    <bpmn:adHocSubProcess id="agent">
+      <bpmn:extensionElements>
+        <zeebe:adHoc activeElementsCollection="=tools" />
+      </bpmn:extensionElements>
+      <bpmn:scriptTask id="tool_script">
+        <bpmn:extensionElements>
+          <zeebe:script expression="=1 + 1" resultVariable="two" />
+        </bpmn:extensionElements>
+      </bpmn:scriptTask>
+      <bpmn:sendTask id="tool_send">
+        <bpmn:extensionElements>
+          <zeebe:taskDefinition type="send" />
+        </bpmn:extensionElements>
+      </bpmn:sendTask>
+      <bpmn:businessRuleTask id="tool_rule">
+        <bpmn:extensionElements>
+          <zeebe:calledDecision decisionId="d1" resultVariable="r" />
+        </bpmn:extensionElements>
+      </bpmn:businessRuleTask>
+      <bpmn:manualTask id="tool_manual" />
+      <bpmn:boundaryEvent id="b_rule" attachedToRef="tool_rule">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_script" attachedToRef="tool_script">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_send" attachedToRef="tool_send">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+      <bpmn:boundaryEvent id="b_manual" attachedToRef="tool_manual">
+        <bpmn:timerEventDefinition><bpmn:timeDuration>PT1M</bpmn:timeDuration></bpmn:timerEventDefinition>
+      </bpmn:boundaryEvent>
+    </bpmn:adHocSubProcess>
+    <bpmn:endEvent id="e" />
+    <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+    <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+  </bpmn:process>
+</bpmn:definitions>"#;
+    let def = &parse_bpmn(xml).unwrap()[0];
+    let kind_of = |id: &str| {
+        def.adhoc[0]
+            .tools
+            .iter()
+            .find(|t| t.element_id == id)
+            .map(|t| t.kind.clone())
+    };
+    assert_eq!(
+        kind_of("tool_script"),
+        Some(crate::model::AdHocToolKind::ScriptTask {
+            expression: "=1 + 1".to_string(),
+            result_variable: "two".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_send"),
+        Some(crate::model::AdHocToolKind::ServiceTask {
+            job_type: "send".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_rule"),
+        Some(crate::model::AdHocToolKind::ServiceTask {
+            job_type: "tool_rule".to_string()
+        })
+    );
+    assert_eq!(
+        kind_of("tool_manual"),
+        Some(crate::model::AdHocToolKind::Other)
+    );
+    assert!(def.element("b_script").is_some());
+    assert!(def.element("b_send").is_some());
+    assert!(def.element("b_rule").is_some());
+    assert!(def.element("b_manual").is_none());
+}
+
+#[test]
+fn should_treat_is_executable_zero_as_non_executable() {
+    // given: `0` is the other XML Schema spelling of boolean false (#2771)
+    let xml = r#"<definitions xmlns="x">
+      <process id="z" isExecutable="0">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#;
+
+    // when / then
+    assert_eq!(parse_bpmn(xml), Err(ParseError::NoProcess));
+}
+
+#[test]
+fn should_treat_true_spellings_of_is_executable_as_executable() {
+    // given: `1` and whitespace-padded `true` are XML Schema spellings of true;
+    // only a false spelling may skip the process (#2771)
+    for v in ["1", " true ", "TRUE", " 1 "] {
+        let xml = format!(
+            r#"<definitions xmlns="x">
+      <process id="t" isExecutable="{v}">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#
+        );
+
+        // when / then
+        assert!(parse_bpmn(&xml).is_ok(), "isExecutable={v:?}");
+    }
+}
+
+#[test]
+fn should_treat_padded_false_spellings_as_non_executable() {
+    for v in [" false ", "FALSE", " 0 "] {
+        let xml = format!(
+            r#"<definitions xmlns="x">
+      <process id="t" isExecutable="{v}">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#
+        );
+        assert_eq!(
+            parse_bpmn(&xml),
+            Err(ParseError::NoProcess),
+            "isExecutable={v:?}"
+        );
+    }
+}
+
+#[test]
+fn should_not_validate_children_of_a_non_executable_process() {
+    // given: the non-executable process holds a user task that would fail the
+    // parser's eager `MissingUserTaskFormId` check; it must be skipped whole,
+    // so the executable sibling still deploys (#2771)
+    let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="doc" isExecutable="false">
+        <bpmn:userTask id="u">
+          <bpmn:extensionElements>
+            <zeebe:formDefinition bindingType="deployment" />
+          </bpmn:extensionElements>
+        </bpmn:userTask>
+      </bpmn:process>
+      <bpmn:process id="run" isExecutable="true">
+        <bpmn:startEvent id="s" /><bpmn:endEvent id="e" />
+        <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+    // when
+    let defs = parse_bpmn(xml).expect("the executable process deploys");
+
+    // then
+    assert_eq!(
+        defs.iter().map(|d| d.id.as_str()).collect::<Vec<_>>(),
+        ["run"]
+    );
+}
+
+#[test]
+fn should_ignore_a_vendor_prefixed_is_executable_false() {
+    // given: only a foreign `vendor:isExecutable` is false; the BPMN attribute
+    // is absent, so the process is executable (#2771)
+    let xml = r#"<definitions xmlns="x" xmlns:vendor="urn:vendor">
+      <process id="v" vendor:isExecutable="false">
+        <startEvent id="s" /><endEvent id="e" />
+        <sequenceFlow id="f" sourceRef="s" targetRef="e" />
+      </process>
+    </definitions>"#;
+
+    // when / then
+    assert!(parse_bpmn(xml).is_ok());
+}

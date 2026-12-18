@@ -44,6 +44,7 @@ use tokio::sync::broadcast;
 
 pub mod agent_brief;
 pub mod app_log;
+pub mod cache_policy;
 pub mod config;
 pub mod connectors;
 use nano_data_envelope as envelope_scan;
@@ -52,7 +53,10 @@ mod history;
 use history::{
     ArchiveCompletenessDto, ArchiveLocationDto, archived_instance_detail, ms_to_rfc3339,
 };
-pub use history::{ArchiveLookupIncomplete, instances_with_archive};
+pub use history::{
+    ArchiveLookupIncomplete, DEFAULT_MAX_COLD_READS, MAX_COLD_READS_CEILING,
+    instances_with_archive, parse_max_cold_reads, set_max_cold_reads,
+};
 pub mod local_operator;
 pub mod projects;
 pub mod pty;
@@ -1456,6 +1460,14 @@ async fn app_view_root_redirect(Path(name): Path<String>) -> Response {
     Redirect::permanent(&format!("/console/app-view/{name}/")).into_response()
 }
 
+/// The optional request extensions the app-view proxy reads: the console
+/// session (#2706), the connecting peer and the gateway-admitted principal.
+type AppViewRequestContext = (
+    Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+    Option<axum::Extension<ConnectInfo<nano_server_net::PeerAddr>>>,
+    Option<axum::Extension<nano_server_net::security::Principal>>,
+);
+
 /// Trailing-slash root (`/console/app-view/{name}/`) — proxies path `""`.
 async fn app_view_proxy_index(
     Path(name): Path<String>,
@@ -1463,7 +1475,7 @@ async fn app_view_proxy_index(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
-    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+    (session, peer, principal): AppViewRequestContext,
     body: axum::body::Bytes,
 ) -> Response {
     app_view_proxy_inner(
@@ -1472,7 +1484,12 @@ async fn app_view_proxy_index(
         query,
         method,
         headers,
-        (ws, session),
+        (
+            ws,
+            session,
+            peer.map(|axum::Extension(ConnectInfo(p))| p),
+            principal.map(|axum::Extension(p)| p),
+        ),
         body,
     )
     .await
@@ -1485,10 +1502,24 @@ async fn app_view_proxy(
     method: axum::http::Method,
     headers: HeaderMap,
     MaybeWebSocketUpgrade(ws): MaybeWebSocketUpgrade,
-    session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+    (session, peer, principal): AppViewRequestContext,
     body: axum::body::Bytes,
 ) -> Response {
-    app_view_proxy_inner(name, rest, query, method, headers, (ws, session), body).await
+    app_view_proxy_inner(
+        name,
+        rest,
+        query,
+        method,
+        headers,
+        (
+            ws,
+            session,
+            peer.map(|axum::Extension(ConnectInfo(p))| p),
+            principal.map(|axum::Extension(p)| p),
+        ),
+        body,
+    )
+    .await
 }
 
 /// An optional [`WebSocketUpgrade`] extractor: `Some` for a well-formed
@@ -1529,14 +1560,52 @@ async fn app_view_proxy_inner(
     // The upgrade (if any) and the console session the request rides on
     // (#2706), if any: both the WebSocket tunnel and the streamed HTTP body
     // end when the session does.
-    (ws, session): (
+    // The connecting peer (`ConnectInfo`) is last; `None` is treated as remote.
+    // The gateway-admitted principal (if any) follows it.
+    (ws, session, peer, principal): (
         Option<WebSocketUpgrade>,
         Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
+        Option<nano_server_net::PeerAddr>,
+        Option<nano_server_net::security::Principal>,
     ),
     body: axum::body::Bytes,
 ) -> Response {
     if !workspace::is_safe_name(&name) {
         return (StatusCode::BAD_REQUEST, "invalid project name").into_response();
+    }
+
+    // Issue #2917: a remote peer may reach an app's `/agentic` channel only
+    // when the app declares SECURE agentic mode in its manifest AND the
+    // running app reports exactly SECURE on its loopback-only
+    // `GET /agentic/mode` (so a runtime override to LOCAL, whose well-known
+    // `nano-local` token must never authorise a remote connection, keeps it
+    // closed). A missing endpoint, an unreadable manifest or report, or any
+    // other value fails closed. Valid gateway credentials (an `Authorization`
+    // the chain verified) also allow it; a console session alone does not.
+    // The run the mode probe vouched for (issue #2917): a credential-free
+    // remote upgrade is tunnelled only to that same port and run.
+    let mut pinned: Option<ProbedRun> = None;
+    if rest == "agentic" && !peer.is_some_and(|p| request_is_loopback(&p, &headers)) {
+        let credentialed = local_operator::has_gateway_credentials(principal.as_ref(), &headers);
+        let declared = triggers::read_manifest(&name)
+            .map(|m| local_operator::agentic_mode_of(&m))
+            .unwrap_or(local_operator::AgenticMode::Undeclared);
+        let (reported, probed) = if !credentialed && declared == local_operator::AgenticMode::Secure
+        {
+            app_reported_agentic_mode(&name).await
+        } else {
+            (local_operator::AgenticMode::Undeclared, None)
+        };
+        if !local_operator::remote_agentic_allowed(declared, reported, credentialed) {
+            return (
+                StatusCode::FORBIDDEN,
+                "remote access to this app's agentic channel requires the app to \
+                 declare \"agentic\": { \"mode\": \"secure\" } in nano.app.json and \
+                 report {\"mode\":\"secure\"} on GET /agentic/mode, or valid gateway credentials",
+            )
+                .into_response();
+        }
+        pinned = probed;
     }
 
     // Upgrade streams. Transparent WebSocket tunneling (ADR 0057 §3, issue
@@ -1560,7 +1629,7 @@ async fn app_view_proxy_inner(
         return match (is_websocket, ws) {
             (true, Some(ws)) => {
                 let session = session.map(|axum::Extension(h)| h);
-                app_view_ws_tunnel(ws, session, name, rest, query, headers).await
+                app_view_ws_tunnel(ws, session, name, rest, query, headers, pinned).await
             }
             (true, None) => (
                 StatusCode::BAD_REQUEST,
@@ -1667,6 +1736,69 @@ async fn app_view_proxy_inner(
     out
 }
 
+/// Ask the running app for its effective agentic mode on its loopback-only
+/// `GET /agentic/mode` (issue #2917). Any failure (app not running, no
+/// endpoint, non-200, oversized or unparsable body, timeout) is
+/// [`local_operator::AgenticMode::Undeclared`], so the caller fails closed.
+///
+/// Returns the report together with the [`ProbedRun`] it was read from, so the
+/// WebSocket upgrade can be bound to that same run. The run identity is read
+/// before and after the probe; a change in between (a restart) is unknown.
+async fn app_reported_agentic_mode(name: &str) -> (local_operator::AgenticMode, Option<ProbedRun>) {
+    const UNKNOWN: (local_operator::AgenticMode, Option<ProbedRun>) =
+        (local_operator::AgenticMode::Undeclared, None);
+    let sup = projects::supervisor();
+    let before = sup.run_identity(name).await;
+    let Ok(port) = app_view_resolve_port(name).await else {
+        return UNKNOWN;
+    };
+    // `no_proxy`: the verdict must come from the loopback app the tunnel
+    // connects to directly, never from an `HTTP_PROXY`/`ALL_PROXY`.
+    let Ok(client) = nano_tls::reqwest_client_builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()
+    else {
+        return UNKNOWN;
+    };
+    let Ok(resp) = client
+        .get(format!("http://127.0.0.1:{port}/agentic/mode"))
+        .send()
+        .await
+    else {
+        return UNKNOWN;
+    };
+    if resp.status() != reqwest::StatusCode::OK {
+        return UNKNOWN;
+    }
+    let Ok(body) = read_capped(resp, 4096).await else {
+        return UNKNOWN;
+    };
+    let mode = serde_json::from_slice::<serde_json::Value>(&body)
+        .map(|v| local_operator::reported_agentic_mode_of(&v))
+        .unwrap_or(local_operator::AgenticMode::Undeclared);
+    let after = sup.run_identity(name).await;
+    if !same_app_run(before, after) {
+        return UNKNOWN;
+    }
+    (mode, after.map(|run| ProbedRun { port, run }))
+}
+
+/// The app run a mode probe was answered by (issue #2917): its loopback port
+/// and its supervisor run identity (pid, start time).
+#[derive(Clone, Copy, Debug)]
+struct ProbedRun {
+    port: u16,
+    run: (u32, u64),
+}
+
+/// Whether two run identities name the same, known run. An unknown identity
+/// on either side is never the same run, so a binding check fails closed.
+fn same_app_run(a: Option<(u32, u64)>, b: Option<(u32, u64)>) -> bool {
+    matches!((a, b), (Some(x), Some(y)) if x == y)
+}
+
 /// Resolve a running app's embedded-UI loopback port, or the error response the
 /// proxy should return. Shared by the HTTP and WebSocket paths so both enforce
 /// the ADR 0057 guards in the same order: `is_running` → 503, then the app must
@@ -1724,10 +1856,16 @@ async fn app_view_ws_tunnel(
     rest: String,
     query: Option<String>,
     headers: HeaderMap,
+    pinned: Option<ProbedRun>,
 ) -> Response {
-    let port = match app_view_resolve_port(&name).await {
-        Ok(p) => p,
-        Err(resp) => return *resp,
+    // A probed (credential-free remote agentic) upgrade goes to exactly the
+    // port the probe read; every other upgrade resolves it now.
+    let port = match pinned {
+        Some(p) => p.port,
+        None => match app_view_resolve_port(&name).await {
+            Ok(p) => p,
+            Err(resp) => return *resp,
+        },
     };
 
     let target = match query.as_deref() {
@@ -1788,6 +1926,23 @@ async fn app_view_ws_tunnel(
                 .into_response();
         }
     };
+
+    // Issue #2917: the upstream handshake must have reached the run the mode
+    // probe vouched for. A restart since the probe (a new run, possibly in
+    // LOCAL mode) means the SECURE verdict no longer applies: refuse.
+    if let Some(p) = pinned
+        && !same_app_run(
+            Some(p.run),
+            projects::supervisor().run_identity(&name).await,
+        )
+    {
+        drop(upstream);
+        return (
+            StatusCode::FORBIDDEN,
+            "the app restarted after its agentic mode was checked; retry",
+        )
+            .into_response();
+    }
 
     // Echo the app-selected subprotocol back to the browser. `WebSocketUpgrade`
     // only writes it into the 101 when the browser actually offered it, which it
@@ -4532,7 +4687,6 @@ async fn workers_export(Json(body): Json<ExportWorkersBody>) -> Response {
                     header::CONTENT_DISPOSITION,
                     format!("attachment; filename=\"{}\"", worker_export::zip_filename()),
                 ),
-                (header::CACHE_CONTROL, "no-store".to_string()),
             ],
             zip,
         )
@@ -4890,7 +5044,7 @@ pub fn project_create(
     options: &std::collections::HashMap<String, String>,
 ) -> ApiResult {
     match projects::create_project_with_options(name, description, template, options) {
-        Ok(cfg) => json_response(cfg),
+        Ok(cfg) => json_response(projects::redacted_config(&cfg)),
         Err(e) if e.contains("already exists") => Err((StatusCode::CONFLICT, e)),
         Err(e) if e.contains("invalid") => Err((StatusCode::BAD_REQUEST, e)),
         Err(e) => Err((StatusCode::INTERNAL_SERVER_ERROR, e)),
@@ -5111,7 +5265,7 @@ pub async fn project_detail(name: &str) -> ApiResult {
     });
     let app_ui = sup.app_ui(name).await;
     Ok(serde_json::json!({
-        "config": cfg,
+        "config": projects::redacted_config(&cfg),
         "files": tree,
         "runState": sup.run_state(name).await,
         "appUi": app_ui,
@@ -5265,7 +5419,7 @@ pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
             if cfg.name != name {
                 projects::supervisor().forget(name).await;
             }
-            json_response(cfg)
+            json_response(projects::redacted_config(&cfg))
         }
         Err(e) if e.contains("already exists") => Err((StatusCode::CONFLICT, e)),
         Err(e) if e.contains("no such") => Err((StatusCode::NOT_FOUND, e)),
@@ -5274,23 +5428,27 @@ pub async fn project_rename(name: &str, new_name: &str) -> ApiResult {
     }
 }
 
-/// `GET /console/api/projects/{name}/config` — the project config.
+/// `GET /console/api/projects/{name}/config` — the project config, with
+/// secret env values redacted (#3085).
 pub fn project_config_get(name: &str) -> ApiResult {
     match projects::read_config(name) {
-        Some(cfg) => json_response(cfg),
+        Some(cfg) => json_response(projects::redacted_config(&cfg)),
         None => Err((StatusCode::NOT_FOUND, "no such project".to_string())),
     }
 }
 
 /// `PUT /console/api/projects/{name}/config` — update the project config.
+/// Secret env values are write-only (#3085): an echoed redacted value keeps
+/// the stored one; the response is redacted like `GET`.
 pub fn project_config_put(name: &str, mut cfg: projects::ProjectConfig) -> ApiResult {
-    if projects::read_config(name).is_none() {
+    let Some(stored) = projects::read_config(name) else {
         return Err((StatusCode::NOT_FOUND, "no such project".to_string()));
-    }
+    };
+    projects::restore_redacted_secrets(&mut cfg, &stored).map_err(|e| (StatusCode::CONFLICT, e))?;
     cfg.name = name.to_string();
     cfg.updated_ms = now_ms_proj();
     match projects::write_config(name, &cfg) {
-        Ok(()) => json_response(cfg),
+        Ok(()) => json_response(projects::redacted_config(&cfg)),
         Err(e) => Err((
             StatusCode::INTERNAL_SERVER_ERROR,
             format!("could not save config: {e}"),
@@ -5306,6 +5464,7 @@ pub fn project_run_configs_list(name: &str) -> ApiResult {
     let Some(cfg) = projects::read_config(name) else {
         return Err((StatusCode::NOT_FOUND, "no such project".to_string()));
     };
+    let cfg = projects::redacted_config(&cfg);
     let (configs, active) = match cfg.toolchain.as_ref() {
         Some(tc) => (tc.run_configs.clone(), tc.active_run_config.clone()),
         None => (vec![], None),
@@ -5370,8 +5529,9 @@ pub fn project_files(name: &str) -> ApiResult {
 /// JSON descriptor `{ absPath, size }` so the UI can show a placeholder. Every
 /// response carries `X-File-Binary` (`true`/`false`) and `X-File-Size` (bytes).
 async fn project_file_get(Path(name): Path<String>, Query(q): Query<FilePathQuery>) -> Response {
-    let Some(path) = projects::safe_project_path(&name, &q.path) else {
-        return (StatusCode::BAD_REQUEST, "invalid path").into_response();
+    let path = match projects::file_api_path(&name, &q.path) {
+        Ok(p) => p,
+        Err(e) => return file_api_path_error(e).into_response(),
     };
     let bytes = match std::fs::read(&path) {
         Ok(b) => b,
@@ -5995,7 +6155,12 @@ mod app_view_ws_tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let port = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                nano_server_net::NoDelayListener(listener),
+                app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+            )
+            .await
+            .unwrap();
         });
         port
     }
@@ -6134,6 +6299,386 @@ mod app_view_ws_tests {
         tokio_tungstenite::connect_async(request).await
     }
 
+    /// A mock app in SECURE agentic mode: accepts the upgrade, then closes
+    /// with 4401 unless the query carries `token=app-secret` and the request
+    /// came through our proxy (`PROXIED_HEADER`); otherwise holds it open.
+    /// `GET /agentic/mode` answers `{"mode": <reported>}` (the app's runtime
+    /// report, issue #2917), or 404 when `reported` is `None`.
+    async fn start_secure_agentic_upstream(reported: Option<&'static str>) -> u16 {
+        start_secure_agentic_upstream_with(reported, None).await
+    }
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum RestartAt {
+        ModeProbe,
+        Upgrade,
+    }
+
+    /// [`start_secure_agentic_upstream`] with an optional simulated restart.
+    /// `restart` simulates the supervised app restarting (a new run on the
+    /// same port) for project `.0`: during the `/agentic/mode` probe when `.1`
+    /// is [`RestartAt::ModeProbe`], or on the WebSocket handshake when it is
+    /// [`RestartAt::Upgrade`].
+    async fn start_secure_agentic_upstream_with(
+        reported: Option<&'static str>,
+        restart: Option<(&'static str, RestartAt)>,
+    ) -> u16 {
+        use tokio::io::AsyncWriteExt;
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                tokio::spawn(async move {
+                    // Peek until the request line is complete (or the
+                    // buffer fills), so a fragmented request is classified
+                    // on its whole first line, not a partial read.
+                    let mut head = [0u8; 64];
+                    let mut n = 0;
+                    for _ in 0..200 {
+                        n = stream.peek(&mut head).await.unwrap_or(0);
+                        if n == 0 || n == head.len() || head[..n].windows(2).any(|w| w == b"\r\n") {
+                            break;
+                        }
+                        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+                    }
+                    let is_probe = head[..n].starts_with(b"GET /agentic/mode ");
+                    if let Some((project, at)) = restart
+                        && (at == RestartAt::ModeProbe) == is_probe
+                    {
+                        super::projects::supervisor()
+                            .test_force_running(project, port)
+                            .await;
+                    }
+                    if is_probe {
+                        let resp = match reported {
+                            Some(m) => {
+                                let body = format!(r#"{{"mode":"{m}"}}"#);
+                                format!(
+                                    "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                                    body.len()
+                                )
+                            }
+                            None => "HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_string(),
+                        };
+                        let _ = stream.write_all(resp.as_bytes()).await;
+                        let _ = stream.shutdown().await;
+                        return;
+                    }
+                    let ok = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let ok2 = ok.clone();
+                    let callback = move |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                                         resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        let token_ok = req
+                            .uri()
+                            .query()
+                            .is_some_and(|q| q.split('&').any(|kv| kv == "token=app-secret"));
+                        let proxied = req.headers().contains_key(super::local_operator::PROXIED_HEADER);
+                        ok2.store(token_ok && proxied, std::sync::atomic::Ordering::SeqCst);
+                        Ok(resp)
+                    };
+                    let Ok(mut ws) = tokio_tungstenite::accept_hdr_async(stream, callback).await
+                    else {
+                        return;
+                    };
+                    if !ok.load(std::sync::atomic::Ordering::SeqCst) {
+                        let _ = ws
+                            .send(WsMessage::Close(Some(
+                                tokio_tungstenite::tungstenite::protocol::CloseFrame {
+                                    code: 4401.into(),
+                                    reason: "unauthorized".into(),
+                                },
+                            )))
+                            .await;
+                        return;
+                    }
+                    while let Some(Ok(msg)) = ws.next().await {
+                        if let WsMessage::Text(_) = msg
+                            && ws.send(msg).await.is_err()
+                        {
+                            break;
+                        }
+                    }
+                });
+            }
+        });
+        port
+    }
+
+    /// The app-view proxy behind the gateway's real remote-peer bearer gate
+    /// (production exemption) and the console's local-operator guard,
+    /// served with `ConnectInfo` like the gateway.
+    async fn start_gated_console() -> u16 {
+        use nano_server_net::remote_auth::RemoteAuth;
+        let auth = RemoteAuth {
+            token: Some(std::sync::Arc::from("0123456789abcdef0123456789abcdef")),
+            cluster_secret: None,
+            exempt: super::local_operator::is_self_authenticating_request,
+            allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
+        };
+        let app = Router::new()
+            .route("/console/app-view/{name}/", any(app_view_proxy_index))
+            .route("/console/app-view/{name}/{*rest}", any(app_view_proxy))
+            .layer(axum::middleware::from_fn(
+                super::local_operator::local_operator_guard,
+            ));
+        let app = nano_server_net::security::gate::apply_gate(
+            app,
+            std::sync::Arc::new(nano_server_net::security::gate::ChainGate {
+                chain: auth.chain(),
+            }),
+        );
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        tokio::spawn(async move {
+            axum::serve(
+                nano_server_net::NoDelayListener(listener),
+                app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+            )
+            .await
+            .unwrap();
+        });
+        port
+    }
+
+    /// Point the projects root at a fresh temp dir holding one project per
+    /// entry, with the given `nano.app.json` (or none). Caller holds
+    /// `projects::env_lock()`.
+    fn agentic_projects_root(projects: &[(&str, Option<&str>)]) -> std::path::PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering as AOrd};
+        static N: AtomicU64 = AtomicU64::new(0);
+        let root = std::env::temp_dir().join(format!(
+            "nano-agentic-mode-{}-{}",
+            std::process::id(),
+            N.fetch_add(1, AOrd::Relaxed)
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        for (name, manifest) in projects {
+            let dir = root.join(name);
+            std::fs::create_dir_all(&dir).unwrap();
+            if let Some(m) = manifest {
+                std::fs::write(dir.join("nano.app.json"), m).unwrap();
+            }
+        }
+        unsafe {
+            std::env::set_var("NANOBPMN_PROJECTS_DIR", &root);
+        }
+        root
+    }
+
+    /// Issue #2917 review: a remote peer may reach `/agentic` only for an app
+    /// that declares SECURE mode, or with valid gateway credentials. A
+    /// LOCAL-mode app is refused (even with the well-known `nano-local`
+    /// token), and so is an app with no mode declaration or no manifest at
+    /// all. A loopback operator still reaches a LOCAL-mode app.
+    #[tokio::test]
+    async fn remote_agentic_upgrade_requires_a_secure_mode_declaration() {
+        let _g = glock();
+        let _env = super::projects::env_lock();
+        let cases = [
+            ("ws_agentic_local", Some(r#"{"agentic":{"mode":"local"}}"#)),
+            ("ws_agentic_undeclared", Some(r#"{"name":"x"}"#)),
+            ("ws_agentic_bogus", Some(r#"{"agentic":{"mode":"SECURE"}}"#)),
+            ("ws_agentic_nomanifest", None),
+            // Declared SECURE, but the running app reports LOCAL (a runtime
+            // override) or has no `/agentic/mode` endpoint: still refused.
+            (
+                "ws_agentic_override",
+                Some(r#"{"agentic":{"mode":"secure"}}"#),
+            ),
+            (
+                "ws_agentic_noreport",
+                Some(r#"{"agentic":{"mode":"secure"}}"#),
+            ),
+            (
+                "ws_agentic_badreport",
+                Some(r#"{"agentic":{"mode":"secure"}}"#),
+            ),
+        ];
+        let root = agentic_projects_root(&cases);
+        let console = start_gated_console().await;
+        for (name, _) in cases {
+            let upstream = match name {
+                "ws_agentic_override" => start_secure_agentic_upstream(Some("local")).await,
+                "ws_agentic_noreport" => start_secure_agentic_upstream(None).await,
+                "ws_agentic_badreport" => start_secure_agentic_upstream(Some("Secure")).await,
+                _ => start_echo_upstream(None).await,
+            };
+            super::projects::supervisor()
+                .test_force_running(name, upstream)
+                .await;
+            for token in ["nano-local", "app-secret"] {
+                let mut r = format!(
+                    "ws://127.0.0.1:{console}/console/app-view/{name}/agentic?token={token}"
+                )
+                .into_client_request()
+                .unwrap();
+                r.headers_mut()
+                    .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+                match tokio_tungstenite::connect_async(r).await {
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                        assert_eq!(resp.status(), 403, "{name} {token}")
+                    }
+                    other => panic!(
+                        "{name} {token}: expected 403, got {:?}",
+                        other.map(|(_, r)| r.status())
+                    ),
+                }
+            }
+            // Valid gateway credentials allow it whatever the mode; a bad
+            // credential is verified by the gateway (401), never exempted.
+            for (bearer, want) in [
+                ("0123456789abcdef0123456789abcdef", 101u16),
+                ("ffffffffffffffffffffffffffffffff", 401),
+            ] {
+                let mut r = format!(
+                    "ws://127.0.0.1:{console}/console/app-view/{name}/agentic?token=nano-local"
+                )
+                .into_client_request()
+                .unwrap();
+                r.headers_mut()
+                    .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+                r.headers_mut().insert(
+                    "authorization",
+                    HeaderValue::from_str(&format!("Bearer {bearer}")).unwrap(),
+                );
+                let got = match tokio_tungstenite::connect_async(r).await {
+                    Ok((mut ws, resp)) => {
+                        let _ = ws.close(None).await;
+                        resp.status().as_u16()
+                    }
+                    Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                        resp.status().as_u16()
+                    }
+                    Err(e) => panic!("{name} bearer: {e}"),
+                };
+                assert_eq!(got, want, "{name} bearer {bearer}");
+            }
+            super::projects::supervisor().test_force_stopped(name).await;
+        }
+        // The loopback operator is unaffected by the remote-only rule.
+        let name = "ws_agentic_local";
+        let upstream = start_echo_upstream(None).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let (mut ws, resp) = connect(console, name, "agentic", &[]).await.unwrap();
+        assert_eq!(resp.status(), 101);
+        let _ = ws.close(None).await;
+        super::projects::supervisor().test_force_stopped(name).await;
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    /// Issue #2917: a SECURE verdict binds to the run that gave it. If the app
+    /// restarts during the mode probe, or between the probe and the upstream
+    /// handshake, the new run (which may be in LOCAL mode) is refused: 403.
+    #[tokio::test]
+    async fn remote_agentic_upgrade_is_refused_when_the_app_restarts_after_the_probe() {
+        let _g = glock();
+        let _env = super::projects::env_lock();
+        for (name, at) in [
+            ("ws_agentic_restart_probe", RestartAt::ModeProbe),
+            ("ws_agentic_restart_upgrade", RestartAt::Upgrade),
+        ] {
+            let _root = agentic_projects_root(&[(name, Some(r#"{"agentic":{"mode":"secure"}}"#))]);
+            let upstream =
+                start_secure_agentic_upstream_with(Some("secure"), Some((name, at))).await;
+            super::projects::supervisor()
+                .test_force_running(name, upstream)
+                .await;
+            let console = start_gated_console().await;
+            let mut r = format!(
+                "ws://127.0.0.1:{console}/console/app-view/{name}/agentic?token=app-secret"
+            )
+            .into_client_request()
+            .unwrap();
+            r.headers_mut()
+                .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+            match tokio_tungstenite::connect_async(r).await {
+                Err(tokio_tungstenite::tungstenite::Error::Http(resp)) => {
+                    assert_eq!(resp.status(), 403, "{name}")
+                }
+                other => panic!(
+                    "{name}: expected 403, got {:?}",
+                    other.map(|(_, r)| r.status())
+                ),
+            }
+            super::projects::supervisor().test_force_stopped(name).await;
+        }
+    }
+
+    /// Issue #2917 end to end: a remote peer (marked by a forwarding header,
+    /// as through a reverse proxy) reaches an app's `/agentic` WebSocket
+    /// without gateway credentials, and the app authenticates it: the right
+    /// token is held open, a wrong one gets 4401 from the app. Any other app
+    /// path without gateway auth still gets 401.
+    #[tokio::test]
+    async fn remote_agentic_upgrade_is_authenticated_by_the_app_not_the_gateway() {
+        let _g = glock();
+        let _env = super::projects::env_lock();
+        let name = "ws_remote_agentic";
+        let _root = agentic_projects_root(&[(name, Some(r#"{"agentic":{"mode":"secure"}}"#))]);
+        let upstream = start_secure_agentic_upstream(Some("secure")).await;
+        super::projects::supervisor()
+            .test_force_running(name, upstream)
+            .await;
+        let console = start_gated_console().await;
+        let remote_request = |path: &str| {
+            let mut r = format!("ws://127.0.0.1:{console}/console/app-view/{name}/{path}")
+                .into_client_request()
+                .unwrap();
+            r.headers_mut()
+                .insert("x-forwarded-for", HeaderValue::from_static("203.0.113.7"));
+            r
+        };
+
+        // Right app secret: 101, held open, frames round-trip.
+        let (mut ws, resp) =
+            tokio_tungstenite::connect_async(remote_request("agentic?token=app-secret"))
+                .await
+                .expect("remote agentic upgrade should pass the gateway");
+        assert_eq!(resp.status(), 101);
+        ws.send(WsMessage::text("ping")).await.unwrap();
+        let echoed = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("held open")
+            .expect("frame")
+            .expect("ok");
+        assert_eq!(echoed, WsMessage::text("ping"));
+        let _ = ws.close(None).await;
+
+        // Wrong token: the gateway lets it through, the app closes with 4401.
+        let (mut ws, resp) =
+            tokio_tungstenite::connect_async(remote_request("agentic?token=wrong"))
+                .await
+                .expect("the app, not the gateway, decides");
+        assert_eq!(resp.status(), 101);
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), ws.next())
+            .await
+            .expect("app closes")
+            .expect("frame")
+            .expect("ok");
+        match frame {
+            WsMessage::Close(Some(cf)) => assert_eq!(u16::from(cf.code), 4401),
+            other => panic!("expected a 4401 close, got {other:?}"),
+        }
+
+        // No gateway auth on any other app path: 401.
+        for path in ["app/api/state", "agentic/x", "agentic/../app/api/x"] {
+            match tokio_tungstenite::connect_async(remote_request(path)).await {
+                Err(tokio_tungstenite::tungstenite::Error::Http(r)) => {
+                    assert_eq!(r.status(), 401, "{path}")
+                }
+                other => panic!(
+                    "{path}: expected 401, got {:?}",
+                    other.map(|(_, r)| r.status())
+                ),
+            }
+        }
+        super::projects::supervisor().test_force_stopped(name).await;
+        let _ = std::fs::remove_dir_all(_root);
+    }
+
     #[tokio::test]
     async fn upgrade_happy_path_round_trips_frames_and_negotiates_subprotocol() {
         let _g = glock();
@@ -6197,7 +6742,12 @@ mod app_view_ws_tests {
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let console = listener.local_addr().unwrap().port();
         tokio::spawn(async move {
-            axum::serve(listener, app).await.unwrap();
+            axum::serve(
+                nano_server_net::NoDelayListener(listener),
+                app.into_make_service_with_connect_info::<nano_server_net::PeerAddr>(),
+            )
+            .await
+            .unwrap();
         });
 
         let (mut ws, _) = connect(console, name, "agentic", &[]).await.unwrap();
@@ -6821,10 +7371,25 @@ mod app_view_icon_tests {
     }
 }
 
+/// Maps a refused file-API path to its HTTP error (#3085).
+fn file_api_path_error(e: projects::FileApiPathError) -> (StatusCode, String) {
+    match e {
+        projects::FileApiPathError::Invalid => {
+            (StatusCode::BAD_REQUEST, "invalid path".to_string())
+        }
+        projects::FileApiPathError::ConfigFile => (
+            StatusCode::FORBIDDEN,
+            format!(
+                "{} is managed through the project config API \
+                 (/console/api/projects/{{name}}/config), not the file API",
+                projects::CONFIG_FILE
+            ),
+        ),
+    }
+}
+
 pub fn project_file_save(name: &str, rel: &str, body: &str) -> ApiResult {
-    let Some(path) = projects::safe_project_path(name, rel) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid path".to_string()));
-    };
+    let path = projects::file_api_path(name, rel).map_err(file_api_path_error)?;
     if let Some(parent) = path.parent() {
         let _ = std::fs::create_dir_all(parent);
     }
@@ -6855,9 +7420,7 @@ pub fn project_file_save(name: &str, rel: &str, body: &str) -> ApiResult {
 
 /// `POST /console/api/projects/{name}/file` — create an empty file or a folder.
 pub fn project_path_create(name: &str, rel: &str, dir: bool) -> ApiResult {
-    let Some(path) = projects::safe_project_path(name, rel) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid path".to_string()));
-    };
+    let path = projects::file_api_path(name, rel).map_err(file_api_path_error)?;
     if path.exists() {
         return Err((StatusCode::CONFLICT, "that path already exists".to_string()));
     }
@@ -6906,6 +7469,217 @@ mod inbox_memo_invalidation_tests {
             std::env::set_var("NANOBPMN_PROJECTS_DIR", &p);
         }
         p
+    }
+
+    /// Seeds project `name` with secret-named, URL-credential and plain env
+    /// entries in both the project `env` and a run config's `env` (#3085).
+    fn seed_secret_env(name: &str) {
+        projects::create_project(name, "", "starter").unwrap();
+        let mut cfg = projects::read_config(name).unwrap();
+        cfg.env = [
+            ("NANO_AGENTIC_SECRET", "s3cr3t-agentic"),
+            ("GATEWAY_URL", "https://bob:hunter2pw@gw.test/x"),
+            ("PLAIN", "plain-value"),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        cfg.toolchain = Some(
+            serde_json::from_value(serde_json::json!({
+                "run": [], "compile": [],
+                "runConfigs": [{
+                    "id": "rc1", "label": "RC",
+                    "env": { "API_TOKEN": "rc-tok-value", "RC_PLAIN": "rc-plain" }
+                }]
+            }))
+            .unwrap(),
+        );
+        projects::write_config(name, &cfg).unwrap();
+    }
+
+    const LEAKS: [&str; 3] = ["s3cr3t-agentic", "hunter2pw", "rc-tok-value"];
+
+    fn assert_no_leak(what: &str, body: &serde_json::Value) {
+        let s = body.to_string();
+        for leak in LEAKS {
+            assert!(!s.contains(leak), "{what} leaks {leak}: {s}");
+        }
+        assert!(!s.contains("bob:"), "{what} leaks URL userinfo: {s}");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn project_config_echo_sites_redact_env_secrets() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("sec");
+
+        let got = project_config_get("sec").unwrap();
+        assert_no_leak("GET config", &got);
+        assert_eq!(got["env"]["NANO_AGENTIC_SECRET"], "***");
+        assert_eq!(got["env"]["PLAIN"], "plain-value", "non-secret verbatim");
+        assert_eq!(
+            got["toolchain"]["runConfigs"][0]["env"]["RC_PLAIN"],
+            "rc-plain"
+        );
+
+        assert_no_leak("project detail", &project_detail("sec").await.unwrap());
+        assert_no_leak("run-configs", &project_run_configs_list("sec").unwrap());
+
+        // GET → PUT round trip: the response is redacted and disk keeps secrets.
+        let cfg: projects::ProjectConfig = serde_json::from_value(got).unwrap();
+        assert_no_leak("PUT config", &project_config_put("sec", cfg).unwrap());
+        let disk = projects::read_config("sec").unwrap();
+        assert_eq!(disk.env["NANO_AGENTIC_SECRET"], "s3cr3t-agentic");
+        assert_eq!(disk.env["GATEWAY_URL"], "https://bob:hunter2pw@gw.test/x");
+        assert_eq!(disk.env["PLAIN"], "plain-value");
+        let rc = &disk.toolchain.as_ref().unwrap().run_configs[0];
+        assert_eq!(rc.env["API_TOKEN"], "rc-tok-value");
+
+        // A new value replaces; a missing key deletes; a placeholder for an
+        // unknown key is not stored.
+        let mut cfg: projects::ProjectConfig =
+            serde_json::from_value(project_config_get("sec").unwrap()).unwrap();
+        cfg.env
+            .insert("NANO_AGENTIC_SECRET".into(), "rotated".into());
+        cfg.env.remove("PLAIN");
+        cfg.env.insert("NEW_SECRET".into(), "***".into());
+        project_config_put("sec", cfg).unwrap();
+        let disk = projects::read_config("sec").unwrap();
+        assert_eq!(disk.env["NANO_AGENTIC_SECRET"], "rotated");
+        assert!(!disk.env.contains_key("PLAIN"));
+        assert!(!disk.env.contains_key("NEW_SECRET"));
+
+        // The export download ships the redacted config too.
+        let zip = projects::export_zip("sec", projects::ExportOptions::default()).unwrap();
+        let zip = String::from_utf8_lossy(&zip);
+        assert!(!zip.contains("rotated") && !zip.contains("hunter2pw"));
+    }
+
+    #[test]
+    fn file_api_refuses_the_project_config_file() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("fapi");
+        for rel in [
+            "nanobpm.project.json",
+            "/nanobpm.project.json",
+            "NANOBPM.project.JSON",
+        ] {
+            assert_eq!(
+                project_file_save("fapi", rel, "{}").unwrap_err().0,
+                StatusCode::FORBIDDEN,
+                "{rel}"
+            );
+            assert_eq!(
+                project_path_delete("fapi", rel).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+            assert_eq!(
+                project_path_create("fapi", rel, false).unwrap_err().0,
+                StatusCode::FORBIDDEN
+            );
+        }
+        assert_eq!(
+            projects::read_config("fapi").unwrap().env["NANO_AGENTIC_SECRET"],
+            "s3cr3t-agentic",
+            "the refused writes left the config intact"
+        );
+        // Other files still work.
+        project_file_save("fapi", "README.md", "hi").unwrap();
+    }
+
+    /// #3085: an in-project symlink alias (file or directory) of the config
+    /// resolves to the config file and is refused like the real name.
+    #[cfg(unix)]
+    #[test]
+    fn file_api_refuses_symlink_aliases_of_the_project_config() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("falias");
+        let dir = projects::project_dir("falias").unwrap();
+        std::os::unix::fs::symlink(dir.join(projects::CONFIG_FILE), dir.join("alias.json"))
+            .unwrap();
+        std::os::unix::fs::symlink(&dir, dir.join("d")).unwrap();
+        for rel in [
+            "alias.json",
+            "d/nanobpm.project.json",
+            "d/NANOBPM.project.JSON",
+        ] {
+            assert_eq!(
+                projects::file_api_path("falias", rel),
+                Err(projects::FileApiPathError::ConfigFile),
+                "{rel}"
+            );
+            assert_eq!(
+                project_file_save("falias", rel, "{}").unwrap_err().0,
+                StatusCode::FORBIDDEN,
+                "{rel}"
+            );
+        }
+        assert_eq!(
+            projects::read_config("falias").unwrap().env["NANO_AGENTIC_SECRET"],
+            "s3cr3t-agentic"
+        );
+        project_file_save("falias", "d/README.md", "ok").unwrap();
+    }
+
+    /// #3085: a config stored under different casing (case-insensitive
+    /// filesystems) is still redacted in the ZIP export.
+    #[test]
+    fn export_redacts_differently_cased_config_entry() {
+        let mut entries = vec![(
+            "ecase/NANOBPM.project.JSON".to_string(),
+            b"{\"env\":{\"NANO_AGENTIC_SECRET\":\"plain\"}}".to_vec(),
+        )];
+        projects::redact_exported_config_for_test("ecase", &mut entries);
+        assert!(!String::from_utf8_lossy(&entries[0].1).contains("plain"));
+    }
+
+    /// #3085: template-update checkpoint copies of the config are denied to
+    /// the file API and redacted (from their own bytes) in the export.
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn checkpoint_config_copies_are_protected() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("fckpt");
+        let dir = projects::project_dir("fckpt").unwrap();
+        let ck = dir.join(".nano/checkpoints/1/nanobpm.project.json");
+        std::fs::create_dir_all(ck.parent().unwrap()).unwrap();
+        std::fs::copy(dir.join("nanobpm.project.json"), &ck).unwrap();
+        let resp = project_file_get(
+            Path("fckpt".to_string()),
+            Query(FilePathQuery {
+                path: ".nano/checkpoints/1/nanobpm.project.json".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+        let mut entries = vec![(
+            "fckpt/.nano/checkpoints/1/nanobpm.project.json".to_string(),
+            std::fs::read(&ck).unwrap(),
+        )];
+        projects::redact_exported_config_for_test("fckpt", &mut entries);
+        let out = String::from_utf8_lossy(&entries[0].1);
+        assert!(!out.contains("s3cr3t-agentic"), "{out}");
+        assert!(out.contains("NANO_AGENTIC_SECRET"), "{out}");
+    }
+
+    #[allow(clippy::await_holding_lock)]
+    #[tokio::test]
+    async fn file_api_read_of_project_config_is_forbidden() {
+        let _g = projects::env_lock();
+        let _root = temp_root();
+        seed_secret_env("fget");
+        let resp = project_file_get(
+            Path("fget".to_string()),
+            Query(FilePathQuery {
+                path: "nanobpm.project.json".to_string(),
+            }),
+        )
+        .await;
+        assert_eq!(resp.status(), StatusCode::FORBIDDEN);
     }
 
     // Holds the std env-lock across `.await` (`project_rename` reads the
@@ -7578,9 +8352,7 @@ pub fn project_connector_add(
 
 /// `DELETE /console/api/projects/{name}/file?path=...` — remove a file or folder.
 pub fn project_path_delete(name: &str, rel: &str) -> ApiResult {
-    let Some(path) = projects::safe_project_path(name, rel) else {
-        return Err((StatusCode::BAD_REQUEST, "invalid path".to_string()));
-    };
+    let path = projects::file_api_path(name, rel).map_err(file_api_path_error)?;
     let res = if path.is_dir() {
         std::fs::remove_dir_all(&path)
     } else {
@@ -7681,7 +8453,6 @@ async fn project_export(Path(name): Path<String>, Query(q): Query<ExportQuery>) 
                         projects::export_filename(&name)
                     ),
                 ),
-                (header::CACHE_CONTROL, "no-store".to_string()),
             ],
             zip,
         )
@@ -8503,6 +9274,7 @@ mod session_bound_sse_tests {
             ("lib.rs", include_str!("lib.rs")),
             ("agent_brief.rs", include_str!("agent_brief.rs")),
             ("app_log.rs", include_str!("app_log.rs")),
+            ("cache_policy.rs", include_str!("cache_policy.rs")),
             ("config.rs", include_str!("config.rs")),
             ("connectors.rs", include_str!("connectors.rs")),
             ("extensions.rs", include_str!("extensions.rs")),
@@ -8543,5 +9315,22 @@ mod session_bound_sse_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod probed_run_tests {
+    use super::same_app_run;
+
+    /// Issue #2917: a mode verdict binds only to the identical run; a restart
+    /// (new pid or start time) or an unknown identity never matches.
+    #[test]
+    fn same_app_run_requires_identical_known_runs() {
+        assert!(same_app_run(Some((7, 100)), Some((7, 100))));
+        assert!(!same_app_run(Some((7, 100)), Some((8, 100))));
+        assert!(!same_app_run(Some((7, 100)), Some((7, 101))));
+        assert!(!same_app_run(None, Some((7, 100))));
+        assert!(!same_app_run(Some((7, 100)), None));
+        assert!(!same_app_run(None, None));
     }
 }

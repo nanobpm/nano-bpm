@@ -700,6 +700,7 @@ async fn deployment_seed_carries_deleted_versions_without_tombstones() {
                     distributed: None,
                     attempt: 0,
                     delete_history: false,
+                    drain: true,
                 })
                 .expect("delete v2")
                 .1
@@ -743,6 +744,7 @@ async fn deployment_seed_carries_deleted_versions_without_tombstones() {
             distributed: Some(nanobpmn_engine_core::DeletedResourceKind::Process),
             attempt: 0,
             delete_history: false,
+            drain: true,
         })
         .expect("deletion copy applies")
         .1
@@ -1446,6 +1448,71 @@ async fn fail_job_variables_gate_on_peer_capability() {
     assert!(server.fail_job_variables_cluster_ready(true).await.is_ok());
 }
 
+/// #2751 rolling upgrade (mixed-version deployment): a deployment holding a
+/// receive task is refused 503 on the deploy owner (before any proposal or
+/// apply, so nothing a legacy peer cannot decode reaches the log) while a
+/// peer lacks `receive-task-v1`; a deployment without one, including a
+/// `messageRef`-less pass-through receive task, is never gated; a fully
+/// upgraded cluster accepts it.
+#[tokio::test]
+async fn receive_task_deployment_gate_on_peer_capability() {
+    use nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK as F;
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+    };
+    let model = |id: &str, message_ref: &str| {
+        nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+            <bpmn:process id="{id}"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" {message_ref}/>
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#
+        ))
+        .unwrap()
+        .remove(0)
+    };
+    let waiting = model("waiting", r#"messageRef="M" "#);
+    let inert = model("inert", "");
+    assert!(waiting.carries_receive_task());
+    assert!(!inert.carries_receive_task());
+    let names = std::collections::HashMap::new();
+
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server.peers.seed_link_with_features(node, &[]).await;
+    }
+    assert!(
+        server
+            .receive_task_cluster_ready(std::slice::from_ref(&inert))
+            .await
+            .is_ok()
+    );
+    let err = server
+        .deploy_resources_locally(vec![waiting.clone()], &names, Vec::new(), &names, "")
+        .await
+        .expect_err("legacy peers must refuse a receive-task deployment");
+    assert_eq!(err.0, DEPLOY_RECEIVE_TASK_UNAVAILABLE, "{err:?}");
+    assert_eq!(deploy_error_status(err.0), 503, "retryable");
+    let applied = server
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(j.engine().receive_task_required()))
+        .await
+        .unwrap();
+    assert!(!applied, "nothing was applied on partition 0");
+
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server.peers.seed_link_with_features(node, &[F]).await;
+    }
+    assert!(server.receive_task_cluster_ready(&[waiting]).await.is_ok());
+}
+
 /// #2702: a 409 identity rejection keeps the engine's own class, never
 /// one re-guessed from the command. Updating a mapping rule to a claim
 /// another rule already uses is an update, yet the engine rejects it
@@ -1622,6 +1689,26 @@ async fn identity_gates_on_peer_capability() {
         .await
         .expect_err("identity-only peers must refuse the policy");
     assert_eq!(err.0, 503, "{err:?}");
+    // #2828 review: a released peer decodes the policy (`-v1`) but runs no
+    // per-command check, so enabling enforcement beside it would diverge.
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                ],
+            )
+            .await;
+    }
+    let err = server
+        .identity_cluster_ready(&policy)
+        .await
+        .expect_err("decode-only (pre-enforcement) peers must refuse the policy");
+    assert_eq!(err.0, 503, "{err:?}");
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
         server
@@ -1636,6 +1723,216 @@ async fn identity_gates_on_peer_capability() {
             .await;
     }
     assert!(server.identity_cluster_ready(&policy).await.is_ok());
+}
+
+/// #2805: without Raft, an identity change a peer missed (its link failed
+/// after the capability gate passed) is redelivered, as partition 0's
+/// current whole state, until the peer acknowledges. Before the fix the
+/// single-shot broadcast logged the failure and the peer never converged.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_raft_identity_change_is_redelivered_until_acknowledged() {
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    assert!(!n0.deploys_through_raft(), "precondition: no Raft");
+    // A link that advertises every feature (the gate passes) but whose
+    // requests all fail: the broadcast to node 1 is lost.
+    n0.peers
+        .seed_link_with_features(
+            1,
+            nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES,
+        )
+        .await;
+    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+    let events = n0.apply_identity_command(init).await.expect("commits");
+    assert!(!events.is_empty());
+    let initialized_on = |node: &ServerImpl, p: u64| {
+        let handle = node.engine_handle_for(p).expect("hosted");
+        async move {
+            handle
+                .with(|j| Ok::<_, ()>(j.engine().state().identity.initialized))
+                .await
+                .unwrap_or(false)
+        }
+    };
+    assert!(initialized_on(&n0, 0).await);
+    assert!(
+        !initialized_on(&n1, 1).await,
+        "precondition: node 1 missed the change"
+    );
+    // Node 1 becomes reachable again: the next dial reaches it.
+    n0.peers.drop_link(1).await;
+    let mut converged = false;
+    for _ in 0..200 {
+        if initialized_on(&n1, 1).await && initialized_on(&n1, 3).await {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        converged,
+        "node 1 converges on the redelivered identity state"
+    );
+}
+
+/// #3166: without Raft the whole identity state rides ONE `IdentityChanged`
+/// record. Once it outgrows the cluster WebSocket frame cap, the receiver
+/// refused that frame on every redelivery and the peer never converged; it
+/// is now sliced and reassembled atomically, so the peer converges.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn non_raft_identity_sync_above_the_frame_cap_converges() {
+    identity_sync_above_the_frame_cap_converges(64 * 1024, 0, 200).await;
+}
+
+/// #3166 review: the identity bootstrap repair (`broadcast_seed_acknowledged`)
+/// sent its batches unsliced, so an identity state above the frame cap was
+/// refused on every bootstrap retry. It now slices like every other install.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn bootstrap_repair_above_the_frame_cap_is_acknowledged() {
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    assert!(!n0.deploys_through_raft(), "precondition: no Raft");
+    let cap = 64 * 1024;
+    for node in [&n0, &n1] {
+        node.cluster_ws_cap_for_test
+            .store(cap, std::sync::atomic::Ordering::SeqCst);
+    }
+    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+    n0.apply_identity_command(init).await.expect("commits");
+    for i in 0..40 {
+        let command = nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
+            username: format!("user-{i}"),
+            name: "n".repeat(4 * 1024),
+            email: format!("user-{i}@example.com"),
+            password_hash: "h".repeat(64),
+        };
+        n0.apply_identity_command(command).await.expect("commits");
+    }
+    let events = n0
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(identity_sync_events(j.engine().state())))
+        .await
+        .expect("reads");
+    let bytes = serde_json::to_vec(&events).map(|v| v.len()).unwrap_or(0);
+    assert!(bytes > cap, "precondition: {bytes} B exceeds the frame cap");
+    n0.broadcast_seed_acknowledged(&std::sync::Arc::new(events))
+        .await
+        .expect("the oversized repair is sliced and acknowledged");
+}
+
+/// #3166 review: a healthy but slow multi-slice transfer whose TOTAL time
+/// exceeds `IDENTITY_SYNC_ATTEMPT_LIMIT` (each slice well inside it) must
+/// still converge. A whole-transfer deadline timed it out and restarted it
+/// forever; the deadline is now per slice.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn slow_multi_slice_identity_sync_converges() {
+    identity_sync_above_the_frame_cap_converges(8 * 1024, 300, 600).await;
+}
+
+async fn identity_sync_above_the_frame_cap_converges(
+    cap: usize,
+    slice_delay_ms: u64,
+    polls: usize,
+) {
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    assert!(!n0.deploys_through_raft(), "precondition: no Raft");
+    for node in [&n0, &n1] {
+        node.cluster_ws_cap_for_test
+            .store(cap, std::sync::atomic::Ordering::SeqCst);
+    }
+    n1.install_slice_delay_ms_for_test
+        .store(slice_delay_ms, std::sync::atomic::Ordering::SeqCst);
+    // Every live copy to node 1 is lost, so only the whole-state sync can
+    // bring it up to date.
+    n0.peers
+        .seed_link_with_features(
+            1,
+            nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES,
+        )
+        .await;
+    let init = nanobpmn_engine_core::identity::IdentityCommand::Initialize(Default::default());
+    n0.apply_identity_command(init).await.expect("commits");
+    const USERS: usize = 40;
+    for i in 0..USERS {
+        let command = nanobpmn_engine_core::identity::IdentityCommand::CreateUser {
+            username: format!("user-{i}"),
+            name: "n".repeat(4 * 1024),
+            email: format!("user-{i}@example.com"),
+            password_hash: "h".repeat(64),
+        };
+        n0.apply_identity_command(command).await.expect("commits");
+    }
+    let sync_bytes = n0
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| {
+            Ok::<_, ()>(
+                serde_json::to_vec(&identity_sync_events(j.engine().state()))
+                    .map(|v| v.len())
+                    .unwrap_or(0),
+            )
+        })
+        .await
+        .expect("reads");
+    assert!(
+        sync_bytes > cap,
+        "precondition: the whole-state sync ({sync_bytes} B) exceeds the frame cap"
+    );
+    let min_slices = u64::try_from(sync_bytes / cap).unwrap_or(u64::MAX);
+    assert!(
+        slice_delay_ms == 0
+            || u128::from(min_slices.saturating_mul(slice_delay_ms))
+                > crate::IDENTITY_SYNC_ATTEMPT_LIMIT.as_millis(),
+        "precondition: the slow transfer ({min_slices}+ slices x {slice_delay_ms} ms) outlasts \
+         one whole-transfer attempt limit"
+    );
+    let users_on = |node: &ServerImpl, p: u64| {
+        let handle = node.engine_handle_for(p).expect("hosted");
+        async move {
+            handle
+                .with(|j| Ok::<_, ()>(j.engine().state().identity.users.len()))
+                .await
+                .unwrap_or(0)
+        }
+    };
+    assert_eq!(users_on(&n1, 1).await, 0, "precondition: node 1 missed it");
+    n0.peers.drop_link(1).await;
+    let mut converged = false;
+    for _ in 0..polls {
+        if users_on(&n1, 1).await == USERS && users_on(&n1, 3).await == USERS {
+            converged = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+    assert!(
+        converged,
+        "node 1 converges on an identity state larger than the frame cap"
+    );
+}
+
+/// #3166 (fail closed): an install larger than the frame cap is never sent
+/// to a peer that cannot reassemble slices (it would reject the frame, or
+/// misread the unknown slice tag); the sender answers 413 itself.
+#[tokio::test]
+async fn oversized_install_to_a_peer_without_transfer_support_is_refused_unsent() {
+    let (n0, _n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    let without = nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != nano_falcon_protocol::cluster_join::FEATURE_INSTALL_DEPLOYMENT_TRANSFER)
+        .collect::<Vec<_>>();
+    n0.peers.seed_link_with_features(1, &without).await;
+    let link = n0.peers.link(1).await.expect("seeded link");
+    let record = nanobpmn_engine_core::identity::IdentityRecord::Initialized;
+    let events = vec![Event::IdentityChanged {
+        record,
+        revision: 0,
+    }];
+    let reply = link
+        .install_deployment_sized(events, None, 16, None)
+        .await
+        .expect("answered without sending");
+    assert_eq!(reply.status, 413, "{:?}", reply.body);
 }
 
 /// Applies `command` on this server's partition `p`.
@@ -1711,7 +2008,10 @@ async fn single_partition_recovery_aborts_an_orphaned_deletion_attempt() {
     apply_on_partition(
         &server,
         0,
-        Command::BeginResourceDeletion { resource_key: key },
+        Command::BeginResourceDeletion {
+            resource_key: key,
+            drain: true,
+        },
     )
     .await;
     assert_eq!(fenced_on(&server, 0, key).await, Some(1));
@@ -1791,11 +2091,15 @@ async fn outbox_release_through_watermark_lifts_an_older_held_fence() {
     let mut log = Vec::new();
     let k77 = deploy_logged(&server, "aborted", &mut log).await;
     let k88 = deploy_logged(&server, "in_flight", &mut log).await;
-    let begin = |k| Command::BeginResourceDeletion { resource_key: k };
+    let begin = |k| Command::BeginResourceDeletion {
+        resource_key: k,
+        drain: true,
+    };
     let fence = |k, release, attempt| Command::FenceResourceDeletion {
         resource_key: k,
         release,
         attempt,
+        drain: true,
     };
     apply_logged(&server, 0, begin(k77), &mut log).await;
     apply_on_partition(&server, 1, fence(k77, false, 1)).await;
@@ -1831,7 +2135,10 @@ async fn committed_release_lifts_within_a_bound_under_a_saturated_pipeline() {
     apply_logged(
         &server,
         0,
-        Command::BeginResourceDeletion { resource_key: k },
+        Command::BeginResourceDeletion {
+            resource_key: k,
+            drain: true,
+        },
         &mut log,
     )
     .await;
@@ -1842,6 +2149,7 @@ async fn committed_release_lifts_within_a_bound_under_a_saturated_pipeline() {
             resource_key: k,
             release: false,
             attempt: 1,
+            drain: true,
         },
     )
     .await;
@@ -1852,6 +2160,7 @@ async fn committed_release_lifts_within_a_bound_under_a_saturated_pipeline() {
             resource_key: k,
             release: true,
             attempt: 1,
+            drain: true,
         },
         &mut log,
     )
@@ -2001,7 +2310,10 @@ async fn outbox_is_not_delivered_until_partition_zero_is_durable() {
     apply_logged(
         &server,
         0,
-        Command::BeginResourceDeletion { resource_key: k },
+        Command::BeginResourceDeletion {
+            resource_key: k,
+            drain: true,
+        },
         &mut log,
     )
     .await;
@@ -2012,6 +2324,7 @@ async fn outbox_is_not_delivered_until_partition_zero_is_durable() {
             resource_key: k,
             release: false,
             attempt: 1,
+            drain: true,
         },
     )
     .await;
@@ -2022,6 +2335,7 @@ async fn outbox_is_not_delivered_until_partition_zero_is_durable() {
             resource_key: k,
             release: true,
             attempt: 1,
+            drain: true,
         },
         &mut log,
     )
@@ -2065,7 +2379,10 @@ async fn outbox_survives_a_down_target_and_a_leader_change_mid_drain() {
     apply_logged(
         &first,
         0,
-        Command::BeginResourceDeletion { resource_key: key },
+        Command::BeginResourceDeletion {
+            resource_key: key,
+            drain: true,
+        },
         &mut log,
     )
     .await;
@@ -2073,6 +2390,7 @@ async fn outbox_survives_a_down_target_and_a_leader_change_mid_drain() {
         resource_key: key,
         release: true,
         attempt: 1,
+        drain: true,
     };
     apply_logged(&first, 0, abort, &mut log).await;
     assert!(first.leads_deployment_partition());
@@ -2113,6 +2431,7 @@ async fn outbox_survives_a_down_target_and_a_leader_change_mid_drain() {
             resource_key: key,
             release: false,
             attempt: 1,
+            drain: true,
         },
     )
     .await;
@@ -2140,7 +2459,10 @@ async fn outbox_delivers_owed_tombstones() {
     apply_logged(
         &server,
         0,
-        Command::BeginResourceDeletion { resource_key: key },
+        Command::BeginResourceDeletion {
+            resource_key: key,
+            drain: true,
+        },
         &mut log,
     )
     .await;
@@ -2151,6 +2473,7 @@ async fn outbox_delivers_owed_tombstones() {
             resource_key: key,
             release: false,
             attempt: 1,
+            drain: true,
         },
     )
     .await;
@@ -2159,6 +2482,7 @@ async fn outbox_delivers_owed_tombstones() {
         distributed: None,
         attempt: 1,
         delete_history: false,
+        drain: true,
     };
     apply_logged(&server, 0, decide, &mut log).await;
     assert_eq!(server.drain_resource_deletion_release_outbox().await, 1);
@@ -2253,14 +2577,18 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
         replication_factor: 2,
     };
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_FENCE as FF,
+        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DRAIN as FD,
+        FEATURE_RESOURCE_DELETION_FENCE as FF,
     };
-    // Peers on the #2279 binary: they decode `ResourceDeleted` and the
-    // fence, but drop the `deleteHistory` intent. Only the new gate can
-    // refuse here — the pre-existing deletion/fence check passes.
+    // Peers that decode `ResourceDeleted`, the fence and the drain, but
+    // drop the `deleteHistory` intent. Only the new gate can refuse here —
+    // the pre-existing deletion/fence/drain check passes.
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
-        server.peers.seed_link_with_features(node, &[F, FF]).await;
+        server
+            .peers
+            .seed_link_with_features(node, &[F, FF, FD])
+            .await;
     }
     assert!(
         server.resource_deletion_cluster_ready(false).await.is_ok(),
@@ -2283,7 +2611,7 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
     for node in [1, 2] {
         server
             .peers
-            .seed_link_with_features(node, &[F, FF, H])
+            .seed_link_with_features(node, &[F, FF, FD, H])
             .await;
     }
     assert!(server.resource_deletion_cluster_ready(true).await.is_ok());
@@ -2306,6 +2634,130 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
     assert!(!server.peers.requires_feature(H), "precondition");
     let _transport = server.raft_transport_for_start().await;
     assert!(server.peers.requires_feature(H));
+}
+
+/// #3209: a peer that cannot drain never decodes the drain record, so a
+/// deletion is drain-stamped only while every peer advertises the drain;
+/// otherwise it runs unstamped (legacy: live instances reject it, 409) and
+/// latches no drain requirement. A `deleteHistory` deletion is stamped only
+/// once every peer also defers history cleanup (#3407). A recovered drain re-derives the sticky requirement before Raft
+/// start.
+#[tokio::test]
+async fn resource_deletion_drain_is_gated_on_peer_support_and_recovered() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY as FDH,
+        FEATURE_RESOURCE_DELETION_DRAIN as FD, FEATURE_RESOURCE_DELETION_FENCE as FF,
+    };
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server.peers.seed_link_with_features(node, &[F, FF]).await;
+    }
+    assert_eq!(
+        server.resource_deletion_cluster_ready(false).await,
+        Ok(false),
+        "a deletion against non-draining peers runs unstamped (legacy)"
+    );
+    assert!(!server.peers.requires_feature(FD));
+    // A re-driven copy is unstamped while a peer is known not to drain.
+    assert!(!server.resource_deletion_copy_drain().await);
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(node, &[F, FF, FD])
+            .await;
+    }
+    assert_eq!(
+        server.resource_deletion_cluster_ready(false).await,
+        Ok(true)
+    );
+    assert!(server.resource_deletion_copy_drain().await);
+    // A `deleteHistory` deletion drains only once every peer can defer its
+    // history cleanup (#3407); until then it would leave the history of
+    // instances that end later behind, so it is refused while any is live.
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    FF,
+                    FD,
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                ],
+            )
+            .await;
+    }
+    assert_eq!(
+        server.resource_deletion_cluster_ready(true).await,
+        Ok(false)
+    );
+    assert!(!server.peers.requires_feature(FDH));
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    FF,
+                    FD,
+                    nano_falcon_protocol::cluster_join::FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
+                    FDH,
+                ],
+            )
+            .await;
+    }
+    assert_eq!(server.resource_deletion_cluster_ready(true).await, Ok(true));
+
+    // #3407: a recovered deferred history cleanup re-derives its sticky
+    // requirement before Raft start.
+    let journal = Journal::in_memory_from_events(
+        0,
+        vec![Event::HistoryCleanupDeferral {
+            partition: 0,
+            resource_key: 7,
+            pending: true,
+            operation_reference: None,
+        }],
+    );
+    assert!(
+        journal
+            .engine()
+            .resource_deletion_deferred_history_ever_used(),
+        "precondition"
+    );
+    let server = build_server_in_memory(vec![journal], topology());
+    assert!(!server.peers.requires_feature(FDH), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(FDH));
+
+    let journal = Journal::in_memory_from_events(
+        0,
+        vec![Event::ResourceDeletionDraining {
+            partition: 0,
+            resource_key: 7,
+            kind: nanobpmn_engine_core::DeletedResourceKind::Process,
+            delete_history: false,
+        }],
+    );
+    assert!(
+        journal.engine().resource_deletion_drain_ever_used(),
+        "precondition"
+    );
+    let server = build_server_in_memory(vec![journal], topology());
+    assert!(!server.peers.requires_feature(FD), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(FD));
 }
 
 /// #1954 review: a node recovering persisted resource-deletion tombstones
@@ -2372,7 +2824,9 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
     assert!(journal.engine().state().pending_fanouts.is_empty());
     // Snapshot-only restart: compaction covered the cleared continuation.
     let mut restarted = Journal::in_memory();
-    restarted.restore_engine_from_snapshot(journal.engine_snapshot());
+    restarted
+        .restore_engine_from_snapshot(journal.engine_snapshot())
+        .expect("restore");
     assert!(
         restarted.engine().fanout_continuations_required(),
         "precondition: the latch survives the snapshot"
@@ -2407,6 +2861,7 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
     let journal = Journal::in_memory_from_events(
         0,
         vec![Event::IdentityChanged {
+            revision: 0,
             record: nanobpmn_engine_core::identity::IdentityRecord::EnforcementPolicySet(
                 nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
                     authorizations_enabled: true,
@@ -2417,7 +2872,9 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
     );
     // Snapshot-only restart: compaction covered the policy entry.
     let mut restarted = Journal::in_memory();
-    restarted.restore_engine_from_snapshot(journal.engine_snapshot());
+    restarted
+        .restore_engine_from_snapshot(journal.engine_snapshot())
+        .expect("restore");
     assert!(
         restarted.engine().enforcement_policy_required(),
         "precondition: the policy survives the snapshot"
@@ -3262,7 +3719,12 @@ async fn falcon_install_deployment_into_fenced_peer_is_503() {
     let before = engine_fingerprint(&node1).await;
     let link = node0.peers.link(1).await.expect("link to the peer");
     let reply = link
-        .install_deployment(demo_deployment_events().await, None)
+        .install_deployment_sized(
+            demo_deployment_events().await,
+            None,
+            node0.cluster_ws_cap(),
+            None,
+        )
         .await
         .expect("the peer answers");
     assert_eq!(reply.status, 503, "{reply:?}");
@@ -3677,6 +4139,7 @@ async fn resource_deletion_fan_out_reaches_a_peer_that_was_down() {
         .distribute_resource_deletion(
             def,
             nanobpmn_engine_core::DeletedResourceKind::Process,
+            true,
             None,
         )
         .await;
@@ -8554,6 +9017,132 @@ async fn wait_state_cursor_pages_each_wait_of_one_element_instance_once() {
     );
 }
 
+/// #3107 (Zeebe parity, #2006): a token parked at an event-based gateway
+/// rests on the GATEWAY, which owns one subscription per target catch. The
+/// wait-state API reports each of them — one MESSAGE wait per open catch
+/// subscription (message name + correlation key) and one TIMER wait — keyed
+/// to the gateway's element instance, and every one clears once a message
+/// fires the gateway.
+#[tokio::test]
+async fn wait_states_surface_event_based_gateway_owned_waits() {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+    let server = ServerImpl::default();
+    let proc = ProcessBuilder::new("triage")
+        .start_event("s")
+        .event_based_gateway("gw")
+        .message_intermediate_catch_event("onReply", "reply", "=key")
+        .message_intermediate_catch_event("onClose", "close", "=key")
+        .timer_intermediate_catch_event("onTimeout", 3_600_000)
+        // Park after the winning catch so the instance stays active: its
+        // completion would wipe every wait and mask a missing cleanup.
+        .service_task("work", "w")
+        .end_event("e")
+        .connect("s", "gw")
+        .connect("gw", "onReply")
+        .connect("gw", "onClose")
+        .connect("gw", "onTimeout")
+        .connect("onReply", "work")
+        .connect("onClose", "work")
+        .connect("onTimeout", "work")
+        .connect("work", "e")
+        .build()
+        .expect("valid event-based gateway process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("triage".to_string(), "triage.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("key".to_string(), Value::Str("k1".to_string()));
+    let (instance, _) = server
+        .create_for_stream(Some("triage".into()), None, vars)
+        .await
+        .expect("create instance");
+
+    let of_type = |t: models::WaitStateTypeEnum| models::ElementInstanceWaitStateFilter {
+        process_instance_key: Some(
+            models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(
+                models::ProcessInstanceKey(instance.to_string()),
+            ),
+        ),
+        wait_state_type: Some(models::WaitStateTypeFilterProperty::WaitStateTypeEnum(t)),
+        ..models::ElementInstanceWaitStateFilter::new()
+    };
+    let msgs = loop_until_wait_states(
+        &server,
+        Some(of_type(models::WaitStateTypeEnum::Message)),
+        2,
+    )
+    .await;
+    assert_eq!(msgs.len(), 2, "one MESSAGE wait per catch: {msgs:?}");
+    let gw = msgs[0].element_instance_key.clone();
+    let mut names: Vec<(String, String)> = msgs
+        .iter()
+        .map(|w| {
+            assert_eq!(w.element_instance_key, gw, "gateway-owned: {w:?}");
+            assert_eq!(w.element_id, "gw");
+            assert_eq!(
+                w.element_type,
+                models::WaitStateElementTypeEnum::EventBasedGateway
+            );
+            let models::WaitStateDetails::MessageWaitStateDetails(d) = &w.details else {
+                panic!("MESSAGE details, got {:?}", w.details);
+            };
+            let types::Nullable::Present(ck) = &d.correlation_key else {
+                panic!("correlation key present, got {:?}", d.correlation_key);
+            };
+            (d.message_name.clone(), ck.clone())
+        })
+        .collect();
+    names.sort();
+    assert_eq!(
+        names,
+        [
+            ("close".to_string(), "k1".to_string()),
+            ("reply".to_string(), "k1".to_string())
+        ]
+    );
+    let timers =
+        loop_until_wait_states(&server, Some(of_type(models::WaitStateTypeEnum::Timer)), 1).await;
+    assert_eq!(timers.len(), 1, "{timers:?}");
+    assert_eq!(timers[0].element_instance_key, gw, "gateway-owned timer");
+
+    server
+        .correlate_message_cluster("reply".into(), "k1".into(), None, None, None)
+        .await
+        .expect("correlate reply");
+    // The gateway fired: its message and timer waits all clear, and the only
+    // wait left is the JOB parked on `work`.
+    for _ in 0..200 {
+        let Resp::Status200_TheElementInstanceWaitStateSearchResult(r) = server
+            .search_element_instance_wait_states_impl(&Some(
+                models::ElementInstanceWaitStateQuery {
+                    sort: None,
+                    page: None,
+                    filter: None,
+                },
+            ))
+            .await
+            .expect("wait-state search returns")
+        else {
+            panic!("expected 200");
+        };
+        if r.items.len() == 1 && ws_type(&r.items[0]) == models::WaitStateTypeEnum::Job {
+            assert_eq!(r.items[0].element_id, "work");
+            return;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("gateway-owned waits never cleared after correlation");
+}
+
 #[tokio::test]
 async fn wait_states_surface_timer_signal_and_condition_waits() {
     // The TIMER / SIGNAL / CONDITION variants of the wait-state API: an
@@ -9769,7 +10358,8 @@ async fn search_correlated_message_subscriptions_records_history_and_filters() {
     };
     assert!(result.items.is_empty());
 
-    // The open subscription is dropped once correlated.
+    // Once correlated the subscription is no longer open: it surfaces as
+    // CORRELATED, not CREATED (#3211).
     use apis::message_subscription::SearchMessageSubscriptionsResponse as OpenResp;
     let resp = server
         .search_message_subscriptions_impl(&None)
@@ -9779,7 +10369,11 @@ async fn search_correlated_message_subscriptions_records_history_and_filters() {
         panic!("expected a 200 result");
     };
     assert!(
-        result.items.is_empty(),
+        result
+            .items
+            .iter()
+            .all(|i| i.message_subscription_state
+                == models::MessageSubscriptionStateEnum::Correlated),
         "the correlated subscription is no longer open"
     );
 }
@@ -10154,6 +10748,92 @@ async fn search_element_instances_supports_or_filter() {
     assert_eq!(matched[0].element_id, "a");
 }
 
+/// #3211: Camunda's `elementInstanceScopeKey` filter given a process instance
+/// key returns that instance's root-level element instances (their flow scope
+/// is the process instance). Nano projects a root-level element's scope as `0`,
+/// so the filter must treat the process instance as that scope, both at the top
+/// level and inside an `$or` clause.
+#[tokio::test]
+async fn search_element_instances_scope_key_matches_process_instance_for_root_elements() {
+    let server = ServerImpl::default();
+    let proc = ProcessBuilder::new("scoped")
+        .start_event("s")
+        .user_task("a")
+        .end_event("e")
+        .connect("s", "a")
+        .connect("a", "e")
+        .build()
+        .expect("valid process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("scoped".to_string(), "scoped.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let (instance_key, _) = server
+        .create_for_stream(
+            Some("scoped".into()),
+            None,
+            std::collections::BTreeMap::new(),
+        )
+        .await
+        .expect("create the instance");
+    let by_instance = models::ElementInstanceFilter {
+        process_instance_key: Some(models::ProcessInstanceKey(instance_key.to_string())),
+        element_id: Some(models::ElementIdFilterProperty::String("a".to_string())),
+        ..models::ElementInstanceFilter::new()
+    };
+    let mut projected = false;
+    for _ in 0..200 {
+        if !search_ei_with_filter(&server, by_instance.clone())
+            .await
+            .is_empty()
+        {
+            projected = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(projected, "the user task element instance projects");
+
+    let ids = |items: Vec<models::ElementInstanceResult>| {
+        let mut ids: Vec<String> = items.into_iter().map(|i| i.element_id).collect();
+        ids.sort();
+        ids
+    };
+    let top_level = models::ElementInstanceFilter {
+        element_instance_scope_key: Some(instance_key.to_string()),
+        ..models::ElementInstanceFilter::new()
+    };
+    assert_eq!(
+        ids(search_ei_with_filter(&server, top_level).await),
+        vec!["a".to_string(), "s".to_string()]
+    );
+    let in_or = models::ElementInstanceFilter {
+        dollar_or: Some(vec![models::ElementInstanceFilterFields {
+            element_instance_scope_key: Some(instance_key.to_string()),
+            ..models::ElementInstanceFilterFields::new()
+        }]),
+        ..models::ElementInstanceFilter::new()
+    };
+    assert_eq!(
+        ids(search_ei_with_filter(&server, in_or).await),
+        vec!["a".to_string(), "s".to_string()]
+    );
+    // A key that scopes nothing matches nothing.
+    let unrelated = models::ElementInstanceFilter {
+        element_instance_scope_key: Some((instance_key + 1_000_000).to_string()),
+        ..models::ElementInstanceFilter::new()
+    };
+    assert!(search_ei_with_filter(&server, unrelated).await.is_empty());
+}
+
 /// Runs `searchElementInstances` with the given filter, returning the items.
 async fn search_ei_with_filter(
     server: &ServerImpl,
@@ -10445,7 +11125,9 @@ async fn operator_fix_and_retry_loop_via_shared_core() {
                 assert!(reason.contains("already resolved"), "{reason}");
             }
             ResolveIncidentOutcome::Resolved => panic!("a cleared incident re-resolved"),
-            ResolveIncidentOutcome::Unavailable(d) | ResolveIncidentOutcome::Internal(d) => {
+            ResolveIncidentOutcome::Unavailable(d)
+            | ResolveIncidentOutcome::Forbidden(d)
+            | ResolveIncidentOutcome::Internal(d) => {
                 panic!("unexpected resolve failure: {d}")
             }
         }
@@ -13062,6 +13744,7 @@ async fn keyed_create_forward_unknown_outcome_is_500_connect_failure_is_unreacha
             None,
             None,
             None,
+            "rest",
         )
     };
     match create(0).await {
@@ -14294,6 +14977,7 @@ async fn create_forwards_to_a_peer_partition() {
             None,
             None,
             None,
+            "rest",
         )
         .await;
     let result = match resp {
@@ -17251,8 +17935,8 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // capability too (one-way, like lenience) — and likewise latched the
     // #2037 v2 ack output, the #2004 event-gateway runtime, the #2387
     // staged deployment install, the #2404 start-dispatch
-    // acknowledgement protocol and the #2660 sticky fan-out bounds
-    // latch, so all are required too.
+    // acknowledgement protocol, the #2660 sticky fan-out bounds
+    // latch and the #2906 ad-hoc script tools latch, so all are required too.
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
@@ -17263,6 +17947,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_STAGED_DEPLOYMENT_INSTALL,
             nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
+            nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
         ])
     );
     assert!(
@@ -18224,6 +18909,38 @@ async fn rf3_unchanged_retry_fails_closed_when_repair_cannot_run() {
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3169 review: on the Raft path, identity growth is sized only after
+/// partition 0's read barrier proves the leader applied every committed
+/// identity change; a failed barrier fails closed (retryable 503) even
+/// when every peer supports revisions (so the stamp decision skips it).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_identity_sync_admission_fails_closed_without_read_barrier() {
+    use std::sync::atomic::Ordering;
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    assert!(n0.deploys_through_raft());
+    let create = || nanobpmn_engine_core::identity::IdentityCommand::CreateGroup {
+        group_id: "g".into(),
+        name: "G".into(),
+        description: String::new(),
+    };
+    n0.fail_reconcile_barrier_for_test
+        .store(true, Ordering::SeqCst);
+    let err = n0
+        .apply_identity_command_local(create())
+        .await
+        .expect_err("growth is not sized against possibly stale state");
+    assert_eq!(err.0, 503, "retryable: {err:?}");
+    n0.fail_reconcile_barrier_for_test
+        .store(false, Ordering::SeqCst);
+    n0.apply_identity_command_local(create())
+        .await
+        .expect("admitted once the barrier holds");
+    parity_shutdown(nodes, serve).await;
+}
+
 /// #2252 review: the barrier succeeds but one partition rejects the
 /// install mid fan-out (partition 1 takes it, partition 2 does not). The
 /// unchanged retry must fail closed with `pending` still set, and a retry
@@ -19181,6 +19898,7 @@ async fn history_deletion_follows_leadership_to_a_non_owning_replica() {
         TransitionInstanceOutcome::Conflict(d) => Some(format!("409 {d}")),
         TransitionInstanceOutcome::NotFound(d) => Some(format!("404 {d}")),
         TransitionInstanceOutcome::Unavailable(d) => Some(format!("503 {d}")),
+        TransitionInstanceOutcome::Forbidden(d) => Some(format!("403 {d}")),
         TransitionInstanceOutcome::Internal(d) => Some(format!("500 {d}")),
     };
     assert_eq!(
@@ -23759,17 +24477,6 @@ async fn rest_fail_job_non_positive_retry_backoff_is_immediately_retryable() {
     }
 }
 
-#[test]
-fn backoff_wake_delay_only_for_positive_backoff_with_retries_left() {
-    assert_eq!(backoff_wake_delay(1, 0), None);
-    assert_eq!(backoff_wake_delay(1, -5), None);
-    assert_eq!(backoff_wake_delay(0, 5_000), None);
-    assert_eq!(
-        backoff_wake_delay(2, 5_000),
-        Some(std::time::Duration::from_millis(5_001))
-    );
-}
-
 /// #933 (review) — a restart during a persisted backoff restores the
 /// deadline but drops the process-local wake task. `reschedule_backoff_wakes`
 /// re-arms it from the replayed engine state, so a long-poll parked across
@@ -24607,4 +25314,1245 @@ async fn rest_job_time_series_distributes_events_across_buckets() {
     let failed: Vec<i64> = ts.items.iter().map(|i| i.failed.count).collect();
     assert_eq!(completed, vec![2, 0, 2], "completed per bucket");
     assert_eq!(failed, vec![0, 0, 1], "failed per bucket");
+}
+
+/// #2863: `getProcessDefinitionMessageSubscriptionStatistics` was a 501 stub,
+/// which made the Camunda connectors inbound importer fail on every poll. It
+/// aggregates the same rows `searchMessageSubscriptions` sees, per definition.
+#[tokio::test]
+async fn message_subscription_statistics_group_open_subscriptions_by_definition() {
+    use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Resp;
+    let server = ServerImpl::default();
+
+    let waiter = ProcessBuilder::new("waiter")
+        .start_event("s")
+        .message_intermediate_catch_event("await", "OrderPlaced", "orderId")
+        .end_event("e")
+        .connect("s", "await")
+        .connect("await", "e")
+        .build()
+        .expect("valid message-catch process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("waiter".to_string(), "waiter.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![waiter],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    for order in ["A1", "A2"] {
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("orderId".to_string(), Value::Str(order.to_string()));
+        server
+            .create_for_stream(Some("waiter".into()), None, vars)
+            .await
+            .expect("create waiter");
+    }
+
+    let stats = |filter: Option<models::MessageSubscriptionFilter>| {
+        let server = &server;
+        async move {
+            let resp = server
+                .get_process_definition_message_subscription_statistics_impl(&Some(
+                    models::ProcessDefinitionMessageSubscriptionStatisticsQuery {
+                        page: None,
+                        filter,
+                    },
+                ))
+                .await
+                .expect("statistics return");
+            let Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(result) =
+                resp
+            else {
+                panic!("expected a 200 result, got {resp:?}");
+            };
+            result
+        }
+    };
+
+    let mut result = stats(None).await;
+    for _ in 0..200 {
+        if result.items.first().map(|i| i.active_subscriptions) == Some(2) {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        result = stats(None).await;
+    }
+    assert_eq!(result.items.len(), 1, "one definition holds subscriptions");
+    let item = &result.items[0];
+    assert_eq!(item.process_definition_id, "waiter");
+    assert_eq!(item.tenant_id, "<default>");
+    assert_eq!(item.active_subscriptions, 2);
+    assert_eq!(item.process_instances_with_active_subscriptions, 2);
+    assert_eq!(result.page.total_items, 1);
+
+    // The filter is the searchMessageSubscriptions filter.
+    let miss = models::MessageSubscriptionFilter {
+        message_name: Some(models::StringFilterProperty::String("Nope".to_string())),
+        ..models::MessageSubscriptionFilter::new()
+    };
+    assert!(stats(Some(miss)).await.items.is_empty());
+
+    // Bodyless request is accepted.
+    let resp = server
+        .get_process_definition_message_subscription_statistics_impl(&None)
+        .await
+        .expect("statistics return");
+    assert!(matches!(
+        resp,
+        Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(_)
+    ));
+}
+
+/// #3211: Camunda keeps a correlated subscription searchable in state
+/// `CORRELATED` (`searchMessageSubscriptions` filtered by the key a
+/// `searchCorrelatedMessageSubscriptions` result names finds it). Nano drops the
+/// open row on correlation, so the settled subscription is derived from the
+/// correlation history. It is not active, so the active-subscription
+/// statistics must not count it.
+#[tokio::test]
+async fn search_message_subscriptions_keeps_correlated_subscriptions_as_correlated() {
+    use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as CorrResp;
+    use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
+    use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as StatsResp;
+    let server = ServerImpl::default();
+    let waiter = ProcessBuilder::new("waiter")
+        .start_event("s")
+        .message_intermediate_catch_event("await", "OrderPlaced", "orderId")
+        .user_task("after")
+        .end_event("e")
+        .connect("s", "await")
+        .connect("await", "after")
+        .connect("after", "e")
+        .build()
+        .expect("valid message-catch process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("waiter".to_string(), "waiter.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![waiter],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let mut vars = std::collections::BTreeMap::new();
+    vars.insert("orderId".to_string(), Value::Str("A1".to_string()));
+    let (waiter_key, _) = server
+        .create_for_stream(Some("waiter".into()), None, vars)
+        .await
+        .expect("create waiter");
+    let correlate = server
+        .correlate_message_impl(&models::MessageCorrelationRequest {
+            business_id: None,
+            name: "OrderPlaced".to_string(),
+            correlation_key: Some("A1".to_string()),
+            variables: None,
+            tenant_id: None,
+        })
+        .await
+        .expect("correlate returns");
+    assert!(matches!(
+        correlate,
+        apis::message::CorrelateMessageResponse::Status200_TheMessageIsCorrelatedToOneOrMoreProcessInstances(_)
+    ));
+
+    let mut subscription_key = None;
+    for _ in 0..200 {
+        let CorrResp::Status200_TheCorrelatedMessageSubscriptionsSearchResult(result) = server
+            .search_correlated_message_subscriptions_impl(&None)
+            .await
+            .expect("search returns")
+        else {
+            panic!("expected a 200 result");
+        };
+        if let Some(item) = result.items.first() {
+            subscription_key = Some(item.subscription_key.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let subscription_key = subscription_key.expect("the correlation is recorded");
+
+    let search = |filter: models::MessageSubscriptionFilter| {
+        let server = &server;
+        async move {
+            let Resp::Status200_TheMessageSubscriptionSearchResult(result) = server
+                .search_message_subscriptions_impl(&Some(models::MessageSubscriptionSearchQuery {
+                    page: None,
+                    sort: None,
+                    filter: Some(filter),
+                }))
+                .await
+                .expect("search returns")
+            else {
+                panic!("expected a 200 result");
+            };
+            result.items
+        }
+    };
+    let by_key = search(models::MessageSubscriptionFilter {
+        message_subscription_key: Some(
+            models::MessageSubscriptionKeyFilterProperty::MessageSubscriptionKey(
+                subscription_key.clone(),
+            ),
+        ),
+        ..models::MessageSubscriptionFilter::new()
+    })
+    .await;
+    assert_eq!(
+        by_key.len(),
+        1,
+        "the correlated subscription stays searchable"
+    );
+    let sub = &by_key[0];
+    assert_eq!(
+        sub.message_subscription_state,
+        models::MessageSubscriptionStateEnum::Correlated
+    );
+    assert_eq!(sub.element_id, "await");
+    assert_eq!(sub.message_name, "OrderPlaced");
+    assert_eq!(sub.process_definition_id, "waiter");
+    assert_eq!(
+        sub.correlation_key,
+        types::Nullable::Present("A1".to_string())
+    );
+    assert_eq!(
+        sub.process_instance_key,
+        types::Nullable::Present(models::ProcessInstanceKey(waiter_key.to_string()))
+    );
+
+    let state =
+        |s| Some(models::MessageSubscriptionStateFilterProperty::MessageSubscriptionStateEnum(s));
+    let correlated = search(models::MessageSubscriptionFilter {
+        message_subscription_state: state(models::MessageSubscriptionStateEnum::Correlated),
+        ..models::MessageSubscriptionFilter::new()
+    })
+    .await;
+    assert_eq!(correlated.len(), 1);
+    let created = search(models::MessageSubscriptionFilter {
+        message_subscription_state: state(models::MessageSubscriptionStateEnum::Created),
+        ..models::MessageSubscriptionFilter::new()
+    })
+    .await;
+    assert!(created.is_empty(), "nothing is still open");
+
+    let StatsResp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(stats) =
+        server
+            .get_process_definition_message_subscription_statistics_impl(&None)
+            .await
+            .expect("statistics return")
+    else {
+        panic!("expected a 200 result");
+    };
+    assert!(
+        stats.items.is_empty(),
+        "a correlated subscription is not an active one"
+    );
+}
+
+/// #2925 review: the statistics kernel counts every subscription row but only
+/// DISTINCT non-null instance keys. Repeated instance keys (two catch events of
+/// one instance) and definition-scoped START_EVENT rows without an instance
+/// (the inbound-connector case) must not inflate the instance count.
+#[test]
+fn message_subscription_statistics_count_distinct_instances_and_instance_less_rows() {
+    use crate::{MessageSubscriptionStatistics as S, message_subscription_statistics as stats};
+    let rows = vec![
+        (20, "b".to_string(), None),
+        (10, "a".to_string(), Some(7)),
+        (10, "a".to_string(), Some(7)),
+        (10, "a".to_string(), Some(8)),
+        (10, "a".to_string(), None),
+        (20, "b".to_string(), None),
+    ];
+    assert_eq!(
+        stats(rows),
+        vec![
+            S {
+                process_definition_key: 10,
+                process_definition_id: "a".into(),
+                subscriptions: 4,
+                instances: 2,
+            },
+            S {
+                process_definition_key: 20,
+                process_definition_id: "b".into(),
+                subscriptions: 2,
+                instances: 0,
+            },
+        ]
+    );
+    assert!(stats(Vec::new()).is_empty());
+}
+
+/// #2925 review: the default-physical-tenant aliases of the public routes are
+/// mounted (not just exempted by the security gate) and answer like `/v2`.
+#[tokio::test]
+async fn default_tenant_public_aliases_are_mounted() {
+    use tower::ServiceExt;
+    let app = crate::default_tenant_public_alias_router(ServerImpl::default());
+    let get = |path: &str| {
+        axum::http::Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .expect("request")
+    };
+    let status = app
+        .clone()
+        .oneshot(get("/physical-tenants/default/v2/status"))
+        .await
+        .expect("status");
+    assert_eq!(status.status(), axum::http::StatusCode::NO_CONTENT);
+    let license = app
+        .clone()
+        .oneshot(get("/physical-tenants/default/v2/license"))
+        .await
+        .expect("license");
+    assert_eq!(license.status(), axum::http::StatusCode::OK);
+    let body = axum::body::to_bytes(license.into_body(), 1 << 16)
+        .await
+        .expect("body");
+    let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+    assert_eq!(json["licenseType"], "unknown");
+    let other = app
+        .oneshot(get("/physical-tenants/other/v2/status"))
+        .await
+        .expect("other");
+    assert_eq!(other.status(), axum::http::StatusCode::NOT_FOUND);
+}
+
+/// #3210: the cluster-wide status endpoints are served on the bare root
+/// (`spec/cluster-admin.yaml`, not under `/v2`), answering like Camunda 8.10:
+/// a healthy single-tenant node reports `HEALTHY` and a `MIGRATED` upgrade
+/// status (Nano has no pending upgrade-readiness conditions).
+#[tokio::test]
+async fn cluster_wide_status_endpoints_are_mounted() {
+    use tower::ServiceExt;
+    let app = crate::default_tenant_public_alias_router(ServerImpl::default());
+    let get = |path: &str| {
+        axum::http::Request::builder()
+            .uri(path)
+            .body(axum::body::Body::empty())
+            .expect("request")
+    };
+    for (path, want) in [
+        ("/cluster/v2/status", "HEALTHY"),
+        ("/cluster/v2/status/upgrade", "MIGRATED"),
+    ] {
+        let resp = app.clone().oneshot(get(path)).await.expect(path);
+        assert_eq!(resp.status(), axum::http::StatusCode::OK, "{path}");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        let json: serde_json::Value = serde_json::from_slice(&body).expect("json");
+        assert_eq!(json, serde_json::json!({ "status": want }), "{path}");
+    }
+}
+
+/// #3210: the cluster status is the single physical tenant's status, folded
+/// to the cluster-wide vocabulary (`HEALTHY` 200 / `DOWN` 503).
+#[test]
+fn cluster_status_folds_the_default_tenant_status() {
+    use crate::apis::cluster::GetClusterStatusResponse as C;
+    assert!(matches!(
+        crate::cluster_status_from_tenant_up(true),
+        C::Status200_TheClusterCanProcessWork(ref b) if b.status == "HEALTHY"
+    ));
+    assert!(matches!(
+        crate::cluster_status_from_tenant_up(false),
+        C::Status503_TheClusterIsDOWNBecauseNoPhysicalTenantCanProcessWork(ref b) if b.status == "DOWN"
+    ));
+}
+
+/// #2925 review: tenant status is "any partition has a healthy leader",
+/// whichever gateway is asked. Two nodes, two partitions, RF=1: once node 0's
+/// own partition stops, node 0 must still report UP because node 1's
+/// partition (which node 0 does not host) has a quorum-backed leader.
+#[tokio::test]
+async fn status_probes_replicas_of_unhosted_partitions() {
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..2 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node");
+        peers.push(crate::test_peer_url::peer_url(
+            l.local_addr().expect("addr").port(),
+        ));
+        listeners.push(l);
+    }
+    let nodes: Vec<_> = (0..2u32)
+        .map(|node_id| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: 2,
+                replication_factor: 1,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        })
+        .collect();
+    for (server, listener) in nodes.iter().cloned().zip(listeners) {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+    let up = Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader);
+    for (i, node) in nodes.iter().enumerate() {
+        let mut healthy = false;
+        for _ in 0..200 {
+            if node.get_status_impl().await == up {
+                healthy = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(healthy, "node {i} is UP while both partitions lead");
+    }
+    // Stop node 0's only hosted group (partition 0).
+    for p in 0..2u64 {
+        if let Some(part) = nodes[0].raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    for (i, node) in nodes.iter().enumerate() {
+        assert_eq!(
+            node.get_status_impl().await,
+            up,
+            "node {i}: partition 1 still has a healthy leader, so the tenant is UP"
+        );
+    }
+    for node in &nodes {
+        for p in 0..2u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #2925 review: a gateway whose own Raft cores stopped (its hosted group is
+/// leaderless locally) must still probe the partition's remote replicas. Three
+/// nodes, three partitions, RF=3: after a follower's cores stop, the other two
+/// keep a quorum-backed leader, so the stopped node's gateway reports UP.
+#[tokio::test]
+async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
+    const N: u32 = 3;
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..N {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node");
+        peers.push(crate::test_peer_url::peer_url(
+            l.local_addr().expect("addr").port(),
+        ));
+        listeners.push(l);
+    }
+    let nodes: Vec<_> = (0..N)
+        .map(|node_id| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: u64::from(N),
+                replication_factor: N,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        })
+        .collect();
+    for (server, listener) in nodes.iter().cloned().zip(listeners) {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+    let leader_seen = |node: &ServerImpl| {
+        node.raft_registry()
+            .get(0u64)
+            .and_then(|part| part.raft.metrics().borrow().current_leader)
+    };
+    let mut leader = None;
+    for _ in 0..500 {
+        let seen: Vec<_> = nodes.iter().map(leader_seen).collect();
+        if let Some(Some(l)) = seen.first()
+            && seen.iter().all(|s| *s == Some(*l))
+        {
+            leader = Some(*l);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let leader = leader.expect("one agreed leader") as usize;
+    let stopped = (0..N as usize).find(|&i| i != leader).expect("a follower");
+    for p in 0..u64::from(N) {
+        if let Some(part) = nodes[stopped].raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    assert!(
+        nodes[stopped].raft_registry().get(0u64).is_some(),
+        "the stopped group stays registered (the case the unhosted fallback misses)"
+    );
+    let up = Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader);
+    let mut healthy = false;
+    for _ in 0..200 {
+        if nodes[stopped].get_status_impl().await == up {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        healthy,
+        "the other two replicas keep a quorum-backed leader, so the stopped node's gateway is UP"
+    );
+    for node in &nodes {
+        for p in 0..u64::from(N) {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #2925 review: a known local leader must not stop `getStatus` probing the
+/// partition's other replicas — an isolated former leader keeps a stale
+/// `current_leader = Some(me)` while the others elect a healthy replacement.
+#[test]
+fn status_probe_targets_include_other_replicas_beside_known_leader() {
+    use crate::status_probe_targets as t;
+    assert_eq!(t(Some(0), &[0, 1, 2], 0), vec![0, 1, 2], "minority leader");
+    assert_eq!(t(Some(1), &[0, 1, 2], 0), vec![1, 2], "follower");
+    assert_eq!(t(None, &[0, 1, 2], 0), vec![1, 2], "leaderless local group");
+    assert_eq!(t(None, &[0], 0), Vec::<u64>::new(), "RF=1, sole replica");
+    assert_eq!(t(None, &[1], 0), vec![1], "unhosted partition");
+}
+
+/// #2925 review: `getStatus` reads live Raft leadership, not static topology,
+/// and a leader without a quorum never counts as healthy.
+#[test]
+fn status_decision_fails_closed_on_leaderless_raft() {
+    use crate::{PartitionLeaderHealth as H, cluster_status_up_decision as up};
+    assert!(up(&[H::NotHosted], false));
+    assert!(!up(&[], false));
+    assert!(
+        !up(&[H::Leaderless, H::Leaderless], true),
+        "all leaderless is DOWN"
+    );
+    assert!(
+        !up(&[H::NotHosted, H::NotHosted], true),
+        "no hosted group is DOWN"
+    );
+    assert!(
+        !up(&[H::LeaderUnconfirmed, H::Leaderless], true),
+        "a known but unconfirmed leader may not commit: DOWN"
+    );
+    assert!(up(&[H::LeaderUnconfirmed, H::LeaderQuorumConfirmed], true));
+}
+
+/// #2925 review: losing quorum while the leader stays known must report the
+/// tenant DOWN. RF=2 over two nodes; node 1's Raft groups shut down, so node
+/// 0 still believes it leads its partitions (openraft keeps a quorum-less
+/// leader in `Leader` state) but can no longer commit.
+#[tokio::test]
+async fn status_is_down_when_leader_loses_quorum() {
+    use crate::raft::RaftPartition;
+    let l0 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind node 0");
+    let p0 = l0.local_addr().expect("addr0").port();
+    let l1 = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind node 1");
+    let p1 = l1.local_addr().expect("addr1").port();
+    let peers = vec![
+        crate::test_peer_url::peer_url(p0),
+        crate::test_peer_url::peer_url(p1),
+    ];
+    let build_node = |node_id: u32| {
+        let topology = cluster::Topology {
+            node_id,
+            peers: peers.clone(),
+            num_partitions: 2,
+            replication_factor: 2,
+        };
+        let journals: Vec<Journal> = topology
+            .local_partitions()
+            .iter()
+            .map(|p| Journal::in_memory_partition(*p))
+            .collect();
+        build_server_in_memory(journals, topology)
+    };
+    let node0 = build_node(0);
+    let node1 = build_node(1);
+    for (server, listener) in [(node0.clone(), l0), (node1.clone(), l1)] {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    tokio::join!(node0.raft_bootstrap(), node1.raft_bootstrap());
+
+    let metrics = |node: &ServerImpl, p: u64| {
+        node.raft_registry()
+            .get(p)
+            .map(|part: Arc<RaftPartition>| part.raft.metrics().borrow().clone())
+    };
+    let mut led = false;
+    for _ in 0..400 {
+        if metrics(&node0, 0).and_then(|m| m.current_leader) == Some(0) {
+            led = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(led, "node 0 must lead partition 0");
+    assert_eq!(
+        node0.get_status_impl().await,
+        Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader),
+        "a quorum-backed leader is UP"
+    );
+
+    // Lose quorum: node 1's groups stop.
+    for p in 0..2u64 {
+        if let Some(part) = node1.raft_registry().get(p) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    // Node 0's follower group(s) lose their leader on election timeout; its
+    // own group keeps itself as leader.
+    let mut settled = false;
+    for _ in 0..400 {
+        let followers_leaderless = (0..2u64).all(|p| match metrics(&node0, p) {
+            Some(m) if m.state != openraft::ServerState::Leader => m.current_leader.is_none(),
+            _ => true,
+        });
+        if followers_leaderless {
+            settled = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        settled,
+        "node 0's follower groups must drop the dead leader"
+    );
+    let m0 = metrics(&node0, 0).expect("partition 0 hosted");
+    assert_eq!(
+        m0.state,
+        openraft::ServerState::Leader,
+        "leader stays known"
+    );
+    assert_eq!(m0.current_leader, Some(0), "leader stays known");
+    assert_eq!(
+        node0.get_status_impl().await,
+        Ok(apis::cluster::GetStatusResponse::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader),
+        "a leader without quorum cannot commit: DOWN"
+    );
+
+    for node in [&node0, &node1] {
+        for p in 0..2u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #2925 review: a FOLLOWER still hearing its leader's heartbeats must not
+/// report UP once that leader has lost its quorum. RF=4 over four nodes and
+/// four partitions: every group on two of the nodes stops, leaving partition
+/// 0's leader and one follower connected (2 of 4 voters, no majority, so no
+/// partition can commit or re-elect). The surviving
+/// follower is UP while the leader confirms its quorum over the peer probe,
+/// and DOWN once it cannot.
+#[tokio::test]
+async fn follower_status_is_down_when_its_leader_loses_quorum() {
+    use crate::raft::RaftPartition;
+    const N: u32 = 4;
+    let mut listeners = Vec::new();
+    let mut peers = Vec::new();
+    for _ in 0..N {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind node");
+        peers.push(crate::test_peer_url::peer_url(
+            l.local_addr().expect("addr").port(),
+        ));
+        listeners.push(l);
+    }
+    let nodes: Vec<_> = (0..N)
+        .map(|node_id| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: u64::from(N),
+                replication_factor: N,
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        })
+        .collect();
+    for (server, listener) in nodes.iter().cloned().zip(listeners) {
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        });
+    }
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
+
+    let metrics = |node: &ServerImpl| {
+        node.raft_registry()
+            .get(0u64)
+            .map(|part: Arc<RaftPartition>| part.raft.metrics().borrow().clone())
+    };
+    // Every node agrees on one leader.
+    let mut leader = None;
+    for _ in 0..500 {
+        let seen: Vec<_> = nodes
+            .iter()
+            .map(|n| metrics(n).and_then(|m| m.current_leader))
+            .collect();
+        if let Some(Some(l)) = seen.first()
+            && seen.iter().all(|s| *s == Some(*l))
+        {
+            leader = Some(*l);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let leader = leader.expect("one agreed leader") as usize;
+    let others: Vec<usize> = (0..N as usize).filter(|&i| i != leader).collect();
+    let follower = others[0];
+    let up = Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader);
+    let down = Ok(apis::cluster::GetStatusResponse::Status503_TheDefaultPhysicalTenantIsDOWNAndDoesNotHaveAnyPartitionWithAHealthyLeader);
+    let mut healthy = false;
+    for _ in 0..100 {
+        if nodes[follower].get_status_impl().await == up {
+            healthy = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(healthy, "a follower of a quorum-backed leader is UP");
+
+    // Lose quorum while the leader and `follower` stay connected.
+    for &i in &others[1..] {
+        for p in 0..u64::from(N) {
+            if let Some(part) = nodes[i].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    assert_eq!(
+        metrics(&nodes[follower]).and_then(|m| m.current_leader),
+        Some(leader as u64),
+        "the surviving follower still hears its leader"
+    );
+    assert_eq!(
+        nodes[follower].get_status_impl().await,
+        down,
+        "a follower of a quorum-less leader cannot commit: DOWN"
+    );
+    assert_eq!(
+        metrics(&nodes[follower]).and_then(|m| m.current_leader),
+        Some(leader as u64),
+        "the leader stayed known throughout the check"
+    );
+
+    for node in &nodes {
+        for p in 0..u64::from(N) {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #2925 review: a shut-down (or failed) Raft core keeps its last
+/// `current_leader`, so `getStatus` must not count it as led.
+#[test]
+fn live_current_leader_ignores_shut_down_and_failed_cores() {
+    use openraft::{BasicNode, RaftMetrics, ServerState};
+    let mut m = RaftMetrics::<u64, BasicNode>::new_initial(1);
+    m.current_leader = Some(1);
+    m.state = ServerState::Leader;
+    assert_eq!(crate::live_current_leader(&m), Some(1));
+    let mut shut = m.clone();
+    shut.state = ServerState::Shutdown;
+    assert_eq!(crate::live_current_leader(&shut), None);
+    let mut failed = m.clone();
+    failed.running_state = Err(openraft::error::Fatal::Stopped);
+    assert_eq!(crate::live_current_leader(&failed), None);
+}
+
+/// #2925 review (Camunda `StatusController` parity): status is UP as soon
+/// as one probe confirms; a probe that never answers (a partial outage) must
+/// not hold the response until it times out.
+#[tokio::test]
+async fn status_probe_race_returns_at_first_confirmation() {
+    use futures_util::FutureExt;
+    let hang = std::future::pending::<(usize, bool)>().boxed();
+    let unconfirmed = std::future::ready((0, false)).boxed();
+    let confirmed = std::future::ready((2, true)).boxed();
+    let got = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        crate::first_confirmed_probe([unconfirmed, hang, confirmed]),
+    )
+    .await;
+    assert_eq!(got, Ok(Some(2)), "UP without waiting on the hung probe");
+    let none = crate::first_confirmed_probe([
+        std::future::ready((0, false)).boxed(),
+        std::future::ready((1, false)).boxed(),
+    ])
+    .await;
+    assert_eq!(none, None, "no confirmed probe: not UP");
+}
+
+/// #2863: `getStatus` and `getLicense` were 501 stubs, which kept the Camunda
+/// connectors runtime's actuator health DOWN.
+#[tokio::test]
+async fn status_is_up_and_license_reports_unlicensed() {
+    let server = ServerImpl::default();
+    assert_eq!(
+        server.get_status_impl().await,
+        Ok(apis::cluster::GetStatusResponse::Status204_TheDefaultPhysicalTenantIsUPAndHasAtLeastOnePartitionWithAHealthyLeader)
+    );
+    let apis::license::GetLicenseResponse::Status200_ObtainsTheCurrentStatusOfTheCamundaLicense(
+        license,
+    ) = server.get_license_impl().await.expect("license returns")
+    else {
+        panic!("expected a 200 license");
+    };
+    assert!(!license.valid_license);
+    assert_eq!(license.license_type, "unknown");
+    assert!(!license.is_commercial);
+    assert_eq!(license.expires_at, types::Nullable::Null);
+}
+
+/// #2619: a FALCON `awaitCompletion` create carrying REST-only fields waits on
+/// THIS node's read store, so its REST-path create must never be forwarded.
+/// `CreatePlacement::Local` keeps every create on a locally-owned partition,
+/// while `Cluster` placement (non-vacuity) round-robins onto the peer.
+#[tokio::test]
+async fn local_placed_rest_create_never_forwards_to_a_peer() {
+    use apis::process_instance::CreateProcessInstanceResponse as R;
+    let node1 = clustered_node(1);
+    node1
+        .install_replicated_deployment(demo_deployment_events().await, None)
+        .await
+        .expect("deployment install");
+    let node1_url = serve_node(&node1).await;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://unused".into(), node1_url],
+        num_partitions: 4,
+        replication_factor: 1,
+    };
+    let journals: Vec<Journal> = topology
+        .local_partitions()
+        .iter()
+        .map(|p| Journal::in_memory_partition(*p))
+        .collect();
+    let node0 = build_server_in_memory(journals, topology);
+    node0
+        .install_replicated_deployment(demo_deployment_events().await, None)
+        .await
+        .expect("deployment install");
+    let body = models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+        models::ProcessInstanceCreationInstructionById::new("demo".to_string()),
+    );
+    for _ in 0..8 {
+        let resp = node0
+            .create_process_instance_impl_placed(&body, crate::CreatePlacement::Local, "rest")
+            .await
+            .expect("create returns a response");
+        let R::Status200_TheProcessInstanceWasCreated(created) = resp else {
+            panic!("a local-placed create must succeed locally: {resp:?}");
+        };
+        let key: u64 = created.process_instance_key.0.parse().expect("numeric key");
+        let p = nanobpmn_engine_core::partition_of(key);
+        assert!(
+            p == 0 || p == 2,
+            "local placement must stay on node 0's partitions (0 or 2), got {p}"
+        );
+    }
+    // Non-vacuity: cluster placement does place creates on the peer.
+    let mut forwarded = false;
+    for _ in 0..8 {
+        let resp = node0
+            .create_process_instance_impl_placed(&body, crate::CreatePlacement::Cluster, "rest")
+            .await
+            .expect("create returns a response");
+        let R::Status200_TheProcessInstanceWasCreated(created) = resp else {
+            panic!("a cluster-placed create must succeed: {resp:?}");
+        };
+        let key: u64 = created.process_instance_key.0.parse().expect("numeric key");
+        let p = nanobpmn_engine_core::partition_of(key);
+        forwarded |= p == 1 || p == 3;
+    }
+    assert!(
+        forwarded,
+        "cluster placement must try to forward to the peer"
+    );
+}
+
+/// #2804 review: on a non-Raft multi-partition server the log reconcile
+/// never runs, so the bootstrap's no-op `Initialize` retry must itself
+/// re-distribute partition 0's identity — a partition that missed the
+/// original fan-out (an ambiguous 500) must not stay uninitialized.
+#[tokio::test]
+async fn identity_bootstrap_repair_redistributes_without_raft() {
+    let j0 = Journal::in_memory_partition(0);
+    let server = build_server_in_memory(
+        vec![j0, Journal::in_memory_partition(1)],
+        cluster::Topology::single(2),
+    );
+    assert!(!server.deploys_through_raft());
+    // Partition 0 alone commits (the original fan-out was lost).
+    server
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| {
+            j.apply_synced(Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+                    Default::default(),
+                ),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .expect("partition 0 initializes");
+    let unused = |p: u64| {
+        let handle = server.engine_handle_for(p).expect("hosted");
+        async move {
+            handle
+                .with(|j| Ok::<_, ()>(j.engine().state().identity.is_unused()))
+                .await
+                .expect("read")
+        }
+    };
+    assert!(!unused(0).await);
+    assert!(unused(1).await, "partition 1 missed the distribution");
+    // The no-op retry the bootstrap takes after an ambiguous refusal.
+    let retry = server
+        .apply_identity_command(nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+            Default::default(),
+        ))
+        .await
+        .expect("no-op retry");
+    assert_eq!(
+        identity_init::bootstrap_step(Ok(retry.len())),
+        identity_init::BootstrapStep::RepairThenDone
+    );
+    server
+        .repair_identity_distribution()
+        .await
+        .expect("repair establishes distribution");
+    assert!(!unused(1).await, "the repair reached partition 1");
+}
+
+/// #2804 adversarial review: the non-Raft repair must fail closed when a
+/// local partition refuses the redistributed identity (a fenced journal),
+/// rather than reporting success with that partition still uninitialized.
+#[tokio::test]
+async fn identity_bootstrap_repair_fails_closed_on_a_fenced_partition() {
+    let server = build_server_in_memory(
+        vec![
+            Journal::in_memory_partition(0),
+            Journal::in_memory_partition(1),
+        ],
+        cluster::Topology::single(2),
+    );
+    assert!(!server.deploys_through_raft());
+    server
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| {
+            j.apply_synced(Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+                    Default::default(),
+                ),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .expect("partition 0 initializes");
+    server
+        .engine_handle_for(1)
+        .expect("hosted")
+        .with(|j| {
+            j.abort_raft_entry();
+            Ok::<_, ()>(())
+        })
+        .await
+        .expect("fence partition 1");
+    let err = server
+        .repair_identity_distribution()
+        .await
+        .expect_err("a fenced partition must fail the repair");
+    assert!(err.contains("partition 1"), "{err}");
+}
+
+/// #2804 review: if partition 0's writer died, its identity state may be
+/// non-durable; the repair must not distribute it (nor report success).
+#[tokio::test]
+async fn identity_bootstrap_repair_refuses_non_durable_seed() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-2804-repair-durable-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology::single(2);
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    assert!(!server.deploys_through_raft());
+    let p0 = server.engine_handle_for(0).expect("hosted");
+    p0.with(|j| j.kill_writer()).await;
+    let _ = p0
+        .with(|j| {
+            j.apply_synced(Command::Identity {
+                command: nanobpmn_engine_core::identity::IdentityCommand::Initialize(
+                    Default::default(),
+                ),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await;
+    let err = server
+        .repair_identity_distribution()
+        .await
+        .expect_err("a non-durable seed must fail the repair");
+    assert!(err.contains("not durable"), "{err}");
+    let p1_unused = server
+        .engine_handle_for(1)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(j.engine().state().identity.is_unused()))
+        .await
+        .expect("read");
+    assert!(p1_unused, "non-durable identity must not reach partition 1");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// #3169 regression: identity state ACCUMULATED over many small commands
+/// must never outgrow one replicated frame, because its whole-state
+/// `Synced` seed is a single event `chunk_seed_events` cannot split. The
+/// issue's shape (groups with 8 KiB descriptions under
+/// `NANOBPMN_RAFT_MAX_RPC_BYTES=4194304`) is grown until admission refuses:
+/// every admitted state's sync fits the limit, and a removal is still
+/// admitted so the state can shrink again.
+#[test]
+fn accumulated_identity_state_is_bounded_to_one_replicated_frame() {
+    use nanobpmn_engine_core::identity::{IdentityCommand, IdentityState};
+    // The production derivation: a 4 MiB RPC cap with default batching
+    // (1 MiB fill, 16 entries per RPC) yields the command budget.
+    let command_limit =
+        crate::raft_net::replication_bounds_for_cap(4 * 1024 * 1024, 1024 * 1024, 16)
+            .command_limit_bytes;
+    let limit = identity_sync_limit_bytes(command_limit);
+    assert!(limit < 4 * 1024 * 1024);
+    let description = "d".repeat(8 * 1024);
+    let mut state = IdentityState::default();
+    let mut admitted = 0usize;
+    let refusal = loop {
+        let command = IdentityCommand::CreateGroup {
+            group_id: format!("group-{admitted}"),
+            name: format!("Group {admitted}"),
+            description: description.clone(),
+        };
+        // Every candidate is checked, so the test hits the exact
+        // production rejection point.
+        if let Err(message) = check_identity_sync_size(&state, &command, limit) {
+            break message;
+        }
+        state = state.project(&command, false).expect("accepted");
+        assert!(identity_sync_event_bytes(&state) <= limit);
+        admitted += 1;
+        assert!(admitted < 1_100, "the issue's oversized state was admitted");
+    };
+    assert!(
+        admitted > 100,
+        "the bound is not needlessly tight: {admitted}"
+    );
+    assert!(refusal.contains("too large"), "{refusal}");
+    // Every seed batch the admitted state yields fits the frame limit.
+    let seed: Vec<Event> = state
+        .sync_records()
+        .into_iter()
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        })
+        .collect();
+    for batch in chunk_seed_events(seed, SEED_BATCH_MAX_BYTES) {
+        assert!(serde_json::to_vec(&batch).map_or(usize::MAX, |v| v.len()) <= limit + 2);
+    }
+    // Shrinking is always admitted.
+    let delete = IdentityCommand::DeleteGroup {
+        group_id: "group-0".into(),
+    };
+    assert!(check_identity_sync_size(&state, &delete, limit).is_ok());
+}
+
+/// #3169: the identity sync bound never exceeds one seed batch, however
+/// large the configured replicated command limit.
+#[test]
+fn identity_sync_limit_is_capped_by_the_seed_batch() {
+    assert_eq!(
+        identity_sync_limit_bytes(u64::MAX),
+        MAX_REPLICATED_EVENT_BYTES
+    );
+    assert_eq!(identity_sync_limit_bytes(0), 0);
+}
+
+/// #3169 review: driven through `apply_identity_command_local` on a
+/// multi-partition server whose partition-0 identity state already STARTS
+/// above the sync bound (e.g. accumulated before the bound shipped) and
+/// STAYS above it after one removal: every growth is refused with 400,
+/// while every deletion is still applied, so an operator can always
+/// shrink the state back under the bound.
+#[tokio::test]
+async fn oversized_identity_state_still_admits_deletions_but_refuses_growth() {
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-3169-oversized-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology::single(2);
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    assert!(server.engine.partition_count() > 1);
+    let limit = identity_sync_limit_bytes(crate::raft::replicated_command_limit_bytes());
+    let p0 = server.engine_handle_for(0).expect("hosted");
+    // Seed partition 0 past the bound directly, bypassing admission.
+    let description = "d".repeat(64 * 1024);
+    let mut seeded = 0usize;
+    loop {
+        let size = p0
+            .with(|j| Ok::<_, ()>(identity_sync_event_bytes(&j.engine().state().identity)))
+            .await
+            .expect("read");
+        // Past the bound by at least two groups, so one deletion leaves
+        // the state still oversized.
+        if size > limit + 3 * description.len() {
+            break;
+        }
+        let command = IdentityCommand::CreateGroup {
+            group_id: format!("group-{seeded}"),
+            name: format!("Group {seeded}"),
+            description: description.clone(),
+        };
+        p0.with(move |j| {
+            j.apply_synced(Command::Identity {
+                command,
+                local_users_enabled: false,
+                stamp_revisions: false,
+            })
+            .map(|_| ())
+        })
+        .await
+        .expect("seed");
+        seeded += 1;
+        assert!(seeded < 10_000, "seeding never exceeded the bound");
+    }
+    let size = || async {
+        p0.with(|j| Ok::<_, ()>(identity_sync_event_bytes(&j.engine().state().identity)))
+            .await
+            .expect("read")
+    };
+    let grow = |i: usize| IdentityCommand::CreateGroup {
+        group_id: format!("extra-{i}"),
+        name: "Extra".into(),
+        description: String::new(),
+    };
+    for round in 0..2 {
+        let before = size().await;
+        assert!(before > limit, "starts and stays oversized");
+        let err = server
+            .apply_identity_command_local(grow(round))
+            .await
+            .expect_err("growth of an oversized state is refused");
+        assert_eq!(err.0, 400, "{err:?}");
+        assert!(err.1.contains("too large"), "{err:?}");
+        assert_eq!(size().await, before, "a refused growth changes nothing");
+        server
+            .apply_identity_command_local(IdentityCommand::DeleteGroup {
+                group_id: format!("group-{round}"),
+            })
+            .await
+            .expect("a deletion is applied even while oversized");
+        let after = size().await;
+        assert!(after < before, "the deletion shrank the state");
+    }
+    assert!(size().await > limit, "still oversized after the deletions");
+    let _ = std::fs::remove_dir_all(&dir);
 }

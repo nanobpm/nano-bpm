@@ -53,7 +53,7 @@ next    = "a-secret-this-node-also-accepts"
 - The node rereads the file every poll period (2 s by default), so it needs no restart. A change applies to new `/cluster` connections. Links that are already established stay up.
 - If a reread finds the file unreadable or malformed, the node **keeps the last good set** and logs an error. The error names the path, never the contents. At startup, a missing or malformed file stops the node.
 - If both the file and `NANOBPMN_CLUSTER_SECRET` are set, the file wins and a startup warning names the variable (never its value).
-- Format: a strict TOML subset. Only the keys `current` (required, non-empty) and `next` (optional, non-empty) are allowed, each at most once. Values are double-quoted strings of visible ASCII (no spaces, control characters or non-ASCII; no `"` or `\`), so they fit in the cluster-secret HTTP header. Blank lines and whole-line `#` comments are allowed; a trailing comment after a value is not.
+- Format: a TOML document, parsed by a real TOML parser. Only the top-level keys `current` (required, non-empty) and `next` (optional, non-empty) are allowed; any other key or table is refused, and a duplicated key is refused. Values may use any TOML string form (basic, literal or multi-line, with escapes), but the decoded value must be visible ASCII only (`0x21`–`0x7E`: no spaces, control characters or non-ASCII), so it fits in the cluster-secret HTTP header. Comments (whole-line or trailing) and blank lines are allowed.
 
 Protect the file like a private key: `chmod 600`, owned by the service user.
 
@@ -158,6 +158,17 @@ nanobpm-gateway-rest-server cluster-tls issue --ca ./cluster-ca --node node-0 \
 ```
 
 `init` writes `ca.pem` and `ca-key.pem` (mode 0600) and refuses to overwrite. `issue` writes `<node>.pem` and `<node>-key.pem` (the key mode 0600), with both `serverAuth` and `clientAuth` usages and the given DNS names or IP addresses, then prints the three `NANOBPMN_CLUSTER_TLS_*` lines for the node. Re-run `issue` before a node certificate expires and restart the node.
+
+#### Worker client certificates: `cluster-tls issue-client`
+
+The same CA can issue client certificates for workers and API clients of the public listener, verified by `[server.tls] client-ca` (`NANOBPMN_TLS_CLIENT_CA`, #2627):
+
+```sh
+nanobpm-gateway-rest-server cluster-tls issue-client --ca ./cluster-ca --name worker-1 \
+  --days 90 --out ./worker-1
+```
+
+`issue-client` writes `<name>.pem` and `<name>-key.pem` (the key mode 0600, never overwritten) with the `clientAuth` usage only, so a worker certificate cannot pose as a server or a cluster node's listener. `--san` is optional; `--alg` and `--days` work as for `issue`. It prints the worker's certificate and key paths and the `[server.tls] client-ca` line pointing at the CA's `ca.pem`. Use a separate CA for workers if node certificates and worker certificates should not trust each other: a `client-ca` admits every certificate the CA signed, node certificates included, and `cluster.mtls` likewise admits any `clientAuth` certificate from its CA.
 
 #### Setup
 

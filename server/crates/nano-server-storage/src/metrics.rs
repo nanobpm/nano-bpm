@@ -43,7 +43,7 @@ struct Metrics {
     /// barrier that contends with the Raft-log fsync path and stalls appends.
     raft_snapshot_fsync_seconds: Histogram,
     /// Wall time the engine actor spends capturing a periodic streaming
-    /// snapshot (validate + clone + decompose + seal), during which every
+    /// snapshot (validate + clone + seal; decomposition runs off the actor), during which every
     /// create/complete queued behind it waits (#2840). O(live state).
     snapshot_capture_seconds: Histogram,
     /// Serialized bytes of the most recently built snapshot (resident-SM size
@@ -61,6 +61,9 @@ struct Metrics {
     /// Time a caller spends awaiting its commit's durability (queueing behind
     /// other commits + the fsync itself). The closed-loop latency clients feel.
     commit_wait_seconds: Histogram,
+    /// Job-command durability waits that hit their bound (#3270): each one is
+    /// a reply answered `503` because the writer did not confirm in time.
+    job_ack_timeouts_total: IntCounter,
     /// Group-commits performed (i.e. number of fsyncs).
     commits_total: IntCounter,
     /// Individual durable writes acknowledged (sum of all batch sizes).
@@ -94,6 +97,12 @@ struct Metrics {
     /// with the retention pruner / WAL checkpoint; sustained growth is the signal
     /// to widen `busy_timeout` or the exporter-queue budget.
     read_model_export_retries_total: IntCounter,
+    /// Job activations whose lock timed out before the worker settled them
+    /// (`JobLockExpired`), making the job activatable again (#2847). A late
+    /// complete from the first worker after a re-activation was settled by
+    /// another worker answers 404 "No job with key": this counter is how an
+    /// operator ties those 404s to activation timeouts.
+    job_lock_expirations_total: IntCounter,
     /// How long a committed resource-deletion fence release (#2486) stayed
     /// owed to a target partition after partition 0 had durably committed it
     /// (i.e. after quorum returned), until it was delivered and acknowledged.
@@ -500,7 +509,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     let snapshot_capture_seconds = Histogram::with_opts(
         HistogramOpts::new(
             "nanobpm_snapshot_capture_seconds",
-            "Wall time the engine actor is blocked capturing a periodic streaming snapshot (validate + clone + decompose + seal); commands queue behind it.",
+            "Wall time the engine actor is blocked capturing a periodic streaming snapshot (validate + clone + seal; decomposition runs off the actor); commands queue behind it.",
         )
         .buckets(snapshot_buckets.clone()),
     )
@@ -543,6 +552,12 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .buckets(latency_buckets),
     )
     .expect("valid histogram opts");
+
+    let job_ack_timeouts_total = IntCounter::new(
+        "nanobpm_job_ack_timeouts_total",
+        "Job-command durability waits that timed out and were answered 503 (#3270).",
+    )
+    .expect("valid counter opts");
 
     let commits_total = IntCounter::new(
         "nanobpm_journal_commits_total",
@@ -619,6 +634,14 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
          owed to a target partition; 0 when the release outbox is drained (#2486).",
     )
     .expect("valid gauge");
+
+    let job_lock_expirations_total = IntCounter::new(
+        "nanobpm_job_lock_expirations_total",
+        "Job activations whose lock timed out before the worker completed or \
+         failed them, returning the job to activatable (it may be re-activated; \
+         a late complete for an already-settled job then answers 404).",
+    )
+    .expect("valid counter");
 
     let read_model_export_retries_total = IntCounter::new(
         "nanobpm_read_model_export_retries_total",
@@ -1189,6 +1212,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(raft_snapshot_file_bytes.clone())))
         .and(registry.register(Box::new(raft_divergence_total.clone())))
         .and(registry.register(Box::new(commit_wait_seconds.clone())))
+        .and(registry.register(Box::new(job_ack_timeouts_total.clone())))
         .and(registry.register(Box::new(commits_total.clone())))
         .and(registry.register(Box::new(writes_total.clone())))
         .and(registry.register(Box::new(bytes_total.clone())))
@@ -1199,6 +1223,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(stream_frames_total.clone())))
         .and(registry.register(Box::new(stream_credit_stalls_total.clone())))
         .and(registry.register(Box::new(read_model_export_retries_total.clone())))
+        .and(registry.register(Box::new(job_lock_expirations_total.clone())))
         .and(registry.register(Box::new(resource_deletion_release_delay_seconds.clone())))
         .and(registry.register(Box::new(
             resource_deletion_release_oldest_owed_seconds.clone(),
@@ -1288,6 +1313,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         raft_snapshot_file_bytes,
         raft_divergence_total,
         commit_wait_seconds,
+        job_ack_timeouts_total,
         commits_total,
         writes_total,
         bytes_total,
@@ -1298,6 +1324,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         stream_frames_total,
         stream_credit_stalls_total,
         read_model_export_retries_total,
+        job_lock_expirations_total,
         resource_deletion_release_delay_seconds,
         resource_deletion_release_oldest_owed_seconds,
         read_model_export_drops_total,
@@ -1418,6 +1445,16 @@ pub fn set_resource_deletion_release_oldest_owed(age: Duration) {
 /// Records how long a caller waited for its commit to become durable.
 pub fn record_commit_wait(wait: Duration) {
     METRICS.commit_wait_seconds.observe(wait.as_secs_f64());
+}
+
+/// Counts one job-command durability wait that hit its bound (#3270).
+pub fn record_job_ack_timeout() {
+    METRICS.job_ack_timeouts_total.inc();
+}
+
+/// Job-command durability waits that timed out since boot (#3270).
+pub fn job_ack_timeouts() -> u64 {
+    METRICS.job_ack_timeouts_total.get()
 }
 
 /// Records the wall time of one Raft-log `sync_all()` barrier. The recovery
@@ -2097,6 +2134,27 @@ pub fn record_read_model_export_retry() {
     METRICS.read_model_export_retries_total.inc();
 }
 
+/// Counts the [`Event::JobLockExpired`](nanobpmn_engine_core::Event::JobLockExpired)
+/// records in one applied batch into `nanobpm_job_lock_expirations_total`
+/// (#2847). The single call site is the journal, for both the durable
+/// (journaled) and the leader-local (soft) expiry sweep.
+/// Returns how many it counted.
+pub fn record_job_lock_expirations(events: &[nanobpmn_engine_core::Event]) -> u64 {
+    let n = events
+        .iter()
+        .filter(|e| matches!(e, nanobpmn_engine_core::Event::JobLockExpired { .. }))
+        .count() as u64;
+    if n > 0 {
+        METRICS.job_lock_expirations_total.inc_by(n);
+    }
+    n
+}
+
+/// Current value of `nanobpm_job_lock_expirations_total` (#2847).
+pub fn job_lock_expirations_total() -> u64 {
+    METRICS.job_lock_expirations_total.get()
+}
+
 /// Records one read-model export batch permanently dropped by the remote
 /// transport after a 4xx client error (e.g. `413 Payload Too Large`) that
 /// retrying could never fix. Dropping avoids head-of-line-blocking the export
@@ -2233,6 +2291,12 @@ pub fn record_stream_frame_processing(elapsed: Duration) {
     METRICS
         .stream_frame_processing_seconds
         .observe(elapsed.as_secs_f64());
+}
+
+/// Cumulative number of stream frames whose processing time was recorded
+/// (#3115: lets tests assert every return path of the frame handler records).
+pub fn stream_frame_processing_count() -> u64 {
+    METRICS.stream_frame_processing_seconds.get_sample_count()
 }
 
 /// Records a process instance create (by protocol: "rest" or "stream").

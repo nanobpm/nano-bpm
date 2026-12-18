@@ -1,0 +1,39 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Maven Central mirror fallback (#3109). Maven Central 429-rate-limits CI
+  runners, so resolve from Google's official Central mirror first. This is
+  deliberately a repository listed in an active profile, not a <mirror>: a
+  mirrorOf=central would replace Central entirely, whereas profile
+  repositories are searched before the super-POM `central`, which stays as
+  the fallback for anything the mirror lacks. Picked up by every `mvn` run in
+  this directory through .mvn/maven.config as global settings, so it merges
+  with (never replaces) ~/.m2/settings.xml and its release credentials.
+-->
+<settings xmlns="http://maven.apache.org/SETTINGS/1.2.0"
+          xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+          xsi:schemaLocation="http://maven.apache.org/SETTINGS/1.2.0 https://maven.apache.org/xsd/settings-1.2.0.xsd">
+  <profiles>
+    <profile>
+      <id>google-central-mirror</id>
+      <repositories>
+        <repository>
+          <id>google-maven-central</id>
+          <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+          <releases><enabled>true</enabled></releases>
+          <snapshots><enabled>false</enabled></snapshots>
+        </repository>
+      </repositories>
+      <pluginRepositories>
+        <pluginRepository>
+          <id>google-maven-central</id>
+          <url>https://maven-central.storage-download.googleapis.com/maven2/</url>
+          <releases><enabled>true</enabled></releases>
+          <snapshots><enabled>false</enabled></snapshots>
+        </pluginRepository>
+      </pluginRepositories>
+    </profile>
+  </profiles>
+  <activeProfiles>
+    <activeProfile>google-central-mirror</activeProfile>
+  </activeProfiles>
+</settings>

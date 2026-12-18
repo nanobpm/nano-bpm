@@ -116,8 +116,13 @@ impl Engine {
         snapshot.state.rebuild_buffered_message_id_index();
         // And the deferred-start expiry index (#2204).
         snapshot.state.rebuild_message_expiry_indexes();
+        // And the armed-timer due index (#3215).
+        snapshot.state.rebuild_armed_timer_index();
+        // And the element-instance resource index (#3349).
+        snapshot.state.rebuild_element_resource_index();
         Self {
             state: snapshot.state,
+            spill_index: Default::default(),
             partition_id: snapshot.partition_id,
             next_local: snapshot.next_local,
             num_partitions: snapshot.num_partitions.max(1),
@@ -126,6 +131,7 @@ impl Engine {
             start_dispatch_rr: snapshot.start_dispatch_rr,
             legacy_lenient_completion: false,
             terminal_deadline_stamps: std::collections::BTreeMap::new(),
+            stranded_watch: Default::default(),
             operation_reference: None,
             #[cfg(test)]
             user_task_scan_count: std::cell::Cell::new(0),
@@ -146,6 +152,8 @@ impl Engine {
             boundary_payloads: std::collections::BTreeMap::new(),
             gateway_trigger_payloads: std::collections::BTreeMap::new(),
             pending_timer_fires: std::collections::VecDeque::new(),
+            pending_signal_delivery: None,
+            conditional_index: None,
             timer_holds: std::collections::BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
@@ -154,6 +162,7 @@ impl Engine {
             remote_buffered_delivery: true,
             remote_backlog_scan_pending: false,
             defer_gate_follow_ons: false,
+            inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
             activations_this_run: BTreeMap::new(),
@@ -163,13 +172,16 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             adhoc_tool_boundaries: true,
+            adhoc_script_tools: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: std::collections::BTreeMap::new(),
             sweep_from: 0,
+            drain_watch: Default::default(),
             raft_applied: snapshot.raft_applied,
         }
     }
@@ -262,6 +274,7 @@ impl Engine {
     /// tail). Clears the spilled flag: after recovery the payload is resident.
     /// A no-op if the instance is not present (already terminal/evicted).
     pub fn install_variables(&mut self, key: Key, variables: BTreeMap<String, Value>) {
+        self.spill_index.touch(key);
         if let Some(instance) = self.state.instances.get_mut(&key) {
             instance.variables = Arc::new(variables);
             instance.variables_spilled = false;
@@ -303,7 +316,12 @@ impl Engine {
                 continue;
             }
             event.advance_allocator(self.partition_id, &mut self.next_local);
+            self.stranded_before_apply(&event);
             state::apply(&mut self.state, &event);
+            self.drain_watch.forget_counts();
+            self.spill_index
+                .note_event(&event, self.state.instances.len());
+            self.stranded_after_apply(&event);
         }
     }
 
@@ -595,7 +613,13 @@ impl Engine {
                 self.forgotten_vars.insert(*key);
             }
         }
+        for key in &closed {
+            self.forget_stranded(*key);
+        }
         self.state.purge_instance_tree(&closed);
+        for key in &closed {
+            self.spill_index.forget(*key);
+        }
         closed
     }
 
@@ -673,6 +697,7 @@ impl Engine {
     /// them in place means a rehydrate need only restore the root before the host
     /// recomputes the merged view via [`Engine::element_variables`].
     pub fn spill_variables(&mut self, key: Key) -> Option<Arc<BTreeMap<String, Value>>> {
+        self.spill_index.touch(key);
         let instance = self.state.instances.get_mut(&key)?;
         if instance.variables_spilled || instance.variables.is_empty() {
             return None;
@@ -684,9 +709,27 @@ impl Engine {
     /// Restores previously [spilled](Engine::spill_variables) variables into hot
     /// state. A no-op if the instance is gone. Idempotent with respect to the
     /// spilled flag (clears it regardless).
+    ///
+    /// #3397: any variable written into the placeholder while the instance was
+    /// spilled (a call-activity output mapping, a correlated message's
+    /// variables, `SetVariables`) is **newer** than the spilled payload, so it
+    /// is merged over the restored set rather than discarded — the newest value
+    /// wins. A clean placeholder (the common case) keeps the restored `Arc`
+    /// unchanged.
     pub fn rehydrate_variables(&mut self, key: Key, variables: Arc<BTreeMap<String, Value>>) {
+        self.spill_index.touch(key);
         if let Some(instance) = self.state.instances.get_mut(&key) {
-            instance.variables = variables;
+            let written_while_spilled = std::mem::take(&mut instance.variables);
+            instance.variables = if !instance.variables_spilled || written_while_spilled.is_empty()
+            {
+                variables
+            } else {
+                let mut merged = Arc::unwrap_or_clone(variables);
+                for (name, value) in written_while_spilled.iter() {
+                    merged.insert(name.clone(), value.clone());
+                }
+                Arc::new(merged)
+            };
             instance.variables_spilled = false;
         }
     }
@@ -761,6 +804,171 @@ impl Engine {
             .iter()
             .filter(|(key, i)| self.is_spillable(key, i, &guarded))
             .count()
+    }
+
+    /// [`resident_spillable_count`](Engine::resident_spillable_count) served
+    /// from the maintained candidate index (#3214): costs O(instances mutated
+    /// since the last call), not O(resident instances). The per-command spill
+    /// backstop calls this; the `&self` scan remains the reference definition.
+    pub fn spill_candidate_count(&mut self) -> usize {
+        self.refresh_spill_index();
+        self.spill_index.candidates.len()
+    }
+
+    /// [`spillable_instances_from`](Engine::spillable_instances_from) served
+    /// from the maintained candidate index (#3214): walks only candidates, so
+    /// an oldest-first shed no longer steps over the already-spilled prefix.
+    pub fn spill_candidates_from(&mut self, from: Key, limit: usize) -> Vec<Key> {
+        self.refresh_spill_index();
+        self.spill_index
+            .candidates
+            .range(from..)
+            .take(limit)
+            .copied()
+            .collect()
+    }
+
+    /// Test/bench probe (#3214): instances the spill index has evaluated so
+    /// far (incremental re-checks plus full-rebuild visits), so a scaling test
+    /// can assert the backstop's per-command cost does not grow with the
+    /// resident backlog.
+    #[doc(hidden)]
+    pub fn spill_index_visits(&self) -> u64 {
+        self.spill_index.visits
+    }
+
+    /// Test probe (#3214): mutations pending in the spill index (dirty
+    /// instances plus unattributed new tokens, plus instances with recorded
+    /// tokens), so a test can assert the index stays bounded by resident
+    /// state while no host refreshes it.
+    #[doc(hidden)]
+    pub fn spill_index_pending(&self) -> usize {
+        self.spill_index.dirty.len()
+            + self.spill_index.new_tokens.len()
+            + self.spill_index.tokens.len()
+            + self.spill_index.candidates.len()
+    }
+
+    /// #3214 drift guard for the engine's own tests: rebuilds the index from
+    /// scratch before an event is applied (tests may poke `state` directly
+    /// between commands) and returns `true` when the caller must refresh it
+    /// incrementally after the event — which, in debug builds, verifies the
+    /// event's effect on spillability was attributed. Bounded to small engines
+    /// so the backlog-scaling tests stay fast; always `false` outside tests.
+    pub(super) fn spill_index_test_baseline(&mut self) -> bool {
+        const VERIFY_MAX_INSTANCES: usize = 32;
+        if !cfg!(test) || self.state.instances.len() > VERIFY_MAX_INSTANCES {
+            return false;
+        }
+        self.spill_index.invalidate();
+        self.refresh_spill_index();
+        true
+    }
+
+    /// Brings the spill index up to date: a full rebuild when stale, otherwise
+    /// a re-evaluation of just the instances touched since the last refresh,
+    /// each against its own async tokens (O(changed), never O(retained
+    /// timers + subscriptions)).
+    pub(super) fn refresh_spill_index(&mut self) {
+        let mut index = std::mem::take(&mut self.spill_index);
+        if index.stale {
+            let guarded = self.instances_with_async_token();
+            index.candidates.clear();
+            index.tokens.clear();
+            for timer in self.state.timers.values() {
+                index
+                    .tokens
+                    .entry(timer.instance_key)
+                    .or_default()
+                    .insert(timer.key);
+            }
+            for sub in self.state.message_subscriptions.values() {
+                index
+                    .tokens
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .insert(sub.key);
+            }
+            for sub in self.state.signal_subscriptions.values() {
+                index
+                    .tokens
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .insert(sub.key);
+            }
+            for sub in self.state.conditional_subscriptions.values() {
+                index
+                    .tokens
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .insert(sub.key);
+            }
+            for (key, instance) in &self.state.instances {
+                index.visits = index.visits.saturating_add(1);
+                if self.is_spillable(key, instance, &guarded) {
+                    index.candidates.insert(*key);
+                }
+            }
+            index.stale = false;
+            index.dirty.clear();
+            index.new_tokens.clear();
+        } else {
+            for token in std::mem::take(&mut index.new_tokens) {
+                index.visits = index.visits.saturating_add(1);
+                if let Some((owner, _)) = self.async_token_status(token) {
+                    index.tokens.entry(owner).or_default().insert(token);
+                    index.dirty.insert(owner);
+                }
+            }
+            let empty = std::collections::BTreeSet::new();
+            for key in std::mem::take(&mut index.dirty) {
+                index.visits = index.visits.saturating_add(1);
+                let Some(instance) = self.state.instances.get(&key) else {
+                    index.candidates.remove(&key);
+                    index.tokens.remove(&key);
+                    continue;
+                };
+                let mut guarded_here = false;
+                if let Some(tokens) = index.tokens.get_mut(&key) {
+                    index.visits = index
+                        .visits
+                        .saturating_add(u64::try_from(tokens.len()).unwrap_or(u64::MAX));
+                    tokens.retain(|token| match self.async_token_status(*token) {
+                        Some((owner, guarding)) if owner == key => {
+                            guarded_here |= guarding;
+                            true
+                        }
+                        _ => false,
+                    });
+                    if tokens.is_empty() {
+                        index.tokens.remove(&key);
+                    }
+                }
+                if !guarded_here && self.is_spillable(&key, instance, &empty) {
+                    index.candidates.insert(key);
+                } else {
+                    index.candidates.remove(&key);
+                }
+            }
+        }
+        // Drift guard: every debug-build test re-derives the set from the
+        // reference scan, so an unattributed mutation cannot go unnoticed.
+        #[cfg(debug_assertions)]
+        {
+            let guarded = self.instances_with_async_token();
+            let expected: BTreeSet<Key> = self
+                .state
+                .instances
+                .iter()
+                .filter(|(key, i)| self.is_spillable(key, i, &guarded))
+                .map(|(key, _)| *key)
+                .collect();
+            debug_assert_eq!(
+                index.candidates, expected,
+                "spill index drifted from the reference spillable scan (#3214)"
+            );
+        }
+        self.spill_index = index;
     }
 
     /// Total resident instances, regardless of spillability. O(1). Spill
@@ -849,6 +1057,27 @@ impl Engine {
                 .jobs_by_instance
                 .get(key)
                 .is_some_and(|jobs| !jobs.is_empty())
+    }
+
+    /// `(owner instance, guards it)` for an async token key: whether the timer
+    /// or subscription is in a state that can resume the flow without job
+    /// activation (the per-token half of
+    /// [`instances_with_async_token`](Engine::instances_with_async_token)).
+    pub(crate) fn async_token_status(&self, token: Key) -> Option<(Key, bool)> {
+        use state::MessageSubscriptionState as S;
+        if let Some(t) = self.state.timers.get(&token) {
+            return Some((t.instance_key, t.state == state::TimerState::Created));
+        }
+        if let Some(s) = self.state.message_subscriptions.get(&token) {
+            return Some((s.instance_key, matches!(s.state, S::Open | S::Opening)));
+        }
+        if let Some(s) = self.state.conditional_subscriptions.get(&token) {
+            return Some((s.instance_key, s.state == S::Open));
+        }
+        if let Some(s) = self.state.signal_subscriptions.get(&token) {
+            return Some((s.instance_key, matches!(s.state, S::Open | S::Opening)));
+        }
+        None
     }
 
     /// The set of instance keys holding a token that can resume the flow without
@@ -1101,6 +1330,7 @@ impl Engine {
     }
 
     fn lift_instance(&mut self, key: Key) -> Option<state::InstanceSnapshot> {
+        self.spill_index.forget(key);
         let mut jobs = Vec::new();
         if let Some(job_keys) = self.state.jobs_by_instance.remove(&key) {
             for job_key in job_keys {
@@ -1112,13 +1342,39 @@ impl Engine {
         }
 
         let timers = drain_owned(&mut self.state.timers, key);
+        for timer in &timers {
+            self.state.deindex_timer(timer);
+        }
         let message_subscriptions = drain_owned(&mut self.state.message_subscriptions, key);
         let signal_subscriptions = drain_owned(&mut self.state.signal_subscriptions, key);
         let conditional_subscriptions = drain_owned(&mut self.state.conditional_subscriptions, key);
         let user_tasks = drain_owned(&mut self.state.user_tasks, key);
         let incidents = drain_owned(&mut self.state.incidents, key);
+        self.state
+            .forget_element_resources(crate::state::element_index::RemovedResources {
+                jobs: &jobs,
+                timers: &timers,
+                message_subscriptions: &message_subscriptions,
+                signal_subscriptions: &signal_subscriptions,
+                conditional_subscriptions: &conditional_subscriptions,
+            });
 
+        if self.state.instances.contains_key(&key) {
+            self.forget_stranded(key);
+        }
         let instance = self.state.remove_instance(key)?;
+        // #3237: the lifted tokens leave state without an event, so drop any
+        // still-unattributed ones and keep pending work bounded by residency.
+        for token in timers
+            .iter()
+            .map(|t| t.key)
+            .chain(message_subscriptions.iter().map(|s| s.key))
+            .chain(signal_subscriptions.iter().map(|s| s.key))
+            .chain(conditional_subscriptions.iter().map(|s| s.key))
+        {
+            self.spill_index.forget_token(token);
+        }
+        self.spill_index.bound_pending(self.state.instances.len());
         Some(state::InstanceSnapshot {
             instance,
             jobs,
@@ -1136,7 +1392,30 @@ impl Engine {
     /// job indices, so command processing sees exactly the state that was lifted
     /// out. Idempotent-ish: re-inserting keys that already exist overwrites them.
     pub fn rehydrate_instance(&mut self, snapshot: state::InstanceSnapshot) {
+        self.spill_index.touch(snapshot.instance.key);
+        for timer in &snapshot.timers {
+            self.spill_index.touch_token(timer.key);
+        }
+        for sub in &snapshot.message_subscriptions {
+            self.spill_index.touch_token(sub.key);
+        }
+        for sub in &snapshot.signal_subscriptions {
+            self.spill_index.touch_token(sub.key);
+        }
+        for sub in &snapshot.conditional_subscriptions {
+            self.spill_index.touch_token(sub.key);
+        }
+        // Rehydration re-inserts conditional subscriptions with their ORIGINAL
+        // (old) keys, below a retained conditional index's watermark, where
+        // `absorb_fresh` would never see them (#3340 review r4955217494). Any
+        // path that adds subscriptions outside key-minting order must drop the
+        // index so the next evaluation rebuilds it from the full state.
+        self.conditional_index = None;
+        let key = snapshot.instance.key;
         state::restore_instance_snapshot(&mut self.state, snapshot);
+        // #3237: rehydration records tokens without an event; bound them.
+        self.spill_index.bound_pending(self.state.instances.len());
+        self.stranded_watch.touch(key, &self.state.instances);
     }
 
     /// Streaming/sidecar snapshot support (#1337): lifts **every** instance —
@@ -1166,12 +1445,19 @@ impl Engine {
         // removing key by key (#2840: per-key B-tree removal was ~half of the
         // actor-side capture at a 300k backlog).
         let instances = std::mem::take(&mut state.instances);
+        // The element-resource index (#3349) is serde-skipped: drop it in one
+        // operation instead of a B-tree deletion per lifted record, and rebuild
+        // it below from only what stays in the control half.
+        state.element_resources = Default::default();
         let keys: Vec<Key> = instances.keys().copied().collect();
         // Group every owned-entity map by owning instance in ONE pass each, so
         // decomposition is linear in (instances + entities) — a per-instance
         // `drain_owned` rescan would be quadratic with a backlog (#1476).
         let owners: BTreeSet<Key> = keys.iter().copied().collect();
         let mut timers_by = group_owned(&mut state.timers, &owners);
+        for timer in timers_by.values().flatten() {
+            state.armed_timers_by_due.remove(&(timer.due_at, timer.key));
+        }
         let mut msg_by = group_owned(&mut state.message_subscriptions, &owners);
         let mut sig_by = group_owned(&mut state.signal_subscriptions, &owners);
         let mut cond_by = group_owned(&mut state.conditional_subscriptions, &owners);
@@ -1217,6 +1503,7 @@ impl Engine {
                 incidents,
             });
         }
+        state.rebuild_element_resource_index();
         (state, out)
     }
 }
@@ -1300,7 +1587,34 @@ impl Engine {
 /// `FormatMismatch` and fall back to replay, which rejects the unknown
 /// `EnforcementPolicySet` record (fail closed). Before the policy the
 /// snapshot keeps the version the earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 8;
+///
+/// Version `9` is written once the state depends on identity revisions
+/// (`State::identity_revision_required`, #2803). A pre-#2803 build would
+/// silently drop `IdentityState::revision` / `entity_revisions` (unknown
+/// fields) and so lose the stale-sync and tombstone guards; this matters
+/// most after the stamped log entries were compacted away, when only the
+/// snapshot remains. Writing v9 makes such a build refuse the snapshot as
+/// `FormatMismatch` and fall back to replay, which fails closed. Before
+/// revisions the snapshot keeps the version the earlier latches pick.
+///
+/// Version `10` is written once the partition has applied or staged a process
+/// definition carrying an inline-FEEL script-task ad-hoc tool
+/// (`State::adhoc_script_tools_latched`, #2906). A pre-#2906 build cannot
+/// decode that tool kind; writing v10 makes it refuse the snapshot as a typed
+/// `FormatMismatch` (and fall back to replay, which rejects the definition,
+/// fail closed) rather than fail mid-decode. Before any script tool the
+/// snapshot keeps the version the earlier latches pick.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 10;
+
+/// The snapshot format version written once identity revisions were
+/// depended on but no script-task ad-hoc tool ever was (#2906): the newest
+/// format a pre-#2906 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION: u32 = 9;
+
+/// The snapshot format version written once the enforcement policy was
+/// applied or staged but identity revisions never were (#2803): the newest
+/// format a pre-#2803 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION: u32 = 8;
 
 /// The snapshot format version written once a fan-out continuation was
 /// recorded but the enforcement policy never was (#2827): the newest format
@@ -1318,7 +1632,11 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the enforcement
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a script-task
+/// ad-hoc tool was ever deployed or staged (#2906), else
+/// [`PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION`] once the state depends
+/// on identity revisions (#2803), else
+/// [`PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION`] once the enforcement
 /// policy was ever applied or staged (#2827), else
 /// [`PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION`] once a fan-out
 /// continuation was ever recorded (#2660), else
@@ -1333,9 +1651,15 @@ pub const fn snapshot_format_version(
     start_dispatch_ack_latched: bool,
     fanout_continuations_latched: bool,
     enforcement_policy_latched: bool,
+    identity_revision_latched: bool,
+    adhoc_script_tools_latched: bool,
 ) -> u32 {
-    if enforcement_policy_latched {
+    if adhoc_script_tools_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if identity_revision_latched {
+        PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+    } else if enforcement_policy_latched {
+        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
     } else if fanout_continuations_latched {
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     } else if start_dispatch_ack_latched {
@@ -1354,6 +1678,8 @@ impl State {
             self.start_dispatch_ack_latched,
             self.fanout_continuations_latched,
             self.enforcement_policy_required(),
+            self.identity_revision_required(),
+            self.adhoc_script_tools_latched,
         )
     }
 
@@ -1363,6 +1689,27 @@ impl State {
     /// since the policy only rolls forward.
     pub fn enforcement_policy_required(&self) -> bool {
         self.enforcement_policy_latched || !self.identity.enforcement.is_off()
+    }
+
+    /// Whether this state depends on identity revisions (#2803): the sticky
+    /// latch, or revisions present in the identity state (covers a state
+    /// restored from a snapshot written before the latch existed). A peer
+    /// without `identity-revision-v1` would drop them from a snapshot.
+    pub fn identity_revision_required(&self) -> bool {
+        self.identity_revision_latched
+            || self.identity.revision != 0
+            || !self.identity.entity_revisions.is_empty()
+    }
+
+    /// Whether this state depends on `receive-task-v1` (#2751): the sticky
+    /// latch, or a deployed definition holding a receive task (covers a state
+    /// restored from a snapshot written before the latch existed). One-way.
+    pub fn receive_task_required(&self) -> bool {
+        self.receive_task_latched
+            || self
+                .processes
+                .values()
+                .any(|p| p.definition.carries_receive_task())
     }
 }
 
@@ -1590,6 +1937,7 @@ mod decompose_scaling {
                 compensation_waits: BTreeMap::new(),
                 agent_instances: BTreeMap::new(),
                 agent_history: BTreeMap::new(),
+                migrations: Vec::new(),
             });
             state.timers.insert(
                 2_000_000 + i,

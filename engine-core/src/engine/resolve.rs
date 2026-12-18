@@ -725,7 +725,9 @@ impl Engine {
                         .get(&cur)
                         .is_some_and(|m| m.contains_key(&name))
                 };
-                if holds && !unchanged(cur, &name, &value) {
+                let equal = suppress
+                    && Self::value_in_scope(instance, pending, cur, &name) == Ok(Some(&value));
+                if super::equal_write::scope_captures(holds, equal, suppress) {
                     dest = Some(cur);
                     break;
                 }
@@ -791,7 +793,7 @@ impl Engine {
     /// trusted reference). While any job of the instance still holds
     /// provenance, every write is kept so that revocation stays a replayable
     /// effect — fail closed.
-    fn may_suppress_equal_writes(&self, instance_key: Key) -> bool {
+    pub(crate) fn may_suppress_equal_writes(&self, instance_key: Key) -> bool {
         self.state
             .jobs_by_instance
             .get(&instance_key)
@@ -1347,7 +1349,7 @@ impl Engine {
 
     /// Sets a nested path inside a [`Value`], coercing intermediate nodes to
     /// maps as needed.
-    fn set_io_path(node: &mut Value, parts: &[&str], value: Value) {
+    pub(crate) fn set_io_path(node: &mut Value, parts: &[&str], value: Value) {
         let Some((head, tail)) = parts.split_first() else {
             *node = value;
             return;
@@ -1388,14 +1390,28 @@ impl Engine {
     }
 }
 
-/// `true` when writing dotted path `b` replaces (part of) the value at `a`, or
-/// vice versa: equal paths, or one is a dotted ancestor of the other.
 /// The canonical segmentation of an io-mapping target path: the single
 /// interpretation shared by assignment and secret provenance (#1640).
 pub(crate) fn io_target_segments(target: &str) -> Vec<&str> {
     target.split('.').filter(|p| !p.is_empty()).collect()
 }
 
+/// The value a dotted io-mapping target path addresses inside `node` (the
+/// read counterpart of `Engine::set_io_path`); `None` when a segment is
+/// missing or crosses a non-map value.
+pub(crate) fn value_at_io_path<'v>(node: &'v Value, parts: &[&str]) -> Option<&'v Value> {
+    let mut current = node;
+    for part in parts {
+        match current {
+            Value::Map(map) => current = map.get(*part)?,
+            _ => return None,
+        }
+    }
+    Some(current)
+}
+
+/// `true` when writing dotted path `b` replaces (part of) the value at `a`, or
+/// vice versa: equal paths, or one is a dotted ancestor of the other.
 fn paths_overlap(a: &str, b: &str) -> bool {
     a.is_empty()
         || b.is_empty()
@@ -1645,6 +1661,52 @@ pub(crate) fn conditional_write_checks() -> u64 {
 #[cfg(test)]
 pub(crate) fn note_conditional_write_check() {
     CONDITIONAL_WRITE_CHECKS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONDITIONAL_CANDIDATE_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Zeroes the [`CONDITIONAL_CANDIDATE_VISITS`] probe before the measured command.
+#[cfg(test)]
+pub(crate) fn reset_conditional_candidate_visits() {
+    CONDITIONAL_CANDIDATE_VISITS.with(|c| c.set(0));
+}
+
+/// Reads the [`CONDITIONAL_CANDIDATE_VISITS`] probe.
+#[cfg(test)]
+pub(crate) fn conditional_candidate_visits() -> u64 {
+    CONDITIONAL_CANDIDATE_VISITS.with(std::cell::Cell::get)
+}
+
+/// Records one subscription considered by the conditional candidate filter.
+#[cfg(test)]
+pub(crate) fn note_conditional_candidate_visit() {
+    CONDITIONAL_CANDIDATE_VISITS.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(test)]
+thread_local! {
+    static CONDITIONAL_INDEX_BUILD_VISITS: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// Zeroes the [`CONDITIONAL_INDEX_BUILD_VISITS`] probe (#3102).
+#[cfg(test)]
+pub(crate) fn reset_conditional_index_build_visits() {
+    CONDITIONAL_INDEX_BUILD_VISITS.with(|c| c.set(0));
+}
+
+/// Reads the [`CONDITIONAL_INDEX_BUILD_VISITS`] probe (#3102).
+#[cfg(test)]
+pub(crate) fn conditional_index_build_visits() -> u64 {
+    CONDITIONAL_INDEX_BUILD_VISITS.with(std::cell::Cell::get)
+}
+
+/// Records one subscription scanned while (re)building the conditional index.
+#[cfg(test)]
+pub(crate) fn note_conditional_index_build_visit() {
+    CONDITIONAL_INDEX_BUILD_VISITS.with(|c| c.set(c.get() + 1));
 }
 
 /// A timer resolved at creation time (see [`Engine::resolve_timer`]).

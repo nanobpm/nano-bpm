@@ -229,6 +229,33 @@ pub struct ReplicatedCommand {
     /// when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub adhoc_tool_boundaries: bool,
+    /// Whether this entry runs the #2906 ad-hoc script-tool semantics
+    /// ([`Engine::set_adhoc_script_tools`](nanobpmn_engine_core::Engine::set_adhoc_script_tools)):
+    /// a deployment may carry an inline-FEEL script-task tool, and an ad-hoc
+    /// tool's job result lands in the tool's own scope, where the previous
+    /// release routed it to the container's flow scope. Decided once by the
+    /// proposing leader — `true` only while every member of the group and
+    /// cluster advertises
+    /// [`FEATURE_ADHOC_SCRIPT_TOOLS`](nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS`] so an older binary refuses it on
+    /// log reload. Additive: absent decodes as `false` and applies exactly as
+    /// the previous release did; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub adhoc_script_tools: bool,
+    /// Whether this entry is applied under the #2584 emitted-bytes bound on
+    /// fan-out chunks ([`fanout_byte_budget_for`]): a `BroadcastSignal`
+    /// chunk takes only as many recipients as their payload copies fit, so a
+    /// large payload broadcast to many catches spans several journal frames.
+    /// Decided once by the proposing leader — `true` only while every member
+    /// advertises
+    /// [`FEATURE_FANOUT_BYTE_BOUNDS`](nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_FANOUT_BYTE_BOUNDS`] so an older binary refuses it
+    /// on log reload. Additive: absent decodes as `false` and applies
+    /// unbounded in bytes, as the previous release did; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fanout_byte_bounds: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -298,6 +325,10 @@ struct ReplicatedCommandWireOut<'a> {
     start_admission_shed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     adhoc_tool_boundaries: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    adhoc_script_tools: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fanout_byte_bounds: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -335,6 +366,8 @@ impl Serialize for ReplicatedCommand {
             fanout_bounds: self.fanout_bounds,
             start_admission_shed: self.start_admission_shed,
             adhoc_tool_boundaries: self.adhoc_tool_boundaries,
+            adhoc_script_tools: self.adhoc_script_tools,
+            fanout_byte_bounds: self.fanout_byte_bounds,
             cluster_version: cluster_version_for(
                 self.start_dispatch_ack,
                 self.stored_value_bounds,
@@ -344,6 +377,10 @@ impl Serialize for ReplicatedCommand {
                 self.caller.is_some(),
                 self.command.carries_enforcement_policy(),
                 self.adhoc_tool_boundaries,
+                self.command.carries_identity_revision(),
+                self.adhoc_script_tools,
+                self.command.carries_receive_task(),
+                self.fanout_byte_bounds,
             ),
             entry_version: self.entry_version,
         }
@@ -500,7 +537,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -534,10 +571,62 @@ pub const CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY: u32 = 7;
 /// makes the old decoder fail closed on log reload (the outbound capability
 /// gate protects only replication). Same pattern as ADR 0071's policy cutover.
 pub const CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES: u32 = 8;
+/// The cluster version of an entry carrying identity revisions (#2803): a
+/// stamped `Command::Identity`, or an install whose records (or fragment)
+/// carry them (derived by `Command::carries_identity_revision`). A binary
+/// supporting at most [`CLUSTER_VERSION_FANOUT_BYTE_BOUNDS`] would drop
+/// the unknown revision fields when reloading a committed-but-unapplied
+/// entry and emit different events and digest inputs; the stamp makes it
+/// fail closed on log reload instead (the peer capability gate protects only
+/// replication).
+pub const CLUSTER_VERSION_IDENTITY_REVISION: u32 = 11;
+/// Serialized size of `,"cluster_version":11` (#2803): charged whenever an
+/// entry carries identity revisions, an upper bound whatever other latch is
+/// set.
+const IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
+/// The cluster version of an entry marked for the #2906 ad-hoc script-tool
+/// semantics (`adhoc_script_tools`). A binary supporting at most
+/// [`CLUSTER_VERSION_IDENTITY_REVISION`] ignores the unknown flag and would
+/// route an ad-hoc tool's job result to the container's flow scope where
+/// upgraded replicas land it in the tool's own scope (and cannot decode a
+/// script-task tool definition). Stamping it past that release makes the old
+/// decoder fail closed on log reload; the outbound capability gate protects
+/// replication.
+pub const CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS: u32 = 12;
+/// Serialized size of `,"adhoc_script_tools":true,"cluster_version":12`
+/// (#2906): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+const ADHOC_SCRIPT_TOOLS_FIELD_BYTES: u64 = 47;
 /// Serialized size of `,"adhoc_tool_boundaries":true,"cluster_version":8`
 /// (#632): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
 const ADHOC_TOOL_BOUNDARIES_FIELD_BYTES: u64 = 49;
+/// The cluster version of an entry carrying a process definition with an
+/// `ElementKind::ReceiveTask` (#2751, derived by
+/// `Command::carries_receive_task`): a deploy command or an install whose
+/// records hold one. A binary supporting at most
+/// [`CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`] cannot deserialize the variant,
+/// so it fails closed on log reload either way: those releases decode the
+/// command before checking the version and refuse with an unknown-variant
+/// decode error. From this release on the version is checked first, so a
+/// later stamp is refused with the operator-readable cluster-version error.
+/// Content-derived like the enforcement-policy cutover, so it cannot drift
+/// from what the entry carries.
+pub const CLUSTER_VERSION_RECEIVE_TASK: u32 = 9;
+/// Serialized size of `,"cluster_version":9` (#2751): charged whenever an
+/// entry carries a receive task, an upper bound whatever other latch is set.
+const RECEIVE_TASK_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
+/// The cluster version of an entry marked for the #2584 emitted-bytes bound
+/// on fan-out chunks (`fanout_byte_bounds`). A binary supporting at most
+/// [`CLUSTER_VERSION_RECEIVE_TASK`] ignores the unknown flag and
+/// would deliver a large-payload broadcast in one chunk where upgraded
+/// replicas split it, so its journal would diverge. Stamping it past that
+/// release makes the old decoder fail closed on log reload.
+pub const CLUSTER_VERSION_FANOUT_BYTE_BOUNDS: u32 = 10;
+/// Serialized size of `,"fanout_byte_bounds":true,"cluster_version":10`
+/// (#2584): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+const FANOUT_BYTE_BOUNDS_FIELD_BYTES: u64 = 47;
 /// Serialized size of `,"cluster_version":7` (#2827): charged whenever an
 /// entry carries the policy, an upper bound whatever other latch is set.
 const AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
@@ -565,8 +654,20 @@ pub fn cluster_version_for(
     caller_attributed: bool,
     enforcement_policy: bool,
     adhoc_tool_boundaries: bool,
+    identity_revision: bool,
+    adhoc_script_tools: bool,
+    receive_task: bool,
+    fanout_byte_bounds: bool,
 ) -> u32 {
-    if adhoc_tool_boundaries {
+    if adhoc_script_tools {
+        CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
+    } else if identity_revision {
+        CLUSTER_VERSION_IDENTITY_REVISION
+    } else if fanout_byte_bounds {
+        CLUSTER_VERSION_FANOUT_BYTE_BOUNDS
+    } else if receive_task {
+        CLUSTER_VERSION_RECEIVE_TASK
+    } else if adhoc_tool_boundaries {
         CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
     } else if enforcement_policy {
         CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
@@ -678,7 +779,31 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let identity_revision = if self.command.carries_identity_revision() {
+            IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES
+        } else {
+            0
+        };
+        let adhoc_script = if self.adhoc_script_tools {
+            ADHOC_SCRIPT_TOOLS_FIELD_BYTES
+        } else {
+            0
+        };
+        let receive_task = if self.command.carries_receive_task() {
+            RECEIVE_TASK_CLUSTER_VERSION_FIELD_BYTES
+        } else {
+            0
+        };
+        let byte_bounds = if self.fanout_byte_bounds {
+            FANOUT_BYTE_BOUNDS_FIELD_BYTES
+        } else {
+            0
+        };
         self.command.approx_bytes()
+            + adhoc_script
+            + identity_revision
+            + byte_bounds
+            + receive_task
             + adhoc_boundaries
             + caller
             + policy
@@ -798,6 +923,28 @@ impl ReplicatedCommand {
         self.adhoc_tool_boundaries = true;
     }
 
+    /// Marks this command for the #2906 ad-hoc script-tool semantics: called
+    /// by the propose batcher only once every member advertises
+    /// [`FEATURE_ADHOC_SCRIPT_TOOLS`](nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS).
+    fn enable_adhoc_script_tools(&mut self) {
+        self.adhoc_script_tools = true;
+    }
+
+    /// Marks this command for the #2584 emitted-bytes bound on fan-out
+    /// chunks: called by the propose batcher only once every member
+    /// advertises
+    /// [`FEATURE_FANOUT_BYTE_BOUNDS`](nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS).
+    fn enable_fanout_byte_bounds(&mut self) {
+        self.fanout_byte_bounds = true;
+    }
+
+    /// The engine fan-out emitted-bytes budget this entry is applied under
+    /// (#2584): the single mapping from the wire mark, used by every apply
+    /// path.
+    pub fn fanout_byte_budget(&self) -> u64 {
+        fanout_byte_budget_for(self.fanout_byte_bounds)
+    }
+
     /// The engine fan-out cap this entry is applied under (#2578): the single
     /// mapping from the wire mark, used by every apply path.
     pub fn fanout_cap(&self) -> usize {
@@ -827,12 +974,15 @@ impl ReplicatedCommand {
 /// `operation_reference` out of the command body (see the type docs).
 #[derive(Deserialize)]
 struct ReplicatedCommandWire {
-    /// A per-instance-budget entry's command (#2370).
+    /// A per-instance-budget entry's command (#2370). Held raw and decoded
+    /// only after the cluster-version check (#2751), so an entry from a newer
+    /// cluster carrying a command variant this build does not know is refused
+    /// with the cluster-version error, not an unknown-variant decode error.
     #[serde(default)]
-    command: Option<LegacyCommand>,
+    command: Option<serde_json::Value>,
     /// A call-tree-budget entry's command (#2370, [`CALL_TREE_COMMAND_KEY`]).
     #[serde(default)]
-    call_tree_command: Option<LegacyCommand>,
+    call_tree_command: Option<serde_json::Value>,
     now: u64,
     #[serde(default)]
     operation_reference: Option<i64>,
@@ -858,6 +1008,10 @@ struct ReplicatedCommandWire {
     start_admission_shed: bool,
     #[serde(default)]
     adhoc_tool_boundaries: bool,
+    #[serde(default)]
+    adhoc_script_tools: bool,
+    #[serde(default)]
+    fanout_byte_bounds: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -902,7 +1056,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
     /// version disagrees with its command (#2284).
     fn try_from(wire: ReplicatedCommandWire) -> Result<Self, String> {
         // #2370: the command's key IS the budget stamp; exactly one is legal.
-        let (legacy_command, budget_semantics) = match (wire.command, wire.call_tree_command) {
+        let (raw_command, budget_semantics) = match (wire.command, wire.call_tree_command) {
             (Some(c), None) => (c, BUDGET_SEMANTICS_PER_INSTANCE),
             (None, Some(c)) => (c, BUDGET_SEMANTICS_CALL_TREE),
             (None, None) => {
@@ -922,6 +1076,8 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
         if wire.cluster_version > SUPPORTED_CLUSTER_VERSION {
             return Err(cluster_version_error(wire.cluster_version));
         }
+        let legacy_command: LegacyCommand =
+            serde_json::from_value(raw_command).map_err(|e| e.to_string())?;
         // #2608: the v2 bounds extend v1; a v2 mark without v1 is a shape
         // no leader writes, so refuse it rather than guess its semantics.
         if wire.stored_value_bounds_v2 && !wire.stored_value_bounds {
@@ -938,6 +1094,10 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.caller.is_some(),
             legacy_command.command.carries_enforcement_policy(),
             wire.adhoc_tool_boundaries,
+            legacy_command.command.carries_identity_revision(),
+            wire.adhoc_script_tools,
+            legacy_command.command.carries_receive_task(),
+            wire.fanout_byte_bounds,
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -972,6 +1132,8 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             fanout_bounds: wire.fanout_bounds,
             start_admission_shed: wire.start_admission_shed,
             adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
+            adhoc_script_tools: wire.adhoc_script_tools,
+            fanout_byte_bounds: wire.fanout_byte_bounds,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -997,6 +1159,8 @@ impl ReplicatedCommand {
             fanout_bounds: false,
             start_admission_shed: false,
             adhoc_tool_boundaries: false,
+            adhoc_script_tools: false,
+            fanout_byte_bounds: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
@@ -1010,6 +1174,17 @@ pub fn fanout_cap_for(fanout_bounds: bool) -> usize {
         nanobpmn_engine_core::MAX_FANOUT_PER_COMMAND
     } else {
         usize::MAX
+    }
+}
+
+/// The engine fan-out emitted-bytes budget a replicated entry's
+/// `fanout_byte_bounds` mark selects (#2584): the budget when marked, else
+/// unbounded, exactly as the previous release ran it.
+pub fn fanout_byte_budget_for(fanout_byte_bounds: bool) -> u64 {
+    if fanout_byte_bounds {
+        nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND
+    } else {
+        nanobpmn_engine_core::LEGACY_FANOUT_BYTE_BUDGET
     }
 }
 
@@ -3220,7 +3395,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
                 write_path
                     .parent()
                     .unwrap_or_else(|| std::path::Path::new(".")),
-                capture.control.state.snapshot_format_version(),
+                capture.state().snapshot_format_version(),
             )?;
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
                 &write_path,
@@ -3517,6 +3692,8 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 fanout_bounds,
                                 start_admission_shed,
                                 adhoc_tool_boundaries,
+                                adhoc_script_tools,
+                                fanout_byte_bounds,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -3546,10 +3723,21 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // #2578: the fan-out cap the leader marked,
                                 // applied as written (unmarked: unbounded).
                                 journal.set_fanout_cap(fanout_cap_for(fanout_bounds));
+                                // #2584: the fan-out emitted-bytes budget the
+                                // leader marked, applied as written
+                                // (unmarked: unbounded in bytes).
+                                journal.set_fanout_byte_budget(fanout_byte_budget_for(
+                                    fanout_byte_bounds,
+                                ));
                                 // #632: the ad-hoc tool-boundary semantics the
                                 // leader marked, applied as written (unmarked:
                                 // the previous release's routing).
                                 journal.set_adhoc_tool_boundaries(adhoc_tool_boundaries);
+                                // #2906: the ad-hoc script-tool semantics the
+                                // leader marked, applied as written (unmarked:
+                                // the previous release's routing, and no
+                                // script-tool deployment).
+                                journal.set_adhoc_script_tools(adhoc_script_tools);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -4340,8 +4528,20 @@ fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u6
 /// unit (up to `MAX_STAGED_INSTALL_BYTES`) into one atomic journal frame. The
 /// unit bound reserves headroom only for the entry's own bookkeeping, not for
 /// arbitrary co-batched commands, so the batcher never coalesces it.
+///
+/// #2584 review: a signal broadcast and a fan-out continuation chunk are
+/// each sized to the WHOLE per-entry emitted-bytes budget, and a
+/// `ContinueFanout` re-reads its payload from stored state (so its own
+/// command size says nothing about its output). Co-batching several of
+/// them would sum their chunks into one atomic frame past the limit, so
+/// each gets its own entry. Batching is a leader-local choice: followers
+/// apply whatever entries they receive, so this needs no version gate.
 fn needs_own_entry(item: &ReplicatedCommand) -> bool {
-    matches!(&item.command, Command::InstallDeployment { stage, .. } if !stage.is_publish())
+    match &item.command {
+        Command::InstallDeployment { stage, .. } => !stage.is_publish(),
+        Command::BroadcastSignal { .. } | Command::ContinueFanout { .. } => true,
+        _ => false,
+    }
 }
 
 /// Sound size of one replicated command for entry accounting: its exact
@@ -4676,6 +4876,17 @@ fn install_fragments(
     use nanobpmn_engine_core::{InstallFragment, InstallStage};
     let json = serde_json::to_string(event).ok()?;
     let identity = matches!(event, nanobpmn_engine_core::Event::IdentityChanged { .. });
+    // #2750: every slice carries its typed record's model-shape capabilities,
+    // so the transport gates a fragment-only batch like the whole record.
+    let model_capabilities: Vec<String> =
+        nanobpmn_engine_core::model_capability::event_model_capabilities(
+            event,
+            nanobpmn_engine_core::model_capability::element_kind_capability,
+        )
+        .into_iter()
+        .map(str::to_string)
+        .collect();
+    let revision = event.carries_identity_revision();
     let empty = ReplicatedCommand::new(
         Command::InstallDeployment {
             events: Vec::new(),
@@ -4687,6 +4898,8 @@ fn install_fragments(
                 bytes: String::new(),
                 last: true,
                 identity: true,
+                model_capabilities: model_capabilities.clone(),
+                revision: true,
             }),
         },
         u64::MAX,
@@ -4709,6 +4922,8 @@ fn install_fragments(
                 bytes: json.get(start..i)?.to_string(),
                 last: false,
                 identity,
+                model_capabilities: model_capabilities.clone(),
+                revision,
             });
             start = i;
             (exact, raw) = (0, 0);
@@ -4723,6 +4938,8 @@ fn install_fragments(
         bytes: json.get(start..)?.to_string(),
         last: true,
         identity,
+        model_capabilities,
+        revision,
     });
     Some(pieces)
 }
@@ -4875,7 +5092,18 @@ fn install_record_bytes(event: &nanobpmn_engine_core::Event) -> (u64, u64) {
         AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES
     } else {
         0
+    } + if event.carries_receive_task() {
+        // #2751: likewise the receive-task cluster version.
+        RECEIVE_TASK_CLUSTER_VERSION_FIELD_BYTES
+    } else {
+        0
     };
+    // #2803: likewise the identity-revision cluster version.
+    let stamp = stamp.saturating_add(if event.carries_identity_revision() {
+        IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES
+    } else {
+        0
+    });
     (exact.saturating_add(stamp), approx.saturating_add(stamp))
 }
 
@@ -4929,6 +5157,25 @@ pub fn oversized_install_record(
     let need = submission_bytes(&item)
         .saturating_add(headroom.saturating_mul(count))
         .max(staged_need);
+    (need > limit).then_some(need)
+}
+
+/// The size of `command` as [`admit_submission`] measures it, when that
+/// exceeds `limit` (#2815): such a command could never be proposed, so the
+/// caller refuses it as a permanent size refusal BEFORE proposing instead of
+/// surfacing the batcher's untyped (retryable-looking) propose error. Sized
+/// with the widest timestamp and the authenticated `caller` the propose will
+/// replicate next to it ([`ReplicatedCommand::caller`]), so it never
+/// under-measures the real proposal: an attributed command near the limit is
+/// refused here, not by admission.
+pub fn oversized_replicated_command(
+    command: &Command,
+    caller: Option<nanobpmn_engine_core::CallerClaims>,
+    limit: u64,
+) -> Option<u64> {
+    let mut item = ReplicatedCommand::new(command.clone(), u64::MAX);
+    item.caller = caller;
+    let need = submission_bytes(&item);
     (need > limit).then_some(need)
 }
 
@@ -5381,6 +5628,38 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_adhoc_tool_boundaries);
                 }
+                // Rolling-upgrade boundary of the #2584 fan-out emitted-bytes
+                // bound (`CLUSTER_VERSION` 9): a broadcast is split by bytes
+                // only once every member splits it too. Until then every
+                // replica delivers it in count-capped chunks only.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BYTE_BOUNDS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_fanout_byte_bounds);
+                }
+                // Rolling-upgrade boundary of the #2906 ad-hoc script-tool
+                // semantics (`CLUSTER_VERSION` 11): an entry routes a tool's
+                // job result into the tool's scope, and may deploy a
+                // script-task tool, only once every member does too. Until
+                // then every replica applies the previous release's routing
+                // and an entry carrying a script tool is refused pre-log.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_adhoc_script_tools);
+                }
                 // #2700: a caller is replicated only once every member of
                 // this group journals its `CallerAttributed` lead record. An
                 // older replica would ignore it and journal none, so its
@@ -5576,6 +5855,10 @@ impl Batcher {
                 start_admission_shed: false,
                 // Decided by the batcher at proposal time (#632).
                 adhoc_tool_boundaries: false,
+                // Decided by the batcher at proposal time (#2906).
+                adhoc_script_tools: false,
+                // Decided by the batcher at proposal time (#2584).
+                fanout_byte_bounds: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -5594,7 +5877,22 @@ impl Batcher {
 /// returns: its tagged log encoding would exceed the JSON decoder's recursion
 /// limit, so persisting it would make the log itself undecodable. A legacy
 /// (unmarked) entry proposes exactly as the previous release did.
+///
+/// #2906: an entry NOT marked `adhoc_script_tools` (some member predates
+/// `adhoc-script-tools-v1`) that carries a script-task ad-hoc tool definition
+/// ([`Command::carries_adhoc_script_tools`]) is refused here too: such a
+/// member cannot decode it, so logging it would wedge that member's apply.
+/// The rejection is the one the engine returns for the same unmarked deploy.
 fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedItem> {
+    if !item.adhoc_script_tools && item.command.carries_adhoc_script_tools() {
+        let e = nanobpmn_engine_core::EngineError::InvalidProcessModel {
+            process_id: adhoc_script_tool_process_id(&item.command),
+            reason: "script-task ad-hoc tools need every cluster member to support \
+                     `adhoc-script-tools-v1`; finish the rolling upgrade, then redeploy"
+                .to_string(),
+        };
+        return Some(rejected_item(item.command.kind(), &e));
+    }
     if !item.stored_value_bounds || !item.command.payload_value_too_deep() {
         return None;
     }
@@ -5602,6 +5900,24 @@ fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedItem> {
         max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
     };
     Some(rejected_item(item.command.kind(), &e))
+}
+
+/// The id of the first process a command carries with a script-task ad-hoc
+/// tool (#2906), for [`pre_log_rejection`]'s error; empty for an install,
+/// whose records the deploying partition already validated.
+fn adhoc_script_tool_process_id(command: &Command) -> String {
+    let first = |defs: &[nanobpmn_engine_core::ProcessDefinition]| {
+        defs.iter()
+            .find(|d| d.has_adhoc_script_tools())
+            .map(|d| d.id.clone())
+    };
+    match command {
+        Command::DeployProcess(d) => first(std::slice::from_ref(d)),
+        Command::DeployResources(ds) => first(ds),
+        Command::DeployBundle(b) => first(&b.processes),
+        _ => None,
+    }
+    .unwrap_or_default()
 }
 
 /// Stamps a command with the authoritative soft-job metadata resolved from the
@@ -7244,6 +7560,9 @@ pub fn spawn_compaction_governor(registry: Arc<RaftRegistry>) {
 mod tests {
     use std::collections::BTreeSet;
 
+    /// #3133: identity replication across failover and snapshot recovery.
+    mod identity_replication;
+
     use nanobpmn_engine_core::ProcessBuilder;
 
     use super::*;
@@ -7273,6 +7592,19 @@ mod tests {
             assert!(needs_own_entry(&install(stage)), "{stage:?}");
         }
         assert!(!needs_own_entry(&install(S::Publish)));
+        // #2584 review: byte-budgeted fan-out chunks never share a frame.
+        assert!(needs_own_entry(&ReplicatedCommand::new(
+            Command::BroadcastSignal {
+                signal_name: "s".into(),
+                variables: Default::default(),
+                signal_key: None,
+            },
+            0,
+        )));
+        assert!(needs_own_entry(&ReplicatedCommand::new(
+            Command::ContinueFanout { key: 1 },
+            0,
+        )));
         assert!(!needs_own_entry(&ReplicatedCommand::new(
             Command::CancelInstance {
                 instance_key: 1,
@@ -7321,6 +7653,54 @@ mod tests {
             size
         );
         assert_eq!(subs.len(), 1);
+    }
+
+    /// #2815: the deploy preflight refuses exactly what admission would reject.
+    #[test]
+    fn oversized_replicated_command_matches_admission() {
+        let command = Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle::default());
+        let need = submission_bytes(&ReplicatedCommand::new(command.clone(), u64::MAX));
+        assert_eq!(oversized_replicated_command(&command, None, need), None);
+        assert_eq!(
+            oversized_replicated_command(&command, None, need - 1),
+            Some(need)
+        );
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut subs = Vec::new();
+        let item = ReplicatedCommand::new(command, u64::MAX);
+        assert_eq!(
+            admit_submission(Submission { item, resp: tx }, need - 1, &mut subs),
+            0
+        );
+        assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
+    }
+
+    /// #2815 review: the preflight sizes the AUTHENTICATED caller the propose
+    /// replicates, so an attributed command admission would reject (its caller
+    /// pushes it over the limit) is refused by the preflight too.
+    #[test]
+    fn oversized_replicated_command_counts_the_caller_like_admission() {
+        let command = Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle::default());
+        let caller = nanobpmn_engine_core::CallerClaims::user("alice");
+        let bare = submission_bytes(&ReplicatedCommand::new(command.clone(), u64::MAX));
+        let mut item = ReplicatedCommand::new(command.clone(), u64::MAX);
+        item.caller = Some(caller.clone());
+        let need = submission_bytes(&item);
+        assert!(need > bare, "the caller is replicated, so it is sized");
+        // A limit the unattributed command fits but the attributed one does not.
+        let limit = need - 1;
+        assert_eq!(oversized_replicated_command(&command, None, limit), None);
+        assert_eq!(
+            oversized_replicated_command(&command, Some(caller), limit),
+            Some(need)
+        );
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut subs = Vec::new();
+        assert_eq!(
+            admit_submission(Submission { item, resp: tx }, limit, &mut subs),
+            0
+        );
+        assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
     }
 
     /// #2302 adversarial review: admission measures the exact serialized size,
@@ -7778,12 +8158,17 @@ mod tests {
         let seed: Vec<Event> = state
             .sync_records()
             .into_iter()
-            .map(|record| Event::IdentityChanged { record })
+            .map(|record| Event::IdentityChanged {
+                record,
+                revision: 0,
+            })
             .collect();
         assert!(matches!(
             seed.last(),
             Some(Event::IdentityChanged {
-                record: IdentityRecord::EnforcementPolicySet(_)
+                revision: 0,
+                record: IdentityRecord::EnforcementPolicySet(_),
+                ..
             })
         ));
         let admits = |batch: &InstallBatch, limit: u64| {
@@ -9588,7 +9973,7 @@ mod tests {
         {
             let header = nano_server_storage::seglog::snapshot_envelope_header_line(
                 &journal_dir,
-                capture.control.state.snapshot_format_version(),
+                capture.state().snapshot_format_version(),
             )
             .expect("snapshot header");
             nano_server_storage::snapstream::write_streaming_snapshot_from_stores(
@@ -16825,9 +17210,11 @@ mod tests {
             Command::Identity {
                 command: IdentityCommand::SetEnforcementPolicy(policy),
                 local_users_enabled: false,
+                stamp_revisions: false,
             },
             Command::InstallDeployment {
                 events: vec![Event::IdentityChanged {
+                    revision: 0,
                     record: IdentityRecord::EnforcementPolicySet(policy),
                 }],
                 stage: Default::default(),
@@ -16874,6 +17261,7 @@ mod tests {
             Command::Identity {
                 command: IdentityCommand::Initialize(Default::default()),
                 local_users_enabled: false,
+                stamp_revisions: false,
             },
             1,
         );
@@ -17030,7 +17418,23 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
+            CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
+        );
+        assert_eq!(
+            CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS,
+            CLUSTER_VERSION_IDENTITY_REVISION + 1
+        );
+        assert_eq!(
+            CLUSTER_VERSION_IDENTITY_REVISION,
+            CLUSTER_VERSION_FANOUT_BYTE_BOUNDS + 1
+        );
+        assert_eq!(
+            CLUSTER_VERSION_FANOUT_BYTE_BOUNDS,
+            CLUSTER_VERSION_RECEIVE_TASK + 1
+        );
+        assert_eq!(
+            CLUSTER_VERSION_RECEIVE_TASK,
+            CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES + 1
         );
         assert_eq!(
             CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES,
@@ -17041,7 +17445,9 @@ mod tests {
             CLUSTER_VERSION_CALLER_ATTRIBUTION + 1
         );
         assert_eq!(
-            cluster_version_for(false, false, false, false, true, false, false, false),
+            cluster_version_for(
+                false, false, false, false, true, false, false, false, false, false, false, false
+            ),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -17053,6 +17459,72 @@ mod tests {
             "{} must quote {quoted}",
             doc_path.display()
         );
+    }
+
+    /// #2803 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_FANOUT_BYTE_BOUNDS` drops identity revisions,
+    /// so a stamped identity command or a revision-carrying install must be
+    /// stamped `CLUSTER_VERSION_IDENTITY_REVISION` (the old decoder refuses it
+    /// on log reload), its charge covers the stamp, and a stripped stamp is
+    /// refused. An unstamped command keeps its previous shape.
+    #[test]
+    fn identity_revision_entry_is_rejected_by_previous_release_decoder() {
+        use nanobpmn_engine_core::identity::{IdentityCommand, IdentityRecord};
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BYTE_BOUNDS;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        let identity = |stamp_revisions| Command::Identity {
+            command: IdentityCommand::Initialize(Default::default()),
+            local_users_enabled: false,
+            stamp_revisions,
+        };
+        let unstamped = serde_json::to_string(&ReplicatedCommand::new(identity(false), 1)).unwrap();
+        assert!(cluster_version(&unstamped) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        let install = |revision| Command::InstallDeployment {
+            events: vec![nanobpmn_engine_core::Event::IdentityChanged {
+                record: IdentityRecord::Initialized,
+                revision,
+            }],
+            stage: nanobpmn_engine_core::InstallStage::Publish,
+            fragment: None,
+        };
+        for (plain, command) in [(identity(false), identity(true)), (install(0), install(3))] {
+            assert!(!plain.carries_identity_revision());
+            assert!(command.carries_identity_revision());
+            let plain = ReplicatedCommand::new(plain, 1);
+            let plain_json = serde_json::to_string(&plain).unwrap();
+            assert!(cluster_version(&plain_json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let bare = ReplicatedCommand::new(command.clone(), 1);
+            let json = serde_json::to_string(&bare).unwrap();
+            assert_eq!(
+                cluster_version(&json),
+                CLUSTER_VERSION_IDENTITY_REVISION,
+                "{json}"
+            );
+            assert!(cluster_version(&json) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.command, command);
+            let forged = json.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_IDENTITY_REVISION}"#),
+                "",
+            );
+            assert_ne!(forged, json);
+            // The charge covers the bytes the stamp adds to the entry.
+            assert!(
+                IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES >= (json.len() - forged.len()) as u64
+            );
+            assert!(
+                bare.approx_bytes()
+                    >= plain.approx_bytes() + IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
     }
 
     /// #632 previous-release decoder regression: a release supporting at most
@@ -17080,6 +17552,7 @@ mod tests {
                     multi_tenancy_checks_enabled: false,
                 }),
                 local_users_enabled: false,
+                stamp_revisions: false,
             },
         ];
         for command in commands {
@@ -17129,6 +17602,342 @@ mod tests {
                 assert_eq!(back.command, entry.command);
                 let forged = marked.replace(
                     &format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES}"#),
+                    "",
+                );
+                assert!(
+                    serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                    "{forged}"
+                );
+            }
+        }
+    }
+
+    /// #2584 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_RECEIVE_TASK` ignores the unknown
+    /// `fanout_byte_bounds` flag, so a marked entry must carry
+    /// `CLUSTER_VERSION_FANOUT_BYTE_BOUNDS` whatever other latch or caller is
+    /// set; an unmarked entry keeps its previous stamp and shape, a stripped
+    /// stamp is refused, and the mark selects the engine byte budget.
+    #[test]
+    fn fanout_byte_bounds_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_RECEIVE_TASK;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..64 {
+            let mut entry = ReplicatedCommand::new(
+                Command::BroadcastSignal {
+                    signal_name: "s".into(),
+                    variables: Default::default(),
+                    signal_key: None,
+                },
+                1,
+            );
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            entry.start_admission_shed = mask & 4 != 0;
+            if mask & 8 != 0 {
+                entry.enable_fanout_bounds();
+            }
+            if mask & 16 != 0 {
+                entry.enable_adhoc_tool_boundaries();
+            }
+            if mask & 32 != 0 {
+                entry.caller = Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice"));
+            }
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(!unmarked.contains("fanout_byte_bounds"), "{unmarked}");
+            assert!(
+                cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                "{unmarked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+            assert!(!back.fanout_byte_bounds);
+            assert_eq!(
+                back.fanout_byte_budget(),
+                nanobpmn_engine_core::LEGACY_FANOUT_BYTE_BUDGET
+            );
+            let unmarked_bytes = entry.approx_bytes();
+            entry.enable_fanout_byte_bounds();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(marked.contains(r#""fanout_byte_bounds":true"#), "{marked}");
+            assert_eq!(
+                cluster_version(&marked),
+                CLUSTER_VERSION_FANOUT_BYTE_BOUNDS,
+                "{marked}"
+            );
+            assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            assert!(
+                entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                "{marked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.fanout_byte_bounds);
+            assert_eq!(
+                back.fanout_byte_budget(),
+                nanobpmn_engine_core::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND
+            );
+            let forged = marked.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_FANOUT_BYTE_BOUNDS}"#),
+                "",
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+
+    /// #2906 previous-release decoder regression: a release supporting at most
+    /// `CLUSTER_VERSION_FANOUT_BYTE_BOUNDS` ignores the unknown
+    /// `adhoc_script_tools` flag (and would route a tool's job result to the
+    /// container's flow scope), so a marked entry must carry
+    /// `CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS` whatever other latch is set. An
+    /// unmarked entry keeps its previous stamp and shape, the mark's charge
+    /// covers its bytes, and a stripped stamp is refused.
+    #[test]
+    fn adhoc_script_tools_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_BYTE_BOUNDS;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..16 {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            if mask & 4 != 0 {
+                entry.enable_fanout_bounds();
+            }
+            if mask & 8 != 0 {
+                entry.enable_adhoc_tool_boundaries();
+            }
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(!unmarked.contains("adhoc_script_tools"), "{unmarked}");
+            assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+            assert!(!back.adhoc_script_tools);
+            let unmarked_bytes = entry.approx_bytes();
+            entry.enable_adhoc_script_tools();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(marked.contains(r#""adhoc_script_tools":true"#), "{marked}");
+            assert_eq!(
+                cluster_version(&marked),
+                CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS,
+                "{marked}"
+            );
+            assert!(
+                entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                "{marked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.adhoc_script_tools);
+            let forged = marked.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS}"#),
+                "",
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+
+    /// #2906: an entry carrying a script-task ad-hoc tool definition that the
+    /// leader could NOT mark `adhoc_script_tools` (a member predates it) is
+    /// refused before it is logged, since that member cannot decode it; a
+    /// marked one, or an unmarked one without a script tool, is proposed.
+    #[test]
+    fn unmarked_script_tool_deploy_is_refused_pre_log() {
+        let xml = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                          xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+          <bpmn:process id="agentic">
+            <bpmn:startEvent id="s" />
+            <bpmn:adHocSubProcess id="agent">
+              <bpmn:scriptTask id="tool">
+                <bpmn:extensionElements>
+                  <zeebe:script expression="=1" resultVariable="r" />
+                </bpmn:extensionElements>
+              </bpmn:scriptTask>
+            </bpmn:adHocSubProcess>
+            <bpmn:endEvent id="e" />
+            <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+            <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+          </bpmn:process>
+        </bpmn:definitions>"#;
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(xml)
+            .unwrap()
+            .remove(0);
+        assert!(def.has_adhoc_script_tools());
+        let mut unmarked = ReplicatedCommand::new(Command::DeployProcess(def), 1);
+        let rejected = pre_log_rejection(&unmarked).expect("refused pre-log");
+        assert!(
+            format!("{rejected:?}").contains("adhoc-script-tools-v1"),
+            "{rejected:?}"
+        );
+        unmarked.enable_adhoc_script_tools();
+        assert!(pre_log_rejection(&unmarked).is_none());
+        let plain = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+        assert!(pre_log_rejection(&plain).is_none());
+    }
+
+    /// #2751 review: a decoder without the `ReceiveTask` variant refuses a
+    /// receive-task entry. The previous release decodes the command first, so
+    /// it fails closed with the unknown-variant error (simulated by renaming
+    /// the variant this build knows); this build checks the version first, so
+    /// a future variant past its supported version gets the cluster-version
+    /// diagnostic rather than an unknown-variant error.
+    #[test]
+    fn receive_task_entry_fails_closed_on_a_decoder_without_the_variant() {
+        let model = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+            <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" messageRef="M" />
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        let entry = ReplicatedCommand::new(Command::DeployProcess(model), 1);
+        let json = serde_json::to_string(&entry).unwrap();
+        assert!(json.contains(r#""ReceiveTask""#), "{json}");
+        let unknown = json.replace(r#""ReceiveTask""#, r#""FutureTask""#);
+        let err = serde_json::from_str::<ReplicatedCommand>(&unknown)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(err.contains("FutureTask"), "{err}");
+        let future_version = SUPPORTED_CLUSTER_VERSION + 1;
+        let future = unknown.replace(
+            &format!(r#""cluster_version":{CLUSTER_VERSION_RECEIVE_TASK}"#),
+            &format!(r#""cluster_version":{future_version}"#),
+        );
+        assert_ne!(future, unknown);
+        let err = serde_json::from_str::<ReplicatedCommand>(&future)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains(&format!("committed cluster version {future_version}"))
+                && err.contains("downgrading is not supported"),
+            "{err}"
+        );
+    }
+
+    /// #2751 previous-release decoder regression: an entry carrying a
+    /// receive-task definition (a deploy command, or an install whose records
+    /// hold one, staged ones included) is stamped
+    /// `CLUSTER_VERSION_RECEIVE_TASK` whatever other latch or mark is set, so
+    /// a release supporting at most `CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES`
+    /// refuses it on log reload (fail closed; see
+    /// `receive_task_entry_fails_closed_on_a_decoder_without_the_variant`
+    /// for the actual rejection). An entry
+    /// without one keeps its previous stamp, a stripped stamp is refused,
+    /// and the entry's size charge covers the stamp it adds.
+    #[test]
+    fn receive_task_entry_is_rejected_by_previous_release_decoder() {
+        use nanobpmn_engine_core::{Event, InstallStage};
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        let model = |message_ref: &str| {
+            nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
+                r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+                <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+                <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" {message_ref}/>
+                <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#
+            ))
+            .unwrap()
+            .remove(0)
+        };
+        let waiting = model(r#"messageRef="M" "#);
+        let inert = model("");
+        let deployed = |process| Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 2,
+            version: 1,
+            process,
+        };
+        let install = |events| Command::InstallDeployment {
+            events,
+            stage: InstallStage::Publish,
+            fragment: None,
+        };
+        let staged = |record| Event::DeploymentInstallStaged {
+            records: vec![record],
+            unit: 1,
+            seq: 0,
+            marked: false,
+        };
+        let commands = [
+            (Command::DeployProcess(waiting.clone()), true),
+            (Command::DeployProcess(inert.clone()), false),
+            (
+                Command::DeployResources(vec![inert.clone(), waiting.clone()]),
+                true,
+            ),
+            (
+                Command::DeployBundle(nanobpmn_engine_core::DeploymentBundle {
+                    processes: vec![waiting.clone()],
+                    ..Default::default()
+                }),
+                true,
+            ),
+            (install(vec![deployed(waiting.clone())]), true),
+            (install(vec![deployed(inert.clone())]), false),
+            (install(vec![staged(deployed(waiting.clone()))]), true),
+        ];
+        for (command, carries) in commands {
+            assert_eq!(command.carries_receive_task(), carries, "{command:?}");
+            for mask in 0u8..4 {
+                let mut entry = ReplicatedCommand::new(command.clone(), 1);
+                if mask & 1 != 0 {
+                    entry.enable_adhoc_tool_boundaries();
+                }
+                if mask & 2 != 0 {
+                    entry.caller =
+                        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice"));
+                }
+                let json = serde_json::to_string(&entry).unwrap();
+                let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+                assert_eq!(back.command, entry.command);
+                if !carries {
+                    assert!(
+                        cluster_version(&json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                        "{json}"
+                    );
+                    continue;
+                }
+                assert_eq!(
+                    cluster_version(&json),
+                    CLUSTER_VERSION_RECEIVE_TASK,
+                    "{json}"
+                );
+                assert!(cluster_version(&json) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+                // The envelope's charge (beyond the command's own estimate)
+                // grows by at least the bytes the stamp adds over the same
+                // envelope around a command without a receive task.
+                let mut bare = entry.clone();
+                bare.command = Command::TriggerTimers { now: 1 };
+                let len = |c: &Command| serde_json::to_vec(c).unwrap().len() as i64;
+                let envelope_json = |e: &ReplicatedCommand| {
+                    serde_json::to_string(e).unwrap().len() as i64 - len(&e.command)
+                };
+                let envelope_charge = |e: &ReplicatedCommand| {
+                    e.approx_bytes() as i64 - e.command.approx_bytes() as i64
+                };
+                assert!(
+                    envelope_charge(&entry) - envelope_charge(&bare)
+                        >= envelope_json(&entry) - envelope_json(&bare),
+                    "{json}"
+                );
+                let forged = json.replace(
+                    &format!(r#","cluster_version":{CLUSTER_VERSION_RECEIVE_TASK}"#),
                     "",
                 );
                 assert!(
@@ -17353,6 +18162,7 @@ mod install_fragment_identity_tests {
         use nanobpmn_engine_core::Event;
         use nanobpmn_engine_core::identity::IdentityRecord;
         let id = Event::IdentityChanged {
+            revision: 0,
             record: IdentityRecord::Initialized,
         };
         let other = Event::DeploymentInstallFragmentStaged {
@@ -17360,6 +18170,8 @@ mod install_fragment_identity_tests {
             seq: 0,
             bytes: r#"{"IdentityChanged":{"id":"x"}}"#.repeat(40),
             identity: false,
+            model_capabilities: Vec::new(),
+            revision: false,
         };
         for (event, want) in [(id, true), (other, false)] {
             let mut pieces = None;
@@ -17372,6 +18184,53 @@ mod install_fragment_identity_tests {
             let pieces = pieces.expect("some limit fragments the record");
             assert!(!pieces.is_empty());
             assert!(pieces.iter().all(|p| p.identity == want), "{event:?}");
+        }
+    }
+    /// #2803 review: the fragmenter stamps the typed revision flag on EVERY
+    /// slice of a record carrying identity revisions and on none of an
+    /// unstamped one, so a fragmented stamped sync still requires
+    /// `identity-revision-v1` from the peer.
+    #[test]
+    fn every_slice_carries_the_records_typed_revision_flag() {
+        use nanobpmn_engine_core::Event;
+        use nanobpmn_engine_core::identity::IdentityRecord;
+        let record = |revision| Event::IdentityChanged {
+            revision,
+            record: IdentityRecord::Initialized,
+        };
+        for (event, want) in [(record(5), true), (record(0), false)] {
+            let mut pieces = None;
+            for limit in 300..4096u64 {
+                if let Some(p) = install_fragments(&event, limit)
+                    && p.len() > 1
+                {
+                    pieces = Some(p);
+                    break;
+                }
+            }
+            let pieces = pieces.expect("some limit fragments the record");
+            assert!(pieces.iter().all(|p| p.revision == want), "{event:?}");
+        }
+    }
+}
+
+/// On-disk format pin (#111) for `current-snapshot.json`: the golden is the
+/// exact form the openraft 0.9.24 build writes, so an openraft upgrade that
+/// changes `LogId`/`StoredMembership` serialization fails here before a node
+/// reopens its snapshot pointer.
+#[cfg(test)]
+mod snapshot_ptr_format_compat_tests {
+    use super::*;
+
+    const PTR: &str = r#"{"file":"snap-3-2-77-0.bin","last_log_id":{"leader_id":{"term":3,"node_id":2},"index":77},"last_membership":{"log_id":{"leader_id":{"term":3,"node_id":2},"index":7},"membership":{"configs":[[1,2,3]],"nodes":{"1":{"addr":"a:1"},"2":{"addr":"b:2"},"3":{"addr":"c:3"}}}},"snapshot_id":"3-2-77-0"}"#;
+    const PTR_EMPTY: &str = r#"{"file":"snap-0.bin","last_log_id":null,"last_membership":{"log_id":null,"membership":{"configs":[],"nodes":{}}},"snapshot_id":"--0"}"#;
+
+    #[test]
+    fn snapshot_pointer_json_is_stable() {
+        for golden in [PTR, PTR_EMPTY] {
+            let decoded: PersistedSnapshotPtr = serde_json::from_str(golden)
+                .unwrap_or_else(|e| panic!("golden no longer decodes: {e}\n{golden}"));
+            assert_eq!(serde_json::to_string(&decoded).unwrap(), golden);
         }
     }
 }

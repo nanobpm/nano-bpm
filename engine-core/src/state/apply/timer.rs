@@ -14,30 +14,36 @@ pub(super) fn apply_timer(state: &mut State, event: &Event) {
             kind,
             repetitions,
         } => {
-            state.timers.insert(
-                *timer_key,
-                Timer {
-                    key: *timer_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    due_at: *due_at,
-                    state: TimerState::Created,
-                    kind: kind.clone(),
-                    repetitions: *repetitions,
-                },
-            );
+            let timer = Timer {
+                key: *timer_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                due_at: *due_at,
+                state: TimerState::Created,
+                kind: kind.clone(),
+                repetitions: *repetitions,
+            };
+            if let Some(old) = state.timers.get(timer_key).cloned() {
+                state.deindex_timer(&old);
+            }
+            state.index_timer(&timer);
+            state.put_timer(timer);
         }
 
         Event::TimerTriggered { timer_key, .. } => {
             if let Some(timer) = state.timers.get_mut(timer_key) {
                 timer.state = TimerState::Triggered;
+                let entry = (timer.due_at, timer.key);
+                state.armed_timers_by_due.remove(&entry);
             }
         }
 
         Event::TimerCanceled { timer_key, .. } => {
             if let Some(timer) = state.timers.get_mut(timer_key) {
                 timer.state = TimerState::Canceled;
+                let entry = (timer.due_at, timer.key);
+                state.armed_timers_by_due.remove(&entry);
             }
         }
 

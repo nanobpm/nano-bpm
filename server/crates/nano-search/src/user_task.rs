@@ -562,10 +562,12 @@ mod completion_date_tests {
                 &Event::UserTaskCompleted {
                     user_task_key: 1,
                     instance_key: 10,
+                    completed_at: 5_000,
                 },
                 &Event::UserTaskCanceled {
                     user_task_key: 2,
                     instance_key: 20,
+                    canceled_at: 6_000,
                 },
             ])
             .unwrap();

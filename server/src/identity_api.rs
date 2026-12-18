@@ -137,6 +137,35 @@ impl ServerImpl {
             .await
     }
 
+    /// The tenants assigned to a job subscriber, for an `ASSIGNED` tenant
+    /// filter (#2620): `None` when tenant checks are not enforced for it (the
+    /// policy is off, or there is no principal — mirroring `authz::check`),
+    /// otherwise its resolved memberships (empty when the principal is
+    /// unknown, so it is admitted to no tenant).
+    pub(crate) async fn subscriber_assigned_tenants(
+        &self,
+        caller: Option<nanobpmn_engine_core::CallerClaims>,
+    ) -> Option<Vec<String>> {
+        self.identity_read(move |state| assigned_tenants_in(state, caller.as_ref()))
+            .await
+    }
+
+    /// Batched [`Self::subscriber_assigned_tenants`]: one identity read for
+    /// every caller, answers in input order (the dispatcher's per-pass
+    /// `ASSIGNED` refresh, #2620).
+    pub(crate) async fn subscribers_assigned_tenants(
+        &self,
+        callers: Vec<Option<nanobpmn_engine_core::CallerClaims>>,
+    ) -> Vec<Option<Vec<String>>> {
+        self.identity_read(move |state| {
+            callers
+                .iter()
+                .map(|c| assigned_tenants_in(state, c.as_ref()))
+                .collect()
+        })
+        .await
+    }
+
     async fn membership(
         &self,
         add: bool,
@@ -150,6 +179,22 @@ impl ServerImpl {
         ))
         .await
     }
+}
+
+/// The single resolution rule behind both subscriber-tenant lookups.
+fn assigned_tenants_in(
+    state: &IdentityState,
+    caller: Option<&nanobpmn_engine_core::CallerClaims>,
+) -> Option<Vec<String>> {
+    let claims = caller?;
+    if !state.enforcement.multi_tenancy_checks_enabled || claims.authorized_anonymous_user {
+        return None;
+    }
+    Some(
+        nanobpmn_engine_core::identity::authz::resolve_caller(state, claims)
+            .map(|r| r.tenants.into_iter().collect())
+            .unwrap_or_default(),
+    )
 }
 
 /// Generates the membership assign/unassign `_impl`s:
@@ -456,6 +501,29 @@ impl ServerImpl {
         Ok(self
             .identity_read(move |s| me::search_own_authorizations(s, caller.as_ref(), q.as_ref()))
             .await)
+    }
+}
+
+impl ServerImpl {
+    /// The shared tenant gate (#3207): `Some(detail)` when `tenant_id` names
+    /// a non-default tenant and multi-tenancy is disabled. The rule and the
+    /// wording are engine-core's
+    /// [`multi_tenancy_disabled_rejection`](nanobpmn_engine_core::identity::multi_tenancy_disabled_rejection),
+    /// shared with engine-wasm.
+    pub(crate) async fn reject_tenant_when_multi_tenancy_disabled(
+        &self,
+        tenant_id: Option<&str>,
+        operation: &'static str,
+    ) -> Option<String> {
+        let tenant_id = tenant_id.map(str::to_string);
+        self.identity_read(move |state| {
+            nanobpmn_engine_core::identity::multi_tenancy_disabled_rejection(
+                state,
+                tenant_id.as_deref(),
+                operation,
+            )
+        })
+        .await
     }
 }
 

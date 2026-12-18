@@ -599,6 +599,7 @@ impl apis::instances::Instances for ServerImpl {
             // A transient Raft condition (handoff pause / leader election) is
             // retryable — surface it as 503, not a 500 internal fault.
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -630,6 +631,7 @@ impl apis::instances::Instances for ServerImpl {
             Out::Canceled => Resp::Status204_TheInstanceWasCancelled,
             Out::NotFound(d) => Resp::Status404_NotFound(d),
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -662,6 +664,7 @@ impl apis::instances::Instances for ServerImpl {
             Out::Conflict(d) => Resp::Status400_InvalidRequest(d),
             Out::NotFound(d) => Resp::Status404_NotFound(d),
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -694,6 +697,7 @@ impl apis::instances::Instances for ServerImpl {
             Out::Conflict(d) => Resp::Status400_InvalidRequest(d),
             Out::NotFound(d) => Resp::Status404_NotFound(d),
             Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+            Out::Forbidden(d) => Resp::Status403_Forbidden(d),
             Out::Internal(d) => Resp::Status500_InternalError(d),
         })
     }
@@ -737,6 +741,7 @@ impl apis::instances::Instances for ServerImpl {
                 Out::Updated => Resp::Status204_TheVariablesWereMerged,
                 Out::ScopeNotFound(d) => Resp::Status404_NotFound(d),
                 Out::Unavailable(d) => Resp::Status503_TheServiceIsCurrentlyUnavailable(d),
+                Out::Forbidden(d) => Resp::Status403_Forbidden(d),
                 Out::Internal(d) => Resp::Status500_InternalError(d),
             },
         )
@@ -1313,6 +1318,9 @@ impl apis::projects::Projects for ServerImpl {
             Err((code, msg)) if code == http::StatusCode::CONFLICT => {
                 Ok(apis::projects::CreateProjectPathResponse::Status409_AlreadyExists(msg))
             }
+            Err((code, msg)) if code == http::StatusCode::FORBIDDEN => {
+                Ok(apis::projects::CreateProjectPathResponse::Status403_Forbidden(msg))
+            }
             Err((_, msg)) => {
                 Ok(apis::projects::CreateProjectPathResponse::Status400_InvalidRequest(msg))
             }
@@ -1344,6 +1352,9 @@ impl apis::projects::Projects for ServerImpl {
     ) -> Result<apis::projects::DeleteProjectPathResponse, ()> {
         match nano_server_console::project_path_delete(&path_params.name, &query_params.path) {
             Ok(_) => Ok(apis::projects::DeleteProjectPathResponse::Status204_Deleted),
+            Err((code, msg)) if code == http::StatusCode::FORBIDDEN => {
+                Ok(apis::projects::DeleteProjectPathResponse::Status403_Forbidden(msg))
+            }
             Err((_, msg)) => {
                 Ok(apis::projects::DeleteProjectPathResponse::Status400_InvalidRequest(msg))
             }
@@ -1563,6 +1574,10 @@ serde-derived struct that always serializes to Value"
                     v,
                 )),
             ),
+            // A stale redacted placeholder (#3085) is a conflict, not a bad request.
+            Err((code, msg)) if code == http::StatusCode::CONFLICT => {
+                Ok(apis::projects::SaveProjectConfigResponse::Status409_AlreadyExists(msg))
+            }
             Err((_, msg)) => {
                 Ok(apis::projects::SaveProjectConfigResponse::Status400_InvalidRequest(msg))
             }
@@ -1601,6 +1616,9 @@ serde-derived struct that always serializes to Value"
                     });
                 }
                 Ok(apis::projects::SaveProjectFileResponse::Status204_Saved)
+            }
+            Err((code, msg)) if code == http::StatusCode::FORBIDDEN => {
+                Ok(apis::projects::SaveProjectFileResponse::Status403_Forbidden(msg))
             }
             Err((_, msg)) => {
                 Ok(apis::projects::SaveProjectFileResponse::Status400_InvalidRequest(msg))
@@ -2115,6 +2133,165 @@ impl nano_server_console::ConsoleServer for ServerImpl {
 mod tests {
     use super::*;
 
+    /// #3085: serialises every test here that points the process-global
+    /// `NANOBPMN_PROJECTS_DIR` at its own fixture, so in-process `cargo test`
+    /// cannot race them. Held across the awaits; restores the prior value on
+    /// drop.
+    static PROJECTS_DIR_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+    struct ProjectsDirGuard {
+        prev: Option<std::ffi::OsString>,
+        _lock: tokio::sync::MutexGuard<'static, ()>,
+    }
+
+    impl ProjectsDirGuard {
+        async fn set(root: &std::path::Path) -> Self {
+            let lock = PROJECTS_DIR_LOCK.lock().await;
+            let prev = std::env::var_os("NANOBPMN_PROJECTS_DIR");
+            // SAFETY: every env-mutating test in this module holds
+            // PROJECTS_DIR_LOCK, so no sibling test mutates it concurrently.
+            unsafe { std::env::set_var("NANOBPMN_PROJECTS_DIR", root) };
+            Self { prev, _lock: lock }
+        }
+    }
+
+    impl Drop for ProjectsDirGuard {
+        fn drop(&mut self) {
+            // SAFETY: still holding PROJECTS_DIR_LOCK (field dropped after this).
+            unsafe {
+                match self.prev.take() {
+                    Some(v) => std::env::set_var("NANOBPMN_PROJECTS_DIR", v),
+                    None => std::env::remove_var("NANOBPMN_PROJECTS_DIR"),
+                }
+            }
+        }
+    }
+
+    /// #3085: the generic file API's config-file deny is a 403 on the wire
+    /// for every mutating route (save, create, delete), not a 400.
+    #[tokio::test]
+    async fn file_api_config_denials_are_403_through_the_adapters() {
+        let root = std::env::temp_dir().join(format!("nano-3085-403-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        std::fs::write(
+            root.join("p").join("nanobpm.project.json"),
+            "{\"name\":\"p\"}",
+        )
+        .unwrap();
+        let _env = ProjectsDirGuard::set(&root).await;
+        let srv = crate::build_server_in_memory(
+            vec![crate::Journal::in_memory()],
+            crate::cluster::Topology::single(1),
+        );
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let rel = "nanobpm.project.json".to_string();
+        let save = apis::projects::Projects::save_project_file(
+            &srv,
+            &Method::PUT,
+            &host,
+            &jar,
+            &models::SaveProjectFilePathParams { name: "p".into() },
+            &models::SaveProjectFileQueryParams { path: rel.clone() },
+            &"{}".to_string(),
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                save,
+                apis::projects::SaveProjectFileResponse::Status403_Forbidden(_)
+            ),
+            "save"
+        );
+        let create = apis::projects::Projects::create_project_path(
+            &srv,
+            &Method::POST,
+            &host,
+            &jar,
+            &models::CreateProjectPathPathParams { name: "p".into() },
+            &models::CreateProjectPathRequest {
+                path: "NANOBPM.project.JSON".into(),
+                dir: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                create,
+                apis::projects::CreateProjectPathResponse::Status403_Forbidden(_)
+            ),
+            "create"
+        );
+        let delete = apis::projects::Projects::delete_project_path(
+            &srv,
+            &Method::DELETE,
+            &host,
+            &jar,
+            &models::DeleteProjectPathPathParams { name: "p".into() },
+            &models::DeleteProjectPathQueryParams { path: rel },
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                delete,
+                apis::projects::DeleteProjectPathResponse::Status403_Forbidden(_)
+            ),
+            "delete"
+        );
+        assert!(root.join("p").join("nanobpm.project.json").is_file());
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    /// #3085: a stale redacted env placeholder on the config PUT is a 409 on
+    /// the wire, not a 400, and nothing is persisted.
+    #[tokio::test]
+    async fn stale_redacted_config_edit_is_409_through_the_adapter() {
+        let root = std::env::temp_dir().join(format!("nano-3085-409-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("p")).unwrap();
+        let stored = "{\"name\":\"p\",\"env\":{\"DB_URL\":\"postgres://u:pw@h/db\"}}";
+        std::fs::write(root.join("p").join("nanobpm.project.json"), stored).unwrap();
+        let _env = ProjectsDirGuard::set(&root).await;
+        let srv = crate::build_server_in_memory(
+            vec![crate::Journal::in_memory()],
+            crate::cluster::Topology::single(1),
+        );
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let cfg: nano_server_console::projects::ProjectConfig =
+            serde_json::from_value(serde_json::json!({
+                "name": "p",
+                "env": { "DB_URL": "postgres://u:***@other/db" }
+            }))
+            .unwrap();
+        let body: models::ProjectConfig =
+            serde_json::from_value(serde_json::to_value(&cfg).unwrap()).unwrap();
+        let resp = apis::projects::Projects::save_project_config(
+            &srv,
+            &Method::PUT,
+            &host,
+            &jar,
+            &models::SaveProjectConfigPathParams { name: "p".into() },
+            &body,
+        )
+        .await
+        .unwrap();
+        assert!(
+            matches!(
+                resp,
+                apis::projects::SaveProjectConfigResponse::Status409_AlreadyExists(_)
+            ),
+            "stale edit must be 409"
+        );
+        let on_disk = std::fs::read_to_string(root.join("p").join("nanobpm.project.json")).unwrap();
+        assert_eq!(on_disk, stored, "nothing persisted");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
     /// #1783 end to end through the generated console handlers: an instance
     /// that exists only in the history archive is served by get-by-key with
     /// `archived` set, and `include=archive` lists it with a complete notice;
@@ -2126,7 +2303,10 @@ mod tests {
 
         let dir = std::env::temp_dir().join(format!("nano-1783-e2e-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let key: u64 = (1u64 << 52) | 77;
+        // Minted on partition 1, which this node owns (its journal below), so
+        // the instance's deletion state is known here; cold reads of a
+        // partition whose deletion state is unknown are refused (#2717).
+        let key: u64 = nanobpmn_engine_core::compose_key(1, 77);
         let line = serde_json::json!({
             "format": 1,
             "instanceKey": key,
@@ -2152,7 +2332,7 @@ mod tests {
             .unwrap();
 
         let mut srv = crate::build_server_in_memory(
-            vec![crate::Journal::in_memory()],
+            vec![crate::Journal::in_memory_partition(1)],
             crate::cluster::Topology::single(1),
         );
         let host = Host::from(http::uri::Authority::from_static("localhost"));
@@ -2444,6 +2624,131 @@ mod tests {
         let notice = page.archive.unwrap();
         assert!(!notice.available && !notice.complete);
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// #2715 regression: a warm v31->v32 read-model upgrade creates the
+    /// instance-history tombstone table empty and keeps `exported_position`,
+    /// so a deletion projected before the upgrade has no tombstone. An archived
+    /// record appended before the upgrade is therefore unverifiable: cold
+    /// reads report it unavailable (503 / incomplete page), never serve it,
+    /// while a record archived after the upgrade is served normally.
+    #[tokio::test]
+    async fn pre_upgrade_archive_records_are_unavailable_after_a_v31_upgrade() {
+        use std::sync::Arc;
+
+        use nano_server_storage::history_archive::DirArchive;
+        use nano_server_storage::history_cold::ColdSource;
+        use nano_server_storage::readstore::{ReadModel, ReadStore};
+
+        let tmp = tempfile::tempdir().unwrap();
+        let dir = tmp.path().join("archive");
+        let db = tmp.path().join("read-model.sqlite");
+        drop(ReadStore::open(Some(&db)).unwrap());
+        {
+            let conn = rusqlite::Connection::open(&db).unwrap();
+            conn.execute_batch(
+                "DROP TABLE deleted_process_instances; \
+                 UPDATE meta SET v = 31 WHERE k = 'schema_version'; \
+                 UPDATE meta SET v = 5 WHERE k = 'exported_position'; \
+                 DELETE FROM meta WHERE k = 'instance_history_deletion_coverage_from_ms';",
+            )
+            .unwrap();
+        }
+        let journal = crate::Journal::in_memory();
+        let pid = journal.partition_id();
+        let shard = Arc::new(ReadStore::open(Some(&db)).unwrap());
+        assert_eq!(
+            shard.exported_position(),
+            5,
+            "a warm upgrade keeps its cursor"
+        );
+        let store = Arc::new(ReadModel::from_shards(vec![(pid, shard)]));
+        let mut srv =
+            crate::build_server(vec![journal], store, crate::cluster::Topology::single(1));
+        let record = |key: u64| {
+            serde_json::json!({
+                "format": 1,
+                "instanceKey": key,
+                "tables": {"process_instances": [{
+                    "key": key, "process_id": "order", "process_definition_id": "order",
+                    "process_definition_key": "4", "version": 2, "state": 1,
+                    "start_date_ms": 1_700_000_000_000u64, "has_incident": 0, "tags": "",
+                    "business_id": null, "parent_process_instance_key": null,
+                    "parent_element_instance_key": null, "suspended_date_ms": null
+                }]}
+            })
+            .to_string()
+        };
+        // `old` was archived before the upgrade (and may have been deleted
+        // then); `new` after it.
+        let old: u64 = (pid << 52) | 77;
+        let new: u64 = (pid << 52) | 78;
+        let mut archive = DirArchive::open(&dir, pid, 1 << 20).unwrap();
+        archive.append(&[record(old)], 1_700_000_100_000).unwrap();
+        let after_upgrade = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 1_000;
+        archive.append(&[record(new)], after_upgrade).unwrap();
+        srv.history_cold = ColdSource::Dir(dir.clone());
+
+        let host = Host::from(http::uri::Authority::from_static("localhost"));
+        let jar = CookieJar::new();
+        let get = |key: u64| {
+            let srv = srv.clone();
+            let host = host.clone();
+            let jar = jar.clone();
+            async move {
+                apis::instances::Instances::get_instance(
+                    &srv,
+                    &Method::GET,
+                    &host,
+                    &jar,
+                    &models::GetInstancePathParams {
+                        key: key.to_string(),
+                    },
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let old_res = get(old).await;
+        assert!(
+            !matches!(
+                old_res,
+                apis::instances::GetInstanceResponse::Status200_InstanceDetail(_)
+                    | apis::instances::GetInstanceResponse::Status404_NotFound(_)
+            ),
+            "an unverifiable archived record is unavailable, not served or 404: {old_res:?}"
+        );
+        assert!(matches!(
+            get(new).await,
+            apis::instances::GetInstanceResponse::Status200_InstanceDetail(_)
+        ));
+
+        let apis::instances::ListInstancesResponse::Status200_OnePageOfProcessInstances(page) =
+            apis::instances::Instances::list_instances(
+                &srv,
+                &Method::GET,
+                &host,
+                &jar,
+                &models::ListInstancesQueryParams {
+                    page: None,
+                    page_size: None,
+                    state: None,
+                    has_incident: None,
+                    process_definition_id: None,
+                    process_definition_version: None,
+                    process_definition_key: None,
+                    include: Some("archive".to_string()),
+                },
+            )
+            .await
+            .unwrap();
+        let keys: Vec<String> = page.items.iter().map(|i| i.key.clone()).collect();
+        assert_eq!(keys, vec![new.to_string()]);
+        assert!(!page.archive.unwrap().complete);
     }
 
     /// #1837: gateway back-pressure must reach HTTP clients as `503` with a

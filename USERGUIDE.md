@@ -222,7 +222,7 @@ c8ctl nano supervisor stop            # stop the daemon and all its workers
 
 > **macOS + a remote engine over SSH (Local Network Privacy).** If you run the
 > fleet on a Mac over SSH against an engine on your **LAN** (e.g.
-> `merlin.local:8080`, `192.168.x.x`), workers may show `running` but sit idle —
+> `engine-host.local:8080`, `192.168.x.x`), workers may show `running` but sit idle —
 > `listening on 0 job type(s)`, agentic `disconnected`, logs spinning on
 > `activateJobs failed: fetch failed` / `reconcile skipped — fetch failed`. On
 > **macOS 15 Sequoia / 26 Tahoe** the supervisor's session-independent
@@ -236,9 +236,9 @@ c8ctl nano supervisor stop            # stop the daemon and all its workers
 >   Privacy & Security → Local Network**, enable the **Node.js** runtime entry
 >   (it may appear as *“Node.js Foundation”* / *“App Background Activity”*), then
 >   `c8ctl nano supervisor stop && c8ctl nano supervisor start`.
-> - **Route over Tailscale** — traffic over the `utun` interface is not treated
->   as “local network”, so point the engine at the tailnet address (e.g.
->   `NANO_REST_URL=http://<host>.<tailnet>.ts.net:8080`).
+> - **Route over a VPN or overlay network** — traffic over a VPN tunnel
+>   interface is not treated as “local network”, so point the engine at its
+>   overlay address (e.g. `NANO_REST_URL=http://engine.example.com:8080`).
 > - **Run in the SSH session** (`c8ctl nano supervisor uninstall`) — inherits the
 >   Terminal grant, but then pin a `tmux`/SSH session so it does not die on
 >   logout.
@@ -749,6 +749,21 @@ cross-partition message delivery, `message-correlation-ack-v1`) stays off
 while any member still runs an older binary. Once every member advertises the
 capability, the leader turns it on and each partition records a **latch** in
 its journal.
+
+Identity follows the same rule, but fails closed while the cluster is mixed
+(`identity-revision-v1`, #2805). Until every member advertises it, an older
+member has no revision guard, so a delayed identity copy could bring back a
+user, group, role, tenant, mapping rule, authorization or membership you
+deleted. While any member lacks the capability:
+
+- identity deletes (and membership removals) are refused with HTTP 503,
+  naming the members that still need upgrading; retry after the upgrade;
+- without Raft, the background identity sync is paused for every member
+  (an unstamped copy that arrives late could overwrite a newer change), and
+  the startup seed never carries identity state; members converge once every
+  member is upgraded and the next identity change is made.
+
+Creates and updates still work during the upgrade.
 
 Latches are **one-way**:
 

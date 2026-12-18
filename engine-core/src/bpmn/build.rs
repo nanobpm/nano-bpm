@@ -286,6 +286,9 @@ pub(super) enum NodeKind {
     IntermediateThrow,
     /// An abstract `task`/`manualTask` — a pass-through (see [`ElementKind::Task`]).
     Task,
+    /// A `receiveTask` with a `messageRef` (message in `NodeAcc::message_ref`):
+    /// a message wait (see [`ElementKind::ReceiveTask`], #2751).
+    Receive,
     SubProcess,
     /// A call activity (callee in `NodeAcc::called_process_id`); expanded inline.
     Call,
@@ -303,6 +306,7 @@ impl NodeKind {
             NodeKind::Service
                 | NodeKind::User
                 | NodeKind::Task
+                | NodeKind::Receive
                 | NodeKind::SubProcess
                 | NodeKind::Call
         )
@@ -1103,6 +1107,26 @@ impl ProcessAcc {
                 });
             }
 
+            // The same "reject, don't silently drop" rule for a message
+            // RECEIVE TASK directly in an ad-hoc container (#2751 review): it
+            // would be catalogued as `AdHocToolKind::Other` and complete on
+            // activation without ever opening its message subscription.
+            if let Some(bad) = self
+                .nodes
+                .iter()
+                .find(|n| pruned.contains(&n.id) && matches!(n.kind, NodeKind::Receive))
+            {
+                return Err(ParseError::InvalidProcess {
+                    process_id: self.id.clone(),
+                    reason: format!(
+                        "ad-hoc sub-process must not contain a message receive task ({}); \
+                         nano cannot execute a message wait as an ad-hoc tool, so its \
+                         subscription would be silently skipped",
+                        bad.id
+                    ),
+                });
+            }
+
             // Deploy-time ad-hoc validation (Zeebe `AdHocSubProcessValidator`):
             // reject structurally invalid containers before they can run, so a bad
             // model fails at parse/deploy rather than misbehaving at runtime. The
@@ -1285,6 +1309,23 @@ impl ProcessAcc {
                     crate::model::AdHocToolKind::SubProcess { start_event }
                 } else {
                     match n.kind {
+                        // An inline `zeebe:script` is evaluated by the engine,
+                        // never a job (#2906) — the same precedence the
+                        // flat-graph `NodeKind::Service` dispatch applies (an
+                        // agent definition wins, then the inline script).
+                        NodeKind::Service
+                            if n.agent_type.is_none()
+                                && n.script_expression.is_some()
+                                && n.script_result_variable.is_some() =>
+                        {
+                            crate::model::AdHocToolKind::ScriptTask {
+                                expression: n.script_expression.clone().unwrap_or_default(),
+                                result_variable: n
+                                    .script_result_variable
+                                    .clone()
+                                    .unwrap_or_default(),
+                            }
+                        }
                         NodeKind::Service => crate::model::AdHocToolKind::ServiceTask {
                             job_type: n.job_type.clone().unwrap_or_else(|| n.id.clone()),
                         },
@@ -1361,6 +1402,7 @@ impl ProcessAcc {
                                         .condition
                                         .clone()
                                         .map(crate::model::Condition::new),
+                                    id: f.id.clone(),
                                 });
                         }
                     }
@@ -1403,6 +1445,7 @@ impl ProcessAcc {
                             t.kind,
                             crate::model::AdHocToolKind::ServiceTask { .. }
                                 | crate::model::AdHocToolKind::UserTask(_)
+                                | crate::model::AdHocToolKind::ScriptTask { .. }
                                 | crate::model::AdHocToolKind::CallActivity { .. }
                         ) && !adhoc_ids.contains(t.element_id.as_str())
                     })
@@ -1946,6 +1989,20 @@ impl ProcessAcc {
                     }
                 }
                 NodeKind::Task => builder.task(node.id),
+                // Only built with a `messageRef` (the walk demotes a bare
+                // receive task to a pass-through), resolved like a message
+                // catch event's (#2751).
+                NodeKind::Receive => {
+                    let message_ref = node.message_ref.clone().unwrap_or_default();
+                    let (name, correlation_key) = resolve_catch_message(
+                        &self.id,
+                        messages,
+                        "receive task",
+                        &node.id,
+                        &message_ref,
+                    )?;
+                    builder.receive_task(node.id, name, correlation_key)
+                }
                 NodeKind::Exclusive => builder.exclusive_gateway(node.id),
                 NodeKind::Parallel => builder.parallel_gateway(node.id),
                 NodeKind::Inclusive => builder.inclusive_gateway(node.id),
@@ -2023,28 +2080,14 @@ impl ProcessAcc {
                     } else if let Some(condition) = node.event_condition {
                         builder.conditional_intermediate_catch_event(node.id, condition)
                     } else if let Some(message_ref) = node.message_ref {
-                        let decl = messages.get(&message_ref).ok_or_else(|| {
-                            ParseError::InvalidMessageEvent {
-                                process_id: self.id.clone(),
-                                reason: format!(
-                                    "intermediate catch event {} references unknown message '{message_ref}'",
-                                    node.id
-                                ),
-                            }
-                        })?;
-                        let correlation_key = decl.correlation_key.clone().ok_or_else(|| {
-                            ParseError::InvalidMessageEvent {
-                                process_id: self.id.clone(),
-                                reason: format!(
-                                    "message '{message_ref}' has no zeebe:subscription correlationKey"
-                                ),
-                            }
-                        })?;
-                        builder.message_intermediate_catch_event(
-                            node.id,
-                            decl.name.clone(),
-                            correlation_key,
-                        )
+                        let (name, correlation_key) = resolve_catch_message(
+                            &self.id,
+                            messages,
+                            "intermediate catch event",
+                            &node.id,
+                            &message_ref,
+                        )?;
+                        builder.message_intermediate_catch_event(node.id, name, correlation_key)
                     } else if let Some(signal_ref) = node.signal_ref {
                         let name = signals.get(&signal_ref).cloned().ok_or_else(|| {
                             ParseError::InvalidProcess {
@@ -2521,6 +2564,9 @@ impl ProcessAcc {
                 (false, Some(expression)) => builder.connect_when(source, target, expression),
                 (false, None) => builder.connect(source, target),
             };
+            if let Some(id) = flow.id {
+                builder = builder.flow_id(id);
+            }
         }
         let mut def = builder.build().map_err(|e| ParseError::InvalidProcess {
             process_id: self.id,
@@ -2651,4 +2697,30 @@ fn resolve_esp_trigger(
             start.id
         ),
     })
+}
+
+/// Resolves a waiting element's `messageRef` to its message name and
+/// `zeebe:subscription` correlation key — the single resolution shared by the
+/// message intermediate catch event and the receive task (#2751).
+fn resolve_catch_message(
+    process_id: &str,
+    messages: &BTreeMap<String, MessageDecl>,
+    what: &str,
+    node_id: &str,
+    message_ref: &str,
+) -> Result<(String, String), ParseError> {
+    let decl = messages
+        .get(message_ref)
+        .ok_or_else(|| ParseError::InvalidMessageEvent {
+            process_id: process_id.to_string(),
+            reason: format!("{what} {node_id} references unknown message '{message_ref}'"),
+        })?;
+    let correlation_key =
+        decl.correlation_key
+            .clone()
+            .ok_or_else(|| ParseError::InvalidMessageEvent {
+                process_id: process_id.to_string(),
+                reason: format!("message '{message_ref}' has no zeebe:subscription correlationKey"),
+            })?;
+    Ok((decl.name.clone(), correlation_key))
 }

@@ -231,7 +231,7 @@ Cross-origin browser access stays off unless you set `NANOBPM_CORS_ORIGINS`.
 **Console.** The console API (`/console/api/**`) and the app-view proxy
 (`/console/app-view/**`) serve the local operator only; remote callers get
 `403`. `NANOBPM_CONSOLE_REMOTE=on` opens them to remote peers. A same-host
-reverse proxy (`tailscale serve`, nginx) must be listed in
+reverse proxy (nginx, Caddy) must be listed in
 `NANOBPM_TRUSTED_PROXIES` and must send the bearer token. The full
 reverse-proxy setup is in
 [`docs/getting-started.md`](docs/getting-started.md#2-start-nano).
@@ -275,12 +275,15 @@ engine, not settings, so every replica of a partition applies the same ones:
 **Resource deletion.** `POST /v2/resources/{resourceKey}/deletion` deletes a
 deployed process definition, decision requirements definition, form or
 generic resource. A process definition that still has running instances is
-rejected. With `{"deleteHistory": true}` the response carries a
-`batchOperation` that removes the definition's history: a
-`DELETE_PROCESS_INSTANCE` batch over a process definition's ended instances,
-or a `DELETE_DECISION_INSTANCE` batch over every decision instance evaluated
-from a decision requirements definition. `deleteHistory` is ignored for forms
-and generic resources.
+accepted and drains (Camunda 8.10): it refuses new instances and is removed
+once its last instance ends. With `{"deleteHistory": true}` on a decision
+requirements definition the response carries a `DELETE_DECISION_INSTANCE`
+`batchOperation` over every decision instance evaluated from it. On a process
+definition the history of its ended instances is deleted by a
+`DELETE_PROCESS_INSTANCE` batch once the drain has finished on every
+partition, so no batch is returned; re-triggering the deletion of a fully
+deleted definition with `deleteHistory` returns that batch at once.
+`deleteHistory` is ignored for forms and generic resources.
 
 ```bash
 curl -X POST http://127.0.0.1:8080/v2/resources/2251799813685249/deletion \
@@ -722,7 +725,7 @@ recorded traffic against "harvest now, decrypt later".
   the public listener is plaintext and worker traffic is **not** encrypted (nor
   post-quantum protected) unless you turn native TLS on, or terminate TLS in a
   reverse proxy that does the hybrid (nginx on OpenSSL 3.5+, Caddy,
-  `tailscale serve`). Native TLS uses the same builder as the cluster listener,
+  a same-host reverse proxy). Native TLS uses the same builder as the cluster listener,
   so `NANOBPMN_TLS_PQ` applies to worker traffic too:
 
   | Variable / `[server.tls]` key | Description |
@@ -832,17 +835,17 @@ scales with concurrent sockets:
 | `NANOBPMN_FALCON_MAX_SUBSCRIPTIONS=<n>` | Per-connection cap on distinct job-type subscriptions (default `256`); a further `subscribe` gets `429`. |
 | `NANOBPMN_FALCON_MAX_AWAITS=<n>` | Per-connection cap on in-flight `awaitInstance` / `awaitCompletion` waits (default `1024`); a further wait gets `429`. |
 
-**Stream durability: ack-before-fsync pipelining.** To maximize throughput, job
+**Stream durability: pipelined group commit.** To maximize throughput, job
 lifecycle commands (`completeJob` / `failJob` / `throwError`) use **pipelined
-commits**: the server applies the command to the engine (establishing order),
-then **replies `200` immediately** while fsync completes asynchronously (~5 ms
-later). This batches many connections' completions into one group-commit fsync,
+commits**: the server applies the command to the engine (establishing order) and
+frees the connection's read loop at once, while a detached task awaits the
+command's durability point and only then replies `200`. Many connections'
+completions are therefore in flight together and share one group-commit fsync,
 measured at **4× higher throughput** (2280 vs 572 writes/s) than awaiting fsync
-inline. The trade-off: a crash in the ~5 ms window re-activates the job after
-restart (its lock expires) — preserving **at-least-once** semantics (handlers must
-be idempotent, the standard BPMN worker contract). The REST API
-`/jobs/{key}/completion` endpoint still awaits fsync before replying; only the
-Falcon pipelines.
+inline on the read loop. A success reply always implies a journaled event: a
+write the journal writer never acknowledged is answered with a retryable `503`
+(#3189). The REST job commands (`/jobs/{key}/completion`, `/failure` and
+`/error`, on both the direct and the Raft path) hold the same rule.
 
 See [`docs/falcon-design.md`](docs/falcon-design.md) for the full
 design rationale,

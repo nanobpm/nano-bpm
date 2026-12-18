@@ -4,6 +4,7 @@
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
+use base64::Engine as _;
 use chrono::TimeDelta;
 use tower::ServiceExt;
 
@@ -277,24 +278,6 @@ fn local_store_survives_a_restart() {
 }
 
 #[test]
-fn hmac_matches_rfc4231_test_case_2() {
-    let mac = hmac_sha256(b"Jefe", b"what do ya want for nothing?");
-    assert_eq!(
-        hex_lower(&mac),
-        "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
-    );
-    // A key longer than the block is hashed first (RFC 4231 test case 6).
-    let mac = hmac_sha256(
-        &[0xaa; 131],
-        b"Test Using Larger Than Block-Size Key - Hash Key First",
-    );
-    assert_eq!(
-        hex_lower(&mac),
-        "60e431591ee0b67f0d8a26aacbf5b77f8e0bc6213728c5140546040f0ee37f54"
-    );
-}
-
-#[test]
 fn links_resolve_until_expiry_and_cannot_be_forged() {
     each_backend(|s| {
         let now = Utc::now();
@@ -402,8 +385,14 @@ fn upload_body_limit_covers_only_the_upload_routes() {
 
 #[test]
 fn link_path_is_exempt_from_the_security_gate() {
-    assert!(crate::remote_auth_exempt("/document-links/abc.def"));
-    assert!(!crate::remote_auth_exempt("/v2/documents/abc"));
+    let headers = axum::http::HeaderMap::new();
+    let exempt = |path| {
+        crate::security_gate::remote_auth_exempt(&nano_server_net::security::RequestParts::new(
+            &headers, None, path, None,
+        ))
+    };
+    assert!(exempt("/document-links/abc.def"));
+    assert!(!exempt("/v2/documents/abc"));
 }
 
 // ---------------------------------------------------------------------------

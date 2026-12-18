@@ -21,6 +21,9 @@ on:
         required: false
         default: ''
   pull_request:
+    # Not `synchronize` (#3068): each push would rerun this suite and spend the
+    # shared GITHUB_TOKEN API quota. Open, reopen and mark-ready cover it.
+    types: [opened, reopened, ready_for_review]
     paths:
       - '.github/workflows/upgrade-harness-nightly.yml'
       - 'scripts/upgrade-harness.sh'
@@ -69,6 +72,9 @@ jobs:
             allow-unreleased: ''
           - feature: start-dispatch-ack-v1
             allow-unreleased: '1'
+          # #3177: ad-hoc script tools (#2906) across the upgrade.
+          - feature: adhoc-script-tools-v1
+            allow-unreleased: '1'
     timeout-minutes: 90
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -78,7 +84,7 @@ jobs:
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: REST codegen (Java + uv, also used for the old tag's build)
@@ -97,7 +103,7 @@ jobs:
         # Empty tag: no release lacking the feature can roll to HEAD across the
         # upgrade-boundaries.json ledger (#2132); the run step then skips.
         if: steps.old.outputs.tag != ''
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/upgrade/bin
           key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}
@@ -138,7 +144,7 @@ jobs:
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: REST codegen (Java + uv, also used for the old tag's build)
@@ -153,7 +159,7 @@ jobs:
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
       - name: Cache the old release binary
         if: steps.old.outputs.tag != ''
-        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ runner.temp }}/upgrade/bin
           key: upgrade-harness-old-bin-${{ runner.os }}-${{ steps.old.outputs.tag }}

@@ -26,6 +26,9 @@ export type Key = string;
 
 // ---------------------------------------------------------------- client → server
 
+/** Tenant-scoping strategy of a subscription (REST `TenantFilterEnum`). */
+export type TenantFilter = 'PROVIDED' | 'ASSIGNED';
+
 /** Opt into job push for a type, granting an initial credit batch. */
 export interface SubscribeFrame {
   type: 'subscribe';
@@ -46,6 +49,13 @@ export interface SubscribeFrame {
   timeout?: number | null;
   /** Worker name recorded on activation. */
   worker?: string | null;
+  /**
+   * Tenants whose jobs this subscription receives (REST `tenantIds`). Omitted
+   * or empty means the default tenant; read only under `tenantFilter: 'PROVIDED'`.
+   */
+  tenantIds?: string[] | null;
+  /** Tenant-scoping strategy (REST `tenantFilter`, default `'PROVIDED'`). */
+  tenantFilter?: TenantFilter | null;
 }
 
 /** Replenish job-push demand for a type. */
@@ -75,6 +85,25 @@ export interface CreateInstanceFrame {
   fetchVariables?: string[] | null;
   /** Await timeout in milliseconds. */
   requestTimeout?: number | null;
+  /**
+   * REST `businessId`. Setting any REST-only field below applies the create
+   * through the REST `createProcessInstance` path (#2619).
+   */
+  businessId?: string;
+  /** REST `operationReference`, stamped on every produced record. */
+  operationReference?: number;
+  /** REST `processDefinitionVersion` (by-id creates). */
+  processDefinitionVersion?: number;
+  /** REST `processDefinitionVersionTag`. */
+  processDefinitionVersionTag?: string;
+  /** REST `tags`. */
+  tags?: string[];
+  /** REST `tenantId`. */
+  tenantId?: string;
+  /** REST `startInstructions`, decoded by the REST request decoder. */
+  startInstructions?: unknown[];
+  /** REST `runtimeInstructions`, decoded by the REST request decoder. */
+  runtimeInstructions?: unknown[];
 }
 
 /** Complete an activated job (unmetered drain). */

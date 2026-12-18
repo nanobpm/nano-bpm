@@ -941,6 +941,13 @@ impl ProjectionSink for TeeSink {
     fn disable_correlation_gc(&self) -> anyhow::Result<()> {
         self.local.disable_correlation_gc()
     }
+
+    fn reseed_from_adopted_state(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> anyhow::Result<i64> {
+        self.local.reseed_from_adopted_state(state)
+    }
 }
 
 #[cfg(test)]
@@ -1755,6 +1762,7 @@ mod tests {
         use nanobpmn_engine_core::identity::{IdentityRecord, User};
         let secret = "$argon2id$v=19$m=19456,t=2,p=1$U0VDUkVU$SECRETHASH";
         let user = Event::IdentityChanged {
+            revision: 0,
             record: IdentityRecord::UserCreated(User {
                 key: 7,
                 username: "alice".into(),
@@ -1774,6 +1782,8 @@ mod tests {
             seq: 1,
             bytes: format!("{{\"password_hash\":\"{secret}"),
             identity: true,
+            model_capabilities: Vec::new(),
+            revision: false,
         };
         let events = [&user, &staged, &fragment];
         let chunks = serialize_chunks(&events, 4 * 1024 * 1024).unwrap();

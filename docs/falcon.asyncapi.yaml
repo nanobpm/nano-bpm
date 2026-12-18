@@ -446,6 +446,26 @@ components:
           description: >
             Worker name recorded on activation. Falls back to the connection's
             `?worker=` query parameter.
+        tenantIds:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: >
+            Tenants whose jobs this subscription receives (REST `activateJobs`
+            `tenantIds`). Absent or empty means the default tenant. Read only
+            when `tenantFilter` is `PROVIDED`. Nano owns every job under the
+            default tenant, so a list without it receives no jobs.
+        tenantFilter:
+          type: string
+          enum: [PROVIDED, ASSIGNED]
+          nullable: true
+          description: >
+            Tenant-scoping strategy (REST `activateJobs` `tenantFilter`, default
+            `PROVIDED`): `PROVIDED` uses `tenantIds`; `ASSIGNED` uses the
+            principal's tenant memberships when tenant checks are enforced (only
+            the default tenant otherwise, or with no principal). An unknown value
+            does not decode, so the frame is rejected with a `corr: 0` `400`.
 
     JobCredits:
       type: object
@@ -501,6 +521,47 @@ components:
           format: int64
           nullable: true
           description: Await timeout in milliseconds.
+        businessId:
+          type: string
+          nullable: true
+          description: >
+            REST `businessId`. Setting any of the REST-only fields below
+            applies the create through the REST `createProcessInstance` path
+            (#2619), with its validation and rejections.
+        operationReference:
+          type: integer
+          format: int64
+          nullable: true
+          description: REST `operationReference`, stamped on every produced record.
+        processDefinitionVersion:
+          type: integer
+          format: int32
+          nullable: true
+          description: REST `processDefinitionVersion` (by-id creates).
+        processDefinitionVersionTag:
+          type: string
+          nullable: true
+          description: REST `processDefinitionVersionTag`.
+        tags:
+          type: array
+          items:
+            type: string
+          nullable: true
+          description: REST `tags`.
+        tenantId:
+          type: string
+          nullable: true
+          description: REST `tenantId`.
+        startInstructions:
+          type: array
+          items: {}
+          nullable: true
+          description: REST `startInstructions`, decoded by the REST request decoder.
+        runtimeInstructions:
+          type: array
+          items: {}
+          nullable: true
+          description: REST `runtimeInstructions`, decoded by the REST request decoder.
 
     CompleteJob:
       type: object

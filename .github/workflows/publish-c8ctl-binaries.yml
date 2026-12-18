@@ -33,6 +33,50 @@
 # and surfaces the embedded web console, both of which only exist when the server
 # is compiled with the `console` feature. A console-less binary would ship a
 # plugin missing its documented trace-readback surface, so the feature is on.
+#
+# No dry run on Mergify batch drafts (#3150)
+# ------------------------------------------
+# A pull_request run whose head is a Mergify batch draft
+# (`mergify/merge-queue/*`) skips `prepare` and `build` with a job-level `if`
+# (github.head_ref is empty on tag pushes and workflow_dispatch, so those are
+# unaffected). The PR's own run already cross-built the same lockfile, and the
+# next tag still builds for real; re-running the 2 macOS legs per batch only
+# competed with determinism cells and tag releases for macOS runners. None of
+# these jobs is a Mergify queue condition, and a job-level skip reports as
+# skipped (passing) anyway, so the queue still merges the batch.
+#
+# Darwin dry run on pull requests (#2974)
+# ---------------------------------------
+# The darwin legs hold the org's macOS runners for 40-70 min, and PR dry runs
+# of them once took 54% of all macOS minutes and stalled the Mergify queue
+# behind its required macOS determinism cells. So, on pull_request only:
+#
+# 1. The Linux and Windows cross-build legs run on every matching PR, as before.
+# 2. The `darwin-gate` job (ubuntu, seconds) runs
+#    scripts/darwin-dry-run-gate.mjs, which says the darwin legs must run only
+#    when the change can break a darwin build: this workflow file,
+#    rust-toolchain.toml, server/crates/nano-tls/**, or a server/Cargo.lock diff
+#    that adds or changes a crate with native code (a `*-sys` crate, cc, cmake,
+#    bindgen, or a crate depending on them, e.g. aws-lc-sys or ring).
+# 3. When it does, ONE `macos-15` job (`build-darwin-dry-run`) builds both
+#    darwin targets in a single cargo invocation, sharing the host-side build
+#    scripts and proc macros. It keeps `--release`: the tag links with the
+#    release profile (fat LTO, codegen-units=1) and cc builds the C deps with
+#    the profile's opt-level, so LTO-stage link failures and optimisation-
+#    dependent C build failures appear only in a release build; a debug build
+#    would pass a PR whose tag build then fails, which is what this dry run
+#    exists to catch (#2451). Nothing is uploaded: a PR run never publishes.
+# 4. A superseded run stops itself: scripts/run-unless-superseded.sh polls the
+#    PR head and, once a newer push moves it, kills the build and exits 0.
+#    `cancel-in-progress` is not used because it leaves a CANCELLED check on
+#    the PR, which blocks the merge (#2768).
+# 5. Skipped work reports as skipped (passing), never missing: the darwin
+#    matrix legs are excluded from `build` on pull_request (no check is created
+#    for them), and `build-darwin-dry-run` is skipped by a job-level `if`. None
+#    of these jobs is a required check or a Mergify queue condition.
+#
+# Tag pushes and workflow_dispatch keep the full seven-leg release matrix,
+# unchanged (the `exclude` is empty for them and the gate job does not run).
 
 name: Publish c8ctl binaries
 
@@ -51,6 +95,8 @@ on:
       - server/Cargo.lock
       - server/crates/nano-tls/**
       - .github/workflows/publish-c8ctl-binaries.yml
+      - .github/c8ctl-build-matrix.json
+      - scripts/c8ctl-build-matrix.mjs
       # A toolchain-only bump must cross-build every release target too: the
       # 1.99 bump broke the armv6 link (`__aeabi_uread4`) at the tag (#2540).
       - rust-toolchain.toml
@@ -84,7 +130,15 @@ jobs:
   # ---------------------------------------------------------------------------
   prepare:
     name: Generate REST layer + build console
+    # Skip the dry run on Mergify batch drafts (#3150): see the header comment.
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
     runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.matrix.outputs.matrix }}
+      # The darwin dry run's runner and targets, from the same matrix file.
+      darwin_os: ${{ steps.matrix.outputs.darwin_os }}
+      darwin_targets: ${{ steps.matrix.outputs.darwin_targets }}
+      darwin_cargo_targets: ${{ steps.matrix.outputs.darwin_cargo_targets }}
     steps:
       # Full history + tags (#2807): console/scripts/build-changelog.mjs derives
       # the embedded "What's new" (console/dist/changelog.json) from the v* tags
@@ -93,6 +147,10 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
+
+      # The `build` matrix (#2974): no darwin legs on pull_request.
+      - id: matrix
+        run: node scripts/c8ctl-build-matrix.mjs
 
       # Fail fast if the pushed tag and the gateway crate version disagree. The
       # tag is the source of truth for the stamped binary (NANOBPM_VERSION in
@@ -117,12 +175,12 @@ jobs:
           distribution: temurin
           java-version: '17'
 
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78 # v7
+      - uses: astral-sh/setup-uv@36300bab3f61b84e19f32b6bd26b7897f3c7e951 # v10.4.2
         with:
           # On by default on hosted runners, keyed like CI's cache (#2286).
           enable-cache: false
 
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
           # No `cache: npm`: setup-node's npm cache key is shared with CI
@@ -132,7 +190,7 @@ jobs:
       # (engine-wasm -> console/src/wasm) so the distribution ships a freshly
       # release-built wasm rather than whatever artifact happens to be committed.
       - name: Install Rust toolchain (wasm32)
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           targets: wasm32-unknown-unknown
@@ -223,8 +281,31 @@ jobs:
             server/src/response_contract_schema.json
             console/dist/
 
+  # Decides whether this pull_request run needs the darwin dry run (#2974):
+  # see the header comment. Not run on tags or workflow_dispatch.
+  darwin-gate:
+    name: Darwin dry run needed?
+    if: ${{ github.event_name == 'pull_request' && !startsWith(github.head_ref, 'mergify/merge-queue/') }}
+    runs-on: ubuntu-24.04
+    outputs:
+      darwin: ${{ steps.gate.outputs.darwin }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: '24'
+      - id: gate
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: node scripts/darwin-dry-run-gate.mjs "$BASE_SHA" "$HEAD_SHA"
+
   build:
     name: Build ${{ matrix.asset }}
+    # Skip the dry run on Mergify batch drafts (#3150): see the header comment.
+    if: ${{ !startsWith(github.head_ref, 'mergify/merge-queue/') }}
     # linker: every Linux leg cross-builds with cargo-zigbuild (`--target`),
     # so the host-target mold rustflag never applies; zig is the linker.
     needs: prepare
@@ -238,71 +319,51 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - target: aarch64-apple-darwin
-            os: macos-15
-            asset: nanobpm-gateway-rest-server-darwin-arm64
-          - target: x86_64-apple-darwin
-            os: macos-15
-            asset: nanobpm-gateway-rest-server-darwin-x64
-          # Linux legs cross-compile with cargo-zigbuild, pinning a glibc floor
-          # (`.2.31` = Ubuntu 20.04) so the dynamically-linked `-gnu` binaries run
-          # on older distros. Building natively on ubuntu-24.04 (glibc 2.39) would
-          # bake in GLIBC_2.39 symbol refs that fail on anything older with
-          # "version `GLIBC_2.39' not found". zig also provides the cross C
-          # compiler/linker for the bundled C deps (rusqlite, jemalloc-sys), so no
-          # per-target gcc/mold plumbing is needed.
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            asset: nanobpm-gateway-rest-server-linux-x64
-            zig: true
-            glibc: '2.31'
-          - target: aarch64-unknown-linux-gnu
-            # Cross-compiled from x64 with cargo-zigbuild (like the other Linux
-            # legs), NOT a native `ubuntu-24.04-arm` runner. The native-arm
-            # experiment (#635) intermittently SIGTERM-killed this leg (exit 143 at
-            # ~20 min, the hosted arm runner being preempted/OOM'd), wedging the
-            # publish job on v0.0.13. The x64 zigbuild path shipped arm64 cleanly
-            # for every release v0.0.5–v0.0.11, so it's the reliable default. zig
-            # cross-compiles the target regardless of host arch and pins the 2.31
-            # glibc floor.
-            #
-            # `lto_fast` (thin LTO + 16 codegen-units, see the build steps and
-            # #634): since v0.0.11 the `console` feature grew (portable-pty #496,
-            # reqwest `stream`), and the enlarged final crate pushed fat LTO's
-            # single-threaded, whole-graph codegen past this leg's time/memory
-            # budget — the exact wedge that hung v0.0.13 (stuck on the final crate,
-            # not `dunce`). Thin LTO parallelizes the final stage and caps peak
-            # memory; the arm64 gateway plugin binary tolerates the ~2–8% size
-            # bump. Mirrors the armv6/armv7 legs below.
-            os: ubuntu-24.04
-            asset: nanobpm-gateway-rest-server-linux-arm64
-            zig: true
-            glibc: '2.31'
-            lto_fast: true
-          # 32-bit ARM legs relax the release profile's fat LTO (see `lto_fast`
-          # handling in the build steps). `[profile.release]` uses `lto = true` +
-          # `codegen-units = 1`, which collapses every crate into one LLVM module
-          # optimized single-threaded — tolerable on 64-bit but pathological when
-          # cross-compiling to 32-bit ARM (armv7 wedged for 60+ min in run
-          # 31142202870, blocking the whole `publish` job). These are the least
-          # performance-critical binaries, so thin LTO + 16 codegen-units is an
-          # acceptable trade for builds that finish in minutes. See issue #634.
-          - target: armv7-unknown-linux-gnueabihf
-            os: ubuntu-24.04
-            asset: nanobpm-gateway-rest-server-linux-armv7
-            zig: true
-            glibc: '2.31'
-            lto_fast: true
-          - target: arm-unknown-linux-gnueabihf
-            os: ubuntu-24.04
-            asset: nanobpm-gateway-rest-server-linux-armv6
-            zig: true
-            glibc: '2.31'
-            lto_fast: true
-          - target: x86_64-pc-windows-msvc
-            os: windows-2022
-            asset: nanobpm-gateway-rest-server-win32-x64.exe
+        # The legs live in .github/c8ctl-build-matrix.json; `prepare` emits them
+        # via scripts/c8ctl-build-matrix.mjs, dropping the darwin legs on
+        # pull_request (they move to the gated `build-darwin-dry-run`, #2974).
+        # A matrix `exclude` cannot do this: GitHub applies `include` after
+        # `exclude`. Notes on the legs (data in the JSON file):
+        # target: aarch64-apple-darwin
+        # target: x86_64-apple-darwin
+        # Linux legs cross-compile with cargo-zigbuild, pinning a glibc floor
+        # (`.2.31` = Ubuntu 20.04) so the dynamically-linked `-gnu` binaries run
+        # on older distros. Building natively on ubuntu-24.04 (glibc 2.39) would
+        # bake in GLIBC_2.39 symbol refs that fail on anything older with
+        # "version `GLIBC_2.39' not found". zig also provides the cross C
+        # compiler/linker for the bundled C deps (rusqlite, jemalloc-sys), so no
+        # per-target gcc/mold plumbing is needed.
+        # target: x86_64-unknown-linux-gnu
+        # target: aarch64-unknown-linux-gnu
+        # Cross-compiled from x64 with cargo-zigbuild (like the other Linux
+        # legs), NOT a native `ubuntu-24.04-arm` runner. The native-arm
+        # experiment (#635) intermittently SIGTERM-killed this leg (exit 143 at
+        # ~20 min, the hosted arm runner being preempted/OOM'd), wedging the
+        # publish job on v0.0.13. The x64 zigbuild path shipped arm64 cleanly
+        # for every release v0.0.5–v0.0.11, so it's the reliable default. zig
+        # cross-compiles the target regardless of host arch and pins the 2.31
+        # glibc floor.
+        #
+        # `lto_fast` (thin LTO + 16 codegen-units, see the build steps and
+        # #634): since v0.0.11 the `console` feature grew (portable-pty #496,
+        # reqwest `stream`), and the enlarged final crate pushed fat LTO's
+        # single-threaded, whole-graph codegen past this leg's time/memory
+        # budget — the exact wedge that hung v0.0.13 (stuck on the final crate,
+        # not `dunce`). Thin LTO parallelizes the final stage and caps peak
+        # memory; the arm64 gateway plugin binary tolerates the ~2–8% size
+        # bump. Mirrors the armv6/armv7 legs below.
+        # 32-bit ARM legs relax the release profile's fat LTO (see `lto_fast`
+        # handling in the build steps). `[profile.release]` uses `lto = true` +
+        # `codegen-units = 1`, which collapses every crate into one LLVM module
+        # optimized single-threaded — tolerable on 64-bit but pathological when
+        # cross-compiling to 32-bit ARM (armv7 wedged for 60+ min in run
+        # 31142202870, blocking the whole `publish` job). These are the least
+        # performance-critical binaries, so thin LTO + 16 codegen-units is an
+        # acceptable trade for builds that finish in minutes. See issue #634.
+        # target: armv7-unknown-linux-gnueabihf
+        # target: arm-unknown-linux-gnueabihf
+        # target: x86_64-pc-windows-msvc
+        include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
 
@@ -319,7 +380,7 @@ jobs:
           digest-mismatch: error
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@df2a88e9fe4098bad09cb42c3dec7187f15861fc # master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
           toolchain: 1.100.1
           targets: ${{ matrix.target }}
@@ -426,6 +487,54 @@ jobs:
           retention-days: 1
 
   # ---------------------------------------------------------------------------
+  # PR-only darwin dry run (#2974): both darwin targets in ONE macos-15 job,
+  # only when `darwin-gate` says the change can break a darwin build, and
+  # stopped (with success, never CANCELLED) once a newer push supersedes it.
+  # See the header comment for why it keeps `--release`.
+  # ---------------------------------------------------------------------------
+  build-darwin-dry-run:
+    name: Build darwin (PR dry run)
+    needs: [prepare, darwin-gate]
+    if: ${{ github.event_name == 'pull_request' && needs.darwin-gate.outputs.darwin == 'true' }}
+    runs-on: ${{ needs.prepare.outputs.darwin_os }}
+    # Both targets back to back; the single-target cap is 90 min (#1309).
+    timeout-minutes: 150
+    permissions:
+      contents: read
+      pull-requests: read   # run-unless-superseded.sh reads the PR head
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Download prebuilt sources
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: prebuilt-sources
+          path: .
+          digest-mismatch: error
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
+        with:
+          toolchain: 1.100.1
+          targets: ${{ needs.prepare.outputs.darwin_targets }}
+
+      - name: Build gateway (release, both darwin targets, unless superseded)
+        shell: bash
+        working-directory: server
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+          DARWIN_CARGO_TARGETS: ${{ needs.prepare.outputs.darwin_cargo_targets }}
+        run: |
+          set -euo pipefail
+          # Word-split on purpose: "--target a --target b".
+          # shellcheck disable=SC2086
+          ../scripts/run-unless-superseded.sh \
+            cargo build --release $DARWIN_CARGO_TARGETS \
+            --features console --bin "$BIN_NAME"
+
+  # ---------------------------------------------------------------------------
   # Post-tag housekeeping (#1801): the previous-release determinism gate
   # expires every allowlist entry whose `introduced_in <=` the tag just pushed
   # and FAILS on the stale entries until they are removed — so before this job
@@ -462,7 +571,7 @@ jobs:
         with:
           ref: main
           token: ${{ steps.app-token.outputs.token }}
-      - uses: actions/setup-node@a0853c24544627f65ddf259abe73b1d18a591444 # v5
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
       - name: Open and queue the allowlist pruning PR
@@ -625,7 +734,7 @@ jobs:
       # `gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/<tag>
       #  --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml`.
       - name: Attest build provenance
-        uses: actions/attest-build-provenance@977bb373ede98d70efdf65b84cb5f73e068dcc2a # v3
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
         with:
           subject-checksums: dist/SHA256SUMS
 

@@ -188,8 +188,14 @@ impl Issuer {
         not_before: OffsetDateTime,
         not_after: OffsetDateTime,
     ) -> Result<Leaf, CaError> {
-        let (cert, key) =
-            self.issue_leaf_pem(self.alg, common_name, sans, not_before, not_after)?;
+        let (cert, key) = self.issue_leaf_pem(
+            self.alg,
+            LeafRole::Node,
+            common_name,
+            sans,
+            not_before,
+            not_after,
+        )?;
         Ok(Leaf {
             cert: cert.der().clone(),
             key: PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(key.serialize_der())),
@@ -199,6 +205,7 @@ impl Issuer {
     fn issue_leaf_pem(
         &self,
         leaf_alg: SigAlg,
+        role: LeafRole,
         common_name: &str,
         sans: &[String],
         not_before: OffsetDateTime,
@@ -211,10 +218,13 @@ impl Issuer {
             .push(DnType::CommonName, common_name);
         params.is_ca = IsCa::ExplicitNoCa;
         params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-        params.extended_key_usages = vec![
-            ExtendedKeyUsagePurpose::ServerAuth,
-            ExtendedKeyUsagePurpose::ClientAuth,
-        ];
+        params.extended_key_usages = match role {
+            LeafRole::Node => vec![
+                ExtendedKeyUsagePurpose::ServerAuth,
+                ExtendedKeyUsagePurpose::ClientAuth,
+            ],
+            LeafRole::Client => vec![ExtendedKeyUsagePurpose::ClientAuth],
+        };
         params.use_authority_key_identifier_extension = true;
         params.not_before = not_before;
         params.not_after = not_after;
@@ -231,6 +241,16 @@ impl Issuer {
             .map_err(|e| err("sign leaf certificate", e))?;
         Ok((cert, key))
     }
+}
+
+/// What an issued leaf may authenticate as.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum LeafRole {
+    /// A cluster node: server and client authentication.
+    Node,
+    /// A worker / API client of the public listener (#2631): client
+    /// authentication only, so it can never pose as a server.
+    Client,
 }
 
 fn san(s: &str) -> Result<SanType, CaError> {
@@ -458,6 +478,11 @@ usage:
                     [--alg mldsa65|ecdsa-p384] --out <dir>
       writes <dir>/<name>.pem and <dir>/<name>-key.pem signed by <dir>/ca.pem, then prints
       the NANOBPMN_CLUSTER_TLS_CERT/KEY/CA lines for the node
+  cluster-tls issue-client --ca <dir> --name <client> [--san <dns-or-ip>[,...]] [--days 365]
+                    [--alg mldsa65|ecdsa-p384] --out <dir>
+      writes <dir>/<client>.pem and <dir>/<client>-key.pem, a client-authentication-only
+      certificate signed by <dir>/ca.pem for a worker of the public listener, then prints
+      the [server.tls] client-ca setting that verifies it
 
 --alg defaults to mldsa65 (ML-DSA-65, FIPS 204, post-quantum). Use ecdsa-p384
 (CNSA 1.0) for peers that cannot verify ML-DSA-65. There is no P-256 option.
@@ -548,14 +573,7 @@ pub fn run_cli(args: &[String], now: OffsetDateTime) -> Result<String, String> {
             let ca = flag(rest, "--ca")?.ok_or("issue needs --ca <dir>")?;
             let node = flag(rest, "--node")?.ok_or("issue needs --node <name>")?;
             let sans = flag(rest, "--san")?.ok_or("issue needs --san <dns-or-ip>[,...]")?;
-            let days = match flag(rest, "--days")? {
-                Some(d) => d
-                    .parse::<i64>()
-                    .ok()
-                    .filter(|d| (1..=3650).contains(d))
-                    .ok_or("--days must be a whole number between 1 and 3650")?,
-                None => DEFAULT_ISSUE_DAYS,
-            };
+            let days = days_flag(rest)?;
             let out = flag(rest, "--out")?.ok_or("issue needs --out <dir>")?;
             cli_issue(
                 &IssueArgs {
@@ -569,10 +587,44 @@ pub fn run_cli(args: &[String], now: OffsetDateTime) -> Result<String, String> {
                 now,
             )
         }
+        Some("issue-client") => {
+            let rest = args.get(1..).unwrap_or_default();
+            check_flags(
+                rest,
+                &["--ca", "--name", "--san", "--days", "--out", "--alg"],
+            )?;
+            let alg = alg_flag(rest)?;
+            let ca = flag(rest, "--ca")?.ok_or("issue-client needs --ca <dir>")?;
+            let name = flag(rest, "--name")?.ok_or("issue-client needs --name <client>")?;
+            let out = flag(rest, "--out")?.ok_or("issue-client needs --out <dir>")?;
+            cli_issue_client(
+                &IssueArgs {
+                    ca_dir: Path::new(ca),
+                    node: name,
+                    sans: flag(rest, "--san")?.unwrap_or_default(),
+                    days: days_flag(rest)?,
+                    alg,
+                    out: Path::new(out),
+                },
+                now,
+            )
+        }
         Some("-h" | "--help" | "help") | None => Ok(CLI_USAGE.to_string()),
         Some(other) => Err(format!(
             "unknown cluster-tls command {other:?}\n{CLI_USAGE}"
         )),
+    }
+}
+
+/// `--days`, defaulting to [`DEFAULT_ISSUE_DAYS`].
+fn days_flag(args: &[String]) -> Result<i64, String> {
+    match flag(args, "--days")? {
+        Some(d) => d
+            .parse::<i64>()
+            .ok()
+            .filter(|d| (1..=3650).contains(d))
+            .ok_or_else(|| "--days must be a whole number between 1 and 3650".into()),
+        None => Ok(DEFAULT_ISSUE_DAYS),
     }
 }
 
@@ -630,7 +682,17 @@ struct IssueArgs<'a> {
     out: &'a Path,
 }
 
-fn cli_issue(a: &IssueArgs<'_>, now: OffsetDateTime) -> Result<String, String> {
+/// A leaf issued by `cluster-tls issue` / `issue-client`, written to disk.
+struct Issued {
+    cert: PathBuf,
+    key: PathBuf,
+    ca: PathBuf,
+}
+
+/// The one issuance path shared by `issue` (node) and `issue-client`
+/// (worker): validates the arguments and the on-disk CA, then signs and
+/// writes `<out>/<name>.pem` and `<out>/<name>-key.pem`.
+fn issue_to_disk(a: &IssueArgs<'_>, role: LeafRole, now: OffsetDateTime) -> Result<Issued, String> {
     let IssueArgs {
         ca_dir,
         node,
@@ -639,19 +701,25 @@ fn cli_issue(a: &IssueArgs<'_>, now: OffsetDateTime) -> Result<String, String> {
         alg,
         out,
     } = *a;
+    let flag_name = match role {
+        LeafRole::Node => "--node",
+        LeafRole::Client => "--name",
+    };
     if node.is_empty()
         || !node
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.')
     {
-        return Err("--node must be letters, digits, '-', '_' or '.'".into());
+        return Err(format!(
+            "{flag_name} must be letters, digits, '-', '_' or '.'"
+        ));
     }
     let sans: Vec<String> = sans
         .split(',')
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect();
-    if sans.is_empty() {
+    if sans.is_empty() && role == LeafRole::Node {
         return Err("--san needs at least one DNS name or IP address".into());
     }
     let ca_pem_path = ca_dir.join("ca.pem");
@@ -689,7 +757,7 @@ fn cli_issue(a: &IssueArgs<'_>, now: OffsetDateTime) -> Result<String, String> {
         not_after = OffsetDateTime::from_unix_timestamp(ca_not_after).map_err(|e| e.to_string())?;
     }
     let (cert, key) = issuer
-        .issue_leaf_pem(alg, node, &sans, now - CLOCK_SKEW, not_after)
+        .issue_leaf_pem(alg, role, node, &sans, now - CLOCK_SKEW, not_after)
         .map_err(|e| e.to_string())?;
     std::fs::create_dir_all(out).map_err(|e| format!("cannot create {}: {e}", out.display()))?;
     let (cert_path, key_path) = (
@@ -704,11 +772,38 @@ fn cli_issue(a: &IssueArgs<'_>, now: OffsetDateTime) -> Result<String, String> {
     }
     write_new(&cert_path, &cert.pem(), 0o644)?;
     write_new(&key_path, &key.serialize_pem(), 0o600)?;
+    Ok(Issued {
+        cert: absolute(&cert_path),
+        key: absolute(&key_path),
+        ca: absolute(&ca_pem_path),
+    })
+}
+
+fn cli_issue(a: &IssueArgs<'_>, now: OffsetDateTime) -> Result<String, String> {
+    let i = issue_to_disk(a, LeafRole::Node, now)?;
     Ok(format!(
         "NANOBPMN_CLUSTER_TLS_CERT={}\nNANOBPMN_CLUSTER_TLS_KEY={}\nNANOBPMN_CLUSTER_TLS_CA={}",
-        absolute(&cert_path).display(),
-        absolute(&key_path).display(),
-        absolute(&ca_pem_path).display()
+        i.cert.display(),
+        i.key.display(),
+        i.ca.display()
+    ))
+}
+
+/// `cluster-tls issue-client` (#2631): a worker client certificate for the
+/// public listener's `[server.tls] client-ca`, from the same CA tooling.
+fn cli_issue_client(a: &IssueArgs<'_>, now: OffsetDateTime) -> Result<String, String> {
+    let i = issue_to_disk(a, LeafRole::Client, now)?;
+    Ok(format!(
+        "# worker client certificate (client authentication only)\n\
+         cert = {cert:?}\n\
+         key = {key:?}\n\
+         # server: verify it on the public listener\n\
+         [server.tls]\n\
+         client-ca = {ca:?}\n\
+         # or NANOBPMN_TLS_CLIENT_CA={ca}",
+        cert = i.cert.display().to_string(),
+        key = i.key.display().to_string(),
+        ca = i.ca.display().to_string(),
     ))
 }
 
@@ -931,6 +1026,66 @@ mod tests {
         .iter()
         .map(|x| x.to_string())
         .collect()
+    }
+
+    /// #2631: `issue-client` signs a client-authentication-only worker
+    /// certificate with the same CA, refuses to overwrite, and prints the
+    /// `[server.tls] client-ca` setting that verifies it.
+    #[test]
+    fn cli_issue_client_is_client_auth_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let ca = dir.path().join("ca");
+        let now = OffsetDateTime::now_utc();
+        let s = |v: &[&str]| v.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+        run_cli(&s(&["init", "--out", ca.to_str().unwrap()]), now).unwrap();
+        let out = dir.path().join("w");
+        let args = s(&[
+            "issue-client",
+            "--ca",
+            ca.to_str().unwrap(),
+            "--name",
+            "worker-1",
+            "--days",
+            "30",
+            "--out",
+            out.to_str().unwrap(),
+        ]);
+        let printed = run_cli(&args, now).unwrap();
+        assert!(printed.contains("[server.tls]"), "{printed}");
+        assert!(printed.contains("client-ca = "), "{printed}");
+        assert!(printed.contains("NANOBPMN_TLS_CLIENT_CA="), "{printed}");
+        let der = CertificateDer::from_pem_file(out.join("worker-1.pem")).unwrap();
+        assert_eq!(cert_sig_alg(&der).unwrap(), Some(SigAlg::MlDsa65));
+        let (_, cert) = x509_parser::parse_x509_certificate(&der).unwrap();
+        let eku = cert.extended_key_usage().unwrap().unwrap().value;
+        assert!(eku.client_auth && !eku.server_auth, "{eku:?}");
+        let ca_der = CertificateDer::from_pem_file(ca.join("ca.pem")).unwrap();
+        assert_eq!(
+            cert.issuer(),
+            x509_parser::parse_x509_certificate(&ca_der)
+                .unwrap()
+                .1
+                .subject()
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(out.join("worker-1-key.pem"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        let again = run_cli(&args, now).unwrap_err();
+        assert!(again.contains("refusing to overwrite"), "{again}");
+        assert!(run_cli(&s(&["issue-client", "--ca", ca.to_str().unwrap()]), now).is_err());
+        let bad = run_cli(
+            &s(&["issue-client", "--ca", "x", "--name", "a/b", "--out", "y"]),
+            now,
+        )
+        .unwrap_err();
+        assert!(bad.contains("--name"), "{bad}");
+        assert!(run_cli(&s(&["issue-client", "--node", "w"]), now).is_err());
     }
 
     /// #2629 review: a `ca-key.pem` from another CA must be refused before

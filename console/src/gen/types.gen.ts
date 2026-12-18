@@ -1908,6 +1908,10 @@ export type ResolveIncidentData = {
 
 export type ResolveIncidentErrors = {
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -1947,6 +1951,10 @@ export type CancelInstanceData = {
 };
 
 export type CancelInstanceErrors = {
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Not found
      */
@@ -1988,6 +1996,10 @@ export type SuspendInstanceErrors = {
      */
     400: string;
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -2028,6 +2040,10 @@ export type ResumeInstanceErrors = {
      */
     400: string;
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -2067,6 +2083,10 @@ export type SetInstanceVariablesErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Not found
      */
@@ -2990,6 +3010,10 @@ export type SaveProjectConfigErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Already exists
+     */
+    409: string;
 };
 
 export type SaveProjectConfigError = SaveProjectConfigErrors[keyof SaveProjectConfigErrors];
@@ -3049,6 +3073,10 @@ export type DeleteProjectPathErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
 };
 
 export type DeleteProjectPathError = DeleteProjectPathErrors[keyof DeleteProjectPathErrors];
@@ -3076,6 +3104,10 @@ export type CreateProjectPathErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Already exists
      */
@@ -3110,6 +3142,10 @@ export type SaveProjectFileErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
 };
 
 export type SaveProjectFileError = SaveProjectFileErrors[keyof SaveProjectFileErrors];
@@ -3160,6 +3196,10 @@ export type StopProjectData = {
 };
 
 export type StopProjectErrors = {
+    /**
+     * Invalid request
+     */
+    400: string;
     /**
      * Not found
      */

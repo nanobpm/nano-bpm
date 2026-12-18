@@ -1,5 +1,5 @@
 {
-  "_comment": "Shared REST parity fixtures (#2020). Every fixture is sent to BOTH the native gateway router (server/src/wasm_conformance_tests.rs) and the engine-wasm handle() driver (engine-wasm/src/gateway_tests.rs), each on a fresh engine with conformance-service.bpmn (process `conformance-service`) deployed first. Both must answer `status`; a rejection must carry the same problem: the native answer must be an application/problem+json ProblemDetail (no plain-text fallback, #2226) whose title and detail match the wasm problem; the native router runs behind the production error-parity layer, so the details compared are the ones a REST client receives, #2173; `compare` lists JSON pointers whose success-body values must be identical; `instancesAfter` is the process-instance count afterwards (a rejected mutation executes nothing). `setup` (optional) lists requests run on both sides after the deploy, each expected to answer 200. `contentType: null` sends no Content-Type header. {{BPMN}} is conformance-service.bpmn. `titleGap` records a tracked native title that bypasses the shared engine-core problem mapping; it must reproduce exactly and may only be removed. The native problem detail must equal the wasm detail unless `bodyGap` records the exact tracked native / wasm detail pair (same rule).",
+  "_comment": "Shared REST parity fixtures (#2020). Every fixture is sent to BOTH the native gateway router (server/src/wasm_conformance_tests.rs) and the engine-wasm handle() driver (engine-wasm/src/gateway_tests.rs), each on a fresh engine with conformance-service.bpmn (process `conformance-service`) deployed first. Both must answer `status`; a rejection must carry the same problem: the native answer must be an application/problem+json ProblemDetail (no plain-text fallback, #2226) whose title and detail match the wasm problem; the native router runs behind the production error-parity layer, so the details compared are the ones a REST client receives, #2173; `compare` lists JSON pointers whose success-body values must be identical; `instancesAfter` is the process-instance count afterwards (a rejected mutation executes nothing). `setup` (optional) lists requests run on both sides after the deploy, each expected to answer its own `status` (default 200). `responseContentType` (optional) is the media type both must answer (null: no body); `expect` (optional) maps JSON pointers to exact success-body values on both sides. `contentType: null` sends no Content-Type header. {{BPMN}} is conformance-service.bpmn. `titleGap` records a tracked native title that bypasses the shared engine-core problem mapping; it must reproduce exactly and may only be removed. The native problem detail must equal the wasm detail unless `bodyGap` records the exact tracked native / wasm detail pair (same rule). The /v2/documents fixtures (#2905, #2940, #3200) also run behind the native STRICT response-contract guard and are a differential check against spec/documents.yaml: `status` must be a response the spec declares for the operation, and every documents operation must be covered at its spec success status. Document ids are unique per fixture because the native document store is process-global.",
   "fixtures": [
     {
       "name": "create-instance-missing-content-type",
@@ -202,13 +202,43 @@
       "method": "POST",
       "path": "/v2/deployments",
       "contentType": "multipart/form-data; boundary=b",
-      "body": "--b\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\nacme\r\n--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"svc.bpmn\"\r\n\r\n{{BPMN}}\r\n--b--\r\n",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\n<default>\r\n--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"svc.bpmn\"\r\n\r\n{{BPMN}}\r\n--b--\r\n",
       "status": 200,
       "instancesAfter": 0,
       "compare": [
         "/tenantId",
         "/deployments/0/processDefinition/tenantId"
       ]
+    },
+    {
+      "name": "deploy-foreign-tenant-id",
+      "method": "POST",
+      "path": "/v2/deployments",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"tenantId\"\r\n\r\nacme\r\n--b\r\nContent-Disposition: form-data; name=\"resources\"; filename=\"svc.bpmn\"\r\n\r\n{{BPMN}}\r\n--b--\r\n",
+      "status": 400,
+      "instancesAfter": 0,
+      "compare": []
+    },
+    {
+      "name": "broadcast-signal-foreign-tenant",
+      "method": "POST",
+      "path": "/v2/signals/broadcast",
+      "contentType": "application/json",
+      "body": "{\"signalName\":\"go\",\"tenantId\":\"acme\"}",
+      "status": 400,
+      "instancesAfter": 0,
+      "compare": []
+    },
+    {
+      "name": "evaluate-decision-foreign-tenant",
+      "method": "POST",
+      "path": "/v2/decision-definitions/evaluation",
+      "contentType": "application/json",
+      "body": "{\"decisionDefinitionId\":\"d\",\"tenantId\":\"acme\"}",
+      "status": 400,
+      "instancesAfter": 0,
+      "compare": []
     },
     {
       "name": "deploy-json-content-type",
@@ -239,6 +269,451 @@
       "status": 400,
       "instancesAfter": 0,
       "compare": []
+    },
+    {
+      "name": "create-document",
+      "method": "POST",
+      "path": "/v2/documents?documentId=rp-create",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n{\"fileName\":\"renamed.txt\",\"customProperties\":{\"k\":\"v\"}}\r\n--b--\r\n",
+      "status": 201,
+      "responseContentType": "application/json",
+      "expect": {
+        "/documentId": "rp-create",
+        "/storeId": "in-memory",
+        "/contentHash": "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824",
+        "/metadata/fileName": "renamed.txt",
+        "/metadata/contentType": "text/plain",
+        "/metadata/size": 5,
+        "/metadata/customProperties/k": "v",
+        "/camunda.document.type": "camunda"
+      },
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-duplicate-id",
+      "method": "POST",
+      "path": "/v2/documents?documentId=rp-dup",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n",
+      "status": 400,
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/v2/documents?documentId=rp-dup",
+          "contentType": "multipart/form-data; boundary=b",
+          "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n",
+          "status": 201
+        }
+      ],
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-json-content-type",
+      "method": "POST",
+      "path": "/v2/documents",
+      "contentType": "application/json",
+      "body": "{}",
+      "status": 415,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-missing-content-type",
+      "method": "POST",
+      "path": "/v2/documents",
+      "contentType": null,
+      "body": "",
+      "status": 415,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-without-file",
+      "method": "POST",
+      "path": "/v2/documents",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n{}\r\n--b--\r\n",
+      "status": 400,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-unknown-store",
+      "method": "POST",
+      "path": "/v2/documents?storeId=no-such-store",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n",
+      "status": 400,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-unknown-store-json-content-type",
+      "method": "POST",
+      "path": "/v2/documents?storeId=no-such-store",
+      "contentType": "application/json",
+      "body": "{}",
+      "status": 415,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-unknown-store-missing-content-type",
+      "method": "POST",
+      "path": "/v2/documents?storeId=no-such-store",
+      "contentType": null,
+      "body": "",
+      "status": 415,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-unknown-store-without-file",
+      "method": "POST",
+      "path": "/v2/documents?storeId=no-such-store",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n{}\r\n--b--\r\n",
+      "status": 400,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-unknown-store-truncated-multipart",
+      "method": "POST",
+      "path": "/v2/documents?storeId=no-such-store",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\n\r\nhel",
+      "status": 400,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-unknown-store-malformed-metadata",
+      "method": "POST",
+      "path": "/v2/documents?storeId=no-such-store",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b\r\nContent-Disposition: form-data; name=\"metadata\"\r\nContent-Type: application/json\r\n\r\n{not json\r\n--b--\r\n",
+      "status": 400,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-unknown-store-invalid-id",
+      "method": "POST",
+      "path": "/v2/documents?documentId=..&storeId=no-such-store",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n",
+      "status": 400,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-documents-batch-unknown-store",
+      "method": "POST",
+      "path": "/v2/documents/batch?storeId=no-such-store",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"one.txt\"\r\nContent-Type: text/plain\r\n\r\none\r\n--b--\r\n",
+      "status": 400,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-documents-batch-unknown-store-json-content-type",
+      "method": "POST",
+      "path": "/v2/documents/batch?storeId=no-such-store",
+      "contentType": "application/json",
+      "body": "{}",
+      "status": 415,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-documents-batch-unknown-store-without-files",
+      "method": "POST",
+      "path": "/v2/documents/batch?storeId=no-such-store",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"metadataList\"\r\nContent-Type: application/json\r\n\r\n[]\r\n--b--\r\n",
+      "status": 400,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "get-document-unknown-store-missing",
+      "method": "GET",
+      "path": "/v2/documents/rp-store-missing?storeId=no-such-store",
+      "contentType": null,
+      "body": "",
+      "status": 404,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "delete-document-unknown-store-missing",
+      "method": "DELETE",
+      "path": "/v2/documents/rp-store-missing?storeId=no-such-store",
+      "contentType": null,
+      "body": "",
+      "status": 404,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-link-unknown-store-malformed-json",
+      "method": "POST",
+      "path": "/v2/documents/rp-store-missing/links?storeId=no-such-store",
+      "contentType": "application/json",
+      "body": "{not json",
+      "status": 400,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-documents-batch",
+      "method": "POST",
+      "path": "/v2/documents/batch",
+      "contentType": "multipart/form-data; boundary=b",
+      "body": "--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"one.txt\"\r\nContent-Type: text/plain\r\n\r\none\r\n--b\r\nContent-Disposition: form-data; name=\"files\"; filename=\"two.txt\"\r\nContent-Type: text/plain\r\n\r\ntwo\r\n--b--\r\n",
+      "status": 201,
+      "responseContentType": "application/json",
+      "expect": {
+        "/failedDocuments": [],
+        "/createdDocuments/0/metadata/fileName": "one.txt",
+        "/createdDocuments/1/metadata/fileName": "two.txt"
+      },
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-documents-batch-json-content-type",
+      "method": "POST",
+      "path": "/v2/documents/batch",
+      "contentType": "application/json",
+      "body": "{}",
+      "status": 415,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "get-document",
+      "method": "GET",
+      "path": "/v2/documents/rp-get",
+      "contentType": null,
+      "body": "",
+      "status": 200,
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/v2/documents?documentId=rp-get",
+          "contentType": "multipart/form-data; boundary=b",
+          "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n",
+          "status": 201
+        }
+      ],
+      "responseContentType": "application/octet-stream",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "get-document-content-hash-mismatch",
+      "method": "GET",
+      "path": "/v2/documents/rp-hash?contentHash=deadbeef",
+      "contentType": null,
+      "body": "",
+      "status": 404,
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/v2/documents?documentId=rp-hash",
+          "contentType": "multipart/form-data; boundary=b",
+          "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n",
+          "status": 201
+        }
+      ],
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "get-document-missing",
+      "method": "GET",
+      "path": "/v2/documents/rp-missing",
+      "contentType": null,
+      "body": "",
+      "status": 404,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "delete-document",
+      "method": "DELETE",
+      "path": "/v2/documents/rp-delete",
+      "contentType": null,
+      "body": "",
+      "status": 204,
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/v2/documents?documentId=rp-delete",
+          "contentType": "multipart/form-data; boundary=b",
+          "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n",
+          "status": 201
+        }
+      ],
+      "responseContentType": null,
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "delete-document-missing",
+      "method": "DELETE",
+      "path": "/v2/documents/rp-delete-missing",
+      "contentType": null,
+      "body": "",
+      "status": 404,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-link",
+      "method": "POST",
+      "path": "/v2/documents/rp-link/links",
+      "contentType": "application/json",
+      "body": "{\"timeToLive\":60000}",
+      "status": 201,
+      "setup": [
+        {
+          "method": "POST",
+          "path": "/v2/documents?documentId=rp-link",
+          "contentType": "multipart/form-data; boundary=b",
+          "body": "--b\r\nContent-Disposition: form-data; name=\"file\"; filename=\"a.txt\"\r\nContent-Type: text/plain\r\n\r\nhello\r\n--b--\r\n",
+          "status": 201
+        }
+      ],
+      "responseContentType": "application/json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-document-link-missing",
+      "method": "POST",
+      "path": "/v2/documents/rp-link-missing/links",
+      "contentType": "application/json",
+      "body": "{\"timeToLive\":60000}",
+      "status": 400,
+      "responseContentType": "application/problem+json",
+      "expect": {},
+      "compare": [],
+      "instancesAfter": 0
+    }
+  ],
+  "_authComment": "authFixtures (#2914) are NATIVE-ONLY: the engine-wasm handle() driver has no auth gate, so only server/src/wasm_conformance_tests.rs runs them, through the production SecurityGate (static API token, remote peer) in front of the same error-parity router. `credential` is `valid` (the configured token), `invalid` (a wrong bearer) or null (no Authorization header). `grants` (optional) enables [security.authorizations] with these grants for the token principal; absent means authorizations disabled. A rejection must be an application/problem+json ProblemDetail with `title`, the fixture `status`, a non-empty detail and `instance` = the path; `wwwAuthenticate` lists the exact WWW-Authenticate values (empty for non-401). `instancesAfter` is the process-instance count afterwards (a rejected request executes nothing).",
+  "authFixtures": [
+    {
+      "name": "create-instance-valid-token",
+      "method": "POST",
+      "path": "/v2/process-instances",
+      "contentType": "application/json",
+      "body": "{\"processDefinitionId\":\"conformance-service\"}",
+      "credential": "valid",
+      "status": 200,
+      "title": null,
+      "wwwAuthenticate": [],
+      "instancesAfter": 1
+    },
+    {
+      "name": "create-instance-missing-credentials",
+      "method": "POST",
+      "path": "/v2/process-instances",
+      "contentType": "application/json",
+      "body": "{\"processDefinitionId\":\"conformance-service\"}",
+      "credential": null,
+      "status": 401,
+      "title": "UNAUTHORIZED",
+      "wwwAuthenticate": [
+        "Bearer"
+      ],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-instance-invalid-token",
+      "method": "POST",
+      "path": "/v2/process-instances",
+      "contentType": "application/json",
+      "body": "{\"processDefinitionId\":\"conformance-service\"}",
+      "credential": "invalid",
+      "status": 401,
+      "title": "UNAUTHORIZED",
+      "wwwAuthenticate": [
+        "Bearer"
+      ],
+      "instancesAfter": 0
+    },
+    {
+      "name": "create-instance-forbidden",
+      "method": "POST",
+      "path": "/v2/process-instances",
+      "contentType": "application/json",
+      "body": "{\"processDefinitionId\":\"conformance-service\"}",
+      "credential": "valid",
+      "grants": [
+        {
+          "resourceType": "SYSTEM",
+          "permissions": [
+            "READ"
+          ]
+        }
+      ],
+      "status": 403,
+      "title": "FORBIDDEN",
+      "wwwAuthenticate": [],
+      "instancesAfter": 0
     }
   ]
 }

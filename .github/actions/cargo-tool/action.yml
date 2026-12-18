@@ -31,14 +31,14 @@ runs:
   steps:
     - id: cache
       if: inputs.cache-scope == 'ci'
-      uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
       with:
         path: ~/.cargo/bin/${{ inputs.bin || inputs.tool }}
         key: cargo-tool-${{ runner.os }}-${{ runner.arch }}-${{ inputs.tool }}-${{ inputs.version }}
     - id: first
       if: steps.cache.outputs.cache-hit != 'true'
       continue-on-error: true
-      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
       with:
         tool: ${{ inputs.tool }}@${{ inputs.version }}
     - name: Back off before retrying the upstream fetch
@@ -46,7 +46,7 @@ runs:
       shell: bash
       run: sleep 30
     - if: steps.cache.outputs.cache-hit != 'true' && steps.first.outcome == 'failure'
-      uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+      uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2
       with:
         tool: ${{ inputs.tool }}@${{ inputs.version }}
     - name: Verify ${{ inputs.tool }}

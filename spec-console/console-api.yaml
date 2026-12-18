@@ -234,6 +234,7 @@ paths:
         - { name: incidentKey, in: path, required: true, schema: { type: string } }
       responses:
         '204': { description: The incident was resolved }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '409': { $ref: '#/components/responses/Conflict' }
         '500': { $ref: '#/components/responses/InternalError' }
@@ -255,6 +256,7 @@ paths:
         - { name: key, in: path, required: true, schema: { type: string } }
       responses:
         '204': { description: The instance was cancelled }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -277,6 +279,7 @@ paths:
       responses:
         '204': { description: The instance was suspended }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -298,6 +301,7 @@ paths:
       responses:
         '204': { description: The instance was resumed }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -321,6 +325,7 @@ paths:
       responses:
         '204': { description: The variables were merged }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '404': { $ref: '#/components/responses/NotFound' }
         '500': { $ref: '#/components/responses/InternalError' }
         '503': { $ref: '#/components/responses/ServiceUnavailable' }
@@ -824,6 +829,7 @@ paths:
             application/json:
               schema: { $ref: '#/components/schemas/ProjectConfig' }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '409': { $ref: '#/components/responses/Conflict' }
 
   /projects/{name}/files:
     get:
@@ -855,6 +861,7 @@ paths:
       responses:
         '204': { description: Saved }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
     post:
       operationId: createProjectPath
       tags: [projects]
@@ -868,6 +875,7 @@ paths:
       responses:
         '201': { description: Created }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
         '409': { $ref: '#/components/responses/Conflict' }
     delete:
       operationId: deleteProjectPath
@@ -879,6 +887,7 @@ paths:
       responses:
         '204': { description: Deleted }
         '400': { $ref: '#/components/responses/BadRequest' }
+        '403': { $ref: '#/components/responses/Forbidden' }
 
   /projects/{name}/run:
     post:
@@ -899,6 +908,13 @@ paths:
       operationId: stopProject
       tags: [projects]
       summary: Stop a running project
+      description: >-
+        Returns 200 only once the project has reached a terminal phase, so a
+        client may save the config, rename or delete the project immediately
+        after a 200. The wait is bounded: a child not reaped in time has its
+        process group hard-killed, and if the project still is not terminal
+        (e.g. startup in flight) the call fails with 400 and the project stays
+        busy. Stopping a project that is not running is a no-op.
       parameters: [ { $ref: '#/components/parameters/NamePath' } ]
       responses:
         '200':
@@ -906,6 +922,7 @@ paths:
           content:
             application/json:
               schema: { $ref: '#/components/schemas/RunState' }
+        '400': { $ref: '#/components/responses/BadRequest' }
         '404': { $ref: '#/components/responses/NotFound' }
 
   /projects/{name}/rename:
@@ -1587,6 +1604,11 @@ components:
   responses:
     BadRequest:
       description: Invalid request
+      content:
+        text/plain:
+          schema: { type: string }
+    Forbidden:
+      description: Forbidden (e.g. the project config file via the file API)
       content:
         text/plain:
           schema: { type: string }

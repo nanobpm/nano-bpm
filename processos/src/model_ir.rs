@@ -182,6 +182,7 @@ fn kind_keyword(kind: &ElementKind) -> &'static str {
         ElementKind::LinkIntermediateThrowEvent { .. } => "linkIntermediateThrowEvent",
         ElementKind::LinkIntermediateCatchEvent { .. } => "linkIntermediateCatchEvent",
         ElementKind::Task => "task",
+        ElementKind::ReceiveTask { .. } => "receiveTask",
         ElementKind::ScriptTask { .. } => "scriptTask",
         ElementKind::CallActivity { .. } => "callActivity",
         ElementKind::SignalIntermediateCatchEvent { .. } => "signalIntermediateCatchEvent",
@@ -309,6 +310,10 @@ fn render_kind_attrs(kind: &ElementKind, attrs: &mut Vec<String>) {
             attrs.push(format!("repeating {repeating}"));
         }
         ElementKind::MessageIntermediateCatchEvent {
+            message_name,
+            correlation_key,
+        }
+        | ElementKind::ReceiveTask {
             message_name,
             correlation_key,
         } => {
@@ -1391,6 +1396,7 @@ impl<'a> Parser<'a> {
         Ok((
             from,
             SequenceFlow {
+                id: None,
                 to,
                 condition,
                 is_default,
@@ -1495,6 +1501,10 @@ fn build_kind(keyword: &str, id: &str, attrs: &mut NodeAttrs) -> Result<ElementK
             }
         }
         "messageIntermediateCatchEvent" => ElementKind::MessageIntermediateCatchEvent {
+            message_name: attrs.require("message", id)?,
+            correlation_key: attrs.require("correlationKey", id)?,
+        },
+        "receiveTask" => ElementKind::ReceiveTask {
             message_name: attrs.require("message", id)?,
             correlation_key: attrs.require("correlationKey", id)?,
         },
@@ -2096,6 +2106,11 @@ mod tests {
             let mut m = els.clone();
             for el in m.values_mut() {
                 el.name = None;
+                // The IR does not carry BPMN flow ids (#3241); the emitter
+                // synthesizes fresh ones.
+                for f in &mut el.outgoing {
+                    f.id = None;
+                }
             }
             m
         }
@@ -2199,8 +2214,19 @@ mod tests {
         let model = v["model"].as_str().expect("model xml");
         let reparsed = parse_bpmn(model).expect("written model parses");
         let orig = parse_bpmn(LOAN_BPMN).expect("orig parses");
+        // Flow ids are synthesized by the emitter, not carried by the IR (#3241).
+        let no_flow_ids = |els: &std::collections::BTreeMap<String, Element>| {
+            let mut m = els.clone();
+            for el in m.values_mut() {
+                for f in &mut el.outgoing {
+                    f.id = None;
+                }
+            }
+            m
+        };
         assert_eq!(
-            reparsed[0].elements, orig[0].elements,
+            no_flow_ids(&reparsed[0].elements),
+            no_flow_ids(&orig[0].elements),
             "write_model_ir preserves the executable model"
         );
         // The finding surface is present (analyze_model ran on the written model).

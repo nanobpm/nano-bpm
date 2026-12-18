@@ -345,11 +345,42 @@ impl Engine {
         // subscription and the write check is two hash lookups (no scan, no
         // clone), so a large unrelated update batch costs O(referenced vars) per
         // subscription, never O(subscriptions x references x changed variables).
-        let mut candidates: Vec<Key> = self
-            .state
-            .conditional_subscriptions
-            .values()
+        // While a byte-bounded signal chunk drains recipient by recipient
+        // (#2584), visit only the changed instances' subscriptions plus those
+        // opened since the index was built (r4908279999): a full scan per
+        // recipient would make a broadcast quadratic.
+        if self.conditional_index.is_none() && self.signal_delivery_pending() {
+            self.conditional_index = Some(Box::new(ConditionalIndex::build(
+                &self.state.conditional_subscriptions,
+            )));
+        }
+        // Fold subscriptions opened since the last evaluation into the index and
+        // advance the watermark, so each one enters the index exactly once: a
+        // fixed watermark would re-visit every drain-opened subscription for
+        // every later recipient, making signal -> conditional catch quadratic.
+        if let Some(index) = self.conditional_index.as_deref_mut() {
+            index.absorb_fresh(&self.state.conditional_subscriptions);
+        }
+        let scope: Option<Vec<Key>> = self.conditional_index.as_deref().map(|index| {
+            let mut keys: BTreeSet<Key> = opened.iter().copied().collect();
+            for instance_key in changed.keys() {
+                if let Some(subs) = index.by_instance.get(instance_key) {
+                    keys.extend(subs.iter().copied());
+                }
+            }
+            keys.into_iter().collect()
+        });
+        let subs: Box<dyn Iterator<Item = &state::ConditionalSubscription>> = match &scope {
+            Some(keys) => Box::new(
+                keys.iter()
+                    .filter_map(|k| self.state.conditional_subscriptions.get(k)),
+            ),
+            None => Box::new(self.state.conditional_subscriptions.values()),
+        };
+        let mut candidates: Vec<Key> = subs
             .filter(|s| {
+                #[cfg(test)]
+                super::resolve::note_conditional_candidate_visit();
                 s.state == state::MessageSubscriptionState::Open
                     && (opened.contains(&s.key)
                         || changed.get(&s.instance_key).is_some_and(|writes| {
@@ -1742,4 +1773,50 @@ pub(crate) fn event_gateway_race_index(
         }
     }
     EventGatewayRaceIndex { owners }
+}
+
+/// Open conditional subscription keys grouped by owning instance, snapshotted
+/// once per broadcast continuation chain (see `Engine::conditional_index`). Subscriptions minted
+/// later have keys above `watermark` and are found by a range scan; removed or
+/// settled ones are filtered by the caller's state re-check.
+#[derive(Debug)]
+pub(super) struct ConditionalIndex {
+    pub(super) watermark: Option<Key>,
+    pub(super) by_instance: BTreeMap<Key, Vec<Key>>,
+}
+
+impl ConditionalIndex {
+    pub(super) fn build(subs: &BTreeMap<Key, state::ConditionalSubscription>) -> Self {
+        let mut by_instance: BTreeMap<Key, Vec<Key>> = BTreeMap::new();
+        for (key, sub) in subs {
+            #[cfg(test)]
+            super::resolve::note_conditional_index_build_visit();
+            if sub.state == state::MessageSubscriptionState::Open {
+                by_instance.entry(sub.instance_key).or_default().push(*key);
+            }
+        }
+        Self {
+            watermark: subs.keys().next_back().copied(),
+            by_instance,
+        }
+    }
+
+    /// Index every subscription keyed above the watermark, then move the
+    /// watermark to the current maximum key. Keys are minted monotonically, so
+    /// each subscription is absorbed exactly once.
+    pub(super) fn absorb_fresh(&mut self, subs: &BTreeMap<Key, state::ConditionalSubscription>) {
+        let fresh = match self.watermark {
+            Some(w) => subs.range((std::ops::Bound::Excluded(w), std::ops::Bound::Unbounded)),
+            None => subs.range(..),
+        };
+        for (key, sub) in fresh {
+            if sub.state == state::MessageSubscriptionState::Open {
+                self.by_instance
+                    .entry(sub.instance_key)
+                    .or_default()
+                    .push(*key);
+            }
+            self.watermark = Some(*key);
+        }
+    }
 }

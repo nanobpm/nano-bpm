@@ -92,7 +92,10 @@ fn load_golden_snapshot() -> EngineSnapshot {
 #[test]
 fn golden_journal_replays_into_expected_state() {
     let journal = load_golden_journal();
-    let golden = load_golden_snapshot();
+    let mut golden = load_golden_snapshot();
+    // Serde-skipped derived indexes are rebuilt on restore; do the same here.
+    golden.state.rebuild_armed_timer_index();
+    golden.state.rebuild_element_resource_index();
 
     let engine = Engine::replay_partition(golden.partition_id, journal);
 
@@ -247,6 +250,14 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
         for (key, instance) in expected_state.instances.iter_mut() {
             if let Some(epoch) = terminal_epoch_by_instance.get(key) {
                 instance.terminated_epoch = *epoch;
+            }
+        }
+        // Likewise the #3391 migration log: archived snapshots predate it
+        // and load it empty, but replay records it from the journal's own
+        // `ProcessInstanceMigrated` events.
+        for (key, instance) in expected_state.instances.iter_mut() {
+            if let Some(replayed_instance) = replayed_state.instances.get(key) {
+                instance.migrations = replayed_instance.migrations.clone();
             }
         }
         assert_eq!(

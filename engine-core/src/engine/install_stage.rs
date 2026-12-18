@@ -290,6 +290,26 @@ pub struct InstallFragment {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub identity: bool,
+    /// The model-shape capabilities (#2750) the record this slice belongs
+    /// to needs, stamped from the typed record on EVERY slice (never
+    /// inferred from the bytes), so the transport gates a fragment-only
+    /// batch exactly like the whole record. Omitted when empty.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub model_capabilities: Vec<String>,
+    /// The record this slice belongs to carries partition 0's identity
+    /// revisions (#2803, [`crate::Event::carries_identity_revision`]),
+    /// stamped from the typed record when it is cut, on EVERY slice, so the
+    /// transport requires `identity-revision-v1` for a fragmented stamped
+    /// record whose envelope has no `events`. Never inferred from the bytes.
+    /// Additive: older fragments decode as `false`.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub revision: bool,
 }
 
 impl InstallFragment {

@@ -56,8 +56,9 @@ pub struct GateInputs {
     pub api_token_env: Option<String>,
     /// Loopback allow lists.
     pub loopback: LoopbackProvider,
-    /// Paths served without authentication (`/health`, webhook ingress).
-    pub exempt: fn(&str) -> bool,
+    /// Requests served without authentication (`/health`, webhook ingress,
+    /// an app's agentic WebSocket upgrade).
+    pub exempt: fn(&RequestParts<'_>) -> bool,
     /// The cluster secret set admitting peers on `/cluster`.
     pub cluster_secrets: Option<Arc<SharedClusterSecrets>>,
     /// The cluster secret header name.
@@ -102,9 +103,22 @@ impl SecurityGate {
         )?;
         let exempt = inputs.exempt;
         let login = built.console_login.is_some();
+        // A verified client certificate is a gateway credential only when the
+        // `client-cert` identity provider is in the chain (#2630). With
+        // transport-only mTLS the certificate authenticates nothing here, so
+        // it must not suppress a self-authenticating exemption (an agentic
+        // upgrade the app checks itself would otherwise become a 401).
+        let cert_identity = file
+            .security
+            .provider_order()
+            .contains(&nano_server_net::security::config::ProviderName::ClientCert);
         let mut providers: Vec<Arc<dyn AuthProvider>> = vec![Arc::new(ExemptPaths {
-            exempt: Box::new(move |path: &str| {
-                exempt(path) || (login && console_login::is_auth_path(path))
+            exempt: Box::new(move |req: &RequestParts<'_>| {
+                let mut seen = *req;
+                if !cert_identity {
+                    seen.client_cert = None;
+                }
+                exempt(&seen) || (login && console_login::is_auth_path(req.path))
             }),
         })];
         if let Some(secrets) = inputs.cluster_secrets {
@@ -208,6 +222,56 @@ impl RequestGate for SecurityGate {
         // password and must not take (or be shed for want of) a permit.
         !self.is_metrics_exempt(req) && self.chain.is_expensive(req)
     }
+}
+
+/// Requests the remote-peer bearer layer exempts (issue #2299): the liveness
+/// probe, the public `/v2/status` and `/v2/license` endpoints (#2925) and
+/// cluster-wide `/cluster/v2/status{,/upgrade}` (#3210), a signed
+/// document link, which carries its own credential (#2905), and the
+/// self-authenticating console routes (the webhook ingresses, which carry their
+/// own per-trigger secret, and an app's agentic WebSocket upgrade, which the
+/// app authenticates, issue #2917).
+pub(crate) fn remote_auth_exempt(req: &RequestParts<'_>) -> bool {
+    req.path == "/health"
+        || is_public_api_path(req.path)
+        || req.path.starts_with(crate::documents::LINK_PREFIX)
+        || is_self_authenticating_request(req)
+}
+
+/// The v2 routes Camunda serves unauthenticated (`SecurityPaths`
+/// `UNPROTECTED_API_PATHS`; the spec declares both `security: []`):
+/// `GET /v2/status` (`spec/cluster.yaml`) and `GET /v2/license`
+/// (`spec/licenses.yaml`). Relative to `/v2`.
+const PUBLIC_API_ROUTES: &[&str] = &["/status", "/license"];
+
+/// Whether `path` is a [`PUBLIC_API_ROUTES`] entry, served unprefixed or under
+/// the default physical tenant only (`/physical-tenants/{other}/v2/...` is a
+/// 404, which stays authenticated).
+fn is_public_api_path(path: &str) -> bool {
+    let rest = path
+        .strip_prefix("/physical-tenants/default")
+        .unwrap_or(path)
+        .strip_prefix("/v2");
+    rest.is_some_and(|r| PUBLIC_API_ROUTES.contains(&r)) || PUBLIC_CLUSTER_ROUTES.contains(&path)
+}
+
+/// The cluster-wide routes Camunda 8.10 serves unauthenticated on the bare
+/// root (`spec/cluster-admin.yaml` `getClusterStatus` /
+/// `getClusterUpgradeStatus`, both `security: []`; #3210). Absolute paths.
+const PUBLIC_CLUSTER_ROUTES: &[&str] = &["/cluster/v2/status", "/cluster/v2/status/upgrade"];
+
+/// Those routes exist only with the `console` feature. Gating a helper
+/// (rather than a statement inside `remote_auth_exempt`) keeps both feature
+/// builds a single boolean expression, which `clippy::needless_bool` (Rust
+/// 1.100, #2540) otherwise flags in the default build.
+#[cfg(feature = "console")]
+fn is_self_authenticating_request(req: &RequestParts<'_>) -> bool {
+    nano_server_console::local_operator::is_self_authenticating_request(req)
+}
+
+#[cfg(not(feature = "console"))]
+fn is_self_authenticating_request(_req: &RequestParts<'_>) -> bool {
+    false
 }
 
 /// `security hash --kind token|password`: hashes `secret` with the owning
@@ -419,7 +483,7 @@ mod tests {
         GateInputs {
             api_token_env: token.map(str::to_string),
             loopback: LoopbackProvider::default(),
-            exempt: |p| p == "/health",
+            exempt: remote_auth_exempt,
             cluster_secrets: None,
             cluster_header: "x-nano-cluster-secret",
         }
@@ -441,6 +505,84 @@ mod tests {
 
     const SYSTEM_READ: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"SYSTEM\"\nresource-ids = [\"*\"]\npermissions = [\"READ\"]\n";
     const JOB_WORK: &str = "[[security.authorizations.grants]]\nowner-type = \"principal\"\nowner-id = \"static:default\"\nresource-type = \"JOB\"\nresource-ids = [\"*\"]\npermissions = [\"WORK\"]\n";
+
+    /// #2630 review: with transport-only mTLS (`client-cert` not in
+    /// `security.providers`) a presented certificate is no gateway credential,
+    /// so an app's agentic upgrade stays exempt (the SECURE-mode app checks its
+    /// own token) instead of a 401. With the `client-cert` provider enabled the
+    /// certificate is verified by the chain instead (pinned by
+    /// `local_operator::tests::certificate_only_agentic_upgrade_is_not_exempt`).
+    #[cfg(feature = "console")]
+    #[test]
+    fn transport_only_mtls_keeps_agentic_upgrade_exempt() {
+        use axum::http::{HeaderMap, header};
+        let mut headers = HeaderMap::new();
+        headers.insert(header::UPGRADE, "websocket".parse().unwrap());
+        headers.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let der = [0u8; 4];
+        let path = "/console/app-view/acme/agentic";
+        let gate = SecurityGate::build(
+            &parse("[security]\nproviders = [\"static-tokens\"]\n"),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        let req = RequestParts::new(&headers, Some(remote), path, None)
+            .with_method(&Method::GET)
+            .with_client_cert(&der);
+        assert!(matches!(
+            gate.check(&Method::GET, &req),
+            GateVerdict::Allow(_)
+        ));
+    }
+
+    #[test]
+    fn public_status_and_license_are_neither_authenticated_nor_authorized() {
+        // #2925 review: `/v2/status` is declared public (`security: []`); with
+        // grants enabled, a remote caller without a credential (and without a
+        // System read grant) must still be served, not 401/403.
+        use axum::http::HeaderMap;
+        let headers = HeaderMap::new();
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        for grants in ["", SYSTEM_READ, JOB_WORK] {
+            let gate = grants_gate(grants);
+            for path in [
+                "/v2/status",
+                "/physical-tenants/default/v2/status",
+                "/v2/license",
+                "/physical-tenants/default/v2/license",
+                "/cluster/v2/status",
+                "/cluster/v2/status/upgrade",
+            ] {
+                let req = RequestParts::new(&headers, Some(remote), path, None);
+                assert!(
+                    matches!(gate.check(&Method::GET, &req), GateVerdict::Allow(_)),
+                    "{path} grants {grants:?}"
+                );
+            }
+            // Other tenants and lookalike paths stay authenticated.
+            for path in [
+                "/physical-tenants/other/v2/status",
+                "/v2/status/x",
+                "/v2/statusx",
+                "/physical-tenants/other/v2/license",
+                "/v2/license/x",
+                "/license",
+                "/physical-tenants/default/license",
+                "/cluster/v2/status/x",
+                "/cluster/v2/topology",
+                "/physical-tenants/default/cluster/v2/status",
+                "/v2/cluster/v2/status",
+            ] {
+                let req = RequestParts::new(&headers, Some(remote), path, None);
+                assert!(
+                    matches!(gate.check(&Method::GET, &req), GateVerdict::Unauthorized(_)),
+                    "{path} grants {grants:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn exempt_health_is_not_authorized_against_grants() {

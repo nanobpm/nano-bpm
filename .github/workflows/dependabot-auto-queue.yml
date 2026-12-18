@@ -9,10 +9,16 @@
 # 1. `queue` (on CI / Dependency audit completion): queues a Dependabot PR by posting
 #    `@mergifyio queue` once it is green. The decision is
 #    scripts/dependabot-auto-queue.mjs: author dependabot[bot], base main, not
-#    draft, mergeable, no failing or pending check, and every required check
+#    draft, mergeable, no failing or pending required check, and every required check
 #    from the AGENTS.md merge-protocol in an accepted conclusion. A hidden
-#    per-head-SHA marker in the comment prevents double-queueing. The queue
+#    per-head-SHA marker in the comment prevents double-queueing. Only the
+#    required checks gate (#3193); a required check whose latest run was
+#    cancelled (not superseded) has its run re-run once per head SHA. The queue
 #    still rebases the PR on `main` and the `merge_protections` gate applies.
+#
+#    The same job also runs hourly (dependabot-auto-queue-sweep.yml calls this
+#    workflow) and on workflow_dispatch over every open Dependabot PR, so a PR
+#    whose evaluation skipped is retried (#3089, #3179).
 #
 # 2. `rerun-ci` (after the secret-free "Dependabot push" workflow): CI runs on
 #    pull_request only for
@@ -36,7 +42,7 @@
 #
 # Both jobs run in the base-branch context (workflow_run)
 # and never check out or execute PR code. Guarded by
-# console/scripts/merge-gates.test.mjs and scripts/dependabot-auto-queue.test.mjs.
+# scripts/merge-gates.test.mjs and scripts/dependabot-auto-queue.test.mjs.
 
 name: Dependabot auto-queue
 
@@ -64,6 +70,19 @@ on:
       # Also the secret-free signal for `rerun-ci`.
       - Dependabot push
     types: [completed]
+  # Sweep (#3089): a workflow_run completion is the only other trigger, so a
+  # PR whose last evaluation skipped (mergeable=UNKNOWN after the bounded
+  # poll, a missed trigger, a superseded cancelled run) was never looked at
+  # again. Hourly, dependabot-auto-queue-sweep.yml calls this workflow, so the
+  # same `queue` job and the same decide() run over every open Dependabot PR
+  # into main. The cron lives there, not here: declared on this busy
+  # workflow_run workflow, GitHub never fired it (#3179), while every
+  # scheduled workflow without workflow_run ran.
+  # scripts/schedule-liveness.test.mjs keeps workflow_run off every
+  # scheduled workflow. The cron proved unreliable too (15h+ lag), so the
+  # caller also fires on every push to main; `push` takes the sweep path.
+  workflow_call:
+  workflow_dispatch:
 
 permissions:
   contents: read
@@ -72,16 +91,20 @@ jobs:
   queue:
     name: queue green Dependabot PR
     if: >-
-      github.event_name == 'workflow_run' &&
+      github.event_name == 'schedule' ||
+      github.event_name == 'push' ||
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'workflow_run' &&
       github.event.workflow_run.event == 'pull_request' &&
       github.event.workflow_run.head_branch != '' &&
-      startsWith(github.event.workflow_run.head_branch, 'dependabot/')
+      startsWith(github.event.workflow_run.head_branch, 'dependabot/'))
     runs-on: ubuntu-24.04
     concurrency:
-      # Per PR branch, not per triggering SHA: a late completion for an older
-      # commit reads the same current head as a newer one, and both must not
-      # race past the marker check and post duplicate queue comments.
-      group: dependabot-auto-queue-${{ github.event.workflow_run.head_branch }}
+      # One shared group for every trigger (#2686): a per-branch run and the
+      # sweep evaluate the same PRs, so separate groups would let both pass
+      # the per-SHA marker check and post duplicate queue comments. A pending
+      # run GitHub replaces in this group is re-evaluated by the hourly sweep.
+      group: dependabot-auto-queue
       cancel-in-progress: false
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -101,15 +124,23 @@ jobs:
         env:
           GH_TOKEN: ${{ steps.app-token.outputs.token }}
           REPO: ${{ github.repository }}
+          EVENT: ${{ github.event_name }}
           HEAD_SHA: ${{ github.event.workflow_run.head_sha }}
           QUEUE_BOT: ${{ steps.app-token.outputs.app-slug }}
         run: |
           set -euo pipefail
-          prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '.[] | select(.state == "open") | .number')
+          if [ "$EVENT" = "workflow_run" ]; then
+            prs=$(gh api "repos/$REPO/commits/$HEAD_SHA/pulls" --jq '.[] | select(.state == "open") | .number')
+          else
+            # Sweep: every open Dependabot PR into main; decide() still
+            # re-checks author, base and draft for each.
+            prs=$(gh pr list -R "$REPO" --author "app/dependabot" --base main --state open \
+              --limit 200 --json number --jq '.[].number')
+          fi
           for pr in $prs; do
             # GitHub computes `mergeable` lazily and reports UNKNOWN until it has.
-            # Nothing re-triggers this job after the last check completes, so a
-            # skip on UNKNOWN would leave a green PR unqueued: poll (bounded).
+            # Poll (bounded) so the common case queues now; the hourly sweep
+            # retries a PR that is still UNKNOWN after the polls (#3089).
             for attempt in 1 2 3 4 5 6; do
               gh pr view "$pr" -R "$REPO" \
                 --json author,baseRefName,isDraft,mergeable,headRefOid,statusCheckRollup > view.json
@@ -130,6 +161,35 @@ jobs:
               node -e 'import("./scripts/dependabot-auto-queue.mjs").then(m => process.stdout.write(m.queueComment(process.argv[1])))' \
                 "$(jq -r .headRefOid pr.json)" > body.md
               gh pr comment "$pr" -R "$REPO" --body-file body.md
+            elif [ "${decision%% *}" = "rerun" ]; then
+              # A required check whose latest run was cancelled and nothing
+              # superseded it (#3193): re-run exactly those cancelled JOBS
+              # (never `--failed`, which would also retry genuinely failed
+              # jobs) ONCE per head, recorded by a marker comment that
+              # decide() counts. Uses the App token (no job-level grant:
+              # workflow_call callers grant only contents: read).
+              jobs=${decision#rerun }
+              # decide() names at most one job per workflow run (GitHub refuses
+              # a second job rerun while the run's new attempt is queued); the
+              # run's other cancelled jobs follow on a later sweep.
+              # Reserve BEFORE requesting: the marker comment is posted first,
+              # so an accepted rerun can never go unrecorded (a failed post
+              # after GitHub accepted it would let a later cancellation bypass
+              # the one-rerun bound). No reservation, no rerun. A refused rerun
+              # (e.g. a sibling job id from a stale attempt — "only jobs from
+              # the current attempt can be re-run") keeps its reservation, so
+              # the next sweep holds the check with hand-rerun guidance instead
+              # of retrying an ineligible job forever (fail closed).
+              # shellcheck disable=SC2086 # jobs is a space-separated id list
+              node scripts/dependabot-auto-queue.mjs pr.json --rerun-comment $jobs > body.md
+              if ! gh pr comment "$pr" -R "$REPO" --body-file body.md; then
+                echo "::warning::PR #$pr: could not record the rerun reservation; not re-running (the next sweep retries)"
+                continue
+              fi
+              for job in $jobs; do
+                gh run rerun --job "$job" -R "$REPO" ||
+                  echo "::warning::PR #$pr: gh run rerun --job $job was refused; its one rerun is spent, the next sweep holds it for a hand rerun"
+              done
             fi
           done
 

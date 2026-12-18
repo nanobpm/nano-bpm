@@ -34,6 +34,7 @@ pub mod authz;
 pub mod authz_kernel;
 mod permissions;
 mod policy_transition;
+pub mod revision;
 mod validate;
 
 #[cfg(test)]
@@ -565,8 +566,9 @@ pub enum IdentityRecord {
     /// receiver's. Only the deployment reconcile and replica seed emit it
     /// (never a command), so a partition that missed a live copy converges;
     /// live copies are idempotent and installed in partition 0's commit order
-    /// under the deployment pipeline, so a late one re-applied after a sync
-    /// ends at partition 0's state.
+    /// under the deployment pipeline. Ordering across leader changes is not
+    /// guaranteed, so both carry partition 0's revision (#2803): a sync older
+    /// than the receiver's state, or a delta not newer, is skipped.
     Synced(Box<IdentityState>),
     /// The enforcement policy now in force (#2827): the full post-change
     /// policy, so re-applying it is idempotent. Additive new variant.
@@ -584,6 +586,90 @@ impl IdentityRecord {
             IdentityRecord::Synced(state) => !state.enforcement.is_off(),
             _ => false,
         }
+    }
+
+    /// The record undoing this create/update (its delete, or a
+    /// membership's removal), for the sync merge (#2803). `None` for
+    /// records that are not entity upserts.
+    fn removal(&self) -> Option<IdentityRecord> {
+        Some(match self.clone() {
+            IdentityRecord::UserCreated(u) | IdentityRecord::UserUpdated(u) => {
+                IdentityRecord::UserDeleted(u)
+            }
+            IdentityRecord::GroupCreated(e) | IdentityRecord::GroupUpdated(e) => {
+                IdentityRecord::GroupDeleted(e)
+            }
+            IdentityRecord::RoleCreated(e) | IdentityRecord::RoleUpdated(e) => {
+                IdentityRecord::RoleDeleted(e)
+            }
+            IdentityRecord::TenantCreated(e) | IdentityRecord::TenantUpdated(e) => {
+                IdentityRecord::TenantDeleted(e)
+            }
+            IdentityRecord::MappingRuleCreated(m) | IdentityRecord::MappingRuleUpdated(m) => {
+                IdentityRecord::MappingRuleDeleted(m)
+            }
+            IdentityRecord::AuthorizationCreated(a) | IdentityRecord::AuthorizationUpdated(a) => {
+                IdentityRecord::AuthorizationDeleted(a)
+            }
+            IdentityRecord::MemberAdded(m) => IdentityRecord::MemberRemoved(m),
+            _ => return None,
+        })
+    }
+
+    /// Whether this record is a whole-state sync carrying partition 0's
+    /// revisions (#2803), fields a pre-revision binary would drop.
+    pub fn carries_identity_revision(&self) -> bool {
+        match self {
+            IdentityRecord::Synced(state) => {
+                state.revision != 0 || !state.entity_revisions.is_empty()
+            }
+            _ => false,
+        }
+    }
+
+    /// The identity of the entity a delta changes (#2803), shared by its
+    /// create, update and delete (and a membership's add and remove), so
+    /// their revisions are compared per entity. `None` for whole-state and
+    /// monotonic records.
+    pub fn entity_key(&self) -> Option<String> {
+        Some(match self {
+            IdentityRecord::UserCreated(u)
+            | IdentityRecord::UserUpdated(u)
+            | IdentityRecord::UserDeleted(u) => format!("user\u{0}{}", u.username),
+            IdentityRecord::GroupCreated(e)
+            | IdentityRecord::GroupUpdated(e)
+            | IdentityRecord::GroupDeleted(e) => format!("group\u{0}{}", e.id),
+            IdentityRecord::RoleCreated(e)
+            | IdentityRecord::RoleUpdated(e)
+            | IdentityRecord::RoleDeleted(e) => format!("role\u{0}{}", e.id),
+            IdentityRecord::TenantCreated(e)
+            | IdentityRecord::TenantUpdated(e)
+            | IdentityRecord::TenantDeleted(e) => format!("tenant\u{0}{}", e.id),
+            IdentityRecord::MappingRuleCreated(m)
+            | IdentityRecord::MappingRuleUpdated(m)
+            | IdentityRecord::MappingRuleDeleted(m) => {
+                format!("mapping-rule\u{0}{}", m.mapping_rule_id)
+            }
+            IdentityRecord::AuthorizationCreated(a)
+            | IdentityRecord::AuthorizationUpdated(a)
+            | IdentityRecord::AuthorizationDeleted(a) => format!("authorization\u{0}{}", a.key),
+            // Several free-form ids: each is length-prefixed, so an id
+            // containing the separator cannot make two memberships share a
+            // key (the single-id keys above are unambiguous: the kind
+            // prefix holds no NUL, so the first NUL ends it).
+            IdentityRecord::MemberAdded(m) | IdentityRecord::MemberRemoved(m) => format!(
+                "member\u{0}{:?}\u{0}{}:{}\u{0}{:?}\u{0}{}:{}",
+                m.target,
+                m.target_id.len(),
+                m.target_id,
+                m.entity_type,
+                m.entity_id.len(),
+                m.entity_id
+            ),
+            IdentityRecord::Initialized
+            | IdentityRecord::Synced(_)
+            | IdentityRecord::EnforcementPolicySet(_) => return None,
+        })
     }
 
     /// The entity key this record carries (0 for keyless records).
@@ -674,6 +760,26 @@ impl IdentityRecord {
     }
 }
 
+/// The `400` detail Camunda 8.10 answers when a request names a non-default
+/// tenant while multi-tenancy is disabled (#3207): `None` when `tenant_id` is
+/// absent or the default tenant, or when the enforcement policy has
+/// multi-tenancy checks enabled. The ONE rule and wording every tenant-scoped
+/// endpoint (native gateway and engine-wasm) shares, so neither can drift.
+pub fn multi_tenancy_disabled_rejection(
+    state: &IdentityState,
+    tenant_id: Option<&str>,
+    operation: &str,
+) -> Option<String> {
+    let other = tenant_id.filter(|t| *t != crate::DEFAULT_TENANT)?;
+    if state.enforcement.multi_tenancy_checks_enabled {
+        return None;
+    }
+    Some(format!(
+        "Expected to handle request {operation} with tenant identifier '{other}', \
+         but multi-tenancy is disabled"
+    ))
+}
+
 /// The identity state of a partition, folded only from
 /// [`crate::Event::IdentityChanged`] records.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -696,8 +802,12 @@ pub struct IdentityState {
     /// Mapping rules by id.
     #[cfg_attr(feature = "serde", serde(default))]
     pub mapping_rules: BTreeMap<String, MappingRule>,
-    /// Authorizations by key.
-    #[cfg_attr(feature = "serde", serde(default))]
+    /// Authorizations by key. Decoded with [`authorizations_by_key`] so the
+    /// state also decodes when a tagged envelope buffers it (#2805).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, deserialize_with = "authorizations_by_key")
+    )]
     pub authorizations: BTreeMap<Key, Authorization>,
     /// Every membership.
     #[cfg_attr(feature = "serde", serde(default))]
@@ -709,12 +819,98 @@ pub struct IdentityState {
         serde(default, skip_serializing_if = "authz::AuthorizationPolicy::is_off")
     )]
     pub enforcement: authz::AuthorizationPolicy,
+    /// Partition 0's identity revision this state reflects (#2803): the
+    /// revision of the last stamped change folded in, carried by a
+    /// [`IdentityRecord::Synced`] so a stale sync or delta is rejected
+    /// ([`revision::admit`]). 0 (unstamped) is omitted, so states written
+    /// before it keep their encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "revision_is_unstamped")
+    )]
+    pub revision: u64,
+    /// Partition 0's revision of the last stamped change to each entity
+    /// (#2803), keyed by [`IdentityRecord::entity_key`]. A delta is admitted
+    /// only when newer than ITS entity's revision, so deltas for unrelated
+    /// entities may arrive in any order; a delete keeps its entry (a
+    /// tombstone), so a delayed create cannot resurrect the entity. Omitted
+    /// when empty, so states written before it keep their encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+    )]
+    pub entity_revisions: BTreeMap<String, u64>,
+    /// The highest revision of a whole-state sync this state installed as
+    /// newer than itself (#2803): the full-sync baseline watermark. Unstamped
+    /// entities carry no entity revision, so a sync older than this baseline
+    /// never rewinds them (a deletion before stamping began has no
+    /// tombstone). 0 (none) is omitted, so states written before it keep
+    /// their encoding.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "revision_is_unstamped")
+    )]
+    pub sync_baseline: u64,
+}
+
+/// Decodes [`IdentityState::authorizations`], accepting each map key as a
+/// number or as its decimal string (#2805). The encoding is unchanged (JSON
+/// object keys are always strings), but serde's buffered decoding inside an
+/// internally tagged enum (e.g. the falcon `installDeployment` frame) hands
+/// the keys over as strings, which a plain `u64` key refuses.
+#[cfg(feature = "serde")]
+fn authorizations_by_key<'de, D>(d: D) -> Result<BTreeMap<Key, Authorization>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    /// A map key given as a number or as its decimal string.
+    #[derive(PartialEq, Eq, PartialOrd, Ord)]
+    struct LenientKey(Key);
+    impl<'de> serde::Deserialize<'de> for LenientKey {
+        fn deserialize<D2: serde::Deserializer<'de>>(d: D2) -> Result<Self, D2::Error> {
+            struct V;
+            impl serde::de::Visitor<'_> for V {
+                type Value = LenientKey;
+                fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+                    f.write_str("an authorization key (u64 or decimal string)")
+                }
+                fn visit_u64<E: serde::de::Error>(self, v: u64) -> Result<LenientKey, E> {
+                    Ok(LenientKey(v))
+                }
+                fn visit_i64<E: serde::de::Error>(self, v: i64) -> Result<LenientKey, E> {
+                    Key::try_from(v).map(LenientKey).map_err(E::custom)
+                }
+                fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<LenientKey, E> {
+                    v.parse::<Key>().map(LenientKey).map_err(E::custom)
+                }
+            }
+            d.deserialize_any(V)
+        }
+    }
+    let raw: BTreeMap<LenientKey, Authorization> = serde::Deserialize::deserialize(d)?;
+    Ok(raw.into_iter().map(|(k, v)| (k.0, v)).collect())
+}
+
+#[cfg(feature = "serde")]
+fn revision_is_unstamped(r: &u64) -> bool {
+    *r == 0
 }
 
 impl IdentityState {
     /// Whether nothing was ever folded (snapshot elision).
     pub fn is_unused(&self) -> bool {
         self == &IdentityState::default()
+    }
+
+    /// This state's replicated content: without the node-local
+    /// [`Self::sync_baseline`] (#2803), which records which syncs THIS
+    /// partition installed and so legitimately differs between replicas of
+    /// the same identity state. Compare replicas through it.
+    pub fn replicated(&self) -> IdentityState {
+        IdentityState {
+            sync_baseline: 0,
+            ..self.clone()
+        }
     }
 
     /// The highest entity key held.
@@ -765,9 +961,214 @@ impl IdentityState {
         n
     }
 
-    /// Folds one record. Idempotent: every create/update is an upsert of the
-    /// full entity and every delete a removal.
-    pub fn apply(&mut self, record: &IdentityRecord) {
+    /// The revision partition 0 stamps on the next change it commits.
+    pub fn next_revision(&self) -> u64 {
+        self.revision.saturating_add(1)
+    }
+
+    /// Folds one record stamped with partition 0's `revision` (0 =
+    /// unstamped). A record older than this state's revision is skipped
+    /// (#2803), so a delayed sync or delta never rewinds an entity.
+    /// Returns whether the record was applied (completely, for a sync).
+    pub fn apply(&mut self, record: &IdentityRecord, revision: u64) -> bool {
+        use revision::{admit, Admission, RecordShape};
+        // An unstamped seed (captured before the first stamped change, or
+        // from an older binary) reaching a state that holds stamped changes
+        // merges like an older sync, so it never restores an entity deleted
+        // at a stamped revision nor erases its tombstone (#2803). A receiver
+        // with no stamped history replaces as before.
+        if let IdentityRecord::Synced(state) = record {
+            if state.revision == 0 && self.revision != 0 {
+                return self.merge_older_sync(state);
+            }
+        }
+        let entity = record.entity_key();
+        // Fail closed (#2803, decisions A and C): once this state holds
+        // stamped history, a revision-0 create/update cannot be told apart
+        // from a stale record, whether the entity is absent (it would be
+        // resurrected) or present (a delayed legacy update would restore an
+        // older value, e.g. a superseded password hash). The same holds for
+        // a delayed unstamped delete/member-remove, which would undo a later
+        // legacy re-create/re-add. Every unstamped entity delta is rejected;
+        // a legacy change this replica genuinely missed is repaired only by
+        // an authoritative full sync.
+        if revision == 0 && self.revision != 0 && entity.is_some() {
+            return false;
+        }
+        let (current, incoming, shape) = match (record, &entity) {
+            (IdentityRecord::Synced(state), _) => {
+                (self.revision, state.revision, RecordShape::Sync)
+            }
+            // A full sync this state installed covers every entity, so a
+            // delta is compared against it too: a delayed unstamped delta
+            // cannot rewind an entity the sync left absent (#2803).
+            (_, Some(key)) => (
+                self.entity_revisions
+                    .get(key)
+                    .copied()
+                    .unwrap_or(0)
+                    .max(self.sync_baseline),
+                revision,
+                RecordShape::Delta,
+            ),
+            (_, None) => (self.revision, revision, RecordShape::Monotonic),
+        };
+        let next = match admit(current, incoming, shape) {
+            Admission::Apply(next) => next,
+            Admission::Stale => {
+                // An older whole-state sync still repairs every entity this
+                // state holds no newer change to (#2803).
+                if let IdentityRecord::Synced(state) = record {
+                    return self.merge_older_sync(state);
+                }
+                return false;
+            }
+        };
+        self.fold(record);
+        match entity {
+            // A delta moves its entity's revision; the partition revision is
+            // the high-water mark over every admitted change.
+            Some(key) => {
+                if next != 0 {
+                    self.entity_revisions.insert(key, next);
+                }
+                self.revision = self.revision.max(next);
+            }
+            None => self.revision = next,
+        }
+        true
+    }
+
+    /// Every entity this state holds, as the record creating it, keyed by
+    /// [`IdentityRecord::entity_key`] (#2803).
+    fn entity_records(&self) -> BTreeMap<String, IdentityRecord> {
+        let mut out = Vec::new();
+        out.extend(
+            self.users
+                .values()
+                .cloned()
+                .map(IdentityRecord::UserCreated),
+        );
+        out.extend(
+            self.groups
+                .values()
+                .cloned()
+                .map(IdentityRecord::GroupCreated),
+        );
+        out.extend(
+            self.roles
+                .values()
+                .cloned()
+                .map(IdentityRecord::RoleCreated),
+        );
+        out.extend(
+            self.tenants
+                .values()
+                .cloned()
+                .map(IdentityRecord::TenantCreated),
+        );
+        out.extend(
+            self.mapping_rules
+                .values()
+                .cloned()
+                .map(IdentityRecord::MappingRuleCreated),
+        );
+        out.extend(
+            self.authorizations
+                .values()
+                .cloned()
+                .map(IdentityRecord::AuthorizationCreated),
+        );
+        out.extend(
+            self.memberships
+                .iter()
+                .cloned()
+                .map(IdentityRecord::MemberAdded),
+        );
+        out.into_iter()
+            .filter_map(|r| r.entity_key().map(|k| (k, r)))
+            .collect()
+    }
+
+    /// Merges a whole-state sync OLDER than this state (#2803): a partition
+    /// that missed change 9 but already holds an unrelated change 10 must
+    /// still be repaired by the revision-9 seed. Each entity takes the
+    /// sync's version (present or absent) unless this state holds a newer
+    /// change to it ([`revision::local_entity_wins`]), so the repair lands
+    /// and no newer local change is rewound.
+    ///
+    /// Returns whether the sync was applied completely: `false` when it
+    /// held an unstamped entity absent locally that the merge refused to
+    /// add (fail closed, #2803 decision A). Such a seed is not acknowledged
+    /// as complete; only an explicit full sync repairs a missed legacy create.
+    fn merge_older_sync(&mut self, sync: &IdentityState) -> bool {
+        let mut complete = true;
+        let mut merged = sync.clone();
+        let local = self.entity_records();
+        let incoming = sync.entity_records();
+        for (key, &local_rev) in &self.entity_revisions {
+            let sync_rev = sync.entity_revisions.get(key).copied().unwrap_or(0);
+            if !revision::local_entity_wins(local_rev, sync_rev) {
+                continue;
+            }
+            if let Some(r) = incoming.get(key) {
+                if let Some(removal) = r.removal() {
+                    merged.fold(&removal);
+                }
+            }
+            if let Some(r) = local.get(key) {
+                merged.fold(r);
+            }
+            merged.entity_revisions.insert(key.clone(), local_rev);
+        }
+        // Unstamped entities (no revision on either side) keep the local
+        // version when this state installed a full sync newer than this one:
+        // that sync was authoritative for them, so an older seed must not
+        // resurrect an unstamped deletion nor revert an unstamped change.
+        // A revision-0 seed reaching a state with stamped history predates
+        // revision activation, so the local legacy state (which has seen at
+        // least everything up to activation) is the baseline for unstamped
+        // entities, even with no full sync installed.
+        let baseline = if sync.revision == 0 {
+            self.sync_baseline.max(self.revision.min(1))
+        } else {
+            self.sync_baseline
+        };
+        if revision::unstamped_local_wins(baseline, sync.revision) {
+            let unstamped = |k: &String| {
+                !self.entity_revisions.contains_key(k) && !sync.entity_revisions.contains_key(k)
+            };
+            for (key, r) in &incoming {
+                if unstamped(key) && !local.contains_key(key) {
+                    if let Some(removal) = r.removal() {
+                        merged.fold(&removal);
+                        complete = false;
+                    }
+                }
+            }
+            for (key, r) in &local {
+                if unstamped(key) {
+                    merged.fold(r);
+                }
+            }
+        }
+        // The merge just made every unstamped entity at least as new as this
+        // sync, so the watermark advances to it: a later, even older seed must
+        // not rewind them either.
+        merged.sync_baseline = self
+            .sync_baseline
+            .max(sync.sync_baseline)
+            .max(sync.revision);
+        merged.initialized |= self.initialized;
+        merged.enforcement = self.enforcement.join(sync.enforcement);
+        merged.revision = self.revision;
+        *self = merged;
+        complete
+    }
+
+    /// Folds one admitted record. Idempotent: every create/update is an
+    /// upsert of the full entity and every delete a removal.
+    fn fold(&mut self, record: &IdentityRecord) {
         match record {
             IdentityRecord::UserCreated(u) | IdentityRecord::UserUpdated(u) => {
                 self.users.insert(u.username.clone(), u.clone());
@@ -817,8 +1218,10 @@ impl IdentityState {
             // replacing it (#2827).
             IdentityRecord::Synced(state) => {
                 let enforcement = self.enforcement.join(state.enforcement);
+                let baseline = self.sync_baseline.max(state.revision);
                 *self = (**state).clone();
                 self.enforcement = enforcement;
+                self.sync_baseline = self.sync_baseline.max(baseline);
             }
             IdentityRecord::EnforcementPolicySet(p) => {
                 self.enforcement = self.enforcement.join(*p);
@@ -886,6 +1289,32 @@ impl IdentityState {
         mint: &mut dyn FnMut() -> Key,
     ) -> Result<Vec<IdentityRecord>, IdentityRejection> {
         validate::decide(self, command, local_users, mint)
+    }
+
+    /// The state `command` would leave behind, without committing anything
+    /// (#3169): the records [`Self::decide`] produces folded into a copy of
+    /// this state. Keys are minted downward from `Key::MAX`, the widest form
+    /// they can take, so the projection's serialized size bounds the real
+    /// one. Admission sizes the next whole-state [`IdentityRecord::Synced`]
+    /// with it, because a sync is one event and cannot be split across
+    /// frames.
+    pub fn project(
+        &self,
+        command: &IdentityCommand,
+        local_users: bool,
+    ) -> Result<IdentityState, IdentityRejection> {
+        let mut next_key = Key::MAX;
+        let records = self.decide(command, local_users, &mut || {
+            let key = next_key;
+            next_key = next_key.saturating_sub(1);
+            key
+        })?;
+        let mut projected = self.clone();
+        for record in &records {
+            let revision = projected.next_revision();
+            projected.apply(record, revision);
+        }
+        Ok(projected)
     }
 }
 

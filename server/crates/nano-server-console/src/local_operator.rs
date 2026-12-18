@@ -8,7 +8,10 @@
 //! webhook ingress (`/console/api/projects/{name}/hooks/{triggerId}`), which
 //! exists for external producers and carries its own shared-secret check, and
 //! an app's own webhook ingress through the app-view proxy
-//! (`/console/app-view/{name}/…/api/hooks/{id}`), which the app authenticates.
+//! (`/console/app-view/{name}/…/api/hooks/{id}`), which the app authenticates,
+//! and an app's agentic WebSocket upgrade (`GET /console/app-view/{name}/agentic`
+//! with `Upgrade: websocket`, issue #2917), which the app authenticates with its
+//! own agentic token.
 //!
 //! The app-view reverse proxy (`/console/app-view/**`) sits behind the same
 //! layer: a proxied route is authorized exactly like the API it fronts.
@@ -63,6 +66,145 @@ pub fn is_webhook_ingress_path(path: &str) -> bool {
     is_webhook_ingress(path) || is_app_view_webhook_ingress(path)
 }
 
+/// The requests the gateway's remote-peer bearer layer exempts because the
+/// target authenticates them itself: the webhook ingresses
+/// ([`is_webhook_ingress_path`]) and an app's agentic WebSocket upgrade
+/// ([`is_app_view_agentic_upgrade`]). The single predicate the gateway and the
+/// tests share (issue #2917).
+pub fn is_self_authenticating_request(req: &nano_server_net::security::RequestParts<'_>) -> bool {
+    is_webhook_ingress_path(req.path)
+        || (is_app_view_agentic_upgrade(req.method, req.headers, req.path)
+            // A request that presents gateway credentials is not exempted: the
+            // chain verifies them (a bad one is a 401), so the proxy can trust
+            // a credentialed principal ([`has_gateway_credentials`]). A
+            // verified client certificate (#2630) is such a credential too.
+            && !req.headers.contains_key(axum::http::header::AUTHORIZATION)
+            && req.client_cert.is_none())
+}
+
+/// An app's agentic visibility WebSocket reached through the app-view proxy
+/// (issue #2917): exactly `GET /console/app-view/{name}/agentic` with
+/// `Upgrade: websocket`, and no [`is_ambiguous_segment`]. The app checks its
+/// own agentic token (SECURE mode closes a mismatch with 4401), exactly like
+/// an app's webhook ingress, and the forwarded upgrade carries
+/// [`PROXIED_HEADER`] so the app never sees it as local. A plain GET, another
+/// method, or any other app-view path still needs gateway auth. `method`
+/// `None` (unknown) fails closed.
+///
+/// Passing these gateway layers is necessary but not sufficient: the app-view
+/// proxy then refuses a remote peer unless the app declares SECURE agentic
+/// mode ([`agentic_mode_of`], [`remote_agentic_allowed`]).
+pub fn is_app_view_agentic_upgrade(
+    method: Option<&axum::http::Method>,
+    headers: &axum::http::HeaderMap,
+    path: &str,
+) -> bool {
+    if method != Some(&axum::http::Method::GET) {
+        return false;
+    }
+    let upgrade_ws = headers
+        .get_all(axum::http::header::UPGRADE)
+        .iter()
+        .filter_map(|v| v.to_str().ok())
+        .flat_map(|v| v.split(','))
+        .any(|t| t.trim().eq_ignore_ascii_case("websocket"));
+    if !upgrade_ws {
+        return false;
+    }
+    let Some(rest) = path.strip_prefix("/console/app-view/") else {
+        return false;
+    };
+    let segs: Vec<&str> = rest.split('/').collect();
+    segs.len() == 2
+        && !segs[0].is_empty()
+        && segs[1] == "agentic"
+        && !segs.iter().any(|s| is_ambiguous_segment(s))
+}
+
+/// An app's declared agentic-channel security mode (issue #2917 review), read
+/// from `nano.app.json` as `"agentic": { "mode": "secure" | "local" }`. It is
+/// the per-app signal the gateway uses to decide whether a **remote** peer may
+/// reach the app's `/agentic` WebSocket: only [`AgenticMode::Secure`] may. A
+/// LOCAL-mode app accepts the well-known `nano-local` token, so exposing it
+/// remotely would let that public token authorise a remote connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AgenticMode {
+    /// The app checks its own `NANO_AGENTIC_SECRET`.
+    Secure,
+    /// The app accepts the well-known `nano-local` token.
+    Local,
+    /// No (or an unrecognised) declaration.
+    Undeclared,
+}
+
+/// Read [`AgenticMode`] from a parsed manifest. Exact, case-sensitive values
+/// only; anything else is [`AgenticMode::Undeclared`] (fail closed).
+pub fn agentic_mode_of(manifest: &serde_json::Value) -> AgenticMode {
+    match manifest
+        .get("agentic")
+        .and_then(|a| a.get("mode"))
+        .and_then(|m| m.as_str())
+    {
+        Some("secure") => AgenticMode::Secure,
+        Some("local") => AgenticMode::Local,
+        _ => AgenticMode::Undeclared,
+    }
+}
+
+/// Read the app's own runtime report of its agentic mode, the body of its
+/// loopback-only `GET /agentic/mode` (issue #2917): `{"mode": "secure" |
+/// "local"}`. Exact, case-sensitive values only; anything else (including a
+/// missing endpoint, mapped by the caller to `None`) is
+/// [`AgenticMode::Undeclared`] (fail closed).
+pub fn reported_agentic_mode_of(report: &serde_json::Value) -> AgenticMode {
+    match report.get("mode").and_then(|m| m.as_str()) {
+        Some("secure") => AgenticMode::Secure,
+        Some("local") => AgenticMode::Local,
+        _ => AgenticMode::Undeclared,
+    }
+}
+
+/// Whether a remote (non-loopback) peer may reach an app's `/agentic`
+/// WebSocket (issue #2917): when the request presented valid gateway
+/// credentials (`gateway_credentialed`, see [`has_gateway_credentials`]), or
+/// when the manifest declares SECURE mode **and** the running app reports
+/// exactly SECURE through `GET /agentic/mode` (`reported`), so a runtime
+/// override to LOCAL cannot open the channel. A console session alone is not
+/// enough; every other combination is refused (fail closed).
+pub fn remote_agentic_allowed(
+    declared: AgenticMode,
+    reported: AgenticMode,
+    gateway_credentialed: bool,
+) -> bool {
+    gateway_credentialed || (declared == AgenticMode::Secure && reported == AgenticMode::Secure)
+}
+
+/// Whether the gateway admitted this request on a credential it verified: the
+/// principal is a client or user, it came from a verified client certificate
+/// (the `client-cert` provider, #2630, which only a TLS-verified leaf can
+/// produce) or the request carries an `Authorization` header (so
+/// [`is_self_authenticating_request`] did not exempt it and the chain checked
+/// it), and no console session cookie (so the principal cannot have come from
+/// the session provider).
+pub fn has_gateway_credentials(
+    principal: Option<&nano_server_net::security::Principal>,
+    headers: &axum::http::HeaderMap,
+) -> bool {
+    use nano_server_net::security::PrincipalKind;
+    let credentialed_kind =
+        principal.is_some_and(|p| matches!(p.kind, PrincipalKind::Client | PrincipalKind::User));
+    let has_session_cookie = nano_server_net::security::session::cookie_value(
+        headers,
+        nano_server_net::security::session::SESSION_COOKIE,
+    )
+    .is_some();
+    let cert_principal =
+        principal.is_some_and(|p| p.provider == nano_server_net::security::client_cert::NAME);
+    credentialed_kind
+        && (cert_principal || headers.contains_key(axum::http::header::AUTHORIZATION))
+        && !has_session_cookie
+}
+
 /// An app's own webhook ingress reached through the app-view proxy:
 /// `/console/app-view/{name}/…/api/hooks/{hookId}…` — any path under an app
 /// whose segments contain `api`, `hooks`, then a non-empty hook id. External
@@ -114,7 +256,7 @@ fn is_webhook_ingress(path: &str) -> bool {
 /// [`crate::TRUSTED_PROXIES_ENV`] for a same-host reverse proxy.
 pub const FORBIDDEN_DETAIL: &str = "Open the console on this machine \
      (http://localhost:<port>/console), or set NANOBPM_CONSOLE_REMOTE=on to allow remote \
-     peers. Behind a same-host reverse proxy (tailscale serve, nginx) that adds \
+     peers. Behind a same-host reverse proxy (nginx, Caddy) that adds \
      X-Forwarded-*/Forwarded headers, list the proxy's address in NANOBPM_TRUSTED_PROXIES \
      (e.g. 127.0.0.1,::1).";
 
@@ -125,7 +267,9 @@ pub async fn local_operator_guard(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
-    if requires_local_operator(req.uri().path()) {
+    if requires_local_operator(req.uri().path())
+        && !is_app_view_agentic_upgrade(Some(req.method()), req.headers(), req.uri().path())
+    {
         let local = req
             .extensions()
             .get::<ConnectInfo<nano_server_net::PeerAddr>>()
@@ -610,7 +754,7 @@ mod tests {
         let auth = RemoteAuth {
             token: Some(std::sync::Arc::from("0123456789abcdef0123456789abcdef")),
             cluster_secret: None,
-            exempt: is_webhook_ingress_path,
+            exempt: |r| is_webhook_ingress_path(r.path),
             allowed_origins: Vec::new(),
             allowed_hosts: Vec::new(),
         };
@@ -669,6 +813,316 @@ mod tests {
             "/console/app-view/acme/api/hooks/x\\..\\..\\admin"
         ));
         assert!(requires_local_operator("/console/app-view-icon/acme"));
+    }
+
+    /// Issue #2917 review: only an exact `"secure"` declaration allows remote
+    /// `/agentic`; LOCAL, missing and unrecognised values fail closed.
+    #[test]
+    fn agentic_mode_signal_fails_closed() {
+        use serde_json::json;
+        let cases = [
+            (json!({"agentic": {"mode": "secure"}}), AgenticMode::Secure),
+            (json!({"agentic": {"mode": "local"}}), AgenticMode::Local),
+            (
+                json!({"agentic": {"mode": "Secure"}}),
+                AgenticMode::Undeclared,
+            ),
+            (json!({"agentic": {"mode": true}}), AgenticMode::Undeclared),
+            (json!({"agentic": "secure"}), AgenticMode::Undeclared),
+            (json!({}), AgenticMode::Undeclared),
+        ];
+        for (m, want) in cases {
+            assert_eq!(agentic_mode_of(&m), want, "{m}");
+        }
+        // The app's runtime report is parsed just as strictly.
+        let reports = [
+            (json!({"mode": "secure"}), AgenticMode::Secure),
+            (json!({"mode": "local"}), AgenticMode::Local),
+            (json!({"mode": "SECURE"}), AgenticMode::Undeclared),
+            (json!({"mode": 1}), AgenticMode::Undeclared),
+            (json!("secure"), AgenticMode::Undeclared),
+            (json!({}), AgenticMode::Undeclared),
+        ];
+        for (r, want) in reports {
+            assert_eq!(reported_agentic_mode_of(&r), want, "{r}");
+        }
+        // Exhaustive: only declared SECURE + reported SECURE, or verified
+        // gateway credentials, allow a remote peer.
+        let all = [
+            AgenticMode::Secure,
+            AgenticMode::Local,
+            AgenticMode::Undeclared,
+        ];
+        for d in all {
+            for r in all {
+                assert_eq!(
+                    remote_agentic_allowed(d, r, false),
+                    d == AgenticMode::Secure && r == AgenticMode::Secure,
+                    "{d:?} {r:?}"
+                );
+                assert!(remote_agentic_allowed(d, r, true), "{d:?} {r:?}");
+            }
+        }
+    }
+
+    /// Issue #2917 review: only a verified `Authorization` credential counts
+    /// as gateway credentials. A console session cookie (even alongside an
+    /// `Authorization` header), an anonymous/loopback principal, or no
+    /// principal does not.
+    #[test]
+    fn gateway_credentials_exclude_sessions_and_anonymous() {
+        use nano_server_net::security::session::SESSION_COOKIE;
+        use nano_server_net::security::{Principal, PrincipalKind};
+        let auth = |cookie: bool| {
+            let mut h = axum::http::HeaderMap::new();
+            h.insert(header::AUTHORIZATION, "Bearer x".parse().unwrap());
+            if cookie {
+                h.insert(
+                    header::COOKIE,
+                    format!("{SESSION_COOKIE}=s").parse().unwrap(),
+                );
+            }
+            h
+        };
+        let client = Principal::new("t", PrincipalKind::Client, "static-tokens");
+        let user = Principal::new("u", PrincipalKind::User, "basic");
+        let anon = Principal::new("a", PrincipalKind::Anonymous, "exempt");
+        let lo = Principal::new("l", PrincipalKind::Loopback, "loopback");
+        assert!(has_gateway_credentials(Some(&client), &auth(false)));
+        assert!(has_gateway_credentials(Some(&user), &auth(false)));
+        assert!(!has_gateway_credentials(Some(&user), &auth(true)));
+        assert!(!has_gateway_credentials(Some(&anon), &auth(false)));
+        assert!(!has_gateway_credentials(Some(&lo), &auth(false)));
+        assert!(!has_gateway_credentials(None, &auth(false)));
+        let mut cookie_only = axum::http::HeaderMap::new();
+        cookie_only.insert(
+            header::COOKIE,
+            format!("{SESSION_COOKIE}=s").parse().unwrap(),
+        );
+        assert!(!has_gateway_credentials(Some(&user), &cookie_only));
+        // A certificate principal (#2630) is credentialed with no
+        // `Authorization` header, but never alongside a session cookie.
+        let cert = Principal::new(
+            "spiffe://corp/w",
+            PrincipalKind::Client,
+            nano_server_net::security::client_cert::NAME,
+        );
+        assert!(has_gateway_credentials(
+            Some(&cert),
+            &axum::http::HeaderMap::new()
+        ));
+        assert!(!has_gateway_credentials(Some(&cert), &cookie_only));
+        // Another provider's principal without the header is not.
+        assert!(!has_gateway_credentials(
+            Some(&client),
+            &axum::http::HeaderMap::new()
+        ));
+    }
+
+    /// A certificate-only agentic upgrade (#2630) is not exempted: the chain's
+    /// `client-cert` provider must verify it.
+    #[test]
+    fn certificate_only_agentic_upgrade_is_not_exempt() {
+        let h = ws_headers();
+        let p = "/console/app-view/acme/agentic";
+        let get = axum::http::Method::GET;
+        let der = [0u8; 4];
+        let parts = nano_server_net::security::RequestParts::new(&h, None, p, None)
+            .with_method(&get)
+            .with_client_cert(&der);
+        assert!(!is_self_authenticating_request(&parts));
+    }
+
+    /// A credentialed agentic upgrade is not exempted from gateway auth: the
+    /// chain must verify the credential.
+    #[test]
+    fn credentialed_agentic_upgrade_is_not_exempt() {
+        let mut h = ws_headers();
+        let p = "/console/app-view/acme/agentic";
+        let get = axum::http::Method::GET;
+        let exempt = |h: &axum::http::HeaderMap| {
+            is_self_authenticating_request(
+                &nano_server_net::security::RequestParts::new(h, None, p, None).with_method(&get),
+            )
+        };
+        assert!(exempt(&h));
+        h.insert(header::AUTHORIZATION, "Bearer x".parse().unwrap());
+        assert!(!exempt(&h));
+        // The path shape (used by the local-operator guard) still matches.
+        assert!(is_app_view_agentic_upgrade(Some(&get), &h, p));
+    }
+
+    fn ws_headers() -> axum::http::HeaderMap {
+        let mut h = axum::http::HeaderMap::new();
+        h.insert(header::UPGRADE, "websocket".parse().unwrap());
+        h.insert(header::CONNECTION, "Upgrade".parse().unwrap());
+        h
+    }
+
+    /// Issue #2917: only the exact-path `GET …/{name}/agentic` WebSocket
+    /// upgrade is exempt; everything shaped like it but not it is not.
+    #[test]
+    fn app_view_agentic_upgrade_is_exact() {
+        let ws = ws_headers();
+        let get = Some(&Method::GET);
+        assert!(is_app_view_agentic_upgrade(
+            get,
+            &ws,
+            "/console/app-view/Workforce/agentic"
+        ));
+        let mut mixed = axum::http::HeaderMap::new();
+        mixed.insert(header::UPGRADE, "WebSocket".parse().unwrap());
+        assert!(is_app_view_agentic_upgrade(
+            get,
+            &mixed,
+            "/console/app-view/acme/agentic"
+        ));
+        // Not an upgrade, not GET, unknown method.
+        let plain = axum::http::HeaderMap::new();
+        assert!(!is_app_view_agentic_upgrade(
+            get,
+            &plain,
+            "/console/app-view/acme/agentic"
+        ));
+        let mut h2c = axum::http::HeaderMap::new();
+        h2c.insert(header::UPGRADE, "h2c".parse().unwrap());
+        assert!(!is_app_view_agentic_upgrade(
+            get,
+            &h2c,
+            "/console/app-view/acme/agentic"
+        ));
+        assert!(!is_app_view_agentic_upgrade(
+            Some(&Method::POST),
+            &ws,
+            "/console/app-view/acme/agentic"
+        ));
+        assert!(!is_app_view_agentic_upgrade(
+            None,
+            &ws,
+            "/console/app-view/acme/agentic"
+        ));
+        for path in [
+            "/console/app-view/acme/agentic/",
+            "/console/app-view/acme/agentic/x",
+            "/console/app-view/acme/agentic/../app/api/x",
+            "/console/app-view/acme/app/agentic",
+            "/console/app-view//agentic",
+            "/console/app-view/agentic",
+            "/console/app-view/%61cme/agentic",
+            "/console/app-view/acme/%61gentic",
+            "/console/app-view/../agentic",
+            "/console/app-view/./agentic",
+            "/console/app-view/a\\b/agentic",
+            "/console/app-view/acme/app/api/state",
+            "/console/app-view-icon/acme/agentic",
+            "/console/api/projects/acme/agentic",
+            "/agentic",
+        ] {
+            assert!(
+                !is_app_view_agentic_upgrade(get, &ws, path),
+                "{path} must not be exempt"
+            );
+        }
+    }
+
+    /// The bearer layer with the production exemption: a remote peer's exact
+    /// agentic upgrade passes, every near miss and other app-view path still
+    /// needs the gateway token.
+    #[test]
+    fn bearer_layer_exempts_only_the_agentic_upgrade() {
+        use nano_server_net::remote_auth::RemoteAuth;
+        use nano_server_net::security::{ChainOutcome, RequestParts};
+        let auth = RemoteAuth {
+            token: Some(std::sync::Arc::from("0123456789abcdef0123456789abcdef")),
+            cluster_secret: None,
+            exempt: is_self_authenticating_request,
+            allowed_origins: Vec::new(),
+            allowed_hosts: Vec::new(),
+        };
+        let chain = auth.chain();
+        let peer: Option<IpAddr> = Some("10.1.2.3".parse().unwrap());
+        let ws = ws_headers();
+        let plain = axum::http::HeaderMap::new();
+        for (method, headers, path, exempt) in [
+            (Method::GET, &ws, "/console/app-view/acme/agentic", true),
+            (Method::GET, &plain, "/console/app-view/acme/agentic", false),
+            (Method::POST, &ws, "/console/app-view/acme/agentic", false),
+            (
+                Method::GET,
+                &ws,
+                "/console/app-view/acme/agentic/../app/api/x",
+                false,
+            ),
+            (
+                Method::GET,
+                &ws,
+                "/console/app-view/acme/%2e%2e/agentic",
+                false,
+            ),
+            (
+                Method::GET,
+                &ws,
+                "/console/app-view/acme/app/api/state",
+                false,
+            ),
+            (Method::GET, &ws, "/console/app-view/acme/", false),
+            (
+                Method::POST,
+                &plain,
+                "/console/app-view/acme/app/api/hooks/abandon",
+                true,
+            ),
+        ] {
+            let parts = RequestParts::new(headers, peer, path, None).with_method(&method);
+            let got = matches!(chain.authenticate(&parts), ChainOutcome::Authenticated(_));
+            assert_eq!(got, exempt, "{method} {path}");
+        }
+    }
+
+    /// The console guard lets a remote peer's agentic upgrade through (the
+    /// app authenticates it) but still refuses its other app-view requests.
+    #[tokio::test]
+    async fn guard_lets_only_the_agentic_upgrade_through() {
+        for (upgrade, path, want) in [
+            (true, "/console/app-view/acme/agentic", StatusCode::OK),
+            (
+                false,
+                "/console/app-view/acme/agentic",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                true,
+                "/console/app-view/acme/app/api/state",
+                StatusCode::FORBIDDEN,
+            ),
+            (
+                true,
+                "/console/app-view/acme/agentic/../x",
+                StatusCode::FORBIDDEN,
+            ),
+        ] {
+            let app = Router::new()
+                .fallback(|| async { StatusCode::OK })
+                .layer(axum::middleware::from_fn(local_operator_guard));
+            let mut b = Request::builder()
+                .uri(path)
+                .header(header::HOST, "nano.example");
+            if upgrade {
+                b = b
+                    .header(header::UPGRADE, "websocket")
+                    .header(header::CONNECTION, "Upgrade");
+            }
+            let mut req = b.body(Body::empty()).unwrap();
+            req.extensions_mut()
+                .insert(ConnectInfo(nano_server_net::PeerAddr(
+                    "10.1.2.3:40000".parse().unwrap(),
+                )));
+            assert_eq!(
+                app.oneshot(req).await.unwrap().status(),
+                want,
+                "{upgrade} {path}"
+            );
+        }
     }
 
     #[test]

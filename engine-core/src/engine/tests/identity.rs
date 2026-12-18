@@ -14,6 +14,7 @@ fn id(engine: &mut Engine, command: IdentityCommand) -> Result<Vec<Event>, Engin
     engine.apply_command(Command::Identity {
         command,
         local_users_enabled: false,
+        stamp_revisions: true,
     })
 }
 
@@ -22,6 +23,7 @@ fn id_local(engine: &mut Engine, command: IdentityCommand) -> Result<Vec<Event>,
     engine.apply_command(Command::Identity {
         command,
         local_users_enabled: true,
+        stamp_revisions: true,
     })
 }
 
@@ -145,7 +147,7 @@ fn records(events: &[Event]) -> Vec<IdentityRecord> {
     events
         .iter()
         .map(|e| match e {
-            Event::IdentityChanged { record } => record.clone(),
+            Event::IdentityChanged { record, .. } => record.clone(),
             other => panic!("non-identity event {other:?}"),
         })
         .collect()
@@ -908,6 +910,7 @@ fn password_hashes_never_leave_the_log() {
         match exported.as_ref() {
             Event::IdentityChanged {
                 record: IdentityRecord::UserCreated(u),
+                ..
             } => assert!(u.password_hash.is_empty()),
             other => panic!("{other:?}"),
         }
@@ -935,6 +938,8 @@ fn nested_password_hashes_never_leave_the_log() {
         seq: 2,
         bytes: format!("{{\"IdentityChanged\":{{\"password_hash\":\"{hash}"),
         identity: true,
+        model_capabilities: Vec::new(),
+        revision: true,
     };
     for ev in [&staged, &fragment] {
         let exported = ev.redacted_for_export();
@@ -959,6 +964,8 @@ fn nested_password_hashes_never_leave_the_log() {
             seq: 2,
             bytes,
             identity: true,
+            revision: true,
+            ..
         } => assert!(bytes.is_empty()),
         other => panic!("{other:?}"),
     }
@@ -993,22 +1000,229 @@ fn a_whole_state_sync_repairs_a_partition_that_missed_a_copy() {
     assert_ne!(p1.state().identity, p0.state().identity);
     let sync = Event::IdentityChanged {
         record: IdentityRecord::Synced(Box::new(p0.state().identity.clone())),
+        revision: 0,
     };
     install(&mut p1, vec![sync.clone()]);
-    assert_eq!(p1.state().identity, p0.state().identity);
+    assert_eq!(replicated(&p1), replicated(&p0));
     // Late live copies after the sync change nothing.
     install(&mut p1, created);
     install(&mut p1, deleted);
-    assert_eq!(p1.state().identity, p0.state().identity);
+    assert_eq!(replicated(&p1), replicated(&p0));
     // The sync carries hashes in the log, never in an export.
     match sync.redacted_for_export().as_ref() {
         Event::IdentityChanged {
             record: IdentityRecord::Synced(s),
+            ..
         } => assert!(s.users.values().all(|u| u.password_hash.is_empty())),
         other => panic!("{other:?}"),
     }
     // Its key covers every entity key, so a replica's allocator stays ahead.
     assert_eq!(sync.max_key(), p0.state().identity.max_key());
+}
+
+/// #2803: installs a batch on a non-zero partition, as the deploy pipeline does.
+fn install_on(p: &mut Engine, events: Vec<Event>) {
+    p.apply_command(Command::InstallDeployment {
+        events,
+        stage: Default::default(),
+        fragment: None,
+    })
+    .expect("an install is never rejected");
+}
+
+/// The whole-state sync partition 0 would seed right now.
+fn sync_of(p0: &Engine) -> Vec<Event> {
+    p0.state()
+        .identity
+        .sync_records()
+        .into_iter()
+        .map(|record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        })
+        .collect()
+}
+
+/// #2803: partition 0 stamps every change with a strictly increasing
+/// revision, and its state's revision follows the last one.
+#[test]
+fn identity_changes_carry_monotonic_partition_zero_revisions() {
+    let mut p0 = Engine::new();
+    let mut events = ok(&mut p0, IdentityCommand::Initialize(init_config()));
+    events.extend(ok(&mut p0, user("bob")));
+    events.extend(ok(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    ));
+    let revisions: Vec<u64> = events
+        .iter()
+        .map(|e| match e {
+            Event::IdentityChanged { revision, .. } => *revision,
+            other => panic!("{other:?}"),
+        })
+        .collect();
+    assert!(revisions.windows(2).all(|w| w[0] < w[1]), "{revisions:?}");
+    assert_eq!(revisions.first(), Some(&1));
+    assert_eq!(Some(&p0.state().identity.revision), revisions.last());
+    // Replay rebuilds the same revision.
+    let mut replayed = Engine::new();
+    replayed.apply_replayed_events(events);
+    assert_eq!(replayed.state().identity, p0.state().identity);
+}
+
+/// #2803: a sync captured before a delete, delivered after it (the startup
+/// seed retried outside the deploy pipeline), must not restore the user.
+#[test]
+fn a_stale_sync_cannot_restore_a_deleted_user() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    install_on(
+        &mut p1,
+        ok(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, ok(&mut p0, user("bob")));
+    let stale = sync_of(&p0);
+    install_on(
+        &mut p1,
+        ok(
+            &mut p0,
+            IdentityCommand::DeleteUser {
+                username: "bob".into(),
+            },
+        ),
+    );
+    install_on(&mut p1, stale);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+    // A current sync still installs.
+    install_on(&mut p1, sync_of(&p0));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803: a delayed delta for the same entity (an old password, a revoked
+/// membership) never overwrites the newer change already installed.
+#[test]
+fn a_delayed_delta_cannot_overwrite_a_newer_change_to_the_same_entity() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    install_on(
+        &mut p1,
+        ok(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, ok(&mut p0, group("team")));
+    let old_password = ok(&mut p0, user("bob"));
+    let added = ok(
+        &mut p0,
+        IdentityCommand::AddMember(member(
+            MembershipTarget::Group,
+            "team",
+            EntityType::User,
+            "bob",
+        )),
+    );
+    let removed = ok(
+        &mut p0,
+        IdentityCommand::RemoveMember(member(
+            MembershipTarget::Group,
+            "team",
+            EntityType::User,
+            "bob",
+        )),
+    );
+    let new_password = ok(
+        &mut p0,
+        IdentityCommand::UpdateUser {
+            username: "bob".into(),
+            name: None,
+            email: None,
+            password_hash: Some("new-hash".into()),
+        },
+    );
+    // Newer changes arrive first (a delivery from a deposed leader lags).
+    install_on(&mut p1, old_password.clone());
+    install_on(&mut p1, removed);
+    install_on(&mut p1, new_password);
+    install_on(&mut p1, added);
+    install_on(&mut p1, old_password);
+    assert_eq!(replicated(&p1), replicated(&p0));
+    assert_eq!(p1.state().identity.users["bob"].password_hash, "new-hash");
+    assert!(
+        !p1.state()
+            .identity
+            .memberships
+            .iter()
+            .any(|m| m.target_id == "team"),
+        "the revoked membership stays revoked"
+    );
+}
+
+/// #2803: the revision is per entity, not one global high-water mark: a
+/// delayed delta for an UNRELATED entity still installs, so two independent
+/// creates delivered out of order are both present.
+#[test]
+fn out_of_order_deltas_for_independent_entities_both_install() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    install_on(
+        &mut p1,
+        ok(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let alice = ok(&mut p0, user("alice"));
+    let bob = ok(&mut p0, user("bob"));
+    let team = ok(&mut p0, group("team"));
+    install_on(&mut p1, team);
+    install_on(&mut p1, bob);
+    install_on(&mut p1, alice);
+    assert!(p1.state().identity.users.contains_key("alice"));
+    assert!(p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803: a delete leaves a tombstone revision, so a delayed create of the
+/// deleted entity cannot resurrect it.
+#[test]
+fn a_delayed_create_cannot_resurrect_a_deleted_entity() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    install_on(
+        &mut p1,
+        ok(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let created = ok(&mut p0, user("bob"));
+    let deleted = ok(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    );
+    install_on(&mut p1, deleted);
+    install_on(&mut p1, created);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803: unstamped (pre-revision) records still install, so old journals
+/// and old-binary seeds replay unchanged.
+#[test]
+fn unstamped_identity_records_still_apply() {
+    let mut p0 = Engine::new();
+    let created = ok(&mut p0, user("bob"));
+    let unstamped: Vec<Event> = created
+        .into_iter()
+        .map(|e| match e {
+            Event::IdentityChanged { record, .. } => Event::IdentityChanged {
+                record,
+                revision: 0,
+            },
+            other => other,
+        })
+        .collect();
+    let mut p1 = Engine::with_partition(1);
+    install_on(&mut p1, unstamped);
+    assert!(p1.state().identity.users.contains_key("bob"));
+    assert_eq!(p1.state().identity.revision, 0);
 }
 
 /// Behavioural parity with Camunda's identity processors (ADR 0071,
@@ -1549,7 +1763,8 @@ mod enforcement_policy {
         assert_eq!(
             events,
             vec![Event::IdentityChanged {
-                record: IdentityRecord::EnforcementPolicySet(AUTHZ)
+                record: IdentityRecord::EnforcementPolicySet(AUTHZ),
+                revision: 1,
             }]
         );
         assert_eq!(engine.state().identity.enforcement, AUTHZ);
@@ -1580,7 +1795,7 @@ mod enforcement_policy {
         assert!(applied.enforcement_policy_required());
         assert_eq!(
             applied.state().snapshot_format_version(),
-            crate::SNAPSHOT_FORMAT_VERSION
+            crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
         );
 
         let mut staged = Engine::new();
@@ -1588,6 +1803,7 @@ mod enforcement_policy {
             .apply_command(Command::InstallDeployment {
                 events: vec![Event::IdentityChanged {
                     record: IdentityRecord::EnforcementPolicySet(AUTHZ),
+                    revision: 0,
                 }],
                 stage: crate::InstallStage::Begin { unit: 7 },
                 fragment: None,
@@ -1600,7 +1816,7 @@ mod enforcement_policy {
         assert!(staged.enforcement_policy_required());
         assert_eq!(
             staged.state().snapshot_format_version(),
-            crate::SNAPSHOT_FORMAT_VERSION
+            crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
         );
         #[cfg(feature = "serde")]
         {
@@ -1608,7 +1824,7 @@ mod enforcement_policy {
             assert!(restored.enforcement_policy_required());
             assert_eq!(
                 restored.state().snapshot_format_version(),
-                crate::SNAPSHOT_FORMAT_VERSION
+                crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
             );
         }
     }
@@ -1658,12 +1874,16 @@ mod enforcement_policy {
             .identity
             .sync_records()
             .into_iter()
-            .map(|record| Event::IdentityChanged { record })
+            .map(|record| Event::IdentityChanged {
+                record,
+                revision: 0,
+            })
             .collect();
         assert_eq!(sync.len(), 2, "sync then the policy record");
         match &sync[0] {
             Event::IdentityChanged {
                 record: IdentityRecord::Synced(s),
+                ..
             } => assert!(s.enforcement.is_off(), "the sync omits the policy"),
             other => panic!("{other:?}"),
         }
@@ -1680,8 +1900,8 @@ mod enforcement_policy {
         let mut p2 = Engine::with_partition(2);
         install(&mut p2, sync.clone());
         install(&mut p2, copy);
-        assert_eq!(p2.state().identity, p0.state().identity);
-        assert_eq!(p1.state().identity, p0.state().identity);
+        assert_eq!(replicated(&p2), replicated(&p0));
+        assert_eq!(replicated(&p1), replicated(&p0));
     }
 
     #[test]
@@ -1689,14 +1909,19 @@ mod enforcement_policy {
         let set_cmd = Command::Identity {
             command: set(AUTHZ),
             local_users_enabled: false,
+            stamp_revisions: true,
         };
         assert!(set_cmd.carries_enforcement_policy());
         let other = Command::Identity {
             command: user("x"),
             local_users_enabled: false,
+            stamp_revisions: true,
         };
         assert!(!other.carries_enforcement_policy());
-        let record = |record| Event::IdentityChanged { record };
+        let record = |record| Event::IdentityChanged {
+            record,
+            revision: 0,
+        };
         let installs = |events: Vec<Event>| Command::InstallDeployment {
             events,
             stage: Default::default(),
@@ -1724,5 +1949,474 @@ mod enforcement_policy {
                 .carries_enforcement_policy()
         );
         assert!(!installs(vec![record(IdentityRecord::Initialized)]).carries_enforcement_policy());
+    }
+}
+
+/// #2803 review: a partition that missed a membership removal (revision 9)
+/// but already installed an unrelated later change (revision 10) is still
+/// repaired by the older (revision-9) seed, and the newer change survives.
+#[test]
+fn an_older_sync_still_repairs_a_missed_change_and_keeps_newer_ones() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    install_on(
+        &mut p1,
+        ok(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    let m = member(MembershipTarget::Group, "eng", EntityType::User, "alice");
+    install_on(&mut p1, ok(&mut p0, IdentityCommand::AddMember(m.clone())));
+    // p1 misses the removal...
+    let _missed = ok(&mut p0, IdentityCommand::RemoveMember(m.clone()));
+    let seed = sync_of(&p0);
+    // ...then receives a later, unrelated change before the seed.
+    install_on(&mut p1, ok(&mut p0, group("ops")));
+    install_on(&mut p1, seed);
+    assert!(!p1.state().identity.memberships.contains(&m));
+    assert!(p1.state().identity.groups.contains_key("ops"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review: membership revision keys are unambiguous for ids holding
+/// the key separator, so one membership's newer change never suppresses
+/// another's delayed delta.
+#[test]
+fn membership_revision_keys_do_not_collide_on_separator_ids() {
+    let a = member(
+        MembershipTarget::Group,
+        "x\u{0}User\u{0}y",
+        EntityType::User,
+        "z",
+    );
+    let b = member(
+        MembershipTarget::Group,
+        "x",
+        EntityType::User,
+        "y\u{0}User\u{0}z",
+    );
+    assert_ne!(
+        IdentityRecord::MemberAdded(a).entity_key(),
+        IdentityRecord::MemberAdded(b).entity_key()
+    );
+}
+
+/// #2803 review: a command the proposer did not mark for stamping (a peer
+/// predates revisions) emits unstamped records, exactly as before, so every
+/// replica of a mixed-version group emits the same events.
+#[test]
+fn an_unstamped_identity_command_emits_revision_zero() {
+    let mut p0 = Engine::new();
+    let events = p0
+        .apply_command(Command::Identity {
+            command: user("bob"),
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted");
+    assert!(!events.is_empty());
+    for e in &events {
+        assert!(
+            matches!(e, Event::IdentityChanged { revision: 0, .. }),
+            "{e:?}"
+        );
+        assert!(!e.carries_identity_revision());
+    }
+    assert_eq!(p0.state().identity.revision, 0);
+    assert!(!Command::Identity {
+        command: user("x"),
+        local_users_enabled: false,
+        stamp_revisions: false,
+    }
+    .carries_identity_revision());
+    let stamped = ok(&mut p0, user("carol"));
+    assert!(stamped.iter().all(Event::carries_identity_revision));
+}
+
+/// #2803 review: a revision-0 seed captured before the first stamped change,
+/// retried after a stamped deletion, neither restores the deleted user nor
+/// erases its revision tombstone.
+#[test]
+fn a_zero_revision_seed_does_not_resurrect_a_stamped_deletion() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, unstamped(&mut p0, user("bob")));
+    let seed = sync_of(&p0);
+    assert_eq!(p0.state().identity.revision, 0);
+    install_on(
+        &mut p1,
+        ok(
+            &mut p0,
+            IdentityCommand::DeleteUser {
+                username: "bob".into(),
+            },
+        ),
+    );
+    let tombstones = p1.state().identity.entity_revisions.clone();
+    assert!(!tombstones.is_empty());
+    install_on(&mut p1, seed);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(p1.state().identity.entity_revisions, tombstones);
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review: a revision-0 seed captured before an unstamped deletion,
+/// delivered after a newer full sync installed the authoritative state,
+/// does not resurrect the deleted (never-stamped) user: the full sync sets
+/// a baseline watermark that an older sync cannot rewind for unstamped
+/// entities.
+#[test]
+fn an_older_seed_does_not_rewind_unstamped_entities_behind_a_newer_full_sync() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    unstamped(&mut p0, IdentityCommand::Initialize(init_config()));
+    unstamped(&mut p0, user("bob"));
+    let old_seed = sync_of(&p0);
+    unstamped(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    );
+    ok(&mut p0, group("eng"));
+    assert_eq!(p0.state().identity.revision, 1);
+    install_on(&mut p1, sync_of(&p0));
+    install_on(&mut p1, old_seed);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert!(p1.state().identity.groups.contains_key("eng"));
+    assert_eq!(p1.state().identity.users, p0.state().identity.users);
+}
+
+/// The replicated identity content of `engine` (#2803).
+fn replicated(engine: &Engine) -> crate::identity::IdentityState {
+    engine.state().identity.replicated()
+}
+
+/// #2803 review: merging an older full sync repairs unstamped entities, so it
+/// must advance the baseline watermark too. Otherwise, after a revision-2
+/// delta, then a revision-1 sync without an unstamped-deleted user, a retried
+/// revision-0 seed holding that user would resurrect them.
+#[test]
+fn a_merged_older_sync_advances_the_unstamped_baseline() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, unstamped(&mut p0, user("bob")));
+    let seed0 = sync_of(&p0);
+    unstamped(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    );
+    ok(&mut p0, group("eng"));
+    let sync1 = sync_of(&p0);
+    let delta2 = ok(&mut p0, group("ops"));
+    assert_eq!(p0.state().identity.revision, 2);
+    install_on(&mut p1, delta2);
+    install_on(&mut p1, sync1);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    install_on(&mut p1, seed0);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review: a delayed revision-0 delta is checked against the full-sync
+/// baseline too. After Bob is created and deleted unstamped, a revision-1
+/// full sync leaves him absent with no entity revision; a late unstamped
+/// `UserCreated(bob)` must not restore him (nor his old password).
+#[test]
+fn a_delayed_unstamped_delta_does_not_rewind_behind_a_full_sync() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    unstamped(&mut p0, IdentityCommand::Initialize(init_config()));
+    let create_bob = unstamped(&mut p0, user("bob"));
+    unstamped(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    );
+    ok(&mut p0, group("eng"));
+    install_on(&mut p1, sync_of(&p0));
+    install_on(&mut p1, create_bob);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review: without any full sync, a receiver that applied Bob's
+/// unstamped create and delete and then a stamped revision-1 delta treats
+/// its legacy state as the baseline, so a captured revision-0 seed cannot
+/// resurrect Bob.
+#[test]
+fn a_zero_revision_seed_does_not_resurrect_an_unstamped_deletion_after_activation() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, unstamped(&mut p0, user("bob")));
+    let seed = sync_of(&p0);
+    install_on(
+        &mut p1,
+        unstamped(
+            &mut p0,
+            IdentityCommand::DeleteUser {
+                username: "bob".into(),
+            },
+        ),
+    );
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    install_on(&mut p1, seed);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review (fail closed, decision A): with no full sync, a replica that
+/// applied Bob's unstamped create and delete and then a stamped change must
+/// reject a delayed revision-0 `UserCreated(bob)`: once it has stamped
+/// history, a revision-0 create for an entity absent locally is refused
+/// rather than restoring Bob's old password.
+#[test]
+fn a_delayed_unstamped_create_is_rejected_after_activation_without_a_full_sync() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let create_bob = unstamped(&mut p0, user("bob"));
+    install_on(&mut p1, create_bob.clone());
+    install_on(
+        &mut p1,
+        unstamped(
+            &mut p0,
+            IdentityCommand::DeleteUser {
+                username: "bob".into(),
+            },
+        ),
+    );
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    install_on(&mut p1, create_bob);
+    assert!(!p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review (fail closed, decision C): Bob exists on the replica. His
+/// unstamped create (hash A) and unstamped update (hash B) apply, then an
+/// unrelated stamped change lands with no full sync. A delayed revision-0
+/// create or update carrying hash A must not restore the old password: every
+/// revision-0 upsert is rejected after activation, present entity or not.
+#[test]
+fn a_delayed_unstamped_upsert_of_an_existing_entity_is_rejected_after_activation() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    let set_hash = |hash: &str| IdentityCommand::UpdateUser {
+        username: "bob".into(),
+        name: None,
+        email: None,
+        password_hash: Some(hash.into()),
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let create_bob = unstamped(&mut p0, user("bob"));
+    install_on(&mut p1, create_bob.clone());
+    let update_a = unstamped(&mut p0, set_hash("hash-a"));
+    install_on(&mut p1, update_a.clone());
+    install_on(&mut p1, unstamped(&mut p0, set_hash("hash-b")));
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    install_on(&mut p1, create_bob);
+    install_on(&mut p1, update_a);
+    assert_eq!(
+        p1.state()
+            .identity
+            .users
+            .get("bob")
+            .map(|u| u.password_hash.as_str()),
+        Some("hash-b")
+    );
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review: Bob is created, deleted and re-created unstamped; then an
+/// unrelated stamped change lands. A delayed revision-0 `UserDeleted(bob)`
+/// must not delete the re-created account (and a delayed re-applied create
+/// must not change anything either): every unstamped entity delta, removals
+/// included, is rejected after activation.
+#[test]
+fn a_delayed_unstamped_delete_is_rejected_after_activation() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    install_on(&mut p1, unstamped(&mut p0, user("bob")));
+    let delete_bob = unstamped(
+        &mut p0,
+        IdentityCommand::DeleteUser {
+            username: "bob".into(),
+        },
+    );
+    install_on(&mut p1, delete_bob.clone());
+    install_on(&mut p1, unstamped(&mut p0, user("bob")));
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    install_on(&mut p1, delete_bob);
+    assert!(p1.state().identity.users.contains_key("bob"));
+    assert_eq!(replicated(&p1), replicated(&p0));
+}
+
+/// #2803 review (fail closed, decision A): a replica that MISSED Bob's
+/// unstamped create, then saw a stamped change, cannot tell a missed legacy
+/// create from a deleted one. A revision-0 seed holding Bob is therefore not
+/// allowed to add him (no resurrection), and the seed is reported as NOT
+/// applied completely: only an explicit full sync repairs the missed create.
+#[test]
+fn a_zero_revision_seed_is_not_complete_for_an_entity_absent_after_activation() {
+    let mut p0 = Engine::new();
+    let mut p1 = Engine::with_partition(1);
+    let unstamped = |p0: &mut Engine, command| {
+        p0.apply_command(Command::Identity {
+            command,
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted")
+    };
+    install_on(
+        &mut p1,
+        unstamped(&mut p0, IdentityCommand::Initialize(init_config())),
+    );
+    let _missed = unstamped(&mut p0, user("bob"));
+    let seed_state = p0.state().identity.clone();
+    install_on(&mut p1, ok(&mut p0, group("eng")));
+    let mut probe = p1.state().identity.clone();
+    let applied = probe.apply(
+        &crate::identity::IdentityRecord::Synced(Box::new(seed_state)),
+        0,
+    );
+    assert!(
+        !applied,
+        "a seed that skipped an absent entity is not complete"
+    );
+    assert!(!probe.users.contains_key("bob"));
+    // The explicit full sync (stamped, current) repairs the missed create.
+    install_on(&mut p1, sync_of(&p0));
+    assert!(p1.state().identity.users.contains_key("bob"));
+}
+
+/// #2803 review: identity revisions are a one-way snapshot fence. Once a
+/// stamped change lands, the snapshot is written at the current format, which
+/// a pre-#2803 reader refuses as `FormatMismatch` instead of silently
+/// dropping `revision` / `entity_revisions` (the only copy once the stamped
+/// log entries are compacted). An unstamped state keeps the earlier format,
+/// and the fence survives a snapshot-only restore.
+#[test]
+fn identity_revisions_fence_the_snapshot_format() {
+    let mut unstamped = Engine::new();
+    unstamped
+        .apply_command(Command::Identity {
+            command: IdentityCommand::Initialize(init_config()),
+            local_users_enabled: false,
+            stamp_revisions: false,
+        })
+        .expect("accepted");
+    assert!(!unstamped.state().identity_revision_required());
+    assert!(unstamped.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+
+    let mut stamped = Engine::new();
+    ok(&mut stamped, IdentityCommand::Initialize(init_config()));
+    ok(&mut stamped, group("eng"));
+    assert!(stamped.state().identity_revision_required());
+    assert_eq!(
+        stamped.state().snapshot_format_version(),
+        crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+    );
+    const {
+        assert!(
+            crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+                > crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
+        )
+    };
+    #[cfg(feature = "serde")]
+    {
+        let restored = Engine::from_snapshot(stamped.snapshot());
+        assert_eq!(
+            restored.state().snapshot_format_version(),
+            crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+        );
     }
 }

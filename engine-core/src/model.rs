@@ -278,6 +278,16 @@ pub struct SequenceFlow {
     /// false — regardless of its document order among the outgoing flows.
     #[cfg_attr(feature = "serde", serde(default))]
     pub is_default: bool,
+    /// The BPMN `sequenceFlow` id (#3241), carried onto
+    /// [`crate::Event::SequenceFlowTaken`] so a taken flow is identified
+    /// exactly, even when two flows share endpoints. `None` for a
+    /// programmatically built flow without an id, or a definition persisted
+    /// before the field existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, rename = "flow_id", skip_serializing_if = "Option::is_none")
+    )]
+    pub id: Option<ElementId>,
 }
 
 /// A single `zeebe:input` / `zeebe:output` variable mapping: a FEEL `source`
@@ -874,6 +884,22 @@ pub enum ElementKind {
         /// correlate to (the subscription's correlation key).
         correlation_key: String,
     },
+    /// A `receiveTask` with a `messageRef` (#2751). An *activity* that waits for
+    /// a message, Zeebe parity: on activation it opens a message subscription
+    /// keyed by `message_name` and the correlation value resolved from
+    /// `correlation_key` (exactly like [`Self::MessageIntermediateCatchEvent`]),
+    /// and the token rests on it until a matching
+    /// [`crate::Command::CorrelateMessage`] arrives. Unlike the catch event it is
+    /// an activity, so boundary events may attach to it and it may be
+    /// multi-instance. A `receiveTask` without a `messageRef` is still parsed as
+    /// an inert pass-through.
+    ReceiveTask {
+        /// The BPMN message name this task subscribes to.
+        message_name: String,
+        /// The correlation-key expression (see
+        /// [`Self::MessageIntermediateCatchEvent`]).
+        correlation_key: String,
+    },
     /// A message boundary event attached to an activity (here, a service task).
     /// It has no incoming sequence flow; instead a message subscription is opened
     /// when the activity activates. An `interrupting` boundary, when a matching
@@ -1302,6 +1328,7 @@ impl ElementKind {
             | ElementKind::LinkIntermediateThrowEvent { .. }
             | ElementKind::LinkIntermediateCatchEvent { .. }
             | ElementKind::Task
+            | ElementKind::ReceiveTask { .. }
             | ElementKind::ScriptTask { .. }
             | ElementKind::CallActivity { .. }
             | ElementKind::SignalBoundaryEvent { .. }
@@ -1393,6 +1420,7 @@ impl ElementKind {
             | ElementKind::CompensationThrowEvent
             | ElementKind::CompensationActivityThrowEvent { .. }
             | ElementKind::Task
+            | ElementKind::ReceiveTask { .. }
             | ElementKind::ScriptTask { .. }
             | ElementKind::CallActivity { .. }
             | ElementKind::SignalIntermediateCatchEvent { .. }
@@ -1431,6 +1459,7 @@ impl ElementKind {
             | ElementKind::UserTask(_)
             | ElementKind::ScriptTask { .. }
             | ElementKind::Task
+            | ElementKind::ReceiveTask { .. }
             | ElementKind::AgentTask { .. }
             | ElementKind::SubProcess { .. }
             | ElementKind::EventSubProcess { .. }
@@ -1487,6 +1516,7 @@ impl ElementKind {
             ElementKind::CompensationActivityThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::EscalationThrowEvent { .. } => "INTERMEDIATE_THROW_EVENT",
             ElementKind::Task => "TASK",
+            ElementKind::ReceiveTask { .. } => "RECEIVE_TASK",
             ElementKind::TimerIntermediateCatchEvent { .. }
             | ElementKind::MessageIntermediateCatchEvent { .. }
             | ElementKind::SignalIntermediateCatchEvent { .. }
@@ -1651,6 +1681,17 @@ pub enum AdHocToolKind {
     /// tool element is pruned from the executable graph (ADR 0023 seam 4, mirror
     /// of the retained `io` mapping).
     UserTask(UserTaskProps),
+    /// An inline-FEEL script task tool (`zeebe:script expression=… resultVariable=…`,
+    /// issue #2906). Activating it evaluates `expression` against the tool's
+    /// activating view and stores the result under `result_variable`, then
+    /// completes immediately — no job is created (Zeebe evaluates the script
+    /// inline, exactly like an ordinary [`ElementKind::ScriptTask`]). A
+    /// `scriptTask` that instead declares a `zeebe:taskDefinition` is job-based
+    /// and is a [`AdHocToolKind::ServiceTask`].
+    ScriptTask {
+        expression: String,
+        result_variable: String,
+    },
     /// A call activity tool (issue #1159): activating it spawns a distinct child
     /// process instance of `process_id` — exactly like a call activity on an
     /// ordinary sequence flow — rather than passing straight through to
@@ -1703,6 +1744,13 @@ pub struct AdHocInnerFlow {
     /// tool's completed scope. `None` is an unconditional flow.
     #[cfg_attr(feature = "serde", serde(default))]
     pub condition: Option<Condition>,
+    /// The BPMN `sequenceFlow` id (#3241); `None` for a definition persisted
+    /// before the field existed.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, rename = "flow_id", skip_serializing_if = "Option::is_none")
+    )]
+    pub id: Option<ElementId>,
 }
 
 /// A single activatable inner element ("tool") of an ad-hoc sub-process.
@@ -1990,6 +2038,31 @@ pub fn tool_properties_of(properties: &BTreeMap<String, String>) -> BTreeMap<Str
 }
 
 impl ProcessDefinition {
+    /// Whether this definition carries an inline-FEEL script-task ad-hoc tool
+    /// ([`AdHocToolKind::ScriptTask`], #2906) in any ad-hoc catalog (nested
+    /// catalogs are listed in [`Self::adhoc`] too). A binary predating the
+    /// variant cannot decode such a definition, so this is the single
+    /// derivation behind the `adhoc-script-tools-v1` capability: the deploy
+    /// gate, the Raft entry/peer requirement and the snapshot format latch.
+    pub fn has_adhoc_script_tools(&self) -> bool {
+        self.adhoc.iter().any(|def| {
+            def.tools
+                .iter()
+                .any(|tool| matches!(tool.kind, AdHocToolKind::ScriptTask { .. }))
+        })
+    }
+
+    /// Whether this definition holds an [`ElementKind::ReceiveTask`] (#2751).
+    /// A binary predating it cannot deserialize the variant, so the single
+    /// derivation behind [`crate::Command::carries_receive_task`], the
+    /// `receive_task_latched` state latch and the host's
+    /// `receive-task-v1` rolling-upgrade gate.
+    pub fn carries_receive_task(&self) -> bool {
+        self.elements
+            .values()
+            .any(|element| matches!(element.kind, ElementKind::ReceiveTask { .. }))
+    }
+
     /// Validates every [`ElementKind::EventSubProcess`] structurally (no
     /// sequence flow in or out, `start_event` is a start event directly
     /// contained in it, error trigger interrupting). [`ProcessBuilder::build`]
@@ -2196,6 +2269,7 @@ fn splice_call_activities(
                 to: pfx(&f.to),
                 condition: f.condition.clone(),
                 is_default: f.is_default,
+                id: f.id.as_deref().map(pfx),
             })
             .collect();
         if let ElementKind::CallActivity {
@@ -3132,6 +3206,24 @@ impl ProcessBuilder {
         )
     }
 
+    /// Adds a message receive task (#2751) subscribing to `message_name`,
+    /// correlating on `correlation_key`. Like a message catch event, but an
+    /// activity: boundary events may attach and it may be multi-instance.
+    pub fn receive_task(
+        self,
+        id: impl Into<String>,
+        message_name: impl Into<String>,
+        correlation_key: impl Into<String>,
+    ) -> Self {
+        self.add(
+            id,
+            ElementKind::ReceiveTask {
+                message_name: message_name.into(),
+                correlation_key: correlation_key.into(),
+            },
+        )
+    }
+
     /// Adds a message intermediate catch event named `message_name`, correlating
     /// on the instance variable named `correlation_key`. The token rests on it
     /// until a [`crate::Command::CorrelateMessage`] with a matching name and
@@ -3322,6 +3414,7 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: None,
                 is_default: false,
+                id: None,
             },
         ));
         self
@@ -3338,6 +3431,7 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: None,
                 is_default: true,
+                id: None,
             },
         ));
         self
@@ -3358,8 +3452,18 @@ impl ProcessBuilder {
                 to: to.into(),
                 condition: Some(Condition::new(expression)),
                 is_default: false,
+                id: None,
             },
         ));
+        self
+    }
+
+    /// Names the most recently added sequence flow with its BPMN `id`
+    /// (#3241), so a taken flow reports it. A no-op before any flow is added.
+    pub fn flow_id(mut self, id: impl Into<String>) -> Self {
+        if let Some((_, flow)) = self.edges.last_mut() {
+            flow.id = Some(id.into());
+        }
         self
     }
 

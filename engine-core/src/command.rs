@@ -167,6 +167,18 @@ pub enum Command {
             serde(default, skip_serializing_if = "std::ops::Not::not")
         )]
         delete_history: bool,
+        /// #3209: the replicated drain-semantics stamp. `true` (set by a
+        /// host once every peer supports `resource-deletion-drain-v1`)
+        /// accepts live instances and drains them; `false` (absent on the
+        /// wire: every pre-#3209 entry, an old leader's or a retained log's)
+        /// keeps the legacy semantics, so a mixed-version cluster and a
+        /// replayed pre-upgrade log decide exactly as the version that wrote
+        /// the entry did.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
     },
     /// The cross-partition start fence of a resource deletion (#2279),
     /// proposed through the own Raft log of every partition other than the
@@ -197,6 +209,18 @@ pub enum Command {
         release: bool,
         #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
         attempt: u64,
+        /// #3209: the replicated drain-semantics stamp. `true` (set by a
+        /// host once every peer supports `resource-deletion-drain-v1`)
+        /// accepts live instances and drains them; `false` (absent on the
+        /// wire: every pre-#3209 entry, an old leader's or a retained log's)
+        /// keeps the legacy semantics, so a mixed-version cluster and a
+        /// replayed pre-upgrade log decide exactly as the version that wrote
+        /// the entry did.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
     },
     /// Opens a new resource-deletion attempt on the deployment partition
     /// (#2447), before any other partition is fenced. Mints the attempt (one
@@ -209,7 +233,21 @@ pub enum Command {
     /// partition holds the tombstone. The attempt ends with the deciding
     /// `DeleteResource` or with its logged abort (`FenceResourceDeletion`
     /// `release: true` with the attempt, on this partition).
-    BeginResourceDeletion { resource_key: Key },
+    BeginResourceDeletion {
+        resource_key: Key,
+        /// #3209: the replicated drain-semantics stamp. `true` (set by a
+        /// host once every peer supports `resource-deletion-drain-v1`)
+        /// accepts live instances and drains them; `false` (absent on the
+        /// wire: every pre-#3209 entry, an old leader's or a retained log's)
+        /// keeps the legacy semantics, so a mixed-version cluster and a
+        /// replayed pre-upgrade log decide exactly as the version that wrote
+        /// the entry did.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        drain: bool,
+    },
     /// Lifts, on this partition, every deletion fence of `resource_key` up to
     /// and including attempt `through`, and raises the released high-water
     /// mark to it (#2447). The monotone release the deployment partition's
@@ -228,6 +266,27 @@ pub enum Command {
         #[cfg_attr(feature = "serde", serde(default))]
         tombstone: bool,
     },
+    /// Finalizes, on this partition, a deletion that is draining here
+    /// (#3209; Zeebe `finalizeDeletionIfDraining`): once no instance of the
+    /// process definition is live at this log position it emits the
+    /// partition's [`Event::ResourceDeleted`] (with the kind and
+    /// `deleteHistory` intent the [`Event::ResourceDeletionDraining`]
+    /// recorded); otherwise, and when nothing drains, it emits nothing. The
+    /// host proposes it through each partition's own log on a reconcile tick
+    /// and after a restart, so a partition whose last instance ended, or
+    /// that restored with no local instance left, finalizes. Live-instance
+    /// gated ([`Command::live_instance_gate`]), so a cold-spilled instance
+    /// blocks it on every replica alike. Idempotent.
+    FinalizeResourceDeletion { resource_key: Key },
+    /// Completes, on the deployment partition, the deferred `deleteHistory`
+    /// cleanup of a drain-stamped deletion (#3273) once every partition has
+    /// finalized the drain (`resource_deletion::deferred_cleanup_step`):
+    /// emits [`Event::HistoryCleanupDeferral`] `pending: false`. The host
+    /// proposes it only after it has scheduled the history batch, so a crash
+    /// in between re-drives the batch (idempotent) rather than losing it.
+    /// Emits nothing while the drain is still running somewhere, or when no
+    /// cleanup is deferred. Idempotent.
+    CompleteDeferredHistoryCleanup { resource_key: Key },
     /// Create a **cluster variable** (#1657; Zeebe `ClusterVariableIntent.CREATE`).
     /// `tenant_id` `None` is the global scope. Rejected with
     /// [`crate::EngineError::ClusterVariableAlreadyExists`] when one already
@@ -962,6 +1021,19 @@ pub enum Command {
         /// records written before the field existed.
         #[cfg_attr(feature = "serde", serde(default))]
         local_users_enabled: bool,
+        /// Whether the records this command commits are stamped with
+        /// partition 0's identity revision (#2803). Decided once, by the
+        /// proposer, from whether every peer advertises
+        /// `identity-revision-v1`, and replicated with the command, so every
+        /// replica emits the same events (a replica deriving it would diverge
+        /// from a pre-revision peer's digest chain). `false` (unstamped) for
+        /// records written before the field existed; omitted when false so
+        /// those keep their encoding.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        stamp_revisions: bool,
     },
     /// Migrate a running process instance to a target process definition
     /// (Zeebe process-instance migration). Each active element instance whose
@@ -1551,6 +1623,80 @@ impl Command {
         }
     }
 
+    /// Whether this command carries a process definition with an inline-FEEL
+    /// script-task ad-hoc tool (#2906): a deploy command, or an install whose
+    /// records hold one. A binary predating `adhoc-script-tools-v1` cannot
+    /// decode such a command, so the Raft host derives the peer requirement
+    /// and the pre-log refusal of an unmarked entry from it. A record
+    /// fragment is never classified (as for
+    /// [`Self::carries_enforcement_policy`]): its assembled record is staged
+    /// through a classified `DeploymentInstallStaged`, and a binary predating
+    /// the variant fails closed decoding it.
+    pub fn carries_adhoc_script_tools(&self) -> bool {
+        match self {
+            Command::DeployProcess(d) => d.has_adhoc_script_tools(),
+            Command::DeployResources(ds) => {
+                ds.iter().any(ProcessDefinition::has_adhoc_script_tools)
+            }
+            Command::DeployBundle(b) => b
+                .processes
+                .iter()
+                .any(ProcessDefinition::has_adhoc_script_tools),
+            Command::InstallDeployment { events, .. } => {
+                events.iter().any(crate::Event::carries_adhoc_script_tools)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this command carries partition 0's identity revisions
+    /// (#2803): an identity command that stamps them, or an install whose
+    /// records (nested staged ones included) hold a stamped
+    /// [`crate::Event::IdentityChanged`] or a whole-state sync carrying
+    /// revisions. A peer predating them drops the unknown fields and its
+    /// replica (and digest chain) diverges, so the transport requires
+    /// `identity-revision-v1` from it. The single derivation.
+    pub fn carries_identity_revision(&self) -> bool {
+        match self {
+            Command::Identity {
+                stamp_revisions, ..
+            } => *stamp_revisions,
+            Command::InstallDeployment {
+                events, fragment, ..
+            } => {
+                fragment.as_ref().is_some_and(|f| f.revision)
+                    || events.iter().any(crate::Event::carries_identity_revision)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether this command carries a process definition holding an
+    /// [`crate::model::ElementKind::ReceiveTask`] (#2751): a deploy command
+    /// whose processes hold one, or an install whose records (nested staged
+    /// ones included) do. A binary predating the variant cannot deserialize
+    /// such an entry, so this is the single derivation the transport stamps
+    /// the receive-task cluster version and peer requirement from. A record
+    /// fragment is never classified (it is an arbitrary byte slice); the
+    /// host refuses a receive-task deployment until every member advertises
+    /// the capability, and the partition latch re-requires it afterwards.
+    pub fn carries_receive_task(&self) -> bool {
+        match self {
+            Command::DeployProcess(process) => process.carries_receive_task(),
+            Command::DeployResources(processes) => processes
+                .iter()
+                .any(ProcessDefinition::carries_receive_task),
+            Command::DeployBundle(bundle) => bundle
+                .processes
+                .iter()
+                .any(ProcessDefinition::carries_receive_task),
+            Command::InstallDeployment { events, .. } => {
+                events.iter().any(crate::Event::carries_receive_task)
+            }
+            _ => false,
+        }
+    }
+
     /// The [`Command::OpenMessageSubscription`] a routed
     /// [`crate::Event::MessageSubscriptionOpening`] becomes on the message
     /// partition — the single canonical mapping (#2198), so a field added to
@@ -1593,17 +1739,34 @@ impl Command {
     /// command added here is routed everywhere at once.
     pub fn live_instance_gate(&self) -> Option<Key> {
         match self {
+            // #3209: a stamped (`drain`) process copy drains or deletes by
+            // the live count, and a finalize removes the definition only once
+            // none is live, so both read it too. A stamped begin or fence
+            // never reads it (live instances drain rather than reject); an
+            // unstamped (legacy) one rejects on it, as before #3209, and a
+            // legacy copy never reads it.
             Command::DeleteResource {
                 resource_key,
                 distributed: None,
                 ..
             }
-            | Command::BeginResourceDeletion { resource_key }
+            | Command::DeleteResource {
+                resource_key,
+                distributed: Some(crate::engine::resource_deletion::DeletedResourceKind::Process),
+                drain: true,
+                ..
+            }
+            | Command::BeginResourceDeletion {
+                resource_key,
+                drain: false,
+            }
             | Command::FenceResourceDeletion {
                 resource_key,
                 release: false,
+                drain: false,
                 ..
-            } => Some(*resource_key),
+            }
+            | Command::FinalizeResourceDeletion { resource_key } => Some(*resource_key),
             _ => None,
         }
     }
@@ -1630,6 +1793,8 @@ impl Command {
                 | Command::BeginResourceDeletion { .. }
                 | Command::ReleaseResourceDeletionFenceThrough { .. }
                 | Command::AckResourceDeletionRelease { .. }
+                | Command::FinalizeResourceDeletion { .. }
+                | Command::CompleteDeferredHistoryCleanup { .. }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1736,8 +1901,13 @@ impl Command {
                 distributed,
                 attempt,
                 delete_history,
+                drain,
             } => {
                 h.key(*resource_key);
+                // Only when set, so a pre-#3209 command keeps its fingerprint.
+                if *drain {
+                    h.str("drain");
+                }
                 // Only when set, so a pre-#2280 command keeps its fingerprint.
                 if *delete_history {
                     h.str("delete_history");
@@ -1759,16 +1929,28 @@ impl Command {
                 resource_key,
                 release,
                 attempt,
+                drain,
             } => {
                 h.key(*resource_key);
                 h.str(if *release { "release" } else { "fence" });
+                // Only when set, so a pre-#3209 command keeps its fingerprint.
+                if *drain {
+                    h.str("drain");
+                }
                 // Legacy (attempt 0) commands keep their pre-#2447 identity.
                 if *attempt != 0 {
                     h.key(*attempt);
                 }
             }
-            Command::BeginResourceDeletion { resource_key } => {
+            Command::BeginResourceDeletion {
+                resource_key,
+                drain,
+            } => {
                 h.key(*resource_key);
+                // Only when set, so a pre-#3209 command keeps its fingerprint.
+                if *drain {
+                    h.str("drain");
+                }
             }
             Command::ReleaseResourceDeletionFenceThrough {
                 resource_key,
@@ -1787,6 +1969,12 @@ impl Command {
                 h.key(*target);
                 h.key(*through);
                 h.str(if *tombstone { "tombstone" } else { "release" });
+            }
+            Command::FinalizeResourceDeletion { resource_key } => {
+                h.key(*resource_key);
+            }
+            Command::CompleteDeferredHistoryCleanup { resource_key } => {
+                h.key(*resource_key);
             }
             Command::CreateClusterVariable {
                 tenant_id, name, ..
@@ -2119,6 +2307,8 @@ impl Command {
                 "release_resource_deletion_fence_through"
             }
             Command::AckResourceDeletionRelease { .. } => "ack_resource_deletion_release",
+            Command::FinalizeResourceDeletion { .. } => "finalize_resource_deletion",
+            Command::CompleteDeferredHistoryCleanup { .. } => "complete_deferred_history_cleanup",
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
@@ -2262,6 +2452,8 @@ impl Command {
             | Command::BeginResourceDeletion { .. }
             | Command::ReleaseResourceDeletionFenceThrough { .. }
             | Command::AckResourceDeletionRelease { .. }
+            | Command::FinalizeResourceDeletion { .. }
+            | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::DeleteClusterVariable { .. }
             | Command::AssignUserTask { .. }
             | Command::UnassignUserTask { .. }

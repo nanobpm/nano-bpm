@@ -12,8 +12,8 @@ use rusqlite::{OptionalExtension, params};
 
 use super::{CachedSql, OrCorrupt, ReadStore};
 use crate::audit_log::{
-    AUDIT_FAIL_KEY_BASE, AUDIT_LOG_MAX_ROWS, AuditDescriptor, AuditEntity, AuditFacts, actor_of,
-    audit_descriptor,
+    AUDIT_FAIL_KEY_BASE, AUDIT_LOG_MAX_ROWS, AuditDescriptor, AuditEntity, AuditFacts, AuditOwner,
+    actor_of, audit_descriptor,
 };
 
 /// The tenant every Nano entry belongs to.
@@ -210,8 +210,86 @@ fn enrich_from_user_task(conn: &rusqlite::Connection, key: i64) -> rusqlite::Res
             WHERE user_tasks.key = audit_logs.user_task_key)), \
          process_definition_id = COALESCE(process_definition_id, \
            (SELECT process_definition_id FROM user_tasks WHERE user_tasks.key = audit_logs.user_task_key)) \
-         WHERE key = ?1 AND user_task_key IS NOT NULL",
+         WHERE key = ?1 AND remaining = 0 AND user_task_key IS NOT NULL \
+         AND (process_definition_key IS NULL OR process_definition_key = \
+           (SELECT CAST(process_definition_key AS INTEGER) FROM user_tasks \
+            WHERE user_tasks.key = audit_logs.user_task_key))",
         params![key],
+    )?;
+    Ok(())
+}
+
+/// Fills an entry's process-definition metadata from the owning
+/// `process_instances` row when the entry names a process instance (#2815):
+/// a cancel, suspension, variable update, incident resolution or job update
+/// journals records that name the instance but not its definition, and
+/// Camunda 8.9 records `processDefinitionKey`/`Id` on those entries (its
+/// transformers copy them from the record value), so the definition filters of
+/// `searchAuditLogs` find them. Only fills absent values (`COALESCE`), never
+/// overwrites recorded ones.
+///
+/// Runs only once the entry is complete (`remaining = 0`): a command such as a
+/// migration journals records naming the *old* definition before the record
+/// naming the new one, so enriching mid-command would pin the wrong
+/// definition. A definition id is first resolved from an already-recorded
+/// definition key, and the instance row is consulted only when it agrees with
+/// that key, so the key and id filters never disagree.
+fn enrich_from_process_instance(conn: &rusqlite::Connection, key: i64) -> rusqlite::Result<()> {
+    enrich_from_instances_in(conn, "main", key)
+}
+
+/// [`enrich_from_process_instance`] over the `process_instances` table of
+/// `schema` (`main`, or the attached `terminal_archive`: an instance pruned
+/// from the live store keeps its definition only there, #2815).
+fn enrich_from_instances_in(
+    conn: &rusqlite::Connection,
+    schema: &str,
+    key: i64,
+) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "UPDATE main.audit_logs SET process_definition_id = \
+           (SELECT process_id FROM process_definitions \
+            WHERE process_definitions.key = audit_logs.process_definition_key) \
+         WHERE key = ?1 AND remaining = 0 AND process_definition_id IS NULL \
+         AND process_definition_key IS NOT NULL",
+        params![key],
+    )?;
+    conn.cexecute(
+        &format!(
+            "UPDATE main.audit_logs SET \
+         process_definition_key = COALESCE(process_definition_key, \
+           (SELECT CAST(process_definition_key AS INTEGER) FROM {schema}.process_instances \
+            WHERE process_instances.key = audit_logs.process_instance_key)), \
+         process_definition_id = COALESCE(process_definition_id, \
+           (SELECT process_definition_id FROM {schema}.process_instances \
+            WHERE process_instances.key = audit_logs.process_instance_key)) \
+         WHERE key = ?1 AND remaining = 0 AND process_instance_key IS NOT NULL \
+         AND (process_definition_key IS NULL OR process_definition_key = \
+           (SELECT CAST(process_definition_key AS INTEGER) FROM {schema}.process_instances \
+            WHERE process_instances.key = audit_logs.process_instance_key))"
+        ),
+        params![key],
+    )?;
+    Ok(())
+}
+
+/// Fills the definition key and id of every `FAIL` entry naming instance
+/// `instance_key` that lacks them, from its (just exported) instance row.
+fn backfill_fail_entries_of_instance(
+    conn: &rusqlite::Connection,
+    instance_key: Key,
+) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "UPDATE audit_logs SET \
+         process_definition_key = (SELECT CAST(process_definition_key AS INTEGER) \
+           FROM process_instances WHERE process_instances.key = audit_logs.process_instance_key), \
+         process_definition_id = (SELECT process_definition_id FROM process_instances \
+           WHERE process_instances.key = audit_logs.process_instance_key) \
+         WHERE process_instance_key = ?1 AND result = 'FAIL' \
+         AND process_definition_key IS NULL AND process_definition_id IS NULL \
+         AND EXISTS (SELECT 1 FROM process_instances \
+           WHERE process_instances.key = audit_logs.process_instance_key)",
+        params![instance_key as i64],
     )?;
     Ok(())
 }
@@ -260,6 +338,65 @@ pub(super) fn restore_audit(conn: &rusqlite::Connection) -> rusqlite::Result<()>
     )
 }
 
+/// Captures audit metadata a history retraction destroys: deleting instance
+/// `instance_key`'s history removes the instance row the open
+/// `DELETE PROCESS_INSTANCE` entry would take its definition from (#2815), so
+/// the definition is copied onto the open entry first. Called by the one
+/// retraction implementation, so every path (in-memory projection and the
+/// archive-aware export, which retracts before projecting) captures it.
+pub(super) fn capture_deleted_instance_definition(
+    conn: &rusqlite::Connection,
+    archived: bool,
+    instance_key: Key,
+) -> rusqlite::Result<()> {
+    // An ended instance may already be evicted to the attached terminal
+    // archive, so its definition is resolved over both stores when attached.
+    let source = if archived {
+        "(SELECT process_definition_key, process_definition_id FROM main.process_instances \
+           WHERE key = ?1 \
+         UNION ALL SELECT process_definition_key, process_definition_id \
+           FROM terminal_archive.process_instances WHERE key = ?1)"
+    } else {
+        "(SELECT process_definition_key, process_definition_id FROM main.process_instances \
+           WHERE key = ?1)"
+    };
+    // Only the open `DELETE PROCESS_INSTANCE` entry for this instance is
+    // filled: an unrelated open entry must never inherit this definition.
+    conn.cexecute(
+        &format!(
+            "UPDATE main.audit_logs SET \
+             process_definition_key = COALESCE(process_definition_key, \
+               (SELECT CAST(process_definition_key AS INTEGER) FROM {source} \
+                WHERE process_definition_key IS NOT NULL LIMIT 1)), \
+             process_definition_id = COALESCE(process_definition_id, \
+               (SELECT process_definition_id FROM {source} \
+                WHERE process_definition_id IS NOT NULL LIMIT 1)) \
+             WHERE remaining > 0 AND operation_type = 'DELETE' \
+             AND entity_type = 'PROCESS_INSTANCE' \
+             AND (process_instance_key IS NULL OR process_instance_key = ?1)"
+        ),
+        params![instance_key as i64],
+    )?;
+    Ok(())
+}
+
+/// Fills the definition id of every `FAIL` entry that names definition
+/// `definition_key` but lacks its id: a command refused before its target
+/// deployment was exported (a migration) names only the key (#2815).
+fn backfill_fail_entries_of_definition(
+    conn: &rusqlite::Connection,
+    definition_key: Key,
+    definition_id: &str,
+) -> rusqlite::Result<()> {
+    conn.cexecute(
+        "UPDATE audit_logs SET process_definition_id = ?2 \
+         WHERE result = 'FAIL' AND process_definition_key = ?1 \
+         AND process_definition_id IS NULL",
+        params![definition_key as i64, definition_id],
+    )?;
+    Ok(())
+}
+
 /// The audit-log projection of one journal record at `position`.
 pub(super) fn project_audit(
     tx: &rusqlite::Transaction,
@@ -294,6 +431,21 @@ pub(super) fn project_audit(
             note_insert(tx, AUDIT_LOG_MAX_ROWS)?;
         }
         return Ok(());
+    }
+    // A FAIL entry recorded before this instance's creation was exported
+    // (the read model trails the engine) has no definition metadata yet:
+    // back-fill it now that the instance row exists, since a completed entry
+    // is not enriched again otherwise.
+    if let Event::ProcessInstanceCreated { instance_key, .. } = event {
+        backfill_fail_entries_of_instance(tx, *instance_key)?;
+    }
+    if let Event::ProcessDeployed {
+        process_definition_key,
+        process,
+        ..
+    } = event
+    {
+        backfill_fail_entries_of_definition(tx, *process_definition_key, &process.id)?;
     }
     let open: Option<i64> = tx
         .prepare_cached("SELECT key FROM audit_logs WHERE remaining > 0 LIMIT 1")?
@@ -332,7 +484,8 @@ pub(super) fn project_audit(
          decision_evaluation_key = COALESCE(decision_evaluation_key, ?13), \
          deployment_key = COALESCE(deployment_key, ?14), \
          resource_key = COALESCE(resource_key, ?15), \
-         entity_description = COALESCE(entity_description, ?16) \
+         entity_description = COALESCE(entity_description, ?16), \
+         result = CASE WHEN ?18 THEN 'FAIL' ELSE result END \
          WHERE key = ?1",
         params![
             key,
@@ -352,9 +505,11 @@ pub(super) fn project_audit(
             k(f.resource_key),
             f.entity_description,
             owning,
+            AuditFacts::fails_command(event),
         ],
     )?;
     enrich_from_user_task(tx, key)?;
+    enrich_from_process_instance(tx, key)?;
     Ok(())
 }
 
@@ -373,19 +528,87 @@ impl ReadStore {
         owning_instance: Option<Key>,
         now_ms: u64,
     ) -> bool {
-        let Some(d) = audit_descriptor(command.kind()) else {
+        self.record_audit_failure(
+            command.kind(),
+            AuditFacts::of_command(command),
+            caller,
+            owning_instance.map(AuditOwner::instance),
+            now_ms,
+        )
+    }
+
+    /// [`record_audit_rejection`](Self::record_audit_rejection) with the
+    /// owning instance's definition resolved from ENGINE state at rejection
+    /// time (#2815). The read model trails the engine, so its
+    /// `process_instances` row may not exist yet, may already be deleted, or
+    /// may still name a pre-migration definition; the engine's answer is the
+    /// authoritative one and is recorded on the entry, so later enrichment
+    /// (which only fills absent values) can never replace it.
+    pub fn record_audit_rejection_owned(
+        &self,
+        command: &Command,
+        caller: &CallerClaims,
+        owner: Option<AuditOwner>,
+        now_ms: u64,
+    ) -> bool {
+        self.record_audit_failure(
+            command.kind(),
+            AuditFacts::of_command(command),
+            caller,
+            owner,
+            now_ms,
+        )
+    }
+
+    /// Records a `FAIL` entry for a command of kind `command_kind`
+    /// ([`Command::kind`]) refused with the keys `facts`. The one `FAIL`
+    /// sink: [`record_audit_rejection`](Self::record_audit_rejection) feeds it
+    /// an engine rejection, and the gateway feeds it a command it refused
+    /// before the engine saw it (for example a deployment whose resources do
+    /// not parse, #2815). Returns `false` (and writes nothing) for a kind that
+    /// is not audited. Best-effort, like `record_audit_rejection`.
+    pub fn record_audit_failure(
+        &self,
+        command_kind: &str,
+        mut facts: AuditFacts,
+        caller: &CallerClaims,
+        owner: Option<AuditOwner>,
+        now_ms: u64,
+    ) -> bool {
+        let Some(d) = audit_descriptor(command_kind) else {
             return false;
         };
-        let mut facts = AuditFacts::of_command(command);
         // The instance owning a keyed target (resolved by the caller from
         // engine state), so the entry is retained and deleted with it.
-        if facts.process_instance_key.is_none() {
-            facts.process_instance_key = owning_instance.filter(|k| *k != 0);
+        if let Some(owner) = owner.filter(|o| o.instance_key != 0) {
+            if facts.process_instance_key.is_none() {
+                facts.process_instance_key = Some(owner.instance_key);
+            }
+            // The owner's definition names the entry only when the entry is
+            // about that instance and names no definition of its own (a
+            // refused migration names its TARGET definition, #2815).
+            if facts.process_instance_key == Some(owner.instance_key)
+                && facts.process_definition_key.is_none()
+                && facts.process_definition_id.is_none()
+                && let Some((key, id)) = owner.definition
+            {
+                facts.process_definition_key = Some(key);
+                facts.process_definition_id = Some(id);
+            }
         }
         // Same lock order as `export`: the shard write lock serialises this
         // write against the pruner's separate connection.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        // An instance already pruned from the live store keeps its definition
+        // only in the terminal archive (#2815), so a rejection naming an
+        // instance attaches it (read-only use) to resolve the definition.
+        let archived = facts.process_instance_key.is_some()
+            && facts.process_definition_id.is_none()
+            && match self.archive_path.as_deref() {
+                Some(a) if a.exists() => super::attach_archive(&conn, a).is_ok(),
+                _ => false,
+            };
         let res = (|| -> rusqlite::Result<()> {
             // A persisted counter that only goes up: a FAIL key is never
             // reused, even after the cap or a history deletion drops every
@@ -394,9 +617,16 @@ impl ReadStore {
             let next = AUDIT_FAIL_KEY_BASE.saturating_add((seq - 1) as u64);
             insert_entry(&conn, next, d, "FAIL", caller, now_ms, &facts, 0)?;
             enrich_from_user_task(&conn, next as i64)?;
+            enrich_from_process_instance(&conn, next as i64)?;
+            if archived {
+                enrich_from_instances_in(&conn, "terminal_archive", next as i64)?;
+            }
             note_insert(&conn, AUDIT_LOG_MAX_ROWS)?;
             Ok(())
         })();
+        if archived {
+            let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+        }
         if let Err(e) = res {
             tracing::warn!(error = %e, "failed to record a rejected command's audit entry");
             return false;
@@ -430,7 +660,7 @@ impl ReadStore {
             None => stmt.query_map([], map_audit),
         }
         .or_corrupt("query audit_logs");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 }
 
@@ -522,6 +752,33 @@ mod tests {
     }
 
     #[test]
+    fn a_rejection_recorded_before_the_creation_is_exported_gets_definition_metadata() {
+        let (mut engine, mut log) = engine_with_task();
+        let alice = CallerClaims::user("alice");
+        let created = engine
+            .apply_command_attributed(Command::create_instance("p"), Some(&alice))
+            .unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        // The rejection is recorded while the creation is not yet exported.
+        let cmd = Command::cancel_instance(pik);
+        assert!(store.record_audit_rejection(&cmd, &alice, Some(pik), 3));
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        assert_eq!(fail.facts.process_definition_id, None);
+        log.clear();
+        log.extend(created);
+        export(&store, &log);
+        let fail = store.audit_log(fail.key).unwrap();
+        assert_eq!(fail.facts.process_definition_id.as_deref(), Some("p"));
+        assert!(fail.facts.process_definition_key.is_some());
+    }
+
+    #[test]
     fn deleting_instance_history_drops_its_entries_but_keeps_the_delete() {
         let (mut engine, mut log) = engine_with_task();
         let u = CallerClaims::user("u");
@@ -549,6 +806,322 @@ mod tests {
         assert_eq!(rows.len(), 1, "{rows:#?}");
         assert_eq!(rows[0].operation_type, "DELETE");
         assert_eq!(rows[0].entity_key, Some(pik));
+        // The definition is captured before the deletion removes the
+        // instance row it is read from (#2815).
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("p"));
+        assert!(rows[0].facts.process_definition_key.is_some());
+    }
+
+    fn deploy_catch(engine: &mut Engine, id: &str) -> (Vec<Event>, u64) {
+        let def = ProcessBuilder::new(id)
+            .start_event("s")
+            .message_intermediate_catch_event("c", "msg", "=\"k\"")
+            .end_event("e")
+            .connect("s", "c")
+            .connect("c", "e")
+            .build()
+            .unwrap();
+        let log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let key = log
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        (log, key)
+    }
+
+    /// A migration disarms the source definition's catch subscription before
+    /// it journals the migration record; the entry must name the target
+    /// definition, not the source one (#2815).
+    #[test]
+    fn a_migration_entry_names_the_target_definition() {
+        let mut engine = Engine::new();
+        let (mut log, _) = deploy_catch(&mut engine, "p");
+        let (more, target) = deploy_catch(&mut engine, "q");
+        log.extend(more);
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        log.extend(
+            engine
+                .apply_command_attributed(
+                    Command::migrate_instance(pik, target, vec![("c".into(), "c".into())]),
+                    Some(&CallerClaims::user("u")),
+                )
+                .unwrap(),
+        );
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].operation_type, "MIGRATE");
+        assert_eq!(rows[0].facts.process_definition_key, Some(target));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("q"));
+    }
+
+    /// A refused migration names its target definition key; the id must be
+    /// the target's too, never the source instance's (#2815).
+    #[test]
+    fn a_rejected_migration_has_consistent_definition_metadata() {
+        let mut engine = Engine::new();
+        let (mut log, _) = deploy_catch(&mut engine, "p");
+        let (more, target) = deploy_catch(&mut engine, "q");
+        log.extend(more);
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let cmd = Command::migrate_instance(pik, target, vec![]);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), Some(pik), 1));
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].facts.process_definition_key, Some(target));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("q"));
+    }
+
+    /// #2815 review: audit metadata survives a history deletion and a late
+    /// export. A `FAIL` entry recorded (with the engine-resolved owner) before
+    /// its instance is exported keeps that definition and its caller once the
+    /// instance row arrives; the `DELETE PROCESS_INSTANCE` entry takes its
+    /// definition from the instance row its own deletion removes. (A history
+    /// deletion removes the instance's earlier entries with it, by design.)
+    #[test]
+    fn audit_metadata_survives_a_late_export_and_a_history_deletion() {
+        let def = ProcessBuilder::new("d")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let mut log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let dk = log
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        let created = engine.apply_command(Command::create_instance("d")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        let store = ReadStore::open(None).unwrap();
+        // Refused while the read model has not exported the instance yet.
+        let owner = super::AuditOwner {
+            instance_key: pik,
+            definition: Some((dk, "d".to_string())),
+        };
+        assert!(store.record_audit_rejection_owned(
+            &Command::cancel_instance(pik),
+            &CallerClaims::user("bob"),
+            Some(owner),
+            1
+        ));
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].result, "FAIL");
+        assert_eq!(rows[0].actor_id.as_deref(), Some("bob"));
+        assert_eq!(rows[0].facts.process_definition_key, Some(dk));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("d"));
+        let deleted = engine
+            .apply_command_attributed(
+                Command::DeleteProcessInstanceHistory { instance_key: pik },
+                Some(&CallerClaims::user("alice")),
+            )
+            .unwrap();
+        export(&store, &deleted);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        let r = &rows[0];
+        assert_eq!(
+            (r.operation_type.as_str(), r.result.as_str()),
+            ("DELETE", "SUCCESS")
+        );
+        assert_eq!(r.actor_id.as_deref(), Some("alice"));
+        assert_eq!(r.facts.process_instance_key, Some(pik));
+        assert_eq!(r.facts.process_definition_key, Some(dk));
+        assert_eq!(r.facts.process_definition_id.as_deref(), Some("d"));
+    }
+
+    /// #2815 review: a file-backed store retracts the deleted history before
+    /// it projects the deletion record; the `DELETE` entry must still name the
+    /// instance's definition.
+    #[test]
+    fn a_file_backed_history_deletion_keeps_the_delete_definition() {
+        let (mut engine, mut log) = engine_with_task();
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        log.extend(engine.apply_command(Command::cancel_instance(pik)).unwrap());
+        let path = crate::store::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        export(&store, &log);
+        let deleted = engine
+            .apply_command_attributed(
+                Command::DeleteProcessInstanceHistory { instance_key: pik },
+                Some(&CallerClaims::user("alice")),
+            )
+            .unwrap();
+        export(&store, &deleted);
+        let rows = store.audit_logs();
+        drop(store);
+        for ext in ["", "sqlite-wal", "sqlite-shm"] {
+            let f = if ext.is_empty() {
+                path.clone()
+            } else {
+                path.with_extension(ext)
+            };
+            std::fs::remove_file(f).ok();
+        }
+        std::fs::remove_file(ReadStore::terminal_archive_path(&path)).ok();
+        let del = rows
+            .iter()
+            .find(|r| r.operation_type == "DELETE")
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(del.facts.process_definition_id.as_deref(), Some("p"));
+        assert!(del.facts.process_definition_key.is_some());
+    }
+
+    /// #2815 review: a rejection naming an instance pruned from the live store
+    /// (and evicted from the engine, so no owner definition) resolves its
+    /// definition from the terminal archive.
+    #[test]
+    fn a_rejection_of_an_archived_instance_gets_its_definition() {
+        let (mut engine, mut log) = engine_with_task();
+        let mut piks = Vec::new();
+        for _ in 0..2 {
+            let created = engine.apply_command(Command::create_instance("p")).unwrap();
+            let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+            log.extend(created);
+            log.extend(engine.apply_command(Command::cancel_instance(pik)).unwrap());
+            piks.push(pik);
+        }
+        let path = crate::store::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        export(&store, &log);
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+        assert!(store.process_instance(piks[0]).is_none(), "evicted");
+        let cmd = Command::cancel_instance(piks[0]);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("a"), Some(piks[0]), 9));
+        let fail = store
+            .audit_logs()
+            .into_iter()
+            .find(|r| r.result == "FAIL")
+            .unwrap();
+        drop(store);
+        for ext in ["", "sqlite-wal", "sqlite-shm"] {
+            let f = if ext.is_empty() {
+                path.clone()
+            } else {
+                path.with_extension(ext)
+            };
+            std::fs::remove_file(f).ok();
+        }
+        std::fs::remove_file(ReadStore::terminal_archive_path(&path)).ok();
+        assert_eq!(fail.facts.process_definition_id.as_deref(), Some("p"));
+        assert!(fail.facts.process_definition_key.is_some());
+    }
+
+    /// #2815 review: the deployment-export backfill of FAIL definition ids is
+    /// served by a partial index, not a scan of every retained entry.
+    #[test]
+    fn the_definition_backfill_uses_its_partial_index() {
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let plan: Vec<String> = conn
+            .prepare(
+                "EXPLAIN QUERY PLAN UPDATE audit_logs SET process_definition_id = ?2 \
+                 WHERE result = 'FAIL' AND process_definition_key = ?1 \
+                 AND process_definition_id IS NULL",
+            )
+            .unwrap()
+            .query_map(rusqlite::params![1_i64, "x"], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(|r| r.unwrap())
+            .collect();
+        assert!(
+            plan.iter()
+                .any(|d| d.contains("idx_audit_logs_fail_missing_definition")),
+            "{plan:?}"
+        );
+    }
+
+    /// #2815 adversarial review: an ended instance already evicted to the
+    /// terminal archive still lends its definition to the `DELETE` entry.
+    #[test]
+    fn an_archived_history_deletion_keeps_the_delete_definition() {
+        let (mut engine, mut log) = engine_with_task();
+        let mut piks = Vec::new();
+        for _ in 0..2 {
+            let created = engine.apply_command(Command::create_instance("p")).unwrap();
+            let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+            log.extend(created);
+            log.extend(engine.apply_command(Command::cancel_instance(pik)).unwrap());
+            piks.push(pik);
+        }
+        let path = crate::store::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        export(&store, &log);
+        let s = store.prune_terminal_instances(1, 0).unwrap();
+        assert_eq!(s.count, 1);
+        assert!(store.process_instance(piks[0]).is_none(), "evicted");
+        let deleted = engine
+            .apply_command_attributed(
+                Command::DeleteProcessInstanceHistory {
+                    instance_key: piks[0],
+                },
+                Some(&CallerClaims::user("alice")),
+            )
+            .unwrap();
+        export(&store, &deleted);
+        let rows = store.audit_logs();
+        drop(store);
+        for ext in ["", "sqlite-wal", "sqlite-shm"] {
+            let f = if ext.is_empty() {
+                path.clone()
+            } else {
+                path.with_extension(ext)
+            };
+            std::fs::remove_file(f).ok();
+        }
+        std::fs::remove_file(ReadStore::terminal_archive_path(&path)).ok();
+        let del = rows
+            .iter()
+            .find(|r| r.operation_type == "DELETE")
+            .unwrap_or_else(|| panic!("{rows:#?}"));
+        assert_eq!(del.facts.process_definition_id.as_deref(), Some("p"));
+        assert!(del.facts.process_definition_key.is_some());
+    }
+
+    /// #2815 review: a migration refused before its target deployment is
+    /// exported gets the target id once the deployment arrives.
+    #[test]
+    fn a_rejected_migration_gets_its_target_id_on_a_late_deployment_export() {
+        let mut engine = Engine::new();
+        let (mut log, _) = deploy_catch(&mut engine, "p");
+        let (target_log, target) = deploy_catch(&mut engine, "q");
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let cmd = Command::migrate_instance(pik, target, vec![]);
+        assert!(store.record_audit_rejection(&cmd, &CallerClaims::user("u"), Some(pik), 1));
+        export(&store, &target_log);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].facts.process_definition_key, Some(target));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("q"));
     }
 
     #[test]
@@ -605,6 +1178,202 @@ mod tests {
         }
         drop(conn);
         assert_eq!(store.audit_logs().len(), 2);
+    }
+
+    /// A UNIQUE table whose two rules both match `"xx"`: evaluating it with
+    /// `lang = "xx"` fails (Camunda `DecisionEvaluation:FAILED`).
+    const FAILING_DMN: &str = r#"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="drg" name="drg">
+      <decision id="root" name="Root">
+        <decisionTable hitPolicy="UNIQUE">
+          <input id="ri"><inputExpression id="re" typeRef="string"><text>lang</text></inputExpression></input>
+          <output id="ro" name="result" typeRef="string" />
+          <rule id="r1"><inputEntry id="a"><text>"xx"</text></inputEntry><outputEntry id="b"><text>"a"</text></outputEntry></rule>
+          <rule id="r2"><inputEntry id="c"><text>"xx"</text></inputEntry><outputEntry id="d"><text>"b"</text></outputEntry></rule>
+        </decisionTable>
+      </decision>
+    </definitions>"#;
+
+    fn evaluate(engine: &mut Engine, lang: &str, caller: &CallerClaims) -> Vec<Event> {
+        let mut variables = std::collections::BTreeMap::new();
+        variables.insert(
+            "lang".to_string(),
+            nanobpmn_engine_core::Value::Str(lang.into()),
+        );
+        engine
+            .apply_command_attributed(
+                Command::EvaluateDecision {
+                    decision: nanobpmn_engine_core::DecisionReference::Id("root".into()),
+                    variables,
+                },
+                Some(caller),
+            )
+            .unwrap()
+    }
+
+    #[test]
+    fn only_a_standalone_failed_evaluation_fails_its_command() {
+        // A business-rule task failing inside an instance (create/resolve)
+        // raises an incident; the command itself succeeds and must not FAIL.
+        let mut engine = Engine::new();
+        engine
+            .apply_command(Command::DeployDecisionRequirements(vec![
+                nanobpmn_engine_core::dmn::parse_dmn(FAILING_DMN).unwrap(),
+            ]))
+            .unwrap();
+        let failed = evaluate(&mut engine, "xx", &CallerClaims::user("u"));
+        let mut ev = failed
+            .into_iter()
+            .find(|e| matches!(e, Event::DecisionEvaluated { .. }))
+            .unwrap();
+        assert!(crate::audit_log::AuditFacts::fails_command(&ev));
+        if let Event::DecisionEvaluated { instance_key, .. } = &mut ev {
+            *instance_key = 42;
+        }
+        assert!(!crate::audit_log::AuditFacts::fails_command(&ev));
+    }
+
+    #[test]
+    fn a_failed_decision_evaluation_is_an_evaluate_fail_entry() {
+        // #2815, Camunda 8.9 `DecisionEvaluationAuditLogTransformer`: a
+        // `DecisionEvaluation:FAILED` event is audited as EVALUATE / DECISION
+        // with result FAIL, keyed like a successful evaluation.
+        let mut engine = Engine::new();
+        let mut log = engine
+            .apply_command(Command::DeployDecisionRequirements(vec![
+                nanobpmn_engine_core::dmn::parse_dmn(FAILING_DMN).unwrap(),
+            ]))
+            .unwrap();
+        let u = CallerClaims::user("u");
+        let failed = evaluate(&mut engine, "xx", &u);
+        assert!(
+            matches!(
+                failed.as_slice(),
+                [
+                    Event::CallerAttributed { .. },
+                    Event::DecisionEvaluated {
+                        failure: Some(_),
+                        ..
+                    }
+                ]
+            ),
+            "{failed:#?}"
+        );
+        let failed_key = failed.iter().find_map(Event::decision_evaluation_key);
+        log.extend(failed);
+        log.extend(evaluate(&mut engine, "en", &u));
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let mut rows = store.audit_logs();
+        rows.sort_by_key(|r| r.key);
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|r| {
+                (
+                    r.operation_type.as_str(),
+                    r.entity_type.as_str(),
+                    r.result.as_str(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            shape,
+            [
+                ("EVALUATE", "DECISION", "FAIL"),
+                ("EVALUATE", "DECISION", "SUCCESS")
+            ]
+        );
+        assert_eq!(rows[0].facts.decision_evaluation_key, failed_key);
+        assert_eq!(rows[0].entity_key, failed_key);
+        assert_eq!(
+            rows[0].facts.decision_definition_id.as_deref(),
+            Some("root")
+        );
+        assert_eq!(
+            rows[0].facts.decision_requirements_id.as_deref(),
+            Some("drg")
+        );
+    }
+
+    #[test]
+    fn a_process_deployment_names_its_process_definition() {
+        // #2815, Camunda 8.9 `ProcessAuditLogTransformer`: the entry of a
+        // process deployment carries processDefinitionKey / Id.
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        let log = engine
+            .apply_command_attributed(Command::DeployProcess(def), Some(&CallerClaims::user("u")))
+            .unwrap();
+        let pdk = log
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        let rows = store.audit_logs();
+        assert_eq!(rows.len(), 1, "{rows:#?}");
+        assert_eq!(rows[0].facts.process_definition_key, Some(pdk));
+        assert_eq!(rows[0].facts.process_definition_id.as_deref(), Some("p"));
+        assert_eq!(rows[0].facts.resource_key, Some(pdk));
+    }
+
+    #[test]
+    fn instance_scoped_entries_name_the_instance_definition() {
+        // #2815: Camunda 8.9 records the process definition on every
+        // instance-scoped entry (cancel, variables, ...), success or fail, so
+        // the processDefinitionKey / Id filters find them. Nano's cancel
+        // records name only the instance, so the entry takes the definition
+        // from the instance's row.
+        let (mut engine, mut log) = engine_with_task();
+        let pdk = log
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessDeployed {
+                    process_definition_key,
+                    ..
+                } => Some(*process_definition_key),
+                _ => None,
+            })
+            .unwrap();
+        let created = engine.apply_command(Command::create_instance("p")).unwrap();
+        let pik = created.iter().find_map(|e| e.instance_key()).unwrap();
+        log.extend(created);
+        let alice = CallerClaims::user("alice");
+        log.extend(
+            engine
+                .apply_command_attributed(Command::cancel_instance(pik), Some(&alice))
+                .unwrap(),
+        );
+        let store = ReadStore::open(None).unwrap();
+        export(&store, &log);
+        // A rejected command on the (now cancelled) instance.
+        assert!(store.record_audit_rejection(&Command::cancel_instance(pik), &alice, None, 5));
+        let mut rows = store.audit_logs();
+        rows.sort_by_key(|r| r.key);
+        let shape: Vec<_> = rows
+            .iter()
+            .map(|r| (r.operation_type.as_str(), r.result.as_str()))
+            .collect();
+        assert_eq!(shape, [("CANCEL", "SUCCESS"), ("CANCEL", "FAIL")]);
+        for r in &rows {
+            assert_eq!(r.facts.process_instance_key, Some(pik), "{r:#?}");
+            assert_eq!(r.facts.process_definition_key, Some(pdk), "{r:#?}");
+            assert_eq!(
+                r.facts.process_definition_id.as_deref(),
+                Some("p"),
+                "{r:#?}"
+            );
+        }
     }
 
     #[test]

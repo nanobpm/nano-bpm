@@ -1923,6 +1923,21 @@ impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsL
     }
 }
 
+impl axum::extract::connect_info::Connected<axum::serve::IncomingStream<'_, TlsListener>>
+    for crate::TlsPeer
+{
+    fn connect_info(stream: axum::serve::IncomingStream<'_, TlsListener>) -> Self {
+        crate::TlsPeer {
+            addr: *stream.remote_addr(),
+            client_cert: stream
+                .io()
+                .peer_certificates()
+                .and_then(|chain| chain.first())
+                .map(|leaf| crate::ClientCertificate(std::sync::Arc::from(leaf.as_ref()))),
+        }
+    }
+}
+
 impl axum::serve::Listener for TlsListener {
     type Io = ServedStream;
     type Addr = SocketAddr;
