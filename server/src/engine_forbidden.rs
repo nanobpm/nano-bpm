@@ -35,6 +35,25 @@ use crate::error_parity::Prefix;
 /// through untouched.
 const MAX_PROBLEM_BYTES: usize = 64 * 1024;
 
+/// The longest denial `detail` kept, in bytes. A denial can echo caller input
+/// (e.g. a requested decision id), so it is truncated well under
+/// [`MAX_PROBLEM_BYTES`]: an oversized denial would otherwise escape the
+/// guard's bounded inspection and keep its adapter's `500` (#3440).
+pub(crate) const MAX_DENIAL_DETAIL_BYTES: usize = 4 * 1024;
+
+/// `detail` cut to at most [`MAX_DENIAL_DETAIL_BYTES`] on a char boundary.
+pub(crate) fn bound_detail(mut detail: String) -> String {
+    if detail.len() > MAX_DENIAL_DETAIL_BYTES {
+        let mut end = MAX_DENIAL_DETAIL_BYTES - '…'.len_utf8();
+        while !detail.is_char_boundary(end) {
+            end -= 1;
+        }
+        detail.truncate(end);
+        detail.push('…');
+    }
+    detail
+}
+
 /// Wraps `router` with [`guard`]: the single wiring point used by `main` and
 /// by the tests.
 pub(crate) fn layer<S: Clone + Send + Sync + 'static>(router: axum::Router<S>) -> axum::Router<S> {
@@ -227,6 +246,71 @@ mod tests {
             call("/internal").await.status(),
             StatusCode::INTERNAL_SERVER_ERROR
         );
+    }
+
+    async fn status_of(app: Router) -> StatusCode {
+        let res = layer(app)
+            .oneshot(
+                Request::get("/")
+                    .body(Body::empty())
+                    .expect("request builds"),
+            )
+            .await
+            .expect("infallible");
+        let status = res.status();
+        let body = axum::body::to_bytes(res.into_body(), usize::MAX)
+            .await
+            .expect("body");
+        assert!(is_forbidden_problem(&body), "the FORBIDDEN body is kept");
+        status
+    }
+
+    /// A typed `400` / `503` variant carrying the denial reaches the client as
+    /// a `403` through the middleware, body intact.
+    #[tokio::test]
+    async fn forbidden_bodies_under_400_and_503_are_lifted_by_the_router() {
+        for code in [StatusCode::BAD_REQUEST, StatusCode::SERVICE_UNAVAILABLE] {
+            let app = Router::new().route(
+                "/",
+                get(move || async move {
+                    let mut r = problem_500(403, "FORBIDDEN");
+                    *r.status_mut() = code;
+                    r
+                }),
+            );
+            assert_eq!(status_of(app).await, StatusCode::FORBIDDEN, "{code}");
+        }
+    }
+
+    /// A denial echoing oversized caller input is bounded at construction, so
+    /// the guard can still inspect it and answer `403`.
+    #[tokio::test]
+    async fn an_oversized_denial_is_bounded_and_still_a_403() {
+        let p = crate::rejection(ProblemKind::Forbidden, "x".repeat(MAX_PROBLEM_BYTES * 2));
+        assert!(p.detail.len() <= MAX_DENIAL_DETAIL_BYTES);
+        let body = serde_json::to_string(&p).expect("serialises");
+        let app = Router::new().route(
+            "/",
+            get(move || {
+                let body = body.clone();
+                async move {
+                    (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        [(CONTENT_TYPE, "application/problem+json")],
+                        body,
+                    )
+                        .into_response()
+                }
+            }),
+        );
+        assert_eq!(status_of(app).await, StatusCode::FORBIDDEN);
+    }
+
+    #[test]
+    fn bound_detail_respects_char_boundaries() {
+        let d = bound_detail("é".repeat(MAX_DENIAL_DETAIL_BYTES));
+        assert!(d.len() <= MAX_DENIAL_DETAIL_BYTES && d.ends_with('…'));
+        assert_eq!(bound_detail("short".into()), "short");
     }
 
     #[test]

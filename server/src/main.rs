@@ -6474,7 +6474,25 @@ fn engine_problem(e: &EngineError, title: &str) -> models::ProblemDetail {
     )
 }
 
+/// A forwarded user-task problem as `(status, detail)` for the gateway: a
+/// typed variant carrying the engine's denial is reported as `403`, whatever
+/// variant held it (#3440).
+fn forwarded_problem(variant_status: u16, p: models::ProblemDetail) -> (u16, Option<String>) {
+    (
+        engine_forbidden::problem_status(variant_status, p.status, &p.title),
+        Some(p.detail),
+    )
+}
+
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
+    if kind == ProblemKind::Forbidden {
+        // Bounded so the 403 guard can always inspect it (#3440).
+        return problem(
+            kind.title(),
+            kind.status(),
+            engine_forbidden::bound_detail(detail),
+        );
+    }
     problem(kind.title(), kind.status(), detail)
 }
 
@@ -12044,6 +12062,9 @@ impl ServerImpl {
             // surfaces a retryable outcome instead of a terminal 500.
             return if status == 503 {
                 Out::Unavailable(detail)
+            } else if engine_forbidden::is_forbidden_status(status) {
+                // An authorization denial of the grant stays a denial (#3440).
+                Out::Forbidden(detail)
             } else if status >= 500 {
                 Out::Internal(detail)
             } else {
@@ -15540,7 +15561,11 @@ impl ServerImpl {
                 409,
                 format!("Job {job_key} is terminal and its retries cannot be updated."),
             )),
-            Err(e) => Err((500, e.to_string())),
+            // Keep an authorization denial's 403 (#3440).
+            Err(e) => Err((
+                engine_forbidden::engine_status(&e).unwrap_or(500),
+                e.to_string(),
+            )),
         }
     }
 
@@ -15829,19 +15854,21 @@ impl ServerImpl {
                 match self.assign_user_task_impl(&path, &body).await {
                     Ok(R::Status204_TheUserTask) => (204, None),
                     Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        (404, Some(p.detail))
+                        forwarded_problem(404, p)
                     }
                     Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        (409, Some(p.detail))
+                        forwarded_problem(409, p)
                     }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => (503, Some(p.detail)),
+                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
+                        forwarded_problem(503, p)
+                    }
                     Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        (504, Some(p.detail))
+                        forwarded_problem(504, p)
                     }
                     Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        (500, Some(p.detail))
+                        forwarded_problem(500, p)
                     }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => (400, Some(p.detail)),
+                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
                     Err(()) => (500, None),
                 }
             }
@@ -15858,19 +15885,21 @@ impl ServerImpl {
                 match self.complete_user_task_impl(&path, &body).await {
                     Ok(R::Status204_TheUserTaskWasCompletedSuccessfully) => (204, None),
                     Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        (404, Some(p.detail))
+                        forwarded_problem(404, p)
                     }
                     Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        (409, Some(p.detail))
+                        forwarded_problem(409, p)
                     }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => (503, Some(p.detail)),
+                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
+                        forwarded_problem(503, p)
+                    }
                     Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        (504, Some(p.detail))
+                        forwarded_problem(504, p)
                     }
                     Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        (500, Some(p.detail))
+                        forwarded_problem(500, p)
                     }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => (400, Some(p.detail)),
+                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
                     Err(()) => (500, None),
                 }
             }
@@ -15880,19 +15909,21 @@ impl ServerImpl {
                 match self.unassign_user_task_impl(&path).await {
                     Ok(R::Status204_TheUserTaskWasUnassignedSuccessfully) => (204, None),
                     Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        (404, Some(p.detail))
+                        forwarded_problem(404, p)
                     }
                     Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        (409, Some(p.detail))
+                        forwarded_problem(409, p)
                     }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => (503, Some(p.detail)),
+                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
+                        forwarded_problem(503, p)
+                    }
                     Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        (504, Some(p.detail))
+                        forwarded_problem(504, p)
                     }
                     Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        (500, Some(p.detail))
+                        forwarded_problem(500, p)
                     }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => (400, Some(p.detail)),
+                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
                     Err(()) => (500, None),
                 }
             }
@@ -15909,19 +15940,21 @@ impl ServerImpl {
                 match self.update_user_task_impl(&path, &body).await {
                     Ok(R::Status204_TheUserTaskWasUpdatedSuccessfully) => (204, None),
                     Ok(R::Status404_TheUserTaskWithTheGivenKeyWasNotFound(p)) => {
-                        (404, Some(p.detail))
+                        forwarded_problem(404, p)
                     }
                     Ok(R::Status409_TheUserTaskWithTheGivenKeyIsInTheWrongStateCurrently(p)) => {
-                        (409, Some(p.detail))
+                        forwarded_problem(409, p)
                     }
-                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => (503, Some(p.detail)),
+                    Ok(R::Status503_TheServiceIsCurrentlyUnavailable(p)) => {
+                        forwarded_problem(503, p)
+                    }
                     Ok(R::Status504_TheRequestTimedOutBetweenTheGatewayAndTheBroker(p)) => {
-                        (504, Some(p.detail))
+                        forwarded_problem(504, p)
                     }
                     Ok(R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)) => {
-                        (500, Some(p.detail))
+                        forwarded_problem(500, p)
                     }
-                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => (400, Some(p.detail)),
+                    Ok(R::Status400_TheProvidedDataIsNotValid(p)) => forwarded_problem(400, p),
                     Err(()) => (500, None),
                 }
             }
@@ -18453,6 +18486,10 @@ impl ServerImpl {
         {
             Ok(r) if is_ok_status(r.status) => Ok(()),
             Ok(r) if matches!(r.status, 404 | 503) => Err((r.status, peer_detail(&r))),
+            // Keep the owner's authorization denial (#3440).
+            Ok(r) if engine_forbidden::is_forbidden_status(r.status) => {
+                Err((r.status, peer_detail(&r)))
+            }
             Ok(r) => Err((500, peer_detail(&r))),
             // Unknown outcome is safe to retry: re-deleting an evaluation is an
             // idempotent no-op.

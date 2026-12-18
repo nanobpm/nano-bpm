@@ -279,3 +279,37 @@ fn forwarded_forbidden_outcomes_keep_the_problem() {
     assert_eq!(publish_rejection_status(&denied), 403);
     assert_forbidden("engine_problem", &engine_problem(&denied, "Internal error"));
 }
+
+/// The peer adapter for forwarded user-task mutations reports the owner's
+/// denial as `403`, not the `500` of the typed variant that carries it.
+#[tokio::test]
+async fn a_denied_forwarded_user_task_operation_is_403() {
+    use crate::falcon::UserTaskOp;
+    let (server, _, task) = server_with_instance().await;
+    let key = task.to_string();
+    for (op, payload) in [
+        (
+            UserTaskOp::Assign,
+            Some(serde_json::json!({"assignee": "bob"})),
+        ),
+        (UserTaskOp::Complete, None),
+        (UserTaskOp::Unassign, None),
+        (
+            UserTaskOp::Update,
+            Some(serde_json::json!({"changeset": {"priority": 10}})),
+        ),
+    ] {
+        let (status, _) =
+            caller_scope::scope(alice(), server.apply_user_task_forwarded(op, &key, payload)).await;
+        assert_eq!(status, 403, "forwarded {op:?}");
+    }
+}
+
+/// The non-Raft retry grant keeps a denial's `403` (the console's operator
+/// resolve maps it to `Forbidden`, not `NotResolvable`).
+#[tokio::test]
+async fn a_denied_local_job_retries_update_is_403() {
+    let (server, job, _) = server_with_instance().await;
+    let res = caller_scope::scope(alice(), server.update_job_retries_local(job, 1, None)).await;
+    assert!(matches!(res, Err((403, _))), "got {res:?}");
+}
