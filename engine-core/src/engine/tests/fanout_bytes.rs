@@ -1362,3 +1362,118 @@ fn teardown_chunks_are_byte_bounded_past_the_record_cap() {
     assert_eq!(total, 2);
     assert!(engine.state().pending_fanouts.is_empty());
 }
+
+/// #3589: a one-task instance with an active agent and no pending history.
+fn active_agent_instance(engine: &mut Engine) -> (Key, crate::agent::AgentInstance) {
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="agent-proc" isExecutable="true">
+          <bpmn:startEvent id="start" />
+          <bpmn:serviceTask id="agent">
+            <bpmn:extensionElements>
+              <zeebe:agentDefinition agentType="aiAgentTask" />
+            </bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:endEvent id="end" />
+          <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="end" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+    let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let instance_key = engine
+        .apply_command(Command::create_instance("agent-proc"))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = register_job_backed_agent(engine, "agent");
+    (instance_key, agent)
+}
+
+/// Red/green for #3589: an ended instance's agent cleanup is sized in the
+/// form it is emitted — completed, both timestamps stamped with a later
+/// clock — not as the stored active agent.
+#[test]
+fn agent_cleanup_sizing_covers_the_completed_form() {
+    let mut engine = Engine::new();
+    let (instance_key, agent) = active_agent_instance(&mut engine);
+    assert_eq!(agent.completed_at, 0);
+    engine.now = u64::MAX / 2;
+    let terminated = Event::ProcessInstanceTerminated { instance_key };
+    let sized = engine.emission_bytes(&terminated);
+    let mut log = Vec::new();
+    engine.emit(&mut log, terminated);
+    assert!(log
+        .iter()
+        .any(|e| matches!(e, Event::AgentInstanceCompleted { .. })));
+    let actual = journal_bytes(&log);
+    assert!(
+        sized >= actual,
+        "sizing {sized} must cover the emitted {actual} bytes"
+    );
+}
+
+/// Red/green for #3589: a forced chunked cancel admits its finalization
+/// (continuation cleared, instance terminated with its agent cleanup) only
+/// when it fits the chunk's byte budget; otherwise the next chunk finishes.
+#[test]
+fn forced_cancel_finalization_is_byte_bounded() {
+    let mut engine = Engine::new();
+    let (instance_key, _) = active_agent_instance(&mut engine);
+    engine.now = u64::MAX / 2;
+    let records: Vec<Event> = engine
+        .descendant_teardown_iter(instance_key)
+        .filter(|e| !matches!(e, Event::ProcessInstanceTerminated { .. }))
+        .collect();
+    let discard: u64 = records.iter().map(|e| engine.emission_bytes(e)).sum();
+    let finalization = engine.emission_bytes(&Event::FanoutContinuationCleared {
+        partition: engine.partition_id,
+        key: instance_key,
+    }) + engine
+        .emission_bytes(&Event::ProcessInstanceTerminated { instance_key });
+    // Each part fits a chunk alone; both together do not.
+    let budget = discard.max(finalization);
+    engine.set_fanout_byte_budget(budget);
+    engine.set_fanout_teardown_continuations(true);
+    let mut log = Vec::new();
+    engine.emit(&mut log, Event::ProcessInstanceTerminating { instance_key });
+    engine.emit(
+        &mut log,
+        Event::FanoutContinuationRecorded {
+            partition: engine.partition_id,
+            key: instance_key,
+            continuation: crate::state::FanoutContinuation::CancelInstance {
+                instance_key,
+                operation_reference: None,
+                forced: true,
+            },
+        },
+    );
+    let mut commands = Vec::new();
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        commands.push(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+        assert!(commands.len() < 10, "the chain terminates");
+    }
+    assert!(
+        commands.len() >= 2,
+        "finalization deferred to a fresh chunk"
+    );
+    for out in &commands {
+        let bytes = bytes_without_trailing_continuation(out);
+        assert!(
+            bytes <= budget,
+            "a command emitted {bytes} > budget {budget}"
+        );
+    }
+    assert!(commands
+        .last()
+        .unwrap()
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceTerminated { .. })));
+}

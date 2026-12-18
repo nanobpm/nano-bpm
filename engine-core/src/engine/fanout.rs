@@ -792,9 +792,15 @@ impl Engine {
                                 agent_history_keys: pending,
                             });
                         }
+                        // Sized in the form `cleanup_agent_instances`
+                        // emits: completed, both timestamps stamped now.
+                        let mut completed = agent.clone();
+                        completed.status = crate::agent::AgentInstanceStatus::Completed;
+                        completed.completed_at = self.now;
+                        completed.last_updated_at = self.now;
                         effects.push(Event::AgentInstanceCompleted {
                             instance_key: *instance_key,
-                            agent_instance: agent.clone(),
+                            agent_instance: completed,
                         });
                     }
                 }
@@ -946,7 +952,9 @@ impl Engine {
                 .into_iter()
                 .filter(|e| !matches!(e, Event::ProcessInstanceTerminated { .. }))
                 .collect();
-            if !self.spend_cancel_budget(log, &mut budget, records) {
+            if !self.spend_cancel_budget(log, &mut budget, records)
+                || !self.admit_cancel_finalization(&budget, instance_key)
+            {
                 return self.record_cancel_continuation_as(log, instance_key, true);
             }
             self.clear_fanout(log, instance_key);
@@ -978,12 +986,36 @@ impl Engine {
             budget.charge(log.get(from..).unwrap_or_default());
             budget.records = budget.records.saturating_sub(1);
         }
+        if !self.canceling_chain_running(instance_key)
+            && !self.admit_cancel_finalization(&budget, instance_key)
+        {
+            return self.record_cancel_continuation(log, instance_key);
+        }
         self.clear_fanout(log, instance_key);
         // Every chain is started: terminate now, or let the last running
         // chain to drain terminate the instance.
         if !self.canceling_chain_running(instance_key) {
             self.emit(log, Event::ProcessInstanceTerminated { instance_key });
         }
+    }
+
+    /// Whether a byte-bounded chunk can also finish the cancel of
+    /// `instance_key`: clear its continuation and terminate it, with the
+    /// termination's side effects (agent cleanup, message-start lock
+    /// release) (#3589). Otherwise the chunk leaves the continuation pending
+    /// and the next chunk finishes it. Always true when not byte-bounded.
+    fn admit_cancel_finalization(&self, budget: &CancelChunkBudget, instance_key: Key) -> bool {
+        let Some(limit) = budget.bytes else {
+            return true;
+        };
+        let clear = Event::FanoutContinuationCleared {
+            partition: self.partition_id,
+            key: instance_key,
+        };
+        let cost = self.emission_bytes(&clear).saturating_add(
+            self.emission_bytes(&Event::ProcessInstanceTerminated { instance_key }),
+        );
+        fanout_budget::admit_record(budget.spent, cost, limit, budget.emitted)
     }
 
     /// Emits as many of `events` as `budget` allows (its record cap and, when
