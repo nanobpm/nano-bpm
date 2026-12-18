@@ -1,5 +1,12 @@
 [
   {
+    "UserTaskCanceled": {
+      "canceled_at": 1700000000042,
+      "instance_key": 122,
+      "user_task_key": 125
+    }
+  },
+  {
     "EventSubProcessPayloadHeld": {
       "instance_key": 30,
       "scope_key": 31,
