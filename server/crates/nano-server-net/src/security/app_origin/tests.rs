@@ -586,6 +586,12 @@ fn app_origin_parsing() {
         "https://apps.example.com/.",
         "https://apps.example.com/%2e",
         "https://apps.example.com//",
+        // Backslashes the URL parser treats as path separators.
+        "https://apps.example.com\\ui\\..",
+        "https://apps.example.com\\",
+        // No explicit `://` delimiter: the raw path check must not be skipped.
+        "https:apps.example.com/ui/..",
+        "https:/apps.example.com/ui/..",
         "https://apps.example.com#",
         "https://apps.example.com?",
         "https://u:p@apps.example.com",

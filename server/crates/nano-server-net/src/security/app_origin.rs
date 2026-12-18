@@ -124,10 +124,17 @@ impl AppOrigin {
         if !u.username().is_empty() || u.password().is_some() {
             return Err(invalid("must not carry credentials"));
         }
-        // Check the raw text too: normalisation collapses `/ui/..` to `/`.
-        let raw_rest = raw.trim().split_once("://").map_or("", |(_, rest)| {
-            rest.find(['/', '?', '#']).map_or("", |i| &rest[i..])
-        });
+        // Check the raw text too: normalisation collapses `/ui/..` to `/`,
+        // reads `\\` as `/` and accepts `https:host`. Require the explicit
+        // delimiter and no backslash, so the raw path check always runs.
+        let trimmed = raw.trim();
+        if trimmed.contains('\\') {
+            return Err(invalid("must not contain a backslash"));
+        }
+        let (_, rest) = trimmed
+            .split_once("://")
+            .ok_or_else(|| invalid("must be `scheme://host[:port]`"))?;
+        let raw_rest = rest.find(['/', '?', '#']).map_or("", |i| &rest[i..]);
         if !matches!(raw_rest, "" | "/")
             || u.path() != "/"
             || u.query().is_some()
