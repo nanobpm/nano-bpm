@@ -36136,6 +36136,12 @@ impl ServerImpl {
                     503,
                     "usage metrics: the usage-ledger read did not finish in time".to_string(),
                 )
+            })?
+            .ok_or_else(|| {
+                (
+                    500,
+                    "usage metrics: an owned partition's engine is unavailable".to_string(),
+                )
             })
     }
 
