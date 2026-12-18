@@ -515,6 +515,20 @@ pub trait RaftTransport: Send + Sync + 'static {
         req: RaftRpcRequest,
     ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>>;
 
+    /// [`send`](Self::send) with an explicit per-request deadline that
+    /// replaces the transport's default request timeout. Used for snapshot
+    /// chunks, whose size-scaled final deadline can exceed the default. The
+    /// default ignores `timeout` (in-process transports have none).
+    fn send_within<'a>(
+        &'a self,
+        target: NodeId,
+        partition: u64,
+        req: RaftRpcRequest,
+        _timeout: std::time::Duration,
+    ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+        self.send(target, partition, req)
+    }
+
     /// Whether member `target` is KNOWN to support cluster `feature` (#1664):
     /// the gate a leader consults before emitting data only a feature-aware
     /// member interprets. Unknown must answer `false` (fail toward "not
@@ -692,6 +706,18 @@ impl PartitionConnection {
         req: RaftRpcRequest,
         option: &RPCOption,
     ) -> Result<RaftRpcResponse, SendFailure> {
+        self.send_within(req, option, None).await
+    }
+
+    /// [`send`](Self::send) with an explicit transport-level request deadline
+    /// (`None` = the transport's default), so a size-scaled snapshot chunk
+    /// deadline is not capped by the peer link's fixed request timeout.
+    async fn send_within(
+        &self,
+        req: RaftRpcRequest,
+        option: &RPCOption,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<RaftRpcResponse, SendFailure> {
         let ttl = option.hard_ttl();
         let parked = async {
             while !self.outbound_open.load(Ordering::SeqCst) {
@@ -704,10 +730,15 @@ impl PartitionConnection {
                 self.partition, self.target
             ))));
         }
-        self.transport
-            .send(self.target, self.partition, req)
-            .await
-            .map_err(SendFailure::Transport)
+        let sent = match timeout {
+            Some(t) => {
+                self.transport
+                    .send_within(self.target, self.partition, req, t)
+                    .await
+            }
+            None => self.transport.send(self.target, self.partition, req).await,
+        };
+        sent.map_err(SendFailure::Transport)
     }
 
     /// Maps a [`SendFailure`] to the openraft error it surfaces as.
@@ -869,7 +900,11 @@ impl PartitionConnection {
         let option = RPCOption::new(deadline);
         let sent = tokio::time::timeout(
             deadline,
-            self.send(RaftRpcRequest::InstallSnapshot(req), &option),
+            self.send_within(
+                RaftRpcRequest::InstallSnapshot(req),
+                &option,
+                Some(deadline),
+            ),
         )
         .await;
         let resp = match sent {
@@ -1016,8 +1051,12 @@ impl PartitionConnection {
             };
             let deadline = snapshot_chunk_deadline(per_chunk, end, chunk_size as u64, done);
             let resp = self.install_snapshot_chunk(req, deadline).await?;
-            // A higher vote ends the transfer: openraft turns it into HigherVote.
-            if resp.vote != vote || done {
+            // Only a strictly HIGHER vote ends the transfer early (openraft
+            // turns it into HigherVote). A non-final chunk may legitimately
+            // answer a lower vote: the chunked receiver adopts the sender's
+            // vote only when the final chunk installs, so stopping on `!=`
+            // would report success before the snapshot is installed.
+            if done || resp.vote > vote {
                 return Ok(SnapshotResponse::new(resp.vote));
             }
             offset = offset.saturating_add(n_read);
@@ -1114,6 +1153,69 @@ impl PeerTransport {
     }
 }
 
+impl PeerTransport {
+    /// Carries one RPC over the peer link; `timeout` overrides the link's
+    /// default request timeout (`None` keeps it).
+    async fn send_on_link(
+        &self,
+        target: NodeId,
+        partition: u64,
+        req: RaftRpcRequest,
+        timeout: Option<std::time::Duration>,
+    ) -> Result<RaftRpcResponse, TransportError> {
+        // Serialize the request straight to a JSON string (no intermediate
+        // `serde_json::Value` DOM), then compress it for the wire when the
+        // payload is large (big variable blobs); small control RPCs stay raw.
+        // Derive the outbound feature requirement from the bytes we are
+        // about to ship (#1661), not from a polled view of applied state:
+        // an AppendEntries carrying an entry only a feature-aware binary can
+        // decode makes that feature required BEFORE the link is chosen. This
+        // covers recovery (retained, not-yet-applied entries replicated
+        // before any tick), snapshot-restored state and every other path,
+        // so a legacy peer can never be sent an undecodable entry.
+        for feature in required_features_for(&req) {
+            self.peers.require_feature(feature).await;
+        }
+        // #1933: serializing + deflating a batched AppendEntries (up to
+        // `max_payload_entries` byte-bounded entries) is pure CPU that
+        // counts against the AppendEntries deadline. Run it off the async
+        // workers so it neither stalls the other partitions' replication
+        // tasks sharing the worker nor is itself delayed by them.
+        let kind = req.kind();
+        // Stage timers record on drop too (#1933 review): openraft drops
+        // this future on the AppendEntries deadline, and those misses
+        // must land in the series as `outcome="cancelled"`.
+        let encode_timer = crate::metrics::RaftRpcStageTimer::start("leader", "encode");
+        let (rpc, compressed) = encode_timer.finish(encode_request_offloaded(req).await)?;
+        crate::metrics::observe_raft_rpc_wire_bytes(kind, rpc.len());
+        // Link acquisition (connect lock / handshake) can itself consume
+        // the deadline; time it as its own guarded stage (#1933 review).
+        let link_timer = crate::metrics::RaftRpcStageTimer::start("leader", "link");
+        let link = link_timer.finish(
+            self.peers
+                .raft_link(target as u32)
+                .await
+                .map_err(|e| TransportError(e.to_string())),
+        )?;
+        let rtt_timer = crate::metrics::RaftRpcStageTimer::start("leader", "round_trip");
+        let result = rtt_timer.finish(
+            link.raft_rpc_within(partition, rpc, compressed, timeout)
+                .await
+                .map_err(|e| TransportError(e.to_string())),
+        )?;
+        if result.status != 200 {
+            return Err(TransportError(format!(
+                "peer raft rpc returned status {} (partition {partition}, target {target})",
+                result.status
+            )));
+        }
+        let body = result
+            .body
+            .ok_or_else(|| TransportError("peer raft rpc returned no body".into()))?;
+        serde_json::from_value(body).map_err(|e| TransportError(e.to_string()))
+    }
+}
+
 impl RaftTransport for PeerTransport {
     fn send<'a>(
         &'a self,
@@ -1121,58 +1223,17 @@ impl RaftTransport for PeerTransport {
         partition: u64,
         req: RaftRpcRequest,
     ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
-        Box::pin(async move {
-            // Serialize the request straight to a JSON string (no intermediate
-            // `serde_json::Value` DOM), then compress it for the wire when the
-            // payload is large (big variable blobs); small control RPCs stay raw.
-            // Derive the outbound feature requirement from the bytes we are
-            // about to ship (#1661), not from a polled view of applied state:
-            // an AppendEntries carrying an entry only a feature-aware binary can
-            // decode makes that feature required BEFORE the link is chosen. This
-            // covers recovery (retained, not-yet-applied entries replicated
-            // before any tick), snapshot-restored state and every other path,
-            // so a legacy peer can never be sent an undecodable entry.
-            for feature in required_features_for(&req) {
-                self.peers.require_feature(feature).await;
-            }
-            // #1933: serializing + deflating a batched AppendEntries (up to
-            // `max_payload_entries` byte-bounded entries) is pure CPU that
-            // counts against the AppendEntries deadline. Run it off the async
-            // workers so it neither stalls the other partitions' replication
-            // tasks sharing the worker nor is itself delayed by them.
-            let kind = req.kind();
-            // Stage timers record on drop too (#1933 review): openraft drops
-            // this future on the AppendEntries deadline, and those misses
-            // must land in the series as `outcome="cancelled"`.
-            let encode_timer = crate::metrics::RaftRpcStageTimer::start("leader", "encode");
-            let (rpc, compressed) = encode_timer.finish(encode_request_offloaded(req).await)?;
-            crate::metrics::observe_raft_rpc_wire_bytes(kind, rpc.len());
-            // Link acquisition (connect lock / handshake) can itself consume
-            // the deadline; time it as its own guarded stage (#1933 review).
-            let link_timer = crate::metrics::RaftRpcStageTimer::start("leader", "link");
-            let link = link_timer.finish(
-                self.peers
-                    .raft_link(target as u32)
-                    .await
-                    .map_err(|e| TransportError(e.to_string())),
-            )?;
-            let rtt_timer = crate::metrics::RaftRpcStageTimer::start("leader", "round_trip");
-            let result = rtt_timer.finish(
-                link.raft_rpc(partition, rpc, compressed)
-                    .await
-                    .map_err(|e| TransportError(e.to_string())),
-            )?;
-            if result.status != 200 {
-                return Err(TransportError(format!(
-                    "peer raft rpc returned status {} (partition {partition}, target {target})",
-                    result.status
-                )));
-            }
-            let body = result
-                .body
-                .ok_or_else(|| TransportError("peer raft rpc returned no body".into()))?;
-            serde_json::from_value(body).map_err(|e| TransportError(e.to_string()))
-        })
+        Box::pin(self.send_on_link(target, partition, req, None))
+    }
+
+    fn send_within<'a>(
+        &'a self,
+        target: NodeId,
+        partition: u64,
+        req: RaftRpcRequest,
+        timeout: std::time::Duration,
+    ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+        Box::pin(self.send_on_link(target, partition, req, Some(timeout)))
     }
 
     fn cluster_supports<'a>(&'a self, feature: &'static str) -> BoxFuture<'a, bool> {
@@ -3138,6 +3199,8 @@ mod codec_tests {
     /// Answers every InstallSnapshot chunk with `vote`, recording the chunks.
     struct SnapshotSink {
         chunks: Mutex<Vec<InstallSnapshotRequest<RaftConfig>>>,
+        /// The per-request deadline each chunk was sent with.
+        timeouts: Mutex<Vec<std::time::Duration>>,
         vote: crate::oraft::Vote,
     }
 
@@ -3163,6 +3226,20 @@ mod codec_tests {
                 }
             })
         }
+
+        fn send_within<'a>(
+            &'a self,
+            target: NodeId,
+            partition: u64,
+            req: RaftRpcRequest,
+            timeout: std::time::Duration,
+        ) -> BoxFuture<'a, Result<RaftRpcResponse, TransportError>> {
+            self.timeouts
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push(timeout);
+            self.send(target, partition, req)
+        }
     }
 
     async fn send_snapshot_through(
@@ -3173,6 +3250,7 @@ mod codec_tests {
         Result<SnapshotResponse<RaftConfig>, StreamingError<RaftConfig>>,
         Vec<InstallSnapshotRequest<RaftConfig>>,
         Arc<SnapshotSendProgress>,
+        Vec<std::time::Duration>,
     ) {
         static SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
         let path = std::env::temp_dir().join(format!(
@@ -3189,6 +3267,7 @@ mod codec_tests {
         };
         let sink = Arc::new(SnapshotSink {
             chunks: Mutex::new(Vec::new()),
+            timeouts: Mutex::new(Vec::new()),
             vote: reply_vote,
         });
         let progress = Arc::new(SnapshotSendProgress::default());
@@ -3211,7 +3290,9 @@ mod codec_tests {
             .await;
         let _ = std::fs::remove_file(&path);
         let chunks = std::mem::take(&mut *sink.chunks.lock().unwrap_or_else(|e| e.into_inner()));
-        (res, chunks, progress)
+        let timeouts =
+            std::mem::take(&mut *sink.timeouts.lock().unwrap_or_else(|e| e.into_inner()));
+        (res, chunks, progress, timeouts)
     }
 
     /// #3400: the app-side `full_snapshot` ships the file as contiguous
@@ -3221,7 +3302,7 @@ mod codec_tests {
     async fn full_snapshot_sends_contiguous_v1_chunks() {
         let data: Vec<u8> = (0..1000u32).map(|i| (i % 251) as u8).collect();
         let leader = crate::oraft::Vote::new_committed(1, 0);
-        let (res, chunks, progress) = send_snapshot_through(&data, 300, leader).await;
+        let (res, chunks, progress, timeouts) = send_snapshot_through(&data, 300, leader).await;
         assert_eq!(res.expect("sent").vote, leader);
         assert_eq!(chunks.len(), 4);
         let mut joined = Vec::new();
@@ -3234,6 +3315,22 @@ mod codec_tests {
         }
         assert_eq!(joined, data);
         assert_eq!(progress.bytes_sent(2), Some(1000));
+        // Every chunk carries its deadline down to the transport request, so
+        // the size-scaled final deadline is not capped by the link default.
+        let unit = std::time::Duration::from_secs(5);
+        assert_eq!(timeouts, vec![unit, unit, unit, unit * 4]);
+    }
+
+    /// A non-final chunk answered with a LOWER vote (the receiver adopts the
+    /// leader's vote only on final install) must not end the transfer: every
+    /// chunk is still sent and the final answer is reported.
+    #[tokio::test]
+    async fn full_snapshot_continues_past_a_lower_vote() {
+        let lower = crate::oraft::Vote::new(0, 0);
+        let (res, chunks, _, _) = send_snapshot_through(&[3u8; 900], 300, lower).await;
+        assert!(res.is_ok());
+        assert_eq!(chunks.len(), 3, "a lower vote does not stop the transfer");
+        assert!(chunks[2].done);
     }
 
     /// An empty snapshot is still one `done` chunk; a higher vote from the
@@ -3241,13 +3338,13 @@ mod codec_tests {
     #[tokio::test]
     async fn full_snapshot_edge_cases() {
         let leader = crate::oraft::Vote::new_committed(1, 0);
-        let (res, chunks, _) = send_snapshot_through(&[], 300, leader).await;
+        let (res, chunks, _, _) = send_snapshot_through(&[], 300, leader).await;
         assert!(res.is_ok());
         assert_eq!(chunks.len(), 1);
         assert!(chunks[0].done && chunks[0].data.is_empty());
 
         let higher = crate::oraft::Vote::new(7, 2);
-        let (res, chunks, _) = send_snapshot_through(&[1u8; 900], 300, higher).await;
+        let (res, chunks, _, _) = send_snapshot_through(&[1u8; 900], 300, higher).await;
         assert_eq!(res.expect("answered").vote, higher);
         assert_eq!(chunks.len(), 1, "a higher vote stops the transfer");
     }
