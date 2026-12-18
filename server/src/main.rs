@@ -44179,6 +44179,8 @@ mod inherited_pipes;
 mod clustered_startup_tests;
 
 #[cfg(test)]
+mod forbidden_adapters_tests;
+#[cfg(test)]
 mod subscription_placement_tests;
 
 #[cfg(test)]

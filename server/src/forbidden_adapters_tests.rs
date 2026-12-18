@@ -442,6 +442,26 @@ async fn a_denied_buffered_publication_preflight_is_forbidden() {
         .await
         .expect("publish");
     assert_forbidden("buffered publish pre-flight", &resp);
+    // Check the stores directly before any retry: a retry alone cannot prove
+    // it, because `resume_or_reject` would resume an already-buffered
+    // publication and answer 200 too. No partition on either node buffered
+    // the message, and no buffered delivery record was started.
+    for (name, node) in [("owner", &n0), ("gateway", &n1)] {
+        let mut buffered = 0;
+        for handle in node.engine.all() {
+            buffered += handle
+                .with(|j| j.engine().state().buffered_messages.len())
+                .await;
+        }
+        assert_eq!(
+            buffered, 0,
+            "{name}: the denied publication buffered nothing"
+        );
+        assert!(
+            node.in_flight_buffered_deliveries().await.is_empty(),
+            "{name}: the denied publication recorded no delivery"
+        );
+    }
     // Nothing was buffered anywhere: the same id is not a duplicate.
     let resp = n1.publish_message_impl(&publish).await.expect("publish");
     assert!(
@@ -451,4 +471,58 @@ async fn a_denied_buffered_publication_preflight_is_forbidden() {
         ),
         "the denied publication was sent nowhere, got {resp:?}"
     );
+}
+
+/// #3440 review: a job completion FORWARDED to the real enforcing owner (no
+/// scripted 403) reaches the gateway's client as `403 FORBIDDEN`: the owner's
+/// falcon job handler must answer an authorization denial with 403, not 500.
+#[tokio::test]
+async fn a_denied_forwarded_job_completion_is_forbidden_end_to_end() {
+    let (n0, n1) = super::subscription_placement_tests::two_node_cluster().await;
+    for node in [&n0, &n1] {
+        node.apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    }
+    n0.deploy_centralized(
+        vec![("denied.bpmn".into(), BPMN.into())],
+        "<default>".into(),
+    )
+    .await
+    .expect("deploy");
+    // Create instances on the owner until one job lives on a partition the
+    // gateway (node 1) must forward to node 0.
+    let mut forwarded = None;
+    for _ in 0..32 {
+        let body =
+            models::ProcessInstanceCreationInstruction::ProcessInstanceCreationInstructionById(
+                models::ProcessInstanceCreationInstructionById::new("denied".to_string()),
+            );
+        let _created = n0
+            .create_process_instance_impl(&body)
+            .await
+            .expect("create");
+        let jobs: Vec<u64> = n0.store.jobs().into_iter().map(|j| j.key).collect();
+        forwarded = jobs.into_iter().find(|k| n1.remote_owner_of(*k) == Some(0));
+        if forwarded.is_some() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    let job = forwarded.expect("a job owned by node 0");
+    let resp = caller_scope::scope(
+        alice(),
+        n1.complete_job_impl(
+            &models::CompleteJobPathParams {
+                job_key: job.to_string(),
+            },
+            &None,
+        ),
+    )
+    .await
+    .expect("complete");
+    assert_forbidden("forwarded complete job", &resp);
 }
