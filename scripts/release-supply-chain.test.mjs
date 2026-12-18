@@ -255,7 +255,9 @@ export function s3Writes(run) {
   // A command substitution (`r="$(aws ...)"`, `` `aws ...` ``) still runs the write: its body is
   // a command of its own, so substitution boundaries (and pipes) split commands too (#3543 review).
   const flat = joinContinuations(run).replace(/"?\$\(|\)"?|`/g, '\n');
-  for (const cmd of flat.split(/\n|;|&&|\|\||\||\bdo\b|\bthen\b/)) {
+  // Every command boundary, including a single background `&` (not `>&`/`&>` redirects): each
+  // command a list runs is checked, not only the first (#3543 review).
+  for (const cmd of flat.split(/\n|;|&&|\|\||\||(?<![<>&])&(?![>&])|\bdo\b|\bthen\b|\belse\b/)) {
     const toks = shellWords(cmd);
     const i = toks.findIndex((t, k) => t === 'aws' && (toks[k + 1] === 's3' || toks[k + 1] === 's3api'));
     if (i < 0) {
@@ -1517,6 +1519,13 @@ test('binaryViolations: the S3 mirror source is bound to the verifier output dir
     assert.match(why(GOOD.replace(mirror, `      - run: ${c}`)), /verified output dir/, c);
   assert.match(why(GOOD.replace(mirror, '      - run: result="$(aws s3api put-object --bucket b --key processos/v1/x --body other/x)"')), /create-only/);
   assert.match(s3MirrorViolations('x=1 eval "aws s3 cp a s3://b/c"', '/d').join('\n'), /cannot parse|verified output dir/);
+  // Safe first, unsafe second: every command of a list is checked, background `&` included.
+  const safe = 'aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
+  for (const sep of [' & ', ' ; ', ' && ', ' || ', '\n'])
+    assert.match(s3MirrorViolations(`${safe}${sep}aws s3 cp other/x s3://b/v1/y; wait`, '$RUNNER_TEMP/published').join('\n'), /verified output dir[\s\S]*create-only/, JSON.stringify(sep));
+  assert.match(s3MirrorViolations('if true; then :; else aws s3 cp other/x s3://b/latest/x; fi', '/d').join('\n'), /verified output dir/);
+  assert.deepEqual(s3MirrorViolations(`${safe} >/dev/null 2>&1`, '$RUNNER_TEMP/published'), []);
+  assert.deepEqual(s3MirrorViolations(`${safe} &>/dev/null`, '$RUNNER_TEMP/published'), []);
 });
 
 test('publishesBinaryAssets: an s3api-only publishing job is detected and enforced (#3543 review)', () => {
