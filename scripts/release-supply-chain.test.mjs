@@ -909,23 +909,38 @@ const GNU_ONLY = [
 // A small shell lexer for the portability guard (#2658). It works on the WHOLE
 // script, not line by line, so a quoted string or a `$(...)` substitution that
 // spans several lines is handled as one shell word:
-// - literal quoted text is masked (newlines kept, so line structure survives):
-//   a quoted `|`/`;`/`#`, or a banned option mentioned only inside a string
-//   (`echo 'do not use sed -i'`), is neither a command boundary nor a finding;
-// - a quoted word that is a plain option literal (`'-P'`, `"-i"`, `-n'P'`,
-//   `'--date=now'`) is de-quoted, since the shell passes it as that option;
+// - literal quoted text is masked, newlines included (a newline inside quotes
+//   is part of the word, not a command boundary): a quoted `|`/`;`/`#`/newline,
+//   or a banned option mentioned only inside a string (`echo 'do not use sed
+//   -i'`), is neither a command boundary nor a finding;
+// - a quoted word in option position keeps its option prefix (`'-P'`, `"-i"`,
+//   `-n'P'`, `'--date=1 day ago'` -> `--date=` + masked value), since the
+//   shell passes it as that option; any other quoted word (`'grep'`) stays
+//   masked, so printed words never look like a command;
 // - command substitutions (`$(...)`, backticks), also inside double quotes, run,
-//   so they stay visible and are lexed recursively;
+//   so they stay visible and are lexed recursively (their closing `)` is found
+//   with quotes and comments skipped);
 // - comments (`#` at a word start, outside quotes) are blanked;
+// - a here-string (`<<<`) is not a here-document;
 // - here-document bodies are kept line by line as code (conservative: a body
 //   may be piped to a shell), with quotes in a body never spanning lines.
-const OPTION_LITERAL = /^[-\w=.,%+:/@]*$/;
+const WORD_BREAK = /[\s;|&()<>]/;
 export function maskQuoted(text) {
   let out = '', i = 0;
   const n = text.length;
   const heredocs = [];
   const atWordStart = () => i === 0 || /[\s;|&()]/.test(text[i - 1]);
-  const quoted = (content) => (OPTION_LITERAL.test(content) ? content : null);
+  const blank = (s) => s.replace(/[\s\S]/g, '_');
+  // The option prefix a quoted word contributes, given the (already emitted)
+  // unquoted start of its word: `-` + word chars (+ `=`), the rest masked.
+  const optionPrefix = (content) => {
+    let w = out.length;
+    while (w > 0 && !WORD_BREAK.test(out[w - 1])) w--;
+    const word = out.slice(w);
+    const m = word === '' ? /^-[-\w]*=?/.exec(content) : word.startsWith('-') ? /^[-\w]*=?/.exec(content) : null;
+    return m ? m[0] : '';
+  };
+  const quoted = (content) => { const p = optionPrefix(content); return p + blank(content.slice(p.length)); };
   // Lexes a `$(` substitution starting at i; returns its text with quotes masked.
   const subst = () => {
     let depth = 0, k = i + 1;
@@ -933,7 +948,11 @@ export function maskQuoted(text) {
       if (text[k] === '(') depth++;
       else if (text[k] === ')' && --depth === 0) break;
       else if (text[k] === '\\') k++;
-      else if (text[k] === "'" || text[k] === '"') {
+      else if (text[k] === '#' && (k === i + 2 || /[\s;|&()]/.test(text[k - 1]))) {
+        const nl = text.indexOf('\n', k);
+        if (nl < 0) { k = n; break; }
+        k = nl;
+      } else if (text[k] === "'" || text[k] === '"') {
         const close = text.indexOf(text[k], k + 1);
         if (close < 0) break;
         k = close;
@@ -952,29 +971,25 @@ export function maskQuoted(text) {
     i = close + 1;
     return r;
   };
-  const blank = (s) => s.replace(/[^\n]/g, '_');
   while (i < n) {
     const c = text[i];
     if (c === "'") {
       const close = text.indexOf("'", i + 1);
       if (close < 0) { out += text.slice(i); break; }
-      const content = text.slice(i + 1, close);
-      const lit = quoted(content);
-      out += lit ?? "'" + blank(content) + "'";
+      out += quoted(text.slice(i + 1, close));
       i = close + 1;
     } else if (c === '"') {
       const start = i;
       let masked = '"', hasSubst = false;
       i++;
       while (i < n && text[i] !== '"') {
-        if (text[i] === '\\' && i + 1 < n) { masked += text[i + 1] === '\n' ? '_\n' : '__'; i += 2; }
+        if (text[i] === '\\' && i + 1 < n) { masked += '__'; i += 2; }
         else if (text[i] === '$' && text[i + 1] === '(') { masked += subst(); hasSubst = true; }
         else if (text[i] === '`') { masked += backtick(); hasSubst = true; }
-        else { masked += text[i] === '\n' ? '\n' : '_'; i++; }
+        else { masked += '_'; i++; }
       }
       if (i < n) { masked += '"'; i++; }
-      const lit = hasSubst ? null : quoted(text.slice(start + 1, i - 1));
-      out += lit ?? masked;
+      out += hasSubst ? masked : quoted(text.slice(start + 1, i - 1));
     } else if (c === '$' && text[i + 1] === '(') out += subst();
     else if (c === '`') out += backtick();
     else if (c === '#' && atWordStart()) {
@@ -982,7 +997,8 @@ export function maskQuoted(text) {
       const end = nl < 0 ? n : nl;
       out += ' '.repeat(end - i);
       i = end;
-    } else if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
+    } else if (text.startsWith('<<<', i)) { out += '<<<'; i += 3; }
+    else if (c === '<' && text[i + 1] === '<') {
       const m = /^<<-?[ \t]*(['"]?)(\w+)\1/.exec(text.slice(i));
       if (m) { heredocs.push(m[2]); out += m[0]; i += m[0].length; } else { out += '<<'; i += 2; }
     } else if (c === '\n' && heredocs.length) {
@@ -1037,6 +1053,12 @@ test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', 
   for (const l of [
     // a banned option passed as a quoted argument is still that option
     "grep '-P' x f", 'sed "-i" s/a/b/ f', "date '--date=now'", "grep -n'P' x f",
+    // a quoted long option whose value has spaces keeps its option prefix (both quote styles)
+    "date '--date=1 day ago'", 'date "--date=1 day ago"',
+    // a literal newline inside a quoted argument is not a command boundary
+    "grep -e 'a\nb' -P file", 'grep -e "a\nb" -P file',
+    // quotes or `)` in a comment inside $(...) do not hide the code after it
+    "x=\"$(\n # don't hide code\n sed -i s/a/b/ f\n)\"", "x=\"$(\n # (a) or b)\n sed -i s/a/b/ f\n)\"",
     // after a backslash-newline continuation
     "sed -e 's/a/b/' \\\n  -i f", 'x="$(date \\\n  -d now)"',
     // in a multiline $(...) substitution, bare and inside double quotes
@@ -1052,7 +1074,11 @@ test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', 
     "echo 'do not use sed -i here'", 'echo "date -d is GNU-only"', "fail 'grep -P\n  is not portable'",
     'x="a\nsed -i b"', "msg=\"$(printf '%s' 'stat -c')\"",
     // an apostrophe in a comment does not open a quote that hides later code
-    "# don't\nfind . -name x"]) {
+    "# don't\nfind . -name x",
+    // quoted words that are only printed are not commands
+    "printf '%s\\n' 'grep' '-P'", 'printf "%s" "sed" "-i"',
+    // a here-string is not a here-document: what follows is still lexed as code
+    "cat <<<word\nmsg='do not use\nsed -i\nhere'"]) {
     assert.deepEqual(gnuOnlyViolations(l), [], l);
   }
   assert.equal(gnuOnlyViolations("# don't\nsed -i x f").length, 1);
