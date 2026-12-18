@@ -515,6 +515,10 @@ fn rf3_cluster_rotates_its_secret_node_by_node_without_dropping_peer_traffic() {
             // Hot reload, no restart: links stay up and traffic flows.
             wait_reloaded(&c, id, phase);
             c.assert_running();
+            // Strict traffic across the reload while every member stays up:
+            // a reload that breaks live peer links must fail here, before the
+            // capture below restarts the peers and would mask it.
+            drive_strict(&c, &format!("{step} (reloaded, all up)"), &mut keys);
             // The live node must present its new `current` on fresh dials
             // before it is restarted: `flip` accepts the same set as `stage`,
             // so `wait_reloaded` cannot see it, and the restart below would
