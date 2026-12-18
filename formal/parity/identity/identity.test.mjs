@@ -472,13 +472,31 @@ test('a body that stalls after its headers times out: the deadline covers readin
     ];
     const lines = [];
     const started = Date.now();
-    const res = await main({
-      argv: ['--backend', 'camunda', '--request-timeout-ms', '200', '--scenario', 'hangs', '--scenario', 'after'],
-      env: { CAMUNDA_REST_ADDRESS: url },
-      scenarios,
-      log: (l) => lines.push(l),
-      runId: 't',
+    // Independent watchdog: if the deadline stops covering the body, main()
+    // would never settle. Fail fast and drop the stalled sockets instead of
+    // hanging the suite.
+    let watchdog;
+    const stuck = new Promise((_, reject) => {
+      watchdog = setTimeout(() => {
+        stalled.closeAllConnections();
+        reject(new Error('main() did not settle within 5000 ms: the deadline does not cover the body'));
+      }, 5000);
     });
+    let res;
+    try {
+      res = await Promise.race([
+        main({
+          argv: ['--backend', 'camunda', '--request-timeout-ms', '200', '--scenario', 'hangs', '--scenario', 'after'],
+          env: { CAMUNDA_REST_ADDRESS: url },
+          scenarios,
+          log: (l) => lines.push(l),
+          runId: 't',
+        }),
+        stuck,
+      ]);
+    } finally {
+      clearTimeout(watchdog);
+    }
     assert.ok(Date.now() - started < 5000, 'the body stall is bounded by the request deadline');
     assert.equal(res.exitCode, 1);
     const [hangs, after] = res.report.scenarios;
