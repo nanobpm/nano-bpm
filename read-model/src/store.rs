@@ -14691,6 +14691,21 @@ const AGENT_INSTANCE_COLS: &str = "agent_instance_key, agent_definition_key, ele
      model_calls, tool_calls, job_key, tools_json, creation_date_ms, last_updated_date_ms, \
      completion_date_ms, process_definition_version_tag, element_instance_keys_json, CAST(job_lease AS TEXT), system_prompt_json";
 
+/// [`AGENT_INSTANCE_COLS`] with the heavy definition columns replaced by
+/// cheap constants, derived (not duplicated) so the two lists cannot drift:
+/// the column positions [`map_agent_instance`] reads stay identical.
+fn agent_instance_index_cols() -> String {
+    AGENT_INSTANCE_COLS
+        .split(',')
+        .map(|col| match col.trim() {
+            "system_prompt" | "system_prompt_json" => "NULL",
+            "tools_json" => "'[]'",
+            other => other,
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
 /// The `SELECT` column list for [`AgentHistoryRow`], single-sourced.
 const AGENT_HISTORY_COLS: &str = "agent_history_key, agent_instance_key, element_instance_key, \
      process_instance_key, root_process_instance_key, process_definition_key, \
@@ -15127,6 +15142,51 @@ impl ReadStore {
         ))?;
         let rows = stmt.query_map([], map_agent_instance)?;
         rows.collect()
+    }
+
+    /// Every AgentInstance row as a lightweight *search index* row, ordered by
+    /// `agent_instance_key ASC`: identical to [`Self::try_agent_instances`]
+    /// except the heavy definition payload (`system_prompt`, `tools_json`) is
+    /// not read or decoded (`system_prompt` is `None`, `tools_json` is `"[]"`).
+    /// No search filter or sort key reads those columns, so the shared search
+    /// layer filters/sorts/pages over these rows and then hydrates only the
+    /// page through [`Self::try_agent_instances_by_keys`] (#3617: a full
+    /// decode of every embedded definition made one 100-item page take ~10 s).
+    pub fn try_agent_instance_index(&self) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {} FROM agent_instances ORDER BY agent_instance_key ASC",
+            agent_instance_index_cols()
+        ))?;
+        let rows = stmt.query_map([], map_agent_instance)?;
+        rows.collect()
+    }
+
+    /// The full AgentInstance rows for `keys` (any order; unknown keys are
+    /// absent from the result), ordered by `agent_instance_key ASC`.
+    pub fn try_agent_instances_by_keys(
+        &self,
+        keys: &[Key],
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut out = Vec::with_capacity(keys.len());
+        // Bounded chunks keep every statement under SQLite's bound-parameter cap.
+        for chunk in keys.chunks(500) {
+            let placeholders = vec!["?"; chunk.len()].join(", ");
+            let mut stmt = conn.prepare(&format!(
+                "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances \
+                 WHERE agent_instance_key IN ({placeholders})"
+            ))?;
+            let rows = stmt.query_map(
+                rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+                map_agent_instance,
+            )?;
+            for row in rows {
+                out.push(row?);
+            }
+        }
+        out.sort_by_key(|r| r.agent_instance_key);
+        Ok(out)
     }
 
     /// A single AgentInstance by its dedicated key.
@@ -31243,6 +31303,38 @@ mod agent_projection_tests {
         // By-key lookup.
         assert_eq!(store.agent_instance(1).unwrap().element_id, "agent-a");
         assert!(store.agent_instance(999).is_none());
+    }
+
+    #[test]
+    fn agent_instance_index_skips_only_the_definition_and_by_keys_hydrates() {
+        let a = instance(1, "agent-a", AgentInstanceStatus::Thinking, 100);
+        let store = store_with(&[
+            Event::AgentInstanceCreated {
+                instance_key: 42,
+                agent_instance: a,
+            },
+            Event::AgentInstanceCreated {
+                instance_key: 42,
+                agent_instance: instance(2, "agent-b", AgentInstanceStatus::Completed, 200),
+            },
+        ]);
+        let full = store.try_agent_instances().unwrap();
+        assert!(full[0].system_prompt.is_some());
+        let index = store.try_agent_instance_index().unwrap();
+        assert_eq!(index.len(), full.len());
+        for (i, f) in index.iter().zip(&full) {
+            assert_eq!(i.system_prompt, None);
+            assert_eq!(i.tools_json, "[]");
+            let mut expected = f.clone();
+            expected.system_prompt = None;
+            expected.tools_json = "[]".into();
+            assert_eq!(*i, expected, "index row differs beyond the definition");
+        }
+        assert_eq!(
+            store.try_agent_instances_by_keys(&[2, 999, 1]).unwrap(),
+            full
+        );
+        assert!(store.try_agent_instances_by_keys(&[]).unwrap().is_empty());
     }
 
     #[test]

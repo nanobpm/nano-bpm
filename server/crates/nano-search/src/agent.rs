@@ -12,14 +12,20 @@ use crate::{
 };
 
 /// `POST /v2/agent-instances/search`: filter (every spec operator), sort and
-/// paginate agent instances. `fetch` yields the candidate rows (all agent
-/// instances in the read model).
+/// paginate agent instances. `fetch_index` yields the candidate rows (all agent
+/// instances in the read model) and may omit the definition payload
+/// (`system_prompt`, `tools_json`), which no filter or sort key reads;
+/// `hydrate` yields the full rows for the selected page's keys, so the costly
+/// definition is decoded and projected for at most one page (#3617). A page
+/// key that `hydrate` no longer returns (removed between the two reads) is
+/// dropped from the page, the usual eventual-consistency window.
 pub fn search_agent_instances<E>(
     body: Option<&models::AgentInstanceSearchQuery>,
-    fetch: impl FnOnce() -> Result<Vec<readstore::AgentInstanceRow>, E>,
+    fetch_index: impl FnOnce() -> Result<Vec<readstore::AgentInstanceRow>, E>,
+    hydrate: impl FnOnce(&[Key]) -> Result<Vec<readstore::AgentInstanceRow>, E>,
 ) -> Result<models::AgentInstanceSearchQueryResult, SearchError<E>> {
     let filter = body.and_then(|q| q.filter.as_ref());
-    let rows = fetch().map_err(SearchError::Store)?;
+    let rows = fetch_index().map_err(SearchError::Store)?;
     let mut matched: Vec<&readstore::AgentInstanceRow> = rows
         .iter()
         .filter(|row| filter.is_none_or(|f| match_agent_instance_filter(row, f)))
@@ -41,9 +47,23 @@ pub fn search_agent_instances<E>(
         .map(|row| (row.agent_instance_key, row))
         .collect();
     let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
-    let items: Vec<models::AgentInstanceResult> = page
+    let keys: Vec<Key> = page
         .items
-        .into_iter()
+        .iter()
+        .map(|row| row.agent_instance_key)
+        .collect();
+    let full = if keys.is_empty() {
+        Vec::new()
+    } else {
+        hydrate(&keys).map_err(SearchError::Store)?
+    };
+    let by_key: std::collections::HashMap<Key, &readstore::AgentInstanceRow> = full
+        .iter()
+        .map(|row| (row.agent_instance_key, row))
+        .collect();
+    let items: Vec<models::AgentInstanceResult> = keys
+        .iter()
+        .filter_map(|key| by_key.get(key).copied())
         .map(agent_instance_result)
         .collect::<Result<_, _>>()
         .map_err(SearchError::Projection)?;
@@ -544,5 +564,112 @@ pub fn match_agent_history_role(
                     .as_ref()
                     .is_none_or(|list| list.contains(&actual))
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::cell::RefCell;
+
+    use super::*;
+
+    fn row(key: Key, element_id: &str, with_definition: bool) -> readstore::AgentInstanceRow {
+        readstore::AgentInstanceRow {
+            agent_instance_key: key,
+            agent_definition_key: 7,
+            element_instance_key: key + 1000,
+            element_id: element_id.to_string(),
+            process_instance_key: 42,
+            root_process_instance_key: 42,
+            process_definition_key: 99,
+            process_definition_id: "proc".to_string(),
+            process_definition_version: 1,
+            tenant_id: "<default>".to_string(),
+            status: agent_model::AgentInstanceStatus::Idle,
+            agent_type: "AI_AGENT_TASK".to_string(),
+            model: Some("m".to_string()),
+            provider: Some("p".to_string()),
+            system_prompt: with_definition.then(|| {
+                vec![agent_model::AgentHistoryContent {
+                    content_type: agent_model::AgentHistoryContentType::Text,
+                    text: Some(format!("prompt {key}")),
+                    document_reference: None,
+                    object: None,
+                }]
+            }),
+            max_tokens: 0,
+            max_model_calls: 0,
+            max_tool_calls: 0,
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_token_count: 0,
+            cache_creation_token_count: 0,
+            cache_read_token_count: 0,
+            model_calls: 0,
+            tool_calls: 0,
+            job_key: 1,
+            tools_json: if with_definition {
+                r#"[{"name":"t","description":null,"elementId":null}]"#.to_string()
+            } else {
+                "[]".to_string()
+            },
+            creation_date_ms: key,
+            last_updated_date_ms: key,
+            completion_date_ms: None,
+            process_definition_version_tag: None,
+            element_instance_keys: vec![key + 1000],
+            job_lease: String::new(),
+        }
+    }
+
+    /// #3617: the definition is hydrated for the selected page only, in the
+    /// page's sort order, and the result matches a search over full rows.
+    #[test]
+    fn hydrates_only_the_selected_page_in_sort_order() {
+        let keys: Vec<Key> = (1..=10).collect();
+        let index: Vec<_> = keys
+            .iter()
+            .map(|k| row(*k, if k % 2 == 0 { "even" } else { "odd" }, false))
+            .collect();
+        let body: models::AgentInstanceSearchQuery = serde_json::from_str(
+            r#"{"filter":{"elementId":"even"},"sort":[{"field":"creationDate","order":"DESC"}],"page":{"limit":2}}"#,
+        )
+        .unwrap();
+        let asked = RefCell::new(Vec::new());
+        let result = search_agent_instances::<()>(
+            Some(&body),
+            || Ok(index.clone()),
+            |page| {
+                asked.borrow_mut().extend_from_slice(page);
+                // Return out of order to prove the page order is restored.
+                Ok(page.iter().rev().map(|k| row(*k, "even", true)).collect())
+            },
+        )
+        .unwrap();
+        assert_eq!(*asked.borrow(), vec![10, 8]);
+        let got: Vec<String> = result
+            .items
+            .iter()
+            .map(|i| i.agent_instance_key.0.clone())
+            .collect();
+        assert_eq!(got, ["10", "8"]);
+        let value = serde_json::to_value(&result).unwrap();
+        assert_eq!(
+            value["items"][0]["definition"]["systemPrompt"][0]["text"],
+            "prompt 10"
+        );
+        assert_eq!(value["items"][0]["tools"][0]["name"], "t");
+        assert_eq!(value["page"]["totalItems"], 5);
+    }
+
+    #[test]
+    fn an_empty_page_never_hydrates() {
+        let result = search_agent_instances::<()>(
+            None,
+            || Ok(Vec::new()),
+            |_| panic!("no page keys, nothing to hydrate"),
+        )
+        .unwrap();
+        assert!(result.items.is_empty());
     }
 }
