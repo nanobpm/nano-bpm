@@ -212,6 +212,17 @@ pub const FEATURE_ADHOC_TOOL_BOUNDARIES: &str = "adhoc-tool-boundaries-v1";
 /// advertise it, and it carries `CLUSTER_VERSION` 9, which a previous
 /// release refuses on log reload.
 pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
+/// Fan-out teardown continuations (#3049, #3558): a byte-bounded
+/// `BroadcastSignal` chunk tears an interrupting recipient's oversized
+/// call-activity descendants down through chunked-cancel continuations before
+/// delivering it, where a previous release tears them down inline in the
+/// chunk, so replicas would journal different chunks for the same command.
+/// The Raft leader marks an entry `fanout_teardown_continuations` only while
+/// every member advertises this, every replica applies the entry under its
+/// mark (an unmarked entry tears down inline, as before), a marked entry
+/// never ships to a peer that does not advertise it, and it carries
+/// `CLUSTER_VERSION` 13, which a previous release refuses on log reload.
+pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continuations-v1";
 /// Ad-hoc script tools (#2906): an ad-hoc container may carry an inline-FEEL
 /// script-task tool (a definition shape a previous release cannot decode), and
 /// an ad-hoc tool's job result lands in the tool's own scope (Zeebe's
@@ -533,6 +544,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FANOUT_BYTE_BOUNDS,
     FEATURE_PAGED_COLLECTION,
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,
+    FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

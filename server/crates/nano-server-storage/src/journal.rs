@@ -1902,6 +1902,15 @@ thread_local! {
     pub(crate) static FAIL_AFTER_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Arms the fan-out semantics a journal runs by default (#3558): the #3049
+/// teardown continuations, off in a bare [`Engine`]. A single-node or
+/// log-less journal applies every command locally, so it always runs them; a
+/// replicated journal overrides the flag per entry from the leader's mark.
+fn with_local_fanout_semantics(mut engine: Engine) -> Engine {
+    engine.set_fanout_teardown_continuations(true);
+    engine
+}
+
 impl Journal {
     /// A non-persistent journal: the engine runs purely in memory and nothing is
     /// written. Used for tests and ephemeral runs.
@@ -1913,7 +1922,7 @@ impl Journal {
     /// namespace (see [`nanobpmn_engine_core::partition_of`]).
     pub fn in_memory_partition(partition_id: u64) -> Self {
         Self {
-            engine: Engine::with_partition(partition_id),
+            engine: with_local_fanout_semantics(Engine::with_partition(partition_id)),
             partition_id,
             writer: None,
             writer_thread: None,
@@ -1965,7 +1974,7 @@ impl Journal {
             Engine::replay_partition(partition_id, events)
         };
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: None,
             writer_thread: None,
@@ -2397,7 +2406,7 @@ impl Journal {
         let writer_thread = spawn_writer(seg_active, rx, None)?;
 
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(tx),
             writer_thread: Some(writer_thread),
@@ -2458,7 +2467,7 @@ impl Journal {
         let writer_thread = spawn_writer(seg_active, rx, None)?;
 
         let journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id: 0,
             writer: Some(tx),
             writer_thread: Some(writer_thread),
@@ -2527,7 +2536,7 @@ impl Journal {
             Self::replay_verified(partition_id, events)?
         };
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(shared.sender()),
             writer_thread: None,
@@ -2590,7 +2599,7 @@ impl Journal {
         shared: &SharedWriter,
     ) -> Self {
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(shared.sender()),
             writer_thread: None,
@@ -6531,6 +6540,23 @@ impl Journal {
         self.engine.set_adhoc_script_tools(enabled);
     }
 
+    /// Sets, for the NEXT applied command, whether the #3049 fan-out
+    /// teardown continuations run (see
+    /// [`Engine::set_fanout_teardown_continuations`](nanobpmn_engine_core::Engine::set_fanout_teardown_continuations)):
+    /// applied as written on every replica from the entry's mark, so an
+    /// entry written before every member supports them tears down inline
+    /// everywhere. Reset to enabled at the entry boundary, so no local
+    /// command inherits a legacy mark.
+    pub fn set_fanout_teardown_continuations(&mut self, enabled: bool) {
+        self.engine.set_fanout_teardown_continuations(enabled);
+    }
+
+    /// Whether the next applied command runs the #3049 fan-out teardown
+    /// continuations.
+    pub fn fanout_teardown_continuations(&self) -> bool {
+        self.engine.fanout_teardown_continuations()
+    }
+
     /// The keys of every pending chunked fan-out (#2578), for the standalone
     /// tick to apply one [`continue_fanout`](Self::continue_fanout) per key —
     /// each in its OWN engine-actor turn, so queued client work interleaves
@@ -6651,6 +6677,10 @@ impl Journal {
             self.engine.set_adhoc_tool_boundaries(true);
             self.engine.set_adhoc_script_tools(true);
         }
+        // #3558: a fresh engine (snapshot restore, replacement) starts with
+        // the teardown continuations off; a local command always runs them,
+        // and a replicated entry re-sets them from its mark before applying.
+        self.engine.set_fanout_teardown_continuations(true);
     }
 
     /// Sets the pre-cutover LEGACY lenient-completion host flag (#1661, ADR 0066
@@ -8035,6 +8065,39 @@ impl Drop for Journal {
 
 #[cfg(test)]
 mod tests {
+    /// #3558: a local (single-node / log-less) journal always runs the #3049
+    /// fan-out teardown continuations, whichever way its engine was built or
+    /// replaced; a replicated entry's mark overrides them for that entry only
+    /// (an unmarked entry tears down inline, as the previous release did).
+    #[test]
+    fn local_journals_run_fanout_teardown_continuations() {
+        assert!(
+            !Engine::new().fanout_teardown_continuations(),
+            "engine default off"
+        );
+        let mut journal = Journal::in_memory();
+        assert!(journal.fanout_teardown_continuations());
+        assert!(Journal::in_memory_partition(1).fanout_teardown_continuations());
+        assert!(Journal::in_memory_from_events(0, Vec::new()).fanout_teardown_continuations());
+        journal.set_fanout_teardown_continuations(false);
+        assert!(
+            !journal.fanout_teardown_continuations(),
+            "an unmarked entry applies as before"
+        );
+        journal.replace_engine(Engine::new());
+        assert!(
+            journal.fanout_teardown_continuations(),
+            "a replaced engine is re-armed"
+        );
+        journal.set_replicated_apply(true);
+        journal.set_fanout_teardown_continuations(false);
+        journal.set_replicated_apply(true);
+        assert!(
+            journal.fanout_teardown_continuations(),
+            "reset at the entry boundary"
+        );
+    }
+
     // --- #1855: drop bomb on an unwaited pending Commit ---------------------
 
     // The bomb is `cfg!(debug_assertions)`-only, so the panic tests are gated

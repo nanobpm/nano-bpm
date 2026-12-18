@@ -359,6 +359,12 @@ impl Engine {
         self.fanout_teardown_continuations = enabled;
     }
 
+    /// Whether the next command runs the #3049 fan-out teardown
+    /// continuations (see [`Self::set_fanout_teardown_continuations`]).
+    pub fn fanout_teardown_continuations(&self) -> bool {
+        self.fanout_teardown_continuations
+    }
+
     /// Test-only: lowers every bounded fan-out cap this engine is later given
     /// (including the Raft apply loop's per-entry cap; an unbounded cap
     /// stays unbounded), so a replicated test
