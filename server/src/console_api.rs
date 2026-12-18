@@ -2095,6 +2095,10 @@ impl nano_server_console::ConsoleServer for ServerImpl {
         Some((m.current_leader.map(|id| id as u32), m.current_term))
     }
 
+    fn observer_replication_lag(&self, partition: u64, node: u32) -> Option<u64> {
+        crate::observer_replication_lag(self, partition, node)
+    }
+
     fn history_cold(&self) -> nano_server_storage::history_cold::ColdSource {
         self.history_cold.clone()
     }

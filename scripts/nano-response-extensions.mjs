@@ -37,16 +37,50 @@ const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
 export const PATCHES_PATH = join(ROOT, 'spec-patches', 'patches.yaml');
 
 // A schema is a response schema when its name says so (upstream naming
-// convention: *Result for operation results, *Response for the rest).
+// convention: *Result for operation results, *Response for the rest), or when
+// such a schema reaches it through local `$ref`s in the upstream spec file (a
+// nested response schema, e.g. `Partition` inside `TopologyResponse`, #3591).
 const RESPONSE_SCHEMA = /(Result|Response)$/;
 const PROPERTIES_TARGET = /^components\.schemas\.([A-Za-z0-9_]+)\.properties$/;
+export const SPEC_DIR = join(ROOT, 'spec');
+
+/**
+ * The response schemas of one upstream spec file: every schema named
+ * `*Result`/`*Response`, plus every schema those reach through local `$ref`s.
+ * An unreadable file contributes nothing (name convention only).
+ */
+export function responseSchemas(file, specDir = SPEC_DIR) {
+  let schemas;
+  try {
+    schemas = parse(readFileSync(join(specDir, file), 'utf8'))?.components?.schemas ?? {};
+  } catch {
+    return new Set();
+  }
+  const pending = Object.keys(schemas).filter((n) => RESPONSE_SCHEMA.test(n));
+  const seen = new Set();
+  while (pending.length) {
+    const name = pending.shift();
+    if (seen.has(name) || !schemas[name]) continue;
+    seen.add(name);
+    for (const ref of localSchemaRefs(schemas[name])) pending.push(ref);
+  }
+  return seen;
+}
+
+function isResponseSchema(file, name, specDir, cache) {
+  if (RESPONSE_SCHEMA.test(name)) return true;
+  if (!file) return false;
+  if (!cache.has(file)) cache.set(file, responseSchemas(file, specDir));
+  return cache.get(file).has(name);
+}
 
 /** Derive `{ schema: [fields] }` from parsed patches (sorted, deterministic). */
-export function responseExtensions(patches) {
+export function responseExtensions(patches, specDir = SPEC_DIR) {
   const out = {};
+  const cache = new Map();
   for (const patch of patches ?? []) {
     const m = PROPERTIES_TARGET.exec(patch?.target ?? '');
-    if (!m || !RESPONSE_SCHEMA.test(m[1]) || !patch.merge) continue;
+    if (!m || !isResponseSchema(patch.file, m[1], specDir, cache) || !patch.merge) continue;
     const fields = (out[m[1]] ??= []);
     for (const field of Object.keys(patch.merge)) {
       if (!fields.includes(field)) fields.push(field);
@@ -82,12 +116,13 @@ function localSchemaRefs(value, out = new Set()) {
  * overlay-defined schema it (transitively) references through a local $ref.
  * Nothing else from the overlay (requests, statuses, required lists) is used.
  */
-export function extensionEdits(patches) {
+export function extensionEdits(patches, specDir = SPEC_DIR) {
   const edits = [];
   const pending = [];
+  const cache = new Map();
   for (const patch of patches ?? []) {
     const m = PROPERTIES_TARGET.exec(patch?.target ?? '');
-    if (!m || !RESPONSE_SCHEMA.test(m[1]) || !patch.merge) continue;
+    if (!m || !isResponseSchema(patch.file, m[1], specDir, cache) || !patch.merge) continue;
     for (const [key, value] of Object.entries(patch.merge)) {
       edits.push({ file: patch.file, path: patch.target.split('.'), key, value });
       for (const ref of localSchemaRefs(value)) pending.push({ file: patch.file, ref });

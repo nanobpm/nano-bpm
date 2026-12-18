@@ -12651,12 +12651,17 @@ impl ServerImpl {
                 // leader; the other replicas in `replicas_of(p)` are followers. This
                 // makes replication visible in the topology under RF>1 instead of
                 // the old owner-only, all-"leader" view.
+                // An observer (ADR 0072) is a learner of every partition: it
+                // lists them all as `follower` (never `leader`; the upstream
+                // role enum has no `learner`) with its lag when this gateway
+                // leads the partition.
+                let observer = topology.is_observer(node);
                 let partitions: Vec<models::Partition> = (0..num_partitions)
-                    .filter(|p| topology.replicas_of(*p).contains(&node))
+                    .filter(|p| observer || topology.replicas_of(*p).contains(&node))
                     .map(|p| models::Partition {
                         // 1-based partition id (Camunda convention).
                         partition_id: (p + 1) as i32,
-                        role: if topology.leader_of(p) == node {
+                        role: if !observer && topology.leader_of(p) == node {
                             "leader".to_string()
                         } else {
                             "follower".to_string()
@@ -12665,6 +12670,12 @@ impl ServerImpl {
                         // Every replica Nano reports is serving; there is no
                         // joining/leaving/learner phase to advertise.
                         state: "active".to_string(),
+                        nano_replication_lag: if observer {
+                            observer_replication_lag(self, p, node)
+                                .map(|lag| i64::try_from(lag).unwrap_or(i64::MAX))
+                        } else {
+                            None
+                        },
                     })
                     .collect();
                 let (host, port) = host_port(node);
@@ -12676,6 +12687,7 @@ impl ServerImpl {
                     port,
                     partitions,
                     version: version.clone(),
+                    nano_observer: observer.then_some(true),
                 }
             })
             .collect();
@@ -39287,6 +39299,78 @@ pub(crate) fn recovery_counts(server: &ServerImpl) -> RecoveryCounts {
     c
 }
 
+/// Replication lag (Raft log entries behind the leader) of observer `observer`
+/// on `partition` (ADR 0072, #3591): the single source for the `/metrics`
+/// gauge, `GET /v2/topology` and the console topology. openraft keeps
+/// replication progress on the leader only, so this is `None` unless this node
+/// leads `partition`, `observer` is a configured observer, and the leader has a
+/// replication record for it.
+pub(crate) fn observer_replication_lag(
+    server: &ServerImpl,
+    partition: u64,
+    observer: u32,
+) -> Option<u64> {
+    if !server.engine.topology().is_observer(observer) {
+        return None;
+    }
+    server
+        .raft_registry()
+        .get(partition)?
+        .replication_lag(u64::from(observer))
+}
+
+/// One observer's lag on one partition this node leads (ADR 0072, #3591).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ObserverLagRow {
+    partition: u64,
+    observer: u32,
+    lag: u64,
+}
+
+/// Collects an [`ObserverLagRow`] for every (partition this node leads,
+/// observer) pair with a known lag. Empty without observers.
+fn observer_lag_rows(server: &ServerImpl) -> Vec<ObserverLagRow> {
+    let topology = server.engine.topology();
+    let mut rows = Vec::new();
+    for partition in 0..topology.num_partitions {
+        for &observer in &topology.observers {
+            if let Some(lag) = observer_replication_lag(server, partition, observer) {
+                rows.push(ObserverLagRow {
+                    partition,
+                    observer,
+                    lag,
+                });
+            }
+        }
+    }
+    rows
+}
+
+/// Renders the per-observer, per-partition replication-lag gauge (#3591).
+/// Empty input renders nothing, so a node that leads no partition with an
+/// observer exposes no series.
+fn render_observer_lag(rows: &[ObserverLagRow]) -> String {
+    use std::fmt::Write as _;
+    let mut out = String::new();
+    if rows.is_empty() {
+        return out;
+    }
+    out.push_str(
+        "# HELP nanobpm_observer_replication_lag_entries Raft log entries an observer \
+         replica is behind this partition leader (ADR 0072), per partition and \
+         observer, reported by the leader only (computed on scrape).\n\
+         # TYPE nanobpm_observer_replication_lag_entries gauge\n",
+    );
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "nanobpm_observer_replication_lag_entries{{partition=\"{}\",observer=\"{}\"}} {}",
+            r.partition, r.observer, r.lag
+        );
+    }
+    out
+}
+
 /// One local Raft replica's progress, as read from openraft's metrics.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct RaftProgressRow {
@@ -39490,6 +39574,10 @@ async fn metrics_body(server: &ServerImpl) -> String {
     // nodes (and over time) exposes it.
     let progress = raft_progress_rows(server).await;
     body.push_str(&render_raft_progress(&progress));
+
+    // Observer replication lag (ADR 0072, #3591), from the leader's openraft
+    // replication metrics.
+    body.push_str(&render_observer_lag(&observer_lag_rows(server)));
 
     // Deprecation-window (#1283) observability. Count of requests that supplied a
     // job lease token under a pre-8.10 legacy field name (`leaseToken` /

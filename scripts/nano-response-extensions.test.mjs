@@ -15,6 +15,7 @@ import {
   extensionEdits,
   loadResponseExtensions,
   responseExtensions,
+  responseSchemas,
 } from './nano-response-extensions.mjs';
 
 const ROOT = join(dirname(fileURLToPath(import.meta.url)), '..');
@@ -24,8 +25,10 @@ test('the allowance is exactly the deliberate nano response extensions', () => {
   // docs, and (for a new field) say why it is not a Camunda parity break.
   assert.deepEqual(loadResponseExtensions(), {
     AgentInstanceHistoryItemResult: ['jobLease'],
+    BrokerInfo: ['nanoObserver'],
     CreateProcessInstanceResult: ['processCompleted'],
     JobSearchResult: ['fetchedVariables'],
+    Partition: ['nanoReplicationLag'],
     TopologyResponse: ['nano'],
   });
 });
@@ -41,6 +44,13 @@ test('request-schema and non-property patches are not response extensions', () =
     ]),
     { FooResult: ['a', 'b'] },
   );
+});
+
+test('a schema nested in an upstream response schema is a response schema (#3591)', () => {
+  const schemas = responseSchemas('cluster.yaml');
+  assert.ok(schemas.has('TopologyResponse'));
+  assert.ok(schemas.has('Partition'), 'Partition is reached via TopologyResponse.brokers');
+  assert.ok(!responseSchemas('no-such-file.yaml').size);
 });
 
 test('docs/camunda-compatibility.md lists every response extension', () => {
