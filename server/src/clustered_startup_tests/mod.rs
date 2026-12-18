@@ -1819,6 +1819,50 @@ async fn bootstrap_repair_above_the_frame_cap_is_acknowledged() {
         .expect("the oversized repair is sliced and acknowledged");
 }
 
+/// #3059: a sync carrying only entity-revision TOMBSTONES (deleted users with
+/// long usernames) can outgrow the frame cap even though the live state is
+/// empty. The startup seed must still be fragmented to the peer frame budget
+/// and acknowledged, never resent whole forever.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn tombstone_only_identity_sync_above_the_frame_cap_is_acknowledged() {
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    let (n0, n1) = crate::subscription_placement_tests::two_node_cluster().await;
+    let cap = 64 * 1024;
+    for node in [&n0, &n1] {
+        node.cluster_ws_cap_for_test
+            .store(cap, std::sync::atomic::Ordering::SeqCst);
+    }
+    let init = IdentityCommand::Initialize(Default::default());
+    n0.apply_identity_command(init).await.expect("commits");
+    for i in 0..200 {
+        let username = format!("user-{i}-{}", "u".repeat(400));
+        let create = IdentityCommand::CreateUser {
+            username: username.clone(),
+            name: "n".into(),
+            email: format!("user-{i}@example.com"),
+            password_hash: "h".into(),
+        };
+        n0.apply_identity_command(create).await.expect("commits");
+        n0.apply_identity_command(IdentityCommand::DeleteUser { username })
+            .await
+            .expect("commits");
+    }
+    let events = n0
+        .engine_handle_for(0)
+        .expect("hosted")
+        .with(|j| Ok::<_, ()>(identity_sync_events(j.engine().state())))
+        .await
+        .expect("reads");
+    let bytes = serde_json::to_vec(&events).map(|v| v.len()).unwrap_or(0);
+    assert!(
+        bytes > cap,
+        "precondition: {bytes} B of tombstones exceed the cap"
+    );
+    n0.broadcast_seed_acknowledged(&std::sync::Arc::new(events))
+        .await
+        .expect("the tombstone-heavy seed is sliced and acknowledged");
+}
+
 /// #3166 review: a healthy but slow multi-slice transfer whose TOTAL time
 /// exceeds `IDENTITY_SYNC_ATTEMPT_LIMIT` (each slice well inside it) must
 /// still converge. A whole-transfer deadline timed it out and restarted it
@@ -24614,11 +24658,14 @@ async fn restart_during_backoff_rearms_the_wake_and_serves_the_long_poll() {
     // process-local wake task is scheduled (that is what a bounce drops).
     let backoff_ms: u64 = 1_500;
     let (events, _commit) = server
-        .apply_job_command_direct(
+        .apply_job_command_direct_ref(
             job_key,
             Command::fail_job_with_backoff(job_key, 2, "flaky upstream", backoff_ms as i64),
+            None,
+            |result| result,
         )
         .await
+        .expect("the round-trip answers in time")
         .expect("the fail applies");
     let backoff_until = events
         .iter()
