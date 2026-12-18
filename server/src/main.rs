@@ -2475,6 +2475,11 @@ pub struct ServerImpl {
     /// over the clustered fact-collection wait is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_stall: Arc<std::sync::atomic::AtomicBool>,
+    /// Test seam (#3479 review): added to the leader-confirmed read index a
+    /// follower owner waits for, modelling an owner whose apply is held
+    /// behind the confirmed position, so the fence's apply wait is pinned.
+    #[cfg(test)]
+    owned_partitions_raft_fence_read_index_lead: Arc<std::sync::atomic::AtomicU64>,
     /// Whether this node's `/cluster` handshake response advertises its
     /// release version (#1702). Always `true` in production; a test clears it
     /// to model a pre-#1702 binary. Separate from
@@ -3398,6 +3403,10 @@ impl ServerImpl {
             owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             owned_partitions_raft_fence_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            owned_partitions_raft_fence_read_index_lead: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
             advertise_cluster_version: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             drain_guard: Arc::new(crate::drain_guard::DrainGuard::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
@@ -21373,6 +21382,13 @@ impl ServerImpl {
                     ),
                 )
             })?;
+            #[cfg(test)]
+            let read_index = read_index.map(|i| {
+                i.saturating_add(
+                    self.owned_partitions_raft_fence_read_index_lead
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                )
+            });
             let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
             if part
                 .raft

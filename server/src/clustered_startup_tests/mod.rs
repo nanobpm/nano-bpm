@@ -19296,6 +19296,36 @@ async fn owned_partitions_raft_fence_passes_on_a_follower_owner_after_leadership
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3479 review: the follower owner's apply wait is load-bearing. Holding
+/// the owner's apply behind the leader-confirmed read index (the leader and
+/// the other replica keep quorum and commit) must fail the fence 503 on its
+/// timeout rather than enumerate history from stale state; releasing it lets
+/// the fence pass. This passes the fence if the apply wait is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_fails_closed_while_follower_owner_apply_is_held() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+    n0.owned_partitions_raft_fence_read_index_lead
+        .store(1_000_000, std::sync::atomic::Ordering::SeqCst);
+    let held = n0
+        .owned_partitions_raft_fence(std::time::Duration::from_millis(500))
+        .await
+        .expect_err("an owner held behind the confirmed index must fail closed");
+    assert_eq!(held.0, 503, "{held:?}");
+    n0.owned_partitions_raft_fence_read_index_lead
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await,
+        Ok(()),
+        "released, the owner applies through the confirmed index"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
 /// Whether every replica of partitions 1 and 2 lacks `process_id`.
 async fn rf3_missing_outside_partition0(nodes: [&ServerImpl; 3], process_id: &str) -> bool {
     for p in [1u64, 2] {
