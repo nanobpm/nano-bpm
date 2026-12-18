@@ -142,6 +142,7 @@ impl EngineError {
             | E::ResourceNotFound { .. }
             | E::JobNotFound { .. }
             | E::ClusterVariableNotFound { .. }
+            | E::GlobalTaskListenerNotFound { .. }
             | E::InstanceNotFound { .. }
             | E::IncidentNotFound { .. }
             | E::UserTaskNotFound { .. }
@@ -154,6 +155,7 @@ impl EngineError {
             | E::AgentInstanceJobLeaseMismatch { .. } => K::NotFound,
 
             E::ClusterVariableAlreadyExists { .. }
+            | E::GlobalTaskListenerAlreadyExists { .. }
             | E::MessageAlreadyExists { .. }
             | E::MessageRetryMismatch { .. }
             | E::AgentInstanceAlreadyExists { .. } => K::AlreadyExists,

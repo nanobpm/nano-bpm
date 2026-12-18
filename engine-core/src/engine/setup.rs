@@ -656,6 +656,18 @@ impl Engine {
         !self.state.cluster_variables.is_unused()
     }
 
+    /// The replicated global user-task listeners (#3277).
+    pub fn global_task_listeners(&self) -> &crate::global_listeners::GlobalTaskListenerState {
+        &self.state.global_task_listeners
+    }
+
+    /// Whether this partition has EVER applied a global task-listener create
+    /// (#3277). Sticky across delete and snapshot recovery, so the retained
+    /// log/snapshot keeps requiring `global-task-listeners-v1`.
+    pub fn global_task_listeners_ever_used(&self) -> bool {
+        !self.state.global_task_listeners.is_unused()
+    }
+
     /// Whether this partition holds a staged, not-yet-committed deployment
     /// install unit (#2387). Its snapshot then carries the staging buffer,
     /// which a pre-staging binary would silently drop (and so could never

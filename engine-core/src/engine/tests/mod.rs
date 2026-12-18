@@ -33,6 +33,7 @@ mod fanout;
 mod fanout_bytes;
 mod feel_fallbacks;
 mod gateway_subscriptions;
+mod global_task_listeners;
 mod identity;
 mod incidents;
 mod install_deployment_command;

@@ -1327,6 +1327,7 @@ impl Engine {
                 update: None,
                 variables: BTreeMap::new(),
                 corrections: crate::model::UserTaskCorrections::default(),
+                chain: Vec::new(),
             };
             for event in self.start_task_listener_chain(
                 key,

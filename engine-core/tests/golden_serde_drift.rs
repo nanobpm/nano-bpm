@@ -1802,6 +1802,36 @@ fn build_event_witnesses() -> Vec<Event> {
             tenant_id: Some("t1".to_string()),
             name: "region".to_string(),
         },
+        // #3277 global user-task listener lifecycle (additive variants, no
+        // version bump), every field non-default.
+        Event::GlobalTaskListenerCreated {
+            listener: nanobpmn_engine_core::GlobalTaskListener {
+                id: "audit".to_string(),
+                job_type: "audit-job".to_string(),
+                event_types: vec![
+                    nanobpmn_engine_core::GlobalTaskListenerEventType::Creating,
+                    nanobpmn_engine_core::GlobalTaskListenerEventType::Completing,
+                ],
+                retries: 5,
+                after_non_global: true,
+                priority: 7,
+                source: nanobpmn_engine_core::GlobalListenerSource::Configuration,
+            },
+        },
+        Event::GlobalTaskListenerUpdated {
+            listener: nanobpmn_engine_core::GlobalTaskListener {
+                id: "audit".to_string(),
+                job_type: "audit-job-2".to_string(),
+                event_types: vec![nanobpmn_engine_core::GlobalTaskListenerEventType::All],
+                retries: 1,
+                after_non_global: true,
+                priority: -3,
+                source: nanobpmn_engine_core::GlobalListenerSource::Api,
+            },
+        },
+        Event::GlobalTaskListenerDeleted {
+            id: "audit".to_string(),
+        },
         // #2447 resource-deletion release outbox (additive variants, no
         // version bump): only a multi-partition engine emits them, so the
         // single-partition executed corpus never does. Pinned here with

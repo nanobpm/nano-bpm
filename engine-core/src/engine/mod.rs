@@ -51,6 +51,7 @@ pub(crate) mod join_bookkeeping;
 pub(crate) mod join_guard;
 mod lifecycle;
 mod limits;
+pub(crate) mod listener_order;
 mod listeners;
 mod memory;
 pub(crate) mod message_start_lock;
@@ -960,6 +961,11 @@ pub enum EngineError {
         tenant_id: Option<String>,
         name: String,
     },
+    /// `CreateGlobalTaskListener` named an id that already exists (#3277).
+    GlobalTaskListenerAlreadyExists { id: String },
+    /// `UpdateGlobalTaskListener` / `DeleteGlobalTaskListener` named an id
+    /// that does not exist (#3277).
+    GlobalTaskListenerNotFound { id: String },
     /// `DeployProcess` was given a definition whose `start_event` is not among
     /// its elements.
     NoStartEvent { process_id: String },
@@ -1606,6 +1612,12 @@ impl std::fmt::Display for EngineError {
                 None => write!(f, "no global cluster variable named '{name}'"),
                 Some(t) => write!(f, "no cluster variable named '{name}' for tenant '{t}'"),
             },
+            EngineError::GlobalTaskListenerAlreadyExists { id } => {
+                write!(f, "a global listener with id '{id}' already exists")
+            }
+            EngineError::GlobalTaskListenerNotFound { id } => {
+                write!(f, "no global listener with id '{id}'")
+            }
             EngineError::StartEventExpressionInvalid {
                 process_id,
                 element_id,
@@ -2081,6 +2093,8 @@ impl EngineError {
             | EngineError::MessageAlreadyExists { .. }
             | EngineError::MessageRetryMismatch { .. }
             | EngineError::ClusterVariableNotFound { .. }
+            | EngineError::GlobalTaskListenerAlreadyExists { .. }
+            | EngineError::GlobalTaskListenerNotFound { .. }
             | EngineError::NoStartEvent { .. }
             | EngineError::StartEventExpressionInvalid { .. }
             | EngineError::InvalidProcessModel { .. }
