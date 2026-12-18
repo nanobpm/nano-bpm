@@ -36,6 +36,12 @@
 /// Header carrying the sender's cluster-wide partition count.
 pub const CLUSTER_PARTITIONS_HEADER: &str = "x-nano-cluster-partitions";
 
+/// Header carrying the sender's observer node ids (`NANOBPMN_OBSERVERS`,
+/// ADR 0072), canonical comma-separated ascending ids; absent or empty means
+/// no observers. Every member must agree: placement round-robins over the
+/// voting nodes only, so a disagreement would route partitions differently.
+pub const CLUSTER_OBSERVERS_HEADER: &str = "x-nano-cluster-observers";
+
 /// Header carrying the sender's supported replicated-command features
 /// (comma-separated tokens).
 pub const CLUSTER_FEATURES_HEADER: &str = "x-nano-cluster-features";
@@ -641,6 +647,11 @@ pub enum JoinRejection {
     PartitionMismatch { local: u64, remote: u64 },
     /// The peer's partition header is not a positive integer.
     MalformedPartitions(String),
+    /// The peer runs with a different `NANOBPMN_OBSERVERS` set (ADR 0072).
+    /// Both lists are canonical (ascending node ids, `""` for none).
+    ObserverMismatch { local: String, remote: String },
+    /// The peer's observers header is not a comma-separated list of node ids.
+    MalformedObservers(String),
     /// The cluster's replicated state already depends on a feature the peer's
     /// binary does not advertise (an incompatible, older binary).
     MissingFeature(&'static str),
@@ -671,6 +682,14 @@ impl std::fmt::Display for JoinRejection {
             ),
             JoinRejection::MalformedPartitions(raw) => {
                 write!(f, "malformed {CLUSTER_PARTITIONS_HEADER} header {raw:?}")
+            }
+            JoinRejection::ObserverMismatch { local, remote } => write!(
+                f,
+                "cluster observer set mismatch: this node runs NANOBPMN_OBSERVERS={local:?}, \
+                 the peer runs {remote:?}; every member must use the same value"
+            ),
+            JoinRejection::MalformedObservers(raw) => {
+                write!(f, "malformed {CLUSTER_OBSERVERS_HEADER} header {raw:?}")
             }
             JoinRejection::MissingFeature(feature) => write!(
                 f,
@@ -757,9 +776,66 @@ pub fn check_join(
     Ok(())
 }
 
+/// Canonical form of an observers header: ascending, de-duplicated ids.
+fn canonical_observers(raw: &str) -> Option<Vec<u32>> {
+    let mut ids = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        ids.push(tok.parse::<u32>().ok()?);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
+/// Decides whether a peer presenting the observers header `remote` may join a
+/// node whose canonical observer list is `local` (ADR 0072). A missing header
+/// is a peer without observer support (pre-#3577) or one configured with none:
+/// it is read as the empty set, so it joins an observer-less cluster (rolling
+/// upgrade) and is refused by one that has observers — such a peer would place
+/// partitions on the observers.
+pub fn check_observers(local: &str, remote: Option<&str>) -> Result<(), JoinRejection> {
+    let local_ids = canonical_observers(local).unwrap_or_default();
+    let raw = remote.unwrap_or_default();
+    let remote_ids =
+        canonical_observers(raw).ok_or_else(|| JoinRejection::MalformedObservers(raw.to_string()))?;
+    if local_ids != remote_ids {
+        let show = |ids: &[u32]| ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        return Err(JoinRejection::ObserverMismatch {
+            local: show(&local_ids),
+            remote: show(&remote_ids),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_sets_must_agree() {
+        assert_eq!(check_observers("", None), Ok(()));
+        assert_eq!(check_observers("", Some("")), Ok(()));
+        assert_eq!(check_observers("1,3", Some("3, 1")), Ok(()));
+        assert_eq!(
+            check_observers("3", None),
+            Err(JoinRejection::ObserverMismatch {
+                local: "3".into(),
+                remote: String::new()
+            }),
+            "a peer without the header would place partitions on the observer"
+        );
+        assert!(matches!(
+            check_observers("", Some("2")),
+            Err(JoinRejection::ObserverMismatch { .. })
+        ));
+        assert_eq!(
+            check_observers("", Some("x")),
+            Err(JoinRejection::MalformedObservers("x".into()))
+        );
+        let msg = check_observers("1", Some("2")).unwrap_err().to_string();
+        assert!(msg.contains("NANOBPMN_OBSERVERS"), "{msg}");
+    }
 
     /// #2750: every model-shape capability the engine can require is
     /// advertised, so a deployment this binary admits never waits on itself.

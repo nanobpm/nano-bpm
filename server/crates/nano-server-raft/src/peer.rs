@@ -379,10 +379,23 @@ impl PeerLink {
         num_partitions: Option<u64>,
         required_features: &[&'static str],
     ) -> Result<Self, PeerError> {
+        Self::connect_member(base_url, num_partitions, None, required_features).await
+    }
+
+    /// [`connect_requiring`](Self::connect_requiring), additionally presenting
+    /// this node's canonical observer set (ADR 0072) so both sides refuse a
+    /// link whose `NANOBPMN_OBSERVERS` differs. `None` skips the check.
+    pub async fn connect_member(
+        base_url: &str,
+        num_partitions: Option<u64>,
+        observers: Option<&str>,
+        required_features: &[&'static str],
+    ) -> Result<Self, PeerError> {
         let transport = nano_server_net::cluster_tls::ClusterTls::effective();
         // The internal listener is TLS exactly when cluster TLS is enabled.
         let tls = transport.is_enabled();
-        let linked = Self::connect_over(base_url, tls, num_partitions, required_features).await;
+        let linked =
+            Self::connect_over(base_url, tls, num_partitions, observers, required_features).await;
         match linked {
             // Enabled but not enforced (#3045): TLS first, then plaintext for
             // a peer that has not enabled cluster TLS yet (rolling rollout).
@@ -391,7 +404,8 @@ impl PeerLink {
                     peer = %nano_server_runtime::secret_env::redact_value(base_url),
                     "cluster TLS not enforced: TLS link failed ({e}); falling back to a PLAINTEXT peer link"
                 );
-                Self::connect_over(base_url, false, num_partitions, required_features).await
+                Self::connect_over(base_url, false, num_partitions, observers, required_features)
+                    .await
             }
             other => other,
         }
@@ -402,6 +416,7 @@ impl PeerLink {
         base_url: &str,
         tls: bool,
         num_partitions: Option<u64>,
+        observers: Option<&str>,
         required_features: &[&'static str],
     ) -> Result<Self, PeerError> {
         let app_connected = Arc::new(AtomicBool::new(true));
@@ -420,6 +435,7 @@ impl PeerLink {
             app_connected.clone(),
             secret.as_deref(),
             num_partitions,
+            observers,
             required_features,
         )
         .await?;
@@ -436,6 +452,7 @@ impl PeerLink {
             raft_connected.clone(),
             secret.as_deref(),
             num_partitions,
+            observers,
             required_features,
         )
         .await?;
@@ -470,6 +487,7 @@ impl PeerLink {
         connected: Arc<AtomicBool>,
         secret: Option<&str>,
         num_partitions: Option<u64>,
+        observers: Option<&str>,
         required_features: &[&'static str],
     ) -> Result<
         (
@@ -528,6 +546,14 @@ impl PeerLink {
                     HeaderValue::from(n),
                 );
             }
+            if let Some(o) = observers
+                && let Ok(value) = HeaderValue::from_str(o)
+            {
+                headers.insert(
+                    HeaderName::from_static(cluster_join::CLUSTER_OBSERVERS_HEADER),
+                    value,
+                );
+            }
         }
         let (ws, resp) = match tokio::time::timeout(
             connect_timeout(),
@@ -567,6 +593,17 @@ impl PeerLink {
             header(cluster_join::CLUSTER_VERSION_HEADER).as_deref(),
         )
         .map_err(|e| PeerError::Connect(e.to_string()))?;
+        // ADR 0072: refuse a peer whose observer set differs (only when it is
+        // topology-aware, i.e. answered with its partition count).
+        if let Some(local) = observers
+            && header(cluster_join::CLUSTER_PARTITIONS_HEADER).is_some()
+        {
+            cluster_join::check_observers(
+                local,
+                header(cluster_join::CLUSTER_OBSERVERS_HEADER).as_deref(),
+            )
+            .map_err(|e| PeerError::Connect(e.to_string()))?;
+        }
         // Disable Nagle on the peer socket: the Falcon protocol carries small,
         // latency-sensitive request/response frames (notably Raft AppendEntries),
         // and Nagle + delayed-ACK adds ~40ms per round-trip, collapsing Raft
@@ -2269,7 +2306,13 @@ impl PeerSet {
             .unwrap_or_else(|e| e.into_inner())
             .clone();
         let dial =
-            PeerLink::connect_requiring(addr, Some(self.topology.num_partitions), &required).await;
+            PeerLink::connect_member(
+                addr,
+                Some(self.topology.num_partitions),
+                Some(&crate::cluster::observers_header(&self.topology.observers)),
+                &required,
+            )
+            .await;
         crate::metrics::record_peer_connect_attempt(node_id, dial.is_ok());
         match dial {
             Ok(link) => {
@@ -3316,6 +3359,7 @@ mod tests {
             ],
             num_partitions: 4,
             replication_factor: 1,
+            observers: Vec::new(),
         })
     }
 

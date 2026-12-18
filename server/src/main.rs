@@ -26332,8 +26332,10 @@ impl ServerImpl {
             // For a partition this node replicates but does NOT own (a follower
             // under RF>1), there is no owned actor, so we build a dedicated
             // replica engine actor here (seeded with the current deployments) for
-            // the state machine to apply the replicated log into.
-            for p in topology.replica_partitions() {
+            // the state machine to apply the replicated log into. An observer
+            // (ADR 0072) owns nothing and hosts a learner member of EVERY
+            // partition (`hosted_partitions`), each on a replica engine.
+            for p in topology.hosted_partitions() {
                 // Phase E hand-off (NANOBPMN_RECLAIM_HANDOFF): defer hosting a
                 // partition this node OWNS until AFTER the incumbent probe below.
                 // Hosting it now with its restored on-disk log resurrects node's
@@ -26636,6 +26638,10 @@ impl ServerImpl {
                     continue;
                 }
                 let all_replicas = topology.replicas_of(p);
+                // Non-voting learners the leader registers once established:
+                // the other replicas in `leader-durable`, plus every observer
+                // (ADR 0072) in either mode. Observers never enter `members`.
+                let learners = bootstrap_learners(&topology, p, leader_durable);
                 // Voter set: every replica in `quorum`, leader-only in
                 // `leader-durable`.
                 let members: std::collections::BTreeMap<u64, openraft::BasicNode> = all_replicas
@@ -26680,7 +26686,7 @@ impl ServerImpl {
                 // recovery tick reconciles any learner still missing afterwards
                 // (`reconcile_leader_durable_learners`), so this is best-effort: if
                 // leadership never settles here we log and move on rather than wedge.
-                if leader_durable {
+                if !learners.is_empty() {
                     let mut established = false;
                     for _ in 0..RAFT_BOOTSTRAP_LEADER_POLL_ITERS {
                         if part.raft.metrics().borrow().current_leader
@@ -26699,10 +26705,7 @@ impl ServerImpl {
                             topology.node_id,
                         );
                     }
-                    for n in all_replicas.iter().copied() {
-                        if n == topology.node_id {
-                            continue;
-                        }
+                    for n in learners.iter().copied() {
                         let addr = topology.peer_addr(n).unwrap_or("").to_string();
                         // A short retry still absorbs the narrow window between
                         // `current_leader == me` and the leader being ready to commit
@@ -26926,6 +26929,38 @@ impl ServerImpl {
     /// fills that gap: it watches each partition this node replicates and, when the
     /// partition is leaderless and this node is the deterministic surviving
     /// successor, app-promotes it (see [`Self::promote_partition`]).
+    /// Quorum-mode learner self-heal for observers (ADR 0072): every couple of
+    /// seconds, for each partition this node leads, (re)add any observer that is
+    /// not yet a learner of the group (a bootstrap `add_learner` that could not
+    /// land). In `leader-durable` mode the recovery tick already does this
+    /// (`reconcile_leader_durable_learners`). No-op without observers.
+    fn spawn_observer_learner_reconcile(&self) {
+        let topology = self.engine.topology().clone();
+        if !raft_enabled()
+            || topology.observers.is_empty()
+            || topology.is_local_observer()
+            || self.replication_mode == ReplicationMode::LeaderDurable
+        {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            let me = u64::from(topology.node_id);
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                for p in topology.replica_partitions() {
+                    let leads = server
+                        .raft
+                        .get(p)
+                        .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(me));
+                    if leads {
+                        server.reconcile_leader_durable_learners(p, &topology).await;
+                    }
+                }
+            }
+        });
+    }
+
     fn spawn_leader_durable_recovery(&self) {
         if !raft_enabled()
             || self.replication_mode != ReplicationMode::LeaderDurable
@@ -27090,8 +27125,9 @@ impl ServerImpl {
                 .chain(membership.learner_ids())
                 .collect()
         };
-        for n in topology.replicas_of(p) {
-            if n == topology.node_id || present.contains(&(n as u64)) {
+        let leader_durable = self.replication_mode == ReplicationMode::LeaderDurable;
+        for n in bootstrap_learners(topology, p, leader_durable) {
+            if present.contains(&(n as u64)) {
                 continue;
             }
             let addr = topology.peer_addr(n).unwrap_or("").to_string();
@@ -27491,7 +27527,9 @@ impl ServerImpl {
         // unreachable) we DEFER its learner add — `reconcile_leader_durable_learners`
         // re-adds it on a later recovery tick, by when it is a settled receiver.
         self.broadcast_promotion(p, epoch).await;
-        let replicas = topology.replicas_of(p);
+        // The surviving replicas AND every observer (ADR 0072) rejoin the fresh
+        // lineage as learners, through the same step-down barrier.
+        let replicas = topology.members_of(p);
         let my_addr = topology.peer_addr(me as u32).unwrap_or("").to_string();
         for &n in &replicas {
             if n as u64 == me {
@@ -40141,6 +40179,18 @@ fn boot_backoff_rearm_at_spawn(raft: bool) -> bool {
     !raft
 }
 
+/// The cluster topology from env, refusing to start on an invalid
+/// `NANOBPMN_OBSERVERS` (ADR 0072), or on observers without Raft: an observer
+/// is a Raft learner, so without Raft it would receive nothing.
+fn topology_from_env_or_refuse(num_partitions: u64) -> cluster::Topology {
+    let topology =
+        cluster::Topology::try_from_env(num_partitions).unwrap_or_else(|(_, e)| refuse_to_start(&e));
+    if !topology.observers.is_empty() && !raft_enabled() {
+        refuse_to_start(&"NANOBPMN_OBSERVERS requires Raft replication (NANOBPMN_RAFT=1): an observer is a Raft learner");
+    }
+    topology
+}
+
 /// Refuses a Raft-backed node over the legacy unsegmented journal
 /// (`NANOBPMN_JOURNAL_SEGMENTED=0`, #1405). Raft apply journals each committed
 /// entry as one atomic frame ending in a keyless `RaftEntryApplied` record; the
@@ -40901,7 +40951,7 @@ async fn main() {
             {
                 tracing::warn!("{msg}");
             }
-            let topology = cluster::Topology::from_env(partitions as u64);
+            let topology = topology_from_env_or_refuse(partitions as u64);
             let mut seg_shared: Option<Arc<seglog::SegShared>> = None;
             // Bounded-disk state for the single-node multi-partition segmented
             // path: the shared seal state plus the global partition count that
@@ -41150,7 +41200,7 @@ async fn main() {
                 // replayed here.
                 let owned = topology.local_partitions();
                 assert!(
-                    !owned.is_empty(),
+                    !owned.is_empty() || topology.is_local_observer(),
                     "clustered node {} owns no partitions (NANOBPMN_PARTITIONS={} must exceed node count, or fix NANOBPMN_NODE_ID)",
                     topology.node_id,
                     partitions,
@@ -41696,7 +41746,7 @@ async fn main() {
         None => {
             tracing::info!("no journal configured; running in-memory (state is not persisted)");
             let partitions = partition_count_from_env();
-            let topology = cluster::Topology::from_env(partitions as u64);
+            let topology = topology_from_env_or_refuse(partitions as u64);
             let journals: Vec<Journal> = if topology.is_single_node() {
                 (0..partitions)
                     .map(|i| Journal::in_memory_partition(i as u64))
@@ -41884,6 +41934,7 @@ async fn main() {
     // leader loss — this supervisor app-promotes a deterministic survivor. No-op
     // in every other configuration (single node / RF=1 / quorum mode).
     server.spawn_leader_durable_recovery();
+    server.spawn_observer_learner_reconcile();
     server.spawn_deployment_log_reconciler();
     if security_config.file.security.initialization.enabled {
         match identity_init::from_loaded(&security_config) {
@@ -43991,6 +44042,21 @@ fn purge_hole_aware_log_dir(partition: u64) -> Option<PathBuf> {
         return None;
     }
     Some(dir)
+}
+
+/// The non-voting learners the leader of partition `p` registers in its
+/// group: in `leader-durable` mode the other replicas of `p`, and in either
+/// mode every observer (ADR 0072). Never this node, never a voter of a
+/// `quorum` group. The single source for bootstrap, the learner reconcile and
+/// the observer self-heal.
+fn bootstrap_learners(topology: &cluster::Topology, p: u64, leader_durable: bool) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::new();
+    if leader_durable {
+        out.extend(topology.replicas_of(p));
+    }
+    out.extend(topology.learners_of(p));
+    out.retain(|&n| n != topology.node_id);
+    out
 }
 
 /// Whether a **followed** (non-owned) replica partition should be hosted as a

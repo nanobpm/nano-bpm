@@ -725,6 +725,7 @@ mod tests {
             peers: vec!["http://n0".into(), "http://n1".into()],
             num_partitions: 1,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         assert!(topology.local_partitions().is_empty());
         let parts = Partitions::with_topology(topology, Vec::new());
@@ -827,6 +828,7 @@ mod tests {
             peers: vec!["http://n0".into(), "http://n1".into()],
             num_partitions: 4,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         let owned = topology.local_partitions();
         assert_eq!(owned, vec![0, 2]);

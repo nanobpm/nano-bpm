@@ -967,6 +967,20 @@ async fn cluster_ws_handler(
         tracing::warn!("refusing /cluster join: {rejection}");
         return (axum::http::StatusCode::CONFLICT, rejection.to_string()).into_response();
     }
+    // ADR 0072: every member must agree on the observer set, since placement
+    // round-robins over the voting nodes only. Checked only for a topology-aware
+    // dialer (one that sent its partition count), like the partition check.
+    let local_observers = crate::cluster::observers_header(&state.server.engine.topology().observers);
+    if header(cluster_join::CLUSTER_PARTITIONS_HEADER).is_some()
+        && let Err(rejection) = cluster_join::check_observers(
+            &local_observers,
+            header(cluster_join::CLUSTER_OBSERVERS_HEADER),
+        )
+    {
+        use axum::response::IntoResponse as _;
+        tracing::warn!("refusing /cluster join: {rejection}");
+        return (axum::http::StatusCode::CONFLICT, rejection.to_string()).into_response();
+    }
     let advertise_features = state
         .server
         .advertise_cluster_features
@@ -1005,6 +1019,9 @@ async fn cluster_ws_handler(
         cluster_join::CLUSTER_PARTITIONS_HEADER,
         axum::http::HeaderValue::from(local_partitions),
     );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&local_observers) {
+        response_headers.insert(cluster_join::CLUSTER_OBSERVERS_HEADER, value);
+    }
     response
 }
 
