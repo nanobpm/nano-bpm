@@ -111,8 +111,11 @@ const RELEASE_SCRIPTS = readdirSync(join(root, 'scripts'))
   .map((file) => ({ file: `scripts/${file}`, text: stripComments(readFileSync(join(root, 'scripts', file), 'utf8')) }));
 
 /** Does the workflow attach binaries to a GitHub release (directly or via the helper)? */
+/** One S3 write matcher shared by every detection path, so no write command is seen by one check and missed by another. */
+export const S3_WRITE = /\baws s3 (?:cp|sync|mv)\b|\baws s3api put-object\b/;
+
 export function publishesBinaryAssets(text) {
-  return /\bgh release upload\b|scripts\/publish-release-assets\.sh\b|\baws s3 (?:cp|sync|mv)\b/.test(text) || releaseCreateAttachesAssets(text);
+  return /\bgh release upload\b|scripts\/publish-release-assets\.sh\b/.test(text) || S3_WRITE.test(text) || releaseCreateAttachesAssets(text);
 }
 
 /**
@@ -201,7 +204,7 @@ const grants = (perms, scope) => new RegExp(`\\b${scope}:\\s*write\\b|permission
 const SUMS_WRITER = /\bsha256sum\b(?![^\n]*--check)[^\n]*>\s*SHA256SUMS\b/;
 const PUBLISH_STEP = { test: (t) => publishesBinaryAssets(t) };
 /** Steps that point consumers at a release: the plugin marker bump or an S3 mirror. */
-const POINTER = /\baws s3 (?:cp|sync|mv)\b|\baws s3api put-object\b|nanobpmn-binary\.json/;
+const POINTER = new RegExp(`${S3_WRITE.source}|nanobpmn-binary\\.json`);
 
 /** The release verifiers: their exit status is the gate, so nothing may swallow it. */
 const VERIFIER = /\bscripts\/verify-(?:release-dir|published-release|release-artifacts)\.sh\b/;
@@ -270,7 +273,8 @@ export function s3MirrorViolations(run, dir) {
   for (const { src, key, createOnly } of s3Writes(run)) {
     const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const generated = (f) => /^[\w.-]+$/.test(f) && new RegExp(`>\\s*${esc(f)}(?:\\s|$)`).test(text);
-    const under = (f) => d !== null && (f === d || f.startsWith(`${d}/`));
+    // No `..` component: `<dir>/../x` is lexically under the dir but resolves outside it.
+    const under = (f) => d !== null && !f.split('/').includes('..') && (f === d || f.startsWith(`${d}/`));
     // A loop variable is bound only when EVERY word it iterates is.
     const v = /^\$\{?(\w+)\}?$/.exec(src)?.[1];
     const loop = v ? new RegExp(`\\bfor\\s+${v}\\s+in\\s+([^;\\n]*)`).exec(text)?.[1].trim().split(/\s+/) : null;
@@ -489,7 +493,7 @@ export function binaryViolations(raw) {
       for (const at of [preAt, postAt])
         if (at >= 0 && gatedStep(steps[at].obj))
           why.push(`${name}: release verification steps must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
-      for (const t of steps.filter((x) => /\baws s3 (?:cp|sync|mv)\b|\baws s3api put-object\b/.test(x.text)))
+      for (const t of steps.filter((x) => S3_WRITE.test(x.text)))
         if (/\bdist\b/.test(t.text)) why.push(`${name}: mirror only the verified published copy, never the local \`dist\``);
       // The mirror reads exactly the directory the published-release verifier checked (#2460).
       const verifiedDir = postAt >= 0
@@ -520,7 +524,7 @@ export function binaryViolations(raw) {
       why.push(/^ {4}permissions:/m.test(job)
         ? `${name}: grants \`contents: write\` but does not publish; grant it only on the publishing job`
         : `${name}: inherits workflow-level \`contents: write\`; grant it only on the publishing job`);
-    if (/\baws s3\b/.test(job)) {
+    if (/\baws s3(?:api)?\b/.test(job)) {
       const creds = /uses:\s*aws-actions\/configure-aws-credentials@[^\n]*\n((?:\s{8,}[^\n]*\n?)*)/.exec(job);
       if (!creds || !/role-to-assume:/.test(creds[1]))
         why.push(`${name}: touches S3 without OIDC role assumption (configure-aws-credentials role-to-assume)`);
@@ -1456,6 +1460,27 @@ test('binaryViolations: the S3 mirror source is bound to the verifier output dir
     '      - run: |\n          for f in "$RUNNER_TEMP"/published/* other/*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
   assert.match(why(GOOD.replace(mirror,
     '      - run: |\n          for f in other/*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
+  // Parent-directory traversal out of the verified dir, direct and in a loop (#3543 review).
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/published/../unverified/x" s3://b/latest/x')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3api put-object --if-none-match \'*\' --bucket b --key latest/x --body "$RUNNER_TEMP/published/../x"')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror,
+    '      - run: |\n          for f in "$RUNNER_TEMP"/published/../*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
+});
+
+test('publishesBinaryAssets: an s3api-only publishing job is detected and enforced (#3543 review)', () => {
+  const putOnly = '      - run: aws s3api put-object --if-none-match \'*\' --bucket b --key latest/x --body "$RUNNER_TEMP/published/x"';
+  assert.equal(publishesBinaryAssets(putOnly), true);
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
+  const t = GOOD.replace(mirror, putOnly);
+  assert.notEqual(t, GOOD);
+  assert.deepEqual(binaryViolations(t), []);
+  // Enforcement still bites on that job: a non-verified source and a missing create-only condition.
+  assert.match(binaryViolations(t.replace('"$RUNNER_TEMP/published/x"', 'dist/x')).join('\n'), /verified output dir/);
+  assert.match(binaryViolations(t.replace("--if-none-match '*' ", '').replace('latest/x', 'v1/x')).join('\n'), /create-only/);
+  // And the S3/OIDC rule sees s3api: dropping role assumption is flagged.
+  const noOidc = t.replace('role-to-assume: ${{ vars.ROLE }}', 'aws-region: x');
+  assert.notEqual(noOidc, t);
+  assert.match(binaryViolations(noOidc).join('\n'), /OIDC/);
 });
 
 test('binaryViolations: versioned S3 objects are create-only; only latest/ is overwritten (#2460)', () => {
