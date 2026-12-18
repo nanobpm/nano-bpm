@@ -239,6 +239,13 @@ impl DrainWatch {
         self.candidates.insert((instance_key, element_instance_key));
     }
 
+    /// Forces the full-scan fallback for `instance_key` in the current
+    /// window: a change drained scopes the watch never saw (a resume after
+    /// sweeps skipped the suspended instance).
+    pub(super) fn untrack(&mut self, instance_key: Key) {
+        self.untracked.insert(instance_key);
+    }
+
     fn lose_track(&mut self, instance_key: Key) {
         self.untracked.insert(instance_key);
         self.children.remove(&instance_key);

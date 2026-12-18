@@ -7723,6 +7723,13 @@ impl Engine {
     /// sub-process parked on an incident or hosting a job, so lifting either
     /// can make it newly drained without any scope change the watch observes.
     fn note_drain_candidate(&mut self, event: &Event, settled_job: Option<Key>) {
+        // A resumed instance was skipped by every sweep while suspended, so
+        // anything drained meanwhile was never swept: fall back to the full
+        // scan for it in this window.
+        if let Event::ProcessInstanceResumed { instance_key } = event {
+            self.drain_watch.untrack(*instance_key);
+            return;
+        }
         let target = match (event, settled_job) {
             (
                 Event::IncidentResolved {

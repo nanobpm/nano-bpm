@@ -713,11 +713,12 @@ impl Engine {
             let value = match local.or_else(|| instance.variables.get(name)) {
                 Some(v) => Some(v.clone()),
                 None if cluster.is_empty() => None,
+                // Keyed lookups in `resolved_for`'s shadowing order: the
+                // tenant binding wins over a same-named global.
                 None => cluster
-                    .resolved_for(crate::cluster_vars::DEFAULT_TENANT)
-                    .filter(|(k, _)| *k == name)
-                    .last()
-                    .map(|(_, v)| v.clone()),
+                    .get(Some(crate::cluster_vars::DEFAULT_TENANT), name)
+                    .or_else(|| cluster.get(None, name))
+                    .map(|v| v.value.clone()),
             };
             if let Some(v) = value {
                 out.insert(name.clone(), v);

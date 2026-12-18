@@ -176,3 +176,59 @@ fn named_view_is_the_full_view_restricted() {
         assert_eq!(named, expected, "element instance {eik}");
     }
 }
+
+/// A sub-process drained while its instance was suspended (the sweep skips
+/// suspended instances) must complete once the instance resumes: resume makes
+/// every active element of the instance a drain candidate again.
+#[test]
+fn a_subprocess_drained_while_suspended_completes_on_resume() {
+    const SUB: &str = r#"
+  <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                    xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+    <bpmn:process id="sp">
+      <bpmn:startEvent id="s" />
+      <bpmn:subProcess id="Sub">
+        <bpmn:startEvent id="ss" />
+        <bpmn:serviceTask id="T">
+          <bpmn:extensionElements><zeebe:taskDefinition type="t" /></bpmn:extensionElements>
+        </bpmn:serviceTask>
+        <bpmn:sequenceFlow id="sf1" sourceRef="ss" targetRef="T" />
+      </bpmn:subProcess>
+      <bpmn:endEvent id="e" />
+      <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="Sub" />
+      <bpmn:sequenceFlow id="f2" sourceRef="Sub" targetRef="e" />
+    </bpmn:process>
+  </bpmn:definitions>"#;
+    let mut engine = Engine::new();
+    let def = parse_bpmn(SUB).unwrap().remove(0);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    engine
+        .apply_command(Command::create_instance("sp"))
+        .unwrap();
+    let job = engine.activate_jobs("t", "W", 1, 1_000, 0).pop().unwrap();
+    let instance_key = job.instance_key;
+    engine
+        .apply_command(Command::SuspendInstance { instance_key })
+        .unwrap();
+    // Completing the job while suspended is either accepted or rejected; in
+    // both cases resuming (and completing if it was rejected) must finish.
+    let completed_while_suspended = engine
+        .apply_command(Command::complete_job_with(job.key, BTreeMap::new()))
+        .is_ok();
+    engine
+        .apply_command(Command::ResumeInstance { instance_key })
+        .unwrap();
+    if !completed_while_suspended {
+        engine
+            .apply_command(Command::complete_job_with(job.key, BTreeMap::new()))
+            .unwrap();
+    }
+    let state = engine.state().instances.get(&instance_key).map(|i| i.state);
+    assert!(
+        matches!(
+            state,
+            None | Some(crate::state::ProcessInstanceState::Completed)
+        ),
+        "the drained sub-process completes after resume: {state:?}"
+    );
+}
