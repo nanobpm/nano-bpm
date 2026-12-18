@@ -9070,3 +9070,85 @@ fn adhoc_parked_boundary_handler_sees_the_chained_hosts_updated_seed() {
 fn adhoc_parked_boundary_handler_sees_the_deferred_chained_hosts_updated_seed() {
     parked_boundary_handler_sees_updated_seed(true, true);
 }
+
+/// The observable outcome of a `Head -> JobB` chain: what JobB sees and the
+/// `toolCallResults` the re-emitted agent job reads.
+fn seeded_chain_outcome(
+    head: &str,
+    marked_completion: bool,
+    recover: bool,
+) -> (BTreeMap<String, Value>, Option<Value>) {
+    let mut engine = Engine::new();
+    engine.set_adhoc_script_tools(false);
+    start_ai_agent_turn(&mut engine, ai_agent_seeded_chain_process(head), "Head");
+    let seeded: usize = engine
+        .state()
+        .instances
+        .values()
+        .flat_map(|i| i.adhoc_instances.values())
+        .map(|a| a.path_seeds.len())
+        .sum();
+    assert_eq!(seeded, 0, "the unmarked activation records no path seed");
+    if recover {
+        engine = Engine::from_snapshot(engine.snapshot());
+    }
+    // The gate (possibly) opens while Head is in flight.
+    engine.set_adhoc_script_tools(marked_completion);
+    complete_head_job(
+        &mut engine,
+        &[("toolCallResult", Value::Int(24)), ("r", Value::Int(24))],
+    );
+    let job_b = engine
+        .activate_jobs("toolB", "W", 10, 1_000, 0)
+        .pop()
+        .expect("JobB chained from Head");
+    let job_b_vars = job_b.variables.as_ref().clone();
+    engine
+        .apply_command(Command::complete_job(job_b.key))
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent", "W", 10, 1_000, 0)
+        .pop()
+        .expect("agent re-emits after the chain drains");
+    (job_b_vars, agent.variables.get("toolCallResults").cloned())
+}
+
+/// #2979 (review of #2911): a seeded tool activated under an UNMARKED entry
+/// records no path seed. If it completes after the `adhoc-script-tools-v1`
+/// gate opens, its in-flight path must keep the previous release's routing:
+/// the result is not captured into a tool-local scope that the (seedless)
+/// hand-off never carries, so neither the follow-up nor `outputElement` loses
+/// it. Pinned as an equivalence against an all-unmarked run, over plain,
+/// output-mapped and input-mapped tools, with and without a snapshot recovery
+/// between the activation and the completion.
+#[test]
+fn adhoc_unmarked_activation_marked_completion_keeps_legacy_routing() {
+    let heads = [
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>"#,
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /><zeebe:ioMapping>
+               <zeebe:output source="=r" target="toolCallResult" />
+             </zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>"#,
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /><zeebe:ioMapping>
+               <zeebe:input source="=toolCallResult" target="toolCallResult" />
+             </zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>"#,
+        r#"<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /><zeebe:ioMapping>
+               <zeebe:input source="=1" target="r" />
+             </zeebe:ioMapping></bpmn:extensionElements></bpmn:serviceTask>"#,
+    ];
+    for head in heads {
+        let legacy = seeded_chain_outcome(head, false, false);
+        assert_eq!(
+            legacy.0.get("toolCallResult"),
+            Some(&Value::Int(24)),
+            "{head}"
+        );
+        for recover in [false, true] {
+            let mixed = seeded_chain_outcome(head, true, recover);
+            assert_eq!(mixed, legacy, "recover={recover}: {head}");
+        }
+    }
+}

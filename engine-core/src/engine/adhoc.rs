@@ -484,6 +484,15 @@ impl Engine {
     /// hand-off variables). `None` when `element_instance_key` is not a live
     /// tool child, or below the `adhoc-script-tools-v1` gate (the previous
     /// release routed every name from the flow scope).
+    ///
+    /// A tool activated under an unmarked entry has NO recorded seed, even
+    /// when it completes after the gate opens (#2979): it yields the empty
+    /// set, so nothing is captured into the tool's scope and every name
+    /// propagates exactly as the previous release, matching the seedless
+    /// hand-off of [`Self::adhoc_handoff_path_locals`]. Never derive captured
+    /// names from anything but the recorded seed, or that in-flight path loses
+    /// its result (pinned by
+    /// `adhoc_unmarked_activation_marked_completion_keeps_legacy_routing`).
     pub(crate) fn adhoc_tool_seeded_names(
         &self,
         instance_key: Key,
