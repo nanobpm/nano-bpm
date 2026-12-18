@@ -13561,8 +13561,16 @@ impl ServerImpl {
                 // publication's answer (#2609). After a pre-flight already
                 // delivered the hash partition it is a partial delivery,
                 // which stays the ambiguous failure it always was.
+                // A synchronous correlation (#3454) whose earlier targets
+                // applied without correlating anything (and none failed)
+                // delivered nothing either: the refusal stands, rather than
+                // the 404 of an empty match.
+                let correlated_nothing = buffering.synchronous_correlation
+                    && pre_instance.is_none()
+                    && local.instance.is_none()
+                    && !local.failed;
                 let partial_rejection = match local.rejected {
-                    Some((status, detail)) if completed.is_empty() => {
+                    Some((status, detail)) if completed.is_empty() || correlated_nothing => {
                         return Err(CorrelateError::Rejected(status, detail));
                     }
                     rejected => rejected.is_some(),
@@ -13795,7 +13803,8 @@ impl ServerImpl {
                                     || (buffering.synchronous_correlation
                                         && (is_definite_rejection(res.status)
                                             || res.status == 403)
-                                        && instance.is_none()) =>
+                                        && instance.is_none()
+                                        && !ambiguous) =>
                             {
                                 return Err(peer_publish_rejection(
                                     res.status,
@@ -17541,16 +17550,15 @@ impl ServerImpl {
         ))
     }
 
-    /// Rolling-upgrade gate of correlation authorization (#3454): whether a
-    /// synchronous correlation may carry
-    /// `CorrelateMessage::synchronous_correlation`. A peer without
+    /// Rolling-upgrade gate of correlation authorization (#3454): a
+    /// synchronous correlation always carries
+    /// `CorrelateMessage::synchronous_correlation`, which a peer without
     /// [`FEATURE_MESSAGE_CORRELATION_AUTHZ`](nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ)
-    /// would authorize the same entry as a publication and diverge, so the
-    /// flag is set only while every peer advertises it. Until then a
-    /// correlation runs as a publication when the replicated policy is off
-    /// (no per-command check runs, so nothing differs) and is refused 503
-    /// (retryable) when it is on: never authorized by the wrong rule.
-    async fn correlation_authz_ready(&self) -> Result<bool, String> {
+    /// would authorize as a publication. Until every peer advertises it the
+    /// correlation is refused 503 (retryable), whatever the policy: deciding
+    /// from a policy read here would race an enforcement change landing
+    /// before the command applies, so it is never sent without the flag.
+    async fn correlation_authz_ready(&self) -> Result<(), String> {
         if self
             .peers
             .all_peers_support(
@@ -17558,10 +17566,7 @@ impl ServerImpl {
             )
             .await
         {
-            return Ok(true);
-        }
-        if self.identity_read(|s| s.enforcement.is_off()).await {
-            return Ok(false);
+            return Ok(());
         }
         Err(
             "message correlation unavailable: a peer does not support correlation \
@@ -17587,15 +17592,12 @@ impl ServerImpl {
         // spec yet (it arrives with the camunda#67491 re-sync) — `None` here.
         // #3454: authorized against the matched process, not
         // `MESSAGE:CREATE`.
-        let synchronous_correlation = match self.correlation_authz_ready().await {
-            Ok(ready) => ready,
-            Err(detail) => {
-                return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                    ProblemKind::Unavailable,
-                    detail,
-                )));
-            }
-        };
+        if let Err(detail) = self.correlation_authz_ready().await {
+            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
+                detail,
+            )));
+        }
         let (message_key, correlated_instance) = match self
             .publish_message_cluster(
                 body_name,
@@ -17604,7 +17606,7 @@ impl ServerImpl {
                 body.business_id.clone(),
                 None,
                 MessageBuffering {
-                    synchronous_correlation,
+                    synchronous_correlation: true,
                     ..MessageBuffering::default()
                 },
             )

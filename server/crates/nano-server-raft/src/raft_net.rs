@@ -1114,6 +1114,20 @@ pub fn required_features_for_with(
                     required.push(cap);
                 }
             }
+            // #3454: a legacy peer would authorize a synchronous correlation
+            // as a publication and diverge. Accumulated independently of the
+            // single-feature match below, so a correlation that also buffers
+            // or carries a message id requires both capabilities.
+            if matches!(
+                item.command,
+                Command::CorrelateMessage {
+                    synchronous_correlation: true,
+                    ..
+                }
+            ) && !required.contains(&FEATURE_MESSAGE_CORRELATION_AUTHZ)
+            {
+                required.push(FEATURE_MESSAGE_CORRELATION_AUTHZ);
+            }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
                 Command::CreateClusterVariable { .. }
@@ -1128,12 +1142,6 @@ pub fn required_features_for_with(
                 } if time_to_live.is_some_and(|ttl| ttl > 0) || message_id.is_some() => {
                     FEATURE_MESSAGE_BUFFERING
                 }
-                // #3454: a legacy peer would authorize a synchronous
-                // correlation as a publication and diverge.
-                Command::CorrelateMessage {
-                    synchronous_correlation: true,
-                    ..
-                } => FEATURE_MESSAGE_CORRELATION_AUTHZ,
                 Command::CancelInstance {
                     terminate_suspended: true,
                     ..
@@ -1863,6 +1871,47 @@ mod codec_tests {
         }
         for command in [publish(None, None), publish(Some(0), None)] {
             assert!(required_features_for(&req(vec![entry(command)])).is_empty());
+        }
+        // #3454: a synchronous correlation requires correlation authz on
+        // top of buffering, never instead of it (no arm shadows the other).
+        let sync = |time_to_live, message_id: Option<&str>| match publish(time_to_live, message_id)
+        {
+            Command::CorrelateMessage {
+                message_name,
+                correlation_key,
+                variables,
+                business_id,
+                message_key,
+                time_to_live,
+                message_id,
+                deadline,
+                ..
+            } => Command::CorrelateMessage {
+                synchronous_correlation: true,
+                message_name,
+                correlation_key,
+                variables,
+                business_id,
+                message_key,
+                time_to_live,
+                message_id,
+                deadline,
+            },
+            other => other,
+        };
+        assert_eq!(
+            required_features_for(&req(vec![entry(sync(None, None))])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ]
+        );
+        for command in [sync(Some(1_000), None), sync(None, Some("id"))] {
+            let required = required_features_for(&req(vec![entry(command)]));
+            assert!(
+                required.contains(&nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_BUFFERING)
+                    && required.contains(
+                        &nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ
+                    ),
+                "{required:?}"
+            );
         }
         // #1874: the ack and an ack-paced correlation require the ack
         // feature; an un-paced correlation requires nothing.

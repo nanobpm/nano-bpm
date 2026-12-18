@@ -39,6 +39,13 @@ async fn grant(
 /// deployed and alice granted only `MESSAGE:CREATE`.
 async fn enforcing_server_with_message_start() -> ServerImpl {
     let server = ServerImpl::default();
+    enforce_with_message_start(&server).await;
+    server
+}
+
+/// Deploys `starter`, enables enforcement and grants alice only
+/// `MESSAGE:CREATE` on `server`.
+async fn enforce_with_message_start(server: &ServerImpl) {
     let starter = nanobpmn_engine_core::ProcessBuilder::new("starter")
         .message_start_event("start", "go")
         .end_event("end")
@@ -65,13 +72,12 @@ async fn enforcing_server_with_message_start() -> ServerImpl {
         .await
         .expect("policy applies");
     grant(
-        &server,
+        server,
         AuthorizationResourceType::Message,
         ResourceMatcher::Any,
         PermissionType::Create,
     )
     .await;
-    server
 }
 
 async fn correlate(server: &ServerImpl) -> apis::message::CorrelateMessageResponse {
@@ -160,7 +166,9 @@ async fn correlation_authz_waits_for_every_peer() {
     for node in [1, 2] {
         server.peers.seed_link_with_features(node, &legacy).await;
     }
-    assert_eq!(server.correlation_authz_ready().await, Ok(false));
+    // Refused whatever the policy: a policy read here could race an
+    // enforcement change that lands before the command applies.
+    assert!(server.correlation_authz_ready().await.is_err());
     server
         .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
             authorizations_enabled: true,
@@ -177,7 +185,7 @@ async fn correlation_authz_waits_for_every_peer() {
             .seed_link_with_features(node, LOCAL_CLUSTER_FEATURES)
             .await;
     }
-    assert_eq!(server.correlation_authz_ready().await, Ok(true));
+    assert_eq!(server.correlation_authz_ready().await, Ok(()));
 }
 
 /// #3454: a synchronous correlation is authorized on EVERY partition it
@@ -263,4 +271,36 @@ async fn a_correlation_refused_after_an_empty_match_is_a_rejection() {
     .await;
     assert!(failed, "an earlier partition delivered: partial");
     assert!(rejected.is_none());
+}
+
+/// #3454: with two local partitions, a correlation whose hash partition
+/// applied without matching and whose message start on partition 0 is
+/// refused answers the refusal (403), not the 404 of an empty match.
+#[tokio::test]
+async fn a_refused_message_start_after_an_unmatched_hash_partition_is_forbidden() {
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://127.0.0.1:1".to_string()],
+        num_partitions: 2,
+        replication_factor: 1,
+    };
+    let journals: Vec<Journal> = (0..2).map(Journal::in_memory_partition).collect();
+    let server = build_server_in_memory(journals, topology);
+    enforce_with_message_start(&server).await;
+    let key = (0..64)
+        .map(|i| format!("k{i}"))
+        .find(|k| nanobpmn_engine_core::subscription_partition(k, 2) == 1)
+        .expect("some key hashes to partition 1");
+    let mut body = models::MessageCorrelationRequest::new("go".to_string());
+    body.correlation_key = Some(key);
+    let response = caller_scope::scope(alice(), server.correlate_message_impl(&body))
+        .await
+        .expect("handler answers");
+    assert!(
+        matches!(
+            response,
+            apis::message::CorrelateMessageResponse::Status403_Forbidden(_)
+        ),
+        "{response:?}"
+    );
 }
