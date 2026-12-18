@@ -857,7 +857,10 @@ fn documented_update_grants_complete_a_user_task() {
 
 /// `waiter` parks on a message catch keyed by `key`; `starter` is started by
 /// a message start event of the same name.
-fn message_models() -> (crate::model::ProcessDefinition, crate::model::ProcessDefinition) {
+fn message_models() -> (
+    crate::model::ProcessDefinition,
+    crate::model::ProcessDefinition,
+) {
     let waiter = ProcessBuilder::new("waiter")
         .start_event("start")
         .message_intermediate_catch_event("catch", "ping", "=key")
@@ -929,7 +932,13 @@ fn waiting(engine: &Engine) -> usize {
 #[test]
 fn synchronous_correlation_checks_the_matched_process_not_message_create() {
     let mut engine = correlation_engine();
-    grant(&mut engine, "alice", R::Message, ResourceMatcher::Any, &[P::Create]);
+    grant(
+        &mut engine,
+        "alice",
+        R::Message,
+        ResourceMatcher::Any,
+        &[P::Create],
+    );
     let msg = forbidden(as_user(&mut engine, "alice", correlate("ping", "k1", true)));
     assert!(msg.contains("'UPDATE_PROCESS_INSTANCE'"), "{msg}");
     assert!(msg.contains("waiter]"), "{msg}");
@@ -965,7 +974,13 @@ fn synchronous_correlation_checks_the_matched_process_not_message_create() {
 #[test]
 fn synchronous_correlation_to_a_message_start_needs_create_process_instance() {
     let mut engine = correlation_engine();
-    grant(&mut engine, "alice", R::Message, ResourceMatcher::Any, &[P::Create]);
+    grant(
+        &mut engine,
+        "alice",
+        R::Message,
+        ResourceMatcher::Any,
+        &[P::Create],
+    );
     let before = engine.state().instances.len();
     let msg = forbidden(as_user(&mut engine, "alice", correlate("go", "", true)));
     assert!(msg.contains("'CREATE_PROCESS_INSTANCE'"), "{msg}");

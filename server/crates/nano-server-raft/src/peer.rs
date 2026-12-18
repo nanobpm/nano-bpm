@@ -1341,9 +1341,7 @@ impl PeerLink {
         // would authorize the correlation as a publication. Refuse pre-send
         // (definitely not applied; the partitions stay owed).
         if synchronous_correlation
-            && !self.supports(
-                nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ,
-            )
+            && !self.supports(nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ)
         {
             return Err(PeerError::NotSent);
         }

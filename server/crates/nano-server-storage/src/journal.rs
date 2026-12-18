@@ -16603,6 +16603,7 @@ mod tests {
         for i in 0..5 {
             journal
                 .apply_synced(Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: format!("nobody-{i}"),
                     correlation_key: "c".into(),
                     variables: BTreeMap::new(),

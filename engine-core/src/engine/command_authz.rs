@@ -190,7 +190,11 @@ impl Engine {
             required.push(RequiredAuthorization::any(R::ProcessDefinition, permission));
         }
         for id in process_ids {
-            required.push(RequiredAuthorization::new(R::ProcessDefinition, permission, id));
+            required.push(RequiredAuthorization::new(
+                R::ProcessDefinition,
+                permission,
+                id,
+            ));
         }
         required
     }
@@ -343,11 +347,9 @@ impl Engine {
                 message_key,
                 synchronous_correlation: true,
                 ..
-            } => Req::All(self.correlation_requirements(
-                message_name,
-                correlation_key,
-                *message_key,
-            )),
+            } => {
+                Req::All(self.correlation_requirements(message_name, correlation_key, *message_key))
+            }
             Command::CreateClusterVariable {
                 name,
                 distributed: false,

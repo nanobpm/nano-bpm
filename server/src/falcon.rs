@@ -5093,6 +5093,7 @@ mod registry_tests {
         let registry = Registry::new();
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, business_id: String| ClientFrame::PublishMessage {
+            synchronous_correlation: false,
             corr,
             name: "m".into(),
             correlation_key: "k".into(),
@@ -5143,6 +5144,7 @@ mod registry_tests {
         let registry = Registry::new();
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, message_key: Option<String>| ClientFrame::PublishMessage {
+            synchronous_correlation: false,
             corr,
             name: "m".into(),
             correlation_key: "k".into(),
@@ -5189,6 +5191,7 @@ mod registry_tests {
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, time_to_live: Option<u64>, message_id: Option<&str>| {
             ClientFrame::PublishMessage {
+                synchronous_correlation: false,
                 corr,
                 name: "m".into(),
                 correlation_key: "k".into(),

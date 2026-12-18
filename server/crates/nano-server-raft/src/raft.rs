@@ -14674,6 +14674,7 @@ mod tests {
         parts[0]
             .propose(
                 Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "m".into(),
                     correlation_key: order.clone(),
                     variables: Default::default(),
