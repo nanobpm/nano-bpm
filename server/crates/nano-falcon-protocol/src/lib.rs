@@ -18,6 +18,7 @@
 #[cfg(test)]
 mod boundary_ledger;
 pub mod cluster_join;
+pub mod collection_page;
 pub mod install_transfer;
 
 use nanobpmn_engine_core::{Event, InstallStage};
@@ -447,11 +448,13 @@ mod lease_contract_tests {
             suspended,
             terminating,
             ended,
+            page,
         } = &frame
         else {
             panic!("decodes as a definition-instance listing");
         };
         assert!(!*ended, "absent `ended` decodes as false");
+        assert!(page.is_none(), "absent `page` decodes as None");
         assert_eq!(
             (*corr, process_definition_keys.as_slice(), *suspended),
             (5, &[7u64, 9][..], true)
@@ -489,6 +492,45 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame_e).unwrap(), wire_e);
     }
 
+    /// #3374: the additive `page` cursor round-trips on every collection
+    /// frame, and a frame without it keeps its pre-#3374 shape.
+    #[test]
+    fn collection_frames_carry_an_additive_page_cursor() {
+        for wire in [
+            serde_json::json!({
+                "type": "listDefinitionInstances", "corr": 1,
+                "processDefinitionKeys": [7], "suspended": false, "page": {"after": 42}
+            }),
+            serde_json::json!({
+                "type": "listDecisionRequirementsEvaluations", "corr": 2,
+                "decisionRequirementsKey": 11, "page": {"after": 42}
+            }),
+            serde_json::json!({
+                "type": "listDecisionEvaluations", "corr": 3,
+                "filter": {}, "page": {"after": 42}
+            }),
+        ] {
+            let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+            let page = match &frame {
+                ClientFrame::ListDefinitionInstances { page, .. }
+                | ClientFrame::ListDecisionRequirementsEvaluations { page, .. }
+                | ClientFrame::ListDecisionEvaluations { page, .. } => *page,
+                other => panic!("unexpected frame {other:?}"),
+            };
+            assert_eq!(page.and_then(|p| p.after), Some(42));
+            assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        }
+        let first = serde_json::json!({
+            "type": "listDecisionEvaluations", "corr": 3, "filter": {}, "page": {}
+        });
+        let frame: ClientFrame = serde_json::from_value(first.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ListDecisionEvaluations { page: Some(p), .. } if p.after.is_none()
+        ));
+        assert_eq!(serde_json::to_value(&frame).unwrap(), first);
+    }
+
     /// #2478 review: the cluster-wide DRD evaluation listing round-trips its
     /// exact wire shape and stays intra-cluster.
     #[test]
@@ -502,7 +544,8 @@ mod lease_contract_tests {
             frame,
             ClientFrame::ListDecisionRequirementsEvaluations {
                 corr: 4,
-                decision_requirements_key: 11
+                decision_requirements_key: 11,
+                page: None
             }
         ));
         assert_eq!(frame.corr(), 4);
@@ -541,7 +584,7 @@ mod lease_contract_tests {
         let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
         assert!(matches!(
             &frame,
-            ClientFrame::ListDecisionEvaluations { corr: 5, filter }
+            ClientFrame::ListDecisionEvaluations { corr: 5, filter, page: None }
                 if filter["decisionDefinitionId"] == "d"
         ));
         assert_eq!(frame.corr(), 5);
@@ -1443,6 +1486,12 @@ pub enum ClientFrame {
         /// `FEATURE_DEFINITION_HISTORY_LISTING`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ended: bool,
+        /// Additive (#3374): ask for one byte-bounded page after this cursor
+        /// instead of the whole key set; answered with a
+        /// [`collection_page::CollectionPage`]. Only sent to a peer
+        /// advertising `FEATURE_PAGED_COLLECTION`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<collection_page::CollectionPageRequest>,
     },
     /// **Intra-cluster only.** A gateway collecting the `DELETE_DECISION_INSTANCE`
     /// batch of a `deleteHistory` deletion of a decision requirements
@@ -1458,6 +1507,12 @@ pub enum ClientFrame {
     ListDecisionRequirementsEvaluations {
         corr: u64,
         decision_requirements_key: u64,
+        /// Additive (#3374): ask for one byte-bounded page after this cursor
+        /// instead of the whole key set; answered with a
+        /// [`collection_page::CollectionPage`]. Only sent to a peer
+        /// advertising `FEATURE_PAGED_COLLECTION`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<collection_page::CollectionPageRequest>,
     },
     /// **Intra-cluster only.** A gateway collecting a filtered
     /// `DELETE_DECISION_INSTANCE` batch (#3206 review) asks each peer for the
@@ -1473,6 +1528,12 @@ pub enum ClientFrame {
         corr: u64,
         #[schemars(with = "serde_json::Map<String, Value>")]
         filter: Value,
+        /// Additive (#3374): ask for one byte-bounded page after this cursor
+        /// instead of the whole key set; answered with a
+        /// [`collection_page::CollectionPage`]. Only sent to a peer
+        /// advertising `FEATURE_PAGED_COLLECTION`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<collection_page::CollectionPageRequest>,
     },
     /// **Intra-cluster only.** A gateway answering a process-instance
     /// statistics endpoint or minting a filter-based process-instance batch

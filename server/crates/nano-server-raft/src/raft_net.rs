@@ -169,9 +169,14 @@ pub fn max_rpc_payload_bytes() -> usize {
 /// to 2x) plus the JSON frame envelope. Both the `/cluster` acceptor and the
 /// peer dialer apply it so neither side buffers an unbounded frame (#2302).
 pub fn max_cluster_ws_message_bytes() -> usize {
-    max_rpc_payload_bytes()
-        .saturating_mul(2)
-        .saturating_add(64 * 1024)
+    ws_message_bytes_for_rpc_cap(max_rpc_payload_bytes())
+}
+
+/// [`max_cluster_ws_message_bytes`] for an explicit RPC cap, so a test can
+/// derive the limit a node started with a small `NANOBPMN_RAFT_MAX_RPC_BYTES`
+/// enforces without mutating the process-wide cap (#3374).
+pub fn ws_message_bytes_for_rpc_cap(rpc_cap: usize) -> usize {
+    rpc_cap.saturating_mul(2).saturating_add(64 * 1024)
 }
 
 /// Headroom reserved in a decoded InstallSnapshot RPC for everything other
