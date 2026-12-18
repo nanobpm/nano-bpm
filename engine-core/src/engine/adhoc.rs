@@ -244,11 +244,21 @@ impl Engine {
         instance_key: Key,
         element_id: &str,
     ) -> Option<crate::model::AdHocSubProcessDef> {
+        self.adhoc_def_ref(instance_key, element_id).cloned()
+    }
+
+    /// Borrowing form of [`Self::adhoc_def_of`]: the single lookup both derive
+    /// from. Use it for read-only probes (a membership test, one tool field) so
+    /// hot paths never deep-clone the whole catalog (`tools` + `inner_flows`).
+    pub(super) fn adhoc_def_ref(
+        &self,
+        instance_key: Key,
+        element_id: &str,
+    ) -> Option<&crate::model::AdHocSubProcessDef> {
         self.process_of_instance(instance_key)?
             .adhoc
             .iter()
             .find(|d| d.container_id == element_id)
-            .cloned()
     }
 
     /// Teardown events for a tool's dedicated inner-instance wrapper (gap #9).
@@ -468,12 +478,7 @@ impl Engine {
         // the whole `AdHocSubProcessDef` (all `tools` + `inner_flows`). This runs
         // on every tool activation AND completion (including mid-chain), so clone
         // only the matched tool's `io`, never the entire catalog.
-        self.process_of_instance(instance_key)
-            .and_then(|p| {
-                p.adhoc
-                    .iter()
-                    .find(|d| d.container_id == container_element_id)
-            })
+        self.adhoc_def_ref(instance_key, container_element_id)
             .and_then(|def| def.tools.iter().find(|t| t.element_id == tool_element_id))
             .map(|t| t.io.clone())
             .unwrap_or_default()
@@ -927,7 +932,7 @@ impl Engine {
             })?;
         // A nested ad-hoc container shares the user-task shape only by id;
         // it never parks on a form, so it is not this retry's concern.
-        if self.adhoc_def_of(instance_key, element_id).is_some() {
+        if self.adhoc_def_ref(instance_key, element_id).is_some() {
             return None;
         }
         let vars = self.variables_for_element(instance_key, child_key);
@@ -1176,7 +1181,7 @@ impl Engine {
                 Some(crate::model::AdHocToolKind::ServiceTask { job_type }) => {
                     Some(job_type.clone())
                 }
-                _ if self.adhoc_def_of(instance_key, &element_id).is_some() => {
+                _ if self.adhoc_def_ref(instance_key, &element_id).is_some() => {
                     Some(element_id.clone())
                 }
                 _ => None,
@@ -2725,11 +2730,29 @@ impl Engine {
         // Whether the tool projects its result through output mappings (a
         // call-activity tool always does, via its bridge): decides what the
         // hand-off carries on the inner instance (#2906).
-        let has_outputs = precomputed_output.is_some()
-            || !self
-                .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
-                .outputs
-                .is_empty();
+        //
+        // A call-activity bridge always supplies `precomputed_output`, even when
+        // the tool declares no output mappings (`Some(empty)`), so that alone
+        // does not mean "explicit output mappings" (#2981). An unmapped
+        // call-activity tool with `propagateAllChildVariables=true` propagated
+        // the child's values into the nearest scope defining each name — for a
+        // seeded name, the inner instance — and the bridge wrote them into the
+        // tool scope, so the hand-off reads them there like any unmapped tool.
+        // With propagation off, nothing crossed back: the seed is carried as-is
+        // (the empty projection overlays nothing).
+        let explicit_outputs = !self
+            .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
+            .outputs
+            .is_empty();
+        let has_outputs = super::equal_write::handoff_has_outputs(
+            explicit_outputs,
+            precomputed_output.is_some(),
+            self.adhoc_tool_propagates_all_child(
+                instance_key,
+                &container_element_id,
+                &tool_element_id,
+            ),
+        );
         let precomputed_ref = precomputed_output.clone();
         let output_updates = match precomputed_output {
             // Call-activity tool bridge (#1159): the output mapping was already
@@ -3639,6 +3662,32 @@ impl Engine {
         is_tool.then_some((container_key, inner_key))
     }
 
+    /// Whether an ad-hoc tool's catalog entry propagates all child variables
+    /// (`propagateAllChildVariables`, Zeebe default `true`). `true` for every
+    /// non-call-activity tool. The single lookup shared by the call-activity
+    /// bridge and the mid-chain hand-off (#2981), so they cannot disagree.
+    fn adhoc_tool_propagates_all_child(
+        &self,
+        instance_key: Key,
+        container_element_id: &str,
+        tool_element_id: &str,
+    ) -> bool {
+        self.adhoc_def_ref(instance_key, container_element_id)
+            .and_then(|def| {
+                def.tools
+                    .iter()
+                    .find(|t| t.element_id == tool_element_id)
+                    .map(|t| match &t.kind {
+                        crate::model::AdHocToolKind::CallActivity {
+                            propagate_all_child_variables,
+                            ..
+                        } => *propagate_all_child_variables,
+                        _ => true,
+                    })
+            })
+            .unwrap_or(true)
+    }
+
     /// Completes a `callActivity` ad-hoc tool (issue #1159) once its spawned
     /// child process instance finished. Unlike a service-task tool — whose result
     /// variables are written into the tool child's own scope by the agent's job
@@ -3676,21 +3725,8 @@ impl Engine {
         };
         // Honour `propagateAllChildVariables` (Zeebe default `true`) as declared
         // on the tool's catalog entry.
-        let propagate_all_child = self
-            .adhoc_def_of(instance_key, &container_element_id)
-            .and_then(|def| {
-                def.tools
-                    .iter()
-                    .find(|t| t.element_id == element_id)
-                    .map(|t| match &t.kind {
-                        crate::model::AdHocToolKind::CallActivity {
-                            propagate_all_child_variables,
-                            ..
-                        } => *propagate_all_child_variables,
-                        _ => true,
-                    })
-            })
-            .unwrap_or(true);
+        let propagate_all_child =
+            self.adhoc_tool_propagates_all_child(instance_key, &container_element_id, &element_id);
         // Project the tool's output mapping against the child's produced
         // variables (NOT the tool child's scope, which the child never wrote) —
         // the fix for the all-null result. A failing mapping halts the tool with

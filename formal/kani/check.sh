@@ -88,6 +88,7 @@ ALL_HARNESSES=(
   dead_tool_release_is_consistent
   script_result_route_follows_scope_captures
   seeded_result_scope_follows_scope_captures
+  handoff_has_outputs_is_exact
   message_start_publish_decision_total_and_sound
   start_message_guard_exact
   publication_decision_kernel_is_safe
