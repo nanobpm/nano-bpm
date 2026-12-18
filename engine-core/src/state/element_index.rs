@@ -83,7 +83,7 @@ fn canceling_triple(t: &UserTask) -> (Key, Key, Key) {
 }
 
 fn resync_canceling(
-    tasks: &BTreeMap<Key, UserTask>,
+    tasks: &crate::shared_map::SharedMap<Key, UserTask>,
     index: &mut BTreeSet<(Key, Key, Key)>,
     key: Key,
 ) {
