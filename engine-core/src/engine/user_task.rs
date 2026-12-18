@@ -444,6 +444,7 @@ impl Engine {
                         user_task_key,
                         instance_key,
                         assignee: Some(initial).filter(|a| !a.is_empty()),
+                        assigned_at: self.assignment_instant(),
                     });
                 }
             }
