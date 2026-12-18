@@ -2,6 +2,7 @@ use super::*;
 
 mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
+mod observer_rf3;
 mod resource_deletion_fence_rf3;
 mod rf3_harness;
 mod signal_broadcast_rf3;
@@ -939,6 +940,7 @@ async fn node_scoped_gc_includes_raft_replica_engines_live_sets() {
         ],
         num_partitions: 2,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let mut server = build_server_in_memory(vec![owned], topology);
     server.spill_config = Some(SpillConfig {
@@ -983,6 +985,7 @@ async fn raft_start_installs_feature_requirement_from_recovered_state() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     assert!(
@@ -1039,6 +1042,7 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
@@ -1084,6 +1088,7 @@ async fn raft_start_requires_message_buffering_from_recovered_state() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
@@ -1138,6 +1143,7 @@ async fn raft_start_requires_event_gateway_runtime_from_recovered_state() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
@@ -1183,6 +1189,7 @@ async fn remote_buffered_delivery_gate_fails_closed_on_an_unknown_member() {
         ],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let peers = peer::PeerSet::new(multi.clone());
     assert!(!remote_buffered_delivery_gate(&multi, &peers).await);
@@ -1192,6 +1199,7 @@ async fn remote_buffered_delivery_gate_fails_closed_on_an_unknown_member() {
         peers: vec!["http://127.0.0.1:1".to_string()],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let peers = peer::PeerSet::new(single.clone());
     assert!(remote_buffered_delivery_gate(&single, &peers).await);
@@ -1232,6 +1240,7 @@ async fn raft_start_requires_message_correlation_ack_from_recovered_state() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
@@ -1262,6 +1271,7 @@ async fn raft_start_requires_message_correlation_ack_v2_from_recovered_state() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
@@ -1300,6 +1310,7 @@ async fn raft_start_requires_staged_install_from_recovered_staging_buffer() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
@@ -1324,6 +1335,7 @@ async fn staged_install_stays_enabled_while_a_peer_is_unreachable() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(
         vec![Journal::in_memory_from_events(0, Vec::new())],
@@ -1368,6 +1380,7 @@ async fn staged_install_stays_enabled_after_restart_with_drained_buffer() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     server.peers.fail_node(1).await;
@@ -1394,6 +1407,7 @@ async fn delete_resource_local_checks_peer_support_before_latching() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology);
     let err = server
@@ -1420,6 +1434,7 @@ async fn fail_job_variables_gate_on_peer_capability() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
@@ -1465,6 +1480,7 @@ async fn receive_task_deployment_gate_on_peer_capability() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let model = |id: &str, message_ref: &str| {
         nanobpmn_engine_core::bpmn::parse_bpmn(&format!(
@@ -1597,6 +1613,7 @@ async fn identity_owner_timeout_is_ambiguous_not_retryable() {
         peers: vec!["http://n0".into()],
         num_partitions: 1,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let mut server = build_server_in_memory(vec![Journal::in_memory()], topology);
     // Hold the owner pipeline so the owner task cannot finish before the
@@ -1643,6 +1660,7 @@ async fn identity_gates_on_peer_capability() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
@@ -2039,6 +2057,7 @@ fn single_node(num_partitions: u64) -> cluster::Topology {
         peers: vec!["http://127.0.0.1:1".to_string()],
         num_partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     }
 }
 
@@ -2332,6 +2351,7 @@ async fn outbox_is_not_delivered_until_partition_zero_is_durable() {
         peers: vec!["http://n0".into()],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -2416,6 +2436,7 @@ async fn outbox_survives_a_down_target_and_a_leader_change_mid_drain() {
         ],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let first = build_server_in_memory(vec![Journal::in_memory_partition(0)], topology);
     let mut log = Vec::new();
@@ -2552,6 +2573,7 @@ async fn a_node_off_the_deployment_partition_does_not_drive_attempts() {
         ],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![Journal::in_memory_partition(1)], topology);
     assert!(!server.leads_deployment_partition());
@@ -2593,6 +2615,7 @@ async fn staged_install_stays_enabled_after_restart_from_partition_zero_latch() 
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     server.peers.fail_node(1).await;
@@ -2619,6 +2642,7 @@ async fn delete_history_intent_is_gated_on_peer_support_and_recovered() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     use nano_falcon_protocol::cluster_join::{
         FEATURE_RESOURCE_DELETION as F, FEATURE_RESOURCE_DELETION_DRAIN as FD,
@@ -2700,6 +2724,7 @@ async fn resource_deletion_drain_is_gated_on_peer_support_and_recovered() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
@@ -2831,6 +2856,7 @@ async fn raft_start_requires_resource_deletion_from_recovered_tombstones() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
@@ -2884,6 +2910,7 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![restarted], topology);
     assert!(!server.peers.requires_feature(F), "precondition");
@@ -2932,6 +2959,7 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![restarted], topology);
     assert!(!server.peers.requires_feature(EP), "precondition");
@@ -2954,6 +2982,7 @@ async fn required_features_probe_is_unknown_not_panic_on_a_dead_actor() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], topology);
     assert_eq!(server.required_cluster_features().await, Some(Vec::new()));
@@ -3045,6 +3074,7 @@ async fn node_scoped_gc_skips_the_sweep_when_a_partitions_recovery_failed() {
             peers: vec!["http://127.0.0.1:1".to_string()],
             num_partitions: 2,
             replication_factor: 1,
+            observers: Vec::new(),
         },
     );
     server.spill_config = Some(SpillConfig {
@@ -3135,6 +3165,7 @@ async fn node_scoped_gc_skips_the_sweep_when_a_deferred_owned_partitions_hosting
             peers: vec!["http://127.0.0.1:1".to_string()],
             num_partitions: 2,
             replication_factor: 1,
+            observers: Vec::new(),
         },
     );
     server.spill_config = Some(SpillConfig {
@@ -3424,6 +3455,7 @@ fn clustered_node(node_id: u32) -> ServerImpl {
         peers: vec!["http://n0".into(), "http://n1".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -3753,6 +3785,7 @@ async fn falcon_install_deployment_into_fenced_peer_is_503() {
         peers: vec!["http://unused".into(), crate::test_peer_url::peer_url(port)],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -4077,6 +4110,7 @@ async fn deploy_broadcast_over_the_wire_reaches_a_peer() {
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -4151,6 +4185,7 @@ async fn resource_deletion_fan_out_reaches_a_peer_that_was_down() {
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -4236,6 +4271,7 @@ async fn cancelled_deploy_still_broadcasts_to_peers() {
         peers: vec!["http://unused".into(), crate::test_peer_url::peer_url(port)],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -4309,6 +4345,7 @@ async fn sla_mode_switch_propagates_over_the_wire_to_a_peer() {
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -4574,6 +4611,7 @@ async fn protected_create_reroutes_around_a_shedding_owner() {
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -4858,6 +4896,7 @@ async fn published_message_fans_out_to_the_owners_message_start_subscription() {
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -4927,6 +4966,7 @@ async fn duplicate_message_id_with_remote_hash_partition_has_no_local_side_effec
         peers: vec!["unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let node1 = build_server_in_memory(
         node1_topology
@@ -4943,6 +4983,7 @@ async fn duplicate_message_id_with_remote_hash_partition_has_no_local_side_effec
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let node0 = build_server_in_memory(
         topology
@@ -5038,6 +5079,7 @@ async fn ttl_only_publication_with_unsupported_hash_writer_has_no_local_side_eff
         peers: vec!["unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let node1 = build_server_in_memory(
         node1_topology
@@ -5056,6 +5098,7 @@ async fn ttl_only_publication_with_unsupported_hash_writer_has_no_local_side_eff
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let node0 = build_server_in_memory(
         topology
@@ -5135,6 +5178,7 @@ async fn buffered_publication_with_unsupported_partition_zero_writer_applies_not
         peers: vec!["unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let node0 = build_server_in_memory(
         node0_topology
@@ -5153,6 +5197,7 @@ async fn buffered_publication_with_unsupported_partition_zero_writer_applies_not
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let node1 = build_server_in_memory(
         topology
@@ -5213,6 +5258,7 @@ async fn buffered_publication_on_single_node_raft_checks_local_readiness() {
         peers: vec!["unused".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let mut server = build_server_in_memory(
         topology
@@ -5274,6 +5320,7 @@ async fn buffered_preflight_on_non_replica_gateway_fails_over_to_another_replica
         peers: vec!["unused".into(), "unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let leader = build_server_in_memory(
         leader_topology
@@ -5293,6 +5340,7 @@ async fn buffered_preflight_on_non_replica_gateway_fails_over_to_another_replica
         peers: vec![dead_url, leader_url, "http://unused".into()],
         num_partitions: partitions,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let mut gateway = build_server_in_memory(
         topology
@@ -5373,6 +5421,7 @@ async fn buffered_publication_with_unready_remote_partition_zero_is_retryable() 
         peers: vec!["unused".into(), "unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let node0 = build_server_in_memory(
         node0_topology
@@ -5388,6 +5437,7 @@ async fn buffered_publication_with_unready_remote_partition_zero_is_retryable() 
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let node1 = build_server_in_memory(
         topology
@@ -5571,6 +5621,7 @@ async fn buffered_publication_retry_through_another_gateway_completes_delivery_o
         peers: vec!["unused".into(), "unused".into(), "unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     });
     let unready_url = serve_node(&unready).await;
     // Node 1 writes the hash partition; its view of partition 0's writer
@@ -5580,6 +5631,7 @@ async fn buffered_publication_retry_through_another_gateway_completes_delivery_o
         peers: vec![unready_url, "http://unused".into()],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     });
     let node1_url = serve_node(&node1).await;
     let first = node1
@@ -5642,6 +5694,7 @@ async fn buffered_publication_retry_through_another_gateway_completes_delivery_o
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     });
     node0
         .deploy_resources_locally(
@@ -5743,6 +5796,7 @@ async fn publish_from_a_node_owning_no_target_partition_sources_the_key_from_a_p
         peers: vec!["unused".into(), "unused".into(), "unused".into()],
         num_partitions: 3,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let node0 = build_server_in_memory(
         node0_topology
@@ -5790,6 +5844,7 @@ async fn publish_from_a_node_owning_no_target_partition_sources_the_key_from_a_p
             peers: vec!["unused".into(), "unused".into(), "unused".into()],
             num_partitions: 3,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         let hp_server = build_server_in_memory(
             hp_topology
@@ -5806,6 +5861,7 @@ async fn publish_from_a_node_owning_no_target_partition_sources_the_key_from_a_p
         peers,
         num_partitions: 3,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     assert_eq!(
         topology.local_partitions(),
@@ -5872,6 +5928,7 @@ async fn cross_node_message_catch_routes_open_and_correlation_over_the_wire() {
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -7417,6 +7474,7 @@ async fn non_owning_partition0_leader_journals_deployments_and_suspensions() {
         peers: vec!["http://n0".into(), "http://n1".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     assert!(!owned.contains(&0), "the node must not own partition 0");
@@ -7507,6 +7565,7 @@ async fn delete_decision_instance_stamps_operation_reference() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -13438,6 +13497,7 @@ async fn message_start_dispatches_instances_across_the_node_boundary() {
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -13562,6 +13622,7 @@ async fn complete_job_forwards_to_the_owning_peer() {
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -13637,6 +13698,7 @@ async fn job_command_forward_transport_failure_is_retryable_503() {
         peers: vec!["http://127.0.0.1:1".into(), "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -13770,6 +13832,7 @@ async fn keyed_create_forward_unknown_outcome_is_500_connect_failure_is_unreacha
         ],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -13833,6 +13896,7 @@ async fn forwarded_504_reply_is_relayed_not_collapsed_to_500() {
         ],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -13918,6 +13982,7 @@ async fn user_task_forward_unknown_outcome_is_504_connect_failure_is_503() {
         ],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -13968,6 +14033,7 @@ async fn job_command_forward_unknown_outcome_is_gateway_timeout_504() {
         ],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -14032,6 +14098,7 @@ async fn cancel_instance_forwards_to_the_owning_peer() {
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -14074,6 +14141,7 @@ async fn modify_instance_forwards_to_the_owning_peer() {
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -14155,6 +14223,7 @@ async fn get_process_instance_forwards_to_the_owning_peer() {
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -14248,6 +14317,7 @@ async fn assign_user_task_forwards_to_the_owning_peer() {
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -14645,6 +14715,7 @@ async fn topology_reports_replication_factor_and_follower_roles() {
         peers: vec!["http://n0".into(), "http://n1".into(), "http://n2".into()],
         num_partitions: 3,
         replication_factor: 3,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -15001,6 +15072,7 @@ async fn create_forwards_to_a_peer_partition() {
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -15058,6 +15130,7 @@ async fn worker_pulls_and_completes_a_peer_owned_job() {
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -15146,6 +15219,7 @@ async fn rest_activate_jobs_aggregates_a_peer_owned_job() {
         peers: vec![node0_url, "http://unused".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -15210,6 +15284,7 @@ async fn raft_rpcs_replicate_a_command_across_two_nodes_over_the_falcon() {
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 2,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -15358,6 +15433,7 @@ async fn a_shutdown_rf1_in_memory_partition_on_a_multi_node_cluster_is_not_recov
         peers: vec!["http://unused-0".into(), "http://unused-1".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     assert!(!topology.is_single_node());
     assert_eq!(topology.effective_rf(), 1);
@@ -15415,6 +15491,21 @@ async fn two_node_p0_group(
     Arc<crate::raft::RaftPartition>,
     Arc<crate::raft::RaftPartition>,
 ) {
+    two_node_p0_group_with(mode, false).await
+}
+
+/// [`two_node_p0_group`], optionally with node 1 configured as an OBSERVER
+/// (ADR 0072): then node 0 is the sole voter (RF=1) and node 1 a non-voting
+/// learner of p0 in EITHER mode.
+async fn two_node_p0_group_with(
+    mode: ReplicationMode,
+    node1_observer: bool,
+) -> (
+    ServerImpl,
+    ServerImpl,
+    Arc<crate::raft::RaftPartition>,
+    Arc<crate::raft::RaftPartition>,
+) {
     use std::collections::BTreeMap;
 
     use openraft::BasicNode;
@@ -15439,7 +15530,8 @@ async fn two_node_p0_group(
             node_id,
             peers: peers.clone(),
             num_partitions: 4,
-            replication_factor: 2,
+            replication_factor: if node1_observer { 1 } else { 2 },
+            observers: if node1_observer { vec![1] } else { Vec::new() },
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -15494,7 +15586,7 @@ async fn two_node_p0_group(
     // node 1 a non-voting learner (ADR 0003), the shape that mode forms.
     let mut members = BTreeMap::new();
     members.insert(0u64, BasicNode::new(peers[0].clone()));
-    if mode == ReplicationMode::Quorum {
+    if mode == ReplicationMode::Quorum && !node1_observer {
         members.insert(1u64, BasicNode::new(peers[1].clone()));
     }
     part0.initialize(members).await.expect("form group");
@@ -15509,7 +15601,7 @@ async fn two_node_p0_group(
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
     assert!(leader_ok, "node 0 should win the initial election");
-    if mode == ReplicationMode::LeaderDurable {
+    if mode == ReplicationMode::LeaderDurable || node1_observer {
         part0
             .add_learner_blocking(1, BasicNode::new(peers[1].clone()))
             .await
@@ -15627,11 +15719,88 @@ fn deploy_cmd(id: &str) -> Command {
 /// positive after the resync).
 #[tokio::test]
 async fn a_diverged_follower_fail_stops_and_resyncs_from_the_leader() {
+    diverged_follower_fail_stops_and_resyncs(ReplicationMode::LeaderDurable, false).await;
+}
+
+/// ADR 0072 (#3593 review): a diverged OBSERVER resyncs from the leader in
+/// `quorum` mode — recovery keys on the voting role, not the mode.
+#[tokio::test]
+async fn a_diverged_observer_resyncs_in_quorum_mode() {
+    diverged_follower_fail_stops_and_resyncs(ReplicationMode::Quorum, true).await;
+}
+
+/// ADR 0072 (#3593 review): a diverged OBSERVER resyncs in `leader-durable`.
+#[tokio::test]
+async fn a_diverged_observer_resyncs_in_leader_durable_mode() {
+    diverged_follower_fail_stops_and_resyncs(ReplicationMode::LeaderDurable, true).await;
+}
+
+/// ADR 0072 (#3593 review): an OBSERVER whose core shut down is rebuilt as a
+/// fresh receiver and catches up, in either mode — even in-memory and in
+/// `quorum`, where a VOTER in the same state is refused
+/// (`an_in_memory_quorum_voter_is_not_rebuilt_empty`).
+async fn shutdown_observer_recovers_and_catches_up(mode: ReplicationMode) {
+    let (_node0, node1, part0, part1) = two_node_p0_group_with(mode, true).await;
+    part0
+        .propose(deploy_cmd("d-1"), 1_000)
+        .await
+        .expect("deploy 1");
+    assert!(
+        wait_follower_applied(&node1, &part0).await,
+        "observer catches up"
+    );
+    part1
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the observer to shutdown");
+    assert!(part1.is_shutdown());
+
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(
+        recovered.contains(&0),
+        "the observer's partition is recovered in {mode:?}: {recovered:?}"
+    );
+    let rebuilt = node1.raft_registry().get(0).expect("observer hosts p0");
+    assert!(!rebuilt.is_shutdown());
+    part0
+        .propose(deploy_cmd("d-2"), 2_000)
+        .await
+        .expect("deploy 2");
+    assert!(
+        wait_follower_applied(&node1, &part0).await,
+        "the recovered observer catches up with the leader"
+    );
+    let voters: Vec<u64> = part0
+        .raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect();
+    assert_eq!(voters, vec![0], "the observer never becomes a voter");
+
+    part0.raft.shutdown().await.ok();
+    rebuilt.raft.shutdown().await.ok();
+}
+
+#[tokio::test]
+async fn a_shutdown_observer_recovers_in_quorum_mode() {
+    shutdown_observer_recovers_and_catches_up(ReplicationMode::Quorum).await;
+}
+
+#[tokio::test]
+async fn a_shutdown_observer_recovers_in_leader_durable_mode() {
+    shutdown_observer_recovers_and_catches_up(ReplicationMode::LeaderDurable).await;
+}
+
+async fn diverged_follower_fail_stops_and_resyncs(mode: ReplicationMode, node1_observer: bool) {
     // The divergence metric is process-global per (partition, node):
     // serialize every test that trips it so the exact-delta assertion
     // never counts a concurrent test's increment.
     let _metric = DIVERGENCE_METRIC_TESTS.lock().await;
-    let (_node0, node1, part0, part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let (_node0, node1, part0, part1) = two_node_p0_group_with(mode, node1_observer).await;
     part0
         .propose(deploy_cmd("d-1"), 1_000)
         .await
@@ -16328,6 +16497,7 @@ async fn raft_bootstrap_forms_every_group_and_elects_leaders_across_two_nodes() 
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 2,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -16424,6 +16594,7 @@ async fn raft_routed_create_and_complete_commit_via_quorum_across_two_nodes() {
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 2,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -16626,6 +16797,7 @@ async fn raft_job_completion_converges(
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 2,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -17030,6 +17202,7 @@ async fn rf3_resource_deletion_orders_through_each_partition_log() {
             peers: peers.clone(),
             num_partitions: 3,
             replication_factor: 3,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -17263,6 +17436,7 @@ async fn killing_the_leader_keeps_the_partition_serving_on_the_new_leader() {
             peers: peers.clone(),
             num_partitions: 3,
             replication_factor: 3,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -17575,6 +17749,7 @@ async fn boot_rf3_intake_cluster_inner(
             peers: peers.clone(),
             num_partitions: 3,
             replication_factor: 3,
+            observers: Vec::new(),
         };
         let owned = topology.local_partitions();
         let journals: Vec<Journal> = match &journal_root {
@@ -18028,6 +18203,7 @@ fn local_lenient_reconcile_only_on_single_node() {
         peers: vec!["http://a".into(), "http://b".into()],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     for policy in [
         ActivationPolicy::LeaderLocal,
@@ -23576,6 +23752,7 @@ fn three_node_rf3_node0() -> ServerImpl {
         ],
         num_partitions: 3,
         replication_factor: 3,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -23789,6 +23966,7 @@ async fn leader_durable_recovery_ignores_a_never_established_partition() {
         ],
         num_partitions: 3,
         replication_factor: 3,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -23857,6 +24035,7 @@ async fn a_replica_engine_inherits_the_configured_cold_spill() {
         ],
         num_partitions: 3,
         replication_factor: 3,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -23913,6 +24092,33 @@ async fn a_replica_engine_inherits_the_configured_cold_spill() {
 /// durable log backs the write quorum, so it must NEVER be hosted fresh (that
 /// would discard committed, quorum-counted entries). An owned partition is also
 /// never hosted fresh here. Regression for the leader-durable rejoin memory leak.
+/// ADR 0072 (#3593 review): disposability keys on the VOTING ROLE. An
+/// observer is a non-voting learner in both modes, so it is disposable even
+/// in `quorum`; only a quorum-mode voter must resume its durable log.
+#[test]
+fn an_observer_is_a_disposable_learner_in_every_mode() {
+    assert!(
+        follower_is_disposable_learner(true, false),
+        "leader-durable follower"
+    );
+    assert!(
+        follower_is_disposable_learner(true, true),
+        "leader-durable observer"
+    );
+    assert!(
+        follower_is_disposable_learner(false, true),
+        "quorum observer"
+    );
+    assert!(
+        !follower_is_disposable_learner(false, false),
+        "quorum voter"
+    );
+    assert!(
+        followed_partition_hosts_fresh(true, follower_is_disposable_learner(false, true)),
+        "a quorum observer's followed partition is hosted fresh on boot"
+    );
+}
+
 #[test]
 fn followed_partition_hosts_fresh_only_in_leader_durable() {
     // Followed (non-owned) replica: fresh ONLY under leader-durable.
@@ -25856,6 +26062,7 @@ async fn status_probes_replicas_of_unhosted_partitions() {
                 peers: peers.clone(),
                 num_partitions: 2,
                 replication_factor: 1,
+                observers: Vec::new(),
             };
             let journals: Vec<Journal> = topology
                 .local_partitions()
@@ -25933,6 +26140,7 @@ async fn status_probes_remote_replicas_when_local_group_is_leaderless() {
                 peers: peers.clone(),
                 num_partitions: u64::from(N),
                 replication_factor: N,
+                observers: Vec::new(),
             };
             let journals: Vec<Journal> = topology
                 .local_partitions()
@@ -26060,6 +26268,7 @@ async fn status_is_down_when_leader_loses_quorum() {
             peers: peers.clone(),
             num_partitions: 2,
             replication_factor: 2,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -26175,6 +26384,7 @@ async fn follower_status_is_down_when_its_leader_loses_quorum() {
                 peers: peers.clone(),
                 num_partitions: u64::from(N),
                 replication_factor: N,
+                observers: Vec::new(),
             };
             let journals: Vec<Journal> = topology
                 .local_partitions()
@@ -26341,6 +26551,7 @@ async fn local_placed_rest_create_never_forwards_to_a_peer() {
         peers: vec!["http://unused".into(), node1_url],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
