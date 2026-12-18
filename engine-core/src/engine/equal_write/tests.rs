@@ -73,3 +73,21 @@ fn seeded_result_scope_walks_task_then_inner() {
     assert_eq!(seeded_result_scope(false, false, false, true), Inner);
     assert_eq!(seeded_result_scope(false, false, true, true), Propagate);
 }
+
+#[test]
+fn handoff_has_outputs_matches_legacy_rule_over_every_input() {
+    for explicit in B {
+        for bridged in B {
+            for propagate in B {
+                // Inline rule of `Engine::complete_adhoc_tool` (#2981).
+                let legacy = explicit || (bridged && !propagate);
+                assert_eq!(handoff_has_outputs(explicit, bridged, propagate), legacy);
+            }
+        }
+    }
+    // The #2981 cases: an unmapped bridged tool reads the tool scope when it
+    // propagates, and carries the (empty) projection when it does not.
+    assert!(!handoff_has_outputs(false, true, true));
+    assert!(handoff_has_outputs(false, true, false));
+    assert!(!handoff_has_outputs(false, false, true));
+}
