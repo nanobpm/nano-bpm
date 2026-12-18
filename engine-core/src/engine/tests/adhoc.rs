@@ -9090,7 +9090,10 @@ fn seeded_chain_outcome(
         .sum();
     assert_eq!(seeded, 0, "the unmarked activation records no path seed");
     if recover {
-        engine = Engine::from_snapshot(engine.snapshot());
+        #[cfg(feature = "serde")]
+        {
+            engine = Engine::from_snapshot(engine.snapshot());
+        }
     }
     // The gate (possibly) opens while Head is in flight.
     engine.set_adhoc_script_tools(marked_completion);
@@ -9146,7 +9149,14 @@ fn adhoc_unmarked_activation_marked_completion_keeps_legacy_routing() {
             Some(&Value::Int(24)),
             "{head}"
         );
-        for recover in [false, true] {
+        // Snapshot recovery needs the `serde` feature; default builds still
+        // pin the in-memory gate transition.
+        let recovers: &[bool] = if cfg!(feature = "serde") {
+            &[false, true]
+        } else {
+            &[false]
+        };
+        for &recover in recovers {
             let mixed = seeded_chain_outcome(head, true, recover);
             assert_eq!(mixed, legacy, "recover={recover}: {head}");
         }
