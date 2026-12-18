@@ -6920,8 +6920,15 @@ mod asyncapi_spec_guard {
             .expect("x-nano-limits is a map");
         let mut out = Vec::new();
         let envs: BTreeSet<&str> = limits.values().filter_map(|l| l["env"].as_str()).collect();
-        let text = spec.to_string();
-        for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        // Scan the decoded strings, not `spec.to_string()`: serialized JSON
+        // escapes a newline as `\\n`, gluing an `n` onto the next word
+        // (`nNANOBPMN_...`) so a misspelled env var there escaped the check.
+        let mut strings = Vec::new();
+        collect_strings(spec, &mut strings);
+        for word in strings
+            .iter()
+            .flat_map(|t| t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+        {
             if (word.starts_with("NANOBPMN_") || word.starts_with("NANOBPM_"))
                 && !envs.contains(word)
             {
@@ -6970,6 +6977,39 @@ mod asyncapi_spec_guard {
             }
         }
         out
+    }
+
+    /// Every string in the spec, keys and values, decoded (no JSON escapes).
+    fn collect_strings<'a>(node: &'a Value, out: &mut Vec<&'a str>) {
+        match node {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    out.push(k);
+                    collect_strings(v, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| collect_strings(v, out)),
+            Value::String(s) => out.push(s),
+            _ => {}
+        }
+    }
+
+    /// #3599: an env var right after a newline must still be checked, and
+    /// so must one after any other character JSON escapes.
+    #[test]
+    fn misspelled_env_after_escaped_char_is_caught() {
+        let base = spec_json();
+        for sep in ["\n", "\t", "\"", "\\"] {
+            let mut spec = base.clone();
+            let desc = spec["info"]["description"].as_str().unwrap().to_string();
+            spec["info"]["description"] = json!(format!("{desc}{sep}NANOBPMN_FALCON_MAX_AWAIT"));
+            assert!(
+                stale_limit_prose(&spec)
+                    .iter()
+                    .any(|e| e.starts_with("NANOBPMN_FALCON_MAX_AWAIT:")),
+                "misspelling after {sep:?} passed"
+            );
+        }
     }
 
     #[test]
