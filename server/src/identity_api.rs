@@ -130,9 +130,8 @@ impl ServerImpl {
         &self,
         f: impl FnOnce(&IdentityState) -> T + Send + 'static,
     ) -> T {
-        self.engine
-            .local_for_partition(0)
-            .unwrap_or_else(|| &self.engine.all()[0])
+        self.state_read_handle()
+            .await
             .with(move |j| f(&j.engine().state().identity))
             .await
     }

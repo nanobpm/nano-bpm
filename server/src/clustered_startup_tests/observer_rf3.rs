@@ -113,6 +113,15 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
         );
     }
 
+    // Cluster-wide reads (identity, cluster variables, tenant validation)
+    // resolve through the observer's partition-0 replica: it owns no actor,
+    // so indexing the owned set would panic.
+    let _ = observer.cluster_variable_state().await;
+    let _ = observer
+        .reject_tenant_when_multi_tenancy_disabled(None, "observer read")
+        .await;
+    assert!(!observer.is_process_definition_key(1).await);
+
     // Writes commit and reach the observer's replica engine.
     let proc = ProcessBuilder::new("obs")
         .start_event("s")
@@ -231,4 +240,30 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
             }
         }
     }
+}
+
+/// ADR 0072: an observer whose recovered Raft log names it a VOTER must be
+/// refused (a restart does not demote it); a learner/absent observer is fine.
+#[test]
+fn observer_recovered_as_voter_is_refused() {
+    assert!(crate::observer_recovered_as_voter(3, 0, &[0, 1, 3]).is_some());
+    assert!(crate::observer_recovered_as_voter(3, 0, &[0, 1, 2]).is_none());
+    assert!(crate::observer_recovered_as_voter(3, 0, &[]).is_none());
+}
+
+/// A failover leader re-adds every member that missed its promotion —
+/// observers included — and never itself or a present voter/learner.
+#[test]
+fn failover_reconcile_targets_only_missing_members() {
+    // Partition replicas {1, 2} + observer 3; node 2 leads by failover.
+    let members = [1, 2, 3];
+    assert_eq!(
+        crate::missing_failover_members(&members, 2, &[2]),
+        vec![1, 3]
+    );
+    assert_eq!(
+        crate::missing_failover_members(&members, 2, &[2, 1]),
+        vec![3]
+    );
+    assert!(crate::missing_failover_members(&members, 2, &[2, 1, 3]).is_empty());
 }

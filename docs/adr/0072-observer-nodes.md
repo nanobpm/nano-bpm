@@ -76,7 +76,12 @@ A node can be an **observer**: a non-voting replica of every partition.
 - A remote observer adds no cross-region round trip to any write, and losing it changes nothing
   about availability or which majorities can form.
 - Every node must agree on `NANOBPMN_OBSERVERS`, like `NANOBPMN_PARTITIONS`. Changing it is a
-  re-placement and needs a full-cluster restart.
+  re-placement and needs a full-cluster restart. A restart alone is not enough to turn an existing
+  voter into an observer: its durable Raft log restores its voting membership, so a node configured
+  as an observer whose recovered log names it a voter refuses to start. Demote it with a membership
+  change first, or wipe its Raft data so it rejoins as a fresh learner.
+- With `RF=1`, observers are still remote replicas: retirement digests and watermarks are sent
+  whenever observers are configured, not only at `RF > 1`.
 - Tests: placement and parsing (`nano-server-runtime` `cluster` tests), join validation
   (`cluster_join::tests::observer_sets_must_agree`), and an in-process 3 voters + 1 observer cluster
   (`clustered_startup_tests::observer_rf3`): no partition is owned or led by the observer, it is a

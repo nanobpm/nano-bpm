@@ -145,32 +145,53 @@ impl Topology {
     /// [`from_env`](Self::from_env), but an invalid `NANOBPMN_OBSERVERS` is an
     /// error carrying the observer-less topology and the reason.
     pub fn try_from_env(num_partitions: u64) -> Result<Self, (Self, String)> {
-        let peers: Vec<String> = match std::env::var("NANOBPMN_NODES") {
-            Ok(v) => v
-                .split(',')
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            Err(_) => Vec::new(),
-        };
+        let var = |k: &str| std::env::var(k).ok();
+        Self::try_from_config(
+            num_partitions,
+            var("NANOBPMN_NODES").as_deref(),
+            var("NANOBPMN_NODE_ID").as_deref(),
+            var("NANOBPMN_OBSERVERS").as_deref().unwrap_or_default(),
+            var("NANOBPMN_RF").as_deref(),
+        )
+    }
+
+    /// [`try_from_env`](Self::try_from_env) over explicit raw values (the env
+    /// vars `NANOBPMN_NODES`, `NANOBPMN_NODE_ID`, `NANOBPMN_OBSERVERS`,
+    /// `NANOBPMN_RF`), so the parsing is testable without mutating the
+    /// process environment. The observer setting is validated on EVERY
+    /// topology, single-node included.
+    pub fn try_from_config(
+        num_partitions: u64,
+        nodes: Option<&str>,
+        node_id: Option<&str>,
+        observers_raw: &str,
+        rf: Option<&str>,
+    ) -> Result<Self, (Self, String)> {
+        let peers: Vec<String> = nodes
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
         if peers.len() <= 1 {
-            return Ok(Self::single(num_partitions));
+            let single = Self::single(num_partitions);
+            return match parse_observers(observers_raw, single.num_nodes()) {
+                Ok(_) => Ok(single),
+                Err(e) => Err((single, e)),
+            };
         }
-        let node_id = std::env::var("NANOBPMN_NODE_ID")
-            .ok()
+        let node_id = node_id
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|id| (*id as usize) < peers.len())
             .unwrap_or(0);
         let num_nodes = peers.len() as u32;
-        let observers = parse_observers(
-            &std::env::var("NANOBPMN_OBSERVERS").unwrap_or_default(),
-            num_nodes,
-        );
+        let observers = parse_observers(observers_raw, num_nodes);
         let num_voters = num_nodes
             .saturating_sub(observers.as_ref().map_or(0, |o| o.len() as u32))
             .max(1);
-        let replication_factor = std::env::var("NANOBPMN_RF")
-            .ok()
+        let replication_factor = rf
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(1)
             .clamp(1, num_voters);
@@ -272,6 +293,14 @@ impl Topology {
         self.replication_factor.clamp(1, self.num_voters())
     }
 
+    /// True when some partition has a replica besides its leader: a follower
+    /// (`RF > 1`) or an observer learner (ADR 0072). Gates every
+    /// leader→replica cleanup signal (retirement digests, watermarks), so an
+    /// RF=1 cluster with observers still reaps its observers' replica state.
+    pub fn has_remote_replicas(&self) -> bool {
+        self.effective_rf() > 1 || !self.observers.is_empty()
+    }
+
     /// The replica set of partition `p`: the `RF` consecutive nodes
     /// `[owner, owner+1, …, owner+RF-1] (mod num_nodes)`, where `owner = p %
     /// num_nodes`. The first entry is the partition's leader at RF=1 and the
@@ -341,6 +370,38 @@ impl Topology {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_node_topology_still_validates_observers() {
+        for (nodes, obs) in [
+            (None, "0"),
+            (None, "x"),
+            (Some("http://a"), "0"),
+            (Some("http://a"), "1"),
+        ] {
+            assert!(
+                Topology::try_from_config(4, nodes, None, obs, None).is_err(),
+                "NANOBPMN_OBSERVERS={obs:?} with nodes {nodes:?} must be refused"
+            );
+        }
+        let t = Topology::try_from_config(4, None, None, "", None).expect("default is valid");
+        assert!(t.is_single_node() && t.observers.is_empty());
+    }
+
+    #[test]
+    fn observers_count_as_remote_replicas_even_at_rf1() {
+        let nodes = Some("http://a,http://b,http://c");
+        let t = Topology::try_from_config(4, nodes, Some("0"), "", None).expect("valid");
+        assert!(!t.has_remote_replicas(), "RF=1 without observers has none");
+        let t = Topology::try_from_config(4, nodes, Some("0"), "2", None).expect("valid");
+        assert_eq!(t.effective_rf(), 1);
+        assert!(
+            t.has_remote_replicas(),
+            "an observer is a remote replica of every partition"
+        );
+        let t = Topology::try_from_config(4, nodes, Some("0"), "", Some("2")).expect("valid");
+        assert!(t.has_remote_replicas());
+    }
 
     #[test]
     fn single_node_owns_everything() {

@@ -652,13 +652,35 @@ impl ServerImpl {
         ServerReadSource(&self.store)
     }
 
-    /// The local engine actor whose replicated state serves cluster-variable
-    /// reads: the authoritative partition 0 when hosted here, else any local
-    /// partition (each holds the fanned-out copy).
-    fn cluster_variable_read_handle(&self) -> &DeepthiHandle {
-        self.engine
-            .local_for_partition(0)
-            .unwrap_or_else(|| &self.engine.all()[0])
+    /// The engine actor whose replicated state serves cluster-wide reads
+    /// (cluster variables, identity, deployed definitions): the authoritative
+    /// partition 0 when owned or replicated here, else any owned partition
+    /// (each holds the fanned-out copy), else a lazily built partition-0
+    /// Raft replica. An
+    /// observer (ADR 0072) owns no partition, so it always lands on the
+    /// replica; during its boot window the replica may not be built yet, so
+    /// this retries (building it lazily) instead of indexing an empty owned
+    /// set. The single canonical resolver: never index `engine.all()[0]`.
+    pub(crate) async fn state_read_handle(&self) -> DeepthiHandle {
+        let mut warned = false;
+        loop {
+            if let Some(h) = self.engine_handle_for(0) {
+                return h;
+            }
+            if let Some(h) = self.engine.all().first() {
+                return h.clone();
+            }
+            if let Some(h) = self.replica_engine_for(0).await {
+                return h;
+            }
+            if !warned {
+                tracing::warn!(
+                    "cluster-wide read waiting for the partition-0 replica engine (boot window)"
+                );
+                warned = true;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
     }
 
     /// The cluster-wide process-definition metadata for statistics responses
@@ -716,7 +738,8 @@ impl ServerImpl {
 
     /// A clone of the replicated cluster-variable state (the REST read source).
     async fn cluster_variable_state(&self) -> nanobpmn_engine_core::ClusterVariableState {
-        self.cluster_variable_read_handle()
+        self.state_read_handle()
+            .await
             .with(|j| j.engine().cluster_variables().clone())
             .await
     }
@@ -733,7 +756,8 @@ impl ServerImpl {
         name: &str,
     ) -> Option<StoredClusterVariable> {
         let (t, n) = (tenant.map(str::to_string), name.to_string());
-        self.cluster_variable_read_handle()
+        self.state_read_handle()
+            .await
             .with(move |j| {
                 j.engine()
                     .cluster_variables()
@@ -5249,7 +5273,7 @@ fn build_server(
             server.instances_changed.clone(),
             server.inflight.clone(),
             server.activity.clone(),
-            if server.engine.topology().effective_rf() > 1 {
+            if server.engine.topology().has_remote_replicas() {
                 Some(server.pending_retirements.clone())
             } else {
                 None
@@ -5457,8 +5481,8 @@ fn retire_terminal_keys(
     // Each instance lives on the partition that minted its key, so
     // route the eviction there. Fire-and-forget: the exporter has
     // no reply to wait for.
-    if engine.is_single() {
-        engine.all()[0].spawn_job(move |journal| {
+    if let Some(only) = engine.all().first().filter(|_| engine.is_single()) {
+        only.spawn_job(move |journal| {
             journal.evict_instances(&completed);
         });
     } else {
@@ -22011,9 +22035,7 @@ impl ServerImpl {
     /// partition 0's deployed definitions or the read model (#2281). Only a
     /// process definition has history for `deleteHistory` to enumerate.
     async fn is_process_definition_key(&self, resource_key: u64) -> bool {
-        let handle = self
-            .engine_handle_for(0)
-            .unwrap_or_else(|| self.engine.all()[0].clone());
+        let handle = self.state_read_handle().await;
         Self::deployed_kind_is(
             &handle,
             resource_key,
@@ -26459,6 +26481,27 @@ impl ServerImpl {
                 };
                 match hosted {
                     Ok(part) => {
+                        // ADR 0072: an observer never votes. A durable log
+                        // recovered from when this node was a VOTER restores
+                        // that voting membership (`initialize` skips an
+                        // initialized group, learner reconcile sees a member),
+                        // so it could still vote or lead. Refuse to start
+                        // until the voter→observer migration is done.
+                        if topology.is_local_observer() {
+                            let voters: Vec<u64> = part
+                                .raft
+                                .metrics()
+                                .borrow()
+                                .membership_config
+                                .membership()
+                                .voter_ids()
+                                .collect();
+                            if let Some(e) =
+                                observer_recovered_as_voter(topology.node_id as u64, p, &voters)
+                            {
+                                refuse_to_start(&e);
+                            }
+                        }
                         server.raft_registry().insert(Arc::new(part));
                         tracing::info!(
                             "raft: node {} hosting a member for partition {p}",
@@ -27195,6 +27238,19 @@ impl ServerImpl {
             {
                 self.reconcile_leader_durable_learners(p, &topology).await;
             }
+            // The same self-heal for a partition we lead by FAILOVER: a member
+            // that missed the promotion (an observer or co-replica offline when
+            // it fired) is otherwise never re-added to the new lineage.
+            if self.replication_mode == ReplicationMode::LeaderDurable
+                && !topology.is_local(p)
+                && leader == Some(me)
+                && !state.holddown.contains_key(&p)
+            {
+                let epoch = self.current_app_epoch(p);
+                if epoch > 0 {
+                    self.reconcile_failover_learners(p, epoch, &topology).await;
+                }
+            }
             // Post-promote hold-down (Option C): after we self-promote `p`, damp the
             // reclaim epoch-climb. If leadership now reads as ours the promote took —
             // clear everything and move on. Otherwise it is still settling (or the
@@ -27539,25 +27595,73 @@ impl ServerImpl {
             if n as u64 == me {
                 continue;
             }
-            let addr = topology.peer_addr(n).unwrap_or("").to_string();
-            let stepped_down = match self.peers.link(n).await {
-                Ok(link) => link
-                    .promote_sync(
-                        p,
-                        epoch,
-                        me,
-                        my_addr.clone(),
-                        std::time::Duration::from_millis(LEADER_DURABLE_STEPDOWN_ACK_TIMEOUT_MS),
-                    )
-                    .await
-                    .is_ok(),
-                Err(_) => false,
-            };
-            if stepped_down {
-                part.add_learner(n as u64, openraft::BasicNode::new(addr))
-                    .await
-                    .ok();
-            }
+            self.add_learner_through_stepdown(&part, p, epoch, n, &topology, &my_addr)
+                .await;
+        }
+    }
+
+    /// Adds node `n` as a learner of the fresh lineage of partition `p` (which
+    /// this node leads at promotion `epoch`) through the STEP-DOWN BARRIER
+    /// (issue #228): a synchronous promote first tears down `n`'s prior-epoch
+    /// group, and only then does `add_learner` ship our log. A node that cannot
+    /// confirm is skipped; the recovery tick retries it
+    /// ([`Self::reconcile_failover_learners`]).
+    async fn add_learner_through_stepdown(
+        &self,
+        part: &crate::raft::RaftPartition,
+        p: u64,
+        epoch: u64,
+        n: u32,
+        topology: &cluster::Topology,
+        my_addr: &str,
+    ) {
+        let me = topology.node_id as u64;
+        let addr = topology.peer_addr(n).unwrap_or("").to_string();
+        let stepped_down = match self.peers.link(n).await {
+            Ok(link) => link
+                .promote_sync(
+                    p,
+                    epoch,
+                    me,
+                    my_addr.to_string(),
+                    std::time::Duration::from_millis(LEADER_DURABLE_STEPDOWN_ACK_TIMEOUT_MS),
+                )
+                .await
+                .is_ok(),
+            Err(_) => false,
+        };
+        if stepped_down {
+            part.add_learner(n as u64, openraft::BasicNode::new(addr))
+                .await
+                .ok();
+        }
+    }
+
+    /// Leader-durable self-heal for a partition this node leads by FAILOVER
+    /// (it does not own it): any member (co-replica or observer, ADR 0072)
+    /// that missed the promotion — e.g. disconnected when it fired — is
+    /// neither a voter nor a learner of our lineage. Re-add it, through the
+    /// step-down barrier, on every recovery tick until it lands. The owned
+    /// path ([`Self::reconcile_leader_durable_learners`]) needs no barrier:
+    /// there is no newer lineage for the member to collide with.
+    async fn reconcile_failover_learners(&self, p: u64, epoch: u64, topology: &cluster::Topology) {
+        let Some(part) = self.raft.get(p) else {
+            return;
+        };
+        let present: Vec<u64> = {
+            let metrics = part.raft.metrics();
+            let m = metrics.borrow();
+            let membership = m.membership_config.membership();
+            membership
+                .voter_ids()
+                .chain(membership.learner_ids())
+                .collect()
+        };
+        let me = topology.node_id;
+        let my_addr = topology.peer_addr(me).unwrap_or("").to_string();
+        for n in missing_failover_members(&topology.members_of(p), me, &present) {
+            self.add_learner_through_stepdown(&part, p, epoch, n, topology, &my_addr)
+                .await;
         }
     }
 
@@ -40189,6 +40293,32 @@ fn boot_backoff_rearm_at_spawn(raft: bool) -> bool {
     !raft
 }
 
+/// The members of a failover-led partition missing from its lineage: every
+/// node of `members` (replicas + observers) other than `me` that is neither a
+/// voter nor a learner in `present`. Pure, so the decision is unit-tested.
+fn missing_failover_members(members: &[u32], me: u32, present: &[u64]) -> Vec<u32> {
+    members
+        .iter()
+        .copied()
+        .filter(|&n| n != me && !present.contains(&u64::from(n)))
+        .collect()
+}
+
+/// ADR 0072 recovered-membership guard: `Some(reason)` when this observer
+/// (`me`) appears among partition `p`'s recovered VOTERS — its durable log is
+/// from when it was a voting member, and restarting it as an observer does
+/// not demote it. Pure, so the decision is unit-tested.
+fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String> {
+    voters.contains(&me).then(|| {
+        format!(
+            "node {me} is configured as an observer (NANOBPMN_OBSERVERS) but its recovered \
+             Raft log for partition {p} has it as a VOTER (voters {voters:?}); a restart \
+             does not demote a voter. Demote it with a membership change first, or wipe \
+             its Raft data so it rejoins as a fresh learner"
+        )
+    })
+}
+
 /// The cluster topology from env, refusing to start on an invalid
 /// `NANOBPMN_OBSERVERS` (ADR 0072), or on observers without Raft: an observer
 /// is a Raft learner, so without Raft it would receive nothing.
@@ -42533,7 +42663,7 @@ async fn main() {
             loop {
                 interval.tick().await;
                 // raft-registry-occupancy: retirement needs hosted groups, not the mode.
-                if retire_server.engine.topology().effective_rf() > 1
+                if retire_server.engine.topology().has_remote_replicas()
                     && !retire_server.raft.is_empty()
                 {
                     retire_server.run_retirement_digest().await;
