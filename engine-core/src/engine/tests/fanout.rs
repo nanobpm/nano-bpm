@@ -1883,6 +1883,29 @@ fn drain_four_source_backlog(cap: usize) {
     // deferred-start expiry.
     let mut left = [8usize, 4, 16, 8];
     loop {
+        // The rotation the engine will use this tick: the source holding the
+        // oldest due item, read from state before the command applies.
+        let rotate = fanout_budget::oldest_source([
+            engine
+                .state
+                .timers
+                .values()
+                .filter(|t| t.state == state::TimerState::Created && t.due_at <= now)
+                .map(|t| t.due_at)
+                .min(),
+            engine
+                .state
+                .start_timers
+                .values()
+                .filter_map(|t| t.due_at.filter(|d| *d <= now))
+                .min(),
+            engine
+                .state
+                .expired_buffered_messages_by_deadline(now, budget)
+                .first()
+                .map(|&(at, _)| at),
+            engine.state.oldest_expired_deferred_start_deadline(now),
+        ]);
         let events = engine
             .apply_command(Command::TriggerTimers { now })
             .unwrap();
@@ -1907,16 +1930,13 @@ fn drain_four_source_backlog(cap: usize) {
             "cap {cap}: one budget per tick: {t}+{s}+{m}+{d}"
         );
         // The collectors read the expiry sources at most `budget` deep; the
-        // timer sources are read whole. Whatever the rotation, the
-        // deferred-start source fires no more than its kernel grant.
+        // timer sources are read whole. The deferred-start source fires no
+        // more than its kernel grant for THIS tick's rotation.
         let demand = [left[0], left[1], left[2].min(budget), left[3].min(budget)];
-        let max_grant = (0..fanout_budget::TICK_SOURCES)
-            .map(|r| fanout_budget::share_tick_budget(demand, cap, r)[3])
-            .max()
-            .unwrap_or(0);
+        let grant = fanout_budget::share_tick_budget(demand, cap, rotate)[3];
         assert!(
-            d <= max_grant,
-            "cap {cap}: deferred starts {d} exceed grant {max_grant}"
+            d <= grant,
+            "cap {cap}: deferred starts {d} exceed grant {grant} (rotation {rotate})"
         );
         // Every source with backlog left progresses in every tick.
         for (i, got) in [t, s, m, d].into_iter().enumerate() {
