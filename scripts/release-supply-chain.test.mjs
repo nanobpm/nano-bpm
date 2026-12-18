@@ -35,6 +35,12 @@
 //      job-level `continue-on-error:` on it or any job it (transitively) needs,
 //      its `if:` keeps the success() gate, and `needs.<job>.result` is only ever
 //      compared `== 'success'` (#2462).
+//   8. (#2460) A release verifier's output is never piped (without pipefail the
+//      pipe hides its failure); the S3 mirror reads only the directory the
+//      published-release verifier checked (its arg 3), and every S3 object
+//      outside a `latest/` prefix is written create-only (`put-object
+//      --if-none-match '*'`). Rules 2-3 apply to every GitHub-token alias
+//      (`RELEASE_GH_TOKEN`, `ATTEST_GH_TOKEN`, ...) and to the release scripts.
 //   Every workflow is decoded with a real YAML parser (the pinned `yaml` package,
 //   scripts/package.json) and the gates are judged on decoded values: a workflow
 //   that does not parse, or a publishing job that uses an anchor, alias, merge key,
@@ -195,7 +201,86 @@ const grants = (perms, scope) => new RegExp(`\\b${scope}:\\s*write\\b|permission
 const SUMS_WRITER = /\bsha256sum\b(?![^\n]*--check)[^\n]*>\s*SHA256SUMS\b/;
 const PUBLISH_STEP = { test: (t) => publishesBinaryAssets(t) };
 /** Steps that point consumers at a release: the plugin marker bump or an S3 mirror. */
-const POINTER = /\baws s3 (?:cp|sync|mv)\b|nanobpmn-binary\.json/;
+const POINTER = /\baws s3 (?:cp|sync|mv)\b|\baws s3api put-object\b|nanobpmn-binary\.json/;
+
+/** The release verifiers: their exit status is the gate, so nothing may swallow it. */
+const VERIFIER = /\bscripts\/verify-(?:release-dir|published-release|release-artifacts)\.sh\b/;
+
+/**
+ * Why a step's shell pipes a verifier into another command (#2460). Without `pipefail` the
+ * pipeline's status is the logger's, so a failed verification passes; rather than trust every
+ * shell to set it, a verifier's output is never piped.
+ */
+export function verifierPipeViolations(run) {
+  const why = [];
+  for (const line of joinContinuations(run).split('\n')) {
+    const at = line.search(VERIFIER);
+    if (at >= 0 && /(?:^|[^|])\|(?!\|)/.test(line.slice(at)))
+      why.push('a release verifier must not be piped (a pipe without pipefail hides its failure); redirect to a file instead');
+  }
+  return why;
+}
+
+/**
+ * Why a text carries a long-lived credential (shared by workflows and release scripts, #2460):
+ * a static AWS access key, or a non-per-run secret used as a GitHub token under any alias
+ * (`GH_TOKEN`, `GITHUB_TOKEN`, `RELEASE_GH_TOKEN`, `ATTEST_GH_TOKEN`, `token:`, ...).
+ */
+export function staticCredentialViolations(text) {
+  const why = [];
+  if (/\bAWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b/.test(text))
+    why.push('uses a static AWS access key instead of OIDC role assumption');
+  for (const m of text.matchAll(/\b(?:\w*GH_TOKEN|\w*GITHUB_TOKEN|token):\s*\$\{\{\s*secrets\.(\w+)/g))
+    if (m[1] !== 'GITHUB_TOKEN') why.push(`uses the long-lived secret ${m[1]} as a GitHub token`);
+  return why;
+}
+
+const unquote = (t) => t.replace(/["']/g, '');
+
+/** The S3 writes in a shell text: `{ src, key, createOnly }` (downloads from s3:// are skipped). */
+export function s3Writes(run) {
+  const out = [];
+  for (const cmd of joinContinuations(run).split(/\n|;|&&|\|\||\bdo\b|\bthen\b/)) {
+    const toks = (cmd.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map(unquote);
+    const i = toks.findIndex((t, k) => t === 'aws' && (toks[k + 1] === 's3' || toks[k + 1] === 's3api'));
+    if (i < 0) continue;
+    if (toks[i + 1] === 's3' && /^(?:cp|sync|mv)$/.test(toks[i + 2] ?? '')) {
+      const pos = toks.slice(i + 3).filter((t, k, a) => !t.startsWith('-') && !(k > 0 && /^--(?:content-type|cache-control|exclude|include|region|storage-class)$/.test(a[k - 1])));
+      const [src = '', dst = ''] = pos;
+      if (src.startsWith('s3://') && !dst.startsWith('s3://')) continue;
+      out.push({ src, key: dst.replace(/^s3:\/\/[^/]*\/?/, ''), createOnly: false });
+    } else if (toks[i + 1] === 's3api' && toks[i + 2] === 'put-object') {
+      const arg = (f) => { const k = toks.indexOf(f, i); return k >= 0 ? toks[k + 1] ?? '' : ''; };
+      out.push({ src: arg('--body'), key: arg('--key'), createOnly: toks.includes('--if-none-match', i) });
+    }
+  }
+  return out;
+}
+
+/**
+ * Why a step's S3 writes break the mirror rules (#2460): every source is the verifier's output
+ * dir `dir` (a path under it, a `for` variable looping over it, or a file the step itself
+ * writes), and every object outside a `latest/` prefix is written create-only
+ * (`put-object --if-none-match '*'`), so a versioned object is never replaced.
+ */
+export function s3MirrorViolations(run, dir) {
+  const why = [];
+  const text = unquote(joinContinuations(run));
+  const d = dir ? unquote(dir).replace(/\/+$/, '') : null;
+  for (const { src, key, createOnly } of s3Writes(run)) {
+    const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const generated = (f) => /^[\w.-]+$/.test(f) && new RegExp(`>\\s*${esc(f)}(?:\\s|$)`).test(text);
+    const under = (f) => d !== null && (f === d || f.startsWith(`${d}/`));
+    // A loop variable is bound only when EVERY word it iterates is.
+    const v = /^\$\{?(\w+)\}?$/.exec(src)?.[1];
+    const loop = v ? new RegExp(`\\bfor\\s+${v}\\s+in\\s+([^;\\n]*)`).exec(text)?.[1].trim().split(/\s+/) : null;
+    const bound = under(src) || generated(src) || (loop !== null && loop.length > 0 && loop.every((w) => under(w) || generated(w)));
+    if (!bound) why.push(`mirrors ${JSON.stringify(src)}: an S3 source must be the verified output dir of scripts/verify-published-release.sh (arg 3)`);
+    if (!/(?:^|\/)latest(?:\/|$)/.test(key) && !createOnly)
+      why.push(`writes ${JSON.stringify(key)} without a create-only condition: only latest/ may be overwritten (use \`aws s3api put-object --if-none-match '*'\`)`);
+  }
+  return why;
+}
 
 /**
  * Whether a DECODED `if:` value keeps the default success() gate: an allow-list, so the only
@@ -399,11 +484,21 @@ export function binaryViolations(raw) {
       for (const t of steps.filter((s) => POINTER.test(s.text)))
         if (!keepsSuccessGate(t.obj?.if))
           why.push(`${name}: a pointer step (plugin marker, S3 mirror) may only use \`success()\` as its status check`);
+      for (const t of steps)
+        for (const v of verifierPipeViolations(typeof t.obj?.run === 'string' ? t.obj.run : '')) why.push(`${name}: ${v}`);
       for (const at of [preAt, postAt])
         if (at >= 0 && gatedStep(steps[at].obj))
           why.push(`${name}: release verification steps must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
-      for (const t of steps.filter((x) => /\baws s3 (?:cp|sync|mv)\b/.test(x.text)))
+      for (const t of steps.filter((x) => /\baws s3 (?:cp|sync|mv)\b|\baws s3api put-object\b/.test(x.text)))
         if (/\bdist\b/.test(t.text)) why.push(`${name}: mirror only the verified published copy, never the local \`dist\``);
+      // The mirror reads exactly the directory the published-release verifier checked (#2460).
+      const verifiedDir = postAt >= 0
+        ? (joinContinuations(steps[postAt].text).match(/verify-published-release\.sh\s+(?:"[^"]*"|'[^']*'|\S+)\s+(?:"[^"]*"|'[^']*'|\S+)\s+("[^"]*"|'[^']*'|\S+)/)?.[1] ?? null)
+        : null;
+      for (const t of steps) {
+        const run = typeof t.obj?.run === 'string' ? t.obj.run : '';
+        for (const v of s3MirrorViolations(run, verifiedDir)) why.push(`${name}: ${v}`);
+      }
       if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
         why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
     }
@@ -450,11 +545,8 @@ export function binaryViolations(raw) {
         why.push(`${name}: plugin-repo token must come from the dedicated plugin-release App (client-id), not the shared RELEASE_APP key`);
     }
   }
-  if (/\bAWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b/.test(text))
-    why.push('uses a static AWS access key instead of OIDC role assumption');
-  // No long-lived token of any name (the default GITHUB_TOKEN is per-run).
-  for (const m of text.matchAll(/\b(?:GH_TOKEN|GITHUB_TOKEN|token):\s*\$\{\{\s*secrets\.(\w+)/g))
-    if (m[1] !== 'GITHUB_TOKEN') why.push(`uses the long-lived secret ${m[1]} as a GitHub token`);
+  // No static cloud key and no long-lived token of any name (the default GITHUB_TOKEN is per-run).
+  why.push(...staticCredentialViolations(text));
   if (CLOBBER.test(joinContinuations(text)))
     why.push('overwrites published release assets with --clobber');
   return why;
@@ -578,7 +670,7 @@ const GOOD = [
   '          GH_TOKEN: ${{ steps.plugin-token.outputs.token }}',
   '        run: scripts/publish-release-assets.sh "$PLUGIN_REPO" v1 dist t n',
   '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml dist/SHA256SUMS',
-  '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x',
+  '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x',
 ].join('\n');
 
 test('binaryViolations: a clean publish job passes', () => {
@@ -688,7 +780,7 @@ test('binaryViolations: an S3-only binary publish needs SHA256SUMS + attestation
   assert.match(why, /without writing a SHA256SUMS/);
   assert.match(why, /without actions\/attest-build-provenance/);
   // S3 mirror moved above signing: the order check sees it.
-  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
   const mirrorFirst = GOOD.replace(mirror, '')
     .replace("      - run: (cd dist && sha256sum -- * > SHA256SUMS)", `${mirror}\n      - run: (cd dist && sha256sum -- * > SHA256SUMS)`);
   assert.match(binaryViolations(mirrorFirst).join('\n'), /written, then attested, before any asset is published/);
@@ -706,9 +798,9 @@ test('binaryViolations: a skipped or failure-tolerant signing step is flagged', 
 });
 
 test('binaryViolations: a publish step overriding the success() gate is flagged', () => {
-  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
   for (const cond of ['always()', '${{ failure() }}', '!cancelled()', '${{ !success() }}', '! success()', '>-\n          ${{ always() }}', 'success() || always()', '${{ success() || github.ref == \'refs/heads/main\' }}', 'success() == false', '${{ success() != true }}', 'success() && x || true', 'github.ref == \'x\' || success()', 'Always()', '${{ FAILURE() }}', '!Cancelled()', 'Success() || always()', 'SUCCESS() && ALWAYS()']) {
-    for (const bad of [GOOD.replace(pub, `${pub}\n        if: ${cond}`), GOOD.replace(pub, `      - if: ${cond}\n        run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x`)])
+    for (const bad of [GOOD.replace(pub, `${pub}\n        if: ${cond}`), GOOD.replace(pub, `      - if: ${cond}\n        run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x`)])
       // A leading `!` is a YAML tag, rejected before the condition is judged.
       assert.match(binaryViolations(bad).join('\n'), /may only use `success\(\)`|explicit YAML tag/, cond);
   }
@@ -724,7 +816,7 @@ test('keepsSuccessGate: judges the decoded condition (#2462)', () => {
 });
 
 test('YAML spellings decode before the gate is judged: escapes, quotes, block scalars (#2462)', () => {
-  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
   // Escaped keys and escaped condition text decode to `if: always()`.
   for (const line of ['"\\u0069f": always()', '"\\x69f": "always\\u0028\\u0029"', "'if': \"\\x61lways()\"", 'if: >-\n          github.ref_type == \'tag\'\n\n          || always()'])
     assert.match(binaryViolations(GOOD.replace(pub, `${pub}\n        ${line}`)).join('\n'), /may only use `success\(\)`/, line);
@@ -740,7 +832,7 @@ test('YAML spellings decode before the gate is judged: escapes, quotes, block sc
 });
 
 test('binaryViolations: anchors, aliases, merge keys and tags on a publishing job are rejected (#2462)', () => {
-  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
   // A merge key pulls `if: always()` in from an anchored map: the condition never appears on the job.
   const merged = `x-gate: &gate\n  if: always()\n${GOOD.replace('  publish:\n', '  publish:\n    <<: *gate\n')}`;
   const why = binaryViolations(merged).join('\n');
@@ -865,8 +957,10 @@ test('every binary publish is checksummed, attested, and free of long-lived cred
   const publishing = workflows().filter(({ text }) => publishesBinaryAssets(text)).map(({ file }) => file);
   assert.deepEqual(publishing.sort(), ['publish-c8ctl-binaries.yml', 'publish-processos-binaries.yml']);
   const offenders = workflows().flatMap(({ file, raw }) => binaryViolations(raw).map((w) => `${file}: ${w}`));
-  for (const { file, text } of RELEASE_SCRIPTS)
+  for (const { file, text } of RELEASE_SCRIPTS) {
     if (CLOBBER.test(text)) offenders.push(`${file}: overwrites release assets with --clobber`);
+    for (const w of staticCredentialViolations(text)) offenders.push(`${file}: ${w}`);
+  }
   assert.deepEqual(offenders, []);
 });
 
@@ -1179,7 +1273,7 @@ test('binaryViolations: a build job feeding the publisher must download with dig
 test('binaryViolations: every downloadable copy is verified before it is published or selected', () => {
   const pre = '      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml\n';
   const post = '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml dist/SHA256SUMS\n';
-  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x\n';
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x\n';
   const G = `${GOOD}\n`;
   const why = (t) => { assert.notEqual(t, G, 'mutation did not apply'); return binaryViolations(t).join('\n'); };
   assert.deepEqual(binaryViolations(G), []);
@@ -1200,7 +1294,7 @@ test('binaryViolations: every downloadable copy is verified before it is publish
 });
 
 test('binaryViolations: a marker bump overriding the success() gate is flagged', () => {
-  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
   const marker = `${mirror}\n      - run: jq . nanobpmn-binary.json`;
   assert.deepEqual(binaryViolations(GOOD.replace(mirror, marker)), []);
   for (const cond of ['always()', '${{ failure() }}', '${{ !cancelled() }}', 'success() || always()'])
@@ -1295,7 +1389,7 @@ test('binaryViolations: a publish job running past a failed, skipped or tolerate
     assert.match(binaryViolations(wf('', '    continue-on-error: true\n').replace('needs:', k)).join('\n'), /needed job build must not set/, k);
   // Step-level keys likewise.
   for (const k of ['if :', "'if':", '"if":'])
-    assert.match(binaryViolations(GOOD.replace('      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x', `$&\n        ${k} always()`)).join('\n'),
+    assert.match(binaryViolations(GOOD.replace('      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x', `$&\n        ${k} always()`)).join('\n'),
       /may only use `success\(\)`/, k);
   // A blank line inside a block-scalar `if:` must not truncate the condition.
   assert.match(binaryViolations(wf("    if: >-\n      github.ref_type == 'tag'\n\n      || always()\n")).join('\n'),
@@ -1328,4 +1422,68 @@ test('binaryViolations: a trailing continuation cannot swallow the next step (#2
   const steps = parseWorkflow(bad).doc.jobs.up.steps;
   assert.equal(steps.length, 2);
   assert.match(binaryViolations(bad).join('\n'), /publishing step may only use `success\(\)`/);
+});
+
+// Follow-up hardening from the #2399 review (#2460).
+test('binaryViolations: a verifier piped to a logger is flagged (#2460)', () => {
+  const pre = '      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml';
+  const post = '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml dist/SHA256SUMS';
+  for (const v of [pre, post]) {
+    const piped = GOOD.replace(v, `${v} | tee verify.log`);
+    assert.notEqual(piped, GOOD);
+    assert.match(binaryViolations(piped).join('\n'), /must not be piped/);
+    const block = GOOD.replace(v, `      - run: |\n          ${v.slice(13)} 2>&1 \\\n            | logger -t release`);
+    assert.match(binaryViolations(block).join('\n'), /must not be piped/);
+  }
+  // `||` is not a pipe; it is still flagged as failure-tolerant only by other rules.
+  assert.deepEqual(verifierPipeViolations('scripts/verify-release-dir.sh dist w.yml > log'), []);
+});
+
+test('binaryViolations: the S3 mirror source is bound to the verifier output dir (#2460)', () => {
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
+  const why = (t) => { assert.notEqual(t, GOOD, 'mutation did not apply'); return binaryViolations(t).join('\n'); };
+  // Some other directory than the verified one, not just `dist`.
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/unverified/x" s3://b/x')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3 sync build/ s3://b/p/')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3api put-object --bucket b --key k --body other/x')), /verified output dir/);
+  // A loop over the verified dir, and a file generated in the same step, are bound.
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror,
+    '      - run: |\n          for f in "$RUNNER_TEMP"/published/*; do aws s3 cp "$f" s3://b/latest/x; done')), []);
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror,
+    '      - run: |\n          for f in "$RUNNER_TEMP"/published/*; do aws s3 cp "$f" s3://b/latest/x; done\n          cat > version.json <<JSON\n          {}\n          JSON\n          aws s3 cp version.json s3://b/latest/version.json')), []);
+  // A loop over some other dir is not, nor one that adds another dir to the verified one.
+  assert.match(why(GOOD.replace(mirror,
+    '      - run: |\n          for f in "$RUNNER_TEMP"/published/* other/*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror,
+    '      - run: |\n          for f in other/*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
+});
+
+test('binaryViolations: versioned S3 objects are create-only; only latest/ is overwritten (#2460)', () => {
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
+  const why = (t) => binaryViolations(t).join('\n');
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/published/x" "s3://b/processos/${GITHUB_REF_NAME}/x"')), /create-only/);
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3api put-object --bucket b --key "processos/v1/x" --body "$RUNNER_TEMP/published/x"')), /create-only/);
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/processos/latest/x')), []);
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror,
+    '      - run: aws s3api put-object --if-none-match \'*\' --bucket b --key "processos/v1/x" --body "$RUNNER_TEMP/published/x"')), []);
+});
+
+test('staticCredentialViolations: every GitHub-token alias backed by a secret is flagged, ProcessOS shape (#2460)', () => {
+  const processos = (k) => GOOD.replace('      - run: scripts/verify-published-release.sh',
+    `      - env:\n          ${k}: \${{ secrets.SOME_PAT }}\n        run: scripts/verify-published-release.sh`);
+  for (const k of ['RELEASE_GH_TOKEN', 'ATTEST_GH_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN']) {
+    const t = processos(k);
+    assert.notEqual(t, GOOD);
+    assert.match(binaryViolations(t).join('\n'), /long-lived secret SOME_PAT/, k);
+  }
+  assert.deepEqual(staticCredentialViolations('RELEASE_GH_TOKEN: ${{ github.token }}'), []);
+  assert.deepEqual(staticCredentialViolations('ATTEST_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}'), []);
+});
+
+test('staticCredentialViolations: release scripts get the static AWS key check (#2460)', () => {
+  for (const s of ['export AWS_ACCESS_KEY_ID="$KEY"', 'AWS_SECRET_ACCESS_KEY=x aws s3 cp a s3://b/a', 'process.env.AWS_ACCESS_KEY_ID'])
+    assert.match(staticCredentialViolations(s).join('\n'), /static AWS access key/, s);
+  assert.deepEqual(staticCredentialViolations('aws s3 cp a s3://b/a'), []);
+  // Wired into the real scan: no release script uses one today.
+  assert.deepEqual(RELEASE_SCRIPTS.flatMap(({ file, text }) => staticCredentialViolations(text).map((w) => `${file}: ${w}`)), []);
 });
