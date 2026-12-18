@@ -2801,27 +2801,67 @@ async fn peer_http_get_as(
     path: &str,
     credential: Option<(&'static str, String)>,
 ) -> Result<(hyper::StatusCode, hyper::body::Bytes), String> {
-    use http_body_util::BodyExt;
-    use hyper_util::client::legacy::Client;
-    use hyper_util::rt::TokioExecutor;
-
     // `https://` peers (cluster TLS, #2302) are probed with the same trust and
     // client identity as the `/cluster` uplink; `http://` stays plain only when
     // cluster TLS is not configured, so the cluster secret never leaves in the clear.
     // In auto mode (#2575) an `http://` peer is probed over the cluster's mutual
     // TLS on the same port, as the `/cluster` uplink dials it.
     let transport = nano_server_net::cluster_tls::ClusterTls::effective();
-    let base = probe_base_url(
+    let first = match probe_base_url(
         base_url,
         transport.upgrades_plaintext_urls(),
         transport.is_enabled(),
-    )
-    .ok_or_else(|| {
-        format!(
+    ) {
+        Some(base) => {
+            peer_http_get_at(base, path, credential.clone(), transport.is_enabled()).await
+        }
+        None => Err(format!(
             "peer {}: cannot derive its internal cluster port",
             nano_server_runtime::secret_env::redact_value(base_url)
-        )
-    })?;
+        )),
+    };
+    match (
+        first,
+        plaintext_probe_fallback(base_url, transport.accepts_plaintext_peers()),
+    ) {
+        // Enabled but not enforced (#3045): a peer that has not enabled
+        // cluster TLS yet serves no TLS internal listener, so probe it on its
+        // URL as given, exactly as the `/cluster` uplink falls back to a
+        // plaintext link (`PeerLink::connect_requiring`).
+        (Err(e), Some(base)) => {
+            tracing::warn!(
+                peer = %nano_server_runtime::secret_env::redact_value(base_url),
+                "cluster TLS not enforced: TLS probe failed ({e}); falling back to a PLAINTEXT probe"
+            );
+            peer_http_get_at(base, path, credential, false).await
+        }
+        (first, _) => first,
+    }
+}
+
+/// The plaintext probe target an unenforced auto-mode node (#3045) falls back
+/// to after a failed TLS probe: the peer URL as given (the legacy probe
+/// endpoint of a node without cluster TLS). `None` when cluster TLS is
+/// enforced or off, so no fallback ever happens outside the rollout stage.
+fn plaintext_probe_fallback(base_url: &str, accepts_plaintext_peers: bool) -> Option<ProbeBase> {
+    accepts_plaintext_peers.then(|| ProbeBase {
+        url: base_url.to_string(),
+        auto_tls: false,
+    })
+}
+
+/// One probe of `{base.url}{path}`; `refuse_plaintext` refuses an `http://`
+/// target (cluster TLS configured and enforced).
+async fn peer_http_get_at(
+    base: ProbeBase,
+    path: &str,
+    credential: Option<(&'static str, String)>,
+    refuse_plaintext: bool,
+) -> Result<(hyper::StatusCode, hyper::body::Bytes), String> {
+    use http_body_util::BodyExt;
+    use hyper_util::client::legacy::Client;
+    use hyper_util::rt::TokioExecutor;
+
     let uri: hyper::Uri = format!("{}{}", base.url.trim_end_matches('/'), path)
         .parse()
         .map_err(|e| format!("bad peer url: {e}"))?;
@@ -2829,7 +2869,7 @@ async fn peer_http_get_as(
     let tls_config = if base.auto_tls {
         auto_probe_tls()?
     } else {
-        nano_server_net::cluster_tls::refuse_plaintext_peer(secure, transport.is_enabled())?;
+        nano_server_net::cluster_tls::refuse_plaintext_peer(secure, refuse_plaintext)?;
         peer_probe_tls()?
     };
     let connector = hyper_rustls::HttpsConnectorBuilder::new()
@@ -9096,6 +9136,24 @@ mod peer_probe_credential_tests {
     /// the secret the probe carries never leaves in the clear nor reaches the
     /// public port; an `https://` peer in auto mode presents the same
     /// secret-derived listener, so it gets the auto client identity too.
+    #[test]
+    fn unenforced_auto_mode_falls_back_to_the_plaintext_probe() {
+        // #3045: an `off` peer serves no TLS internal listener, so an
+        // unenforced auto-mode node probes it on its URL as given.
+        assert_eq!(
+            super::plaintext_probe_fallback("http://h:8080", true),
+            Some(super::ProbeBase {
+                url: "http://h:8080".to_string(),
+                auto_tls: false,
+            })
+        );
+        // Enforced (or off/explicit TLS): never fall back to plaintext.
+        assert_eq!(
+            super::plaintext_probe_fallback("http://h:8080", false),
+            None
+        );
+    }
+
     #[test]
     fn cluster_tls_probes_the_internal_listener() {
         for (url, auto, tls, want_url, want_auto) in [
