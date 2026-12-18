@@ -2446,6 +2446,16 @@ test("missingPathDeps reads package and path from the same entry in every form (
         'path = "../generated-console"',
         "[dependencies.tab]",
         'path = "../g-table"',
+        // An array-table header ends the dependency table: its target
+        // `path` must not overwrite the dependency's.
+        "[[bin]]",
+        'name = "gw"',
+        'path = "src/main.rs"',
+        "[dependencies.last]",
+        'path = "../g-last"',
+        "[[test]]",
+        'name = "it"',
+        'path = "tests/it.rs"',
         "",
       ].join("\n"),
     ],
@@ -2456,5 +2466,6 @@ test("missingPathDeps reads package and path from the same entry in every form (
     "g-plain": "plain",
     "generated-console": "nanobpm-console-api",
     "g-table": "tab",
+    "g-last": "last",
   });
 });

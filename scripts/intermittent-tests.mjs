@@ -1602,7 +1602,8 @@ export function missingPathDeps(tree) {
     let header = "";
     let tableKey = null;
     for (const line of text.split("\n")) {
-      const h = line.match(/^\s*\[\s*([^\]]*?)\s*\]\s*(?:#.*)?$/);
+      // Array tables (`[[bin]]`) are headers too: they end the previous table.
+      const h = line.match(/^\s*\[\[?\s*([^\]]*?)\s*\]\]?\s*(?:#.*)?$/);
       if (h) {
         header = h[1];
         tableKey = header.match(/dependencies\.["']?([\w-]+)["']?$/)?.[1] ?? null;
