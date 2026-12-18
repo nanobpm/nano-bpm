@@ -8984,3 +8984,65 @@ fn adhoc_path_seed_dropped_at_inner_instance_teardown() {
         "the inner instance's teardown drops its seed"
     );
 }
+
+/// #2980: a non-interrupting boundary parked (STEP_BUDGET_EXCEEDED) while its
+/// unmapped host completes with an updated seeded value. The host's scope is
+/// torn down at completion, so the update must reach the `#innerInstance`
+/// seed first, or resuming the boundary seeds its handler with the stale
+/// original (`toolCallResult = ""` instead of `24`).
+/// Covers a leaf host and a host chaining into a follow-up.
+fn parked_boundary_handler_sees_updated_seed(chained: bool) {
+    let chain = if chained {
+        r#"<bpmn:serviceTask id="Next"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolN" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:sequenceFlow id="nf" sourceRef="Head" targetRef="Next" />"#
+    } else {
+        ""
+    };
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    let def = ai_agent_process_with(&format!(
+        r#"{chain}<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:boundaryEvent id="nb" attachedToRef="Head" cancelActivity="false">
+             <bpmn:signalEventDefinition signalRef="Sig" />
+           </bpmn:boundaryEvent>
+           <bpmn:serviceTask id="JobB"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolB" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:sequenceFlow id="bf" sourceRef="nb" targetRef="JobB" />"#
+    ));
+    start_ai_agent_turn(&mut engine, def, "Head");
+    engine.set_activation_budget_for_test(0);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "the boundary activation parks");
+    let incident_key = incidents[0].key;
+    engine.set_activation_budget_for_test(crate::engine::step_budget::MAX_ACTIVATIONS_PER_COMMAND);
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    let b = job_b_variables(&mut engine);
+    assert_eq!(
+        b.get("toolCallResult"),
+        Some(&Value::Int(24)),
+        "the resumed handler sees the host's update, not the stale seed"
+    );
+    assert_eq!(b.get("toolCall"), Some(&tool_call("call-1", 3, 5)));
+}
+
+#[test]
+fn adhoc_parked_boundary_handler_sees_the_leaf_hosts_updated_seed() {
+    parked_boundary_handler_sees_updated_seed(false);
+}
+
+#[test]
+fn adhoc_parked_boundary_handler_sees_the_chained_hosts_updated_seed() {
+    parked_boundary_handler_sees_updated_seed(true);
+}

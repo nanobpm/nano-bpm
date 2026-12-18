@@ -505,6 +505,48 @@ impl Engine {
         )
     }
 
+    /// Persists a completing host tool's updates to its seeded path values
+    /// onto the `#innerInstance` seed BEFORE the host's scope is torn down,
+    /// when a parked non-interrupting boundary of the host still runs in that
+    /// inner instance (#2980). The values are exactly what a hand-off would
+    /// carry ([`Self::adhoc_handoff_path_locals`]), so the resumed boundary
+    /// seeds its handler with them instead of the stale original. Routed as a
+    /// `ScopedVariablesUpdated` on the inner key, which state application
+    /// folds into `path_seeds` (#2911). `None` when nothing changed.
+    fn adhoc_persist_host_seed(
+        &self,
+        instance_key: Key,
+        container_key: Key,
+        inner_key: Key,
+        tool: (&str, &str, Key),
+        outputs: Option<&BTreeMap<String, Value>>,
+    ) -> Option<Event> {
+        let seed = self
+            .state
+            .instances
+            .get(&instance_key)?
+            .adhoc_instances
+            .get(&container_key)?
+            .path_seeds
+            .get(&inner_key)?;
+        let carried = self.adhoc_handoff_path_locals(
+            instance_key,
+            container_key,
+            inner_key,
+            Some(tool),
+            outputs,
+        );
+        let variables: BTreeMap<String, Value> = carried
+            .into_iter()
+            .filter(|(k, v)| seed.get(k) != Some(v))
+            .collect();
+        (!variables.is_empty()).then_some(Event::ScopedVariablesUpdated {
+            instance_key,
+            scope_key: inner_key,
+            variables,
+        })
+    }
+
     /// Splits off the completion writes of a tool WITHOUT output mappings that
     /// its `#innerInstance` seed captures (#2906, operator review of #2911):
     /// Zeebe merges them with `mergeDocumentWithPropagationOfUnmodifiedVariable`
@@ -2417,7 +2459,19 @@ impl Engine {
         // inner instance, a non-member); the boundary's completion releases
         // both once it drains.
         let path_pending = self.adhoc_inner_path_pending(instance_key, inner_key, child_eik);
-        if !path_pending {
+        if path_pending {
+            let has_outputs = !self
+                .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
+                .outputs
+                .is_empty();
+            events.extend(self.adhoc_persist_host_seed(
+                instance_key,
+                container_key,
+                inner_key,
+                (&container_element_id, &tool_element_id, child_eik),
+                has_outputs.then_some(&output_updates),
+            ));
+        } else {
             events.extend(self.adhoc_inner_instance_teardown(instance_key, inner_key));
         }
         events.push(Event::AdHocToolCompleted {
@@ -2754,6 +2808,18 @@ impl Engine {
             Some((&container_element_id, &tool_element_id, child_eik)),
             has_outputs.then_some(&output_updates),
         );
+        // A parked non-interrupting boundary still runs in this inner
+        // instance: it resumes with the host's updated seed, not the original
+        // (#2980).
+        if path_pending {
+            events.extend(self.adhoc_persist_host_seed(
+                instance_key,
+                container_key,
+                inner_key,
+                (&container_element_id, &tool_element_id, child_eik),
+                has_outputs.then_some(&output_updates),
+            ));
+        }
         // Take each outgoing inner flow and activate its target as a fresh tool
         // child of the container, continuing the execution path.
         let mut followups = Vec::new();
