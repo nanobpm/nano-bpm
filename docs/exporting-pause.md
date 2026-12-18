@@ -1,0 +1,32 @@
+# Pausing exporting (`/v2/exporting/pause`)
+
+Nano serves the Camunda exporting control API (#3276):
+
+- `POST /v2/exporting/pause` hard-pauses exporting on every partition.
+- `POST /v2/exporting/resume` resumes it.
+- `GET /v2/exporting` reports the aggregated phase (`MIXED` unless every
+  replica agrees).
+
+Soft pause (`?soft=true`) is refused with `503` until #3430 lands.
+
+While exporting is paused, the journal is not compacted past the position the
+exporter had acknowledged when the pause took effect.
+
+## Held batches grow with the pause's duration
+
+A hard pause is an explicit operator action, and it has a memory cost. While
+paused, each partition's exporter holds every newly committed export batch **in
+memory**, in order, and releases them on resume. Work keeps committing during a
+pause (for example, repeating timers on running instances fire), so the held
+batches grow for as long as the pause lasts, with no upper bound. Keep hard
+pauses short (for example, the length of a backup) and always resume.
+
+To watch it:
+
+- The gauge `nanobpm_exporting_paused_held_bytes` reports the encoded bytes
+  currently held across all partitions on the node. It returns to `0` on resume.
+- The exporter logs a warning when a partition's held bytes first reach 16 MiB
+  and again each time they double.
+
+Keeping the paused suffix in the journal, and re-reading it on resume instead
+of holding it in memory, is tracked in #3624.
