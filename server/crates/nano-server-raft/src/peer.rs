@@ -1027,11 +1027,25 @@ impl PeerLink {
         rpc: String,
         zip: bool,
     ) -> Result<PeerResult, PeerError> {
+        self.raft_rpc_within(partition, rpc, zip, None).await
+    }
+
+    /// [`raft_rpc`](Self::raft_rpc) with an explicit deadline replacing the
+    /// default [`request_timeout`] (`None` keeps it). Snapshot chunks pass
+    /// their size-scaled deadline so a long final install is not cut off at
+    /// the fixed 30s budget; other Raft RPCs keep the default.
+    pub async fn raft_rpc_within(
+        &self,
+        partition: u64,
+        rpc: String,
+        zip: bool,
+        timeout: Option<Duration>,
+    ) -> Result<PeerResult, PeerError> {
         self.request_on(
             &self.out_raft,
             &self.pending_raft,
             &self.raft_connected,
-            request_timeout(),
+            timeout.unwrap_or_else(request_timeout),
             |corr| ClientFrame::Raft {
                 corr,
                 partition,

@@ -1764,6 +1764,18 @@ pub struct SnapshotFile {
     in_flight: Option<InFlightSnapshot>,
 }
 
+#[cfg(test)]
+impl SnapshotFile {
+    /// A send-side snapshot handle over `path` (raft_net transfer tests).
+    pub(crate) async fn open_for_test(path: PathBuf) -> std::io::Result<Self> {
+        Ok(Self {
+            file: tokio::fs::File::open(&path).await?,
+            path,
+            in_flight: None,
+        })
+    }
+}
+
 impl tokio::io::AsyncRead for SnapshotFile {
     fn poll_read(
         self: Pin<&mut Self>,
@@ -4515,8 +4527,8 @@ fn raft_config(partition_id: u64) -> Config {
         // Further clamped to the decoded-RPC cap (#2302 review).
         max_payload_entries: replication_bounds().payload_entries,
         // PER-CHUNK budget for an InstallSnapshot segment RPC. openraft's default
-        // is a mere 200 ms, and because `send_snapshot_timeout` is 0 that same
-        // value also bounds the FINAL segment — whose RPC only returns after the
+        // is a mere 200 ms, and openraft 0.10 has no `send_snapshot_timeout`, so
+        // that same value also bounds the FINAL segment — whose RPC only returns after the
         // receiver deserializes and applies the ENTIRE snapshot body
         // (PartitionStateMachine install_snapshot does a full serde_json read of
         // the resident engine state: every active process instance). For a large
@@ -4528,8 +4540,8 @@ fn raft_config(partition_id: u64) -> Config {
         // returning owner can never catch up via snapshot install under load.
         //
         // We DON'T fix this with a bigger fixed guess (that rots as state grows).
-        // The vendored snapshot transport derives the FINAL segment's deadline
-        // from the snapshot SIZE: it budgets `ceil(snapshot_bytes / chunk_size)`
+        // The app-side `full_snapshot` (raft_net.rs, #3400) derives the FINAL
+        // segment's deadline from the snapshot SIZE: it budgets `ceil(snapshot_bytes / chunk_size)`
         // of THIS value, so the whole-install deadline auto-scales linearly with
         // the snapshot. This knob is therefore the per-chunk unit (transfer +
         // apply of one `snapshot_max_chunk_size` chunk); pick it generously (the
