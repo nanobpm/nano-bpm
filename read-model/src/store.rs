@@ -29234,9 +29234,11 @@ mod read_surface_tests {
     /// pre-field record, `0`) falls back to the projecting batch's clock, for
     /// COMPLETED and CANCELED alike, and the snapshot reseed of a pre-field
     /// terminal task (`terminal_at: None`) does the same. The fallback values
-    /// are exactly their batch's observation time (clock pinned), and terminal tasks
-    /// projected in later batches carry strictly later dates, so ordering by
-    /// `completionDate` follows the order the tasks finished in.
+    /// are exactly their batch's observation time (clock pinned). This fixture
+    /// pins strictly increasing batch times, so here the dates follow projection
+    /// order. That is not a general guarantee: batches can share a millisecond
+    /// or see a backward clock step, the creation floor can lift an earlier
+    /// batch's date, and projection order is not when the task really finished.
     // The clock override exists only on native targets (wasm reads `Date.now()`).
     #[cfg(not(target_arch = "wasm32"))]
     #[test]
@@ -29280,17 +29282,14 @@ mod read_surface_tests {
         assert_eq!(done_at, 7_000, "COMPLETED fallback is its batch time");
         assert_eq!(cancel_at, 8_000, "CANCELED fallback is its batch time");
 
-        // Chronological order of the scan sorted by completion date.
+        // The scan carries the same distinct dates as the point lookups.
         let mut terminal: Vec<_> = store
             .user_tasks()
             .into_iter()
             .filter_map(|t| t.completion_date_ms.map(|d| (d, t.key)))
             .collect();
         terminal.sort();
-        assert_eq!(
-            terminal.iter().map(|&(_, k)| k).collect::<Vec<_>>(),
-            vec![100, 101]
-        );
+        assert_eq!(terminal, vec![(done_at, 100), (cancel_at, 101)]);
 
         // A live terminal transition whose batch clock is BEHIND creation
         // (clock skew) is floored at the creation instant, never earlier.
