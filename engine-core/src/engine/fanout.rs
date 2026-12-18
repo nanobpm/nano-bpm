@@ -26,6 +26,26 @@ use crate::state::{self, Key, ProcessInstanceState};
 /// below, so the two cannot drift apart.
 pub const ENTRY_OUTPUT_AMPLIFICATION: u64 = 8;
 
+/// What one chunk of a chunked cancel has left (#2578, #3589): the record
+/// cap, and — when byte-bounded — the byte budget, the bytes it has
+/// measurably emitted and how many records it has emitted.
+struct CancelChunkBudget {
+    records: usize,
+    bytes: Option<u64>,
+    spent: u64,
+    emitted: usize,
+}
+
+impl CancelChunkBudget {
+    /// Charges the records just emitted (side effects included).
+    fn charge(&mut self, emitted: &[Event]) {
+        if self.bytes.is_some() {
+            self.spent = self.spent.saturating_add(journal_bytes(emitted));
+        }
+        self.emitted = self.emitted.saturating_add(emitted.len());
+    }
+}
+
 /// The journal bytes one fan-out chunk may emit (#2584): the share of the
 /// atomic journal frame the Raft admission bound
 /// ([`ENTRY_OUTPUT_AMPLIFICATION`]) leaves each command of an entry, so a
@@ -488,7 +508,12 @@ impl Engine {
                 );
                 if plan != fanout_budget::RecipientTeardown::Deliver {
                     if plan == fanout_budget::RecipientTeardown::ChunkTeardown {
-                        self.start_call_teardown_continuations(log, &roots);
+                        self.start_call_teardown_continuations(
+                            log,
+                            &roots,
+                            pending.spent,
+                            pending.delivered,
+                        );
                     }
                     let next = Some(
                         pending
@@ -600,16 +625,18 @@ impl Engine {
     }
 
     /// The journal bytes tearing down `roots` and their live call-activity
-    /// descendants would emit (#3049), measured record by record and counted
-    /// only up to `limit`: the scan stops at the first record past it.
-    fn call_teardown_bytes_capped(&self, roots: &[Key], limit: u64) -> u64 {
+    /// descendants would emit (#3049), measured record by record — each as
+    /// [`Self::emission_bytes`]: normalised and with its emission side
+    /// effects (#3589) — and counted only up to `limit`: the scan stops at
+    /// the first record past it.
+    pub(super) fn call_teardown_bytes_capped(&self, roots: &[Key], limit: u64) -> u64 {
         let mut total = 0u64;
         for root in roots {
             let mut tree = self.cancel_descendants(*root);
             tree.push(*root);
             for instance_key in tree {
                 for event in self.descendant_teardown_iter(instance_key) {
-                    total = total.saturating_add(journal_bytes(std::slice::from_ref(&event)));
+                    total = total.saturating_add(self.emission_bytes(&event));
                     if total > limit {
                         return total;
                     }
@@ -619,12 +646,30 @@ impl Engine {
         total
     }
 
-    /// Starts a chunked cancel (#2578) of each of `roots` not already under
-    /// one (#3049): the child is `TERMINATING` — halted, as under a chunked
-    /// `CancelInstance` — and the tick drives its teardown, its own
-    /// descendants included, one bounded chunk per command. The interrupting
-    /// recipient is delivered once what is left of the teardown fits a chunk.
-    fn start_call_teardown_continuations(&mut self, log: &mut Vec<Event>, roots: &[Key]) {
+    /// Starts a FORCED chunked cancel (#2578, #3589) of each of `roots` not
+    /// already under one (#3049): the child is `TERMINATING` — halted, as
+    /// under a chunked `CancelInstance` — and the tick drives its forced
+    /// teardown (no `canceling` listeners: a descendant torn down with its
+    /// parent's scope is discarded outright, as when the teardown fits), its
+    /// own descendants included, one bounded chunk per command. The
+    /// interrupting recipient is delivered once what is left of the
+    /// teardown fits a chunk.
+    ///
+    /// Registration itself is bounded (#3589): each root's records are
+    /// charged against the fan-out cap and what the chunk has left of the
+    /// byte budget (`spent` so far, `delivered` recipients before it), so a
+    /// recipient with many live calls registers them across commands. The
+    /// progress is durable: a registered root carries its own continuation,
+    /// so the retried recipient skips it and registers the next ones.
+    fn start_call_teardown_continuations(
+        &mut self,
+        log: &mut Vec<Event>,
+        roots: &[Key],
+        spent: u64,
+        delivered: usize,
+    ) {
+        let mut spent = spent;
+        let mut registered = 0usize;
         for root in roots {
             let startable = self.state.instances.get(root).is_some_and(|i| {
                 matches!(
@@ -632,16 +677,141 @@ impl Engine {
                     ProcessInstanceState::Active | ProcessInstanceState::Suspended
                 )
             });
-            if startable && !self.cancel_is_pending(*root) {
-                self.emit(
-                    log,
-                    Event::ProcessInstanceTerminating {
-                        instance_key: *root,
-                    },
-                );
-                self.record_cancel_continuation(log, *root);
+            if !startable || self.cancel_is_pending(*root) {
+                continue;
             }
+            let cost = self.emission_bytes(&Event::ProcessInstanceTerminating {
+                instance_key: *root,
+            }) + self.emission_bytes(&self.cancel_continuation_record(*root, true));
+            if !fanout_budget::admit_registration(
+                spent,
+                cost,
+                self.fanout_byte_budget,
+                registered,
+                delivered,
+                self.fanout_cap,
+            ) {
+                return;
+            }
+            let from = log.len();
+            self.emit(
+                log,
+                Event::ProcessInstanceTerminating {
+                    instance_key: *root,
+                },
+            );
+            self.record_forced_cancel_continuation(log, *root);
+            spent = spent.saturating_add(journal_bytes(log.get(from..).unwrap_or_default()));
+            registered = registered.saturating_add(1);
         }
+    }
+
+    /// The journal bytes [`Self::emit`] would write for `event` (#3589): the
+    /// record after the shared normalisation ([`Self::normalize_emission`]:
+    /// terminal deadlines, audit references, a delivery key sized at its
+    /// widest) plus the records its emission side effects add
+    /// ([`Self::emission_side_effects`]). Sizing a teardown with this, not
+    /// with the raw collector records, keeps a planner from choosing to
+    /// deliver a recipient whose actual output exceeds the budget.
+    pub(super) fn emission_bytes(&self, event: &Event) -> u64 {
+        let delivery_key = if Self::needs_delivery_key(event) {
+            Key::MAX
+        } else {
+            0
+        };
+        let record = self.normalize_emission(event.clone(), delivery_key);
+        let mut total = journal_bytes(std::slice::from_ref(&record));
+        for effect in self.emission_side_effects(&record) {
+            total = total.saturating_add(journal_bytes(std::slice::from_ref(&effect)));
+        }
+        total
+    }
+
+    /// The records [`Self::emit`]'s side effects add for `event`, in their
+    /// widest form (sizing only): a settled job's pending agent-history
+    /// entries (one `AgentHistoryDiscarded`/`Committed` each), an ended
+    /// instance's active agents (their pending history discarded, then
+    /// `AgentInstanceCompleted`) and its message-start lock release.
+    fn emission_side_effects(&self, event: &Event) -> Vec<Event> {
+        let mut effects = Vec::new();
+        match event {
+            Event::JobCompleted {
+                job_key,
+                instance_key,
+                ..
+            }
+            | Event::JobCanceled {
+                job_key,
+                instance_key,
+                ..
+            }
+            | Event::JobErrorThrown {
+                job_key,
+                instance_key,
+                ..
+            } => {
+                let Some(instance) = self.state.instances.get(instance_key) else {
+                    return effects;
+                };
+                for records in instance.agent_history.values() {
+                    for record in records {
+                        if record.job_key == *job_key
+                            && record.commit_status
+                                == crate::agent::AgentHistoryCommitStatus::Pending
+                        {
+                            effects.push(Event::AgentHistoryDiscarded {
+                                instance_key: *instance_key,
+                                agent_instance_key: record.agent_instance_key,
+                                agent_history_keys: vec![record.agent_history_key],
+                            });
+                        }
+                    }
+                }
+            }
+            Event::ProcessInstanceCompleted { instance_key }
+            | Event::ProcessInstanceTerminated { instance_key } => {
+                if let Some(instance) = self.state.instances.get(instance_key) {
+                    for agent in instance.agent_instances.values() {
+                        if !agent.status.is_active() {
+                            continue;
+                        }
+                        let pending: Vec<Key> = instance
+                            .agent_history
+                            .get(&agent.agent_instance_key)
+                            .into_iter()
+                            .flatten()
+                            .filter(|r| {
+                                r.commit_status == crate::agent::AgentHistoryCommitStatus::Pending
+                            })
+                            .map(|r| r.agent_history_key)
+                            .collect();
+                        if !pending.is_empty() {
+                            effects.push(Event::AgentHistoryDiscarded {
+                                instance_key: *instance_key,
+                                agent_instance_key: agent.agent_instance_key,
+                                agent_history_keys: pending,
+                            });
+                        }
+                        effects.push(Event::AgentInstanceCompleted {
+                            instance_key: *instance_key,
+                            agent_instance: agent.clone(),
+                        });
+                    }
+                }
+                if let Some(holder) = self.state.message_start_lock_holders.get(instance_key) {
+                    effects.push(Event::MessageStartLockReleaseDispatched {
+                        lock_partition: holder.lock_partition,
+                        process_id: holder.process_id.clone(),
+                        correlation_key: holder.correlation_key.clone(),
+                        message_key: holder.message_key,
+                        instance_key: *instance_key,
+                        delivery_key: Key::MAX,
+                    });
+                }
+            }
+            _ => {}
+        }
+        effects
     }
 
     /// Clears a pending continuation at `key`, if one is recorded.
@@ -735,34 +905,78 @@ impl Engine {
     /// started by an earlier chunk keep running). Records the continuation
     /// while work remains; otherwise finishes the termination, or leaves it
     /// to the last running listener chain to drain (#2661).
+    ///
+    /// Byte-bounded too (#3589) once teardown continuations are enabled and
+    /// the engine runs a byte budget: each record is admitted only while the
+    /// chunk's measured output plus that record's
+    /// [`Self::emission_bytes`] fits the budget (the first record of a chunk
+    /// always goes, so the chain progresses), and a listener chain starts
+    /// only while the measured output is below it. A FORCED continuation
+    /// (a call-activity descendant torn down with its parent's scope,
+    /// #3049) discards its tree outright — no `canceling` listener starts,
+    /// exactly as the unsplit teardown would — so it never waits on workers.
     fn cancel_instance_chunk(&mut self, log: &mut Vec<Event>, instance_key: Key) {
-        let mut budget = fanout_budget::truncate(usize::MAX, self.fanout_cap);
+        let forced = matches!(
+            self.state.pending_fanouts.get(&instance_key),
+            Some(state::FanoutContinuation::CancelInstance { forced: true, .. })
+        );
+        let mut budget = CancelChunkBudget {
+            records: fanout_budget::truncate(usize::MAX, self.fanout_cap),
+            bytes: (self.fanout_teardown_continuations
+                && self.fanout_byte_budget != LEGACY_FANOUT_BYTE_BUDGET)
+                .then_some(self.fanout_byte_budget),
+            spent: 0,
+            emitted: 0,
+        };
         for child in self.cancel_descendants(instance_key) {
             let records =
-                self.descendant_teardown_events(child, fanout_budget::probe_limit(budget));
+                self.descendant_teardown_events(child, fanout_budget::probe_limit(budget.records));
             if !self.spend_cancel_budget(log, &mut budget, records) {
-                return self.record_cancel_continuation(log, instance_key);
+                return self.record_cancel_continuation_as(log, instance_key, forced);
             }
+        }
+        if forced {
+            // The root's own discard, its terminal record held back so the
+            // continuation clears first (as on the listener path below).
+            let records: Vec<Event> = self
+                .descendant_teardown_events(
+                    instance_key,
+                    fanout_budget::probe_limit(budget.records),
+                )
+                .into_iter()
+                .filter(|e| !matches!(e, Event::ProcessInstanceTerminated { .. }))
+                .collect();
+            if !self.spend_cancel_budget(log, &mut budget, records) {
+                return self.record_cancel_continuation_as(log, instance_key, true);
+            }
+            self.clear_fanout(log, instance_key);
+            self.emit(log, Event::ProcessInstanceTerminated { instance_key });
+            return;
         }
         let mut phase = 0;
         while phase < CANCEL_PHASES {
             let events = self.chunked_cancel_phase_events(
                 instance_key,
                 phase,
-                fanout_budget::probe_limit(budget),
+                fanout_budget::probe_limit(budget.records),
             );
             if !self.spend_cancel_budget(log, &mut budget, events) {
                 return self.record_cancel_continuation(log, instance_key);
             }
             phase += 1;
         }
-        let starts = self.cancel_listener_starts(instance_key, fanout_budget::probe_limit(budget));
+        let starts =
+            self.cancel_listener_starts(instance_key, fanout_budget::probe_limit(budget.records));
         for (key, eik, element_id, first) in starts {
-            if budget == 0 {
+            if budget.records == 0
+                || !fanout_budget::admit_listener_start(budget.spent, budget.bytes, budget.emitted)
+            {
                 return self.record_cancel_continuation(log, instance_key);
             }
+            let from = log.len();
             self.start_canceling_chains(log, instance_key, vec![(key, eik, element_id, first)]);
-            budget = budget.saturating_sub(1);
+            budget.charge(log.get(from..).unwrap_or_default());
+            budget.records = budget.records.saturating_sub(1);
         }
         self.clear_fanout(log, instance_key);
         // Every chain is started: terminate now, or let the last running
@@ -772,37 +986,68 @@ impl Engine {
         }
     }
 
-    /// Emits as many of `events` as `budget` allows and charges them.
-    /// Returns whether all of them fit.
+    /// Emits as many of `events` as `budget` allows (its record cap and, when
+    /// byte-bounded, its bytes — each record's [`Self::emission_bytes`]
+    /// admitted before it runs, its measured output charged after) and
+    /// charges them. Returns whether all of them fit.
     fn spend_cancel_budget(
         &mut self,
         log: &mut Vec<Event>,
-        budget: &mut usize,
+        budget: &mut CancelChunkBudget,
         events: Vec<Event>,
     ) -> bool {
         let len = events.len();
-        let take = fanout_budget::truncate(len, *budget);
-        // `truncate` treats a zero budget as one; a spent budget takes none.
-        let take = if *budget == 0 { 0 } else { take };
-        for event in events.into_iter().take(take) {
+        let mut taken = 0usize;
+        for event in events {
+            if budget.records == 0 {
+                break;
+            }
+            if let Some(limit) = budget.bytes {
+                let cost = self.emission_bytes(&event);
+                if !fanout_budget::admit_record(budget.spent, cost, limit, budget.emitted) {
+                    break;
+                }
+            }
+            let from = log.len();
             self.emit(log, event);
+            budget.charge(log.get(from..).unwrap_or_default());
+            budget.records = budget.records.saturating_sub(1);
+            taken += 1;
         }
-        *budget = budget.saturating_sub(take);
-        take == len
+        taken == len
     }
 
     fn record_cancel_continuation(&mut self, log: &mut Vec<Event>, instance_key: Key) {
-        self.emit(
-            log,
-            Event::FanoutContinuationRecorded {
-                partition: self.partition_id,
-                key: instance_key,
-                continuation: state::FanoutContinuation::CancelInstance {
-                    instance_key,
-                    operation_reference: self.operation_reference,
-                },
+        self.record_cancel_continuation_as(log, instance_key, false);
+    }
+
+    /// Records a FORCED chunked-cancel continuation (#3589): see
+    /// [`Self::cancel_instance_chunk`].
+    fn record_forced_cancel_continuation(&mut self, log: &mut Vec<Event>, instance_key: Key) {
+        self.record_cancel_continuation_as(log, instance_key, true);
+    }
+
+    fn record_cancel_continuation_as(
+        &mut self,
+        log: &mut Vec<Event>,
+        instance_key: Key,
+        forced: bool,
+    ) {
+        let record = self.cancel_continuation_record(instance_key, forced);
+        self.emit(log, record);
+    }
+
+    /// The `FanoutContinuationRecorded` of a chunked cancel of `instance_key`.
+    fn cancel_continuation_record(&self, instance_key: Key, forced: bool) -> Event {
+        Event::FanoutContinuationRecorded {
+            partition: self.partition_id,
+            key: instance_key,
+            continuation: state::FanoutContinuation::CancelInstance {
+                instance_key,
+                operation_reference: self.operation_reference,
+                forced,
             },
-        );
+        }
     }
 
     /// Whether a user task of `instance_key` is running a `canceling`
@@ -1080,7 +1325,7 @@ impl Engine {
     /// `ProcessInstanceTerminated`, in the same order (each source is a
     /// key-ordered map; jobs through `jobs_by_instance`). Pinned to the
     /// eager path by `descendant_teardown_iter_matches_discard_events`.
-    fn descendant_teardown_iter(&self, child: Key) -> impl Iterator<Item = Event> + '_ {
+    pub(super) fn descendant_teardown_iter(&self, child: Key) -> impl Iterator<Item = Event> + '_ {
         use super::boundary::{
             conditional_cancel_event, conditional_sub_open, job_cancel_event, job_in_play,
             message_sub_open, signal_cancel_event, signal_sub_open, timer_cancel_event, timer_live,

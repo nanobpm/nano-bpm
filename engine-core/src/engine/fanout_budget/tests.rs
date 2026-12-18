@@ -1,4 +1,7 @@
-use super::{admit_recipient, plan_chunk, share_tick_budget, truncate, Chunk, TICK_SOURCES};
+use super::{
+    admit_listener_start, admit_recipient, admit_record, admit_registration, plan_chunk,
+    share_tick_budget, truncate, Chunk, TICK_SOURCES,
+};
 
 /// Reference: the chunk spelled out with iterator adaptors, over the same
 /// inputs, so the indexed kernel is pinned to the obvious definition.
@@ -228,4 +231,24 @@ fn plan_recipient_teardown_fits_defers_or_chunks() {
     assert_eq!(plan_recipient_teardown(11, 0, 10, 0), R::ChunkTeardown);
     assert_eq!(plan_recipient_teardown(5, 6, 10, 1), R::Defer);
     assert_eq!(plan_recipient_teardown(4, 6, 10, 1), R::Deliver);
+}
+
+/// #3589: teardown registration, record and listener-start admission.
+#[test]
+fn teardown_admission_kernels() {
+    // The first registration of an empty chunk always goes.
+    assert!(admit_registration(u64::MAX, u64::MAX, 0, 0, 0, 0));
+    // Later ones must fit the budget and the cap.
+    assert!(admit_registration(10, 5, 15, 1, 0, 4));
+    assert!(!admit_registration(10, 6, 15, 1, 0, 4));
+    assert!(!admit_registration(0, 1, 15, 4, 0, 4));
+    // A chunk that already delivered must fit.
+    assert!(!admit_registration(10, 6, 15, 0, 1, 4));
+    assert!(admit_record(u64::MAX, u64::MAX, 0, 0));
+    assert!(admit_record(10, 5, 15, 3));
+    assert!(!admit_record(10, 6, 15, 3));
+    assert!(admit_listener_start(u64::MAX, None, 3));
+    assert!(admit_listener_start(14, Some(15), 3));
+    assert!(!admit_listener_start(15, Some(15), 3));
+    assert!(admit_listener_start(15, Some(15), 0));
 }

@@ -7515,7 +7515,34 @@ impl Engine {
         // (soft) activation is unreplicated by design (ADR 0002), so an
         // UNSTAMPED soft job records NO deadline — never read the replica-local
         // soft lock here, or replicas diverge.
-        let event = match event {
+        let delivery_key = if Self::needs_delivery_key(&event) {
+            self.mint_key()
+        } else {
+            0
+        };
+        let event = self.normalize_emission(event, delivery_key);
+        self.emit_normalized(log, event);
+    }
+
+    /// Whether [`Self::emit`] mints a delivery key for `event` (#1497): a
+    /// routable `MessageSubscriptionClosing` not yet carrying one.
+    pub(super) fn needs_delivery_key(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::MessageSubscriptionClosing {
+                delivery_key: 0,
+                ..
+            }
+        )
+    }
+
+    /// The record [`Self::emit`] journals for `event` — terminal deadlines,
+    /// audit references and the delivery key (`delivery_key`, minted by the
+    /// caller when [`Self::needs_delivery_key`]) applied. The single
+    /// normalisation shared by `emit` and the byte-sizing of a teardown
+    /// before it runs (#3589), so the two cannot drift.
+    pub(super) fn normalize_emission(&self, event: Event, delivery_key: Key) -> Event {
+        match event {
             Event::JobCompleted {
                 job_key,
                 instance_key,
@@ -7603,10 +7630,16 @@ impl Engine {
                 element_id,
                 message_name,
                 correlation_key,
-                delivery_key: self.mint_key(),
+                delivery_key,
             },
             other => other,
-        };
+        }
+    }
+
+    /// [`Self::emit`] for an already-normalised record: applies it and runs
+    /// its side effects (agent-history settlement, agent cleanup, lock
+    /// release).
+    fn emit_normalized(&mut self, log: &mut Vec<Event>, event: Event) {
         let resolution = match &event {
             Event::JobCompleted {
                 job_key,

@@ -1099,3 +1099,266 @@ fn a_fitting_recipient_teardown_is_unchanged_by_the_split() {
     let (_, on, _) = drive_teardown(&def, 3, budget, 10_000, true);
     assert_eq!(on, off);
 }
+
+/// The bytes of `out` excluding its trailing continuation record — the one a
+/// chunk records last, for the next chunk (#3589). Continuations registered
+/// mid-chunk (a call-activity teardown) are charged and stay counted.
+fn bytes_without_trailing_continuation(out: &[Event]) -> u64 {
+    match out.split_last() {
+        Some((Event::FanoutContinuationRecorded { .. }, rest)) => measured_bytes(rest),
+        _ => measured_bytes(out),
+    }
+}
+
+/// Red/green for #3589 (gap 1): the teardown sizing measures what `emit`
+/// actually journals — a durably activated job's terminal deadline and its
+/// pending agent history settled with it, and the ended instance's active
+/// agent cleanup — not the raw collector records.
+#[test]
+fn teardown_sizing_covers_emission_side_effects() {
+    use crate::agent::{AgentHistoryCommitStatus, AgentHistoryRole};
+    let xml = r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="agent-proc" isExecutable="true">
+          <bpmn:startEvent id="start" />
+          <bpmn:serviceTask id="agent">
+            <bpmn:extensionElements>
+              <zeebe:agentDefinition agentType="aiAgentTask" />
+            </bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:endEvent id="end" />
+          <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="end" />
+        </bpmn:process>
+      </bpmn:definitions>"#;
+    let def = crate::bpmn::parse_bpmn(xml).unwrap().remove(0);
+    let mut engine = Engine::new();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let instance_key = engine
+        .apply_command(Command::create_instance("agent-proc"))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = register_job_backed_agent(&mut engine, "agent");
+    engine.append_agent_history(
+        agent.agent_instance_key,
+        vec![
+            history_turn(1, 1, AgentHistoryRole::User),
+            history_turn(1, 2, AgentHistoryRole::Assistant),
+        ],
+    );
+    // Attribute the turns to the agent's job, as a worker's job-backed
+    // append does: they settle with the job.
+    for records in engine
+        .state
+        .instances
+        .get_mut(&instance_key)
+        .unwrap()
+        .agent_history
+        .values_mut()
+    {
+        for record in records {
+            record.job_key = agent.job_key;
+        }
+    }
+    let job_key = agent.job_key;
+    assert!(
+        engine.job_terminal_deadline(job_key).is_some(),
+        "a durable activation carries a terminal deadline"
+    );
+    let pending = stored_history(&engine, instance_key, agent.agent_instance_key)
+        .iter()
+        .filter(|r| r.job_key == job_key && r.commit_status == AgentHistoryCommitStatus::Pending)
+        .count();
+    assert!(pending > 0, "the job carries pending agent history");
+
+    let raw: Vec<Event> = engine.descendant_teardown_iter(instance_key).collect();
+    let sized = engine.call_teardown_bytes_capped(&[instance_key], u64::MAX);
+    let mut log = Vec::new();
+    for event in raw.clone() {
+        engine.emit(&mut log, event);
+    }
+    let actual = journal_bytes(&log);
+    assert!(
+        journal_bytes(&raw) < actual,
+        "the raw collector records undercount the emission"
+    );
+    assert!(
+        sized >= actual,
+        "sizing {sized} must cover the emitted {actual} bytes"
+    );
+}
+
+/// #3589 (gap 2): a sub-process holding `CALLS` live call activities.
+fn many_calls() -> ProcessDefinition {
+    const CALLS: usize = 40;
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .end_event("end")
+        .end_event("after")
+        .sub_process("sub", "sub_start")
+        .start_event("sub_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("sub_end")
+        .connect("start", "sub")
+        .connect("sub", "end")
+        .connect("sub_start", "fork")
+        .connect("join", "sub_end")
+        .contained_in("sub_start", "sub")
+        .contained_in("fork", "sub")
+        .contained_in("join", "sub")
+        .contained_in("sub_end", "sub");
+    for i in 0..CALLS {
+        let c = format!("call{i}");
+        b = b
+            .call_activity(c.clone(), "child")
+            .connect("fork", c.clone())
+            .connect(c.clone(), "join")
+            .contained_in(c, "sub");
+    }
+    b.signal_boundary_event("sig", "sub", "all-clear")
+        .connect("sig", "after")
+        .build()
+        .unwrap()
+}
+
+/// Red/green for #3589 (gap 2): registering the teardown continuations of a
+/// recipient with many live calls is itself bounded by the byte budget and
+/// spread across commands, with durable progress.
+#[test]
+fn teardown_registration_is_bounded() {
+    const BUDGET: u64 = 8 * 1024;
+    let def = many_calls();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(10_000);
+    engine.set_fanout_byte_budget(BUDGET);
+    engine.set_fanout_teardown_continuations(true);
+    let mut log = Vec::new();
+    log.extend(
+        engine
+            .apply_command(Command::DeployProcess(child()))
+            .unwrap(),
+    );
+    log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    let commands = drive(&mut engine, &BTreeMap::new());
+    for out in &commands {
+        log.extend(out.iter().cloned());
+        let bytes = bytes_without_trailing_continuation(out);
+        // A registering command is bounded; the recipient's own trigger
+        // (tearing down its scope's elements) goes alone, as any recipient.
+        let registers = out
+            .iter()
+            .any(|e| matches!(e, Event::ProcessInstanceTerminating { .. }));
+        assert!(
+            !registers || bytes <= BUDGET,
+            "a registering command emitted {bytes} > budget {BUDGET}"
+        );
+    }
+    let registering = commands
+        .iter()
+        .filter(|out| {
+            out.iter()
+                .any(|e| matches!(e, Event::ProcessInstanceTerminating { .. }))
+        })
+        .count();
+    assert!(registering > 1, "registration spans commands");
+    let total: usize = commands.iter().map(|c| correlated(c)).sum();
+    assert_eq!(total, 1);
+    assert!(log
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })));
+    assert!(engine.state().pending_fanouts.is_empty());
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(replayed.state().instances, engine.state().instances);
+}
+
+/// Red/green for #3589 (gap 3): a called instance whose user tasks carry
+/// `canceling` listeners is discarded outright by its forced teardown, as
+/// when the teardown fits one command — no listener job starts, so the
+/// broadcast never waits on a worker.
+#[test]
+fn forced_teardown_starts_no_canceling_listeners() {
+    const BUDGET: u64 = 8 * 1024;
+    let mut b = ProcessBuilder::new("wide-child")
+        .start_event("cs")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("ce")
+        .connect("cs", "fork")
+        .connect("join", "ce");
+    for i in 0..WIDE {
+        let t = format!("ct{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t.clone(), "join")
+            .with_task_listeners(t, vec![tl(TaskListenerEventType::Canceling, "onCancel")]);
+    }
+    let listening_child = b.build().unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(10_000);
+    engine.set_fanout_byte_budget(BUDGET);
+    engine.set_fanout_teardown_continuations(true);
+    engine
+        .apply_command(Command::DeployProcess(listening_child))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployProcess(interrupted_call(false)))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance_with(
+            "await-signal",
+            BTreeMap::new(),
+        ))
+        .unwrap();
+    let commands = drive(&mut engine, &BTreeMap::new());
+    assert!(commands.len() > 1, "split");
+    assert!(engine.state().pending_fanouts.is_empty());
+    assert!(
+        engine
+            .state()
+            .jobs
+            .values()
+            .all(|j| j.job_type != "onCancel"),
+        "no canceling listener job was created"
+    );
+    assert!(commands
+        .iter()
+        .flatten()
+        .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })));
+    assert!(engine
+        .state()
+        .user_tasks
+        .values()
+        .all(|t| t.state != crate::state::UserTaskState::Created));
+}
+
+/// Red/green for #3589 (gap 4): teardown chunks are bounded in bytes even
+/// when the record cap exceeds the called instance's resource count.
+#[test]
+fn teardown_chunks_are_byte_bounded_past_the_record_cap() {
+    const BUDGET: u64 = 8 * 1024;
+    let def = interrupted_call(false);
+    let (engine, commands, _) = drive_teardown(&def, 2, BUDGET, 10_000, true);
+    for out in &commands {
+        let bytes = bytes_without_continuation(out);
+        assert!(
+            bytes <= BUDGET,
+            "a command emitted {bytes} > budget {BUDGET}"
+        );
+    }
+    let total: usize = commands.iter().map(|c| correlated(c)).sum();
+    assert_eq!(total, 2);
+    assert!(engine.state().pending_fanouts.is_empty());
+}

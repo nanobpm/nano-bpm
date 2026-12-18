@@ -125,6 +125,51 @@ pub fn plan_recipient_teardown(
     }
 }
 
+/// Whether a chunk registers one more call-activity teardown continuation
+/// (#3589) costing `cost` bytes, after registering `registered` of them in
+/// this command having spent `spent` of `budget`, `delivered` recipients
+/// before it, under a fan-out `cap` (zero treated as one). The first
+/// registration of a chunk that has delivered nothing always goes, so the
+/// teardown progresses; every other one must fit the cap and what is left
+/// of the budget. Total.
+pub fn admit_registration(
+    spent: u64,
+    cost: u64,
+    budget: u64,
+    registered: usize,
+    delivered: usize,
+    cap: usize,
+) -> bool {
+    let cap = if cap == 0 { 1 } else { cap };
+    if registered >= cap {
+        false
+    } else if registered == 0 && delivered == 0 {
+        true
+    } else {
+        spent.saturating_add(cost) <= budget
+    }
+}
+
+/// Whether a byte-bounded chunked-cancel chunk emits one more record whose
+/// emission costs `cost` bytes, having spent `spent` of `budget` on
+/// `emitted` records (#3589). The first record always goes, so the chunk
+/// progresses. Total.
+pub fn admit_record(spent: u64, cost: u64, budget: u64, emitted: usize) -> bool {
+    emitted == 0 || spent.saturating_add(cost) <= budget
+}
+
+/// Whether a chunked-cancel chunk starts one more `canceling` listener
+/// chain, having spent `spent` bytes on `emitted` records under `budget`
+/// (`None`: not byte-bounded) (#3589). A chain start's output is only known
+/// once it runs, so it is admitted while the chunk is below the budget.
+/// Total.
+pub fn admit_listener_start(spent: u64, budget: Option<u64>, emitted: usize) -> bool {
+    match budget {
+        None => true,
+        Some(budget) => emitted == 0 || spent < budget,
+    }
+}
+
 /// How many of `len` candidates a truncating fan-out processes under `cap`
 /// (zero treated as one, like [`plan_chunk`]). Total.
 pub fn truncate(len: usize, cap: usize) -> usize {

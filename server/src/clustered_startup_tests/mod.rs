@@ -2806,6 +2806,7 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
     let continuation = nanobpmn_engine_core::FanoutContinuation::CancelInstance {
         instance_key: 7,
         operation_reference: None,
+        forced: false,
     };
     let journal = Journal::in_memory_from_events(
         0,
