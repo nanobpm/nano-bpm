@@ -15,9 +15,9 @@
 //! 3. **Mixed-version mTLS rollout (#3045)** — the old node runs without
 //!    cluster TLS (`NANOBPMN_CLUSTER_TLS=off`) next to HEAD with mTLS enabled
 //!    but not enforced (`NANOBPMN_CLUSTER_TLS_ENFORCE=false`); they link in
-//!    plaintext. The old node is then upgraded to HEAD (still not enforced,
-//!    so the pair moves to mutual TLS), and finally enforcement is switched
-//!    on node by node; the cluster links and replicates at every step.
+//!    plaintext, and re-link after either node restarts (#3600). The old
+//!    node is then upgraded to HEAD (still not enforced, so the pair moves
+//!    to mutual TLS), and finally enforcement is switched on node by node; the cluster links and replicates at every step.
 //!
 //! The old node's signature is always set explicitly, never left to its
 //! release default (#2912, #2913): the previous release is a moving target.
@@ -88,23 +88,21 @@ fn mixed_cluster_with(
     let ports = ports::reserve_node_ports::<2>();
     let [p0, p1] = ports;
     let nodes = format!("http://127.0.0.1:{p0},http://127.0.0.1:{p1}");
-    let log0 = dir.join("old-node0.log");
-    let mut old_cmd: Command = node_command(common::server_command_for(&old_bin()), &log0);
-    for (k, v) in old_env {
-        old_cmd.env(k, v);
+    let topo = Topology { ports, nodes };
+    let old = start_old(dir, &topo, old_env, "old-node0");
+    let new = start_head(dir, &topo, 1, new_env, "new-node1");
+    (topo, (old, new))
+}
+
+/// Starts (or restarts, on its existing data dir) node 0 from the previous
+/// release's binary with `env`, logging to `<log_name>.log`.
+fn start_old(dir: &Path, topo: &Topology, env: &[(&str, &str)], log_name: &str) -> Node {
+    let log = dir.join(format!("{log_name}.log"));
+    let mut cmd: Command = node_command(common::server_command_for(&old_bin()), &log);
+    for (k, v) in env {
+        cmd.env(k, v);
     }
-    let old = Node::start(old_cmd, dir, 0, &nodes, p0, log0);
-    let new = start_head(
-        dir,
-        &Topology {
-            ports,
-            nodes: nodes.clone(),
-        },
-        1,
-        new_env,
-        "new-node1",
-    );
-    (Topology { ports, nodes }, (old, new))
+    Node::start(cmd, dir, 0, &topo.nodes, topo.ports[0], log)
 }
 
 /// Starts (or restarts, on its existing data dir) node `id` from the HEAD
@@ -172,17 +170,28 @@ fn old_release_links_and_replicates_with_head_default_trust_legacy() {
 fn old_release_without_mtls_rolls_to_enforced_mtls_with_head() {
     let (_tmp, dir) = scratch("mtls-rollout");
     const NOT_ENFORCED: &[(&str, &str)] = &[("NANOBPMN_CLUSTER_TLS_ENFORCE", "false")];
+    const OLD_OFF: &[(&str, &str)] = &[("NANOBPMN_CLUSTER_TLS", "off")];
     // 1. Old node without mTLS, HEAD with mTLS enabled but not enforced: HEAD
     //    serves the old node's plaintext dial and falls back to plaintext
     //    when dialling it.
-    let (topo, (old, new)) =
-        mixed_cluster_with(&dir, &[("NANOBPMN_CLUSTER_TLS", "off")], NOT_ENFORCED);
+    let (topo, (old, new)) = mixed_cluster_with(&dir, OLD_OFF, NOT_ENFORCED);
     assert_link_and_replicate(&old, &new);
     assert!(
         new.log_text().contains("CLUSTER TLS IS NOT ENFORCED"),
         "HEAD must warn that cluster TLS is not enforced:\n{}",
         new.log_text()
     );
+    // 1b. Reconnection across the version boundary (#3600), before any node
+    //     is upgraded: restart the old release while HEAD stays up, so HEAD
+    //     must re-dial it (TLS first, then the plaintext fallback) and accept
+    //     its fresh plaintext dial; then restart HEAD while the old release
+    //     stays up, so the old node must re-dial a not-enforced HEAD.
+    drop(old);
+    let old = start_old(&dir, &topo, OLD_OFF, "old-node0-restarted");
+    assert_link_and_replicate(&old, &new);
+    drop(new);
+    let new = start_head(&dir, &topo, 1, NOT_ENFORCED, "new-node1-restarted");
+    assert_link_and_replicate(&old, &new);
     // 2. Upgrade the old node to HEAD, still not enforced: both now present
     //    and verify the auto-mode ML-DSA-65 leaves in both directions.
     drop(old);
