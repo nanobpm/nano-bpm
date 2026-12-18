@@ -399,21 +399,30 @@ impl Engine {
         next: Option<Key>,
     ) {
         match next {
-            Some(next) => self.emit(
-                log,
-                Event::FanoutContinuationRecorded {
-                    partition: self.partition_id,
-                    key: signal_key,
-                    continuation: state::FanoutContinuation::SignalBroadcast {
-                        signal_key,
-                        signal_name: signal_name.to_owned(),
-                        variables: variables.clone(),
-                        watermark,
-                        cursor: next,
-                        operation_reference: self.operation_reference,
+            Some(next) => {
+                let continuation = state::FanoutContinuation::SignalBroadcast {
+                    signal_key,
+                    signal_name: signal_name.to_owned(),
+                    variables: variables.clone(),
+                    watermark,
+                    cursor: next,
+                    operation_reference: self.operation_reference,
+                };
+                // A chunk that only waits on its recipient's teardown chains
+                // (#3049) leaves the continuation as recorded: re-journaling
+                // it each tick would carry the payload for nothing.
+                if self.state.pending_fanouts.get(&signal_key) == Some(&continuation) {
+                    return;
+                }
+                self.emit(
+                    log,
+                    Event::FanoutContinuationRecorded {
+                        partition: self.partition_id,
+                        key: signal_key,
+                        continuation,
                     },
-                },
-            ),
+                );
+            }
             None => self.clear_fanout(log, signal_key),
         }
     }
@@ -462,6 +471,34 @@ impl Engine {
             let Some(subscription_key) = self.next_signal_candidate(&pending) else {
                 return self.finish_pending_signal_chunk(log, &pending, None);
             };
+            if self.fanout_teardown_continuations {
+                // #3049: an interrupting recipient whose call-activity
+                // descendants' teardown does not fit is retried later, first
+                // in its chunk; one that exceeds a whole chunk has those
+                // descendants torn down through their own chunked-cancel
+                // continuations first.
+                let roots = self.signal_recipient_call_roots(subscription_key);
+                let teardown = self
+                    .call_teardown_bytes_capped(&roots, self.fanout_byte_budget.saturating_add(1));
+                let plan = fanout_budget::plan_recipient_teardown(
+                    teardown,
+                    pending.spent,
+                    self.fanout_byte_budget,
+                    pending.delivered,
+                );
+                if plan != fanout_budget::RecipientTeardown::Deliver {
+                    if plan == fanout_budget::RecipientTeardown::ChunkTeardown {
+                        self.start_call_teardown_continuations(log, &roots);
+                    }
+                    let next = Some(
+                        pending
+                            .last_taken
+                            .or(pending.scan_from)
+                            .unwrap_or_else(|| subscription_key.saturating_sub(1)),
+                    );
+                    return self.finish_pending_signal_chunk(log, &pending, next);
+                }
+            }
             pending.remaining -= 1;
             pending.last_taken = Some(subscription_key);
             let from = log.len();
@@ -523,6 +560,88 @@ impl Engine {
             pending.watermark,
             next,
         );
+    }
+
+    /// The live call-activity children an interrupting signal recipient's
+    /// trigger would tear down (#3049), in key order: the child of an
+    /// interrupted call activity, and of every call activity inside an
+    /// interrupted scope (a sub-process, a multi-instance body, an ad-hoc
+    /// container, or an interrupting event sub-process's host scope). Empty
+    /// for a non-interrupting recipient or a closed subscription.
+    fn signal_recipient_call_roots(&self, subscription_key: Key) -> Vec<Key> {
+        let Some(s) = self
+            .state
+            .signal_subscriptions
+            .get(&subscription_key)
+            .filter(|s| s.state == state::MessageSubscriptionState::Open)
+        else {
+            return Vec::new();
+        };
+        // The same members the trigger's teardown visits.
+        let members: BTreeSet<Key> = match &s.kind {
+            state::MessageSubscriptionKind::InterruptingBoundary { .. } => {
+                std::iter::once(s.element_instance_key)
+                    .chain(self.scope_descendants(s.instance_key, s.element_instance_key))
+                    .collect()
+            }
+            state::MessageSubscriptionKind::EventSubProcess {
+                interrupting: true, ..
+            } => self
+                .event_subprocess_scope_members(s.instance_key, s.element_instance_key)
+                .into_iter()
+                .collect(),
+            _ => return Vec::new(),
+        };
+        self.call_activity_children_of(&members)
+            .into_values()
+            .collect::<BTreeSet<Key>>()
+            .into_iter()
+            .collect()
+    }
+
+    /// The journal bytes tearing down `roots` and their live call-activity
+    /// descendants would emit (#3049), measured record by record and counted
+    /// only up to `limit`: the scan stops at the first record past it.
+    fn call_teardown_bytes_capped(&self, roots: &[Key], limit: u64) -> u64 {
+        let mut total = 0u64;
+        for root in roots {
+            let mut tree = self.cancel_descendants(*root);
+            tree.push(*root);
+            for instance_key in tree {
+                for event in self.descendant_teardown_iter(instance_key) {
+                    total = total.saturating_add(journal_bytes(std::slice::from_ref(&event)));
+                    if total > limit {
+                        return total;
+                    }
+                }
+            }
+        }
+        total
+    }
+
+    /// Starts a chunked cancel (#2578) of each of `roots` not already under
+    /// one (#3049): the child is `TERMINATING` — halted, as under a chunked
+    /// `CancelInstance` — and the tick drives its teardown, its own
+    /// descendants included, one bounded chunk per command. The interrupting
+    /// recipient is delivered once what is left of the teardown fits a chunk.
+    fn start_call_teardown_continuations(&mut self, log: &mut Vec<Event>, roots: &[Key]) {
+        for root in roots {
+            let startable = self.state.instances.get(root).is_some_and(|i| {
+                matches!(
+                    i.state,
+                    ProcessInstanceState::Active | ProcessInstanceState::Suspended
+                )
+            });
+            if startable && !self.cancel_is_pending(*root) {
+                self.emit(
+                    log,
+                    Event::ProcessInstanceTerminating {
+                        instance_key: *root,
+                    },
+                );
+                self.record_cancel_continuation(log, *root);
+            }
+        }
     }
 
     /// Clears a pending continuation at `key`, if one is recorded.

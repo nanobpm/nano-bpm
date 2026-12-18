@@ -1,7 +1,7 @@
 //! Kani harness for the fan-out kernel (#2578). Run with
 //! `formal/kani/check.sh fanout_chunk_is_bounded_and_progresses`.
 
-use super::{admit_recipient, plan_chunk, truncate};
+use super::{admit_recipient, plan_chunk, plan_recipient_teardown, truncate, RecipientTeardown};
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
 /// cap, `plan_chunk` is total, stays in bounds, takes at most `cap` (at least
@@ -130,4 +130,26 @@ fn fanout_byte_cap_fits_the_budget() {
         assert!(admitted == (spent < budget));
     }
     kani::cover!(delivered > 0 && !admitted);
+}
+
+/// #3049: `plan_recipient_teardown` is total, delivers exactly when the
+/// teardown fits what the chunk has left, defers only a later recipient whose
+/// teardown fits a fresh chunk, and otherwise chunks it, so a chunk never
+/// takes a teardown past its budget and a deferred recipient always fits the
+/// next chunk.
+#[kani::proof]
+fn recipient_teardown_never_exceeds_the_budget() {
+    let teardown: u64 = kani::any();
+    let spent: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let delivered: usize = kani::any();
+    let plan = plan_recipient_teardown(teardown, spent, budget, delivered);
+    let left = budget.saturating_sub(spent);
+    match plan {
+        RecipientTeardown::Deliver => assert!(teardown == 0 || teardown <= left),
+        RecipientTeardown::Defer => assert!(delivered > 0 && teardown > left && teardown <= budget),
+        RecipientTeardown::ChunkTeardown => assert!(teardown > left && teardown > 0),
+    }
+    kani::cover!(plan == RecipientTeardown::ChunkTeardown && delivered == 0);
+    kani::cover!(plan == RecipientTeardown::Defer);
 }
