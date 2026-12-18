@@ -30,7 +30,7 @@ client-id = "nano-console"
 # scopes = ["openid", "profile", "email"]
 ```
 
-`redirect-uri` defaults to `<scheme>://<Host>/console/auth/oidc/callback`, with `http` only for a loopback host. Register that URI with the IdP. The authorization and token endpoints come from the issuer's discovery document unless `authorization-endpoint` / `token-endpoint` are set.
+`redirect-uri` defaults to `<scheme>://<Host>/console/auth/oidc/callback`, with `http` only for a loopback host. Behind a TLS-terminating reverse proxy whose address is listed in `NANOBPM_TRUSTED_PROXIES`, the scheme is taken from its `X-Forwarded-Proto` header instead (so `https://localhost:<port>` gets an `https` callback); the header is ignored from any other peer. Set `redirect-uri` explicitly when the proxy is not trusted. Register that URI with the IdP. The authorization and token endpoints come from the issuer's discovery document unless `authorization-endpoint` / `token-endpoint` are set.
 
 ## Sessions
 
