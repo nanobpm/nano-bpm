@@ -453,6 +453,26 @@
     "FanoutContinuationRecorded": {
       "continuation": {
         "ScopeTeardown": {
+          "announced": [],
+          "instance_key": 41,
+          "operation_reference": null,
+          "scope_element_instance_key": 43,
+          "signal_key": 44,
+          "subscription_key": 42
+        }
+      },
+      "key": 42,
+      "partition": 0
+    }
+  },
+  {
+    "FanoutContinuationRecorded": {
+      "continuation": {
+        "ScopeTeardown": {
+          "announced": [
+            43,
+            45
+          ],
           "instance_key": 41,
           "operation_reference": null,
           "scope_element_instance_key": 43,

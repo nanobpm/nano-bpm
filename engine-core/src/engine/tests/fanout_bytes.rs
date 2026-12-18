@@ -1732,6 +1732,150 @@ fn an_oversized_same_instance_teardown_is_split_across_commands() {
     }
 }
 
+/// A wide scope nested two containers deep (#3559 review): `outer` holds
+/// `inner`, which holds [`WIDE`] parallel user tasks. With `boundary`, an
+/// interrupting signal boundary on `outer`; otherwise an interrupting
+/// signal event sub-process on the process root.
+fn nested_scope(boundary: bool) -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .end_event("end")
+        .sub_process("outer", "outer_start")
+        .start_event("outer_start")
+        .end_event("outer_end")
+        .sub_process("inner", "inner_start")
+        .start_event("inner_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("inner_end")
+        .connect("start", "outer")
+        .connect("outer", "end")
+        .connect("outer_start", "inner")
+        .connect("inner", "outer_end")
+        .connect("inner_start", "fork")
+        .connect("join", "inner_end")
+        .contained_in("outer_start", "outer")
+        .contained_in("outer_end", "outer")
+        .contained_in("inner", "outer")
+        .contained_in("inner_start", "inner")
+        .contained_in("fork", "inner")
+        .contained_in("join", "inner")
+        .contained_in("inner_end", "inner");
+    for i in 0..WIDE {
+        let t = format!("t{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t.clone(), "join")
+            .contained_in(t, "inner");
+    }
+    if boundary {
+        b = b
+            .end_event("after")
+            .signal_boundary_event("sig", "outer", "all-clear")
+            .connect("sig", "after");
+    } else {
+        b = b
+            .event_sub_process(
+                "esp",
+                "esp_start",
+                crate::model::EventSubProcessTrigger::Signal {
+                    signal_name: "all-clear".into(),
+                },
+                true,
+            )
+            .start_event("esp_start")
+            .end_event("esp_end")
+            .connect("esp_start", "esp_end")
+            .contained_in("esp_start", "esp")
+            .contained_in("esp_end", "esp");
+    }
+    b.build().unwrap()
+}
+
+/// #3559 review: a scope teardown split across commands keeps Zeebe's
+/// parent-before-child lifecycle order over the COMBINED journal. Every
+/// terminated element instance journals exactly one TERMINATING and one
+/// TERMINATED; a container's TERMINATING precedes its first descendant's
+/// (although the chunks terminate the innermost members first), and its
+/// TERMINATED follows its last descendant's.
+#[test]
+fn a_chunked_scope_teardown_terminates_parents_before_children() {
+    const BUDGET: u64 = 8 * 1024;
+    for (shape, def) in [
+        ("boundary on nested sub-processes", nested_scope(true)),
+        (
+            "event sub-process over nested sub-processes",
+            nested_scope(false),
+        ),
+        ("boundary on a wide sub-process", wide_scope(true, false)),
+    ] {
+        let (_, commands, log) = drive_teardown_with(&def, 1, BUDGET, 4, true, drive_rounds);
+        let chunked = commands
+            .iter()
+            .filter(|c| {
+                c.iter()
+                    .any(|e| matches!(e, Event::ElementTerminated { .. }))
+            })
+            .count();
+        assert!(chunked > 1, "{shape}: the teardown spans several commands");
+        let mut scope_of: BTreeMap<Key, Key> = BTreeMap::new();
+        let mut terminating: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        let mut terminated: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        for (i, e) in log.iter().enumerate() {
+            match e {
+                Event::ElementActivating {
+                    element_instance_key,
+                    scope,
+                    ..
+                } => {
+                    scope_of.insert(*element_instance_key, *scope);
+                }
+                Event::ElementTerminating {
+                    element_instance_key,
+                    ..
+                } => terminating
+                    .entry(*element_instance_key)
+                    .or_default()
+                    .push(i),
+                Event::ElementTerminated {
+                    element_instance_key,
+                    ..
+                } => terminated.entry(*element_instance_key).or_default().push(i),
+                _ => {}
+            }
+        }
+        assert!(!terminated.is_empty(), "{shape}");
+        assert_eq!(
+            terminating.keys().collect::<Vec<_>>(),
+            terminated.keys().collect::<Vec<_>>(),
+            "{shape}: each TERMINATING has its TERMINATED"
+        );
+        for (eik, at) in &terminating {
+            assert_eq!(at.len(), 1, "{shape}: {eik} TERMINATING once");
+            assert_eq!(terminated[eik].len(), 1, "{shape}: {eik} TERMINATED once");
+            assert!(at[0] < terminated[eik][0], "{shape}: {eik}");
+        }
+        let mut nested = 0usize;
+        for (child, at) in &terminating {
+            let parent = scope_of.get(child).copied().unwrap_or(0);
+            let Some(parent_at) = terminating.get(&parent) else {
+                continue;
+            };
+            nested += 1;
+            assert!(
+                parent_at[0] < at[0],
+                "{shape}: parent {parent} TERMINATING before child {child}"
+            );
+            assert!(
+                terminated[child][0] < terminated[&parent][0],
+                "{shape}: child {child} TERMINATED before parent {parent}"
+            );
+        }
+        assert!(nested >= WIDE, "{shape}: the nesting was exercised");
+    }
+}
+
 /// #3559: with the split enabled, a same-instance teardown that fits is
 /// delivered exactly as before (one command, same records).
 #[test]
