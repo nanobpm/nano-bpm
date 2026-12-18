@@ -389,6 +389,14 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         F::CancelInstance { .. } => (Action::CancelProcessInstance, R::ProcessInstance),
         F::DeleteInstanceHistory { .. } => (Action::DeleteProcessInstance, R::ProcessInstance),
         F::DeleteDecisionInstance { .. } => (Action::Delete, R::Decision),
+        // #3680: authorized as the REST operation the gateway forwarded —
+        // DECISION/EVALUATE for a decision evaluation, PROCESS_INSTANCE/CREATE
+        // for a conditional start evaluation (it starts instances).
+        F::ForwardInstanceLessCreate {
+            command: nanobpmn_engine_core::Command::EvaluateDecision { .. },
+            ..
+        } => (Action::Evaluate, R::Decision),
+        F::ForwardInstanceLessCreate { .. } => (Action::CreateProcessInstance, R::ProcessInstance),
         F::SuspendInstance { .. }
         | F::ResumeInstance { .. }
         | F::MigrateInstance { .. }

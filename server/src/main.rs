@@ -20303,6 +20303,117 @@ impl ServerImpl {
         Ok(Arc::new(response.events))
     }
 
+    /// [`apply_create_command`](Self::apply_create_command) followed by the
+    /// follow-up routing every instance-creating write drives: a conditional
+    /// start may advance straight into an off-partition message catch or an
+    /// activatable job. Routing runs BEFORE the caller answers, so a publish
+    /// issued the moment the evaluation returns finds the subscription open
+    /// (the create-then-publish ordering, #1582). A decision evaluation
+    /// produces no routable event, so routing is a no-op for it.
+    async fn apply_instance_less_create(
+        &self,
+        command: Command,
+    ) -> Result<Arc<Vec<Event>>, (u16, String)> {
+        let events = self.apply_create_command(command).await?;
+        self.drive_subscription_routing(Self::routable_events(&events), None)
+            .await;
+        self.signal_jobs_available();
+        Ok(events)
+    }
+
+    /// Whether `command` is an instance-less create the
+    /// `ForwardInstanceLessCreate` frame may carry (#3680). The receiver
+    /// refuses anything else, so the frame cannot become a generic
+    /// command-injection seam.
+    fn is_forwardable_instance_less_create(command: &Command) -> bool {
+        matches!(
+            command,
+            Command::EvaluateDecision { .. } | Command::EvaluateConditionalStartEvents { .. }
+        )
+    }
+
+    /// Applies an instance-less create (decision evaluation, conditional
+    /// start evaluation) and routes its follow-ups — on a partition this node
+    /// leads, or, under Raft when it leads none (an observer, ADR 0072, or a
+    /// voter after a leadership rebalance) or its local propose hit a stale
+    /// leadership view ([`create_should_forward`](Self::create_should_forward)),
+    /// on a peer partition leader over `ForwardInstanceLessCreate` (#3680).
+    async fn apply_or_forward_instance_less_create(
+        &self,
+        command: Command,
+    ) -> Result<Arc<Vec<Event>>, (u16, String)> {
+        if !self.raft_replicated() {
+            return self.apply_instance_less_create(command).await;
+        }
+        if self.led_partitions().is_empty() {
+            return self.forward_instance_less_create(command).await;
+        }
+        match self.apply_instance_less_create(command.clone()).await {
+            Err(e) if Self::create_should_forward(&e) => {
+                self.forward_instance_less_create(command).await
+            }
+            other => other,
+        }
+    }
+
+    /// The receiving side of `ForwardInstanceLessCreate` (#3680): applies the
+    /// forwarded command on a partition this node leads and routes its
+    /// follow-ups. It never forwards again, so two nodes that both lead
+    /// nothing cannot ping-pong the frame; the gateway gets a retryable 503.
+    pub(crate) async fn apply_forwarded_instance_less_create(
+        &self,
+        command: Command,
+    ) -> Result<Arc<Vec<Event>>, (u16, String)> {
+        if !Self::is_forwardable_instance_less_create(&command) {
+            return Err((
+                400,
+                "only decision and conditional evaluations may be forwarded".to_string(),
+            ));
+        }
+        self.apply_instance_less_create(command).await
+    }
+
+    /// Forwards an instance-less create to a peer partition leader (#3680).
+    /// Sheds a retryable 503 when no partition has a reachable leader, or the
+    /// leader does not advertise `FEATURE_INSTANCE_LESS_CREATE_FORWARD`
+    /// (rolling upgrade, ADR 0066) — never a frame it cannot decode.
+    async fn forward_instance_less_create(
+        &self,
+        command: Command,
+    ) -> Result<Arc<Vec<Event>>, (u16, String)> {
+        let Some(node) = self.leader_node_for_create() else {
+            return Err((503, "no partition leader reachable; retry".to_string()));
+        };
+        self.engine.advance_fallback_cursor();
+        let link = self.peer_link(node).await.map_err(|(s, m)| match s {
+            503 => (503, m),
+            s => (500, format!("peer error ({s}): {m}")),
+        })?;
+        if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_FORWARD)
+        {
+            return Err((
+                503,
+                format!(
+                    "evaluation unavailable: this node leads no partition and the partition \
+                     leader (node {node}) cannot accept a forwarded evaluation yet (rolling \
+                     upgrade in progress); retry"
+                ),
+            ));
+        }
+        match link.forward_instance_less_create(command).await {
+            Ok(r) if r.status == 200 => {
+                let body = r.body.unwrap_or(serde_json::Value::Null);
+                serde_json::from_value::<Vec<Event>>(body)
+                    .map(Arc::new)
+                    .map_err(|e| (500, format!("peer answered undecodable events: {e}")))
+            }
+            Ok(r) if matches!(r.status, 400 | 404 | 503) => Err((r.status, peer_detail(&r))),
+            Ok(r) => Err((500, peer_detail(&r))),
+            Err(e) if e.is_retryable() => Err((503, e.to_string())),
+            Err(e) => Err((500, e.to_string())),
+        }
+    }
+
     /// Applies `command` on the partition owning `key` and returns its events +
     /// a durable-commit barrier: through that partition's Raft leader when Raft
     /// is enabled (so the write is replicated before it is acknowledged), else
@@ -24982,7 +25093,8 @@ impl ServerImpl {
     /// a `DecisionEvaluated` event that mints a decision-evaluation key and
     /// projects decision-instance rows. It runs on a local partition chosen like
     /// a create (the decision registry is replicated onto every owned
-    /// partition), so no cross-node forwarding is needed.
+    /// partition). A gateway that leads no partition (an observer, ADR 0072)
+    /// forwards it to a partition leader (#3680).
     #[allow(
         clippy::expect_used,
         reason = "invariant by construction: a successful EvaluateDecision journals exactly one DecisionEvaluated that identifies its evaluation"
@@ -25063,7 +25175,7 @@ impl ServerImpl {
                 detail,
             )),
         };
-        let event = match self.apply_create_command(command).await {
+        let event = match self.apply_or_forward_instance_less_create(command).await {
             Ok(events) => events
                 .iter()
                 .find(|e| matches!(e, Event::DecisionEvaluated { .. }))
@@ -25082,7 +25194,7 @@ impl ServerImpl {
                 .decision_evaluation_key()
                 .expect("DecisionEvaluated identifies its evaluation"),
         );
-        let meta = match self.engine_handle_for(owner) {
+        let local_meta = match self.engine_handle_for(owner) {
             Some(handle) => {
                 handle
                     .with(move |engine| {
@@ -25096,6 +25208,13 @@ impl ServerImpl {
             }
             None => None,
         };
+        // A gateway that forwarded the evaluation (#3680) may host no replica
+        // of the minting partition: fall back to its projected definition.
+        let meta = local_meta.or_else(|| {
+            self.store
+                .decision_definition_by_key(decision_key)
+                .map(|d| (d.name, d.version))
+        });
         let Some((decision_name, decision_version)) = meta else {
             return Ok(failed(
                 500,
@@ -36654,22 +36773,11 @@ impl ServerImpl {
         let server = self.clone();
         let (tx, rx) = tokio::sync::oneshot::channel();
         nano_server_storage::caller_scope::spawn(async move {
-            let outcome = server.apply_create_command(command).await;
+            // Applies locally (routing follow-ups before answering), or —
+            // when this gateway leads no partition — forwards to a partition
+            // leader, which routes them itself (#3680).
+            let outcome = server.apply_or_forward_instance_less_create(command).await;
             drop(accounting);
-            if let Ok(events) = &outcome {
-                // A created instance may advance straight into an
-                // off-partition message catch or an activatable job: route
-                // follow-ups and wake long-pollers, exactly as every other
-                // instance-creating write does.
-                // Route BEFORE answering so a publish issued the moment the
-                // evaluation returns finds the subscription open (the
-                // create-then-publish ordering, #1582); a cancelled caller is
-                // fine because routing completes inside this detached task.
-                server
-                    .drive_subscription_routing(Self::routable_events(events), None)
-                    .await;
-                server.signal_jobs_available();
-            }
             let _ = tx.send(outcome);
         });
         let outcome = rx

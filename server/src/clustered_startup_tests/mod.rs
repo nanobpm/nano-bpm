@@ -1,5 +1,6 @@
 use super::*;
 
+mod instance_less_forward_rf3;
 mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
 mod resource_deletion_fence_rf3;

@@ -243,6 +243,14 @@ pub const FEATURE_PROCESS_INSTANCE_HISTORY_DELETION: &str = "process-instance-hi
 pub const FEATURE_DECISION_INSTANCE_DELETION_FORWARD: &str =
     "decision-instance-deletion-forward-v1";
 
+/// Instance-less create forwarding (#3680): this binary decodes the
+/// intra-cluster `ForwardInstanceLessCreate` frame, so a gateway that leads
+/// no partition (an observer, ADR 0072, or a voter leading nothing) forwards
+/// a decision evaluation or conditional start evaluation to a partition
+/// leader only while that leader advertises this (ADR 0066); otherwise it
+/// answers a retryable 503.
+pub const FEATURE_INSTANCE_LESS_CREATE_FORWARD: &str = "instance-less-create-forward-v1";
+
 /// Fenced by-key decision-evaluation resolution (#3140 review): on a
 /// by-key `DeleteDecisionInstance` miss this binary proves its owned
 /// partitions are applied through a leader-confirmed Raft position and its
@@ -518,6 +526,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,
     FEATURE_PAGED_COLLECTION,
+    FEATURE_INSTANCE_LESS_CREATE_FORWARD,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
