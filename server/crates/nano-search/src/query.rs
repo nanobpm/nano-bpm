@@ -1317,7 +1317,7 @@ pub fn sort_keys<S>(
 /// entity key (the full key space, incl. keys above `i64::MAX`) and every `i64`
 /// timestamp — pre-epoch included — orders numerically without wrapping, and
 /// absence never collides with a real value (#1298).
-#[derive(PartialEq, Eq, Debug)]
+#[derive(PartialEq, Eq, Debug, Clone)]
 pub enum SortVal {
     Null,
     Num(i128),
@@ -1537,6 +1537,169 @@ pub fn paginate<T, K: CursorKey>(
     }
 }
 
+/// A seek cursor over a list sorted by `(sort values…, string id)` — the order
+/// [`sort_items`] produces when its tiebreaker key is a unique string id.
+/// Unlike an ordinal (row-position) cursor, it carries the row's sort values
+/// and id, so a resumed page starts at the first row strictly after (or, going
+/// backward, strictly before) the cursor's position in the sort order even
+/// when rows were inserted or removed between pages, or when the cursor's own
+/// row has disappeared (#3607).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SeekCursor {
+    pub vals: Vec<SortVal>,
+    pub id: String,
+}
+
+const SEEK_CURSOR_VERSION: u8 = 1;
+
+fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
+    out.extend_from_slice(&(b.len() as u32).to_be_bytes());
+    out.extend_from_slice(b);
+}
+
+impl SeekCursor {
+    /// Version byte, a value count, each value (tag + payload), the id, then
+    /// zero padding to a multiple of three bytes so the base64 form needs no
+    /// `=` padding (length a multiple of four, as the spec charset requires).
+    pub fn encode(&self) -> String {
+        let mut out = vec![SEEK_CURSOR_VERSION, self.vals.len() as u8];
+        for v in &self.vals {
+            match v {
+                SortVal::Null => out.push(0),
+                SortVal::Num(n) => {
+                    out.push(1);
+                    out.extend_from_slice(&n.to_be_bytes());
+                }
+                SortVal::Str(s) => {
+                    out.push(2);
+                    push_bytes(&mut out, s.as_bytes());
+                }
+            }
+        }
+        push_bytes(&mut out, self.id.as_bytes());
+        while out.len() % 3 != 0 {
+            out.push(0);
+        }
+        base64_encode(&out)
+    }
+
+    /// Inverse of [`SeekCursor::encode`]; `None` on any malformed input
+    /// (including a non-canonical padding).
+    pub fn decode(cursor: &str) -> Option<Self> {
+        let bytes = base64_decode(cursor)?;
+        let mut pos = 0usize;
+        let take = |pos: &mut usize, n: usize| -> Option<&[u8]> {
+            let end = pos.checked_add(n)?;
+            let s = bytes.get(*pos..end)?;
+            *pos = end;
+            Some(s)
+        };
+        if *take(&mut pos, 1)?.first()? != SEEK_CURSOR_VERSION {
+            return None;
+        }
+        let count = *take(&mut pos, 1)?.first()?;
+        let read_str = |pos: &mut usize| -> Option<String> {
+            let mut len = [0u8; 4];
+            len.copy_from_slice(take(pos, 4)?);
+            let n = u32::from_be_bytes(len) as usize;
+            String::from_utf8(take(pos, n)?.to_vec()).ok()
+        };
+        let mut vals = Vec::with_capacity(count as usize);
+        for _ in 0..count {
+            let v = match *take(&mut pos, 1)?.first()? {
+                0 => SortVal::Null,
+                1 => {
+                    let mut n = [0u8; 16];
+                    n.copy_from_slice(take(&mut pos, 16)?);
+                    SortVal::Num(i128::from_be_bytes(n))
+                }
+                2 => SortVal::Str(read_str(&mut pos)?),
+                _ => return None,
+            };
+            vals.push(v);
+        }
+        let id = read_str(&mut pos)?;
+        let rest = bytes.get(pos..)?;
+        if rest.len() >= 3 || rest.iter().any(|b| *b != 0) || bytes.len() % 3 != 0 {
+            return None;
+        }
+        Some(SeekCursor { vals, id })
+    }
+
+    /// Orders two cursors exactly as [`sort_items`] orders their rows.
+    fn cmp_in(&self, other: &Self, keys: &[SortKey]) -> std::cmp::Ordering {
+        for (i, sk) in keys.iter().enumerate() {
+            let ord = self.vals.get(i).cmp(&other.vals.get(i));
+            let ord = if sk.descending { ord.reverse() } else { ord };
+            if ord != std::cmp::Ordering::Equal {
+                return ord;
+            }
+        }
+        self.id.cmp(&other.id)
+    }
+}
+
+/// Seek pagination over `sorted` — rows already ordered by [`sort_items`] with
+/// `keys` and a unique string `id` tiebreaker. Cursors are [`SeekCursor`]s
+/// (sort values + id), so forward/backward paging stays stable across
+/// mutations between pages. Limit/offset pages are positional as usual; an
+/// undecodable cursor restarts at the first row (forward) or yields an empty
+/// page (backward), matching [`paginate`]. `totalItems` is the full count.
+pub fn paginate_seek<T>(
+    sorted: Vec<T>,
+    page: Option<&models::SearchQueryPageRequest>,
+    keys: &[SortKey],
+    project: impl Fn(&T, &str) -> SortVal,
+    id: impl Fn(&T) -> String,
+) -> Page<T> {
+    let total = sorted.len() as i64;
+    let cursor_of = |t: &T| SeekCursor {
+        vals: keys.iter().map(|k| project(t, &k.field)).collect(),
+        id: id(t),
+    };
+    let (begin, end) = match page {
+        Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
+            let limit = clamp_page_limit(p.limit);
+            let start = match p.after.as_deref().and_then(SeekCursor::decode) {
+                Some(after) => sorted.partition_point(|t| {
+                    cursor_of(t).cmp_in(&after, keys) != std::cmp::Ordering::Greater
+                }),
+                None => 0,
+            };
+            (start, start.saturating_add(limit).min(sorted.len()))
+        }
+        Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
+            let limit = clamp_page_limit(p.limit);
+            let end = match p.before.as_deref().and_then(SeekCursor::decode) {
+                Some(before) => sorted.partition_point(|t| {
+                    cursor_of(t).cmp_in(&before, keys) == std::cmp::Ordering::Less
+                }),
+                None => 0,
+            };
+            (end.saturating_sub(limit), end)
+        }
+        _ => {
+            let (start, limit) = positional_window(page).unwrap_or((0, DEFAULT_PAGE_LIMIT));
+            let start = start.min(sorted.len());
+            (start, start.saturating_add(limit).min(sorted.len()))
+        }
+    };
+    let window: Vec<T> = sorted.into_iter().take(end).skip(begin).collect();
+    let cursor = |t: Option<&T>| {
+        t.map(|t| types::Nullable::Present(cursor_of(t).encode()))
+            .unwrap_or(types::Nullable::Null)
+    };
+    let response = models::SearchQueryPageResponse {
+        total_items: total,
+        has_more_total_items: false,
+        start_cursor: cursor(window.first()),
+        end_cursor: cursor(window.last()),
+    };
+    Page {
+        items: window,
+        response,
+    }
+}
 /// Per the search spec every `limit` defaults to 100 when absent.
 const DEFAULT_PAGE_LIMIT: usize = 100;
 
@@ -2026,6 +2189,73 @@ mod tests {
             assert_eq!(p.response.start_cursor, types::Nullable::Null);
             assert_eq!(p.response.end_cursor, types::Nullable::Null);
         }
+    }
+
+    #[test]
+    fn seek_cursor_round_trips_and_rejects_malformed() {
+        for id in ["", "a", "ab", "abc", "listener-ünïcode"] {
+            for vals in [
+                vec![],
+                vec![SortVal::Null],
+                vec![SortVal::Num(i128::MIN), SortVal::Str("x y".into())],
+            ] {
+                let c = SeekCursor {
+                    vals: vals.clone(),
+                    id: id.to_string(),
+                };
+                let s = c.encode();
+                assert_eq!(s.len() % 4, 0, "{s}");
+                assert!(!s.contains('='));
+                assert_eq!(SeekCursor::decode(&s), Some(c));
+            }
+        }
+        assert_eq!(SeekCursor::decode("short"), None);
+        assert_eq!(SeekCursor::decode(&encode_cursor(7)), None);
+    }
+
+    #[test]
+    fn seek_pagination_resumes_after_a_vanished_cursor_row() {
+        let keys = [SortKey {
+            field: "n".into(),
+            descending: true,
+        }];
+        let rows = |ids: &[(&str, i128)]| -> Vec<(String, i128)> {
+            ids.iter().map(|(i, n)| (i.to_string(), *n)).collect()
+        };
+        let project = |r: &(String, i128), _: &str| SortVal::Num(r.1);
+        let id = |r: &(String, i128)| r.0.clone();
+        let fwd = |after: Option<String>| {
+            models::SearchQueryPageRequest::CursorForwardPagination(
+                models::CursorForwardPagination {
+                    after,
+                    limit: Some(2),
+                },
+            )
+        };
+        let p1 = paginate_seek(
+            rows(&[("a", 4), ("b", 3), ("c", 2), ("d", 1)]),
+            Some(&fwd(None)),
+            &keys,
+            project,
+            id,
+        );
+        let end = match p1.response.end_cursor {
+            types::Nullable::Present(c) => c,
+            types::Nullable::Null => panic!("end cursor"),
+        };
+        // `b` (the cursor row) is gone and `e` (sorting first) was added.
+        let p2 = paginate_seek(
+            rows(&[("e", 9), ("a", 4), ("c", 2), ("d", 1)]),
+            Some(&fwd(Some(end))),
+            &keys,
+            project,
+            id,
+        );
+        assert_eq!(
+            p2.items.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
+            vec!["c", "d"]
+        );
+        assert_eq!(p2.response.total_items, 4);
     }
 
     #[test]
