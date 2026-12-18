@@ -1010,29 +1010,86 @@ impl<'a, K: Clone, V: Clone> Iterator for IterMut<'a, K, V> {
     }
 }
 
-/// Owning iterator of a [`SharedMap`] (clones entries out of shared nodes).
+/// Owning iterator of a [`SharedMap`]. Entries of unshared leaves are moved
+/// out; entries of snapshot-shared leaves are copied one at a time as they are
+/// yielded (#3424), so a partly consumed iterator never copies, or buffers,
+/// the rest of a shared leaf.
 pub struct IntoIter<K, V> {
     /// Subtrees not yet expanded, in ascending order.
     pending: std::collections::VecDeque<Arc<Node<K, V>>>,
-    front: std::collections::VecDeque<(K, Arc<V>)>,
-    back: std::collections::VecDeque<(K, Arc<V>)>,
+    front: Option<LeafCursor<K, V>>,
+    back: Option<LeafCursor<K, V>>,
     remaining: usize,
 }
 
-/// Open a subtree: its entries (moved if unshared, else key-cloned with the
-/// value `Arc` shared) or its children.
+/// The not-yet-yielded entries of one opened leaf.
+enum LeafCursor<K, V> {
+    /// The leaf was uniquely owned: its entries are moved out.
+    Owned(std::vec::IntoIter<(K, Arc<V>)>),
+    /// The leaf is still shared (with a snapshot): entries `lo..hi` remain,
+    /// read in place and copied only when yielded.
+    Shared {
+        node: Arc<Node<K, V>>,
+        lo: usize,
+        hi: usize,
+    },
+}
+
+impl<K: Clone, V> LeafCursor<K, V> {
+    fn take(node: &Arc<Node<K, V>>, i: usize) -> Option<(K, Arc<V>)> {
+        match &**node {
+            Node::Leaf(e) => e.get(i).map(|(k, v)| (k.clone(), Arc::clone(v))),
+            Node::Internal { .. } => None,
+        }
+    }
+
+    fn next_front(&mut self) -> Option<(K, Arc<V>)> {
+        match self {
+            LeafCursor::Owned(it) => it.next(),
+            LeafCursor::Shared { node, lo, hi } => {
+                if *lo >= *hi {
+                    return None;
+                }
+                let e = Self::take(node, *lo);
+                *lo += 1;
+                e
+            }
+        }
+    }
+
+    fn next_back(&mut self) -> Option<(K, Arc<V>)> {
+        match self {
+            LeafCursor::Owned(it) => it.next_back(),
+            LeafCursor::Shared { node, lo, hi } => {
+                if *lo >= *hi {
+                    return None;
+                }
+                *hi -= 1;
+                Self::take(node, *hi)
+            }
+        }
+    }
+}
+
+/// Open a subtree: a cursor over its entries (moved if unshared, else read in
+/// place) or its children.
 enum Opened<K, V> {
-    Leaf(Vec<(K, Arc<V>)>),
+    Leaf(LeafCursor<K, V>),
     Children(Vec<Arc<Node<K, V>>>),
 }
 
 fn open<K: Clone, V>(node: Arc<Node<K, V>>) -> Opened<K, V> {
     match Arc::try_unwrap(node) {
-        Ok(Node::Leaf(e)) => Opened::Leaf(e),
+        Ok(Node::Leaf(e)) => Opened::Leaf(LeafCursor::Owned(e.into_iter())),
         Ok(Node::Internal { children, .. }) => Opened::Children(children),
         Err(shared) => match &*shared {
             Node::Leaf(e) => {
-                Opened::Leaf(e.iter().map(|(k, v)| (k.clone(), Arc::clone(v))).collect())
+                let hi = e.len();
+                Opened::Leaf(LeafCursor::Shared {
+                    node: shared,
+                    lo: 0,
+                    hi,
+                })
             }
             Node::Internal { children, .. } => Opened::Children(children.clone()),
         },
@@ -1043,13 +1100,14 @@ impl<K: Clone, V: Clone> Iterator for IntoIter<K, V> {
     type Item = (K, V);
     fn next(&mut self) -> Option<(K, V)> {
         loop {
-            if let Some((k, v)) = self.front.pop_front() {
-                self.remaining -= 1;
+            if let Some((k, v)) = self.front.as_mut().and_then(LeafCursor::next_front) {
+                self.remaining = self.remaining.saturating_sub(1);
                 return Some((k, unwrap_value(v)));
             }
+            self.front = None;
             match self.pending.pop_front() {
                 Some(node) => match open(node) {
-                    Opened::Leaf(e) => self.front.extend(e),
+                    Opened::Leaf(c) => self.front = Some(c),
                     Opened::Children(c) => {
                         for child in c.into_iter().rev() {
                             self.pending.push_front(child);
@@ -1057,8 +1115,8 @@ impl<K: Clone, V: Clone> Iterator for IntoIter<K, V> {
                     }
                 },
                 None => {
-                    let (k, v) = self.back.pop_front()?;
-                    self.remaining -= 1;
+                    let (k, v) = self.back.as_mut()?.next_front()?;
+                    self.remaining = self.remaining.saturating_sub(1);
                     return Some((k, unwrap_value(v)));
                 }
             }
@@ -1072,18 +1130,19 @@ impl<K: Clone, V: Clone> Iterator for IntoIter<K, V> {
 impl<K: Clone, V: Clone> DoubleEndedIterator for IntoIter<K, V> {
     fn next_back(&mut self) -> Option<(K, V)> {
         loop {
-            if let Some((k, v)) = self.back.pop_back() {
-                self.remaining -= 1;
+            if let Some((k, v)) = self.back.as_mut().and_then(LeafCursor::next_back) {
+                self.remaining = self.remaining.saturating_sub(1);
                 return Some((k, unwrap_value(v)));
             }
+            self.back = None;
             match self.pending.pop_back() {
                 Some(node) => match open(node) {
-                    Opened::Leaf(e) => self.back.extend(e),
+                    Opened::Leaf(c) => self.back = Some(c),
                     Opened::Children(c) => self.pending.extend(c),
                 },
                 None => {
-                    let (k, v) = self.front.pop_back()?;
-                    self.remaining -= 1;
+                    let (k, v) = self.front.as_mut()?.next_back()?;
+                    self.remaining = self.remaining.saturating_sub(1);
                     return Some((k, unwrap_value(v)));
                 }
             }
@@ -1101,8 +1160,8 @@ impl<K: Clone, V: Clone> IntoIterator for SharedMap<K, V> {
     fn into_iter(self) -> IntoIter<K, V> {
         IntoIter {
             pending: self.root.into_iter().collect(),
-            front: std::collections::VecDeque::new(),
-            back: std::collections::VecDeque::new(),
+            front: None,
+            back: None,
             remaining: self.len,
         }
     }

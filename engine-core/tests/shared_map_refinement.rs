@@ -426,3 +426,64 @@ fn into_iter_is_lazy() {
         }
     }
 }
+
+/// A key whose clones are counted, to observe copies of shared leaf entries.
+#[derive(Debug)]
+struct CountedKey(u16, std::rc::Rc<std::cell::Cell<usize>>);
+impl Clone for CountedKey {
+    fn clone(&self) -> Self {
+        self.1.set(self.1.get() + 1);
+        CountedKey(self.0, self.1.clone())
+    }
+}
+impl PartialEq for CountedKey {
+    fn eq(&self, o: &Self) -> bool {
+        self.0 == o.0
+    }
+}
+impl Eq for CountedKey {}
+impl PartialOrd for CountedKey {
+    fn partial_cmp(&self, o: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(o))
+    }
+}
+impl Ord for CountedKey {
+    fn cmp(&self, o: &Self) -> std::cmp::Ordering {
+        self.0.cmp(&o.0)
+    }
+}
+
+/// #3424: the owning iterator over a snapshot-shared map streams entries out
+/// of the shared leaf one at a time: it copies only the entries it yields,
+/// never buffering (key-cloning) the rest of the leaf it reached.
+#[test]
+fn into_iter_copies_only_yielded_entries_of_shared_leaves() {
+    let c = std::rc::Rc::new(std::cell::Cell::new(0));
+    let m: SharedMap<CountedKey, u32> = (0..5000u16)
+        .map(|k| (CountedKey(k, c.clone()), u32::from(k)))
+        .collect();
+    let snap = m.clone();
+    c.set(0);
+    let mut it = m.into_iter();
+    assert_eq!(it.next().unwrap().0 .0, 0);
+    assert_eq!(it.next_back().unwrap().0 .0, 4999);
+    assert_eq!(c.get(), 2, "only the yielded keys are copied");
+    // Draining the rest copies each remaining key exactly once.
+    let rest: Vec<u16> = it.map(|(k, _)| k.0).collect();
+    assert_eq!(rest, (1..4999).collect::<Vec<_>>());
+    assert_eq!(c.get(), 5000);
+    assert_eq!(snap.len(), 5000);
+    // Front and back meeting inside one shared leaf agree with BTreeMap.
+    let small: SharedMap<u16, u32> = (0..20).map(|k| (k, u32::from(k))).collect();
+    let _keep = small.clone();
+    let mut it = small.into_iter();
+    let mut got = Vec::new();
+    while let Some((k, _)) = it.next() {
+        got.push(k);
+        if let Some((k, _)) = it.next_back() {
+            got.push(k);
+        }
+    }
+    got.sort_unstable();
+    assert_eq!(got, (0..20).collect::<Vec<_>>());
+}
