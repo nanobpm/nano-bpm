@@ -26669,3 +26669,100 @@ async fn oversized_identity_state_still_admits_deletions_but_refuses_growth() {
     assert!(size().await > limit, "still oversized after the deletions");
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #3053: end-to-end acknowledgment for a startup seed captured BEFORE the
+/// first stamped identity change but delivered AFTER it. The peer missed a
+/// legacy (unstamped) user, so the revision-0 seed's merge must refuse to
+/// add it, and the peer must therefore NOT acknowledge the install: it
+/// answers the distinct incomplete status, the sender recaptures, and the
+/// refreshed seed is acknowledged with the user present.
+#[tokio::test]
+async fn an_incomplete_seed_merge_is_not_acknowledged_until_refreshed() {
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    let node0 = clustered_node(0);
+    let node1 = clustered_node(1);
+    let p0 = node0.engine.deploy_partition().clone();
+    let identity = |command: IdentityCommand, stamp: bool| {
+        let p0 = p0.clone();
+        async move {
+            p0.with(move |j| {
+                j.apply_synced(Command::Identity {
+                    command,
+                    local_users_enabled: false,
+                    stamp_revisions: stamp,
+                })
+                .map(|events| events.as_ref().clone())
+            })
+            .await
+            .expect("partition 0 accepts")
+        }
+    };
+    let init = identity(IdentityCommand::Initialize(Default::default()), false).await;
+    node1
+        .install_replicated_deployment(init, None)
+        .await
+        .expect("the legacy initialize installs");
+    // A legacy create node 1 never receives.
+    identity(
+        IdentityCommand::CreateUser {
+            username: "bob".into(),
+            name: "Bob".into(),
+            email: "bob@example.com".into(),
+            password_hash: "$argon2id$v=19$m=19456,t=2,p=1$c2FsdA$aGFzaA".into(),
+        },
+        false,
+    )
+    .await;
+    // The startup seed is captured now, before the first stamped change...
+    let captured: Vec<Event> = p0
+        .with(|j| deployment_replication_events(j))
+        .await
+        .into_iter()
+        .filter(|e| matches!(e, Event::IdentityChanged { .. }))
+        .collect();
+    assert!(!captured.is_empty(), "the seed carries the identity sync");
+    // ...and delivered after one.
+    let stamped = identity(
+        IdentityCommand::CreateGroup {
+            group_id: "eng".into(),
+            name: "eng".into(),
+            description: String::new(),
+        },
+        true,
+    )
+    .await;
+    node1
+        .install_replicated_deployment(stamped, None)
+        .await
+        .expect("the stamped change installs");
+
+    let refused = node1
+        .install_replicated_deployment(captured.clone(), None)
+        .await
+        .expect_err("an incomplete merge is never acknowledged");
+    assert_eq!(refused.0, IDENTITY_SYNC_INCOMPLETE_STATUS);
+    assert_eq!(
+        seed_batch_reply_outcome(refused.0),
+        SeedBatchReply::Incomplete
+    );
+    // Resending the same capture can never complete: it is refused again,
+    // and replaying it (as a restart's recovery would) does not fail.
+    let again = node1
+        .install_replicated_deployment(captured, None)
+        .await
+        .expect_err("the stale capture stays incomplete");
+    assert_eq!(again.0, IDENTITY_SYNC_INCOMPLETE_STATUS);
+
+    // The sender's refresh: a fresh capture of partition 0 is acknowledged.
+    let fresh = p0.with(|j| deployment_replication_events(j)).await;
+    node1
+        .install_replicated_deployment(fresh, None)
+        .await
+        .expect("the refreshed seed is acknowledged");
+    for handle in node1.engine.all() {
+        let has_bob = handle
+            .with(|j| j.engine().state().identity.users.contains_key("bob"))
+            .await;
+        assert!(has_bob, "the refreshed seed delivered the missed user");
+    }
+}

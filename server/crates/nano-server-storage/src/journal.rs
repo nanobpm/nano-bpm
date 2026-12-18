@@ -26,9 +26,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{
-    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstanceSnapshot,
-    JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance, ProcessInstanceState,
-    State, TimerState, UserTaskState, Value, encode_record_json,
+    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstallReceipt,
+    InstanceSnapshot, JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance,
+    ProcessInstanceState, State, TimerState, UserTaskState, Value, encode_record_json,
 };
 use tokio::sync::oneshot;
 
@@ -2644,9 +2644,18 @@ impl Journal {
     ///
     /// Refused on a fenced journal (#2447): the partition is out of service.
     pub fn install_deployment(&mut self, events: &[Event]) -> Result<(), EngineError> {
+        self.install_deployment_receipt(events).map(|_| ())
+    }
+
+    /// [`install_deployment`](Self::install_deployment), returning the
+    /// engine's [`InstallReceipt`] (#3053) so a peer can report an identity
+    /// sync that merged incompletely instead of acknowledging it.
+    pub fn install_deployment_receipt(
+        &mut self,
+        events: &[Event],
+    ) -> Result<InstallReceipt, EngineError> {
         self.admit_write()?;
-        self.engine.install_deployment(events);
-        Ok(())
+        Ok(self.engine.install_deployment_receipt(events))
     }
 
     /// Installs a deployment seed onto a freshly rebuilt engine, keeping every
@@ -2701,14 +2710,28 @@ impl Journal {
         events: &[Event],
         operation_reference: Option<i64>,
     ) -> Result<Commit, EngineError> {
+        self.install_deployment_durable_receipt(events, operation_reference)
+            .map(|(commit, _)| commit)
+    }
+
+    /// [`install_deployment_durable_ref`](Self::install_deployment_durable_ref),
+    /// also returning the engine's [`InstallReceipt`] (#3053). The events are
+    /// journaled either way: replaying an incomplete merge is the same
+    /// idempotent merge, so recovery never fails on it.
+    pub fn install_deployment_durable_receipt(
+        &mut self,
+        events: &[Event],
+        operation_reference: Option<i64>,
+    ) -> Result<(Commit, InstallReceipt), EngineError> {
         self.admit_write()?;
-        self.engine.install_deployment(events);
+        let receipt = self.engine.install_deployment_receipt(events);
         let deployed: Vec<Event> = events
             .iter()
             .filter(|e| e.is_deployment())
             .cloned()
             .collect();
-        self.persist_with(&Arc::new(deployed), operation_reference)
+        let commit = self.persist_with(&Arc::new(deployed), operation_reference)?;
+        Ok((commit, receipt))
     }
 
     /// Wires the disk-backed variable spill. `budget` is the maximum number of
