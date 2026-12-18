@@ -456,6 +456,12 @@
     }
   },
   {
+    "FanoutTeardownForced": {
+      "key": 41,
+      "partition": 0
+    }
+  },
+  {
     "GatewayRouteSelected": {
       "element_id": "g",
       "element_instance_key": 2,

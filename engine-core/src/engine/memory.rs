@@ -177,6 +177,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
@@ -1618,7 +1619,10 @@ impl Engine {
 /// pre-#3049 build silently drops the unknown `forced` flag of a
 /// `CancelInstance` continuation and would run the torn-down descendants'
 /// `canceling` listeners; writing v11 makes it refuse the snapshot as a
-/// typed `FormatMismatch` instead. Before any forced teardown the snapshot
+/// typed `FormatMismatch` instead. Its migrate-by-replay fallback is fenced
+/// too: the journal carries an [`crate::Event::FanoutTeardownForced`] before
+/// the first forced record, a variant such a build rejects as
+/// `UnknownVariant` (fail closed). Before any forced teardown the snapshot
 /// keeps the version the earlier latches pick.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 11;
 

@@ -4425,6 +4425,14 @@ impl Journal {
         self.engine.set_fanout_cap_ceiling_for_test(ceiling);
     }
 
+    /// Test-only: lowers every bounded fan-out byte budget this journal's
+    /// engine applies, whatever the entry's mark, so a replicated test can
+    /// split a teardown at small scale (#3558).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_fanout_byte_budget_ceiling_for_test(&mut self, ceiling: u64) {
+        self.engine.set_fanout_byte_budget_ceiling_for_test(ceiling);
+    }
+
     #[cfg(feature = "test-hooks")]
     pub fn set_activation_budget_for_test(&mut self, budget: u32) {
         self.engine.set_activation_budget_for_test(budget);

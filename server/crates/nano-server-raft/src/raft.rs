@@ -14511,6 +14511,38 @@ mod tests {
         }
     }
 
+    /// An in-process transport whose member `legacy` lacks only `feature`
+    /// (it advertises every other capability), so one rolling-upgrade gate
+    /// is isolated while the others stay marked.
+    struct LacksFeature {
+        inner: crate::raft_net::LocalCluster,
+        legacy: NodeId,
+        feature: &'static str,
+    }
+
+    impl RaftTransport for LacksFeature {
+        fn send<'a>(
+            &'a self,
+            target: NodeId,
+            partition: u64,
+            req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            self.inner.send(target, partition, req)
+        }
+
+        fn peer_supports<'a>(
+            &'a self,
+            target: NodeId,
+            feature: &'static str,
+        ) -> futures_util::future::BoxFuture<'a, bool> {
+            let ok = target != self.legacy || feature != self.feature;
+            Box::pin(async move { ok })
+        }
+    }
+
     /// Boots a 3-voter p0 group (node 0 leader) over `transport`, perturbs
     /// follower 2's chain, proposes past the next digest point and reports
     /// whether follower 2 fail-stopped on a divergence.
@@ -17101,6 +17133,169 @@ mod tests {
         assert!(marked, "an all-new group marks the entry");
         assert_eq!(correlated, 3, "the marked entry is capped");
         assert!(pending.iter().all(|p| *p == 1), "continuation: {pending:?}");
+    }
+
+    /// Boots a 3-voter p0 group over `transport` with a fan-out test ceiling
+    /// of 3 records and 2 KiB, parks one instance on a call activity whose called instance
+    /// holds 8 user tasks under a signal boundary, broadcasts the signal and
+    /// returns: whether the committed entry was marked
+    /// `fanout_teardown_continuations`, whether the broadcast entry recorded
+    /// a forced teardown continuation (with its #3558 replay fence), and
+    /// each replica's `fanout_teardown_continuations_required` latch. The
+    /// replicas are asserted byte-identical.
+    async fn teardown_on_group(
+        cluster: crate::raft_net::LocalCluster,
+        transport: Arc<dyn RaftTransport>,
+    ) -> (bool, bool, Vec<bool>) {
+        let mut parts = Vec::new();
+        let mut engines = Vec::new();
+        for id in 0u64..3 {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine
+                .with(|j| {
+                    j.set_fanout_cap_ceiling_for_test(3);
+                    j.set_fanout_byte_budget_ceiling_for_test(2 * 1024);
+                })
+                .await;
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                engine.clone(),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+            engines.push(engine);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0u64..3 {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await
+        );
+        let mut child = ProcessBuilder::new("wide-child")
+            .start_event("cs")
+            .parallel_gateway("fork")
+            .parallel_gateway("join")
+            .end_event("ce")
+            .connect("cs", "fork")
+            .connect("join", "ce");
+        for i in 0..8 {
+            let t = format!("ct{i}");
+            child = child
+                .user_task(t.clone())
+                .connect("fork", t.clone())
+                .connect(t, "join");
+        }
+        let parent = ProcessBuilder::new("await-signal")
+            .start_event("start")
+            .call_activity("call", "wide-child")
+            .end_event("end")
+            .end_event("after")
+            .connect("start", "call")
+            .connect("call", "end")
+            .signal_boundary_event("sig", "call", "all-clear")
+            .connect("sig", "after")
+            .build()
+            .expect("valid parent");
+        parts[0]
+            .propose(
+                Command::DeployProcess(child.build().expect("valid child")),
+                1_000,
+            )
+            .await
+            .expect("deploy child");
+        parts[0]
+            .propose(Command::DeployProcess(parent), 1_001)
+            .await
+            .expect("deploy parent");
+        parts[0]
+            .propose(Command::create_instance("await-signal"), 1_002)
+            .await
+            .expect("create");
+        let events = parts[0]
+            .propose(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                2_000,
+            )
+            .await
+            .expect("broadcast");
+        let forced = events.iter().any(|e| {
+            matches!(e, Event::FanoutContinuationRecorded { continuation, .. }
+                if continuation.is_forced_teardown())
+        });
+        let fenced = events
+            .iter()
+            .any(|e| matches!(e, Event::FanoutTeardownForced { .. }));
+        assert_eq!(forced, fenced, "a forced record travels with its fence");
+        let idx = last_log_index(&parts[0]);
+        for p in &parts {
+            assert!(applied_at_least(p, idx).await, "every replica applies");
+        }
+        let mut latched = Vec::new();
+        for e in &engines {
+            latched.push(
+                e.with(|j| j.engine().fanout_teardown_continuations_required())
+                    .await,
+            );
+        }
+        assert_byte_identical(
+            &[&engines[0], &engines[1], &engines[2]],
+            "after the teardown broadcast",
+        )
+        .await;
+        let marked = cluster_capability_gate(
+            &parts[0].raft,
+            transport.as_ref(),
+            nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+        )
+        .await;
+        for p in &parts {
+            p.raft.shutdown().await.ok();
+        }
+        (marked, forced, latched)
+    }
+
+    /// #3558 review: the `fanout_teardown_continuations` entry mark, driven
+    /// through Raft apply. While a member lacks the capability the leader
+    /// marks nothing and every replica tears the oversized recipient down
+    /// inline (no forced continuation, no latch); in an all-capable group the
+    /// mark reaches every replica's apply, which splits the teardown into a
+    /// forced continuation. Removing the apply-side setter fails the control.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn teardown_continuation_mark_reaches_raft_apply() {
+        use crate::raft_net::LocalCluster;
+        let cluster = LocalCluster::default();
+        // The legacy member lacks only the teardown capability, so the
+        // entry is still byte-bounded and the inline path is the gate's.
+        let mixed: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+            inner: cluster.clone(),
+            legacy: 2,
+            feature: nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+        });
+        let (marked, forced, latched) = teardown_on_group(cluster, mixed).await;
+        assert!(!marked, "a mixed-version group never marks an entry");
+        assert!(!forced, "inline teardown records no forced continuation");
+        assert_eq!(latched, vec![false; 3]);
+
+        let cluster = LocalCluster::default();
+        let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let (marked, forced, latched) = teardown_on_group(cluster, all_new).await;
+        assert!(marked, "an all-new group marks the entry");
+        assert!(forced, "the marked entry splits the teardown");
+        assert_eq!(latched, vec![true; 3]);
     }
 
     /// #2700 mixed-version fence: an older replica ignores the replicated

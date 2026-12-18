@@ -114,6 +114,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
@@ -346,7 +347,24 @@ impl Engine {
     /// leader wrote replays unbounded (`u64::MAX`) everywhere; tests lower it
     /// to exercise byte-bounded chunking at small scale.
     pub fn set_fanout_byte_budget(&mut self, budget: u64) {
-        self.fanout_byte_budget = budget;
+        // The legacy marker keeps its meaning; only a bounded budget is
+        // lowered by the test ceiling.
+        self.fanout_byte_budget = if budget == super::fanout::LEGACY_FANOUT_BYTE_BUDGET {
+            budget
+        } else {
+            budget.min(self.fanout_byte_budget_ceiling)
+        };
+    }
+
+    /// Test-only: lowers every bounded fan-out byte budget this engine is
+    /// later given (including the Raft apply loop's per-entry budget; the
+    /// legacy unbounded marker stays), so a replicated test can split a
+    /// teardown with a small model (#3558). Production never sets it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_fanout_byte_budget_ceiling_for_test(&mut self, ceiling: u64) {
+        self.fanout_byte_budget_ceiling = ceiling;
+        self.set_fanout_byte_budget(self.fanout_byte_budget);
     }
 
     /// Enables (#3049) splitting an interrupting signal recipient's
@@ -924,6 +942,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,

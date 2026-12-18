@@ -70,6 +70,9 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             state.pending_fanouts.insert(*key, continuation.clone());
             state.fanout_continuations_latched = true;
         }
+        Event::FanoutTeardownForced { .. } => {
+            state.fanout_teardown_latched = true;
+        }
         Event::FanoutContinuationCleared { key, .. } => {
             state.pending_fanouts.remove(key);
         }
