@@ -7,6 +7,11 @@ Nano serves the Camunda exporting control API (#3276):
 - `GET /v2/exporting` reports the aggregated phase (`MIXED` unless every
   replica agrees).
 
+With authorizations enabled, all three endpoints require `EXPORTER:PAUSE`
+(Zeebe's permission). A caller without it gets `403 FORBIDDEN` and no phase,
+including on the status read and when the gateway forwards to a partition
+leader (the check runs on the node that serves the phase).
+
 Soft pause (`?soft=true`) is refused with `503` until #3430 lands.
 
 While exporting is paused, the journal is not compacted past the position the
