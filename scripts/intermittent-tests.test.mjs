@@ -2185,6 +2185,47 @@ test("namesDir: the changed file's directory, as a whole path, never the repo ro
   assert.equal(namesDir("at /home/runner/work/a/b/server: x", "server/Cargo.lock"), true);
 });
 
+// #3058: a cold-read change in nano-server-console / nano-server-storage broke
+// the gateway binary's inline `console_api::tests` deterministically; the
+// watcher filed it as intermittent because the binary's own crate root and
+// module were untouched. Both crates are path dependencies of the binary.
+test("a change to a path dependency of a bin target's crate is not intermittent (#3058)", () => {
+  const repoFiles = [
+    "server/Cargo.toml",
+    "server/src/main.rs",
+    "server/src/console_api.rs",
+    "server/crates/nano-server-console/Cargo.toml",
+    "server/crates/nano-server-console/src/history.rs",
+    "server/crates/nano-server-storage/Cargo.toml",
+    "server/crates/nano-server-storage/src/history_cold.rs",
+    "server/crates/nano-server-storage/src/readstore.rs",
+  ];
+  const manifests = {
+    "server/Cargo.toml":
+      '[package]\nname = "nanobpm-gateway-rest-server"\n[dependencies]\nnano-server-console = { path = "crates/nano-server-console" }\n',
+    "server/crates/nano-server-console/Cargo.toml":
+      '[package]\nname = "nano-server-console"\n[dependencies]\nnano-server-storage = { path = "../nano-server-storage" }\n',
+    "server/crates/nano-server-storage/Cargo.toml": '[package]\nname = "nano-server-storage"\n[dependencies]\n',
+  };
+  const crateDirs = rustPathDepDirs("nanobpm-gateway-rest-server", repoFiles, (p) => manifests[p] ?? null);
+  assert.deepEqual([...crateDirs].sort(), ["server", "server/crates/nano-server-console", "server/crates/nano-server-storage"]);
+  const t = {
+    framework: "nextest",
+    binary: "nanobpm-gateway-rest-server::bin/nanobpm-gateway-rest-server",
+    test: "console_api::tests::archived_instances_are_served_from_the_history_archive",
+    name: "nanobpm-gateway-rest-server::bin/nanobpm-gateway-rest-server console_api::tests::archived_instances_are_served_from_the_history_archive",
+  };
+  for (const f of [
+    "server/crates/nano-server-console/src/history.rs",
+    "server/crates/nano-server-storage/src/history_cold.rs",
+    "server/crates/nano-server-storage/src/readstore.rs",
+  ]) {
+    const c = classify(t, [f], { repoFiles, crateDirs });
+    assert.equal(c.intermittent, false, f);
+    assert.match(c.reason, /path dependency/);
+  }
+});
+
 // #2965: distinct full test names stay distinct (no prefix/substring collapse),
 // and one failure never suppresses an unrelated one in the same run.
 test("upsert: a run whose URL is a prefix of a listed run is still a new run (#2965)", () => {
