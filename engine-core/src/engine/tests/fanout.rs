@@ -1819,6 +1819,7 @@ fn mixed_timer_backlog_shares_one_budget_per_tick() {
         ))
         .unwrap();
     let publish_go = |ttl: u64| Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "go".into(),
         correlation_key: "g".into(),
         variables: BTreeMap::new(),
@@ -1842,6 +1843,7 @@ fn mixed_timer_backlog_shares_one_budget_per_tick() {
     for i in 0..8 {
         engine
             .apply_command(Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "nobody-listens".into(),
                 correlation_key: format!("k{i}"),
                 variables: BTreeMap::new(),
@@ -1926,6 +1928,7 @@ fn cap_one_ticks_serve_every_backlogged_source_each_tick() {
         engine.now = base + 10 * i;
         engine
             .apply_command(Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "nobody-listens".into(),
                 correlation_key: format!("k{i}"),
                 variables: BTreeMap::new(),

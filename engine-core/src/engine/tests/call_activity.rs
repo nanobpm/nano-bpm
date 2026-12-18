@@ -2913,6 +2913,7 @@ mod stranded_completion_net {
             // A late message for the closed subscription starts nothing.
             let late = leader
                 .apply_command(Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "m".into(),
                     correlation_key: "7".into(),
                     variables: Default::default(),

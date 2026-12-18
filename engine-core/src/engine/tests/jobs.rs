@@ -3024,6 +3024,7 @@ fn business_ids_outside_the_spec_range_are_rejected_on_every_command() {
     // Message publish / correlate.
     let err = engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "m".into(),
             correlation_key: "k".into(),
             variables: BTreeMap::new(),

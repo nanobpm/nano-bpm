@@ -8215,6 +8215,7 @@ fn message_start_correlation_is_recorded() {
     let def_key = engine.state().processes["order-flow"].key;
     let events = engine
         .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: "order-placed".into(),
             correlation_key: "c-1".into(),
             variables: BTreeMap::new(),

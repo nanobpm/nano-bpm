@@ -311,6 +311,7 @@ fn message_buffering_journal_replays_through_typed_decoder() {
         .build()
         .unwrap();
     let publish = |key: &str, ttl: u64| Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "paid".into(),
         correlation_key: key.into(),
         variables: Default::default(),
@@ -616,6 +617,7 @@ fn pre_1943_partition_zero_deliveries_replay_across_the_upgrade_boundary() {
     // The partition-0 copy of a buffered publication whose hash partition (1)
     // minted `message_key`.
     let deliver = |message_key: Key, id: &str| Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "go".into(),
         correlation_key: key.clone(),
         variables: Default::default(),

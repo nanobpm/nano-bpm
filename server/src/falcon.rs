@@ -2553,6 +2553,7 @@ async fn handle_client_frame_body(
             time_to_live,
             message_id,
             deadline,
+            synchronous_correlation,
         } => {
             // Only an OMITTED key selects the minting path: a present but
             // unparseable key is a corrupt publication identity and must be
@@ -2590,6 +2591,7 @@ async fn handle_client_frame_body(
                         time_to_live,
                         message_id,
                         deadline,
+                        synchronous_correlation,
                     },
                 )
                 .await

@@ -1298,6 +1298,13 @@ pub enum ClientFrame {
         /// `timeToLive`; absent = no externally fixed deadline.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         deadline: Option<u64>,
+        /// A synchronous `POST /messages/correlation` (#3454): the peer
+        /// authorizes it against the matched process, not `MESSAGE:CREATE`.
+        /// Additive: absent (a legacy frame, or a publication) is `false`,
+        /// and `false` is not serialized. Only sent to a peer advertising
+        /// [`cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ`].
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        synchronous_correlation: bool,
     },
     /// **Intra-cluster only.** A gateway fans a broadcast signal out to this
     /// peer (#2168) so it correlates the signal against the open signal

@@ -923,7 +923,7 @@ pub fn required_features_for_with(
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
         FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
-        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK, FEATURE_MESSAGE_CORRELATION_AUTHZ,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
@@ -1127,6 +1127,12 @@ pub fn required_features_for_with(
                 } if time_to_live.is_some_and(|ttl| ttl > 0) || message_id.is_some() => {
                     FEATURE_MESSAGE_BUFFERING
                 }
+                // #3454: a legacy peer would authorize a synchronous
+                // correlation as a publication and diverge.
+                Command::CorrelateMessage {
+                    synchronous_correlation: true,
+                    ..
+                } => FEATURE_MESSAGE_CORRELATION_AUTHZ,
                 Command::CancelInstance {
                     terminate_suspended: true,
                     ..

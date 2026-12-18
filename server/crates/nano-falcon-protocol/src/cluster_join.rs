@@ -451,6 +451,17 @@ pub const FEATURE_INSTALL_DEPLOYMENT_TRANSFER: &str = "install-deployment-transf
 pub const FEATURE_RECEIVE_TASK: &str =
     nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY;
 
+/// Synchronous message-correlation authorization (#3454): this binary
+/// decodes `CorrelateMessage::synchronous_correlation` and the
+/// `PublishMessage` frame's `synchronousCorrelation`, and authorizes such a
+/// correlation against the process of what it matches
+/// (`UPDATE_PROCESS_INSTANCE` / `CREATE_PROCESS_INSTANCE`) instead of
+/// `MESSAGE:CREATE`. An older binary ignores the flag and would authorize the
+/// same entry as a publication, diverging under an enforcing policy, so an
+/// entry or frame carrying it never ships to a peer that does not advertise
+/// this, and the gateway sets it only while every peer does.
+pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -501,6 +512,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ADHOC_SCRIPT_TOOLS,
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,
+    FEATURE_MESSAGE_CORRELATION_AUTHZ,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
