@@ -1829,10 +1829,10 @@ fn advancing_a_handoff_keeps_its_quota_slot_and_expiry() {
 }
 
 /// Review #3371 (round 6): two FIRST-TIME handoffs that overlap in one
-/// browser (no app cookie yet). Each `begin` mints and binds its own fresh
-/// credential, then the browser keeps only the last `Set-Cookie`. Both
-/// redemptions, made with that surviving cookie, must succeed and leave the
-/// browser authenticated to both apps under the one credential it holds.
+/// browser (no app cookie yet). The second `begin` reuses the credential the
+/// first minted for this console session, so both set the same cookie and
+/// the cookie never changes mid-flight; both redemptions succeed and leave
+/// the browser authenticated to both apps under that one credential.
 #[tokio::test]
 async fn overlapping_first_time_handoffs_without_a_cookie_both_authenticate() {
     let login = login(Some("https://apps.example.com"));
@@ -1845,7 +1845,7 @@ async fn overlapping_first_time_handoffs_without_a_cookie_both_authenticate() {
         let (_, pb) = begin_url(&app, &cookie, b).await;
         let ba = begin(&app, &pa, None).await;
         let bb = begin(&app, &pb, None).await;
-        // The browser's jar: the last cookie write wins.
+        assert_eq!(ba.1, bb.1, "{a}/{b}: overlapping begins set one cookie");
         let jar = bb.1.clone();
         let sa = finish_handoff(&app, &cookie, a, ba.0, ba.1).await;
         let sb = finish_handoff(&app, &cookie, b, bb.0, bb.1).await;
@@ -1868,12 +1868,12 @@ async fn overlapping_first_time_handoffs_without_a_cookie_both_authenticate() {
     }
 }
 
-/// The sibling acceptance above is scoped to one console session: a fresh
-/// credential minted for another console session's first `begin` never
-/// redeems this session's token.
+/// The credential reused by first-time `begin`s is scoped to one console
+/// session and to the handoff TTL, and redemption accepts only the exact
+/// credential a handoff is bound to.
 #[test]
-fn a_fresh_credential_of_another_console_session_never_redeems() {
-    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+fn first_time_credential_is_reused_only_within_its_console_session_and_ttl() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(10_000)));
     let now = 1_000;
     let s1 = console.create_at(alice(), None, now).unwrap().id;
     let s2 = console.create_at(alice(), None, now).unwrap().id;
@@ -1881,55 +1881,35 @@ fn a_fresh_credential_of_another_console_session_never_redeems() {
         AppOrigin::parse("https://apps.example.com").unwrap(),
         Arc::clone(&console),
     );
-    let h1 = apps
-        .mint_at(&s1, "acme", "https://c.example.com", now)
-        .unwrap();
-    let h2 = apps
-        .mint_at(&s2, "acme", "https://c.example.com", now)
-        .unwrap();
-    let c1 = random_token(32).unwrap();
-    let c2 = random_token(32).unwrap();
-    let c3 = random_token(32).unwrap();
-    let (b1, _) = apps.bind_fresh_at(&h1, "acme", &c1, now).unwrap();
-    let (_b2, _) = apps.bind_fresh_at(&h2, "acme", &c2, now).unwrap();
-    let t1 = apps.issue_at(&b1, &s1, "acme", now).unwrap();
-    // A credential that was never minted fresh by `begin` is no sibling.
-    assert!(apps.redeem_at(&t1, "acme", &c3, now).is_none());
-    let h1 = apps
-        .mint_at(&s1, "acme", "https://c.example.com", now)
-        .unwrap();
-    let (b1, _) = apps.bind_fresh_at(&h1, "acme", &c1, now).unwrap();
-    let t1 = apps.issue_at(&b1, &s1, "acme", now).unwrap();
-    // Another session's fresh credential is no sibling either.
-    assert!(apps.redeem_at(&t1, "acme", &c2, now).is_none());
-    // An existing (non-fresh) bind accepts only its own credential.
-    let h1 = apps
-        .mint_at(&s1, "acme", "https://c.example.com", now)
-        .unwrap();
-    let (b1, _) = apps.bind_at(&h1, "acme", &c3, now).unwrap();
-    let t1 = apps.issue_at(&b1, &s1, "acme", now).unwrap();
-    assert!(apps.redeem_at(&t1, "acme", &c1, now).is_none());
-    // A sibling within its TTL counts (the positive control)...
-    let h1 = apps
-        .mint_at(&s1, "acme", "https://c.example.com", now)
-        .unwrap();
-    let c4 = random_token(32).unwrap();
-    let (b1, _) = apps.bind_fresh_at(&h1, "acme", &c4, now).unwrap();
-    let t1 = apps.issue_at(&b1, &s1, "acme", now).unwrap();
-    assert!(apps.redeem_at(&t1, "acme", &c1, now + 1).is_some());
-    assert!(apps.lookup_at(&c1, "acme", now + 1).is_some());
-    // ...and past it (c1 was minted at `now`) no longer does.
-    let mid = now + HANDOFF_TTL_SECS / 2;
-    let h1 = apps
-        .mint_at(&s1, "acme", "https://c.example.com", mid)
-        .unwrap();
-    let c5 = random_token(32).unwrap();
-    let (b1, _) = apps.bind_fresh_at(&h1, "acme", &c5, mid).unwrap();
-    let t1 = apps.issue_at(&b1, &s1, "acme", mid).unwrap();
-    assert!(
-        apps.redeem_at(&t1, "acme", &c1, now + HANDOFF_TTL_SECS)
-            .is_none()
-    );
+    let mint = |s: &str, at| {
+        apps.mint_at(s, "acme", "https://c.example.com", at)
+            .unwrap()
+    };
+    let (h1, h2, h3) = (mint(&s1, now), mint(&s1, now), mint(&s2, now));
+    let (b1, _, c1) = apps.bind_new_at(&h1, "acme", now).unwrap();
+    let (b2, _, c2) = apps.bind_new_at(&h2, "acme", now + 1).unwrap();
+    let (_b3, _, c3) = apps.bind_new_at(&h3, "acme", now).unwrap();
+    // Same console session: reused. Another console session: its own.
+    assert_eq!(c1, c2);
+    assert_ne!(c1, c3);
+    // A token redeems only with the exact bound credential.
+    let t1 = apps.issue_at(&b1, &s1, "acme", now + 1).unwrap();
+    assert!(apps.redeem_at(&t1, "acme", &c3, now + 1).is_none());
+    let t2 = apps.issue_at(&b2, &s1, "acme", now + 1).unwrap();
+    assert!(apps.redeem_at(&t2, "acme", &c2, now + 1).is_some());
+    // Each reuse extends it, so a begin within the TTL of the LAST reuse
+    // still gets it...
+    let later = now + 1 + HANDOFF_TTL_SECS - 1;
+    let h4 = mint(&s1, later);
+    let (_, _, c4) = apps.bind_new_at(&h4, "acme", later).unwrap();
+    assert_eq!(c1, c4);
+    // ...and one past it gets a new credential.
+    let lapsed = later + HANDOFF_TTL_SECS;
+    let h5 = mint(&s1, lapsed);
+    let (_, _, c5) = apps.bind_new_at(&h5, "acme", lapsed).unwrap();
+    assert_ne!(c1, c5);
+    // An unknown handle binds nothing and reveals no credential.
+    assert!(apps.bind_new_at("nope", "acme", lapsed).is_none());
 }
 
 /// Review #3371 (round 6): with no session handle captured, the app cookie

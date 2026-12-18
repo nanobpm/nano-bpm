@@ -31,9 +31,10 @@
 //!   app, so overlapping handoffs and redemptions for different apps cannot
 //!   overwrite each other's state: each grant is a separate server-side entry
 //!   keyed by (credential, app). Two first-time handoffs that overlap before
-//!   the browser holds a credential each mint one, and the browser keeps the
-//!   last; either handoff then redeems with any fresh credential of the same
-//!   console session (see `Handoffs::fresh`). A grant is valid only for its app's proxy
+//!   the browser holds a credential all get the
+//!   same one: `begin` reuses the credential it already minted for that
+//!   console session (see `Handoffs::fresh`), so the cookie never changes
+//!   mid-flight. A grant is valid only for its app's proxy
 //!   path on the app origin, and only while the console session it was minted
 //!   from is live (logout revokes it). [`AppSessionProvider`] abstains everywhere else, so
 //!   `/v2` rejects it;
@@ -283,15 +284,16 @@ struct Handoffs {
     /// Every slot in expiry order (the TTL is constant). Entries already
     /// redeemed or evicted are skipped when they reach the front.
     expiry: VecDeque<(u64, [u8; 32])>,
-    /// Browser credentials minted fresh by a first-time `begin` (digest ->
-    /// the console session it bound a handoff of, and its expiry). A browser
-    /// with no [`APP_COOKIE`] that runs two `begin`s at once gets two fresh
-    /// credentials and keeps only the last `Set-Cookie`, so a handoff bound
-    /// to one of them is redeemable with a sibling: another fresh credential
-    /// of the same console session, within [`HANDOFF_TTL_SECS`]. The token
-    /// only ever reaches the browser holding that console session, and the
-    /// grant goes to the credential it presents.
-    fresh: HashMap<[u8; 32], (SessionKey, u64)>,
+    /// The browser credential a first-time `begin` (no [`APP_COOKIE`]) last
+    /// minted for each console session, and when it lapses. Another
+    /// first-time `begin` of the same console session within
+    /// [`HANDOFF_TTL_SECS`] reuses it instead of minting, so overlapping
+    /// first-time handoffs in one browser all set the same cookie and every
+    /// handoff stays bound to the credential the browser ends up holding.
+    /// Each reuse extends it by the TTL, so it outlives every handoff bound
+    /// to it. Only a `begin` carrying a live handle of that console session
+    /// can obtain it.
+    fresh: HashMap<SessionKey, (String, u64)>,
 }
 
 impl Handoffs {
@@ -342,29 +344,28 @@ impl Handoffs {
         Some(h)
     }
 
-    /// Whether `a` and `b` are fresh credentials of console session `key`,
-    /// live at `now`.
-    fn siblings(&self, a: &[u8; 32], b: &[u8; 32], key: &SessionKey, now: u64) -> bool {
-        let live = |d: &[u8; 32]| {
-            self.fresh
-                .get(d)
-                .is_some_and(|(k, at)| k == key && *at > now)
-        };
-        live(a) && live(b)
-    }
-
-    /// Records fresh credential digest `d` of console session `key`. Bounded
-    /// like the handoffs: at capacity the expired entries are dropped, and
-    /// when none expired the credential is not recorded (it then redeems only
-    /// its own handoffs, as any existing credential does).
-    fn record_fresh(&mut self, d: [u8; 32], key: SessionKey, now: u64) {
+    /// The credential for a first-time `begin` of console session `key`:
+    /// the live one already minted for it (extended by the TTL), else
+    /// `candidate`, recorded for reuse. Bounded like the handoffs: at
+    /// capacity the expired entries are dropped, and when none expired
+    /// `candidate` is returned unrecorded (only a later overlapping
+    /// first-time handoff then loses its race, as before this cache).
+    fn fresh_credential(&mut self, key: SessionKey, candidate: String, now: u64) -> String {
+        let until = now.saturating_add(HANDOFF_TTL_SECS);
+        if let Some((cred, at)) = self.fresh.get_mut(&key)
+            && *at > now
+        {
+            *at = until;
+            return cred.clone();
+        }
+        self.fresh.remove(&key);
         if self.fresh.len() >= MAX_HANDOFFS {
             self.fresh.retain(|_, (_, at)| *at > now);
         }
         if self.fresh.len() < MAX_HANDOFFS {
-            self.fresh
-                .insert(d, (key, now.saturating_add(HANDOFF_TTL_SECS)));
+            self.fresh.insert(key, (candidate.clone(), until));
         }
+        candidate
     }
 
     /// Drops expired tokens: amortised O(1) per minted token.
@@ -570,22 +571,6 @@ impl AppSessions {
         now: u64,
         check: impl FnOnce(&mut Handoff) -> bool,
     ) -> Option<(String, String)> {
-        self.advance_then(handle, from, to, app, now, check, |_, _| ())
-    }
-
-    /// [`Self::advance`], then `after` runs under the same lock with the
-    /// advanced handoff's console session, only when it advanced.
-    #[allow(clippy::too_many_arguments, reason = "private helper of advance")]
-    fn advance_then(
-        &self,
-        handle: &str,
-        from: Stage,
-        to: Stage,
-        app: &str,
-        now: u64,
-        check: impl FnOnce(&mut Handoff) -> bool,
-        after: impl FnOnce(&mut Handoffs, SessionKey),
-    ) -> Option<(String, String)> {
         let next = random_token(32)?;
         let old = digest(handle);
         let mut t = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
@@ -601,13 +586,10 @@ impl AppSessions {
             && check(h)
         {
             h.stage = to;
-            advanced = Some((h.console_origin.clone(), h.session));
+            advanced = Some(h.console_origin.clone());
         }
         match advanced {
-            Some((origin, key)) => {
-                after(&mut t, key);
-                Some((next, origin))
-            }
+            Some(origin) => Some((next, origin)),
             None => {
                 t.remove_handle(&old);
                 t.remove_handle(&digest(&next));
@@ -633,31 +615,42 @@ impl AppSessions {
         })
     }
 
-    /// [`Self::bind_at`] for a credential `browser` that `begin` has just
-    /// minted (the browser held none): also records it as a fresh credential
-    /// of the handoff's console session, so overlapping first-time handoffs
-    /// in one browser stay redeemable with whichever credential its cookie
-    /// ends up holding (see [`Handoffs::fresh`]).
-    pub fn bind_fresh_at(
+    /// Step 2 for a browser holding no credential: binds the handoff of
+    /// `begin` handle `handle` to the credential already minted for a
+    /// first-time `begin` of its console session (see [`Handoffs::fresh`]),
+    /// or to a newly minted one. Returns the console return handle, the
+    /// console origin and the credential to set. One lock covers the lookup,
+    /// the choice and the bind, so overlapping first-time `begin`s of one
+    /// console session always get the same credential.
+    pub fn bind_new_at(
         &self,
         handle: &str,
         app: &str,
-        browser: &str,
         now: u64,
-    ) -> Option<(String, String)> {
-        let bound = digest(browser);
-        self.advance_then(
-            handle,
-            Stage::Begun,
-            Stage::Bound,
-            app,
-            now,
-            |h| {
-                h.browser = Some(bound);
-                true
-            },
-            |t, key| t.record_fresh(bound, key, now),
-        )
+    ) -> Option<(String, String, String)> {
+        let next = random_token(32)?;
+        let candidate = random_token(32)?;
+        let old = digest(handle);
+        let mut t = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
+        let key = t
+            .get_handle(&old)
+            .filter(|h| {
+                h.stage == Stage::Begun
+                    && h.expires_at > now
+                    && h.app == app
+                    && self.console.lookup_key_at(&h.session, now).is_some()
+            })
+            .map(|h| h.session);
+        let Some(key) = key else {
+            t.remove_handle(&old);
+            return None;
+        };
+        let cred = t.fresh_credential(key, candidate, now);
+        let h = t.rekey(&old, digest(&next))?;
+        h.browser = Some(digest(&cred));
+        h.stage = Stage::Bound;
+        let origin = h.console_origin.clone();
+        Some((next, origin, cred))
     }
 
     /// Step 3 (console origin): mints the redemption token for return handle
@@ -677,15 +670,7 @@ impl AppSessions {
     /// session has ended.
     pub fn redeem_at(&self, token: &str, app: &str, browser: &str, now: u64) -> Option<()> {
         let handoff = self.take(token, Stage::Issued, app, now)?;
-        let bound = handoff.browser?;
-        let presented = digest(browser);
-        if bound != presented
-            && !self
-                .handoffs
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .siblings(&bound, &presented, &handoff.session, now)
-        {
+        if handoff.browser? != digest(browser) {
             return None;
         }
         let key = handoff.session;
@@ -1009,16 +994,15 @@ async fn handoff_begin(
     }
     // Reuse the browser's credential, so its grants for other apps (and
     // its other handoffs in flight) stay valid; mint one only when absent.
+    // A browser with none gets the credential already minted for its
+    // console session's first-time handoffs (see `Handoffs::fresh`), so
+    // overlapping first-time handoffs never change its cookie mid-flight.
     let existing = single_app_cookie(&headers).map(str::to_string);
-    let Some(browser) = existing.clone().or_else(|| random_token(32)) else {
-        return refused(StatusCode::INTERNAL_SERVER_ERROR, "no randomness");
-    };
-    let Some((back, console)) = q.h.as_deref().and_then(|h| {
-        if existing.is_some() {
-            apps.bind_at(h, &name, &browser, now_secs())
-        } else {
-            apps.bind_fresh_at(h, &name, &browser, now_secs())
-        }
+    let Some((back, console, browser)) = q.h.as_deref().and_then(|h| match &existing {
+        Some(b) => apps
+            .bind_at(h, &name, b, now_secs())
+            .map(|(back, console)| (back, console, b.clone())),
+        None => apps.bind_new_at(h, &name, now_secs()),
     }) else {
         return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff");
     };
