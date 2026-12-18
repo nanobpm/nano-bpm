@@ -404,8 +404,14 @@ impl PeerLink {
                     peer = %nano_server_runtime::secret_env::redact_value(base_url),
                     "cluster TLS not enforced: TLS link failed ({e}); falling back to a PLAINTEXT peer link"
                 );
-                Self::connect_over(base_url, false, num_partitions, observers, required_features)
-                    .await
+                Self::connect_over(
+                    base_url,
+                    false,
+                    num_partitions,
+                    observers,
+                    required_features,
+                )
+                .await
             }
             other => other,
         }
