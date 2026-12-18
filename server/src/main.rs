@@ -41099,7 +41099,7 @@ async fn run_cluster_admin_cli(args: &[String]) -> Option<i32> {
             return Some(2);
         }
     };
-    let mut req = reqwest::Client::new().post(&url);
+    let mut req = nano_tls::reqwest_client().post(&url);
     if let Ok(token) = std::env::var("NANOBPM_API_TOKEN") {
         req = req.bearer_auth(token);
     }
