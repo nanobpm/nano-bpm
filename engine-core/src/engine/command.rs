@@ -3198,9 +3198,18 @@ impl Engine {
                         // #3645 (r4979433946): a pending drain reserves the
                         // queue, so a publication never overtakes the older
                         // deferred starts still behind its dead prefix.
-                        || self
+                        // r4980592719: only while the queue still holds
+                        // entries — expiry may empty it between chunks,
+                        // leaving a stale drain that reserves nothing.
+                        || (self
                             .state
-                            .deferred_start_drain_pending(&process_id, &correlation_key);
+                            .deferred_start_drain_pending(&process_id, &correlation_key)
+                            && self
+                                .state
+                                .message_start_deferred
+                                .get(&process_id)
+                                .and_then(|m| m.get(&correlation_key))
+                                .is_some_and(|q| !q.is_empty()));
                     let decision = message_start_lock::publish_decision(
                         correlation_key.is_empty(),
                         lock_held,

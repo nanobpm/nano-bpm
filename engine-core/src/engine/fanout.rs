@@ -1020,9 +1020,30 @@ impl Engine {
             partition: self.partition_id,
             key: instance_key,
         };
-        let cost = self.emission_bytes(&clear).saturating_add(
+        let mut cost = self.emission_bytes(&clear).saturating_add(
             self.emission_bytes(&Event::ProcessInstanceTerminated { instance_key }),
         );
+        // r4980592912: the lock release may append a `DeferredStartDrain`
+        // continuation for the released queue; reserve it here.
+        if let Some(holder) = self.state.message_start_lock_holders.get(&instance_key) {
+            let queued = self
+                .state
+                .message_start_deferred
+                .get(&holder.process_id)
+                .and_then(|m| m.get(&holder.correlation_key))
+                .is_some_and(|q| !q.is_empty());
+            if holder.lock_partition == self.partition_id && queued {
+                cost =
+                    cost.saturating_add(self.emission_bytes(&Event::FanoutContinuationRecorded {
+                        partition: self.partition_id,
+                        key: Key::MAX,
+                        continuation: state::FanoutContinuation::DeferredStartDrain {
+                            process_id: holder.process_id.clone(),
+                            correlation_key: holder.correlation_key.clone(),
+                        },
+                    }));
+            }
+        }
         fanout_budget::admit_record(budget.spent, cost, limit, budget.emitted)
     }
 
@@ -1227,7 +1248,14 @@ impl Engine {
                 // Cleared first: the chunk records a fresh continuation if
                 // dead entries are still left after its slice.
                 self.clear_fanout(log, key);
-                self.drain_deferred_message_starts(log, queue, process_id, correlation_key, true);
+                self.drain_deferred_message_starts(
+                    log,
+                    queue,
+                    process_id,
+                    correlation_key,
+                    true,
+                    &mut (0, 0),
+                );
             }
         }
     }

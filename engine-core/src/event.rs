@@ -3951,6 +3951,11 @@ impl Event {
             } => {
                 m = m.max(*job_key).max(crate::lease::issued_key(lease_token));
             }
+            // A continuation key may be minted by this partition (a
+            // `DeferredStartDrain`, #3645 r4980592789), so recovery must
+            // advance past it. A foreign key (a broadcast's signal
+            // key) is skipped by the partition-scoped fold.
+            Event::FanoutContinuationRecorded { key, .. } => m = m.max(*key),
             // The recorded key was minted on the SOURCE partition; folding it
             // in is harmless because the allocator fold is partition-scoped
             // (`partition_of(k) == partition_id`), so a foreign key never

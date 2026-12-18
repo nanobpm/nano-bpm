@@ -855,3 +855,49 @@ fn admit_deferred_drop_is_exhaustively_correct() {
         }
     }
 }
+
+/// r4980592719: when `TriggerTimers` expires every remaining deferred entry
+/// between drain chunks, the stale drain no longer reserves the (now empty)
+/// queue, so a TTL-zero publication starts an instance instead of being
+/// dropped.
+#[cfg(feature = "serde")]
+#[test]
+fn stale_drain_on_emptied_queue_does_not_drop_ttl_zero_publication() {
+    let (mut engine, _) = expired_backlog(10_000);
+    let _ = complete_one(&mut engine, 6_000);
+    assert_eq!(engine.state().deferred_start_drains.len(), 1);
+    engine
+        .apply_command_at(Command::TriggerTimers { now: 700_000 }, 700_000)
+        .unwrap();
+    assert!(engine
+        .state()
+        .message_start_deferred
+        .get("p")
+        .and_then(|m| m.get("k"))
+        .is_none_or(|q| q.is_empty()));
+    let out = engine
+        .apply_command_at(publish("k", 7, 0), 700_000)
+        .unwrap();
+    assert_eq!(started(&out).len(), 1, "{out:?}");
+}
+
+/// r4980592789: a continuation key minted by this partition (a
+/// `DeferredStartDrain`) advances the allocator on recovery, so replay never
+/// re-issues a pending drain's key.
+#[test]
+fn deferred_drain_continuation_key_advances_allocator() {
+    let partition = 1u64;
+    let key = (partition << crate::state::LOCAL_BITS) | 41;
+    let event = Event::FanoutContinuationRecorded {
+        partition,
+        key,
+        continuation: crate::state::FanoutContinuation::DeferredStartDrain {
+            process_id: "p".into(),
+            correlation_key: "k".into(),
+        },
+    };
+    assert_eq!(event.max_key(), key);
+    let mut next_local = 0u64;
+    event.advance_allocator(partition, &mut next_local);
+    assert_eq!(next_local, 41);
+}

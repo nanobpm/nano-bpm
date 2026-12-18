@@ -282,8 +282,18 @@ impl Engine {
     ) -> bool {
         let from = log.len();
         let released = std::mem::take(&mut self.pending_lock_releases);
+        // r4980592865: one byte memo across every release, so the command's
+        // output is measured incrementally, not re-serialized per release.
+        let mut memo = (0usize, 0u64);
         for (process_id, correlation_key) in released {
-            self.start_next_deferred_message_start(log, queue, process_id, correlation_key);
+            self.drain_deferred_message_starts(
+                log,
+                queue,
+                process_id,
+                correlation_key,
+                false,
+                &mut memo,
+            );
         }
         log.len() > from
     }
@@ -299,10 +309,18 @@ impl Engine {
         process_id: String,
         correlation_key: String,
     ) {
-        self.drain_deferred_message_starts(log, queue, process_id, correlation_key, false);
+        self.drain_deferred_message_starts(
+            log,
+            queue,
+            process_id,
+            correlation_key,
+            false,
+            &mut (0, 0),
+        );
     }
 
-    /// The body of [`Self::start_next_deferred_message_start`]. `fresh` is
+    /// The body of [`Self::start_next_deferred_message_start`]. `memo` caches
+    /// the measured byte size of `log`'s prefix (see the release loop). `fresh` is
     /// true in a `DeferredStartDrain` continuation chunk (#3645): only a
     /// fresh chunk may force its first drop past the byte budget, since the
     /// releasing command's earlier output already counts against it.
@@ -313,6 +331,7 @@ impl Engine {
         process_id: String,
         correlation_key: String,
         fresh: bool,
+        memo: &mut (usize, u64),
     ) {
         let lock_held = self
             .state
@@ -397,7 +416,20 @@ impl Engine {
             (
                 records,
                 bytes,
-                bytes.map_or(0, |_| super::fanout::journal_bytes(log)),
+                bytes.map_or(0, |_| {
+                    // `memo` = (log length, its bytes) measured so far; the
+                    // log is append-only within a command, so only the
+                    // suffix since then is serialized.
+                    let (len, measured) = match log.get(memo.0..) {
+                        Some(suffix) => (
+                            log.len(),
+                            memo.1.saturating_add(super::fanout::journal_bytes(suffix)),
+                        ),
+                        None => (log.len(), super::fanout::journal_bytes(log)),
+                    };
+                    *memo = (len, measured);
+                    measured
+                }),
             )
         });
         let mut emitted = 0usize;
