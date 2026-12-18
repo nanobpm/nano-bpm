@@ -90,6 +90,7 @@ ALL_HARNESSES=(
   seeded_result_scope_follows_scope_captures
   handoff_has_outputs_is_exact
   message_start_publish_decision_total_and_sound
+  deferred_drop_admission_is_bounded
   start_message_guard_exact
   publication_decision_kernel_is_safe
   take_flow_arrival_total_and_exact

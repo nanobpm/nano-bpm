@@ -78,21 +78,24 @@ where
 /// Whether a deferred-start drain (#3645) may drop one more expired entry in
 /// this command: at most `records` drops, and — when byte-bounded — only
 /// while the command's output `spent` plus this record's `cost` fits
-/// `bytes`. The first drop of a command always goes, so a continuation chain
-/// always progresses.
+/// `bytes`. The first drop of a `fresh` continuation chunk always goes, so a
+/// continuation chain always progresses; the releasing command (not
+/// `fresh`) never forces one, since its earlier output already counts in
+/// `spent` (r4979434084) — it schedules a zero-drop continuation instead.
 pub(crate) fn admit_deferred_drop(
     records: usize,
     emitted: usize,
     spent: u64,
     cost: u64,
     bytes: Option<u64>,
+    fresh: bool,
 ) -> bool {
     if emitted >= records {
         return false;
     }
     match bytes {
         None => true,
-        Some(budget) => emitted == 0 || spent.saturating_add(cost) <= budget,
+        Some(budget) => (fresh && emitted == 0) || spent.saturating_add(cost) <= budget,
     }
 }
 
@@ -179,15 +182,17 @@ mod kani_proofs {
         let spent: u64 = kani::any();
         let cost: u64 = kani::any();
         let bytes: Option<u64> = kani::any();
-        let admitted = admit_deferred_drop(records, emitted, spent, cost, bytes);
+        let fresh: bool = kani::any();
+        let admitted = admit_deferred_drop(records, emitted, spent, cost, bytes, fresh);
         kani::cover!(admitted && emitted > 0 && bytes.is_some());
+        kani::cover!(!admitted && !fresh && emitted == 0 && records > 0);
         if admitted {
             assert!(emitted < records);
             if let Some(b) = bytes {
-                assert!(emitted == 0 || spent.saturating_add(cost) <= b);
+                assert!((fresh && emitted == 0) || spent.saturating_add(cost) <= b);
             }
         }
-        if emitted == 0 && records > 0 {
+        if fresh && emitted == 0 && records > 0 {
             assert!(admitted);
         }
     }

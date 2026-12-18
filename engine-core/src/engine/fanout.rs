@@ -1227,7 +1227,7 @@ impl Engine {
                 // Cleared first: the chunk records a fresh continuation if
                 // dead entries are still left after its slice.
                 self.clear_fanout(log, key);
-                self.start_next_deferred_message_start(log, queue, process_id, correlation_key);
+                self.drain_deferred_message_starts(log, queue, process_id, correlation_key, true);
             }
         }
     }
@@ -1240,13 +1240,11 @@ impl Engine {
         process_id: String,
         correlation_key: String,
     ) {
-        let pending = self.state.pending_fanouts.values().any(|c| {
-            matches!(c, state::FanoutContinuation::DeferredStartDrain {
-                process_id: p,
-                correlation_key: k,
-            } if *p == process_id && *k == correlation_key)
-        });
-        if pending {
+        // Indexed (r4979433785): no scan of every pending continuation.
+        if self
+            .state
+            .deferred_start_drain_pending(&process_id, &correlation_key)
+        {
             return;
         }
         let key = self.mint_key();

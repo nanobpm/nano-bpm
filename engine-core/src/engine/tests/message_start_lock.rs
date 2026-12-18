@@ -675,10 +675,11 @@ fn assert_drain_bounded_then_starts_live(engine: &mut Engine, release: Vec<Event
     assert!(outs.len() > 1, "the drain spans commands");
     for out in &outs {
         let bytes = journal_bytes(out);
-        // The final chunk also starts the live instance (a single start,
-        // as before #3645); every pure-drain chunk fits the budget.
-        if started(out).is_empty() {
-            assert!(bytes <= DRAIN_BUDGET, "a drain chunk emitted {bytes} bytes");
+        // Every chunk fits the budget, the one starting the live successor
+        // too (r4979434019): that start runs in a chunk that dropped nothing.
+        assert!(bytes <= DRAIN_BUDGET, "a drain chunk emitted {bytes} bytes");
+        if !started(out).is_empty() {
+            assert_eq!(removed_count(out), 1, "the start chunk drops nothing else");
         }
     }
     let total: usize = drained_in_release + outs.iter().map(|o| removed_count(o)).sum::<usize>();
@@ -743,6 +744,12 @@ fn deferred_drain_on_final_cancel_chunk_is_bounded_per_command() {
         .iter()
         .any(|e| matches!(e, Event::ProcessInstanceTerminated { .. })));
     assert!(removed_count(&release) <= 1, "{release:?}");
+    // r4979434084: the releasing chunk never forces a drop past its budget.
+    assert!(
+        crate::engine::fanout::journal_bytes(&release) <= DRAIN_BUDGET,
+        "final cancel chunk emitted {} bytes",
+        crate::engine::fanout::journal_bytes(&release)
+    );
     assert_drain_bounded_then_starts_live(&mut engine, release, 6_000);
 }
 
@@ -774,6 +781,56 @@ fn deferred_drain_continuation_survives_replay() {
         replayed.state().pending_fanouts,
         engine.state().pending_fanouts
     );
+    // The derived drain index is rebuilt by replay and matches its source.
+    assert_eq!(replayed.state().deferred_start_drains.len(), 1);
+    assert_eq!(
+        replayed.state().deferred_start_drains,
+        replayed.state().derive_deferred_start_drains()
+    );
+    assert_eq!(
+        engine.state().deferred_start_drains,
+        engine.state().derive_deferred_start_drains()
+    );
+}
+
+/// r4979433946: while a drain is pending the lock is free, but a publication
+/// on the same key must not overtake the older live deferred start still
+/// queued behind the dead prefix — it defers behind it.
+#[cfg(feature = "serde")]
+#[test]
+fn publication_during_pending_drain_keeps_publish_order() {
+    let (mut engine, _) = expired_backlog(10_000);
+    let _ = complete_one(&mut engine, 6_000);
+    assert_eq!(engine.state().deferred_start_drains.len(), 1);
+    let interleaved = engine
+        .apply_command_at(publish("k", -2, 600_000), 6_000)
+        .unwrap();
+    assert!(started(&interleaved).is_empty(), "{interleaved:?}");
+    assert!(interleaved
+        .iter()
+        .any(|e| matches!(e, Event::MessageStartDeferred { .. })));
+    let outs = drive_continuations(&mut engine, 6_000);
+    let next: Vec<Key> = outs.iter().flat_map(|o| started(o)).collect();
+    assert_eq!(next.len(), 1);
+    assert_eq!(n_of(&engine, next[0]), Some(Value::Int(-1)));
+}
+
+/// r4979433881: a chunk scans only its admitted slice plus one lookahead,
+/// never the whole dead prefix, and still drains it all across chunks.
+#[cfg(feature = "serde")]
+#[test]
+fn deferred_drain_with_small_record_cap_drains_everything() {
+    let (mut engine, _) = expired_backlog(3);
+    engine.set_fanout_byte_budget(crate::engine::fanout::LEGACY_FANOUT_BYTE_BUDGET);
+    let release = complete_one(&mut engine, 6_000);
+    assert!(removed_count(&release) <= 3);
+    let outs = drive_continuations(&mut engine, 6_000);
+    assert!(outs.iter().all(|o| removed_count(o) <= 4));
+    let next: Vec<Key> = outs.iter().flat_map(|o| started(o)).collect();
+    assert_eq!(next.len(), 1);
+    assert_eq!(n_of(&engine, next[0]), Some(Value::Int(-1)));
+    assert!(engine.state().message_start_deferred.is_empty());
+    assert!(engine.state().deferred_start_drains.is_empty());
 }
 
 #[test]
@@ -783,12 +840,16 @@ fn admit_deferred_drop_is_exhaustively_correct() {
         for emitted in [0usize, 1, 2, 3] {
             for (spent, cost) in [(0u64, 5u64), (5, 5), (8, 5), (u64::MAX, 1)] {
                 for bytes in [None, Some(10u64)] {
-                    let expected = emitted < records
-                        && bytes.is_none_or(|b| emitted == 0 || spent.saturating_add(cost) <= b);
-                    assert_eq!(
-                        admit_deferred_drop(records, emitted, spent, cost, bytes),
-                        expected
-                    );
+                    for fresh in [false, true] {
+                        let expected = emitted < records
+                            && bytes.is_none_or(|b| {
+                                (fresh && emitted == 0) || spent.saturating_add(cost) <= b
+                            });
+                        assert_eq!(
+                            admit_deferred_drop(records, emitted, spent, cost, bytes, fresh),
+                            expected
+                        );
+                    }
                 }
             }
         }

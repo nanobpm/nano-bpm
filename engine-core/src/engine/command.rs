@@ -3194,7 +3194,13 @@ impl Engine {
                         .state
                         .message_start_locks
                         .get(&process_id)
-                        .is_some_and(|m| m.contains_key(&correlation_key));
+                        .is_some_and(|m| m.contains_key(&correlation_key))
+                        // #3645 (r4979433946): a pending drain reserves the
+                        // queue, so a publication never overtakes the older
+                        // deferred starts still behind its dead prefix.
+                        || self
+                            .state
+                            .deferred_start_drain_pending(&process_id, &correlation_key);
                     let decision = message_start_lock::publish_decision(
                         correlation_key.is_empty(),
                         lock_held,

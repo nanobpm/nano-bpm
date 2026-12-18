@@ -299,6 +299,21 @@ impl Engine {
         process_id: String,
         correlation_key: String,
     ) {
+        self.drain_deferred_message_starts(log, queue, process_id, correlation_key, false);
+    }
+
+    /// The body of [`Self::start_next_deferred_message_start`]. `fresh` is
+    /// true in a `DeferredStartDrain` continuation chunk (#3645): only a
+    /// fresh chunk may force its first drop past the byte budget, since the
+    /// releasing command's earlier output already counts against it.
+    pub(super) fn drain_deferred_message_starts(
+        &mut self,
+        log: &mut Vec<Event>,
+        queue: &mut VecDeque<Step>,
+        process_id: String,
+        correlation_key: String,
+        fresh: bool,
+    ) {
         let lock_held = self
             .state
             .message_start_locks
@@ -333,8 +348,17 @@ impl Engine {
         // #3209: nor is a start released onto a definition whose deletion
         // is draining.
         let draining = &self.state.draining_resource_deletions;
+        // #3645 (r4979433881): with continuations on, a chunk drops at most
+        // `records` entries, so scan and collect only that slice plus one
+        // lookahead entry, never the whole dead prefix.
+        let records = super::fanout_budget::truncate(usize::MAX, self.fanout_cap);
+        let window = if self.fanout_teardown_continuations {
+            records.saturating_add(1)
+        } else {
+            usize::MAX
+        };
         let next = message_start_lock::next_startable_deferred(
-            deferred.iter().map(|d| {
+            deferred.iter().take(window).map(|d| {
                 let k = d.process_definition_key;
                 (
                     d.deadline,
@@ -343,7 +367,10 @@ impl Engine {
             }),
             now,
         );
-        let drop_until = next.unwrap_or(deferred.len());
+        // Entries beyond the window are unscanned: `more` marks a dead
+        // prefix that may continue past it.
+        let more = next.is_none() && deferred.len() > window;
+        let drop_until = next.unwrap_or(deferred.len().min(window));
         let removed: Vec<Key> = deferred
             .iter()
             .take(drop_until)
@@ -368,7 +395,7 @@ impl Engine {
             let bytes = (self.fanout_byte_budget != super::fanout::LEGACY_FANOUT_BYTE_BUDGET)
                 .then(|| self.fanout_byte_budget.saturating_sub(reserve));
             (
-                super::fanout_budget::truncate(usize::MAX, self.fanout_cap),
+                records,
                 bytes,
                 bytes.map_or(0, |_| super::fanout::journal_bytes(log)),
             )
@@ -384,8 +411,9 @@ impl Engine {
             };
             if let Some((records, bytes, spent)) = budget.as_mut() {
                 let cost = bytes.map_or(0, |_| self.emission_bytes(&event));
-                if !message_start_lock::admit_deferred_drop(*records, emitted, *spent, cost, *bytes)
-                {
+                if !message_start_lock::admit_deferred_drop(
+                    *records, emitted, *spent, cost, *bytes, fresh,
+                ) {
                     break;
                 }
                 *spent = spent.saturating_add(cost);
@@ -393,7 +421,11 @@ impl Engine {
             self.emit(log, event);
             emitted = emitted.saturating_add(1);
         }
-        if emitted < total {
+        // A live successor is started only by a chunk that dropped nothing
+        // under a byte budget (r4979434019): its removal, lock and start are
+        // unbudgeted, so after any drop it goes to a fresh chunk.
+        let defer_start = emitted > 0 && budget.is_some_and(|(_, bytes, _)| bytes.is_some());
+        if emitted < total || more || (defer_start && selected.is_some()) {
             self.record_deferred_start_drain(log, process_id, correlation_key);
             return;
         }
