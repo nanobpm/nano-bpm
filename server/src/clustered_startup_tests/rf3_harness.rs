@@ -143,7 +143,9 @@ pub(super) async fn transfer_leadership(nodes: &[&ServerImpl], p: u64, to: usize
     let target = to as u64;
     // A live leader's heartbeats keep refreshing the followers' leader lease,
     // so they reject `to`'s votes and it stays a Candidate. Pause heartbeats
-    // on every other replica for the transfer, and restore them after.
+    // on every other replica for the transfer, and restore them after. Their
+    // automatic elections are paused too, so no competing campaign (whose
+    // winner would also send no heartbeats) can interrupt `to`'s.
     set_heartbeats(nodes, p, to, false);
     for _ in 0..LEADER_SHIP_POLL_ITERS {
         let all_agree = nodes.iter().all(|n| leader_view(n, p) == Some(target));
@@ -176,7 +178,8 @@ pub(super) async fn transfer_leadership(nodes: &[&ServerImpl], p: u64, to: usize
     panic!("node {to} never became the agreed leader of partition {p}: views {views:?}");
 }
 
-/// Enables or disables heartbeats for partition `p` on every replica but `to`.
+/// Enables or disables heartbeats and automatic elections for partition `p`
+/// on every replica but `to`.
 fn set_heartbeats(nodes: &[&ServerImpl], p: u64, to: usize, enabled: bool) {
     for (i, n) in nodes.iter().enumerate() {
         if i == to {
@@ -184,6 +187,7 @@ fn set_heartbeats(nodes: &[&ServerImpl], p: u64, to: usize, enabled: bool) {
         }
         if let Some(part) = n.raft_registry().get(p) {
             part.raft.runtime_config().heartbeat(enabled);
+            part.raft.runtime_config().elect(enabled);
         }
     }
 }
@@ -257,5 +261,10 @@ fn transfer_leadership_reads_state_after_queued_elections() {
     assert!(
         !body.contains(["metrics()", ".borrow().state"].concat().as_str()),
         "no metrics-watch state read"
+    );
+    // #3486 review: non-target replicas must not campaign during a transfer.
+    assert!(
+        src.contains("runtime_config().elect(enabled)"),
+        "pause non-target automatic elections"
     );
 }
