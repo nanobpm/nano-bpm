@@ -482,7 +482,10 @@ mod tests {
                 assert_ne!(t.owner_of(p), 2, "observer owns p{p} at RF {rf}");
                 assert_ne!(t.leader_of(p), 2, "observer leads p{p} at RF {rf}");
                 let replicas = t.replicas_of(p);
-                assert!(!replicas.contains(&2), "observer votes on p{p}: {replicas:?}");
+                assert!(
+                    !replicas.contains(&2),
+                    "observer votes on p{p}: {replicas:?}"
+                );
                 assert_eq!(replicas.len() as u32, t.effective_rf());
                 let mut dedup = replicas.clone();
                 dedup.sort_unstable();

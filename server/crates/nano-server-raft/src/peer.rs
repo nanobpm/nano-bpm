@@ -2305,14 +2305,13 @@ impl PeerSet {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let dial =
-            PeerLink::connect_member(
-                addr,
-                Some(self.topology.num_partitions),
-                Some(&crate::cluster::observers_header(&self.topology.observers)),
-                &required,
-            )
-            .await;
+        let dial = PeerLink::connect_member(
+            addr,
+            Some(self.topology.num_partitions),
+            Some(&crate::cluster::observers_header(&self.topology.observers)),
+            &required,
+        )
+        .await;
         crate::metrics::record_peer_connect_attempt(node_id, dial.is_ok());
         match dial {
             Ok(link) => {

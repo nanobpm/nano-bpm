@@ -970,7 +970,8 @@ async fn cluster_ws_handler(
     // ADR 0072: every member must agree on the observer set, since placement
     // round-robins over the voting nodes only. Checked only for a topology-aware
     // dialer (one that sent its partition count), like the partition check.
-    let local_observers = crate::cluster::observers_header(&state.server.engine.topology().observers);
+    let local_observers =
+        crate::cluster::observers_header(&state.server.engine.topology().observers);
     if header(cluster_join::CLUSTER_PARTITIONS_HEADER).is_some()
         && let Err(rejection) = cluster_join::check_observers(
             &local_observers,

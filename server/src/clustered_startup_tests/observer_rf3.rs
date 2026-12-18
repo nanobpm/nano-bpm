@@ -95,7 +95,9 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
         assert!(
             eventually(|| {
                 let m = part.raft.metrics().borrow().membership_config.clone();
-                m.membership().learner_ids().any(|l| l == u64::from(OBSERVER))
+                m.membership()
+                    .learner_ids()
+                    .any(|l| l == u64::from(OBSERVER))
             })
             .await,
             "the observer is a learner of p{p}"
@@ -105,7 +107,10 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
             !m.membership().voter_ids().any(|v| v == u64::from(OBSERVER)),
             "the observer is never a voter of p{p}"
         );
-        assert!(observer.raft_registry().get(p).is_some(), "observer hosts p{p}");
+        assert!(
+            observer.raft_registry().get(p).is_some(),
+            "observer hosts p{p}"
+        );
     }
 
     // Writes commit and reach the observer's replica engine.

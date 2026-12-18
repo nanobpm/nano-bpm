@@ -26954,10 +26954,9 @@ impl ServerImpl {
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
                 for p in topology.replica_partitions() {
-                    let leads = server
-                        .raft
-                        .get(p)
-                        .is_some_and(|part| part.raft.metrics().borrow().current_leader == Some(me));
+                    let leads = server.raft.get(p).is_some_and(|part| {
+                        part.raft.metrics().borrow().current_leader == Some(me)
+                    });
                     if leads {
                         server.reconcile_leader_durable_learners(p, &topology).await;
                     }
@@ -29847,10 +29846,12 @@ impl ServerImpl {
                     )
                 })
                 .await;
+            // Every follower AND observer (ADR 0072): an observer replica
+            // needs the digests exactly like a follower does.
             let followers: Vec<u32> = self
                 .engine
                 .topology()
-                .replicas_of(p)
+                .members_of(p)
                 .into_iter()
                 .filter(|n| *n != node_id)
                 .collect();
@@ -29898,10 +29899,12 @@ impl ServerImpl {
             if keys.is_empty() {
                 continue;
             }
+            // Every follower AND observer (ADR 0072): an observer replica
+            // needs the digests exactly like a follower does.
             let followers: Vec<u32> = self
                 .engine
                 .topology()
-                .replicas_of(p)
+                .members_of(p)
                 .into_iter()
                 .filter(|n| *n != node_id)
                 .collect();
@@ -29949,10 +29952,12 @@ impl ServerImpl {
                 // actor drains (and this returns instantly) once load subsides.
                 Err(_) => continue,
             };
+            // Every follower AND observer (ADR 0072): an observer replica
+            // needs the digests exactly like a follower does.
             let followers: Vec<u32> = self
                 .engine
                 .topology()
-                .replicas_of(p)
+                .members_of(p)
                 .into_iter()
                 .filter(|n| *n != node_id)
                 .collect();
@@ -40188,10 +40193,12 @@ fn boot_backoff_rearm_at_spawn(raft: bool) -> bool {
 /// `NANOBPMN_OBSERVERS` (ADR 0072), or on observers without Raft: an observer
 /// is a Raft learner, so without Raft it would receive nothing.
 fn topology_from_env_or_refuse(num_partitions: u64) -> cluster::Topology {
-    let topology =
-        cluster::Topology::try_from_env(num_partitions).unwrap_or_else(|(_, e)| refuse_to_start(&e));
+    let topology = cluster::Topology::try_from_env(num_partitions)
+        .unwrap_or_else(|(_, e)| refuse_to_start(&e));
     if !topology.observers.is_empty() && !raft_enabled() {
-        refuse_to_start(&"NANOBPMN_OBSERVERS requires Raft replication (NANOBPMN_RAFT=1): an observer is a Raft learner");
+        refuse_to_start(
+            &"NANOBPMN_OBSERVERS requires Raft replication (NANOBPMN_RAFT=1): an observer is a Raft learner",
+        );
     }
     topology
 }

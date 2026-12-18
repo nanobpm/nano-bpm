@@ -796,8 +796,8 @@ fn canonical_observers(raw: &str) -> Option<Vec<u32>> {
 pub fn check_observers(local: &str, remote: Option<&str>) -> Result<(), JoinRejection> {
     let local_ids = canonical_observers(local).unwrap_or_default();
     let raw = remote.unwrap_or_default();
-    let remote_ids =
-        canonical_observers(raw).ok_or_else(|| JoinRejection::MalformedObservers(raw.to_string()))?;
+    let remote_ids = canonical_observers(raw)
+        .ok_or_else(|| JoinRejection::MalformedObservers(raw.to_string()))?;
     if local_ids != remote_ids {
         let show = |ids: &[u32]| ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
         return Err(JoinRejection::ObserverMismatch {
