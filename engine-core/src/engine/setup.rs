@@ -20,7 +20,7 @@ impl Engine {
     /// Creates an empty engine with an unbounded per-command fan-out
     /// (#2578), for in-process drivers that apply commands directly and run
     /// no tick loop to drain `ContinueFanout` continuations (the wasm
-    /// `TestEngine`, the processos simulators and replay harness). With the
+    /// `TestEngine`, simulators and replay harnesses). With the
     /// default bounded cap such a driver would silently stop a fan-out after
     /// its first chunk.
     pub fn new_unbounded_fanout() -> Self {

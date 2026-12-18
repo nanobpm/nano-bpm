@@ -1797,7 +1797,7 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
     "server/crates/nano-server-storage/Cargo.toml",
     "server/crates/nano-server-storage/src/journal.rs",
     "server/crates/nano-tls/Cargo.toml",
-    "processos/Cargo.toml",
+    "load-testing/rust-worker/Cargo.toml",
   ];
   const manifests = {
     "server/crates/nano-server-storage/Cargo.toml":
@@ -1815,7 +1815,7 @@ test("a change to a Rust path dependency of the test's crate is not intermittent
   assert.equal(c.intermittent, false);
   assert.match(c.reason, /path dependency/);
   // A crate outside the dependency closure still classifies as intermittent.
-  assert.equal(classify(t, ["processos/src/main.rs"], { repoFiles, crateDirs }).intermittent, true);
+  assert.equal(classify(t, ["load-testing/rust-worker/src/main.rs"], { repoFiles, crateDirs }).intermittent, true);
   // An unreadable manifest makes the closure unknown: it throws (a real red), never shrinks (#2991).
   assert.throws(() => rustPathDepDirs("nano-server-storage", repoFiles, () => null), /closure is uncertain/);
 });

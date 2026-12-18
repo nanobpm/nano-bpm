@@ -1,0 +1,74 @@
+# Creates the GitHub Release for each pushed `v*` tag IN THIS repo, with the
+# derived release body (#2520): docs/releases/<tag>.md plus the upgrade-boundary
+# ledger lines, rendered by scripts/release-notes.mjs. Nothing is pasted by hand.
+#
+# The release carries no assets. The gateway binaries go to the immutable
+# `nanobpmn-<tag>` release of the plugin repo (publish-c8ctl-binaries.yml) and
+# `@nanobpm/engine-wasm` goes to npm (release-bojtos-npm.yml). This job used to
+# live in the optimization-plane binary workflow, which left this repo (#3608).
+#
+# Auth: the default GITHUB_TOKEN (contents: write on the publish job only).
+
+name: Publish release notes
+
+on:
+  push:
+    tags: ['v*']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: publish-release-notes-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  # Release security gate (#2673), enforce mode (#2682): see RELEASE.md
+  # "Security gate". Code scanning does not analyse tags, so the gate checks
+  # main at the tagged commit (assert-release-ref proves the tag is on main).
+  security-gate:
+    if: startsWith(github.ref, 'refs/tags/v')
+    permissions:
+      contents: read
+      security-events: read
+    uses: ./.github/workflows/security-gate.yml
+    with:
+      mode: enforce
+      ref: refs/heads/main
+      sha: ${{ github.sha }}
+      override-reason: ${{ vars.SECURITY_GATE_OVERRIDE_REASON }} # release-preflight: optional (set only for a hotfix override)
+      override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }} # release-preflight: optional (set only for a hotfix override)
+    secrets:
+      RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    name: Create the release with its derived notes
+    needs: [security-gate]
+    runs-on: ubuntu-24.04
+    # Protected environment (#2288): restrict its deployment rule to `v*` tags.
+    environment: release
+    permissions:
+      contents: write      # create the release
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      # Only a main-reachable release tag may publish (#1830).
+      - uses: ./.github/actions/assert-release-ref
+        with:
+          tag-pattern: '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'
+
+      # The body is derived (#2520): docs/releases/<tag>.md plus the ledger's
+      # UPGRADE BOUNDARY lines. An existing release is left unchanged.
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          if gh release view "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            echo "Release $GITHUB_REF_NAME already exists; leaving it unchanged."
+            exit 0
+          fi
+          notes="$(node scripts/release-notes.mjs body "$GITHUB_REF_NAME")"
+          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+            --verify-tag --title "$GITHUB_REF_NAME" --notes "$notes"

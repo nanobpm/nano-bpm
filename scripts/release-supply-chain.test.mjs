@@ -987,7 +987,7 @@ test('provenanceViolations: disabling provenance is flagged', () => {
 test('every binary publish is checksummed, attested, and free of long-lived credentials', () => {
   // Non-vacuous: both binary trains must still be recognised as publishing.
   const publishing = workflows().filter(({ text }) => publishesBinaryAssets(text)).map(({ file }) => file);
-  assert.deepEqual(publishing.sort(), ['publish-c8ctl-binaries.yml', 'publish-processos-binaries.yml']);
+  assert.deepEqual(publishing.sort(), ['publish-c8ctl-binaries.yml']);
   const offenders = workflows().flatMap(({ file, raw }) => binaryViolations(raw).map((w) => `${file}: ${w}`));
   for (const { file, text } of RELEASE_SCRIPTS) {
     if (CLOBBER.test(text)) offenders.push(`${file}: overwrites release assets with --clobber`);

@@ -4,7 +4,7 @@
 // misspelled variable there silently misconfigures a deployment (the setting
 // is ignored, or a secure default the operator meant to open stays closed).
 // The source of truth is the code: every documented `NANOBPM_*`, `NANOBPMN_*`,
-// `NANO_*` and `PROCESSOS_*` name must appear as a quoted string literal (or a
+// and `NANO_*` name must appear as a quoted string literal (or a
 // shell `$VAR` / `VAR=` use) in the sources of this repo.
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
@@ -25,7 +25,7 @@ export function docFiles() {
 }
 
 /** Source trees (and file types) that read configuration. */
-const SOURCE_DIRS = ['server', 'engine-core', 'read-model', 'processos', 'engine-wasm', 'scripts', 'clients', 'console/src'];
+const SOURCE_DIRS = ['server', 'engine-core', 'read-model', 'engine-wasm', 'scripts', 'clients', 'console/src'];
 const SOURCE_EXT = new Set(['.rs', '.ts', '.tsx', '.mjs', '.js', '.cjs', '.sh', '.py']);
 /** Documented EXAMPLE names whose suffix the operator chooses (secret
  * `<name>` is read from `NANOBPMN_SECRET_<name>`), mapped to the prefix the
@@ -41,7 +41,7 @@ const SKIP_DIRS = new Set(['target', 'node_modules', 'dist', 'pkg', '.git', 'gen
  * prefixes. */
 export function envNames(markdown) {
   const names = new Set();
-  for (const m of markdown.matchAll(/\b((?:NANOBPMN?|NANO|PROCESSOS)_[A-Z0-9_]*[A-Z0-9])(_?<|_\*)?/g)) {
+  for (const m of markdown.matchAll(/\b((?:NANOBPMN?|NANO)_[A-Z0-9_]*[A-Z0-9])(_?<|_\*)?/g)) {
     names.add(m[2] ? `${m[1]}_` : m[1]);
   }
   return [...names].sort();
@@ -112,11 +112,11 @@ export function isReferenced(name, sources) {
 }
 
 test('envNames extracts names and prefixes', () => {
-  assert.deepEqual(envNames('Set `NANOBPM_API_TOKEN` and `NANOBPMN_SECRET_<name>`; `PROCESSOS_BIND`; `NANOBPMN_CLUSTER_TLS_*`.'), [
+  assert.deepEqual(envNames('Set `NANOBPM_API_TOKEN` and `NANOBPMN_SECRET_<name>`; `NANO_BASE_URL`; `NANOBPMN_CLUSTER_TLS_*`.'), [
     'NANOBPMN_CLUSTER_TLS_',
     'NANOBPMN_SECRET_',
     'NANOBPM_API_TOKEN',
-    'PROCESSOS_BIND',
+    'NANO_BASE_URL',
   ]);
 });
 

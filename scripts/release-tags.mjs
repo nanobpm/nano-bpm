@@ -71,7 +71,7 @@ export const TRAINS = [
     // from the SAME tag (#1871): `server vX.Y.Z` <=> `@nanobpm/engine-wasm X.Y.Z`.
     // There is no separate engine-wasm train or version source: the package
     // version is stamped from server/Cargo.toml (engine-wasm/scripts/stamp-pkg.mjs).
-    workflows: ["publish-c8ctl-binaries.yml", "publish-processos-binaries.yml", "release-bojtos-npm.yml"],
+    workflows: ["publish-c8ctl-binaries.yml", "publish-release-notes.yml", "release-bojtos-npm.yml"],
   },
   {
     id: "nano-bernd-npm",

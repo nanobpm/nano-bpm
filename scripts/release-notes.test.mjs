@@ -91,7 +91,7 @@ test("every ledger boundary version that has shipped since the guard has its dra
 });
 
 test("the publish workflow derives the release body from this script", () => {
-  const wf = readFileSync(join(root, ".github/workflows/publish-processos-binaries.yml"), "utf8");
+  const wf = readFileSync(join(root, ".github/workflows/publish-release-notes.yml"), "utf8");
   assert.match(wf, /scripts\/release-notes\.mjs body/);
 });
 

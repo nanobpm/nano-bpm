@@ -73,8 +73,8 @@ nano-server-console = { path = "crates/nano-server-console", optional = true }
 # for the per-job-type starved / under-provisioned / server-bound classification
 # and Little's-Law worker sizing. Consumed by the console `/console/api/provisioning`
 # endpoint via `src/provisioning.rs`, so it is console-only and optional. The same
-# leaf crate is re-exported by ProcessOS's cockpit advisor — the shared logic lives
-# on the Nano side because Nano never links ProcessOS.
+# leaf crate is re-exported by the optimization plane's cockpit advisor — the shared
+# logic lives on the Nano side because Nano never links the optimization plane.
 nano-provisioning-advisor = { path = "crates/nano-provisioning-advisor", optional = true }
 async-trait = "0.1"
 axum = { version = "0.8", features = ["multipart", "ws"] }
