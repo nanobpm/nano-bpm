@@ -152,7 +152,13 @@ pub(crate) fn is_global_listener_command(command: &Command) -> bool {
     global_listener_target(command).is_some()
 }
 
+/// The 500-variant problem for a failed write. An engine authorization
+/// denial (`403`) keeps the engine's `FORBIDDEN` problem so
+/// [`crate::engine_forbidden::guard`] answers it with `403`, not `500`.
 fn internal((status, detail): (u16, String)) -> models::ProblemDetail {
+    if status == ProblemKind::Forbidden.status() {
+        return rejection(ProblemKind::Forbidden, detail);
+    }
     problem(
         "Global listener write failed",
         500,

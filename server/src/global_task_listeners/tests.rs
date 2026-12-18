@@ -303,3 +303,15 @@ fn validation_caps_the_job_type_length_for_every_literal_shape() {
         assert!(err.contains("at most"), "{err}");
     }
 }
+
+#[test]
+fn an_engine_authorization_denial_keeps_the_forbidden_problem() {
+    // Every write handler (create/update/delete) funnels engine errors through
+    // `internal`; a 403 must survive so `engine_forbidden::guard` answers 403.
+    let p = internal((403, "denied".to_string()));
+    let body = serde_json::to_vec(&p).expect("serialize");
+    assert!(crate::engine_forbidden::is_forbidden_problem(&body));
+    let p = internal((500, "boom".to_string()));
+    let body = serde_json::to_vec(&p).expect("serialize");
+    assert!(!crate::engine_forbidden::is_forbidden_problem(&body));
+}
