@@ -274,7 +274,7 @@ fn stream_job_commands_settle_on_durability_not_on_the_reply() {
             "{name} Raft path must attach stream_job_effects"
         );
         assert!(
-            body.contains("self.settle_stream_direct("),
+            body.contains("self.stream_job_direct("),
             "{name} direct path must attach stream_job_effects"
         );
         assert!(!body.contains(", None, None)"), "{name} drops its effects");
@@ -284,4 +284,120 @@ fn stream_job_commands_settle_on_durability_not_on_the_reply() {
     let body = &falcon[start..start + falcon[start..].find("\n}\n").unwrap()];
     assert!(!body.contains(concat!("note_job_", "completion")));
     assert!(!body.contains(concat!("signal_jobs_", "available")));
+}
+
+/// #3438 red/green: a direct-path actor round-trip that stalls (the engine
+/// actor blocked on the journal writer) yields the bounded retryable `503`
+/// instead of hanging, and the late apply still runs its effects exactly
+/// once, on the detached owner that also settles the commit (#1855).
+#[tokio::test(start_paused = true)]
+async fn stalled_direct_round_trip_is_a_bounded_503_and_a_late_apply_settles_once() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (release, stalled) = oneshot::channel::<()>();
+    let (ack, acked) = oneshot::channel::<()>();
+    let counted = Arc::clone(&runs);
+    let round_trip = async move {
+        // The actor answers only once released (a writer stall).
+        stalled.await.unwrap();
+        let commit = super::run_after_durable(Commit::from_ack(acked), move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        Ok((Arc::new(Vec::new()), commit))
+    };
+    let limit = std::time::Duration::from_secs(1);
+    let before = crate::metrics::job_ack_timeouts();
+    let outcome = super::bound_direct_job_round_trip(round_trip, limit).await;
+    assert_eq!(
+        outcome.err(),
+        Some(crate::falcon::JOB_COMMAND_ACK_TIMED_OUT)
+    );
+    assert!(
+        crate::metrics::job_ack_timeouts() > before,
+        "timeout is counted"
+    );
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+    // The late apply lands, then turns durable: its effects run once.
+    release.send(()).unwrap();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 0, "not durable yet");
+    ack.send(()).unwrap();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+    tokio::time::sleep(std::time::Duration::from_secs(60)).await;
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "effects run exactly once");
+}
+
+/// #3438: a request cancelled after the owner queued its outcome but before
+/// the caller received it must not drop the queued Pending `Commit` (#1855
+/// drop bomb); the receiver guard settles it and its effects still run.
+#[tokio::test]
+async fn cancel_after_send_settles_the_queued_commit() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    let runs = Arc::new(AtomicUsize::new(0));
+    let (ack, acked) = oneshot::channel::<()>();
+    let counted = Arc::clone(&runs);
+    let round_trip = async move {
+        let commit = super::run_after_durable(Commit::from_ack(acked), move || {
+            counted.fetch_add(1, Ordering::SeqCst);
+        });
+        Ok((Arc::new(Vec::new()), commit))
+    };
+    let mut call = Box::pin(super::bound_direct_job_round_trip(
+        round_trip,
+        std::time::Duration::from_secs(60),
+    ));
+    // Poll once (spawns the owner), then let the owner send without polling.
+    tokio::select! {
+        biased;
+        _ = &mut call => panic!("owner cannot have answered before running"),
+        () = std::future::ready(()) => {}
+    }
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    drop(call); // cancellation with the outcome queued in the channel
+    ack.send(()).unwrap();
+    for _ in 0..100 {
+        tokio::task::yield_now().await;
+    }
+    assert_eq!(runs.load(Ordering::SeqCst), 1, "queued commit was settled");
+}
+
+/// A prompt round-trip hands the outcome (and its commit) to the caller.
+#[tokio::test]
+async fn prompt_direct_round_trip_returns_its_outcome() {
+    let outcome = super::bound_direct_job_round_trip(
+        async { Ok((Arc::new(Vec::new()), Commit::ready())) },
+        std::time::Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    let (_, commit) = outcome.unwrap();
+    assert!(commit.wait_durable().await);
+}
+
+/// #3438 defect class: the raw (unbounded) direct-path actor round-trip is
+/// reachable only through the bounded owner, so no job handler can await the
+/// engine actor without the `job_ack_timeout` bound.
+#[test]
+fn raw_direct_job_apply_is_only_reached_through_the_bounded_owner() {
+    let src = include_str!("main.rs");
+    let call = concat!(".apply_job_command_direct", "_with(");
+    let owner = concat!("\n    async fn apply_job_command_direct", "_bounded<");
+    let start = src.find(owner).unwrap();
+    let rest = &src[start + owner.len()..];
+    let body = &rest[..rest.find("\n    async fn ").unwrap()];
+    assert_eq!(body.matches(call).count(), 1, "the owner applies once");
+    assert_eq!(
+        src.matches(call).count(),
+        1,
+        "the raw direct apply is called outside apply_job_command_direct_bounded"
+    );
 }

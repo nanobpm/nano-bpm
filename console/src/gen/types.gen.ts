@@ -1908,6 +1908,10 @@ export type ResolveIncidentData = {
 
 export type ResolveIncidentErrors = {
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -1947,6 +1951,10 @@ export type CancelInstanceData = {
 };
 
 export type CancelInstanceErrors = {
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Not found
      */
@@ -1988,6 +1996,10 @@ export type SuspendInstanceErrors = {
      */
     400: string;
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -2028,6 +2040,10 @@ export type ResumeInstanceErrors = {
      */
     400: string;
     /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
+    /**
      * Not found
      */
     404: string;
@@ -2067,6 +2083,10 @@ export type SetInstanceVariablesErrors = {
      * Invalid request
      */
     400: string;
+    /**
+     * Forbidden (e.g. the project config file via the file API)
+     */
+    403: string;
     /**
      * Not found
      */

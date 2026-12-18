@@ -465,10 +465,16 @@ impl Engine {
         element_instance_key: Key,
         element_id: &str,
         event_type: crate::model::TaskListenerEventType,
-        pending: state::PendingUserTaskTransition,
+        mut pending: state::PendingUserTaskTransition,
         first: &crate::model::TaskListener,
         staged_vars: Option<&BTreeMap<String, Value>>,
     ) -> Vec<Event> {
+        // Pin a chain that includes global listeners (#3277) so a CRUD change
+        // mid-chain never shifts its indices; a model-only chain is fixed by
+        // the deployed definition and stays unpinned (byte-identical records).
+        if self.has_global_task_listeners_for(event_type) {
+            pending.chain = self.task_listeners_of(instance_key, element_id, event_type);
+        }
         let job_event = self.mint_task_listener_job(
             user_task_key,
             instance_key,
@@ -576,7 +582,7 @@ impl Engine {
         let instance_key = task.instance_key;
         let element_instance_key = task.element_instance_key;
         let element_id = task.element_id.clone();
-        let listeners = self.task_listeners_of(instance_key, &element_id, event_type);
+        let listeners = self.in_flight_task_listeners(user_task_key, event_type);
         let next_index = index + 1;
         if let Some(next) = listeners.get(next_index).cloned() {
             let job_event = self.mint_task_listener_job(

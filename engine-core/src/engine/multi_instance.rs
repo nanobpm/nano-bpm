@@ -1843,7 +1843,7 @@ impl Engine {
             element_id,
             crate::model::TaskListenerEventType::Canceling,
         );
-        let first = listeners.first()?.clone();
+        let first = listeners.first().cloned();
         let mut in_flight = false;
         let mut starts: Vec<(Key, Key)> = Vec::new();
         for task in self.state.user_tasks.values() {
@@ -1859,6 +1859,12 @@ impl Engine {
                 None => starts.push((task.key, task.element_instance_key)),
             }
         }
+        // A pinned canceling chain already in flight must hold the body even
+        // when the live registry has since emptied (e.g. the sole global
+        // canceling listener was deleted): check it before bailing out.
+        let Some(first) = first else {
+            return in_flight.then(Vec::new);
+        };
         if starts.is_empty() {
             return in_flight.then(Vec::new);
         }
@@ -1870,6 +1876,7 @@ impl Engine {
                 update: None,
                 variables: BTreeMap::new(),
                 corrections: crate::model::UserTaskCorrections::default(),
+                chain: Vec::new(),
             };
             events.extend(self.start_task_listener_chain(
                 user_task_key,

@@ -108,7 +108,7 @@ impl StrandedWatch {
     /// [`STRANDED_AUDIT_BUDGET`], the non-resident marks are pruned. Pruning
     /// halves the set back under residency, so the amortized cost per touch
     /// stays O(log n) and memory is bounded by residency, never by history.
-    pub(super) fn touch<V>(&mut self, key: Key, resident: &std::collections::BTreeMap<Key, V>) {
+    pub(super) fn touch<V>(&mut self, key: Key, resident: &crate::shared_map::SharedMap<Key, V>) {
         if !self.primed {
             return;
         }

@@ -181,6 +181,28 @@ const DELETION_RECONCILE_KEY: &str = "deletion_reconcile_pending";
 /// archived later). Absent (`0`) on a store created with the table: complete
 /// coverage. Carried across every schema rebuild, like the tombstones.
 const INSTANCE_HISTORY_DELETION_COVERAGE_KEY: &str = "instance_history_deletion_coverage_from_ms";
+/// `meta` key holding the durable append-order boundary of this store's
+/// instance-history deletion coverage (#3046): the number of entries this
+/// shard's archive manifest held when coverage started. Records of manifest
+/// entries at or below it may predate a tombstone-less deletion; later
+/// entries are covered. Unlike [`INSTANCE_HISTORY_DELETION_COVERAGE_KEY`]'s
+/// wall-clock instant, a manifest position cannot move with the clock, so a
+/// clock rollback across the upgrade cannot let a pre-upgrade record pass.
+///
+/// * [`COVERAGE_BOUNDARY_PENDING`] (`-1`): coverage started in this build, but
+///   the manifest has not been observed since. Every archived record is
+///   uncovered until it is: the first observation's entry count bounds every
+///   pre-upgrade entry from above, so recording it later is still sound.
+/// * `n >= 0`: entries `1..=n` are uncovered, entries after `n` covered.
+/// * absent: complete coverage (instant `0`), or coverage started by an
+///   older build that recorded only the instant. The latter is covered by
+///   nothing (the wall clock cannot bound it) and schema init turns it
+///   pending, so the next manifest observation records a real boundary.
+///
+/// Carried across every schema rebuild, like the instant.
+const INSTANCE_HISTORY_DELETION_BOUNDARY_KEY: &str = "instance_history_deletion_coverage_from_seq";
+/// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] value: boundary not yet observed.
+const COVERAGE_BOUNDARY_PENDING: i64 = -1;
 /// `meta` key flagging that `message_start_subscriptions` awaits an
 /// engine-state backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
@@ -949,9 +971,16 @@ impl InstanceCounter {
 }
 
 /// Reads a triggered instance counter, falling back to its live scan if the
-/// counter cannot be installed.
+/// counter cannot be installed. A failed (re)install — e.g. after a rebuild
+/// dropped `process_instances` and its triggers — is logged (#2929), so the
+/// O(n) scan fallback never silently hides it.
 fn instance_count_on(conn: &Connection, which: InstanceCounter) -> usize {
-    counter_on(conn, which).map(|(n, _)| n).unwrap_or_else(|_| {
+    counter_on(conn, which).map(|(n, _)| n).unwrap_or_else(|e| {
+        tracing::warn!(
+            error = %e,
+            "read-model instance counter could not be (re)installed; \
+             falling back to an O(instances) scan"
+        );
         conn.query_row(which.scan_sql(), [], |r| r.get::<_, i64>(0))
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
@@ -2611,14 +2640,20 @@ fn rebuild_schema_preserving_retractions(
         // database, or one whose table carries no coverage marker (e.g. a
         // failed or interrupted migration created it empty), starts its
         // coverage now: an absent marker is never read as complete coverage.
-        let (instance_tombstones, coverage_from) =
+        // #3046: coverage started here gets a pending append-order boundary;
+        // carried coverage keeps its boundary state (absent included).
+        let (instance_tombstones, coverage_from, coverage_boundary) =
             if table_exists(conn, "deleted_process_instances")? {
-                (
-                    instance_history_tombstones(conn)?,
-                    instance_history_deletion_coverage_from(conn)?.unwrap_or_else(now_ms),
-                )
+                let tombstones = instance_history_tombstones(conn)?;
+                match instance_history_deletion_coverage_from(conn)? {
+                    Some(from) => {
+                        let b = instance_history_deletion_boundary(conn)?;
+                        (tombstones, from, legacy_boundary_upgrade(from, b))
+                    }
+                    None => (tombstones, now_ms(), Some(COVERAGE_BOUNDARY_PENDING)),
+                }
             } else {
-                (Vec::new(), now_ms())
+                (Vec::new(), now_ms(), Some(COVERAGE_BOUNDARY_PENDING))
             };
         // #2705: the incompatible-schema fallback cannot copy rows across
         // a column change, so only same-schema rebuilds keep the audit trail.
@@ -2678,6 +2713,9 @@ fn rebuild_schema_preserving_retractions(
             )?;
         }
         stamp_instance_history_deletion_coverage(conn, coverage_from)?;
+        if let Some(boundary) = coverage_boundary {
+            set_instance_history_deletion_boundary(conn, boundary)?;
+        }
         for (key, xml) in retained_xml.iter().chain(&referenced_xml) {
             conn.execute(
                 "INSERT OR IGNORE INTO retained_definition_xml (key, xml) VALUES (?1, ?2)",
@@ -2868,6 +2906,59 @@ fn stamp_instance_history_deletion_coverage(
         ],
     )?;
     Ok(())
+}
+
+/// The append-order boundary of `conn`'s deletion coverage (#3046,
+/// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`]); `None` when absent.
+fn instance_history_deletion_boundary(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT v FROM meta WHERE k = ?1",
+        params![INSTANCE_HISTORY_DELETION_BOUNDARY_KEY],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Writes `conn`'s append-order coverage boundary (#3046) verbatim.
+fn set_instance_history_deletion_boundary(conn: &Connection, v: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params![INSTANCE_HISTORY_DELETION_BOUNDARY_KEY, v],
+    )?;
+    Ok(())
+}
+
+/// The boundary state coverage from `from_ms` with `boundary` should carry
+/// (#3046 review): a timestamp-only (absent) boundary on partial coverage
+/// becomes pending; anything else is kept. Pure.
+fn legacy_boundary_upgrade(from_ms: u64, boundary: Option<i64>) -> Option<i64> {
+    match boundary {
+        None if from_ms != 0 => Some(COVERAGE_BOUNDARY_PENDING),
+        b => b,
+    }
+}
+
+/// Whether coverage starting at `from_ms` with append-order `boundary` (#2715,
+/// #3046) covers the archive record of manifest entry `archived_seq`
+/// (1-based; `0` when unknown). Never consults the wall clock. Pure; see
+/// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] for the boundary states.
+fn deletion_coverage_covers(
+    from_ms: Option<u64>,
+    boundary: Option<i64>,
+    archived_seq: u64,
+) -> bool {
+    match (from_ms, boundary) {
+        // No marker: unknown coverage, fail closed.
+        (None, _) => false,
+        // Created with the tombstone table: complete coverage.
+        (Some(0), _) => true,
+        // Started by an older build that recorded only the instant: the
+        // wall clock cannot bound pre-upgrade records (#3046 review), so fail
+        // closed until schema init gives it a pending boundary.
+        (Some(_), None) => false,
+        (Some(_), Some(b)) => u64::try_from(b).is_ok_and(|b| archived_seq > b),
+    }
 }
 
 /// Copies the engine's deletion tombstones (`state.deleted_resources`) into
@@ -5210,8 +5301,38 @@ impl ReadStore {
         // tombstones can never learn about. Start its coverage now, before the
         // already-current fast path and before any reconcile, so no path reads
         // a missing marker as complete coverage.
+        // #3046: its append-order boundary is recorded once the archive
+        // manifest is next observed; until then nothing archived is covered.
         if table_exists(conn, "meta")? && instance_history_deletion_coverage_from(conn)?.is_none() {
-            stamp_instance_history_deletion_coverage(conn, now_ms())?;
+            // Pending boundary first, both in one savepoint: an interruption
+            // must never leave the instant stamped without the boundary, or a
+            // reopen would skip this and fall back to timestamp-only coverage.
+            conn.execute_batch("SAVEPOINT deletion_coverage_init")?;
+            let init = set_instance_history_deletion_boundary(conn, COVERAGE_BOUNDARY_PENDING)
+                .and_then(|_| stamp_instance_history_deletion_coverage(conn, now_ms()));
+            match init {
+                Ok(_) => conn.execute_batch("RELEASE deletion_coverage_init")?,
+                Err(e) => {
+                    let _ = conn.execute_batch(
+                        "ROLLBACK TO deletion_coverage_init; RELEASE deletion_coverage_init",
+                    );
+                    return Err(e);
+                }
+            }
+        }
+        // #3046 review: coverage started by a timestamp-only build has an
+        // instant but no boundary; give it a pending one, so the next manifest
+        // observation bounds its pre-upgrade records by position. Complete
+        // coverage (instant 0) needs none.
+        if table_exists(conn, "meta")?
+            && let Some(from) = instance_history_deletion_coverage_from(conn)?
+        {
+            let b = instance_history_deletion_boundary(conn)?;
+            if let Some(nb) = legacy_boundary_upgrade(from, b)
+                && Some(nb) != b
+            {
+                set_instance_history_deletion_boundary(conn, nb)?;
+            }
         }
         if stored_version == Some(SCHEMA_VERSION) {
             return Ok(());
@@ -6783,7 +6904,9 @@ impl ReadStore {
             Ok(r) => r,
             Err(_) => return Vec::new(),
         };
-        rows.filter_map(|r| r.ok()).map(|k| k as Key).collect()
+        rows.map(|r| r.or_corrupt("decode row"))
+            .map(|k| k as Key)
+            .collect()
     }
 
     /// Reconciles orphaned `Active` rows against authoritative engine state.
@@ -6933,7 +7056,7 @@ impl ReadStore {
                     map_instance,
                 )
                 .or_corrupt("query key_ordered_page")
-                .filter_map(Result::ok)
+                .map(|r| r.or_corrupt("decode row"))
                 .collect();
             if rows.is_empty() {
                 // The offset lies past this segment: skip it whole.
@@ -6957,7 +7080,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_instance)
             .or_corrupt("query process_instances");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The parent process instance of `key` across the live store AND the
@@ -7329,7 +7452,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_instance)
             .or_corrupt("query suspended process_instances");
-        rows.filter_map(Result::ok)
+        rows.map(|r| r.or_corrupt("decode row"))
             .filter(|r| r.state == ProcessInstanceState::Suspended)
             .map(|r| r.key)
             .collect()
@@ -7350,19 +7473,63 @@ impl ReadStore {
         .map(|r| r.is_some())
     }
 
-    /// Whether this store's instance-history tombstones cover a history
-    /// archive record appended at `archived_at_ms` (#2715): `false` for a
-    /// record archived before a v31->v32 upgrade, whose instance may have
-    /// been deleted without a tombstone. Cold read paths must treat an
-    /// uncovered record as unverifiable (archive coverage unavailable), never
-    /// serve it.
+    /// Whether this store's instance-history tombstones cover the history
+    /// archive record of this shard's manifest entry `archived_seq` (1-based,
+    /// append order; `0` when unknown) (#2715, #3046): `false`
+    /// for a record archived before a v31->v32 upgrade, whose instance may
+    /// have been deleted without a tombstone. The decision rests on the
+    /// manifest position, never on the wall clock; nothing partial is
+    /// covered until the boundary is known (see
+    /// [`Self::record_instance_history_deletion_boundary`]).
+    /// Cold read paths must treat an uncovered record as unverifiable
+    /// (archive coverage unavailable), never serve it.
     pub fn try_instance_history_deletion_covers(
         &self,
-        archived_at_ms: u64,
+        archived_seq: u64,
     ) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(instance_history_deletion_coverage_from(&conn)?
-            .is_some_and(|from| archived_at_ms >= from))
+        Ok(deletion_coverage_covers(
+            instance_history_deletion_coverage_from(&conn)?,
+            instance_history_deletion_boundary(&conn)?,
+            archived_seq,
+        ))
+    }
+
+    /// Records the append-order boundary of this store's deletion coverage
+    /// (#3046): `manifest_entries` is the number of entries this shard's
+    /// archive manifest holds now. Only a pending boundary is set, so it is
+    /// written once; any count observed after coverage started bounds every
+    /// earlier entry, so the first observation is sound. Returns whether it
+    /// was recorded.
+    pub fn record_instance_history_deletion_boundary(
+        &self,
+        manifest_entries: u64,
+    ) -> rusqlite::Result<bool> {
+        // Skip the write entirely once recorded: even a zero-row UPDATE takes
+        // SQLite's writer lock.
+        if !self.instance_history_deletion_boundary_pending()? {
+            return Ok(false);
+        }
+        // Lock order: write_lock -> conn -> SQLite, like every other
+        // main-connection writer, so this never contends with the pruner's
+        // checkpoint while holding `conn`.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let n = conn.execute(
+            "UPDATE meta SET v = ?2 WHERE k = ?1 AND v < 0",
+            params![
+                INSTANCE_HISTORY_DELETION_BOUNDARY_KEY,
+                i64::try_from(manifest_entries).unwrap_or(i64::MAX)
+            ],
+        )?;
+        Ok(n > 0)
+    }
+
+    /// Whether this store still awaits its deletion-coverage boundary
+    /// (#3046), so the archive manifest should be counted.
+    pub fn instance_history_deletion_boundary_pending(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(instance_history_deletion_boundary(&conn)?.is_some_and(|b| b < 0))
     }
 
     /// Drops every instance-history tombstone at least `min_age_ms` old whose
@@ -7462,7 +7629,7 @@ impl ReadStore {
                 map_job,
             )
             .or_corrupt("query jobs");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     pub fn user_tasks(&self) -> Vec<UserTaskRow> {
@@ -7487,7 +7654,7 @@ impl ReadStore {
                 map_user_task,
             )
             .or_corrupt("query user_tasks");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     pub fn user_task(&self, key: Key) -> Option<UserTaskRow> {
@@ -7509,7 +7676,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_incident)
             .or_corrupt("query incidents");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     pub fn incident(&self, key: Key) -> Option<IncidentRow> {
@@ -7548,7 +7715,7 @@ impl ReadStore {
                 map_element_instance,
             )
             .or_corrupt("query element_instances");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// A single element instance by its key.
@@ -7586,7 +7753,7 @@ impl ReadStore {
                 map_element_instance,
             )
             .or_corrupt("query active_element_instances");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// All open message subscriptions in this shard (MESSAGE wait states).
@@ -7617,7 +7784,7 @@ impl ReadStore {
                 map_message_subscription,
             )
             .or_corrupt("query message_subscriptions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// All message **start event** subscriptions in this shard (the
@@ -7633,7 +7800,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_message_start_subscription)
             .or_corrupt("query message_start_subscriptions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// All open timer / signal / conditional waits in this shard.
@@ -7690,7 +7857,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_correlated_message_subscription)
             .or_corrupt("query correlated_message_subscriptions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// Every consumption-time definition snapshot in this shard (#2045), as
@@ -7713,7 +7880,7 @@ impl ReadStore {
                 ))
             })
             .or_corrupt("query message_correlation_definitions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The BPMN ids of the sequence flows instance `instance_key` took (#3241),
@@ -7729,7 +7896,7 @@ impl ReadStore {
         let rows = stmt
             .query_map(params![instance_key as i64], |r| r.get::<_, String>(0))
             .or_corrupt("query sequence_flow_ids_taken");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The distinct `(source, target)` element-id pairs of the sequence flows
@@ -7748,7 +7915,7 @@ impl ReadStore {
                 Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
             })
             .or_corrupt("query sequence_flows_taken");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// Fallible [`Self::decision_instances`] (#3206 review): an unreadable
@@ -7793,7 +7960,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_decision_instance)
             .or_corrupt("query decision_instances");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// A single decision-instance by its `<decisionEvaluationKey>-<index>` id.
@@ -7829,7 +7996,7 @@ impl ReadStore {
                 map_decision_instance,
             )
             .or_corrupt("query decision_instances_by_evaluation_key");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The distinct decision evaluation keys with any decision instance
@@ -7852,7 +8019,10 @@ impl ReadStore {
                 r.get::<_, i64>(0)
             })
             .or_corrupt("query decision_evaluation_keys_by_requirements");
-        let mut keys: Vec<Key> = rows.filter_map(Result::ok).map(|k| k as Key).collect();
+        let mut keys: Vec<Key> = rows
+            .map(|r| r.or_corrupt("decode row"))
+            .map(|k| k as Key)
+            .collect();
         keys.sort_unstable();
         keys
     }
@@ -8069,7 +8239,7 @@ impl ReadStore {
                 })
             })
             .or_corrupt("query process_definitions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// Fetches a single process definition by its `processDefinitionKey`,
@@ -8095,7 +8265,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_decision_requirements)
             .or_corrupt("query decision_requirements");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// A single decision-requirements graph by its numeric key.
@@ -8136,7 +8306,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_decision_definition)
             .or_corrupt("query decision_definitions");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// A single decision definition by its numeric key.
@@ -8239,7 +8409,7 @@ impl ReadStore {
             .or_corrupt("prepare resources_meta");
         stmt.query_map([], map_resource_meta)
             .or_corrupt("query resources_meta")
-            .filter_map(Result::ok)
+            .map(|r| r.or_corrupt("decode row"))
             .collect()
     }
 
@@ -8298,7 +8468,7 @@ impl ReadStore {
         let rows = stmt
             .query_map([], map_variable)
             .or_corrupt("query variables");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     pub fn variable(&self, key: Key) -> Option<VariableRow> {
@@ -8326,7 +8496,7 @@ impl ReadStore {
         let rows = stmt
             .query_map(params![instance_key as i64], map_variable)
             .or_corrupt("query instance variables");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The variable rows that satisfy the indexed equality / `$in` predicates of
@@ -8349,7 +8519,7 @@ impl ReadStore {
         let rows = stmt
             .query_map(rusqlite::params_from_iter(args), map_variable)
             .or_corrupt("query variables_matching");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// Runs the canonical pushdown SELECT for `table` (#1890) and maps every
@@ -8369,7 +8539,7 @@ impl ReadStore {
         let rows = stmt
             .query_map(rusqlite::params_from_iter(args), map)
             .or_corrupt("query rows_matching");
-        rows.filter_map(Result::ok).collect()
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     /// The process-instance rows admitted by the indexed predicates of
@@ -14515,6 +14685,11 @@ fn project_event(
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
         | Event::ClusterVariableDeleted { .. }
+        // Global task listeners (#3277) are likewise served (get / search)
+        // from replicated engine state, never projected.
+        | Event::GlobalTaskListenerCreated { .. }
+        | Event::GlobalTaskListenerUpdated { .. }
+        | Event::GlobalTaskListenerDeleted { .. }
         // Identity (#2701) is served from replicated engine state, like
         // cluster variables; it is never projected (and carries secrets).
         | Event::IdentityChanged { .. }
@@ -16385,6 +16560,34 @@ mod definition_xml_tests {
         assert!(store.process_definition_by_key(42).is_none());
     }
 
+    /// #3046: the manifest entry count observed after the tests' upgrades.
+    const BOUNDARY: u64 = 5;
+
+    /// #3046: coverage started by this build stays closed — whatever the
+    /// wall clock says — until the manifest is observed, then opens exactly
+    /// past the observed entry count.
+    fn observe_manifest(store: &ReadStore) {
+        assert!(store.instance_history_deletion_boundary_pending().unwrap());
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(u64::MAX)
+                .unwrap(),
+            "a pending boundary covers nothing"
+        );
+        assert!(
+            store
+                .record_instance_history_deletion_boundary(BOUNDARY)
+                .unwrap()
+        );
+        assert!(!store.instance_history_deletion_boundary_pending().unwrap());
+        // Recorded once: a later, larger count never moves it.
+        assert!(
+            !store
+                .record_instance_history_deletion_boundary(BOUNDARY + 9)
+                .unwrap()
+        );
+    }
+
     /// Turns `store` into a v31 store: no instance-history tombstone table.
     fn downgrade_to_v31(store: &ReadStore) {
         let conn = store.conn.lock().unwrap();
@@ -16397,6 +16600,120 @@ mod definition_xml_tests {
             rusqlite::params![super::INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
         )
         .unwrap();
+        conn.execute(
+            "DELETE FROM meta WHERE k = ?1",
+            rusqlite::params![super::INSTANCE_HISTORY_DELETION_BOUNDARY_KEY],
+        )
+        .unwrap();
+    }
+
+    /// #3046 review: a store whose coverage a timestamp-only build started
+    /// (an instant, no boundary) gets a pending boundary on open, so a
+    /// future-dated pre-upgrade record stays uncovered and only the manifest
+    /// position opens coverage; complete coverage (instant 0) is untouched.
+    #[test]
+    fn a_timestamp_only_store_gets_a_pending_boundary_on_open() {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_BOUNDARY_KEY],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = 1000 WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
+            )
+            .unwrap();
+        }
+        // Before the reopen the legacy state fails closed, whatever the clock.
+        assert!(!store.try_instance_history_deletion_covers(9).unwrap());
+        store.ensure_schema().unwrap();
+        observe_manifest(&store);
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap()
+        );
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+
+        // Complete coverage keeps no boundary and covers everything.
+        let full = ReadStore::open(None).unwrap();
+        {
+            let conn = full.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_BOUNDARY_KEY],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = 0 WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
+            )
+            .unwrap();
+        }
+        full.ensure_schema().unwrap();
+        assert!(!full.instance_history_deletion_boundary_pending().unwrap());
+        assert!(full.try_instance_history_deletion_covers(0).unwrap());
+    }
+
+    /// #3046 review: coverage init writes the pending boundary before the
+    /// instant, atomically. A store left with a pending boundary but no instant
+    /// (or neither) re-initialises on reopen; it never ends up with an instant
+    /// alone, which would fall back to timestamp-only coverage.
+    #[test]
+    fn interrupted_coverage_init_reinitialises_with_a_pending_boundary() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        {
+            let conn = store.conn.lock().unwrap();
+            // Interrupted after the first write: boundary pending, no instant.
+            super::set_instance_history_deletion_boundary(&conn, super::COVERAGE_BOUNDARY_PENDING)
+                .unwrap();
+        }
+        store.ensure_schema().unwrap();
+        let conn = store.conn.lock().unwrap();
+        assert!(
+            super::instance_history_deletion_coverage_from(&conn)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            super::instance_history_deletion_boundary(&conn).unwrap(),
+            Some(super::COVERAGE_BOUNDARY_PENDING)
+        );
+    }
+
+    /// #3046 regression: the wall clock jumps backward between archiving a
+    /// record on v31 and the v31->v32 upgrade, so the pre-upgrade record's
+    /// `archivedAtMs` sorts after the upgrade instant. Its manifest position
+    /// still precedes the boundary, so it must stay uncovered (its instance
+    /// may have been deleted without a tombstone); and a post-upgrade record
+    /// stamped before the instant (the clock rolled back after the upgrade)
+    /// is covered by its position.
+    #[test]
+    fn a_clock_rollback_cannot_cover_a_pre_upgrade_archive_record() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        observe_manifest(&store);
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap(),
+            "a pre-upgrade entry dated after the upgrade is still uncovered"
+        );
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap(),
+            "a post-upgrade entry dated before the upgrade is covered"
+        );
     }
 
     /// #2715: a store created with the tombstone table covers every archived
@@ -16404,7 +16721,7 @@ mod definition_xml_tests {
     #[test]
     fn a_fresh_store_covers_every_archived_record() {
         let store = ReadStore::open(None).unwrap();
-        assert!(store.try_instance_history_deletion_covers(0).unwrap());
+        assert!(store.try_instance_history_deletion_covers(1).unwrap());
     }
 
     /// #2715 regression: a warm v31->v32 upgrade keeps `exported_position`,
@@ -16416,14 +16733,13 @@ mod definition_xml_tests {
     fn a_v31_upgrade_reports_pre_upgrade_archive_records_uncovered() {
         let store = ReadStore::open(None).unwrap();
         downgrade_to_v31(&store);
-        let before = super::now_ms();
         {
             let conn = store.conn.lock().unwrap();
             conn.execute("UPDATE meta SET v = 7 WHERE k = 'exported_position'", [])
                 .unwrap();
             ReadStore::ensure_schema_on(&conn).unwrap();
         }
-        let after = super::now_ms();
+        observe_manifest(&store);
         assert_eq!(
             store.exported_position(),
             7,
@@ -16431,10 +16747,14 @@ mod definition_xml_tests {
         );
         assert!(
             !store
-                .try_instance_history_deletion_covers(before - 1)
+                .try_instance_history_deletion_covers(BOUNDARY)
                 .unwrap()
         );
-        assert!(store.try_instance_history_deletion_covers(after).unwrap());
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
         // An already-current store keeps the floor; so does every rebuild.
         for keep in [
             super::RebuildKeep::RetractionsOnly,
@@ -16447,10 +16767,14 @@ mod definition_xml_tests {
             drop(conn);
             assert!(
                 !store
-                    .try_instance_history_deletion_covers(before - 1)
+                    .try_instance_history_deletion_covers(BOUNDARY)
                     .unwrap()
             );
-            assert!(store.try_instance_history_deletion_covers(after).unwrap());
+            assert!(
+                store
+                    .try_instance_history_deletion_covers(BOUNDARY + 1)
+                    .unwrap()
+            );
         }
     }
 
@@ -16470,19 +16794,19 @@ mod definition_xml_tests {
             .unwrap();
         }
         assert!(
-            !store.try_instance_history_deletion_covers(0).unwrap(),
+            !store.try_instance_history_deletion_covers(1).unwrap(),
             "no marker is unknown coverage, not complete"
         );
-        let before = super::now_ms();
         store.ensure_schema().unwrap();
+        observe_manifest(&store);
         assert!(
             !store
-                .try_instance_history_deletion_covers(before - 1)
+                .try_instance_history_deletion_covers(BOUNDARY)
                 .unwrap()
         );
         assert!(
             store
-                .try_instance_history_deletion_covers(u64::MAX)
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
                 .unwrap()
         );
     }
@@ -16503,7 +16827,6 @@ mod definition_xml_tests {
                 )
                 .unwrap();
             }
-            let before = super::now_ms();
             {
                 let conn = store.conn.lock().unwrap();
                 if rebuild {
@@ -16516,15 +16839,16 @@ mod definition_xml_tests {
                     ReadStore::ensure_schema_on(&conn).unwrap();
                 }
             }
+            observe_manifest(&store);
             assert!(
                 !store
-                    .try_instance_history_deletion_covers(before - 1)
+                    .try_instance_history_deletion_covers(BOUNDARY)
                     .unwrap(),
                 "rebuild={rebuild}"
             );
             assert!(
                 store
-                    .try_instance_history_deletion_covers(u64::MAX)
+                    .try_instance_history_deletion_covers(BOUNDARY + 1)
                     .unwrap()
             );
         }
@@ -16536,7 +16860,6 @@ mod definition_xml_tests {
     fn a_pre_v32_rebuild_reports_older_archive_records_uncovered() {
         let store = ReadStore::open(None).unwrap();
         downgrade_to_v31(&store);
-        let before = super::now_ms();
         {
             let conn = store.conn.lock().unwrap();
             super::rebuild_schema_preserving_retractions(
@@ -16545,14 +16868,15 @@ mod definition_xml_tests {
             )
             .unwrap();
         }
+        observe_manifest(&store);
         assert!(
             !store
-                .try_instance_history_deletion_covers(before - 1)
+                .try_instance_history_deletion_covers(BOUNDARY)
                 .unwrap()
         );
         assert!(
             store
-                .try_instance_history_deletion_covers(u64::MAX)
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
                 .unwrap()
         );
     }
@@ -34112,6 +34436,77 @@ mod active_counter_tests {
             large <= small.saturating_mul(2),
             "instance_count is O(backlog): {small} VM steps at 50, {large} at 5000"
         );
+    }
+
+    /// #2929: a destructive rebuild drops `process_instances` and with it the
+    /// `TEMP` counter triggers; the next count must reinstall them (not stay
+    /// on the scan fallback) and keep tracking the rebuilt table.
+    #[test]
+    fn counter_triggers_are_reinstalled_after_a_store_rebuild() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=8u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        assert_eq!(store.active_count_pair(), (8, 8));
+        assert!(
+            crate::store::active_counter_installed(&store.conn.lock().unwrap())
+                .unwrap()
+                .0
+        );
+        store.reset().unwrap();
+        assert!(
+            !crate::store::active_counter_installed(&store.conn.lock().unwrap())
+                .unwrap()
+                .0,
+            "the rebuild drops the triggers with the table"
+        );
+        assert_eq!(store.active_count_pair(), (0, 0));
+        assert_eq!(store.total_count_pair(), (0, 0));
+        // Reinstalled by the count, not served by the scan fallback.
+        assert!(
+            crate::store::active_counter_installed(&store.conn.lock().unwrap())
+                .unwrap()
+                .0
+        );
+        store
+            .active_count_vm_steps()
+            .expect("counter must be reinstalled after a rebuild");
+        for k in 1..=5u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 2 }])
+            .unwrap();
+        assert_eq!(store.active_count_pair(), (4, 4));
+        assert_eq!(store.total_count_pair(), (5, 5));
+    }
+
+    /// #2929: a failed reinstall surfaces as an error from the counter path
+    /// (and is logged by `instance_count_on`) instead of being silently
+    /// replaced by the scan fallback; the count itself stays correct.
+    #[test]
+    fn failed_counter_reinstall_is_reported_not_hidden() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=3u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        {
+            let conn = store.conn.lock().unwrap();
+            // A TEMP view squatting on the counter's name makes
+            // `DROP TABLE IF EXISTS temp.nano_active_count` fail.
+            conn.execute_batch(
+                "DROP TRIGGER temp.nano_active_ins; DROP TABLE temp.nano_active_count;
+                 CREATE TEMP VIEW nano_active_count AS SELECT 0 AS n, 0 AS t",
+            )
+            .unwrap();
+            assert!(
+                crate::store::counter_on(&conn, crate::store::InstanceCounter::Active).is_err()
+            );
+            assert!(!crate::store::active_counter_installed(&conn).unwrap().0);
+        }
+        assert!(store.active_count_vm_steps().is_err());
+        assert_eq!(store.active_count_pair(), (3, 3));
+        assert_eq!(store.total_count_pair(), (3, 3));
     }
 
     #[test]

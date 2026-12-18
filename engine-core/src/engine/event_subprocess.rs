@@ -485,7 +485,11 @@ impl Engine {
     /// (transitively). For the process root (`0`) that is every live element
     /// instance — root children carry no `scopes` entry, so
     /// [`Self::scope_descendants`] cannot enumerate them.
-    fn event_subprocess_scope_members(&self, instance_key: Key, scope_eik: Key) -> Vec<Key> {
+    pub(super) fn event_subprocess_scope_members(
+        &self,
+        instance_key: Key,
+        scope_eik: Key,
+    ) -> Vec<Key> {
         if scope_eik != 0 {
             return self.scope_descendants(instance_key, scope_eik);
         }

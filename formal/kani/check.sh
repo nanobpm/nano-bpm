@@ -72,9 +72,12 @@ ALL_HARNESSES=(
   step_budget_bounds_activations
   fanout_chunk_is_bounded_and_progresses
   fanout_byte_cap_fits_the_budget
+  recipient_teardown_never_exceeds_the_budget
+  teardown_admission_is_bounded_and_progresses
   fanout_capped_charge_matches_full_count
   tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
+  listener_chain_order_is_a_grouped_permutation
   event_gateway_trigger_first_wins
   mi_start_total_and_sound
   compensation_trigger_order_total_and_sound
@@ -85,6 +88,7 @@ ALL_HARNESSES=(
   dead_tool_release_is_consistent
   script_result_route_follows_scope_captures
   seeded_result_scope_follows_scope_captures
+  handoff_has_outputs_is_exact
   message_start_publish_decision_total_and_sound
   start_message_guard_exact
   publication_decision_kernel_is_safe

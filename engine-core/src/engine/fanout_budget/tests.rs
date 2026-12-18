@@ -1,4 +1,7 @@
-use super::{admit_recipient, plan_chunk, share_tick_budget, truncate, Chunk, TICK_SOURCES};
+use super::{
+    admit_listener_start, admit_recipient, admit_record, admit_registration, plan_chunk,
+    share_tick_budget, truncate, Chunk, TICK_SOURCES,
+};
 
 /// Reference: the chunk spelled out with iterator adaptors, over the same
 /// inputs, so the indexed kernel is pinned to the obvious definition.
@@ -195,4 +198,62 @@ fn admit_recipient_progresses_and_stops_at_the_budget() {
             }
         }
     }
+}
+
+/// #3049: exhaustive over boundary values — a recipient's call-activity
+/// teardown is delivered when it fits what the chunk has left, deferred to a
+/// fresh chunk when only that fits, and chunked through continuations when it
+/// exceeds a whole chunk.
+#[test]
+fn plan_recipient_teardown_fits_defers_or_chunks() {
+    use super::{plan_recipient_teardown, RecipientTeardown as R};
+    let values = [0u64, 1, 9, 10, 11, u64::MAX];
+    for teardown in values {
+        for spent in values {
+            for budget in values {
+                for delivered in [0usize, 1, usize::MAX] {
+                    let left = budget.saturating_sub(spent);
+                    let expected = if teardown == 0 || teardown <= left {
+                        R::Deliver
+                    } else if delivered > 0 && teardown <= budget {
+                        R::Defer
+                    } else {
+                        R::ChunkTeardown
+                    };
+                    assert_eq!(
+                        plan_recipient_teardown(teardown, spent, budget, delivered),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(plan_recipient_teardown(11, 0, 10, 0), R::ChunkTeardown);
+    assert_eq!(plan_recipient_teardown(5, 6, 10, 1), R::Defer);
+    assert_eq!(plan_recipient_teardown(4, 6, 10, 1), R::Deliver);
+}
+
+/// #3589: teardown registration, record and listener-start admission.
+#[test]
+fn teardown_admission_kernels() {
+    // The first registration of an empty chunk always goes.
+    assert!(admit_registration(u64::MAX, u64::MAX, 0, 0, 0, 0));
+    // Later ones must fit the budget and the cap.
+    assert!(admit_registration(10, 5, 15, 1, 0, 4));
+    assert!(!admit_registration(10, 6, 15, 1, 0, 4));
+    assert!(!admit_registration(0, 1, 15, 4, 0, 4));
+    // A chunk that already delivered must fit.
+    assert!(!admit_registration(10, 6, 15, 0, 1, 4));
+    // Delivered recipients share the cap with registrations: 3 delivered
+    // under cap 4 leaves room for exactly one registration.
+    assert!(admit_registration(0, 1, 100, 0, 3, 4));
+    assert!(!admit_registration(0, 1, 100, 1, 3, 4));
+    assert!(!admit_registration(0, 1, 100, 0, 4, 4));
+    assert!(admit_record(u64::MAX, u64::MAX, 0, 0));
+    assert!(admit_record(10, 5, 15, 3));
+    assert!(!admit_record(10, 6, 15, 3));
+    assert!(admit_listener_start(u64::MAX, None, 3));
+    assert!(admit_listener_start(14, Some(15), 3));
+    assert!(!admit_listener_start(15, Some(15), 3));
+    assert!(admit_listener_start(15, Some(15), 0));
 }

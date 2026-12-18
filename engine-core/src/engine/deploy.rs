@@ -8,8 +8,26 @@ use std::collections::BTreeSet;
 
 use super::{Engine, EngineError};
 use crate::event::Event;
+use crate::identity::IdentityApply;
 use crate::model::{ElementId, ElementKind, ProcessDefinition};
 use crate::state::{self, Key};
+
+/// The outcome of installing a replicated deployment seed (#3053).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[must_use]
+pub struct InstallReceipt {
+    /// A carried identity whole-state sync merged but refused an entity
+    /// this state could not prove deleted: the install is not a complete
+    /// delivery, and the deliverer must retry with a fresher capture.
+    pub identity_sync_incomplete: bool,
+}
+
+impl InstallReceipt {
+    /// Folds another partition's receipt into this one.
+    pub fn merge(&mut self, other: InstallReceipt) {
+        self.identity_sync_incomplete |= other.identity_sync_incomplete;
+    }
+}
 
 impl Engine {
     ///
@@ -19,6 +37,15 @@ impl Engine {
     /// timer-start would fire once per partition). Used by a multi-partition host
     /// to replicate partition 0's deployments to the others.
     pub fn install_deployment(&mut self, events: &[Event]) {
+        let _ = self.install_deployment_receipt(events);
+    }
+
+    /// [`install_deployment`](Self::install_deployment), returning its
+    /// [`InstallReceipt`] (#3053): whether a carried identity sync merged
+    /// incompletely, which a peer must report to its deliverer rather than
+    /// acknowledge as a successful install.
+    pub fn install_deployment_receipt(&mut self, events: &[Event]) -> InstallReceipt {
+        let mut receipt = InstallReceipt::default();
         for event in events {
             // Advance the local key generator past any installed key that belongs
             // to THIS partition, exactly as `replay_partition` does. This matters
@@ -31,11 +58,13 @@ impl Engine {
             // non-owning partitions is unchanged.
             event.advance_allocator(self.partition_id, &mut self.next_local);
             if event.is_deployment() {
-                state::apply(&mut self.state, event);
+                let outcome = state::apply_reporting(&mut self.state, event);
+                receipt.identity_sync_incomplete |= outcome == IdentityApply::Incomplete;
                 self.spill_index
                     .note_event(event, self.state.instances.len());
             }
         }
+        receipt
     }
 
     /// Like [`install_deployment`](Self::install_deployment) but applies each

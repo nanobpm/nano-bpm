@@ -202,6 +202,9 @@ impl Engine {
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }
+            | Command::CreateGlobalTaskListener { .. }
+            | Command::UpdateGlobalTaskListener { .. }
+            | Command::DeleteGlobalTaskListener { .. }
             | Command::EvaluateDecision { .. }
             | Command::CreateInstance { .. }
             | Command::ActivateJobs { .. }
@@ -291,6 +294,9 @@ impl Engine {
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }
+            | Command::CreateGlobalTaskListener { .. }
+            | Command::UpdateGlobalTaskListener { .. }
+            | Command::DeleteGlobalTaskListener { .. }
             | Command::EvaluateDecision { .. }
             | Command::CreateInstance { .. }
             | Command::ActivateJobs { .. }

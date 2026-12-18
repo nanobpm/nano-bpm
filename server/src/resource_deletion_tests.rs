@@ -747,6 +747,175 @@ async fn deferred_history_cleanup_stays_pending_until_its_batch_succeeds() {
     .await;
 }
 
+/// #3480: a deferred `deleteHistory` cleanup keeps the deletion request's
+/// `operationReference`: it is persisted with the deferral, and the deferred
+/// history batch and the completion stamp it on their journaled records
+/// (spec/keys.yaml), even when the deleting client retried the deletion
+/// after a lost reply. Disk-backed: asserts the persisted envelopes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn deferred_history_cleanup_stamps_operation_reference() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-3480-deferred-ref-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://n0".into()],
+        num_partitions: 4,
+        replication_factor: 1,
+    };
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 4, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let mut server = build_server_in_memory(journals, topology);
+    server.resource_deletion_proposal_limit = TEST_DURABLE_PROPOSAL_LIMIT;
+    deploy(&server, model("deferref", true, "e")).await;
+    let def = definition_key(&server, "deferref", 1).await;
+    let live = create(&server, "deferref").await;
+    eventually("instance projects", || {
+        server.store.process_instance(live).is_some()
+    })
+    .await;
+
+    const DELETE_REF: i64 = 0x0034_8001;
+    let delete_with_ref = |reference: Option<i64>| {
+        let mut body = models::DeleteResourceRequest::new();
+        body.delete_history = Some(true);
+        body.operation_reference = reference;
+        let server = &server;
+        async move {
+            server
+                .delete_resource_impl(
+                    &models::DeleteResourcePathParams {
+                        resource_key: def.to_string(),
+                    },
+                    &Some(body),
+                )
+                .await
+                .expect("handler returns a response")
+        }
+    };
+    assert!(matches!(
+        delete_with_ref(Some(DELETE_REF)).await,
+        Resp::Status200_TheResourceIsDeleted(_)
+    ));
+    // Hold the batch back until the drain has finalized everywhere.
+    server
+        .deferred_history_cleanups_in_flight
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(def);
+    assert!(matches!(
+        server.cancel_instance_core(live, None).await,
+        CancelInstanceOutcome::Canceled
+    ));
+    for _ in 0..500 {
+        server.drain_resource_deletion_release_outbox().await;
+        server.resource_deletion_reconcile_tick().await;
+        if deferred_cleanups(&server).await.1 == vec![def] {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(deferred_cleanups(&server).await, (vec![def], vec![def]));
+    // The client lost the reply and retries: the definition is gone (404 on
+    // the deciding command), so it recovers as a deletion; the cleanup is
+    // still deferred, so the persisted reference still drives it. The retry
+    // carries NO reference, so the envelopes below can only carry DELETE_REF
+    // from the original request's persisted deferral.
+    match delete_with_ref(None).await {
+        Resp::Status200_TheResourceIsDeleted(r) => assert!(
+            matches!(r.batch_operation, types::Nullable::Null),
+            "the cleanup is still deferred: {r:?}"
+        ),
+        other => panic!("a retried deleteHistory deletion recovers (200), got {other:?}"),
+    }
+    server.release_deferred_history_cleanup(def);
+    run_deferred_cleanups(&server).await;
+    eventually("the history is gone", || {
+        server.store.process_instance(live).is_none()
+    })
+    .await;
+    // The completion is proposed by a detached task that releases the
+    // in-flight marker only after its durable write returned, so wait for
+    // that before scanning the journal (#3515 review).
+    eventually("the completion write is durable", || {
+        !server
+            .deferred_history_cleanups_in_flight
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&def)
+    })
+    .await;
+
+    drop(server);
+    let records: Vec<nanobpmn_engine_core::Record> = std::fs::read_dir(&dir)
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| {
+            p.file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(|n| n.starts_with("journal") && n.ends_with(".jsonl"))
+        })
+        .flat_map(|p| seglog::read_segment_records(&p).unwrap())
+        .collect();
+    let deferrals: Vec<&nanobpmn_engine_core::Record> = records
+        .iter()
+        .filter(|r| matches!(&r.event, Event::HistoryCleanupDeferral { resource_key, .. } if *resource_key == def))
+        .collect();
+    assert!(
+        deferrals.iter().any(|r| matches!(
+            r.event,
+            Event::HistoryCleanupDeferral {
+                pending: true,
+                operation_reference: Some(DELETE_REF),
+                ..
+            }
+        )),
+        "the deferral persists the reference: {deferrals:?}"
+    );
+    assert!(
+        deferrals.iter().any(|r| matches!(
+            r.event,
+            Event::HistoryCleanupDeferral { pending: false, .. }
+        )),
+        "the deferral completed: {deferrals:?}"
+    );
+    assert!(
+        deferrals
+            .iter()
+            .all(|r| r.operation_reference == Some(DELETE_REF)),
+        "deferral and completion carry the reference: {deferrals:?}"
+    );
+    let history: Vec<Option<i64>> = records
+        .iter()
+        .filter(|r| {
+            matches!(&r.event, Event::ProcessInstanceHistoryDeleted { instance_key } if *instance_key == live)
+        })
+        .map(|r| r.operation_reference)
+        .collect();
+    assert!(!history.is_empty(), "no history deletion journaled");
+    assert!(
+        history.iter().all(|r| *r == Some(DELETE_REF)),
+        "the deferred history batch carries the reference: {history:?}"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// #3407 review: a deferred cleanup whose history batch keeps failing must
 /// not accumulate a batch record per attempt, nor re-drive every tick. Each
 /// failed attempt evicts the superseded batch and backs off; completion
@@ -1090,7 +1259,10 @@ async fn delete_history_retry_after_a_lost_cleanup_redrives_the_batch() {
     // cleanup batch is gone (cancelled / lost reply).
     assert_eq!(
         server.apply_resource_deletion(def, None, true).await,
-        Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+        Ok((
+            nanobpmn_engine_core::DeletedResourceKind::Process,
+            Some(true)
+        ))
     );
     assert!(
         server.store.process_instance(a).is_some(),
@@ -1127,7 +1299,10 @@ async fn delete_history_retry_after_a_lost_cleanup_redrives_the_batch() {
     // A plain deletion records no intent: a deleteHistory retry is 404.
     assert_eq!(
         server.apply_resource_deletion(plain, None, false).await,
-        Ok(nanobpmn_engine_core::DeletedResourceKind::Process)
+        Ok((
+            nanobpmn_engine_core::DeletedResourceKind::Process,
+            Some(false)
+        ))
     );
     assert!(matches!(
         delete(&server, &plain.to_string(), true).await,
@@ -1204,7 +1379,10 @@ async fn delete_history_retry_on_a_drd_redrives_the_decision_batch() {
     // The deletion commits, but its cleanup batch is never scheduled.
     assert_eq!(
         server.apply_resource_deletion(drd, None, true).await,
-        Ok(nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements)
+        Ok((
+            nanobpmn_engine_core::DeletedResourceKind::DecisionRequirements,
+            Some(false)
+        ))
     );
     assert_eq!(instances(), 1, "no cleanup was scheduled yet");
     match delete(&server, &drd.to_string(), true).await {
@@ -1725,4 +1903,202 @@ async fn warn_if_stalled_reports_the_bound_and_still_completes() {
         warn_if_stalled(std::time::Duration::from_secs(5), "test", async { 3 }).await,
         (3, false)
     );
+}
+
+/// #3518 RED/GREEN: under enforcement, the resource-deletion grant alone
+/// suffices for the `deleteHistory` cleanup it triggers. The batch items
+/// (`DeleteDecisionInstance` here, `DeleteProcessInstanceHistory` for a
+/// process) are internal work authorized by the deletion, not separate
+/// requests of the caller, so a caller without any
+/// `DELETE_*_INSTANCE` grant still gets a fully completed batch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resource_deletion_grant_suffices_for_history_cleanup() {
+    use apis::batch_operation::GetBatchOperationResponse as GetResp;
+    use nanobpm_gateway_rest::apis::decision_definition::EvaluateDecisionResponse as EvalResp;
+    use nanobpmn_engine_core::CallerClaims;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    use nanobpmn_engine_core::identity::{
+        AuthorizationResourceType, AuthorizationSpec, IdentityCommand, OwnerType, PermissionType,
+        ResourceMatcher,
+    };
+    let server = ServerImpl::default();
+    let dmn = r##"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="greeting-drg" name="greeting-drg">
+          <decision id="greeting" name="greeting">
+            <decisionTable hitPolicy="UNIQUE">
+              <input id="i1"><inputExpression id="e1" typeRef="string"><text>lang</text></inputExpression></input>
+              <output id="o1" name="result" typeRef="string" />
+              <rule id="r1"><inputEntry id="ie1"><text>"en"</text></inputEntry>
+                <outputEntry id="oe1"><text>"hello"</text></outputEntry></rule>
+            </decisionTable>
+          </decision>
+        </definitions>"##;
+    let drg = nanobpmn_engine_core::dmn::parse_dmn(dmn).expect("valid DMN");
+    let mut drg_names = std::collections::HashMap::new();
+    drg_names.insert(drg.id.clone(), "greeting-drg.dmn".to_string());
+    server
+        .deploy_resources_locally(
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            vec![drg],
+            &drg_names,
+            "<default>",
+        )
+        .await
+        .expect("dmn deploy succeeds");
+    let drd_key = || {
+        server
+            .store
+            .decision_requirements()
+            .into_iter()
+            .find(|d| d.drg_id == "greeting-drg")
+            .map(|d| d.drg_key)
+    };
+    eventually("drd projects", || drd_key().is_some()).await;
+    let drd = drd_key().expect("drd projected");
+    for _ in 0..2 {
+        let mut variables = std::collections::HashMap::new();
+        variables.insert(
+            "lang".to_string(),
+            nanobpm_gateway_rest::types::Object(serde_json::json!("en")),
+        );
+        let mut by_id = models::DecisionEvaluationById::new("greeting".to_string());
+        by_id.variables = Some(variables);
+        let body = models::DecisionEvaluationInstruction::DecisionEvaluationById(by_id);
+        match server
+            .evaluate_decision_impl(&body)
+            .await
+            .expect("response")
+        {
+            EvalResp::Status200_TheDecisionWasEvaluated(_) => {}
+            other => panic!("expected 200 evaluation, got {other:?}"),
+        }
+    }
+    let instances = || {
+        server
+            .store
+            .decision_instances()
+            .into_iter()
+            .filter(|r| r.decision_requirements_key == drd)
+            .count()
+    };
+    eventually("decision instances project", || instances() == 2).await;
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    server
+        .apply_identity_command(IdentityCommand::CreateAuthorization(AuthorizationSpec {
+            owner_type: OwnerType::User,
+            owner_id: "alice".into(),
+            resource_type: AuthorizationResourceType::Resource,
+            resource: ResourceMatcher::Any,
+            permissions: [PermissionType::DeleteResource].into_iter().collect(),
+        }))
+        .await
+        .expect("grant applies");
+    let batch = match nano_server_storage::caller_scope::scope(
+        Some(CallerClaims::user("alice")),
+        delete(&server, &drd.to_string(), true),
+    )
+    .await
+    {
+        Resp::Status200_TheResourceIsDeleted(r) => match r.batch_operation {
+            types::Nullable::Present(b) => b,
+            types::Nullable::Null => panic!("deleteHistory on a DRD returns a batch"),
+        },
+        other => panic!("the resource grant authorizes the deletion, got {other:?}"),
+    };
+    let path = models::GetBatchOperationPathParams {
+        batch_operation_key: batch.batch_operation_key,
+    };
+    let mut settled = None;
+    for _ in 0..2_000 {
+        let GetResp::Status200_TheBatchOperationWasFound(r) =
+            server.get_batch_operation_impl(&path).await.unwrap()
+        else {
+            panic!("batch must be found");
+        };
+        if r.state != models::BatchOperationStateEnum::Active {
+            settled = Some(r);
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    let settled = settled.expect("batch settles");
+    assert_eq!(settled.operations_failed_count, 0, "{settled:?}");
+    assert_eq!(settled.state, models::BatchOperationStateEnum::Completed);
+    eventually("the DRD's decision history is gone", || instances() == 0).await;
+}
+
+/// #3518 RED/GREEN: the process-history half of the cleanup. Under
+/// enforcement, a caller holding only `RESOURCE DELETE_RESOURCE` (no
+/// `DELETE_PROCESS_INSTANCE`) drives a resource deletion's history
+/// cleanup item for a nonempty history, and the history is deleted. The
+/// item step is the exact one the immediate and retry `deleteHistory`
+/// paths hand to the batch driver, so dropping its internal scope fails
+/// this test with a permission denial.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resource_deletion_grant_suffices_for_process_history_cleanup() {
+    use nanobpmn_engine_core::CallerClaims;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    use nanobpmn_engine_core::identity::{
+        AuthorizationResourceType, AuthorizationSpec, IdentityCommand, OwnerType, PermissionType,
+        ResourceMatcher,
+    };
+    let server = ServerImpl::default();
+    deploy(&server, model("straight", false, "e")).await;
+    let a = create(&server, "straight").await;
+    let b = create(&server, "straight").await;
+    eventually("both instances complete", || {
+        [a, b].iter().all(|k| {
+            server
+                .store
+                .process_instance(*k)
+                .is_some_and(|r| r.state == ProcessInstanceState::Completed)
+        })
+    })
+    .await;
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    server
+        .apply_identity_command(IdentityCommand::CreateAuthorization(AuthorizationSpec {
+            owner_type: OwnerType::User,
+            owner_id: "alice".into(),
+            resource_type: AuthorizationResourceType::Resource,
+            resource: ResourceMatcher::Any,
+            permissions: [PermissionType::DeleteResource].into_iter().collect(),
+        }))
+        .await
+        .expect("grant applies");
+    // Control: the bare item, as alice, is denied (she has no
+    // DELETE_PROCESS_INSTANCE grant), so the test exercises enforcement.
+    let bare = nano_server_storage::caller_scope::scope(
+        Some(CallerClaims::user("alice")),
+        server.delete_history_batch_item(a, None),
+    )
+    .await;
+    assert!(
+        bare.is_err(),
+        "enforcement must deny the bare item: {bare:?}"
+    );
+    for instance in [a, b] {
+        let r = nano_server_storage::caller_scope::scope(
+            Some(CallerClaims::user("alice")),
+            server.resource_history_cleanup_item(instance, None),
+        )
+        .await;
+        assert_eq!(r, Ok(()), "the resource grant authorizes the cleanup");
+    }
+    eventually("history is gone", || {
+        server.store.process_instance(a).is_none() && server.store.process_instance(b).is_none()
+    })
+    .await;
 }

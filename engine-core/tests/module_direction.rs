@@ -65,6 +65,7 @@ use std::path::{Path, PathBuf};
 /// follows `use crate::` (e.g. a crate-root re-export like `crate::Engine`) is
 /// not a module edge and is ignored.
 const MODULES: &[&str] = &[
+    "shared_map",
     "model",
     "xml",
     "json",
@@ -74,6 +75,7 @@ const MODULES: &[&str] = &[
     "feel",
     "dmn",
     "cluster_vars",
+    "global_listeners",
     "identity",
     "state",
     "event",
@@ -92,8 +94,11 @@ const MODULES: &[&str] = &[
 /// returned for a non-module, which the caller never looks up.
 fn module_level(module: &str) -> Option<u32> {
     Some(match module {
+        // The persistent collection backing `State` (#3220): a leaf with no
+        // crate dependencies.
+        "shared_map" => 0,
         "model" | "xml" | "json" | "read_query" | "temporal" | "caller" => 0,
-        "feel" | "dmn" | "cluster_vars" | "identity" => 1,
+        "feel" | "dmn" | "cluster_vars" | "global_listeners" | "identity" => 1,
         "state" => 2,
         "event" => 3,
         "command" | "agent" | "lease" => 4,
