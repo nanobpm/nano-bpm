@@ -7973,18 +7973,27 @@ fn adhoc_chain_handoff_same_name_transform_is_projected() {
 /// An AI-agent container whose only tool is `tools` (one or more tool/flow
 /// elements, verbatim), collecting `{id: toolCall.id, content: toolCallResult}`.
 fn ai_agent_process_with(tools: &str) -> ProcessDefinition {
+    ai_agent_process_with_container("", tools)
+}
+
+/// [`ai_agent_process_with`] with extra `adHocSubProcess` attributes and
+/// child elements (`container`: e.g. `cancelRemainingInstances="false"` and
+/// a `<bpmn:completionCondition>`), split at the first `>`.
+fn ai_agent_process_with_container(container: &str, tools: &str) -> ProcessDefinition {
+    let (attrs, children) = container.split_once('>').unwrap_or((container, ""));
     let xml = format!(
         r#"
       <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                         xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
         <bpmn:process id="p">
           <bpmn:startEvent id="s" />
-          <bpmn:adHocSubProcess id="AI_Agent">
+          <bpmn:adHocSubProcess id="AI_Agent" {attrs}>
             <bpmn:extensionElements>
               <zeebe:taskDefinition type="agent" />
               <zeebe:adHoc outputCollection="toolCallResults"
                            outputElement="={{id: toolCall.id, content: toolCallResult}}" />
             </bpmn:extensionElements>
+            {children}
             {tools}
           </bpmn:adHocSubProcess>
           <bpmn:endEvent id="e" />
@@ -8983,4 +8992,81 @@ fn adhoc_path_seed_dropped_at_inner_instance_teardown() {
         seeds(&engine).is_empty(),
         "the inner instance's teardown drops its seed"
     );
+}
+
+/// #2980: a non-interrupting boundary parked (STEP_BUDGET_EXCEEDED) while its
+/// unmapped host completes with an updated seeded value. The host's scope is
+/// torn down at completion, so the update must reach the `#innerInstance`
+/// seed first, or resuming the boundary seeds its handler with the stale
+/// original (`toolCallResult = ""` instead of `24`).
+/// Covers a leaf host and a host chaining into a follow-up, and (`deferred`)
+/// a chained host whose satisfied completion condition defers container
+/// completion (`cancelRemainingInstances="false"`) behind the parked boundary.
+fn parked_boundary_handler_sees_updated_seed(chained: bool, deferred: bool) {
+    let container = if deferred {
+        r#"cancelRemainingInstances="false"><bpmn:completionCondition>=true</bpmn:completionCondition>"#
+    } else {
+        ""
+    };
+    let chain = if chained {
+        r#"<bpmn:serviceTask id="Next"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolN" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:sequenceFlow id="nf" sourceRef="Head" targetRef="Next" />"#
+    } else {
+        ""
+    };
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    let def = ai_agent_process_with_container(
+        container,
+        &format!(
+            r#"{chain}<bpmn:serviceTask id="Head"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolA" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:boundaryEvent id="nb" attachedToRef="Head" cancelActivity="false">
+             <bpmn:signalEventDefinition signalRef="Sig" />
+           </bpmn:boundaryEvent>
+           <bpmn:serviceTask id="JobB"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="toolB" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:sequenceFlow id="bf" sourceRef="nb" targetRef="JobB" />"#
+        ),
+    );
+    start_ai_agent_turn(&mut engine, def, "Head");
+    engine.set_activation_budget_for_test(0);
+    engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "tool-signal".into(),
+            variables: BTreeMap::new(),
+        })
+        .unwrap();
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "the boundary activation parks");
+    let incident_key = incidents[0].key;
+    engine.set_activation_budget_for_test(crate::engine::step_budget::MAX_ACTIVATIONS_PER_COMMAND);
+    complete_head_job(&mut engine, &[("toolCallResult", Value::Int(24))]);
+    engine
+        .apply_command(Command::ResolveIncident { incident_key })
+        .unwrap();
+    let b = job_b_variables(&mut engine);
+    assert_eq!(
+        b.get("toolCallResult"),
+        Some(&Value::Int(24)),
+        "the resumed handler sees the host's update, not the stale seed"
+    );
+    assert_eq!(b.get("toolCall"), Some(&tool_call("call-1", 3, 5)));
+}
+
+#[test]
+fn adhoc_parked_boundary_handler_sees_the_leaf_hosts_updated_seed() {
+    parked_boundary_handler_sees_updated_seed(false, false);
+}
+
+#[test]
+fn adhoc_parked_boundary_handler_sees_the_chained_hosts_updated_seed() {
+    parked_boundary_handler_sees_updated_seed(true, false);
+}
+
+#[test]
+fn adhoc_parked_boundary_handler_sees_the_deferred_chained_hosts_updated_seed() {
+    parked_boundary_handler_sees_updated_seed(true, true);
 }
