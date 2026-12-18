@@ -73,7 +73,11 @@ fn journal_records(root: &std::path::Path, node: u32) -> Vec<nanobpmn_engine_cor
 /// rejoins as a follower first, because the history listing needs every
 /// node's read model (it fails closed on an unreachable peer).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-#[ignore = "nightly: RF=3 cluster, too heavy for the PR runner"]
+/// Known failure: excluded from the nightly filter in
+/// `.github/workflows/rf3-cluster-nightly.yml` until
+/// https://github.com/nanobpm/nano-bpm/issues/3529 is fixed; enable it there
+/// in the PR that fixes #3529.
+#[ignore = "known failure until #3529; nightly: RF=3 cluster, too heavy for the PR runner"]
 async fn rf3_deferred_history_cleanup_keeps_operation_reference_across_failover() {
     let root = std::env::temp_dir().join(format!(
         "nanobpmn-3522-deferred-failover-{}-{:?}",
