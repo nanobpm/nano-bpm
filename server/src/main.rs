@@ -4127,9 +4127,108 @@ fn seed_batch_reply_outcome(status: u16) -> SeedBatchReply {
     }
 }
 
+/// Delivers a startup seed's batches to one peer, in order, until every batch
+/// is acknowledged (#3053 review). A refused batch is resent on its own after
+/// `pause`; an incomplete identity merge replaces `batches` with a fresh
+/// capture from `refresh` and restarts delivery from batch zero, because the
+/// stale capture can never complete. Generic over the batch and the I/O so the
+/// sender's sequencing is testable without a cluster.
+async fn deliver_seed_batches<B, S, SF, R, RF, P, PF>(
+    batches: &mut Vec<B>,
+    mut send: S,
+    mut refresh: R,
+    mut pause: P,
+) where
+    B: Clone,
+    S: FnMut(B) -> SF,
+    SF: std::future::Future<Output = SeedBatchReply>,
+    R: FnMut() -> RF,
+    RF: std::future::Future<Output = Vec<B>>,
+    P: FnMut() -> PF,
+    PF: std::future::Future<Output = ()>,
+{
+    let mut batch_idx = 0;
+    while let Some(batch) = batches.get(batch_idx) {
+        match send(batch.clone()).await {
+            SeedBatchReply::Acknowledged => {
+                batch_idx += 1;
+                continue;
+            }
+            SeedBatchReply::Incomplete => {
+                *batches = refresh().await;
+                batch_idx = 0;
+            }
+            SeedBatchReply::Retry(_) => {}
+        }
+        pause().await;
+    }
+}
+
 #[cfg(test)]
 mod identity_sync_reply_tests {
     use super::*;
+
+    /// #3053 review: a 422 after an earlier batch was acknowledged makes the
+    /// sender recapture and restart from batch zero with the FRESH batches,
+    /// never resending the stale one or resuming at the old index.
+    #[tokio::test]
+    async fn an_incomplete_seed_merge_recaptures_and_restarts_from_batch_zero() {
+        let sent = std::sync::Mutex::new(Vec::<&str>::new());
+        let refreshes = std::sync::Mutex::new(0usize);
+        let mut batches = vec!["stale-0", "stale-1", "stale-2"];
+        deliver_seed_batches(
+            &mut batches,
+            |b| {
+                let mut log = sent.lock().unwrap_or_else(|e| e.into_inner());
+                log.push(b);
+                let reply = match b {
+                    "stale-1" => SeedBatchReply::Incomplete,
+                    _ => SeedBatchReply::Acknowledged,
+                };
+                async move { reply }
+            },
+            || {
+                *refreshes.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+                async { vec!["fresh-0", "fresh-1"] }
+            },
+            || async {},
+        )
+        .await;
+        assert_eq!(*refreshes.lock().unwrap_or_else(|e| e.into_inner()), 1);
+        assert_eq!(
+            *sent.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["stale-0", "stale-1", "fresh-0", "fresh-1"]
+        );
+        assert_eq!(batches, vec!["fresh-0", "fresh-1"]);
+    }
+
+    /// A plain refusal resends the same batch without recapturing.
+    #[tokio::test]
+    async fn a_refused_seed_batch_is_resent_without_refresh() {
+        let sent = std::sync::Mutex::new(Vec::<&str>::new());
+        let mut batches = vec!["a", "b"];
+        deliver_seed_batches(
+            &mut batches,
+            |b| {
+                let mut log = sent.lock().unwrap_or_else(|e| e.into_inner());
+                let first_b = b == "b" && !log.contains(&"b");
+                log.push(b);
+                let reply = if first_b {
+                    SeedBatchReply::Retry("503".into())
+                } else {
+                    SeedBatchReply::Acknowledged
+                };
+                async move { reply }
+            },
+            || async { panic!("a refusal must not recapture") },
+            || async {},
+        )
+        .await;
+        assert_eq!(
+            *sent.lock().unwrap_or_else(|e| e.into_inner()),
+            vec!["a", "b", "b"]
+        );
+    }
 
     #[test]
     fn only_a_200_install_acknowledges() {
@@ -26386,69 +26485,56 @@ impl ServerImpl {
                 // history never exceeds the peer's WebSocket frame limit. A
                 // failed batch is retried on its own; acknowledged batches are
                 // not resent (install is idempotent per key either way).
-                let mut batch_idx = 0;
-                while batch_idx < batches.len() {
-                    // The startup seed replays RECOVERED definitions, not one
-                    // caller's deploy: there is no originating request whose
-                    // `operationReference` could stamp them (#1600) — `None`.
-                    match server.peers.link(node).await {
-                        // #3166: a batch holding one record larger than the
-                        // frame cap (the identity whole-state sync) is sliced.
-                        Ok(link) => match link
-                            .install_deployment_sized(
-                                batches[batch_idx].clone(),
-                                None,
-                                server.cluster_ws_cap(),
-                                None,
-                            )
-                            .await
-                        {
-                            // Only a 200 acknowledges a batch: a 413 (a peer
-                            // that cannot reassemble), a 409 (its reassembly
-                            // evicted or lost this transfer) or any other
-                            // refusal is retried, never counted as delivered.
-                            Ok(reply) => match seed_batch_reply_outcome(reply.status) {
-                                SeedBatchReply::Retry(e) => tracing::warn!(
-                                    "seed broadcast to node {node} refused: {e}: {:?}; retrying",
-                                    reply.body
-                                ),
-                                // #3053: the captured identity seed refused an
-                                // entity the peer missed. Resending it can never
-                                // complete, so recapture partition 0's current
-                                // state and resend this node's seed from the
-                                // start (installs are idempotent per key).
-                                SeedBatchReply::Incomplete => {
-                                    tracing::warn!(
-                                        "seed broadcast to node {node}: identity sync merged \
-                                         incompletely; refreshing the captured seed"
-                                    );
-                                    let (fresh, required) = server.capture_peer_seed().await;
-                                    server.restore_seed_requirements(required).await;
-                                    batches = chunk_seed_events(fresh, SEED_BATCH_MAX_BYTES);
-                                    batch_idx = 0;
-                                }
-                                SeedBatchReply::Acknowledged => {
-                                    batch_idx += 1;
-                                    if batch_idx == batches.len() {
-                                        tracing::info!(
-                                            "seed deployment broadcast to node {node} acknowledged"
+                let srv = &server;
+                deliver_seed_batches(
+                    &mut batches,
+                    |batch| async move {
+                        // The startup seed replays RECOVERED definitions, not
+                        // one caller's deploy: there is no originating request
+                        // whose `operationReference` could stamp them (#1600).
+                        match srv.peers.link(node).await {
+                            // #3166: a batch holding one record larger than the
+                            // frame cap (the identity whole-state sync) is sliced.
+                            Ok(link) => match link
+                                .install_deployment_sized(batch, None, srv.cluster_ws_cap(), None)
+                                .await
+                            {
+                                Ok(reply) => {
+                                    let outcome = seed_batch_reply_outcome(reply.status);
+                                    if let SeedBatchReply::Retry(e) = &outcome {
+                                        tracing::warn!(
+                                            "seed broadcast to node {node} refused: {e}: {:?}; \
+                                             retrying",
+                                            reply.body
                                         );
                                     }
-                                    continue;
+                                    outcome
                                 }
+                                Err(e) => SeedBatchReply::Retry(format!(
+                                    "seed broadcast to node {node} failed: {e}"
+                                )),
                             },
                             Err(e) => {
-                                tracing::warn!(
-                                    "seed broadcast to node {node} failed: {e}; retrying"
-                                )
+                                tracing::debug!(
+                                    "seed broadcast: node {node} not yet reachable: {e}; retrying"
+                                );
+                                SeedBatchReply::Retry(e.to_string())
                             }
-                        },
-                        Err(e) => tracing::debug!(
-                            "seed broadcast: node {node} not yet reachable: {e}; retrying"
-                        ),
-                    }
-                    tokio::time::sleep(std::time::Duration::from_millis(1000)).await;
-                }
+                        }
+                    },
+                    || async move {
+                        tracing::warn!(
+                            "seed broadcast to node {node}: identity sync merged incompletely; \
+                             refreshing the captured seed"
+                        );
+                        let (fresh, required) = srv.capture_peer_seed().await;
+                        srv.restore_seed_requirements(required).await;
+                        chunk_seed_events(fresh, SEED_BATCH_MAX_BYTES)
+                    },
+                    || tokio::time::sleep(std::time::Duration::from_millis(1000)),
+                )
+                .await;
+                tracing::info!("seed deployment broadcast to node {node} acknowledged");
             }
         });
     }
