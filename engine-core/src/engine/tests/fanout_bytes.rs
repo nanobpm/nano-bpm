@@ -1806,3 +1806,141 @@ fn a_halted_scope_rejects_its_elements_but_not_the_rest_of_the_instance() {
     let replayed = Engine::replay(log.iter().cloned());
     assert_eq!(replayed.state().instances, engine.state().instances);
 }
+
+/// #3559 review: an interrupting boundary on a sub-process holding ONE
+/// member whose own teardown exceeds the budget. The trigger must tear
+/// that member down itself (emptying the scope first would let it
+/// complete), so no continuation can take it: the recipient goes alone in
+/// its chunk instead of the broadcast re-planning a chunked teardown that
+/// never progresses.
+#[test]
+fn a_lone_oversized_scope_member_is_delivered_not_stalled() {
+    let def = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("sub", "sub_start")
+        .start_event("sub_start")
+        .user_task("only")
+        .end_event("sub_end")
+        .connect("sub_start", "only")
+        .connect("only", "sub_end")
+        .contained_in("sub_start", "sub")
+        .contained_in("only", "sub")
+        .contained_in("sub_end", "sub")
+        .signal_boundary_event("sig", "sub", "all-clear")
+        .end_event("end")
+        .end_event("after")
+        .connect("start", "sub")
+        .connect("sub", "end")
+        .connect("sig", "after")
+        .build()
+        .unwrap();
+    for split in [false, true] {
+        let (engine, commands, log) = drive_teardown_with(&def, 2, 64, 4, split, drive_rounds);
+        let total: usize = commands.iter().map(|c| correlated(c)).sum();
+        assert_eq!(total, 2, "split={split}: each recipient correlated");
+        assert!(engine.state().pending_fanouts.is_empty(), "split={split}");
+        let completed = log
+            .iter()
+            .filter(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
+            .count();
+        assert_eq!(completed, 2, "split={split}");
+    }
+}
+
+/// #3559 review: a chunked boundary teardown that removes a NESTED
+/// sub-process (`inner`, holding a completed compensable activity) before
+/// the trigger must still drop the compensation state scoped to it: the
+/// trigger's scope-wide cleanup only sees the scopes still in the tree.
+#[test]
+fn chunking_a_nested_scope_clears_its_compensation_state() {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("sub", "sub_start")
+        .start_event("sub_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("sub_end")
+        .connect("sub_start", "fork")
+        .connect("join", "sub_end")
+        .sub_process("inner", "inner_start")
+        .start_event("inner_start")
+        .user_task("book")
+        .compensation_boundary_event("comp", "book", "undo")
+        .user_task("undo")
+        .user_task("hold")
+        .end_event("inner_end")
+        .connect("inner_start", "book")
+        .connect("book", "hold")
+        .connect("hold", "inner_end")
+        .connect("fork", "inner")
+        .connect("inner", "join");
+    for id in ["sub_start", "fork", "join", "sub_end", "inner"] {
+        b = b.contained_in(id, "sub");
+    }
+    for id in ["inner_start", "book", "comp", "undo", "hold", "inner_end"] {
+        b = b.contained_in(id, "inner");
+    }
+    for i in 0..WIDE {
+        let t = format!("t{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t.clone(), "join")
+            .contained_in(t, "sub");
+    }
+    let def = b
+        .signal_boundary_event("sig", "sub", "all-clear")
+        .end_event("end")
+        // The instance lives on past the boundary, so only the scoped
+        // cleanup (not instance completion) can drop the state.
+        .user_task("after")
+        .connect("start", "sub")
+        .connect("sub", "end")
+        .connect("sig", "after")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(2 * 1024);
+    engine.set_fanout_teardown_continuations(true);
+    let mut log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    let book = engine
+        .state()
+        .user_tasks
+        .iter()
+        .find(|(_, t)| t.element_id == "book")
+        .map(|(k, _)| *k)
+        .unwrap();
+    log.extend(
+        engine
+            .apply_command(Command::complete_user_task_with(book, BTreeMap::new()))
+            .unwrap(),
+    );
+    assert!(engine
+        .state()
+        .instances
+        .values()
+        .any(|i| !i.compensable.is_empty()));
+    let commands = drive_rounds(&mut engine, &BTreeMap::new());
+    assert!(commands.len() > 1, "the teardown was chunked");
+    for out in &commands {
+        log.extend(out.iter().cloned());
+    }
+    assert_eq!(commands.iter().map(|c| correlated(c)).sum::<usize>(), 1);
+    assert_eq!(engine.state().instances.len(), 1);
+    for instance in engine.state().instances.values() {
+        assert!(!instance.active.is_empty(), "still running at `after`");
+        assert!(instance.compensable.is_empty(), "stale compensation");
+        assert!(instance.compensation_waits.is_empty());
+    }
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(replayed.state().instances, engine.state().instances);
+}
