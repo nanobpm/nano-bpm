@@ -590,3 +590,33 @@ async fn statistics_fail_closed_when_clustered_fact_collection_stalls() {
         "{problem:?}"
     );
 }
+
+/// #3479 review: a peer's `deleteHistory` listing waits on its owned-partition
+/// Raft fence, which may probe a Raft leader over the very link that asked
+/// (a forwarded deletion's preflight). The listing handler must therefore not
+/// block that connection's reader: while one listing is parked behind a
+/// stalled fence, a `ConfirmLeaderQuorum` probe on the same link is still
+/// answered. This hangs (times out) if the handler is served inline.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn history_listing_does_not_block_the_peer_reader() {
+    let (n0, n1) = two_node_cluster().await;
+    n1.owned_partitions_raft_fence_stall
+        .store(true, Ordering::SeqCst);
+    let link = n0.peers.link(1).await.expect("link to node 1");
+    let parked = {
+        let link = link.clone();
+        tokio::spawn(async move {
+            link.list_definition_instances(vec![1], false, false, true, None)
+                .await
+        })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        link.confirm_leader_quorum(0, std::time::Duration::from_millis(200)),
+    )
+    .await
+    .expect("the probe must be served while the listing is parked")
+    .expect("the probe is answered");
+    parked.abort();
+}
