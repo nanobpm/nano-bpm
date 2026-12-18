@@ -267,3 +267,36 @@ fn failover_reconcile_targets_only_missing_members() {
     );
     assert!(crate::missing_failover_members(&members, 2, &[2, 1, 3]).is_empty());
 }
+
+/// ADR 0072 reconcile dispatch keys on the promotion epoch, not ownership: a
+/// reclaimed owner (epoch > 0) leads a fresh lineage, so a member (e.g. an
+/// observer disconnected across the reclaim) still hosting the previous
+/// lineage must be re-added through the step-down barrier.
+#[test]
+fn reconcile_dispatch_routes_reclaimed_owner_through_stepdown() {
+    use crate::LeaderDurableReconcile::{Bootstrap, ThroughStepdown};
+    // Reclaimed owner: promoted lineage -> barrier (the regression).
+    assert_eq!(
+        crate::leader_durable_reconcile_path(true, false, 3),
+        Some(ThroughStepdown)
+    );
+    // Failover leader: promoted lineage -> barrier.
+    assert_eq!(
+        crate::leader_durable_reconcile_path(false, false, 2),
+        Some(ThroughStepdown)
+    );
+    // Never-promoted owned lineage -> direct add.
+    assert_eq!(
+        crate::leader_durable_reconcile_path(true, false, 0),
+        Some(Bootstrap)
+    );
+    assert_eq!(
+        crate::leader_durable_reconcile_path(true, true, 0),
+        Some(Bootstrap)
+    );
+    // Promoted lineage still in hold-down -> wait.
+    assert_eq!(crate::leader_durable_reconcile_path(true, true, 3), None);
+    assert_eq!(crate::leader_durable_reconcile_path(false, true, 3), None);
+    // Not owned and never promoted -> nothing to heal.
+    assert_eq!(crate::leader_durable_reconcile_path(false, false, 0), None);
+}

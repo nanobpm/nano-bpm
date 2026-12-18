@@ -27243,23 +27243,24 @@ impl ServerImpl {
             // resumes tailing the log without operator intervention. Cheap in the
             // common case: it only issues a membership write when a learner is
             // actually absent.
-            if self.replication_mode == ReplicationMode::LeaderDurable
-                && topology.is_local(p)
-                && leader == Some(me)
-            {
-                self.reconcile_leader_durable_learners(p, &topology).await;
-            }
-            // The same self-heal for a partition we lead by FAILOVER: a member
-            // that missed the promotion (an observer or co-replica offline when
-            // it fired) is otherwise never re-added to the new lineage.
-            if self.replication_mode == ReplicationMode::LeaderDurable
-                && !topology.is_local(p)
-                && leader == Some(me)
-                && !state.holddown.contains_key(&p)
-            {
+            if self.replication_mode == ReplicationMode::LeaderDurable && leader == Some(me) {
+                // Dispatch by promotion epoch, not ownership: a reclaimed owner
+                // leads a FRESH lineage (epoch > 0) just like a failover leader,
+                // so a member that missed the reclaim still hosts the previous
+                // lineage and must pass the step-down barrier too.
                 let epoch = self.current_app_epoch(p);
-                if epoch > 0 {
-                    self.reconcile_failover_learners(p, epoch, &topology).await;
+                match leader_durable_reconcile_path(
+                    topology.is_local(p),
+                    state.holddown.contains_key(&p),
+                    epoch,
+                ) {
+                    Some(LeaderDurableReconcile::Bootstrap) => {
+                        self.reconcile_leader_durable_learners(p, &topology).await;
+                    }
+                    Some(LeaderDurableReconcile::ThroughStepdown) => {
+                        self.reconcile_failover_learners(p, epoch, &topology).await;
+                    }
+                    None => {}
                 }
             }
             // Post-promote hold-down (Option C): after we self-promote `p`, damp the
@@ -27653,8 +27654,9 @@ impl ServerImpl {
     /// that missed the promotion — e.g. disconnected when it fired — is
     /// neither a voter nor a learner of our lineage. Re-add it, through the
     /// step-down barrier, on every recovery tick until it lands. The owned
-    /// path ([`Self::reconcile_leader_durable_learners`]) needs no barrier:
-    /// there is no newer lineage for the member to collide with.
+    /// path ([`Self::reconcile_leader_durable_learners`]) needs no barrier only
+    /// for a never-promoted lineage; a reclaimed owner (epoch > 0) also lands
+    /// here (see [`leader_durable_reconcile_path`]).
     async fn reconcile_failover_learners(&self, p: u64, epoch: u64, topology: &cluster::Topology) {
         let Some(part) = self.raft.get(p) else {
             return;
@@ -40315,6 +40317,41 @@ fn boot_offheap_reconcile_allowed(raft: bool) -> bool {
 /// asynchronously, so the re-arm runs at the end of the bootstrap instead.
 fn boot_backoff_rearm_at_spawn(raft: bool) -> bool {
     !raft
+}
+
+/// Which learner self-heal a leader-durable leader runs for one of its
+/// partitions (ADR 0072).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LeaderDurableReconcile {
+    /// The original (never promoted) lineage of an owned partition: no newer
+    /// lineage exists for a member to collide with, so re-add directly.
+    Bootstrap,
+    /// A promoted lineage (failover OR reclaim, epoch > 0): a member that
+    /// missed the promotion still hosts the previous lineage, so it must be
+    /// re-added through the step-down barrier.
+    ThroughStepdown,
+}
+
+/// Pure dispatch for the leader-durable learner self-heal, keyed on the
+/// promotion epoch rather than on ownership, so a reclaimed owner (which
+/// also creates a fresh lineage) uses the barrier like a failover leader.
+/// `None` while a promoted lineage is still in its post-promote hold-down.
+fn leader_durable_reconcile_path(
+    owned: bool,
+    in_holddown: bool,
+    epoch: u64,
+) -> Option<LeaderDurableReconcile> {
+    if epoch > 0 {
+        if in_holddown {
+            None
+        } else {
+            Some(LeaderDurableReconcile::ThroughStepdown)
+        }
+    } else if owned {
+        Some(LeaderDurableReconcile::Bootstrap)
+    } else {
+        None
+    }
 }
 
 /// The members of a failover-led partition missing from its lineage: every
