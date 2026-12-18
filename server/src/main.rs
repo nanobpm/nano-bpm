@@ -2816,7 +2816,12 @@ impl ServerImpl {
         store: Arc<ReadModel>,
         topology: cluster::Topology,
     ) -> Self {
-        assert!(!journals.is_empty(), "at least one partition is required");
+        // An observer (ADR 0072) owns no partition, so it runs with no local
+        // journal: its engines are the Raft replica engines it hosts.
+        assert!(
+            !journals.is_empty() || topology.is_local_observer(),
+            "at least one partition is required"
+        );
         // Teach every owned partition the cluster-wide partition count so the
         // engine places message subscriptions on the partition owning their
         // correlation key (`hash(correlation_key)`). With a single partition this

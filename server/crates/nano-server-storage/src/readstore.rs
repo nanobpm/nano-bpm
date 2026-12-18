@@ -199,10 +199,11 @@ pub struct ReadModel {
 }
 
 impl ReadModel {
-    /// Builds a read model from `(global_partition_id, shard)` pairs. Requires at
-    /// least one shard (a node always owns at least one partition).
+    /// Builds a read model from `(global_partition_id, shard)` pairs. Empty
+    /// only on an observer node (ADR 0072), which owns no partition: every
+    /// lookup then routes to no shard (`None` / empty), and reads are served by
+    /// the partitions' owners.
     pub fn from_shards(shards: Vec<(u64, Arc<ReadStore>)>) -> Self {
-        assert!(!shards.is_empty(), "read model needs at least one shard");
         let mut slot_by_partition = BTreeMap::new();
         let mut list = Vec::with_capacity(shards.len());
         for (pid, store) in shards {
