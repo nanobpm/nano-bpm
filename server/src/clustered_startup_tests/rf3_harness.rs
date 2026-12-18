@@ -141,6 +141,11 @@ pub(super) fn campaign_step(
 /// campaign that is still in flight (see [`CampaignStep::Wait`]).
 pub(super) async fn transfer_leadership(nodes: &[&ServerImpl], p: u64, to: usize) {
     let target = to as u64;
+    // Catch `to` up to the incumbent's log first. A target behind a quorum
+    // commit has a log both up-to-date peers reject; if its higher term then
+    // deposes the incumbent while their elections are paused, no leader is
+    // left to catch it up and the transfer times out.
+    wait_target_caught_up(nodes, p, to).await;
     // A live leader's heartbeats keep refreshing the followers' leader lease,
     // so they reject `to`'s votes and it stays a Candidate. Pause heartbeats
     // on every other replica for the transfer, and restore them after. Their
@@ -176,6 +181,32 @@ pub(super) async fn transfer_leadership(nodes: &[&ServerImpl], p: u64, to: usize
     set_heartbeats(nodes, p, to, true);
     let views: Vec<Option<u64>> = nodes.iter().map(|n| leader_view(n, p)).collect();
     panic!("node {to} never became the agreed leader of partition {p}: views {views:?}");
+}
+
+/// Waits until `nodes[to]` has the current leader's last log index for `p`.
+async fn wait_target_caught_up(nodes: &[&ServerImpl], p: u64, to: usize) {
+    let Some(leader) = nodes.iter().find_map(|n| leader_view(n, p)) else {
+        return;
+    };
+    let Some(leader_node) = nodes.iter().find(|n| node_id(n) as u64 == leader) else {
+        return;
+    };
+    let Some(idx) = leader_node
+        .raft_registry()
+        .get(p)
+        .and_then(|part| part.raft.metrics().borrow().last_log_index)
+    else {
+        return;
+    };
+    nodes[to]
+        .raft_registry()
+        .get(p)
+        .expect("target hosts the partition")
+        .raft
+        .wait(Some(std::time::Duration::from_secs(30)))
+        .applied_index_at_least(Some(idx), "transfer target catches up")
+        .await
+        .unwrap_or_else(|e| panic!("node {to} p{p} never caught up to {idx}: {e}"));
 }
 
 /// Enables or disables heartbeats and automatic elections for partition `p`
@@ -254,6 +285,16 @@ fn transfer_leadership_reads_state_after_queued_elections() {
         .expect("helper exists");
     let body = &src[start..];
     let body = &body[..body.find("\n}\n").expect("helper end")];
+    assert!(
+        body.contains("with_raft_state"),
+        "read state via with_raft_state"
+    );
+    // Review of #3486: the target must catch up before peers pause elections.
+    let catch_up = body
+        .find("wait_target_caught_up(")
+        .expect("waits for catch-up");
+    let pause = body.find("set_heartbeats(").expect("pauses peers");
+    assert!(catch_up < pause, "catch up before pausing peers");
     assert!(
         body.contains("with_raft_state"),
         "read state via with_raft_state"
