@@ -1884,13 +1884,13 @@ fn note_view_list_clones(local: &BTreeMap<String, Value>) {
 }
 
 /// Zeroes the [`VIEW_LIST_CLONES`] probe before the measured commands.
-#[cfg(test)]
+#[cfg(all(test, feature = "serde"))]
 pub(crate) fn reset_view_list_clones() {
     VIEW_LIST_CLONES.with(|c| c.set(0));
 }
 
 /// The [`VIEW_LIST_CLONES`] probe's count since the last reset.
-#[cfg(test)]
+#[cfg(all(test, feature = "serde"))]
 pub(crate) fn view_list_clones() -> u64 {
     VIEW_LIST_CLONES.with(std::cell::Cell::get)
 }
