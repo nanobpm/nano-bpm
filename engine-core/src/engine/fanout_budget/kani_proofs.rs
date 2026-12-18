@@ -174,7 +174,7 @@ fn teardown_admission_is_bounded_and_progresses() {
         assert!(spent.saturating_add(cost) <= budget);
     }
     if registers {
-        assert!(count < cap.max(1));
+        assert!(count.saturating_add(delivered) < cap.max(1));
     }
     if count == 0 && delivered == 0 {
         assert!(registers);

@@ -128,7 +128,8 @@ pub fn plan_recipient_teardown(
 /// Whether a chunk registers one more call-activity teardown continuation
 /// (#3589) costing `cost` bytes, after registering `registered` of them in
 /// this command having spent `spent` of `budget`, `delivered` recipients
-/// before it, under a fan-out `cap` (zero treated as one). The first
+/// before it, under a fan-out `cap` (zero treated as one) shared by the
+/// delivered recipients and the registrations. The first
 /// registration of a chunk that has delivered nothing always goes, so the
 /// teardown progresses; every other one must fit the cap and what is left
 /// of the budget. Total.
@@ -141,7 +142,8 @@ pub fn admit_registration(
     cap: usize,
 ) -> bool {
     let cap = if cap == 0 { 1 } else { cap };
-    if registered >= cap {
+    // Delivered recipients and registrations share the per-command cap.
+    if registered.saturating_add(delivered) >= cap {
         false
     } else if registered == 0 && delivered == 0 {
         true

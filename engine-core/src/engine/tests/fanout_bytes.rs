@@ -1477,3 +1477,52 @@ fn forced_cancel_finalization_is_byte_bounded() {
         .iter()
         .any(|e| matches!(e, Event::ProcessInstanceTerminated { .. })));
 }
+
+/// Red/green for #3589 (review r4974804104): the INITIAL chunk of a
+/// byte-bounded chunked cancel counts the `ProcessInstanceTerminating` it
+/// already logged, so no command exceeds a budget that fits that record plus a
+/// teardown record — swept over budgets around the record sizes.
+#[test]
+fn initial_cancel_chunk_counts_the_terminating_record() {
+    // Every budget here exceeds the terminating record plus any one
+    // teardown record's output, so the first-record progress exception
+    // never applies and every command must fit.
+    for budget in (1024u64..4 * 1024).step_by(37) {
+        let mut engine = Engine::new();
+        // Below the tree's record count, so the cancel is chunked.
+        engine.set_fanout_cap(20);
+        engine.set_fanout_byte_budget(budget);
+        engine.set_fanout_teardown_continuations(true);
+        engine
+            .apply_command(Command::DeployProcess(wide_child()))
+            .unwrap();
+        let inst = create_instance_key(&mut engine, "wide-child");
+        let mut commands = vec![engine
+            .apply_command(Command::CancelInstance {
+                instance_key: inst,
+                terminate_suspended: false,
+            })
+            .unwrap()];
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            commands.push(
+                engine
+                    .apply_command(Command::ContinueFanout { key })
+                    .unwrap(),
+            );
+            assert!(commands.len() < 10_000, "the chain terminates");
+        }
+        for out in &commands {
+            let kept: Vec<Event> = out
+                .iter()
+                .filter(|e| !matches!(e, Event::FanoutContinuationRecorded { .. }))
+                .cloned()
+                .collect();
+            let bytes = measured_bytes(&kept);
+            assert!(
+                bytes <= budget,
+                "budget {budget}: a command emitted {bytes} bytes"
+            );
+        }
+        assert!(engine.state().pending_fanouts.is_empty());
+    }
+}

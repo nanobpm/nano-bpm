@@ -244,6 +244,11 @@ fn teardown_admission_kernels() {
     assert!(!admit_registration(0, 1, 15, 4, 0, 4));
     // A chunk that already delivered must fit.
     assert!(!admit_registration(10, 6, 15, 0, 1, 4));
+    // Delivered recipients share the cap with registrations: 3 delivered
+    // under cap 4 leaves room for exactly one registration.
+    assert!(admit_registration(0, 1, 100, 0, 3, 4));
+    assert!(!admit_registration(0, 1, 100, 1, 3, 4));
+    assert!(!admit_registration(0, 1, 100, 0, 4, 4));
     assert!(admit_record(u64::MAX, u64::MAX, 0, 0));
     assert!(admit_record(10, 5, 15, 3));
     assert!(!admit_record(10, 6, 15, 3));

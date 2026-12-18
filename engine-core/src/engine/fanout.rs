@@ -926,12 +926,20 @@ impl Engine {
             self.state.pending_fanouts.get(&instance_key),
             Some(state::FanoutContinuation::CancelInstance { forced: true, .. })
         );
+        let bytes = (self.fanout_teardown_continuations
+            && self.fanout_byte_budget != LEGACY_FANOUT_BYTE_BUDGET)
+            .then_some(self.fanout_byte_budget);
         let mut budget = CancelChunkBudget {
             records: fanout_budget::truncate(usize::MAX, self.fanout_cap),
-            bytes: (self.fanout_teardown_continuations
-                && self.fanout_byte_budget != LEGACY_FANOUT_BYTE_BUDGET)
-                .then_some(self.fanout_byte_budget),
-            spent: 0,
+            bytes,
+            // What the command already logged (the initial chunk's
+            // `ProcessInstanceTerminating`) counts against the budget; the
+            // first record of the chunk still always goes (`emitted == 0`).
+            spent: if bytes.is_some() {
+                journal_bytes(log)
+            } else {
+                0
+            },
             emitted: 0,
         };
         for child in self.cancel_descendants(instance_key) {
