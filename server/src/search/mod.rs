@@ -31,3 +31,41 @@ pub(crate) mod jobs;
 pub(crate) mod message_subscriptions;
 pub(crate) mod process;
 pub(crate) mod remaining;
+
+/// Every family module's source, for the source-scanning guards
+/// (`bare_spawn_caller_guard`, `no_direct_engine_apply_guard`): handler code
+/// moved out of `main.rs` must stay under the same guards.
+#[cfg(test)]
+pub(crate) const FAMILY_SOURCES: &[(&str, &str)] = &[
+    ("agent_wait.rs", include_str!("agent_wait.rs")),
+    ("decisions.rs", include_str!("decisions.rs")),
+    ("element_instances.rs", include_str!("element_instances.rs")),
+    ("jobs.rs", include_str!("jobs.rs")),
+    (
+        "message_subscriptions.rs",
+        include_str!("message_subscriptions.rs"),
+    ),
+    ("process.rs", include_str!("process.rs")),
+    ("remaining.rs", include_str!("remaining.rs")),
+];
+
+#[cfg(test)]
+mod tests {
+    /// `FAMILY_SOURCES` lists exactly the modules on disk, so a new family
+    /// file cannot slip past the source-scanning guards.
+    #[test]
+    fn family_sources_cover_every_module_file() {
+        let dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("src/search");
+        let mut on_disk: Vec<String> = std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+            .filter(|n| n.ends_with(".rs") && n != "mod.rs")
+            .collect();
+        on_disk.sort();
+        let listed: Vec<String> = super::FAMILY_SOURCES
+            .iter()
+            .map(|(n, _)| (*n).to_owned())
+            .collect();
+        assert_eq!(listed, on_disk);
+    }
+}

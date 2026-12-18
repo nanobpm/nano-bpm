@@ -432,6 +432,15 @@ fn honoured_sort_field_values_have_an_explicit_dispatcher_arm() {
         .map(|e| e.expect("nano-search entry").path())
         .filter(|p| p.extension().is_some_and(|x| x == "rs"))
         .collect();
+    // The per-family search handler modules (ADR 0072), also listed from
+    // disk so a family's dispatcher is scanned wherever it lives.
+    let family_dir = repo_root().join("server/src/search");
+    sources.extend(
+        std::fs::read_dir(&family_dir)
+            .expect("read server/src/search")
+            .map(|e| e.expect("server/src/search entry").path())
+            .filter(|p| p.extension().is_some_and(|x| x == "rs")),
+    );
     sources.sort();
     sources.insert(0, repo_root().join("server/src/main.rs"));
     // Handler modules that own their own sort dispatcher.
