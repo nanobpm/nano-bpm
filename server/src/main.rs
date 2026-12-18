@@ -36134,11 +36134,15 @@ impl ServerImpl {
         for p in 0..self.engine.partition_count() as u64 {
             match self.exporting_phase_on(p, None).await {
                 Ok(phase) => phases.push(phase),
-                Err((_, detail)) => {
-                    return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
-                        ProblemKind::Unavailable,
-                        detail,
-                    )));
+                // A `403` (no `EXPORTER:PAUSE`, #3276 review) stays FORBIDDEN
+                // and reveals no phase; anything else is unavailability.
+                Err(e) => {
+                    return Ok(match exporting_phase_error(e) {
+                        Ok(p) => {
+                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                        }
+                        Err(p) => Resp::Status503_TheServiceIsCurrentlyUnavailable(p),
+                    });
                 }
             }
         }
@@ -36290,7 +36294,19 @@ impl ServerImpl {
         let Some(handle) = self.engine_handle_for(p) else {
             return Err((503, format!("partition {p} is not hosted on this node")));
         };
-        Ok(handle.with(|j| j.engine().exporting_phase()).await)
+        // #3276 review: reading the phase needs the same `EXPORTER:PAUSE`
+        // as changing it (`spec/exporting.yaml`). Checked here, on the node
+        // that serves the phase, so the gateway read and a forwarded
+        // `ExportingPhase` frame (which carries the original caller) are
+        // both covered; a refused caller learns nothing about the phase.
+        let caller = nano_server_storage::caller_scope::engine_caller();
+        handle
+            .with(move |j| {
+                j.engine()
+                    .authorized_exporting_phase(caller.as_ref())
+                    .map_err(|e| (e.problem_kind().status(), e.to_string()))
+            })
+            .await
     }
 
     /// `POST /v2/clock/reset` (#3206): reset the engine clock to system time.

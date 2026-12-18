@@ -1091,3 +1091,29 @@ fn exporting_phase_changes_need_exporter_pause() {
     );
     assert_eq!(engine.exporting_phase(), ExportingPhase::Paused);
 }
+
+/// #3276 review: reading the exporting phase needs `EXPORTER:PAUSE` too; a
+/// caller without it is refused and sees no phase.
+#[test]
+fn exporting_phase_reads_need_exporter_pause() {
+    use crate::ExportingPhase;
+    let (mut engine, _) = engine_with(ENABLED);
+    let alice = CallerClaims::user("alice");
+    let msg = forbidden(
+        engine
+            .authorized_exporting_phase(Some(&alice))
+            .map(|_| Vec::new()),
+    );
+    assert!(msg.contains("'EXPORTER'"), "{msg}");
+    grant(
+        &mut engine,
+        "alice",
+        R::Exporter,
+        ResourceMatcher::Any,
+        &[P::Pause],
+    );
+    assert_eq!(
+        engine.authorized_exporting_phase(Some(&alice)).ok(),
+        Some(ExportingPhase::Exporting)
+    );
+}
