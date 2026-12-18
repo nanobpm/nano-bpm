@@ -159,7 +159,10 @@ pub fn apply(state: &mut State, event: &Event) {
         | Event::ProcessInstanceHistoryDeleted { .. }
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
-        | Event::ClusterVariableDeleted { .. } => resource::apply_resource(state, event),
+        | Event::ClusterVariableDeleted { .. }
+        | Event::GlobalTaskListenerCreated { .. }
+        | Event::GlobalTaskListenerUpdated { .. }
+        | Event::GlobalTaskListenerDeleted { .. } => resource::apply_resource(state, event),
         Event::IdentityChanged { record, revision } => {
             // Latch (#2701): a create-then-delete nets `identity` back to
             // unused, but a snapshot retained in between still holds it.

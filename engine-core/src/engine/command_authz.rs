@@ -289,6 +289,29 @@ impl Engine {
                 P::Delete,
                 name,
             )),
+            // Global task listeners (#3277; Camunda `GlobalListener*Processor`):
+            // the authoritative write needs the `GLOBAL_LISTENER` permission
+            // on the listener id. Distributed fan-out copies are
+            // cluster-generated and never checked.
+            Command::CreateGlobalTaskListener {
+                listener,
+                distributed: false,
+            } => Req::Single(RequiredAuthorization::new(
+                R::GlobalListener,
+                P::CreateTaskListener,
+                &listener.id,
+            )),
+            Command::UpdateGlobalTaskListener { listener } => Req::Single(
+                RequiredAuthorization::new(R::GlobalListener, P::UpdateTaskListener, &listener.id),
+            ),
+            Command::DeleteGlobalTaskListener {
+                id,
+                distributed: false,
+            } => Req::Single(RequiredAuthorization::new(
+                R::GlobalListener,
+                P::DeleteTaskListener,
+                id,
+            )),
             Command::CompleteUserTask { user_task_key, .. }
             | Command::AssignUserTask { user_task_key, .. }
             | Command::UnassignUserTask { user_task_key }

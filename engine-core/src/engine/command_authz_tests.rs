@@ -854,3 +854,92 @@ fn documented_update_grants_complete_a_user_task() {
         as_user(&mut engine, "carol", complete).expect("an UPDATE grant completes");
     }
 }
+
+/// Global task-listener writes (#3277) need `GLOBAL_LISTENER` grants on the
+/// listener id; a refused write leaves the registry unchanged, and the
+/// distributed fan-out copies are never checked.
+#[test]
+fn global_task_listener_writes_are_checked() {
+    use crate::global_listeners::{
+        GlobalListenerSource, GlobalTaskListener, GlobalTaskListenerEventType,
+    };
+    let listener = |job_type: &str| GlobalTaskListener {
+        id: "audit".into(),
+        job_type: job_type.into(),
+        event_types: vec![GlobalTaskListenerEventType::All],
+        retries: 3,
+        after_non_global: false,
+        priority: 0,
+        source: GlobalListenerSource::Api,
+    };
+    let create = Command::CreateGlobalTaskListener {
+        listener: listener("a"),
+        distributed: false,
+    };
+    let update = Command::UpdateGlobalTaskListener {
+        listener: listener("b"),
+    };
+    let delete = Command::DeleteGlobalTaskListener {
+        id: "audit".into(),
+        distributed: false,
+    };
+    let (mut engine, _) = engine_with(ENABLED);
+
+    let msg = forbidden(as_user(&mut engine, "alice", create.clone()));
+    assert!(msg.contains("'CREATE_TASK_LISTENER'"), "{msg}");
+    assert!(msg.contains("'GLOBAL_LISTENER'"), "{msg}");
+    assert!(engine.state().global_task_listeners.get("audit").is_none());
+    grant(
+        &mut engine,
+        "alice",
+        R::GlobalListener,
+        ResourceMatcher::Id("audit".into()),
+        &[P::CreateTaskListener],
+    );
+    as_user(&mut engine, "alice", create).expect("create granted");
+
+    let msg = forbidden(as_user(&mut engine, "alice", update.clone()));
+    assert!(msg.contains("'UPDATE_TASK_LISTENER'"), "{msg}");
+    assert_eq!(
+        engine
+            .state()
+            .global_task_listeners
+            .get("audit")
+            .map(|l| l.job_type.as_str()),
+        Some("a")
+    );
+    let msg = forbidden(as_user(&mut engine, "alice", delete.clone()));
+    assert!(msg.contains("'DELETE_TASK_LISTENER'"), "{msg}");
+    assert!(engine.state().global_task_listeners.get("audit").is_some());
+
+    grant(
+        &mut engine,
+        "alice",
+        R::GlobalListener,
+        ResourceMatcher::Id("audit".into()),
+        &[P::UpdateTaskListener, P::DeleteTaskListener],
+    );
+    as_user(&mut engine, "alice", update).expect("update granted");
+    as_user(&mut engine, "alice", delete).expect("delete granted");
+    assert!(engine.state().global_task_listeners.get("audit").is_none());
+
+    // Distributed copies are cluster-generated: never checked.
+    as_user(
+        &mut engine,
+        "bob",
+        Command::CreateGlobalTaskListener {
+            listener: listener("c"),
+            distributed: true,
+        },
+    )
+    .expect("distributed create is unchecked");
+    as_user(
+        &mut engine,
+        "bob",
+        Command::DeleteGlobalTaskListener {
+            id: "audit".into(),
+            distributed: true,
+        },
+    )
+    .expect("distributed delete is unchecked");
+}

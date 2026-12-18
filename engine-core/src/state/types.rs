@@ -839,6 +839,16 @@ pub struct PendingUserTaskTransition {
     /// Corrections accumulated from listeners completed so far.
     #[cfg_attr(feature = "serde", serde(default))]
     pub corrections: crate::model::UserTaskCorrections,
+    /// The transition's listener chain, pinned when the chain starts (#3277):
+    /// the merged global + model-level listeners of `event_type`, so a
+    /// global-listener CRUD change mid-chain never shifts the indices of the
+    /// in-flight chain. Empty on records written before #3277 (and when the
+    /// chain is re-derived), in which case the chain is read live.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub chain: Vec<crate::model::TaskListener>,
 }
 
 /// The normalised update payload captured on a deferred `Updating` transition
@@ -3621,6 +3631,18 @@ pub struct State {
         )
     )]
     pub cluster_variables: crate::cluster_vars::ClusterVariableState,
+    /// The **global user-task listeners** (#3277): replicated configuration
+    /// merged into every user task's listener chain. Derived only from the
+    /// `GlobalTaskListenerCreated` / `Updated` / `Deleted` events.
+    /// `serde(default)`: snapshots written before #3277 load with none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "crate::global_listeners::GlobalTaskListenerState::is_unused"
+        )
+    )]
+    pub global_task_listeners: crate::global_listeners::GlobalTaskListenerState,
     /// **Identity** (ADR 0071, #2701): users, groups, roles, tenants,
     /// mapping rules, authorizations and memberships. Replicated engine
     /// state, folded only from [`crate::Event::IdentityChanged`].
