@@ -5,37 +5,41 @@
 //! `ForwardInstanceLessCreate` peer frame, instead of shedding the 503
 //! `this node leads no partition; retry` that `apply_create_command` answers.
 //!
-//! Node 0 is made to lead nothing by shutting down its Raft groups while its
-//! gateway stays up, exactly like the `createProcessInstance` leads-nothing
-//! forward tests.
+//! Node 0 is made to lead nothing by transferring every partition's
+//! leadership to a peer while it stays a live voter, and the tests assert
+//! `led_partitions()` is empty before evaluating — so they exercise the
+//! leads-nothing forward, not the failed-propose fallback.
 
 use super::*;
 
 /// `cond-start` with a conditional start event satisfied by `amount > 100`.
+/// The instance waits at a service task, so it stays in hot engine state
+/// (an exporter cannot evict it before the test looks).
 fn conditional_start_process() -> ProcessDefinition {
     ProcessBuilder::new("cond-start")
         .conditional_start_event("start", "=amount > 100")
+        .service_task("work", "cond-start-work")
         .end_event("end")
-        .connect("start", "end")
+        .connect("start", "work")
+        .connect("work", "end")
         .build()
         .expect("valid conditional start process")
 }
 
-/// Shuts down every Raft group `node0` hosts once it has observed a peer
-/// leader, and waits until the survivors re-elect a leader for each.
+/// Moves every partition's leadership off `node0` (which stays a live voter)
+/// and asserts it leads nothing.
 async fn make_node0_lead_nothing(node0: &ServerImpl, node1: &ServerImpl, node2: &ServerImpl) {
     wait_until_observes_peer_leader(node0).await;
     for p in 0..3u64 {
-        if let Some(part) = node0.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
+        rf3_transfer_leadership([node0, node1, node2], p, 1 + (p as usize % 2)).await;
     }
-    for p in 0..3u64 {
-        let _ = wait_new_leader(node1, node2, p).await;
-    }
+    assert!(
+        node0.led_partitions().is_empty(),
+        "node 0 must lead no partition before evaluating"
+    );
 }
 
-async fn shutdown_all(nodes: [&ServerImpl; 2]) {
+async fn shutdown_all(nodes: [&ServerImpl; 3]) {
     for node in nodes {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {
@@ -92,15 +96,13 @@ async fn a_decision_evaluation_on_a_node_that_leads_nothing_forwards_to_a_peer_l
         .parse()
         .expect("numeric evaluation key");
 
-    // The evaluation was journaled on the minting partition's (new) leader.
-    let p = nanobpmn_engine_core::partition_of(key);
-    let leader = wait_new_leader(&node1, &node2, p).await;
+    // The evaluation was committed: some node projecting the minting
+    // partition (its static owner, not necessarily the new leader) records it.
     let mut projected = false;
     for _ in 0..250 {
-        if !leader
-            .store
-            .decision_instances_by_evaluation_key(key)
-            .is_empty()
+        if [&node0, &node1, &node2]
+            .iter()
+            .any(|n| !n.store.decision_instances_by_evaluation_key(key).is_empty())
         {
             projected = true;
             break;
@@ -112,7 +114,7 @@ async fn a_decision_evaluation_on_a_node_that_leads_nothing_forwards_to_a_peer_l
         "the forwarded evaluation is committed on the peer leader's partition"
     );
 
-    shutdown_all([&node1, &node2]).await;
+    shutdown_all([&node0, &node1, &node2]).await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -156,7 +158,10 @@ async fn a_conditional_evaluation_on_a_node_that_leads_nothing_forwards_to_a_pee
         .expect("numeric instance key");
 
     let p = nanobpmn_engine_core::partition_of(instance_key);
-    let leader = wait_new_leader(&node1, &node2, p).await;
+    let leader = [&node1, &node2]
+        .into_iter()
+        .find(|n| n.led_partitions().contains(&p))
+        .expect("a peer leads the instance's partition");
     let handle = leader
         .engine_handle_for(p)
         .expect("the leader materializes the instance's partition");
@@ -176,7 +181,7 @@ async fn a_conditional_evaluation_on_a_node_that_leads_nothing_forwards_to_a_pee
         "the forwarded conditional start is committed on the peer leader's partition"
     );
 
-    shutdown_all([&node1, &node2]).await;
+    shutdown_all([&node0, &node1, &node2]).await;
 }
 
 /// The receiving side never turns the frame into a generic command seam:
@@ -193,10 +198,5 @@ async fn a_forwarded_instance_less_create_refuses_any_other_command() {
         .await
         .expect_err("a non-evaluation command is refused");
     assert_eq!(err.0, 400, "refused as a bad request: {err:?}");
-    shutdown_all([&node1, &node2]).await;
-    for p in 0..3u64 {
-        if let Some(part) = node0.raft_registry().get(p) {
-            part.raft.shutdown().await.ok();
-        }
-    }
+    shutdown_all([&node0, &node1, &node2]).await;
 }

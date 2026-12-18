@@ -2354,7 +2354,7 @@ async fn handle_client_frame_body(
             // conditional evaluation here; apply it on a partition this node
             // leads (never forwarded on) and answer with its events.
             let frame = match server.apply_forwarded_instance_less_create(command).await {
-                Ok(events) => match serde_json::to_value(&*events) {
+                Ok(reply) => match serde_json::to_value(&reply) {
                     Ok(body) => ServerFrame::CommandResult {
                         corr,
                         status: 200,
