@@ -1821,3 +1821,134 @@ fn advancing_a_handoff_keeps_its_quota_slot_and_expiry() {
     let expired = now + 1 + HANDOFF_TTL_SECS;
     assert!(apps.issue_at(&back2, &sid, "acme", expired).is_none());
 }
+
+/// Review #3371 (round 6): two FIRST-TIME handoffs that overlap in one
+/// browser (no app cookie yet). Each `begin` mints and binds its own fresh
+/// credential, then the browser keeps only the last `Set-Cookie`. Both
+/// redemptions, made with that surviving cookie, must succeed and leave the
+/// browser authenticated to both apps under the one credential it holds.
+#[tokio::test]
+async fn overlapping_first_time_handoffs_without_a_cookie_both_authenticate() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+
+    for (a, b) in [("acme", "other"), ("acme", "acme")] {
+        let (_, pa) = begin_url(&app, &cookie, a).await;
+        let (_, pb) = begin_url(&app, &cookie, b).await;
+        let ba = begin(&app, &pa, None).await;
+        let bb = begin(&app, &pb, None).await;
+        // The browser's jar: the last cookie write wins.
+        let jar = bb.1.clone();
+        let sa = finish_handoff(&app, &cookie, a, ba.0, ba.1).await;
+        let sb = finish_handoff(&app, &cookie, b, bb.0, bb.1).await;
+        for (name, s) in [(a, &sa), (b, &sb)] {
+            let r = send(
+                &app,
+                post_form(APP_HOST, &redeem_path(name), &redeem_body(s), Some(&jar)),
+            )
+            .await;
+            assert_eq!(r.status(), StatusCode::OK, "{a}/{b}: redeem {name}");
+        }
+        for name in [a, b] {
+            let r = send(
+                &app,
+                get(APP_HOST, &format!("/console/app-view/{name}/x"), Some(&jar)),
+            )
+            .await;
+            assert_eq!(body(r).await, alice().qualified_id(), "{a}/{b}: {name}");
+        }
+    }
+}
+
+/// The sibling acceptance above is scoped to one console session: a fresh
+/// credential minted for another console session's first `begin` never
+/// redeems this session's token.
+#[test]
+fn a_fresh_credential_of_another_console_session_never_redeems() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let now = 1_000;
+    let s1 = console.create_at(alice(), None, now).unwrap().id;
+    let s2 = console.create_at(alice(), None, now).unwrap().id;
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let h1 = apps
+        .mint_at(&s1, "acme", "https://c.example.com", now)
+        .unwrap();
+    let h2 = apps
+        .mint_at(&s2, "acme", "https://c.example.com", now)
+        .unwrap();
+    let c1 = random_token(32).unwrap();
+    let c2 = random_token(32).unwrap();
+    let c3 = random_token(32).unwrap();
+    let (b1, _) = apps.bind_fresh_at(&h1, "acme", &c1, now).unwrap();
+    let (_b2, _) = apps.bind_fresh_at(&h2, "acme", &c2, now).unwrap();
+    let t1 = apps.issue_at(&b1, &s1, "acme", now).unwrap();
+    // A credential that was never minted fresh by `begin` is no sibling.
+    assert!(apps.redeem_at(&t1, "acme", &c3, now).is_none());
+    let h1 = apps
+        .mint_at(&s1, "acme", "https://c.example.com", now)
+        .unwrap();
+    let (b1, _) = apps.bind_fresh_at(&h1, "acme", &c1, now).unwrap();
+    let t1 = apps.issue_at(&b1, &s1, "acme", now).unwrap();
+    // Another session's fresh credential is no sibling either.
+    assert!(apps.redeem_at(&t1, "acme", &c2, now).is_none());
+    // An existing (non-fresh) bind accepts only its own credential.
+    let h1 = apps
+        .mint_at(&s1, "acme", "https://c.example.com", now)
+        .unwrap();
+    let (b1, _) = apps.bind_at(&h1, "acme", &c3, now).unwrap();
+    let t1 = apps.issue_at(&b1, &s1, "acme", now).unwrap();
+    assert!(apps.redeem_at(&t1, "acme", &c1, now).is_none());
+    // A sibling within its TTL counts (the positive control)...
+    let h1 = apps
+        .mint_at(&s1, "acme", "https://c.example.com", now)
+        .unwrap();
+    let c4 = random_token(32).unwrap();
+    let (b1, _) = apps.bind_fresh_at(&h1, "acme", &c4, now).unwrap();
+    let t1 = apps.issue_at(&b1, &s1, "acme", now).unwrap();
+    assert!(apps.redeem_at(&t1, "acme", &c1, now + 1).is_some());
+    assert!(apps.lookup_at(&c1, "acme", now + 1).is_some());
+    // ...and past it (c1 was minted at `now`) no longer does.
+    let mid = now + HANDOFF_TTL_SECS / 2;
+    let h1 = apps
+        .mint_at(&s1, "acme", "https://c.example.com", mid)
+        .unwrap();
+    let c5 = random_token(32).unwrap();
+    let (b1, _) = apps.bind_fresh_at(&h1, "acme", &c5, mid).unwrap();
+    let t1 = apps.issue_at(&b1, &s1, "acme", mid).unwrap();
+    assert!(
+        apps.redeem_at(&t1, "acme", &c1, now + HANDOFF_TTL_SECS)
+            .is_none()
+    );
+}
+
+/// Review #3371 (round 6): with no session handle captured, the app cookie
+/// is dropped before the gate (so a grant redeemed in between cannot admit a
+/// connection with no revocation handle); other cookies are kept.
+#[test]
+fn strip_app_cookie_drops_only_the_app_credential() {
+    let mut h = HeaderMap::new();
+    h.append(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("a=1; {APP_COOKIE}=x; b=2")).unwrap(),
+    );
+    h.append(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("{APP_COOKIE}=y")).unwrap(),
+    );
+    console_login::strip_app_cookie(&mut h);
+    assert!(single_app_cookie(&h).is_none());
+    assert_eq!(h.get_all(header::COOKIE).iter().count(), 1);
+    assert_eq!(h[header::COOKIE], "a=1; b=2");
+    let mut only = HeaderMap::new();
+    only.insert(
+        header::COOKIE,
+        HeaderValue::from_str(&format!("{APP_COOKIE}=x")).unwrap(),
+    );
+    console_login::strip_app_cookie(&mut only);
+    assert!(only.get(header::COOKIE).is_none());
+}

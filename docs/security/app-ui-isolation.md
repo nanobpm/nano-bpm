@@ -50,13 +50,19 @@ Set `[security.console] app-origin`. The gateway then:
      `405`).
 
   Redemption succeeds only when the browser presents the credential the token
-  was bound to, so a token minted for one user cannot sign another browser
+  was bound to (or, for overlapping first-time handoffs, another credential a
+  `begin` minted for the same console session within the handoff TTL: two
+  `begin`s with no cookie each mint one and the browser keeps the last, so
+  both handoffs still redeem), so a token minted for one user cannot sign another browser
   in. It records the grant (credential, app) on the gateway, writes no cookie
   (so overlapping handoffs and redemptions for different apps cannot
   overwrite each other), and returns a small page that navigates to the app. That navigation starts on the app origin, so the app
   request is same-origin (a plain redirect would still count as same-site,
   coming from the console). A sibling host cannot plant a `__Host-` cookie,
-  and a plain `nano_app` cookie is never read. Each console session keeps at most 8 live
+  and a plain `nano_app` cookie is never read. An app-view request whose
+  console session the gateway cannot capture up front has its app cookie
+  dropped before authentication, so every admitted connection carries the
+  revocation handle that ends it at console logout. Each console session keeps at most 8 live
   credentials per app; a refresh beyond that drops the oldest.
 - **Mints a handoff only for console-origin navigations.** The handoff start
   starts a handoff only when `Sec-Fetch-Site` is `same-origin` or `none`, or the

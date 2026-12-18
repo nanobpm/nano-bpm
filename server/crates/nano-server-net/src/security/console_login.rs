@@ -128,6 +128,24 @@ pub fn cookie_header_without(headers: &axum::http::HeaderMap, drop: &[&str]) -> 
     (!kept.is_empty()).then(|| kept.join("; "))
 }
 
+/// Drops the app-origin credential cookie ([`super::app_origin::APP_COOKIE`])
+/// from `headers`, keeping every other cookie. [`login_redirect`] calls it
+/// when it captured no session handle, so session capture and admission on
+/// the app cookie are one decision (#3371).
+pub fn strip_app_cookie(headers: &mut axum::http::HeaderMap) {
+    if super::session::cookie_values(headers, super::app_origin::APP_COOKIE)
+        .next()
+        .is_none()
+    {
+        return;
+    }
+    let kept = cookie_header_without(headers, &[super::app_origin::APP_COOKIE]);
+    headers.remove(header::COOKIE);
+    if let Some(v) = kept.and_then(|k| axum::http::HeaderValue::from_str(&k).ok()) {
+        headers.insert(header::COOKIE, v);
+    }
+}
+
 /// `true` for a path the gate must let through unauthenticated.
 pub fn is_auth_path(path: &str) -> bool {
     path.starts_with(AUTH_PREFIX)
@@ -1287,6 +1305,13 @@ pub async fn login_redirect(
     let handle = session_key
         .and_then(|k| super::session::SessionHandle::capture_key(login.sessions.clone(), k));
     let in_session = handle.is_some();
+    if !in_session && super::app_origin::app_of_path(req.uri().path()).is_some() {
+        // No session was captured, so the gate must not admit on the app
+        // cookie either: a grant redeemed between the capture above and the
+        // gate's own lookup would otherwise admit a long-lived connection
+        // with no revocation handle, which then outlives console logout.
+        strip_app_cookie(req.headers_mut());
+    }
     if let Some(h) = handle {
         req.extensions_mut().insert(h);
     }
