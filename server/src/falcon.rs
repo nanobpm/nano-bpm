@@ -6937,8 +6937,9 @@ mod asyncapi_spec_guard {
 
     /// Drift between the spec's prose and its pinned `x-nano-limits` (#2561).
     /// For each paragraph that names a limit (by env var, or `heartbeatMs`),
-    /// every number in it must be the default of a limit that paragraph names,
-    /// and each named limit's default must appear in it. Every env var the
+    /// its numbers must be exactly the defaults of the limits it names, in the
+    /// order it first names them, so each value is tied to its own limit.
+    /// Every env var the
     /// spec mentions must be a pinned limit's.
     fn stale_limit_prose(spec: &Value) -> Vec<String> {
         let limits = spec["channels"]["falcon"]["x-nano-limits"]
@@ -6959,35 +6960,40 @@ mod asyncapi_spec_guard {
         let mut descriptions = Vec::new();
         collect_descriptions(spec, &mut descriptions);
         for para in descriptions.iter().flat_map(|d| d.split("\n\n")) {
-            let named: Vec<(&String, u64)> = limits
+            // Each named limit, at the position of its first mention.
+            let mut named: Vec<(usize, &String, u64)> = limits
                 .iter()
-                .filter(|(k, l)| {
-                    l["env"].as_str().is_some_and(|e| para.contains(e))
-                        || LIMIT_PROSE_NAMES
-                            .iter()
-                            .any(|(key, name)| key == k && para.contains(name))
+                .filter_map(|(k, l)| {
+                    let env_at = l["env"].as_str().and_then(|e| para.find(e));
+                    let name_at = LIMIT_PROSE_NAMES
+                        .iter()
+                        .filter(|(key, _)| key == k)
+                        .find_map(|(_, name)| para.find(name));
+                    let at = match (env_at, name_at) {
+                        (Some(a), Some(b)) => Some(a.min(b)),
+                        (a, b) => a.or(b),
+                    }?;
+                    l["default"].as_u64().map(|d| (at, k, d))
                 })
-                .filter_map(|(k, l)| l["default"].as_u64().map(|d| (k, d)))
                 .collect();
             if named.is_empty() {
                 continue;
             }
+            named.sort();
+            // The paragraph's limit values must be exactly the named limits'
+            // defaults, in the order the limits are named: this ties each
+            // value to its own limit, so swapped defaults are drift too.
             let numbers: Vec<u64> = para
                 .split(|c: char| !c.is_ascii_digit())
                 .filter_map(|n| n.parse().ok())
+                .filter(|n| !NON_LIMIT_NUMBERS.contains(n))
                 .collect();
-            for n in &numbers {
-                if !NON_LIMIT_NUMBERS.contains(n) && !named.iter().any(|(_, d)| d == n) {
-                    out.push(format!(
-                        "{n} in a paragraph about {:?} is not one of their defaults",
-                        named.iter().map(|(k, _)| k).collect::<Vec<_>>()
-                    ));
-                }
-            }
-            for (k, d) in &named {
-                if !numbers.contains(d) {
-                    out.push(format!("{k}: named in prose without its default {d}"));
-                }
+            let expected: Vec<u64> = named.iter().map(|(_, _, d)| *d).collect();
+            if numbers != expected {
+                out.push(format!(
+                    "paragraph about {:?} quotes {numbers:?}, expected their defaults {expected:?}",
+                    named.iter().map(|(_, k, _)| k).collect::<Vec<_>>()
+                ));
             }
         }
         out
@@ -7015,6 +7021,35 @@ mod asyncapi_spec_guard {
             assert!(
                 !stale_limit_prose(&spec).is_empty(),
                 "{from:?} -> {to:?} passed"
+            );
+        }
+    }
+
+    /// Swapping two limits' defaults keeps every value in the paragraph, so
+    /// the check must tie each value to its own limit.
+    #[test]
+    fn swapped_limit_defaults_are_caught() {
+        let base = spec_json();
+        let desc = base["info"]["description"].as_str().unwrap().to_string();
+        for [(a, a2), (b, b2)] in [
+            [
+                ("At most 256 distinct", "At most 1024 distinct"),
+                ("and 1024 in-flight", "and 256 in-flight"),
+            ],
+            [
+                ("(15000 ms)", "(45000 ms)"),
+                ("intervals — 45000 ms", "intervals — 15000 ms"),
+            ],
+        ] {
+            assert!(
+                desc.contains(a) && desc.contains(b),
+                "fixture {a:?}/{b:?} gone"
+            );
+            let mut spec = base.clone();
+            spec["info"]["description"] = json!(desc.replace(a, a2).replace(b, b2));
+            assert!(
+                !stale_limit_prose(&spec).is_empty(),
+                "swap {a:?}/{b:?} passed"
             );
         }
     }
