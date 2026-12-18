@@ -227,13 +227,19 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             value,
             kind,
             metadata,
-        } => state.cluster_variables.insert(
-            tenant_id.as_deref(),
-            name,
-            value.clone(),
-            *kind,
-            metadata.clone(),
-        ),
+            revision,
+            distributed,
+        } => {
+            let cv = &mut state.cluster_variables;
+            cv.insert(
+                tenant_id.as_deref(),
+                name,
+                value.clone(),
+                *kind,
+                metadata.clone(),
+            );
+            cv.record_revision(tenant_id.as_deref(), name, *revision, *distributed);
+        }
         Event::ClusterVariableUpdated {
             tenant_id,
             name,
@@ -243,22 +249,57 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             // the event carries it for the response/fan-out projection, but
             // the state fold leaves the stored kind untouched.
             kind: _,
-        } => state.cluster_variables.update(
-            tenant_id.as_deref(),
+            revision,
+            distributed,
+        } => {
+            let cv = &mut state.cluster_variables;
+            cv.update(tenant_id.as_deref(), name, value.clone(), metadata.clone());
+            cv.record_revision(tenant_id.as_deref(), name, *revision, *distributed);
+        }
+        Event::ClusterVariableDeleted {
+            tenant_id,
             name,
-            value.clone(),
-            metadata.clone(),
-        ),
-        Event::ClusterVariableDeleted { tenant_id, name } => {
-            state.cluster_variables.remove(tenant_id.as_deref(), name)
+            revision,
+            distributed,
+        } => {
+            // The revision outlives the record: it is the tombstone (#3606).
+            let cv = &mut state.cluster_variables;
+            cv.remove(tenant_id.as_deref(), name);
+            cv.record_revision(tenant_id.as_deref(), name, *revision, *distributed);
         }
         // Global task listeners (#3277): replicated configuration folded from
         // the log, merged into every user task's listener chain.
-        Event::GlobalTaskListenerCreated { listener }
-        | Event::GlobalTaskListenerUpdated { listener } => {
-            state.global_task_listeners.upsert(listener.clone())
+        Event::GlobalTaskListenerCreated {
+            listener,
+            revision,
+            distributed,
         }
-        Event::GlobalTaskListenerDeleted { id } => state.global_task_listeners.remove(id),
+        | Event::GlobalTaskListenerUpdated {
+            listener,
+            revision,
+            distributed,
+        } => {
+            let gl = &mut state.global_task_listeners;
+            gl.record_revision(&listener.id, *revision, *distributed);
+            gl.upsert(listener.clone());
+        }
+        Event::GlobalTaskListenerDeleted {
+            id,
+            revision,
+            distributed,
+        } => {
+            let gl = &mut state.global_task_listeners;
+            gl.remove(id);
+            gl.record_revision(id, *revision, *distributed);
+        }
+        Event::DistributionAcknowledged { target, revision } => match target {
+            crate::event::DistributionTarget::ClusterVariable { tenant_id, name } => state
+                .cluster_variables
+                .acknowledge(tenant_id.as_deref(), name, *revision),
+            crate::event::DistributionTarget::GlobalTaskListener { id } => {
+                state.global_task_listeners.acknowledge(id, *revision)
+            }
+        },
         _ => unreachable!(),
     }
 }

@@ -14690,6 +14690,8 @@ fn project_event(
         | Event::GlobalTaskListenerCreated { .. }
         | Event::GlobalTaskListenerUpdated { .. }
         | Event::GlobalTaskListenerDeleted { .. }
+        // Distribution bookkeeping (#3606) is partition-0 engine state only.
+        | Event::DistributionAcknowledged { .. }
         // Identity (#2701) is served from replicated engine state, like
         // cluster variables; it is never projected (and carries secrets).
         | Event::IdentityChanged { .. }

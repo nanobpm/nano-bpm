@@ -1,0 +1,172 @@
+//! Ordered, durable cross-partition distribution of partition-0
+//! configuration records — cluster variables and global task listeners
+//! (#3606).
+//!
+//! Partition 0 is the authority for both. Every authoritative write there is
+//! stamped with a monotonic revision and records a *pending distribution* in
+//! the SAME proposal (engine-core `distribution_guard`). The node that writes
+//! partition 0 drains that pending set: for each pending record it builds the
+//! copy from partition 0's CURRENT state ([`Engine::pending_distributions`]),
+//! applies it on every other partition, and only then commits an
+//! acknowledgement on partition 0, which clears the record from the pending
+//! set. Two properties follow:
+//!
+//! * **Ordering.** A copy carries its revision and a partition applies it
+//!   only when it is newer than the one it holds (tombstones included), so
+//!   copies racing from concurrent writes, from two gateways, or from a
+//!   resumed and a live distribution can arrive in any order and every
+//!   partition still converges on partition 0's latest record. A stale
+//!   update can never resurrect a deleted record.
+//! * **Durability.** A fan-out interrupted by a crash, a leader change or an
+//!   unreachable partition leaves the record pending in partition 0's
+//!   replicated state; [`ServerImpl::spawn_distribution_resumer`] re-drives it
+//!   on whichever node writes partition 0 next, until it is acknowledged.
+//!
+//! There is one distributor ([`ServerImpl::distribute_pending`]); the write
+//! path and the resumer share it, so they cannot drift apart.
+//!
+//! [`Engine::pending_distributions`]: nanobpmn_engine_core::Engine::pending_distributions
+use nanobpmn_engine_core::{Command, PendingDistribution};
+
+use crate::ServerImpl;
+
+/// The boxed future of [`ServerImpl::distribute_pending`].
+pub(crate) type DistributionFuture<'a> =
+    std::pin::Pin<Box<dyn std::future::Future<Output = Result<usize, (u16, String)>> + Send + 'a>>;
+
+/// How often the resumer re-drives partition 0's pending distributions.
+pub(crate) const DISTRIBUTION_RESUME_INTERVAL: std::time::Duration =
+    std::time::Duration::from_secs(5);
+
+/// Whether `command` is an AUTHORITATIVE partition-0 configuration write —
+/// one that records a pending distribution which must then be drained.
+/// Distributed copies and acknowledgements are not.
+pub(crate) fn is_authoritative_config_write(command: &Command) -> bool {
+    match command {
+        Command::CreateClusterVariable { distributed, .. }
+        | Command::DeleteClusterVariable { distributed, .. }
+        | Command::CreateGlobalTaskListener { distributed, .. }
+        | Command::DeleteGlobalTaskListener { distributed, .. } => !distributed,
+        Command::UpdateClusterVariable { .. } | Command::UpdateGlobalTaskListener { .. } => true,
+        _ => false,
+    }
+}
+
+impl ServerImpl {
+    /// Drains partition 0's pending distributions (see the module docs):
+    /// applies each pending copy on every other partition, then acknowledges
+    /// it on partition 0. Serialized per node, so a write and the resumer do
+    /// not fan out the same record concurrently (harmless — copies are
+    /// revisioned — but wasteful). `Ok(n)` with the number acknowledged;
+    /// `Err` on the first partition that cannot take a copy, leaving that
+    /// record (and the rest) pending for the resumer.
+    ///
+    /// Boxed: the write path reaches it from inside the per-partition apply
+    /// it also drives (`apply_*_local` on partition 0), a recursive async
+    /// call the compiler cannot size without the indirection.
+    pub(crate) fn distribute_pending(&self) -> DistributionFuture<'_> {
+        Box::pin(async move {
+            let _serial = self.config_distribution.lock().await;
+            let Some(handle) = self.engine_handle_for(0) else {
+                return Err((
+                    503,
+                    "partition 0 is not hosted here; its pending distributions cannot be read"
+                        .to_string(),
+                ));
+            };
+            let Some(pending) = tokio::time::timeout(
+                crate::ENGINE_HEALTH_PROBE_BOUND,
+                handle.try_with(|j| j.engine().pending_distributions()),
+            )
+            .await
+            .ok()
+            .flatten() else {
+                return Err((
+                    503,
+                    "partition 0's pending distributions could not be read".to_string(),
+                ));
+            };
+            let partitions = self.engine.partition_count() as u64;
+            let mut acknowledged = 0;
+            for distribution in pending {
+                self.distribute_one(&distribution, partitions).await?;
+                acknowledged += 1;
+            }
+            Ok(acknowledged)
+        })
+    }
+
+    /// Applies one pending copy on partitions `1..partitions`, then commits
+    /// its acknowledgement on partition 0.
+    async fn distribute_one(
+        &self,
+        distribution: &PendingDistribution,
+        partitions: u64,
+    ) -> Result<(), (u16, String)> {
+        let is_listener = matches!(
+            distribution.copy,
+            Command::CreateGlobalTaskListener { .. } | Command::DeleteGlobalTaskListener { .. }
+        );
+        for p in 1..partitions {
+            let copy = distribution.copy.clone();
+            let applied = if is_listener {
+                self.apply_global_task_listener_on(p, copy)
+                    .await
+                    .map(|_| ())
+            } else {
+                self.apply_cluster_variable_on(p, copy).await.map(|_| ())
+            };
+            if let Err((status, detail)) = applied {
+                tracing::warn!(
+                    partition = p,
+                    target = ?distribution.target,
+                    revision = distribution.revision,
+                    error = %detail,
+                    "configuration distribution incomplete; it stays pending on partition 0 \
+                     and is resumed"
+                );
+                return Err((
+                    status,
+                    format!(
+                        "committed on partition 0, but partition {p} has not received it yet \
+                         ({detail}); the distribution is pending and will be resumed"
+                    ),
+                ));
+            }
+        }
+        let key = nanobpmn_engine_core::compose_key(0, 0);
+        self.apply_partition_command(key, distribution.acknowledgement())
+            .await
+            .map(|_| ())
+    }
+
+    /// Re-drives partition 0's pending distributions in the background on
+    /// whichever node writes partition 0 (#3606), so a fan-out interrupted
+    /// by a crash, restart, failover or unreachable partition converges
+    /// without a client re-issuing the write.
+    pub(crate) fn spawn_distribution_resumer(&self) {
+        let server = self.clone();
+        tokio::spawn(async move {
+            let mut warned = false;
+            loop {
+                tokio::time::sleep(DISTRIBUTION_RESUME_INTERVAL).await;
+                if !server.writes_partition0() {
+                    continue;
+                }
+                match server.distribute_pending().await {
+                    Ok(0) => {}
+                    Ok(n) => {
+                        tracing::info!(acknowledged = n, "resumed configuration distribution");
+                        warned = false;
+                    }
+                    Err((_, detail)) => {
+                        if !warned {
+                            tracing::warn!(%detail, "configuration distribution not done yet; retrying");
+                            warned = true;
+                        }
+                    }
+                }
+            }
+        });
+    }
+}

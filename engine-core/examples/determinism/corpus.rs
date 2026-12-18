@@ -1712,6 +1712,17 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
             "retries": 1, "afterNonGlobal": true, "priority": 0, "source": "API"}
     }}));
     g.push_json(json!({"DeleteGlobalTaskListener": {"id": "audit", "distributed": false}}));
+    // #3606: the authoritative delete above is revision 3 and pending; a
+    // stale distributed copy (revision 2) is a no-op against the tombstone,
+    // and the acknowledgement clears the pending distribution.
+    g.push_json(json!({"CreateGlobalTaskListener": {
+        "listener": {"id": "audit", "jobType": "audit-job-2", "eventTypes": ["completing"],
+            "retries": 1, "afterNonGlobal": true, "priority": 0, "source": "API"},
+        "distributed": true, "revision": 2
+    }}));
+    g.push_json(json!({"AcknowledgeDistribution": {
+        "target": {"GlobalTaskListener": {"id": "audit"}}, "revision": 3
+    }}));
 
     // ---- Identical redeployment (#3080) -------------------------------------
     // Redeploying the unchanged `floats` process (never revised) emits no `ProcessDeployed`.
