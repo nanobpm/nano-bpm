@@ -1,6 +1,7 @@
 //! `impl Engine` methods: boundary concern (extracted from the monolithic engine module).
 
 use super::*;
+use crate::state::element_index::LiveOwned;
 
 /// A per-teardown element-instance → runtime-resource index (#1767).
 ///
@@ -125,28 +126,22 @@ fn index_by<'a, T: 'a>(
 /// Live (cancellable) predicates — the single definition shared by the
 /// per-call scans and the [`TeardownIndex`] build.
 pub(super) fn job_in_play(j: &state::Job) -> bool {
-    !matches!(
-        j.state,
-        state::JobState::Completed | state::JobState::Errored | state::JobState::Canceled
-    )
+    LiveOwned::is_live(j)
 }
 pub(super) fn message_sub_open(s: &state::MessageSubscription) -> bool {
-    matches!(
-        s.state,
-        state::MessageSubscriptionState::Open | state::MessageSubscriptionState::Opening
-    )
+    LiveOwned::is_live(s)
 }
 pub(super) fn timer_live(t: &state::Timer) -> bool {
-    t.state == state::TimerState::Created
+    LiveOwned::is_live(t)
 }
 pub(super) fn signal_sub_open(s: &state::SignalSubscription) -> bool {
-    s.state == state::MessageSubscriptionState::Open
+    LiveOwned::is_live(s)
 }
 pub(super) fn conditional_sub_open(s: &state::ConditionalSubscription) -> bool {
-    s.state == state::MessageSubscriptionState::Open
+    LiveOwned::is_live(s)
 }
 pub(super) fn user_task_live(t: &state::UserTask) -> bool {
-    t.state == state::UserTaskState::Created
+    LiveOwned::is_live(t)
 }
 
 /// The teardown cancel record of each live resource — the single definition

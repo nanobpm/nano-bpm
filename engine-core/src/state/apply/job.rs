@@ -363,23 +363,20 @@ pub(super) fn apply_job(state: &mut State, event: &Event) {
             created_at,
             redrive,
         } => {
-            state.incidents.insert(
-                *incident_key,
-                Incident {
-                    key: *incident_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    kind: *kind,
-                    redrive: redrive.clone(),
-                    reason: reason.clone(),
-                    job_key: *job_key,
-                    created_at: *created_at,
-                    state: IncidentState::Active,
-                    resolved_at: None,
-                    operation_reference: None,
-                },
-            );
+            state.put_incident(Incident {
+                key: *incident_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                kind: *kind,
+                redrive: redrive.clone(),
+                reason: reason.clone(),
+                job_key: *job_key,
+                created_at: *created_at,
+                state: IncidentState::Active,
+                resolved_at: None,
+                operation_reference: None,
+            });
             if let Some(instance) = state.instances.get_mut(instance_key) {
                 instance.incidents.push(*incident_key);
             }
@@ -435,6 +432,7 @@ pub(super) fn apply_job(state: &mut State, event: &Event) {
                 incident.resolved_at = Some(*resolved_at);
                 incident.operation_reference = *operation_reference;
             }
+            state.resync_live_incident(*incident_key);
             // Remove it from the instance's *active* index so `hasIncident`
             // reflects only open incidents.
             if let Some(instance) = state.instances.get_mut(instance_key) {
