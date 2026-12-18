@@ -24,6 +24,7 @@ mod timer;
 mod user_task;
 
 use crate::event::Event;
+use crate::identity::IdentityApply;
 use crate::state::types::State;
 
 /// Empties the install staging buffer (#2387) and its bookkeeping.
@@ -39,6 +40,15 @@ fn clear_staged_install(state: &mut State) {
 /// Applies a single [`Event`] to [`State`]. This is the sole mutator of engine
 /// state; the processor never mutates [`State`] directly.
 pub fn apply(state: &mut State, event: &Event) {
+    let _ = apply_reporting(state, event);
+}
+
+/// [`apply`], reporting how an [`Event::IdentityChanged`] folded (#3053):
+/// [`IdentityApply::Incomplete`] for a whole-state sync that refused an
+/// entity, so an install can tell its deliverer the sync is still owed.
+/// Every other event reports [`IdentityApply::Applied`].
+pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
+    let mut outcome = IdentityApply::Applied;
     // #2906: one-way script-tool fence, from a deployed OR staged record.
     state.adhoc_script_tools_latched |= event.carries_adhoc_script_tools();
     match event {
@@ -168,7 +178,7 @@ pub fn apply(state: &mut State, event: &Event) {
             state.identity_revision_latched |= *revision != 0 || record.carries_identity_revision();
             // #2827: one-way policy fence (the policy itself only joins).
             state.enforcement_policy_latched |= record.carries_enforcement_policy();
-            state.identity.apply(record, *revision);
+            outcome = state.identity.apply_outcome(record, *revision);
         }
         // A pure journal-order marker (#2114): the child instance and its
         // variables are materialised by the later `ProcessInstanceCreated`.
@@ -465,6 +475,7 @@ pub fn apply(state: &mut State, event: &Event) {
             }
         }
     }
+    outcome
 }
 
 #[cfg(all(test, feature = "serde"))]

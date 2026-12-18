@@ -4096,10 +4096,35 @@ fn identity_sync_reply_outcome(status: u16) -> Result<(), String> {
     }
 }
 
+/// A peer's reply status for an install whose identity whole-state sync
+/// merged incompletely (#3053): durable, but it refused a legacy entity the
+/// peer missed, so it is NOT an acknowledgment. Distinct from the retryable
+/// 503 so the sender refreshes its captured seed before resending rather
+/// than replaying the same stale capture.
+pub(crate) const IDENTITY_SYNC_INCOMPLETE_STATUS: u16 = 422;
+
+/// How the sender of a startup-seed batch treats a peer's reply (#3053).
+#[derive(Debug, PartialEq, Eq)]
+enum SeedBatchReply {
+    /// Delivered: move to the next batch.
+    Acknowledged,
+    /// The identity sync merged incompletely: recapture the seed and resend.
+    Incomplete,
+    /// Refused or not durable: resend the same batch.
+    Retry(String),
+}
+
 /// Classifies a startup-seed batch reply (#3166 review): the same rule as
-/// the identity sync, so a transient sliced-install refusal is retried.
-fn seed_batch_reply_outcome(status: u16) -> Result<(), String> {
-    identity_sync_reply_outcome(status)
+/// the identity sync, so a transient sliced-install refusal is retried, and
+/// an incomplete identity merge asks for a fresher capture (#3053).
+fn seed_batch_reply_outcome(status: u16) -> SeedBatchReply {
+    if status == IDENTITY_SYNC_INCOMPLETE_STATUS {
+        return SeedBatchReply::Incomplete;
+    }
+    match identity_sync_reply_outcome(status) {
+        Ok(()) => SeedBatchReply::Acknowledged,
+        Err(e) => SeedBatchReply::Retry(e),
+    }
 }
 
 #[cfg(test)]
@@ -4116,10 +4141,19 @@ mod identity_sync_reply_tests {
 
     #[test]
     fn a_seed_batch_is_acknowledged_only_by_200() {
-        assert!(seed_batch_reply_outcome(200).is_ok());
+        assert_eq!(seed_batch_reply_outcome(200), SeedBatchReply::Acknowledged);
         for status in [400, 409, 413, 500, 503] {
-            assert!(seed_batch_reply_outcome(status).is_err(), "{status}");
+            assert!(
+                matches!(seed_batch_reply_outcome(status), SeedBatchReply::Retry(_)),
+                "{status}"
+            );
         }
+        // #3053: an incomplete identity merge is never an acknowledgment.
+        assert!(identity_sync_reply_outcome(IDENTITY_SYNC_INCOMPLETE_STATUS).is_err());
+        assert_eq!(
+            seed_batch_reply_outcome(IDENTITY_SYNC_INCOMPLETE_STATUS),
+            SeedBatchReply::Incomplete
+        );
     }
 
     #[test]
@@ -25827,11 +25861,19 @@ impl ServerImpl {
             match durable {
                 None => Ok(()),
                 Some(Err(e)) => Err((503, e.to_string())),
-                Some(Ok(commit)) => {
-                    if commit.wait_durable().await {
-                        Ok(())
-                    } else {
+                Some(Ok((commit, receipt))) => {
+                    if !commit.wait_durable().await {
                         Err((503, "the replicated deployment install did not become durable on this node; retry".to_string()))
+                    } else if receipt.identity_sync_incomplete {
+                        // #3053: durable, but the identity seed refused a
+                        // legacy entity this replica missed. Not delivered:
+                        // the sender must retry with a fresher capture.
+                        Err((
+                            IDENTITY_SYNC_INCOMPLETE_STATUS,
+                            "the identity sync merged incompletely on this node; resend a fresher capture".to_string(),
+                        ))
+                    } else {
+                        Ok(())
                     }
                 }
             }
@@ -25866,7 +25908,7 @@ impl ServerImpl {
         events: &Arc<Vec<Event>>,
         operation_reference: Option<i64>,
         skip_p0: bool,
-    ) -> Option<Result<Commit, EngineError>> {
+    ) -> Option<Result<(Commit, nanobpmn_engine_core::InstallReceipt), EngineError>> {
         let handles: Vec<DeepthiHandle> = self
             .engine
             .topology()
@@ -25882,14 +25924,14 @@ impl ServerImpl {
             let _lifecycle = first.lifecycle_shared().await;
             first
                 .with(move |journal| {
-                    journal.install_deployment_durable_ref(&events, operation_reference)
+                    journal.install_deployment_durable_receipt(&events, operation_reference)
                 })
                 .await
         };
         // A fenced owner (#2447) refused the durable copy before touching its
         // engine: install nothing on the siblings either, and report it.
-        let durable = match durable {
-            Ok(commit) => commit,
+        let (durable, mut receipt) = match durable {
+            Ok(installed) => installed,
             Err(e) => return Some(Err(e)),
         };
         let mut refused = None;
@@ -25898,16 +25940,19 @@ impl ServerImpl {
             // Each sibling install under its own shared guard.
             let _lifecycle = handle.lifecycle_shared().await;
             let installed = handle
-                .with(move |journal| journal.install_deployment(&events))
+                .with(move |journal| journal.install_deployment_receipt(&events))
                 .await;
             // A fenced sibling is out of service; the others still install,
             // but the install as a whole is reported refused.
-            if let Err(e) = installed {
-                refused.get_or_insert(e);
+            match installed {
+                Ok(r) => receipt.merge(r),
+                Err(e) => {
+                    refused.get_or_insert(e);
+                }
             }
         }
         match refused {
-            None => Some(Ok(durable)),
+            None => Some(Ok((durable, receipt))),
             Some(e) => {
                 // The durable copy is still owed its settlement (#1855).
                 durable.detach();
@@ -26288,6 +26333,21 @@ impl ServerImpl {
         let _ = self.required_cluster_features().await;
     }
 
+    /// Captures partition 0's current peer seed and whether it carries
+    /// identity revisions. Re-run when a peer reports an incomplete identity
+    /// merge (#3053), so the resend carries partition 0's latest state.
+    async fn capture_peer_seed(&self) -> (Vec<Event>, bool) {
+        self.engine
+            .deploy_partition()
+            .with(|journal| {
+                (
+                    peer_seed_events(journal.engine().state(), raft_enabled()),
+                    journal.engine().identity_revision_required(),
+                )
+            })
+            .await
+    }
+
     /// Spawns a background task — on the partition-0 owner of a clustered node —
     /// that broadcasts this node's current deployment definitions to every peer,
     /// retrying each until it acknowledges. Run at startup so peers receive the
@@ -26306,16 +26366,7 @@ impl ServerImpl {
         }
         let server = self.clone();
         tokio::spawn(async move {
-            let (events, revision_required): (Vec<Event>, bool) = server
-                .engine
-                .deploy_partition()
-                .with(|journal| {
-                    (
-                        peer_seed_events(journal.engine().state(), raft_enabled()),
-                        journal.engine().identity_revision_required(),
-                    )
-                })
-                .await;
+            let (events, revision_required) = server.capture_peer_seed().await;
             if events.is_empty() {
                 return;
             }
@@ -26324,7 +26375,7 @@ impl ServerImpl {
             // sticky requirements BEFORE any link is handed out, so a peer
             // lacking identity-revision-v1 is refused by the dial itself.
             server.restore_seed_requirements(revision_required).await;
-            let batches = chunk_seed_events(events, SEED_BATCH_MAX_BYTES);
+            let mut batches = chunk_seed_events(events, SEED_BATCH_MAX_BYTES);
             let topology = server.engine.topology().clone();
             for node in 0..topology.num_nodes() {
                 if node == topology.node_id {
@@ -26356,22 +26407,36 @@ impl ServerImpl {
                             // that cannot reassemble), a 409 (its reassembly
                             // evicted or lost this transfer) or any other
                             // refusal is retried, never counted as delivered.
-                            Ok(reply) if seed_batch_reply_outcome(reply.status).is_err() => {
-                                tracing::warn!(
-                                    "seed broadcast to node {node} refused ({}): {:?}; retrying",
-                                    reply.status,
+                            Ok(reply) => match seed_batch_reply_outcome(reply.status) {
+                                SeedBatchReply::Retry(e) => tracing::warn!(
+                                    "seed broadcast to node {node} refused: {e}: {:?}; retrying",
                                     reply.body
-                                )
-                            }
-                            Ok(_) => {
-                                batch_idx += 1;
-                                if batch_idx == batches.len() {
-                                    tracing::info!(
-                                        "seed deployment broadcast to node {node} acknowledged"
+                                ),
+                                // #3053: the captured identity seed refused an
+                                // entity the peer missed. Resending it can never
+                                // complete, so recapture partition 0's current
+                                // state and resend this node's seed from the
+                                // start (installs are idempotent per key).
+                                SeedBatchReply::Incomplete => {
+                                    tracing::warn!(
+                                        "seed broadcast to node {node}: identity sync merged \
+                                         incompletely; refreshing the captured seed"
                                     );
+                                    let (fresh, required) = server.capture_peer_seed().await;
+                                    server.restore_seed_requirements(required).await;
+                                    batches = chunk_seed_events(fresh, SEED_BATCH_MAX_BYTES);
+                                    batch_idx = 0;
                                 }
-                                continue;
-                            }
+                                SeedBatchReply::Acknowledged => {
+                                    batch_idx += 1;
+                                    if batch_idx == batches.len() {
+                                        tracing::info!(
+                                            "seed deployment broadcast to node {node} acknowledged"
+                                        );
+                                    }
+                                    continue;
+                                }
+                            },
                             Err(e) => {
                                 tracing::warn!(
                                     "seed broadcast to node {node} failed: {e}; retrying"
@@ -29137,7 +29202,9 @@ impl ServerImpl {
                 .await
             {
                 match durable {
-                    Ok(commit) => commit.wait().await,
+                    // A deploy fan-in carries no identity seed to refresh;
+                    // the reconcile repairs any incomplete merge (#3053).
+                    Ok((commit, _receipt)) => commit.wait().await,
                     Err(e) => {
                         tracing::error!(error = %e, "deployment not installed into owned partitions")
                     }
@@ -30634,13 +30701,23 @@ impl ServerImpl {
                     .install_deployment_sized(batch.clone(), None, self.cluster_ws_cap(), None)
                     .await
                 {
-                    Ok(reply) if reply.status == 200 => {}
-                    Ok(reply) => {
-                        return Err(format!(
-                            "node {node} refused the identity repair (status {})",
-                            reply.status
-                        ));
-                    }
+                    Ok(reply) => match seed_batch_reply_outcome(reply.status) {
+                        SeedBatchReply::Acknowledged => {}
+                        // #3053: the caller's retry re-reads partition 0,
+                        // so the next attempt sends a fresher capture.
+                        SeedBatchReply::Incomplete => {
+                            return Err(format!(
+                                "node {node} merged the identity repair incompletely; retrying \
+                                 with a fresher capture"
+                            ));
+                        }
+                        SeedBatchReply::Retry(_) => {
+                            return Err(format!(
+                                "node {node} refused the identity repair (status {})",
+                                reply.status
+                            ));
+                        }
+                    },
                     Err(e) => {
                         return Err(format!("identity repair to node {node} failed: {e}"));
                     }

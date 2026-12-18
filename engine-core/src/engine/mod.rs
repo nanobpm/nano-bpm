@@ -35,6 +35,7 @@ pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
 mod deploy;
+pub use deploy::InstallReceipt;
 pub(crate) mod drain_watch;
 pub(crate) mod equal_write;
 mod event_gateway_trigger;
