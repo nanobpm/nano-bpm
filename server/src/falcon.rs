@@ -6910,6 +6910,31 @@ mod asyncapi_spec_guard {
     /// limits but which are not limit values.
     const NON_LIMIT_NUMBERS: &[u64] = &[0, 101, 400, 401, 403, 429, 503];
 
+    /// Limits with no env var, and the prose phrase that names each one.
+    const LIMIT_PROSE_NAMES: &[(&str, &str)] = &[
+        ("heartbeatMs", "heartbeatMs"),
+        ("defaultJobLockMs", "activation lock"),
+    ];
+
+    /// Every `description` string in the spec, wherever it sits (info,
+    /// servers, message payload fields, ...), so no prose escapes the check.
+    /// `x-nano-limits` itself is skipped: it is the source of truth.
+    fn collect_descriptions<'a>(node: &'a Value, out: &mut Vec<&'a str>) {
+        match node {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    match (k.as_str(), v) {
+                        ("x-nano-limits", _) => {}
+                        ("description", Value::String(s)) => out.push(s),
+                        _ => collect_descriptions(v, out),
+                    }
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| collect_descriptions(v, out)),
+            _ => {}
+        }
+    }
+
     /// Drift between the spec's prose and its pinned `x-nano-limits` (#2561).
     /// For each paragraph that names a limit (by env var, or `heartbeatMs`),
     /// every number in it must be the default of a limit that paragraph names,
@@ -6931,13 +6956,16 @@ mod asyncapi_spec_guard {
                 ));
             }
         }
-        let description = spec["info"]["description"].as_str().unwrap_or_default();
-        for para in description.split("\n\n") {
+        let mut descriptions = Vec::new();
+        collect_descriptions(spec, &mut descriptions);
+        for para in descriptions.iter().flat_map(|d| d.split("\n\n")) {
             let named: Vec<(&String, u64)> = limits
                 .iter()
                 .filter(|(k, l)| {
                     l["env"].as_str().is_some_and(|e| para.contains(e))
-                        || (k.as_str() == "heartbeatMs" && para.contains("heartbeatMs"))
+                        || LIMIT_PROSE_NAMES
+                            .iter()
+                            .any(|(key, name)| key == k && para.contains(name))
                 })
                 .filter_map(|(k, l)| l["default"].as_u64().map(|d| (k, d)))
                 .collect();
@@ -6987,6 +7015,33 @@ mod asyncapi_spec_guard {
             assert!(
                 !stale_limit_prose(&spec).is_empty(),
                 "{from:?} -> {to:?} passed"
+            );
+        }
+    }
+
+    #[test]
+    fn stale_limit_prose_outside_info_is_caught() {
+        let base = spec_json();
+        let server = "/servers/local/description";
+        let timeout = "/components/schemas/Subscribe/properties/timeout/description";
+        for (path, from, to) in [
+            (server, "(default 256)", "(default 128)"),
+            (timeout, "60000 ms", "30000 ms"),
+        ] {
+            let mut spec = base.clone();
+            let text = spec
+                .pointer(path)
+                .and_then(Value::as_str)
+                .unwrap_or_else(|| panic!("{path} gone from the spec"))
+                .to_string();
+            assert!(
+                text.contains(from),
+                "fixture text {from:?} gone from {path}"
+            );
+            *spec.pointer_mut(path).unwrap() = json!(text.replace(from, to));
+            assert!(
+                !stale_limit_prose(&spec).is_empty(),
+                "{path}: {from:?} -> {to:?} passed"
             );
         }
     }
