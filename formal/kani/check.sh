@@ -73,6 +73,7 @@ ALL_HARNESSES=(
   fanout_chunk_is_bounded_and_progresses
   fanout_byte_cap_fits_the_budget
   recipient_teardown_never_exceeds_the_budget
+  teardown_admission_is_bounded_and_progresses
   fanout_capped_charge_matches_full_count
   tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
