@@ -38,21 +38,27 @@ async fn later_targets_continue_unattributed_after_the_first_accepts() {
     let seen = std::sync::Mutex::new(Vec::new());
     let out = nano_server_storage::caller_scope::scope(
         Some(caller),
-        apply_keyed_targets(vec![3, 1, 0, 2], Some(7), message_key_of, |target, _| {
-            let seen = &seen;
-            async move {
-                let who = nano_server_storage::caller_scope::current()
-                    .and_then(|c| c.authorized_username);
-                seen.lock()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .push((target, who));
-                if target == 3 {
-                    RoutedApply::NotHere
-                } else {
-                    RoutedApply::Applied(Vec::new())
+        apply_keyed_targets(
+            vec![3, 1, 0, 2],
+            Some(7),
+            message_key_of,
+            is_definite_message_rejection,
+            |target, _| {
+                let seen = &seen;
+                async move {
+                    let who = nano_server_storage::caller_scope::current()
+                        .and_then(|c| c.authorized_username);
+                    seen.lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .push((target, who));
+                    if target == 3 {
+                        RoutedApply::NotHere
+                    } else {
+                        RoutedApply::Applied(Vec::new())
+                    }
                 }
-            }
-        }),
+            },
+        ),
     )
     .await;
     assert_eq!(out.applied, vec![1, 0, 2]);
