@@ -2633,6 +2633,18 @@ pub enum FanoutContinuation {
         /// As [`FanoutContinuation::SignalBroadcast::operation_reference`].
         #[cfg_attr(feature = "serde", serde(default))]
         operation_reference: Option<i64>,
+        /// The containers whose `ElementTerminating` the first chunk already
+        /// journaled, parent first (#3559 review): the interrupted activity
+        /// of a boundary and every member with another member (or a called
+        /// instance) inside it. Zeebe's parent-before-child lifecycle order
+        /// needs a container's TERMINATING ahead of its first descendant's,
+        /// which a chunk terminating innermost members first would invert;
+        /// while the continuation is pending (and for the rest of the
+        /// command that clears it) every termination site skips the
+        /// duplicate TERMINATING of these keys. Empty for a record written
+        /// before the field existed.
+        #[cfg_attr(feature = "serde", serde(default))]
+        announced: Vec<Key>,
     },
 }
 

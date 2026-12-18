@@ -682,31 +682,30 @@ impl Engine {
                     }
                 } else {
                     if plan == fanout_budget::RecipientTeardown::ChunkTeardown {
+                        // The scope is halted while its called instances
+                        // are torn down too, even when every member parks
+                        // one (#3559 review): nothing may advance the
+                        // partially torn-down scope meanwhile. Recorded
+                        // before the called instances' cancels start, so
+                        // its containers' TERMINATING precede theirs.
+                        if let Some(scope) = scope {
+                            if !roots.is_empty()
+                                || !self.chunkable_scope_members(scope.0, &scope.2).is_empty()
+                            {
+                                self.start_scope_teardown_continuation(
+                                    log,
+                                    &scope,
+                                    subscription_key,
+                                    pending.signal_key,
+                                );
+                            }
+                        }
                         self.start_call_teardown_continuations(
                             log,
                             &roots,
                             pending.spent,
                             pending.delivered,
                         );
-                        // The scope is halted while its called instances
-                        // are torn down too, even when every member parks
-                        // one (#3559 review): nothing may advance the
-                        // partially torn-down scope meanwhile.
-                        if let Some((instance_key, scope_eik, members, _)) = scope {
-                            if !roots.is_empty()
-                                || !self
-                                    .chunkable_scope_members(instance_key, &members)
-                                    .is_empty()
-                            {
-                                self.start_scope_teardown_continuation(
-                                    log,
-                                    instance_key,
-                                    scope_eik,
-                                    subscription_key,
-                                    pending.signal_key,
-                                );
-                            }
-                        }
                     }
                     let next = Some(
                         pending
@@ -1113,13 +1112,30 @@ impl Engine {
     fn start_scope_teardown_continuation(
         &mut self,
         log: &mut Vec<Event>,
-        instance_key: Key,
-        scope_eik: Key,
+        scope: &(Key, Key, Vec<Key>, bool),
         subscription_key: Key,
         signal_key: Key,
     ) {
         if self.state.pending_fanouts.contains_key(&subscription_key) {
             return;
+        }
+        let (instance_key, scope_eik, members, includes_scope) = scope;
+        let (instance_key, scope_eik, includes_scope) =
+            (*instance_key, *scope_eik, *includes_scope);
+        // Parent before child (#3559 review): the chunks terminate the
+        // innermost members first, so each container's TERMINATING is
+        // journaled now, ahead of every descendant's, and recorded so no
+        // later site journals it again. Emitted before the record: once it
+        // is pending, `emit` drops these keys' TERMINATING.
+        let announced =
+            self.scope_teardown_announcements(instance_key, scope_eik, members, includes_scope);
+        for eik in &announced {
+            let element_id = self
+                .element_id_of_instance(instance_key, *eik)
+                .unwrap_or_default();
+            let [terminating, _] =
+                super::boundary::termination_events(instance_key, *eik, element_id);
+            self.emit(log, terminating);
         }
         self.emit(
             log,
@@ -1132,6 +1148,7 @@ impl Engine {
                     subscription_key,
                     signal_key,
                     operation_reference: self.operation_reference,
+                    announced,
                 },
             },
         );
@@ -1225,8 +1242,96 @@ impl Engine {
         out
     }
 
+    /// The containers a scope teardown halting `scope_eik` announces up
+    /// front (#3559 review), parent first: `scope_eik` itself when the
+    /// trigger terminates it (`includes_scope`: an interrupting boundary's
+    /// attached activity; an event sub-process's host scope stays live),
+    /// then every member with another member, or a live called instance,
+    /// inside it, shallowest first.
+    fn scope_teardown_announcements(
+        &self,
+        instance_key: Key,
+        scope_eik: Key,
+        members: &[Key],
+        includes_scope: bool,
+    ) -> Vec<Key> {
+        let member_set: BTreeSet<Key> = members.iter().copied().collect();
+        let parents: BTreeSet<Key> = members
+            .iter()
+            .map(|m| self.scope_of(instance_key, *m))
+            .filter(|p| member_set.contains(p))
+            .collect();
+        let calling: BTreeSet<Key> = self
+            .call_activity_children_of(&member_set)
+            .into_keys()
+            .collect();
+        // Depth inside the scope: the members between `m` and `scope_eik`,
+        // bounded by the member count so a malformed chain cannot loop.
+        let depth = |m: Key| {
+            let mut depth = 0usize;
+            let mut current = self.scope_of(instance_key, m);
+            while member_set.contains(&current) && depth <= members.len() {
+                depth = depth.saturating_add(1);
+                current = self.scope_of(instance_key, current);
+            }
+            depth
+        };
+        let mut containers: Vec<(usize, Key)> = members
+            .iter()
+            .copied()
+            .filter(|m| parents.contains(m) || calling.contains(m))
+            .map(|m| (depth(m), m))
+            .collect();
+        containers.sort_unstable();
+        let mut out = Vec::with_capacity(containers.len().saturating_add(1));
+        if includes_scope {
+            out.push(scope_eik);
+        }
+        out.extend(containers.into_iter().map(|(_, m)| m));
+        out
+    }
+
+    /// Whether the `ElementTerminating` of `element_instance_key` was
+    /// already journaled by a scope teardown (#3559 review): it is announced
+    /// by a pending one, or by one cleared earlier in this command.
+    pub(super) fn terminating_announced(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+    ) -> bool {
+        if self
+            .announced_terminating
+            .contains(&(instance_key, element_instance_key))
+        {
+            return true;
+        }
+        self.state.pending_fanouts.values().any(|c| {
+            matches!(
+                c,
+                state::FanoutContinuation::ScopeTeardown {
+                    instance_key: ik,
+                    announced,
+                    ..
+                } if *ik == instance_key && announced.contains(&element_instance_key)
+            )
+        })
+    }
+
     /// Clears a pending continuation at `key`, if one is recorded.
     fn clear_fanout(&mut self, log: &mut Vec<Event>, key: Key) {
+        if let Some(state::FanoutContinuation::ScopeTeardown {
+            instance_key,
+            announced,
+            ..
+        }) = self.state.pending_fanouts.get(&key)
+        {
+            // The trigger this clears for (or whatever ended the scope) may
+            // still terminate the announced containers in this command.
+            let instance_key = *instance_key;
+            for eik in announced.clone() {
+                self.announced_terminating.insert((instance_key, eik));
+            }
+        }
         if self.state.pending_fanouts.contains_key(&key) {
             self.emit(
                 log,

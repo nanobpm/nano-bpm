@@ -262,6 +262,7 @@ impl Engine {
         self.buffer_candidates.clear();
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
+        self.announced_terminating.clear();
     }
 
     /// Translates `command` into the initial `(log, queue)` the fixpoint loop
@@ -7525,6 +7526,22 @@ impl Engine {
     }
 
     pub(super) fn emit(&mut self, log: &mut Vec<Event>, event: Event) {
+        // A scope teardown chunked across commands journals the
+        // `ElementTerminating` of each container it halts up front, parent
+        // first (#3559 review). Every termination site (a chunk, the
+        // trigger, a cancel or terminate end reaching the halted scope)
+        // routes through here, so the duplicate is dropped at this one
+        // choke point rather than at each site.
+        if let Event::ElementTerminating {
+            instance_key,
+            element_instance_key,
+            ..
+        } = &event
+        {
+            if self.terminating_announced(*instance_key, *element_instance_key) {
+                return;
+            }
+        }
         // Terminal-deadline stamping (#1440) is centralized HERE — the engine's
         // single event choke point — so every emission site (completion, scope
         // teardown, instance discard, boundary cascade, …) stamps the job's
