@@ -1550,7 +1550,7 @@ pub struct SeekCursor {
     pub id: String,
 }
 
-const SEEK_CURSOR_VERSION: u8 = 1;
+const SEEK_CURSOR_VERSION: u8 = 2;
 
 fn push_bytes(out: &mut Vec<u8>, b: &[u8]) {
     out.extend_from_slice(&(b.len() as u32).to_be_bytes());
@@ -1562,7 +1562,11 @@ impl SeekCursor {
     /// zero padding to a multiple of three bytes so the base64 form needs no
     /// `=` padding (length a multiple of four, as the spec charset requires).
     pub fn encode(&self) -> String {
-        let mut out = vec![SEEK_CURSOR_VERSION, self.vals.len() as u8];
+        let mut out = vec![SEEK_CURSOR_VERSION];
+        // Lossless u32 count: the schema does not bound the number of sort
+        // criteria, so a u8 would truncate at 256 (#3673 review).
+        let count = u32::try_from(self.vals.len()).unwrap_or(u32::MAX);
+        out.extend_from_slice(&count.to_be_bytes());
         for v in &self.vals {
             match v {
                 SortVal::Null => out.push(0),
@@ -1597,14 +1601,21 @@ impl SeekCursor {
         if *take(&mut pos, 1)?.first()? != SEEK_CURSOR_VERSION {
             return None;
         }
-        let count = *take(&mut pos, 1)?.first()?;
+        let mut count_be = [0u8; 4];
+        count_be.copy_from_slice(take(&mut pos, 4)?);
+        let count = u32::from_be_bytes(count_be) as usize;
+        // Every value takes at least one tag byte: bound the allocation by
+        // the payload actually present before trusting the count.
+        if count > bytes.len().saturating_sub(pos) {
+            return None;
+        }
         let read_str = |pos: &mut usize| -> Option<String> {
             let mut len = [0u8; 4];
             len.copy_from_slice(take(pos, 4)?);
             let n = u32::from_be_bytes(len) as usize;
             String::from_utf8(take(pos, n)?.to_vec()).ok()
         };
-        let mut vals = Vec::with_capacity(count as usize);
+        let mut vals = Vec::with_capacity(count);
         for _ in 0..count {
             let v = match *take(&mut pos, 1)?.first()? {
                 0 => SortVal::Null,
@@ -2210,6 +2221,19 @@ mod tests {
             }
         }
         assert_eq!(SeekCursor::decode("short"), None);
+        // Count boundary: 255/256/300 values round-trip losslessly.
+        for n in [255usize, 256, 300] {
+            let c = SeekCursor {
+                vals: vec![SortVal::Num(3); n],
+                id: "x".into(),
+            };
+            assert_eq!(SeekCursor::decode(&c.encode()), Some(c), "n={n}");
+        }
+        // A count larger than the payload is rejected without allocating.
+        let mut forged = vec![SEEK_CURSOR_VERSION];
+        forged.extend_from_slice(&u32::MAX.to_be_bytes());
+        forged.push(0);
+        assert_eq!(SeekCursor::decode(&base64_encode(&forged)), None);
         assert_eq!(SeekCursor::decode(&encode_cursor(7)), None);
     }
 
