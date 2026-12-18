@@ -576,15 +576,24 @@ mod completion_date_tests {
             serde_json::from_value(serde_json::json!({"completionDate": {"$exists": true}}))
                 .unwrap();
         let vars = super::UserTaskVariableIndex::default();
-        for (key, state) in [
-            (1, models::UserTaskStateEnum::Completed),
-            (2, models::UserTaskStateEnum::Canceled),
+        let mut dates = Vec::new();
+        for (key, state, at) in [
+            (1, models::UserTaskStateEnum::Completed, 5_000),
+            (2, models::UserTaskStateEnum::Canceled, 6_000),
         ] {
             let row = store.user_task(key).unwrap();
+            assert_eq!(
+                row.completion_date_ms,
+                Some(at),
+                "task {key} carries its event instant"
+            );
             let r = super::user_task_result(&row, &roots);
             assert_eq!(r.state, state);
             match r.completion_date {
-                types::Nullable::Present(d) => assert!(d >= r.creation_date),
+                types::Nullable::Present(d) => {
+                    assert!(d >= r.creation_date);
+                    dates.push(d);
+                }
                 types::Nullable::Null => panic!("terminal task {key} has null completionDate"),
             }
             assert!(super::match_user_task_fields(&row, &exists, &vars));
@@ -593,6 +602,17 @@ mod completion_date_tests {
                 query::SortVal::Num(_)
             ));
         }
+        // #2960: the earlier completion sorts first (chronological order).
+        assert_eq!(dates.len(), 2);
+        assert!(
+            dates[0] < dates[1],
+            "completed (5000) precedes canceled (6000)"
+        );
+        let sort = |k| super::user_task_sort_val(&store.user_task(k).unwrap(), "completionDate");
+        assert!(matches!(
+            (sort(1), sort(2)),
+            (query::SortVal::Num(a), query::SortVal::Num(b)) if a < b
+        ));
         let open = store.user_task(3).unwrap();
         assert!(matches!(
             super::user_task_result(&open, &roots).completion_date,
