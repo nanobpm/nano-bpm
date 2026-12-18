@@ -2158,7 +2158,7 @@ impl TestEngine {
         let deployment_key = events
             .iter()
             .find_map(|e| match e {
-                Event::DeploymentCreated { deployment_key } => Some(*deployment_key),
+                Event::DeploymentCreated { deployment_key, .. } => Some(*deployment_key),
                 _ => None,
             })
             .ok_or_else(|| Problem::internal("createDeployment: no deployment was recorded"))?;
