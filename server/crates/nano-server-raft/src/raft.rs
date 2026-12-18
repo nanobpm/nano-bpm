@@ -256,6 +256,19 @@ pub struct ReplicatedCommand {
     /// unbounded in bytes, as the previous release did; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fanout_byte_bounds: bool,
+    /// Whether this entry names the reused definition on an all-duplicate
+    /// deployment's `DeploymentCreated` (#3080,
+    /// [`Engine::set_deployment_reused_definition`](nanobpmn_engine_core::Engine::set_deployment_reused_definition)),
+    /// where the previous release journals the record without it. Decided
+    /// once by the proposing leader — `true` only while every member
+    /// advertises
+    /// [`FEATURE_DEPLOYMENT_REUSED_DEFINITION`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION`] so an older binary
+    /// refuses it on log reload. Additive: absent decodes as `false` and
+    /// journals exactly as the previous release did; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub deployment_reused_definition: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -329,6 +342,8 @@ struct ReplicatedCommandWireOut<'a> {
     adhoc_script_tools: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     fanout_byte_bounds: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    deployment_reused_definition: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -368,6 +383,7 @@ impl Serialize for ReplicatedCommand {
             adhoc_tool_boundaries: self.adhoc_tool_boundaries,
             adhoc_script_tools: self.adhoc_script_tools,
             fanout_byte_bounds: self.fanout_byte_bounds,
+            deployment_reused_definition: self.deployment_reused_definition,
             cluster_version: cluster_version_for(
                 self.start_dispatch_ack,
                 self.stored_value_bounds,
@@ -381,6 +397,7 @@ impl Serialize for ReplicatedCommand {
                 self.adhoc_script_tools,
                 self.command.carries_receive_task(),
                 self.fanout_byte_bounds,
+                self.deployment_reused_definition,
             ),
             entry_version: self.entry_version,
         }
@@ -537,7 +554,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -593,6 +610,19 @@ const IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// decoder fail closed on log reload; the outbound capability gate protects
 /// replication.
 pub const CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS: u32 = 12;
+/// The cluster version of an entry marked for the #3080 reused-definition
+/// record (`deployment_reused_definition`). A binary supporting at most
+/// [`CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS`] ignores the unknown flag and would
+/// journal an identical redeployment's `DeploymentCreated` without the
+/// reused definition where upgraded replicas name it, so the entry digest
+/// chains would diverge. Stamping it past that release makes the old decoder
+/// fail closed on log reload; the outbound capability gate protects
+/// replication.
+pub const CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION: u32 = 13;
+/// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
+/// (#3080): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+const DEPLOYMENT_REUSED_DEFINITION_FIELD_BYTES: u64 = 57;
 /// Serialized size of `,"adhoc_script_tools":true,"cluster_version":12`
 /// (#2906): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -658,8 +688,11 @@ pub fn cluster_version_for(
     adhoc_script_tools: bool,
     receive_task: bool,
     fanout_byte_bounds: bool,
+    deployment_reused_definition: bool,
 ) -> u32 {
-    if adhoc_script_tools {
+    if deployment_reused_definition {
+        CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
+    } else if adhoc_script_tools {
         CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
     } else if identity_revision {
         CLUSTER_VERSION_IDENTITY_REVISION
@@ -799,7 +832,13 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let reused_definition = if self.deployment_reused_definition {
+            DEPLOYMENT_REUSED_DEFINITION_FIELD_BYTES
+        } else {
+            0
+        };
         self.command.approx_bytes()
+            + reused_definition
             + adhoc_script
             + identity_revision
             + byte_bounds
@@ -938,6 +977,13 @@ impl ReplicatedCommand {
         self.fanout_byte_bounds = true;
     }
 
+    /// Marks this command for the #3080 reused-definition record: called by
+    /// the propose batcher only once every member advertises
+    /// [`FEATURE_DEPLOYMENT_REUSED_DEFINITION`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION).
+    fn enable_deployment_reused_definition(&mut self) {
+        self.deployment_reused_definition = true;
+    }
+
     /// The engine fan-out emitted-bytes budget this entry is applied under
     /// (#2584): the single mapping from the wire mark, used by every apply
     /// path.
@@ -1012,6 +1058,8 @@ struct ReplicatedCommandWire {
     adhoc_script_tools: bool,
     #[serde(default)]
     fanout_byte_bounds: bool,
+    #[serde(default)]
+    deployment_reused_definition: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -1098,6 +1146,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.adhoc_script_tools,
             legacy_command.command.carries_receive_task(),
             wire.fanout_byte_bounds,
+            wire.deployment_reused_definition,
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -1134,6 +1183,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
             adhoc_script_tools: wire.adhoc_script_tools,
             fanout_byte_bounds: wire.fanout_byte_bounds,
+            deployment_reused_definition: wire.deployment_reused_definition,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -1161,6 +1211,7 @@ impl ReplicatedCommand {
             adhoc_tool_boundaries: false,
             adhoc_script_tools: false,
             fanout_byte_bounds: false,
+            deployment_reused_definition: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
@@ -3694,6 +3745,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 adhoc_tool_boundaries,
                                 adhoc_script_tools,
                                 fanout_byte_bounds,
+                                deployment_reused_definition,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -3738,6 +3790,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // the previous release's routing, and no
                                 // script-tool deployment).
                                 journal.set_adhoc_script_tools(adhoc_script_tools);
+                                // #3080: the reused-definition record the
+                                // leader marked, applied as written
+                                // (unmarked: the previous release's record).
+                                journal
+                                    .set_deployment_reused_definition(deployment_reused_definition);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -5660,6 +5717,22 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_adhoc_script_tools);
                 }
+                // Rolling-upgrade boundary of the #3080 reused-definition
+                // record (`CLUSTER_VERSION` 13): an identical redeployment
+                // names the definition it reused only once every member does
+                // too. Until then every replica journals the previous
+                // release's `DeploymentCreated`, so the digest chains agree.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_deployment_reused_definition);
+                }
                 // #2700: a caller is replicated only once every member of
                 // this group journals its `CallerAttributed` lead record. An
                 // older replica would ignore it and journal none, so its
@@ -5859,6 +5932,8 @@ impl Batcher {
                 adhoc_script_tools: false,
                 // Decided by the batcher at proposal time (#2584).
                 fanout_byte_bounds: false,
+                // Decided by the batcher at proposal time (#3080).
+                deployment_reused_definition: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -17418,7 +17493,11 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
+            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
+        );
+        assert_eq!(
+            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION,
+            CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS + 1
         );
         assert_eq!(
             CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS,
@@ -17446,7 +17525,8 @@ mod tests {
         );
         assert_eq!(
             cluster_version_for(
-                false, false, false, false, true, false, false, false, false, false, false, false
+                false, false, false, false, true, false, false, false, false, false, false, false,
+                false
             ),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
@@ -17737,6 +17817,73 @@ mod tests {
             assert!(back.adhoc_script_tools);
             let forged = marked.replace(
                 &format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS}"#),
+                "",
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+
+    /// #3080 previous-release decoder regression: a release supporting at most
+    /// `CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS` ignores the unknown
+    /// `deployment_reused_definition` flag (and would journal an identical
+    /// redeployment's `DeploymentCreated` without the reused definition), so
+    /// a marked entry must carry `CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION`
+    /// whatever other latch is set. An unmarked entry keeps its previous
+    /// stamp and shape, the mark's charge covers its bytes, and a stripped
+    /// stamp is refused.
+    #[test]
+    fn deployment_reused_definition_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..32 {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            if mask & 4 != 0 {
+                entry.enable_fanout_bounds();
+            }
+            if mask & 8 != 0 {
+                entry.enable_adhoc_tool_boundaries();
+            }
+            if mask & 16 != 0 {
+                entry.enable_adhoc_script_tools();
+            }
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                !unmarked.contains("deployment_reused_definition"),
+                "{unmarked}"
+            );
+            assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+            assert!(!back.deployment_reused_definition);
+            let unmarked_bytes = entry.approx_bytes();
+            entry.enable_deployment_reused_definition();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                marked.contains(r#""deployment_reused_definition":true"#),
+                "{marked}"
+            );
+            assert_eq!(
+                cluster_version(&marked),
+                CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION,
+                "{marked}"
+            );
+            assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            assert!(
+                entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                "{marked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.deployment_reused_definition);
+            let forged = marked.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION}"#),
                 "",
             );
             assert!(

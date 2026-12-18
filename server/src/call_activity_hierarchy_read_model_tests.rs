@@ -2904,3 +2904,38 @@ fn ms_to_datetime_clamps_out_of_range_stamps_to_the_epoch() {
     );
     assert_eq!(ms_to_datetime(u64::MAX), epoch());
 }
+
+/// The observer replication-lag gauge (#3591, ADR 0072) renders one series
+/// per (partition, observer) and nothing when this node leads no partition
+/// with an observer.
+#[test]
+fn render_observer_lag_emits_per_partition_per_observer_gauge() {
+    assert_eq!(render_observer_lag(&[]), "");
+    let body = render_observer_lag(&[
+        ObserverLagRow {
+            partition: 0,
+            observer: 3,
+            lag: 0,
+        },
+        ObserverLagRow {
+            partition: 2,
+            observer: 4,
+            lag: 17,
+        },
+    ]);
+    assert_eq!(
+        body.matches("# TYPE nanobpm_observer_replication_lag_entries gauge\n")
+            .count(),
+        1
+    );
+    assert!(
+        body.contains(
+            "nanobpm_observer_replication_lag_entries{partition=\"0\",observer=\"3\"} 0\n"
+        )
+    );
+    assert!(
+        body.contains(
+            "nanobpm_observer_replication_lag_entries{partition=\"2\",observer=\"4\"} 17\n"
+        )
+    );
+}

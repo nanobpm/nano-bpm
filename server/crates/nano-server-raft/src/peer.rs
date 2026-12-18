@@ -1567,6 +1567,23 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards an instance-less create command (a decision evaluation or a
+    /// conditional start evaluation, #3680) to a partition leader; the reply
+    /// carries the journaled events. `deadline` bounds the whole exchange: the
+    /// caller derives it from the command (a conditional start also waits for
+    /// its subscription routing on the leader).
+    pub async fn forward_instance_less_create(
+        &self,
+        command: nanobpmn_engine_core::Command,
+        deadline: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(deadline, |corr| ClientFrame::ForwardInstanceLessCreate {
+            corr,
+            command,
+        })
+        .await
+    }
+
     /// Forwards a `resumeProcessInstance` to the peer that owns the instance.
     pub async fn resume_instance(
         &self,

@@ -550,7 +550,29 @@ impl Engine {
         // shared deployment_key is minted here and stamped onto every
         // ProcessDeployed that follows in the same call (issue #47).
         let deployment_key = self.mint_key();
-        self.emit(log, Event::DeploymentCreated { deployment_key });
+        // An all-duplicate deployment returns the existing definitions and
+        // emits no `ProcessDeployed`: name the first reused one (#3080).
+        // Only under an entry marked `deployment-reused-definition-v1`: an
+        // unmarked one journals the previous release's record on every
+        // replica, so a mixed-version group never diverges.
+        let reused_process_definition_key = if !self.deployment_reused_definition
+            || force
+            || !processes.iter().all(|p| self.is_duplicate_process(p))
+        {
+            0
+        } else {
+            processes
+                .first()
+                .and_then(|p| self.state.processes.get(&p.id))
+                .map_or(0, |existing| existing.key)
+        };
+        self.emit(
+            log,
+            Event::DeploymentCreated {
+                deployment_key,
+                reused_process_definition_key,
+            },
+        );
 
         for (process, resolved_starts) in processes.into_iter().zip(preflight) {
             if !force && self.is_duplicate_process(&process) {

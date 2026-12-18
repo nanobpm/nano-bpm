@@ -225,6 +225,17 @@ pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
 /// that does not advertise it, and a marked entry carries `CLUSTER_VERSION`
 /// 11, which a previous release refuses on log reload.
 pub const FEATURE_ADHOC_SCRIPT_TOOLS: &str = "adhoc-script-tools-v1";
+/// Reused definition on an identical redeployment (#3080): when every
+/// process a deployment submits is a duplicate of its latest version, this
+/// binary names the first reused definition on the `DeploymentCreated` record
+/// (`reused_process_definition_key`). A previous release journals the record
+/// without it, so replicas would journal different events for the same
+/// command and their entry digest chains would diverge. The Raft leader marks
+/// an entry `deployment_reused_definition` only while every member advertises
+/// this, every replica applies the entry under its mark, a marked entry never
+/// ships to a peer that does not advertise it, and it carries
+/// `CLUSTER_VERSION` 13, which a previous release refuses on log reload.
+pub const FEATURE_DEPLOYMENT_REUSED_DEFINITION: &str = "deployment-reused-definition-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -248,6 +259,14 @@ pub const FEATURE_PROCESS_INSTANCE_HISTORY_DELETION: &str = "process-instance-hi
 /// advertises this (ADR 0066); otherwise it answers 503.
 pub const FEATURE_DECISION_INSTANCE_DELETION_FORWARD: &str =
     "decision-instance-deletion-forward-v1";
+
+/// Instance-less create forwarding (#3680): this binary decodes the
+/// intra-cluster `ForwardInstanceLessCreate` frame, so a gateway that leads
+/// no partition (an observer, ADR 0072, or a voter leading nothing) forwards
+/// a decision evaluation or conditional start evaluation to a partition
+/// leader only while that leader advertises this (ADR 0066); otherwise it
+/// answers a retryable 503.
+pub const FEATURE_INSTANCE_LESS_CREATE_FORWARD: &str = "instance-less-create-forward-v1";
 
 /// Fenced by-key decision-evaluation resolution (#3140 review): on a
 /// by-key `DeleteDecisionInstance` miss this binary proves its owned
@@ -523,7 +542,9 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ADHOC_SCRIPT_TOOLS,
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,
+    FEATURE_DEPLOYMENT_REUSED_DEFINITION,
     FEATURE_PAGED_COLLECTION,
+    FEATURE_INSTANCE_LESS_CREATE_FORWARD,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

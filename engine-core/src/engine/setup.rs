@@ -118,6 +118,7 @@ impl Engine {
             fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
+            deployment_reused_definition: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -420,6 +421,22 @@ impl Engine {
     /// (see [`Self::set_adhoc_script_tools`]).
     pub fn adhoc_script_tools(&self) -> bool {
         self.adhoc_script_tools
+    }
+
+    /// Sets whether the NEXT commands name the reused definition on an
+    /// all-duplicate deployment's `DeploymentCreated` (#3080,
+    /// `CLUSTER_VERSION` 13). The Raft apply loop sets it from each
+    /// replicated entry's mark, so an entry written before every member
+    /// supports it journals exactly as the previous release did on every
+    /// replica. Defaults to `true` (the current semantics).
+    pub fn set_deployment_reused_definition(&mut self, enabled: bool) {
+        self.deployment_reused_definition = enabled;
+    }
+
+    /// Whether commands currently name the reused definition (see
+    /// [`Self::set_deployment_reused_definition`]).
+    pub fn deployment_reused_definition(&self) -> bool {
+        self.deployment_reused_definition
     }
 
     /// Whether this partition's retained log/snapshot depends on
@@ -916,6 +933,7 @@ impl Engine {
             fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
+            deployment_reused_definition: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,

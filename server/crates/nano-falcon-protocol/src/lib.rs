@@ -1443,6 +1443,23 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_fan_out: bool,
     },
+    /// **Intra-cluster only.** A gateway that leads no Raft partition (a
+    /// non-voting observer, ADR 0072, or a voter that currently leads
+    /// nothing) forwards an instance-less create command — a standalone
+    /// decision evaluation (`Command::EvaluateDecision`) or a conditional
+    /// start evaluation (`Command::EvaluateConditionalStartEvents`) — to a
+    /// partition leader (#3680), which proposes it on a partition it leads,
+    /// routes its follow-ups and answers. Answered by a `CommandResult`: 200
+    /// with the JSON array of the journaled `Event`s, or 400/404/503/5xx
+    /// with the detail string. Any other command is refused with 400. Only
+    /// sent to a leader advertising `FEATURE_INSTANCE_LESS_CREATE_FORWARD`,
+    /// so an older peer never receives a variant it cannot decode (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    ForwardInstanceLessCreate {
+        corr: u64,
+        #[schemars(with = "serde_json::Value")]
+        command: nanobpmn_engine_core::Command,
+    },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a process-definition suspend (`suspended = true`)
     /// or resume (#2177, #2179) to its owner, which applies it like a
@@ -2182,6 +2199,7 @@ impl ClientFrame {
             Self::SuspendInstance { corr, .. } => *corr,
             Self::DeleteInstanceHistory { corr, .. } => *corr,
             Self::DeleteDecisionInstance { corr, .. } => *corr,
+            Self::ForwardInstanceLessCreate { corr, .. } => *corr,
             Self::SetProcessDefinitionSuspension { corr, .. } => *corr,
             Self::ListDefinitionInstances { corr, .. } => *corr,
             Self::ListDecisionRequirementsEvaluations { corr, .. } => *corr,

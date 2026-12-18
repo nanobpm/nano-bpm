@@ -306,8 +306,14 @@ impl AuditFacts {
             } => {
                 f.decision_evaluation_key = nz(*decision_evaluation_key);
             }
-            Event::DeploymentCreated { deployment_key } => {
+            Event::DeploymentCreated {
+                deployment_key,
+                reused_process_definition_key,
+            } => {
                 f.deployment_key = nz(*deployment_key);
+                // An identical redeployment returns the existing definition
+                // and journals no `ProcessDeployed` (#3080).
+                f.process_definition_key = nz(*reused_process_definition_key);
             }
             Event::ProcessDeployed {
                 deployment_key,
