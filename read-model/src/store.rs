@@ -29237,6 +29237,8 @@ mod read_surface_tests {
     /// are exactly their batch's observation time (clock pinned), and terminal tasks
     /// projected in later batches carry strictly later dates, so ordering by
     /// `completionDate` follows the order the tasks finished in.
+    // The clock override exists only on native targets (wasm reads `Date.now()`).
+    #[cfg(not(target_arch = "wasm32"))]
     #[test]
     fn user_task_fallback_completion_dates_follow_projection_order() {
         // Fixed observation times: the fallback is exactly the batch clock.
