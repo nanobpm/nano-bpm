@@ -451,6 +451,65 @@ test('a pending scenario whose request times out on Nano is still a failure', as
   }
 });
 
+test('a body that stalls after its headers times out: the deadline covers reading the body', async () => {
+  // https://github.com/nanobpm/nano-bpm/issues/2993: headers arrive, the body
+  // never finishes. The per-request deadline must abort body consumption too,
+  // not only the wait for headers.
+  const stalled = createServer((req) => {
+    if (req.url.startsWith('/v2/stall')) {
+      // Headers plus a partial body, then nothing: the response never completes.
+      return req.socket.write('HTTP/1.1 200 OK\r\ncontent-length: 100\r\ncontent-type: application/json\r\n\r\n{"partial":');
+    }
+    req.socket.end('HTTP/1.1 200 OK\r\ncontent-length: 2\r\n\r\n{}');
+  });
+  await new Promise((r) => stalled.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${stalled.address().port}`;
+  try {
+    const scenarios = [
+      { name: 'hangs', covers: COVERAGE[0], steps: [{ method: 'GET', path: '/v2/stall', as: 'anonymous' }] },
+      { name: 'after', covers: COVERAGE[1], steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] },
+      ...COVERAGE.slice(2).map((c) => ({ name: c, covers: c, steps: [{ method: 'GET', path: '/v2/ok', as: 'anonymous' }] })),
+    ];
+    const lines = [];
+    const started = Date.now();
+    // Independent watchdog: if the deadline stops covering the body, main()
+    // would never settle. Fail fast and drop the stalled sockets instead of
+    // hanging the suite.
+    let watchdog;
+    const stuck = new Promise((_, reject) => {
+      watchdog = setTimeout(() => {
+        stalled.closeAllConnections();
+        reject(new Error('main() did not settle within 5000 ms: the deadline does not cover the body'));
+      }, 5000);
+    });
+    let res;
+    try {
+      res = await Promise.race([
+        main({
+          argv: ['--backend', 'camunda', '--request-timeout-ms', '200', '--scenario', 'hangs', '--scenario', 'after'],
+          env: { CAMUNDA_REST_ADDRESS: url },
+          scenarios,
+          log: (l) => lines.push(l),
+          runId: 't',
+        }),
+        stuck,
+      ]);
+    } finally {
+      clearTimeout(watchdog);
+    }
+    assert.ok(Date.now() - started < 5000, 'the body stall is bounded by the request deadline');
+    assert.equal(res.exitCode, 1);
+    const [hangs, after] = res.report.scenarios;
+    assert.equal(hangs.verdict, 'request-timeout');
+    assert.match(hangs.requestErrors[0].problem, /timed out after 200 ms/);
+    assert.equal(after.verdict, 'single-backend', 'the next scenario still ran');
+    assert.ok(lines.some((l) => l.startsWith('FAIL hangs: request-timeout')));
+  } finally {
+    stalled.closeAllConnections();
+    await new Promise((r) => stalled.close(r));
+  }
+});
+
 test('--request-timeout-ms rejects a non-positive value', async () => {
   await assert.rejects(main({ argv: ['--request-timeout-ms', '0'], env: {}, log: () => {} }), /bad --request-timeout-ms/);
 });
