@@ -18783,6 +18783,32 @@ fn rf3_should_campaign(
     state == openraft::ServerState::Follower && last_log >= max_peer_last_log
 }
 
+/// Whether an earlier election trigger is still unacknowledged (#3055).
+///
+/// `trigger().elect()` only enqueues a command; the core runs each queued
+/// election unconditionally, so a second trigger enqueued before the first
+/// is processed restarts the candidacy the first one started and discards
+/// its votes. A trigger issued at `term` is acknowledged once the target's
+/// metrics report a higher term (the election ran). `stale` bounds the wait
+/// so a trigger the core dropped cannot wedge the transfer.
+fn rf3_trigger_outstanding(pending_term: Option<u64>, current_term: u64, stale: bool) -> bool {
+    match pending_term {
+        Some(t) => current_term <= t && !stale,
+        None => false,
+    }
+}
+
+#[test]
+fn rf3_trigger_outstanding_until_the_core_acknowledges_it() {
+    assert!(!rf3_trigger_outstanding(None, 3, false));
+    // Delayed core: metrics still show the trigger-time term.
+    assert!(rf3_trigger_outstanding(Some(3), 3, false));
+    // The election ran: the term moved past the trigger-time term.
+    assert!(!rf3_trigger_outstanding(Some(3), 4, false));
+    // A dropped trigger never wedges the transfer.
+    assert!(!rf3_trigger_outstanding(Some(3), 3, true));
+}
+
 #[test]
 fn rf3_should_campaign_only_as_an_up_to_date_follower() {
     use openraft::ServerState as S;
@@ -18822,6 +18848,8 @@ async fn rf3_transfer_leadership_polling(
         }
     };
     set_peer_elections(false);
+    // The term and time of the last unacknowledged election trigger.
+    let mut pending: Option<(u64, std::time::Instant)> = None;
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
     while std::time::Instant::now() < deadline {
         let views: Vec<_> = nodes.iter().map(|n| metrics_of(n)).collect();
@@ -18838,9 +18866,15 @@ async fn rf3_transfer_leadership_polling(
             .max();
         if let Some(Some(target)) = views.get(to)
             && target.current_leader != Some(to as u64)
+            && !rf3_trigger_outstanding(
+                pending.map(|(t, _)| t),
+                target.current_term,
+                pending.is_some_and(|(_, at)| at.elapsed() > std::time::Duration::from_secs(2)),
+            )
             && rf3_should_campaign(target.state, target.last_log_index, max_peer_last_log)
             && let Some(part) = nodes[to].raft_registry().get(p)
         {
+            pending = Some((target.current_term, std::time::Instant::now()));
             part.raft.trigger().elect().await.ok();
         }
         tokio::time::sleep(poll).await;
