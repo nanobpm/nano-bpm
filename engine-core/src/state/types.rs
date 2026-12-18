@@ -2581,6 +2581,16 @@ pub enum FanoutContinuation {
         /// As [`FanoutContinuation::SignalBroadcast::operation_reference`].
         #[cfg_attr(feature = "serde", serde(default))]
         operation_reference: Option<i64>,
+        /// A forced teardown (#3589): a call-activity descendant torn down
+        /// with its parent's interrupted scope (#3049) is discarded outright
+        /// — no `canceling` listeners start, as when the teardown fits one
+        /// command. `false` for a `CancelInstance` command's chunked cancel
+        /// (and every record written before the field existed).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        forced: bool,
     },
 }
 

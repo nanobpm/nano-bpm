@@ -352,6 +352,7 @@ fn mark_cancel_pending(engine: &mut Engine, inst: Key) {
         crate::state::FanoutContinuation::CancelInstance {
             instance_key: inst,
             operation_reference: None,
+            forced: false,
         },
     );
 }
