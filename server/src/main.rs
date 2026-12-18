@@ -26,6 +26,7 @@ mod route_metrics;
 mod consumers;
 #[cfg(test)]
 mod decision_instance_filter_date_tests;
+mod definition_catalogue;
 mod deploy_leader_probe;
 mod documents;
 mod engine_forbidden;
@@ -684,6 +685,59 @@ impl ServerImpl {
         self.engine
             .local_for_partition(0)
             .unwrap_or_else(|| &self.engine.all()[0])
+    }
+
+    /// The cluster-wide process-definition metadata for statistics responses
+    /// (#3434): the replicated deployment state of every local engine
+    /// partition (each holds the fanned-out copy of every deployment), unioned
+    /// with this node's read-model rows. Never depends on whether this
+    /// gateway's read model has projected a deployment.
+    ///
+    /// Reads each partition with `try_with`, never `with`: a dead partition
+    /// actor fails the statistics request with a structured error rather
+    /// than panicking it (#3586 review).
+    async fn definition_catalogue(
+        &self,
+    ) -> Result<definition_catalogue::DefinitionCatalogue, String> {
+        use definition_catalogue::DefinitionMeta;
+        let mut primary: Vec<DefinitionMeta> = Vec::new();
+        for handle in self.engine.all() {
+            let metas = handle
+                .try_with(|j| {
+                    let state = j.engine().state();
+                    state
+                        .process_versions
+                        .values()
+                        .chain(state.processes.values())
+                        .map(|d| DefinitionMeta {
+                            key: d.key,
+                            process_id: d.definition.id.clone(),
+                            version: d.version,
+                            name: d.definition.name.clone(),
+                        })
+                        .collect::<Vec<_>>()
+                })
+                .await
+                .ok_or_else(|| {
+                    "a local partition engine is unavailable; cannot read deployment metadata, \
+                     retry later"
+                        .to_string()
+                })?;
+            primary.extend(metas);
+        }
+        let fallback = self
+            .store
+            .process_definitions()
+            .into_iter()
+            .map(|d| DefinitionMeta {
+                key: d.key,
+                process_id: d.process_id,
+                version: d.version,
+                name: d.name,
+            });
+        Ok(definition_catalogue::DefinitionCatalogue::new(
+            primary, fallback,
+        ))
     }
 
     /// A clone of the replicated cluster-variable state (the REST read source).
@@ -35502,7 +35556,16 @@ impl ServerImpl {
                 );
             }
         };
-        let definitions = self.store.process_definitions();
+        let catalogue = match self.definition_catalogue().await {
+            Ok(catalogue) => catalogue,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let mut groups: std::collections::BTreeMap<String, (i64, i64)> =
             std::collections::BTreeMap::new();
         for inst in instances {
@@ -35518,18 +35581,13 @@ impl ServerImpl {
         let mut items: Vec<models::ProcessDefinitionInstanceStatisticsResult> = groups
             .into_iter()
             .map(|(id, (without, with))| {
-                let versions: Vec<&readstore::ProcessDefinitionRow> =
-                    definitions.iter().filter(|d| d.process_id == id).collect();
-                let latest_name = versions
-                    .iter()
-                    .max_by_key(|d| d.version)
-                    .and_then(|d| d.name.clone());
+                let (latest_name, multiple) = catalogue.latest_name_and_multiple(&id);
                 models::ProcessDefinitionInstanceStatisticsResult {
                     process_definition_id: id,
                     tenant_id: nanobpmn_engine_core::DEFAULT_TENANT.to_string(),
                     latest_process_definition_name: latest_name
                         .map_or(types::Nullable::Null, types::Nullable::Present),
-                    has_multiple_versions: versions.len() > 1,
+                    has_multiple_versions: multiple,
                     active_instances_without_incident_count: without,
                     active_instances_with_incident_count: with,
                 }
@@ -35604,6 +35662,16 @@ impl ServerImpl {
                 );
             }
         };
+        let catalogue = match self.definition_catalogue().await {
+            Ok(catalogue) => catalogue,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         for inst in instances {
             if &inst.process_definition_id != id {
                 continue;
@@ -35620,11 +35688,7 @@ impl ServerImpl {
         let mut items: Vec<models::ProcessDefinitionInstanceVersionStatisticsResult> = groups
             .into_iter()
             .map(|(key, (version, with, without))| {
-                let name = key
-                    .parse::<u64>()
-                    .ok()
-                    .and_then(|k| self.store.process_definition_by_key(k))
-                    .and_then(|d| d.name);
+                let name = key.parse::<u64>().ok().and_then(|k| catalogue.name_of(k));
                 models::ProcessDefinitionInstanceVersionStatisticsResult {
                     process_definition_id: id.clone(),
                     process_definition_key: models::ProcessDefinitionKey(key),
@@ -35758,6 +35822,16 @@ impl ServerImpl {
             String,
             (String, i32, std::collections::BTreeSet<u64>),
         > = std::collections::BTreeMap::new();
+        let catalogue = match self.definition_catalogue().await {
+            Ok(catalogue) => catalogue,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let errors = match self.active_incident_errors().await {
             Ok(facts) => facts,
             Err((_, detail)) => {
@@ -35795,8 +35869,7 @@ impl ServerImpl {
                 let name = key
                     .parse::<u64>()
                     .ok()
-                    .and_then(|k| self.store.process_definition_by_key(k))
-                    .and_then(|d| d.name)
+                    .and_then(|k| catalogue.name_of(k))
                     .unwrap_or_else(|| id.clone());
                 models::IncidentProcessInstanceStatisticsByDefinitionResult {
                     process_definition_id: id,
