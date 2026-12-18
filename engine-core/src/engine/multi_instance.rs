@@ -1996,16 +1996,22 @@ impl Engine {
                 #[cfg(test)]
                 self.user_task_scan_count
                     .set(self.user_task_scan_count.get() + 1);
-                self.count_entries_examined(self.state.user_tasks.len());
-                self.state
+                // Count the entries the `find` actually consumes (it stops at
+                // the first match), not the whole map (#3010 review).
+                let mut examined = 0usize;
+                let found = self
+                    .state
                     .user_tasks
                     .values()
+                    .inspect(|_| examined = examined.saturating_add(1))
                     .find(|t| {
                         t.instance_key == instance_key
                             && t.element_instance_key == child_eik
                             && t.state == state::UserTaskState::Created
                     })
-                    .map(|t| t.key)
+                    .map(|t| t.key);
+                self.count_entries_examined(examined);
+                found
             }
         };
         if let Some(user_task_key) = parked {
