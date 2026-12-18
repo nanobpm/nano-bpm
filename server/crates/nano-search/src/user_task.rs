@@ -649,12 +649,14 @@ mod completion_date_tests {
                 },
             ])
             .unwrap();
-        let roots = readstore::RootResolver::new(|k| store.process_instance(k));
-        let expected: Vec<_> = [3, 2, 1]
+        // Built from the fixture's millisecond constants, not the result
+        // mapper, so a unit-conversion bug that preserves order still fails.
+        let expected: Vec<_> = [5_000_i64, 7_000, 9_000]
             .into_iter()
-            .map(|k| {
-                let row = store.user_task(k).unwrap();
-                super::user_task_result(&row, &roots).completion_date
+            .map(|ms| {
+                types::Nullable::Present(
+                    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(ms).unwrap(),
+                )
             })
             .collect();
         for (k, at) in [(3, 5_000), (2, 7_000), (1, 9_000)] {
