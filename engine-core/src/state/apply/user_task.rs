@@ -13,6 +13,7 @@ pub(super) fn apply_user_task(state: &mut State, event: &Event) {
             if let Some(task) = state.user_tasks.get_mut(user_task_key) {
                 task.pending = Some(pending.clone());
             }
+            state.resync_live_user_task(*user_task_key);
         }
 
         Event::UserTaskCorrectionsApplied {
@@ -31,6 +32,7 @@ pub(super) fn apply_user_task(state: &mut State, event: &Event) {
             if let Some(task) = state.user_tasks.get_mut(user_task_key) {
                 task.pending = None;
             }
+            state.resync_live_user_task(*user_task_key);
         }
 
         Event::UserTaskCreated {
@@ -48,27 +50,24 @@ pub(super) fn apply_user_task(state: &mut State, event: &Event) {
             form_key,
             external_form_reference,
         } => {
-            state.user_tasks.insert(
-                *user_task_key,
-                UserTask {
-                    key: *user_task_key,
-                    instance_key: *instance_key,
-                    element_instance_key: *element_instance_key,
-                    element_id: element_id.clone(),
-                    state: UserTaskState::Created,
-                    assignee: assignee.clone(),
-                    candidate_groups: candidate_groups.clone(),
-                    candidate_users: candidate_users.clone(),
-                    due_date: due_date.clone(),
-                    follow_up_date: follow_up_date.clone(),
-                    priority: *priority,
-                    form_key: *form_key,
-                    external_form_reference: external_form_reference.clone(),
-                    created_at: *created_at,
-                    pending: None,
-                    terminal_at: None,
-                },
-            );
+            state.put_user_task(UserTask {
+                key: *user_task_key,
+                instance_key: *instance_key,
+                element_instance_key: *element_instance_key,
+                element_id: element_id.clone(),
+                state: UserTaskState::Created,
+                assignee: assignee.clone(),
+                candidate_groups: candidate_groups.clone(),
+                candidate_users: candidate_users.clone(),
+                due_date: due_date.clone(),
+                follow_up_date: follow_up_date.clone(),
+                priority: *priority,
+                form_key: *form_key,
+                external_form_reference: external_form_reference.clone(),
+                created_at: *created_at,
+                pending: None,
+                terminal_at: None,
+            });
         }
 
         Event::UserTaskAssigned {
@@ -118,6 +117,7 @@ pub(super) fn apply_user_task(state: &mut State, event: &Event) {
                 task.state = UserTaskState::Completed;
                 stamp_terminal_at(task, *completed_at);
             }
+            state.resync_live_user_task(*user_task_key);
         }
 
         Event::UserTaskCanceled {
@@ -135,6 +135,7 @@ pub(super) fn apply_user_task(state: &mut State, event: &Event) {
                 // (pending is already None), so the journal stays byte-identical.
                 task.pending = None;
             }
+            state.resync_live_user_task(*user_task_key);
         }
         _ => unreachable!(),
     }
