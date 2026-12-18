@@ -44,6 +44,36 @@ pub(crate) fn phase_change(events: &[Event]) -> Option<ExportingPhase> {
     })
 }
 
+/// Encoded (JSON) size of `events`, measured without allocating.
+///
+/// Held bytes are measured from the payload itself, never from
+/// [`ExportBatch::bytes`]: that is a queue-accounting charge, which some
+/// producers (`Journal::persist`, the non-shared Raft path) leave at zero, and
+/// boot-tail events carry no charge at all.
+pub(crate) fn events_bytes(events: &[Event]) -> u64 {
+    struct Count(u64);
+    impl std::io::Write for Count {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len() as u64);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut total = 0u64;
+    for event in events {
+        let mut c = Count(0);
+        // An event that fails to encode still costs something; count it as 1.
+        let n = match serde_json::to_writer(&mut c, event) {
+            Ok(()) => c.0,
+            Err(_) => 1,
+        };
+        total = total.saturating_add(n);
+    }
+    total
+}
+
 /// Held bytes at which the gate first warns; it warns again at each doubling.
 pub(crate) const HELD_LOG_FLOOR: u64 = 16 * 1024 * 1024;
 
@@ -62,7 +92,8 @@ pub(crate) struct ExportingGate {
     held_boot: Vec<Event>,
     /// Live batches held by a hard pause, in channel order.
     held: VecDeque<ExportBatch>,
-    /// Encoded bytes of `held` (published to the held-bytes gauge).
+    /// Encoded bytes of `held_boot` and `held` (published to the held-bytes
+    /// gauge), measured by [`events_bytes`].
     held_bytes: u64,
     /// The held-bytes level at which the next warning is logged.
     next_held_log: u64,
@@ -124,7 +155,9 @@ impl ExportingGate {
                 _ => None,
             };
             if self.paused {
+                let bytes = events_bytes(std::slice::from_ref(&event));
                 self.held_boot.push(event);
+                self.account_held(bytes);
             } else {
                 now.push(event);
             }
@@ -133,6 +166,7 @@ impl ExportingGate {
                 let paused = phase == ExportingPhase::Paused;
                 if self.paused && !paused {
                     now.append(&mut self.held_boot);
+                    self.release_held_bytes();
                 }
                 self.paused = paused;
             }
@@ -165,11 +199,14 @@ impl ExportingGate {
     }
 
     fn hold(&mut self, batch: ExportBatch) {
-        let batch_bytes = batch.bytes;
-        let bytes = u64::from(batch_bytes);
+        let bytes = events_bytes(&batch.events);
         self.held.push_back(batch);
+        self.account_held(bytes);
+    }
+
+    fn account_held(&mut self, bytes: u64) {
         self.held_bytes = self.held_bytes.saturating_add(bytes);
-        crate::metrics::add_exporting_paused_held_bytes(i64::from(batch_bytes));
+        crate::metrics::add_exporting_paused_held_bytes(i64::try_from(bytes).unwrap_or(i64::MAX));
         if self.held_bytes >= self.next_held_log {
             tracing::warn!(
                 held_bytes = self.held_bytes,
@@ -339,16 +376,59 @@ mod tests {
         gate.intake(ExportBatch::events(Arc::new(vec![marker(1)]), 100), &sink);
         assert_eq!(gate.held_bytes(), 0);
         gate.intake(phase(ExportingPhase::Paused), &sink);
-        gate.intake(ExportBatch::events(Arc::new(vec![marker(2)]), 40), &sink);
+        // The queue charge is ignored: a zero charge (Journal::persist, the
+        // non-shared Raft path) still counts the payload, and a huge charge
+        // does not inflate it.
+        gate.intake(ExportBatch::events(Arc::new(vec![marker(2)]), 0), &sink);
         gate.intake(
             ExportBatch::events(Arc::new(vec![marker(3)]), u32::MAX),
             &sink,
         );
-        assert_eq!(gate.held_bytes(), 40 + u64::from(u32::MAX));
+        let expected = events_bytes(&[marker(2)]) + events_bytes(&[marker(3)]);
+        assert!(expected > 0);
+        assert_eq!(gate.held_bytes(), expected);
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        assert_eq!(gate.held_bytes(), 0);
+        assert_eq!(gate.next_held_log, HELD_LOG_FLOOR);
+    }
+
+    #[test]
+    fn held_boot_tail_counts_toward_held_bytes_and_warning_threshold() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        let mut tail = vec![Event::ExportingPhaseSet {
+            phase: ExportingPhase::Paused,
+        }];
+        let per = events_bytes(&[marker(0)]);
+        let n = HELD_LOG_FLOOR / per + 1;
+        tail.extend((0..n).map(marker));
+        let now = gate.boot(tail, &sink);
+        assert_eq!(now.len(), 1);
+        assert!(gate.held_bytes() >= HELD_LOG_FLOOR);
         assert!(gate.next_held_log > gate.held_bytes());
         gate.intake(phase(ExportingPhase::Exporting), &sink);
         assert_eq!(gate.held_bytes(), 0);
         assert_eq!(gate.next_held_log, HELD_LOG_FLOOR);
+    }
+
+    #[test]
+    fn boot_resume_releases_boot_held_bytes() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        let now = gate.boot(
+            vec![
+                Event::ExportingPhaseSet {
+                    phase: ExportingPhase::Paused,
+                },
+                marker(1),
+                Event::ExportingPhaseSet {
+                    phase: ExportingPhase::Exporting,
+                },
+            ],
+            &sink,
+        );
+        assert_eq!(now.len(), 3);
+        assert_eq!(gate.held_bytes(), 0);
     }
 
     #[test]
