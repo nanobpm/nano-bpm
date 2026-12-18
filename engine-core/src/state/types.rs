@@ -3802,7 +3802,9 @@ pub struct State {
     /// conditional subscription record (#3349): `(element_instance_key,
     /// record key)` pairs, so the per-completion boundary and event
     /// sub-process disarm reads `O(log n + records on that element)` instead
-    /// of scanning every resource ever created. Maintained by the
+    /// of scanning every resource ever created. It also keys every timer,
+    /// subscription and user task by its owning instance (#3010), so instance
+    /// teardown reads only that instance's records. Maintained by the
     /// `State::put_*` writers and [`State::forget_element_resources`];
     /// in-memory only: rebuilt by [`State::rebuild_element_resource_index`].
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -5239,6 +5241,7 @@ impl State {
         self.user_tasks.retain(|_, t| {
             let keep = !victims.contains(&t.instance_key);
             if !keep {
+                ix.user_tasks.remove(&(t.instance_key, t.key));
                 ix.live.user_tasks.remove(&(t.instance_key, t.key));
                 ix.live.canceling_user_tasks.remove(&(
                     t.instance_key,

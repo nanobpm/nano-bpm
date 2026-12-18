@@ -80,7 +80,7 @@ impl Engine {
     /// ever held multiple matches (a bug or partial-replay artifact),
     /// boundary-interrupt cancellation always targets the same child.
     pub(super) fn call_activity_child_of(&self, call_eik: Key) -> Option<Key> {
-        self.count_resource_scan();
+        self.count_resource_scan(self.state.instances.len());
         self.live_call_activity_children()
             .filter(|(parent, _)| *parent == call_eik)
             .map(|(_, child)| child)

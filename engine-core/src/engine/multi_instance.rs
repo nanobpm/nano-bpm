@@ -1996,6 +1996,7 @@ impl Engine {
                 #[cfg(test)]
                 self.user_task_scan_count
                     .set(self.user_task_scan_count.get() + 1);
+                self.count_entries_examined(self.state.user_tasks.len());
                 self.state
                     .user_tasks
                     .values()

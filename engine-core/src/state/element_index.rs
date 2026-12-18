@@ -12,6 +12,14 @@
 //! maintainers, and [`State::derive_element_resource_index`] is the single
 //! derivation shared by the snapshot-restore rebuild and the test-build drift
 //! assertion.
+//!
+//! The same index also keys every timer, message / signal / conditional
+//! subscription and user-task record by its owning process instance
+//! (#3010), so instance teardown reads only the instance's own resources
+//! instead of scanning every resource map. Jobs use the pre-existing
+//! [`State::jobs_by_instance`] reverse index. Both views of one record are
+//! written by the same [`ResourceIndex`] operation, so they cannot drift
+//! apart.
 
 use std::collections::BTreeSet;
 
@@ -21,6 +29,37 @@ use super::types::{
     UserTaskState,
 };
 
+/// One resource map's index: `(element_instance_key, instance_key, record
+/// key)` triples plus the `(instance_key, record key)` projection of the same
+/// triples. Both sets are only written through [`Self::insert`] /
+/// [`Self::remove`], so they always hold the same records.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ResourceIndex {
+    pub by_element: BTreeSet<(Key, Key, Key)>,
+    pub by_instance: BTreeSet<(Key, Key)>,
+}
+
+impl ResourceIndex {
+    /// Indexes one `(element_instance_key, instance_key, record key)` triple.
+    pub fn insert(&mut self, (eik, ik, key): (Key, Key, Key)) {
+        self.by_element.insert((eik, ik, key));
+        self.by_instance.insert((ik, key));
+    }
+    /// Drops one triple; returns whether it was indexed.
+    pub fn remove(&mut self, &(eik, ik, key): &(Key, Key, Key)) -> bool {
+        self.by_instance.remove(&(ik, key));
+        self.by_element.remove(&(eik, ik, key))
+    }
+    /// Number of indexed records.
+    pub fn len(&self) -> usize {
+        self.by_element.len()
+    }
+    /// Whether no record is indexed.
+    pub fn is_empty(&self) -> bool {
+        self.by_element.is_empty()
+    }
+}
+
 /// `(element_instance_key, instance_key, record key)` triples per resource
 /// map. The process-instance key sits second so a lookup on a scope key that
 /// is shared across instances (every process root uses scope key `0`) can be
@@ -28,10 +67,12 @@ use super::types::{
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElementResourceIndex {
     pub jobs: BTreeSet<(Key, Key, Key)>,
-    pub timers: BTreeSet<(Key, Key, Key)>,
-    pub message_subscriptions: BTreeSet<(Key, Key, Key)>,
-    pub signal_subscriptions: BTreeSet<(Key, Key, Key)>,
-    pub conditional_subscriptions: BTreeSet<(Key, Key, Key)>,
+    pub timers: ResourceIndex,
+    pub message_subscriptions: ResourceIndex,
+    pub signal_subscriptions: ResourceIndex,
+    pub conditional_subscriptions: ResourceIndex,
+    /// `(instance_key, user-task key)` for every user-task record (#3010).
+    pub user_tasks: BTreeSet<(Key, Key)>,
     /// The per-instance live index (#2821), derived alongside so the
     /// rebuild and the drift assertion cover it too.
     pub live: LiveResourceIndex,
@@ -167,6 +208,44 @@ pub fn live_of<'a, V>(
         })
 }
 
+/// The records of `map` owned by process instance `ik`, ascending by key.
+pub fn records_of<'a, V>(
+    map: &'a crate::shared_map::SharedMap<Key, V>,
+    index: &'a BTreeSet<(Key, Key)>,
+    ik: Key,
+) -> impl Iterator<Item = &'a V> + 'a {
+    index
+        .range((ik, Key::MIN)..=(ik, Key::MAX))
+        .filter_map(move |&(_, key)| map.get(&key))
+}
+
+/// An element index over `(element_instance_key, instance_key, record key)`
+/// triples, so [`put`] serves both the plain triple set and [`ResourceIndex`].
+pub trait TripleIndex {
+    /// Indexes one triple.
+    fn insert_triple(&mut self, t: (Key, Key, Key));
+    /// Drops one triple.
+    fn remove_triple(&mut self, t: &(Key, Key, Key));
+}
+
+impl TripleIndex for BTreeSet<(Key, Key, Key)> {
+    fn insert_triple(&mut self, t: (Key, Key, Key)) {
+        self.insert(t);
+    }
+    fn remove_triple(&mut self, t: &(Key, Key, Key)) {
+        self.remove(t);
+    }
+}
+
+impl TripleIndex for ResourceIndex {
+    fn insert_triple(&mut self, t: (Key, Key, Key)) {
+        self.insert(t);
+    }
+    fn remove_triple(&mut self, t: &(Key, Key, Key)) {
+        self.remove(t);
+    }
+}
+
 fn resync_live<V: LiveOwned + Clone>(
     map: &crate::shared_map::SharedMap<Key, V>,
     index: &mut BTreeSet<(Key, Key)>,
@@ -270,24 +349,28 @@ pub fn records_on_in<'a, V>(
 
 fn put<V: ElementOwned + LiveOwned + Clone>(
     map: &mut crate::shared_map::SharedMap<Key, V>,
-    index: &mut BTreeSet<(Key, Key, Key)>,
+    index: &mut impl TripleIndex,
     live: &mut BTreeSet<(Key, Key)>,
     v: V,
 ) {
     let new = pair(&v);
     let key = v.record_key();
     if let Some(old) = map.insert(key, v) {
-        index.remove(&pair(&old));
+        index.remove_triple(&pair(&old));
         live.remove(&old.live_pair());
     }
-    index.insert(new);
+    index.insert_triple(new);
     resync_live(map, live, key);
 }
 
-fn derive<V: ElementOwned>(
+fn derive<V: ElementOwned, I: TripleIndex + Default>(
     map: &crate::shared_map::SharedMap<Key, V>,
-) -> BTreeSet<(Key, Key, Key)> {
-    map.values().map(pair).collect()
+) -> I {
+    let mut index = I::default();
+    for v in map.values() {
+        index.insert_triple(pair(v));
+    }
+    index
 }
 
 /// Records removed from the resource maps, to drop from the index.
@@ -357,7 +440,13 @@ impl State {
                 .live
                 .canceling_user_tasks
                 .remove(&canceling_triple(old));
+            self.element_resources
+                .user_tasks
+                .remove(&(old.instance_key, old.key));
         }
+        self.element_resources
+            .user_tasks
+            .insert((task.instance_key, task.key));
         put_live(
             &mut self.user_tasks,
             &mut self.element_resources.live.user_tasks,
@@ -547,13 +636,16 @@ impl State {
             ix.live.canceling_user_tasks.remove(&canceling_triple(t));
         }
         forget_live(&mut ix.live.incidents, removed.incidents);
+        for v in removed.user_tasks {
+            ix.user_tasks.remove(&(v.instance_key, v.key));
+        }
     }
 
     /// The element index derived from the resource maps: the single
     /// derivation shared by the rebuild and the drift assertion.
     pub fn derive_element_resource_index(&self) -> ElementResourceIndex {
         ElementResourceIndex {
-            jobs: derive(&self.jobs),
+            jobs: self.jobs.values().map(pair).collect(),
             timers: derive(&self.timers),
             message_subscriptions: derive(&self.message_subscriptions),
             signal_subscriptions: derive(&self.signal_subscriptions),
@@ -573,6 +665,11 @@ impl State {
                     .map(canceling_triple)
                     .collect(),
             },
+            user_tasks: self
+                .user_tasks
+                .values()
+                .map(|t| (t.instance_key, t.key))
+                .collect(),
         }
     }
 
@@ -602,7 +699,7 @@ impl State {
     }
     /// Timers resting on `eik`, ascending by key.
     pub fn timers_on(&self, eik: Key) -> impl Iterator<Item = &Timer> + '_ {
-        records_on(&self.timers, &self.element_resources.timers, eik)
+        records_on(&self.timers, &self.element_resources.timers.by_element, eik)
     }
     /// Message subscriptions resting on `eik`, ascending by key.
     pub fn message_subscriptions_on(
@@ -611,7 +708,7 @@ impl State {
     ) -> impl Iterator<Item = &MessageSubscription> + '_ {
         records_on(
             &self.message_subscriptions,
-            &self.element_resources.message_subscriptions,
+            &self.element_resources.message_subscriptions.by_element,
             eik,
         )
     }
@@ -622,7 +719,7 @@ impl State {
     ) -> impl Iterator<Item = &SignalSubscription> + '_ {
         records_on(
             &self.signal_subscriptions,
-            &self.element_resources.signal_subscriptions,
+            &self.element_resources.signal_subscriptions.by_element,
             eik,
         )
     }
@@ -633,13 +730,18 @@ impl State {
     ) -> impl Iterator<Item = &ConditionalSubscription> + '_ {
         records_on(
             &self.conditional_subscriptions,
-            &self.element_resources.conditional_subscriptions,
+            &self.element_resources.conditional_subscriptions.by_element,
             eik,
         )
     }
     /// Timer records resting on `eik` within instance `ik`, ascending by key.
     pub fn timers_on_in(&self, ik: Key, eik: Key) -> impl Iterator<Item = &Timer> + '_ {
-        records_on_in(&self.timers, &self.element_resources.timers, ik, eik)
+        records_on_in(
+            &self.timers,
+            &self.element_resources.timers.by_element,
+            ik,
+            eik,
+        )
     }
     /// MessageSubscription records resting on `eik` within instance `ik`, ascending by key.
     pub fn message_subscriptions_on_in(
@@ -649,7 +751,7 @@ impl State {
     ) -> impl Iterator<Item = &MessageSubscription> + '_ {
         records_on_in(
             &self.message_subscriptions,
-            &self.element_resources.message_subscriptions,
+            &self.element_resources.message_subscriptions.by_element,
             ik,
             eik,
         )
@@ -662,7 +764,7 @@ impl State {
     ) -> impl Iterator<Item = &SignalSubscription> + '_ {
         records_on_in(
             &self.signal_subscriptions,
-            &self.element_resources.signal_subscriptions,
+            &self.element_resources.signal_subscriptions.by_element,
             ik,
             eik,
         )
@@ -675,9 +777,60 @@ impl State {
     ) -> impl Iterator<Item = &ConditionalSubscription> + '_ {
         records_on_in(
             &self.conditional_subscriptions,
-            &self.element_resources.conditional_subscriptions,
+            &self.element_resources.conditional_subscriptions.by_element,
             ik,
             eik,
         )
+    }
+
+    /// Live-or-not timers owned by instance `ik`, ascending by key (#3010).
+    pub fn timers_of(&self, ik: Key) -> impl Iterator<Item = &Timer> + '_ {
+        records_of(&self.timers, &self.element_resources.timers.by_instance, ik)
+    }
+    /// Message subscriptions owned by instance `ik`, ascending by key (#3010).
+    pub fn message_subscriptions_of(
+        &self,
+        ik: Key,
+    ) -> impl Iterator<Item = &MessageSubscription> + '_ {
+        records_of(
+            &self.message_subscriptions,
+            &self.element_resources.message_subscriptions.by_instance,
+            ik,
+        )
+    }
+    /// Signal subscriptions owned by instance `ik`, ascending by key (#3010).
+    pub fn signal_subscriptions_of(
+        &self,
+        ik: Key,
+    ) -> impl Iterator<Item = &SignalSubscription> + '_ {
+        records_of(
+            &self.signal_subscriptions,
+            &self.element_resources.signal_subscriptions.by_instance,
+            ik,
+        )
+    }
+    /// Conditional subscriptions owned by instance `ik`, ascending by key (#3010).
+    pub fn conditional_subscriptions_of(
+        &self,
+        ik: Key,
+    ) -> impl Iterator<Item = &ConditionalSubscription> + '_ {
+        records_of(
+            &self.conditional_subscriptions,
+            &self.element_resources.conditional_subscriptions.by_instance,
+            ik,
+        )
+    }
+    /// User tasks owned by instance `ik`, ascending by key (#3010).
+    pub fn user_tasks_of(&self, ik: Key) -> impl Iterator<Item = &UserTask> + '_ {
+        records_of(&self.user_tasks, &self.element_resources.user_tasks, ik)
+    }
+    /// Jobs owned by instance `ik`, ascending by key, from the
+    /// [`State::jobs_by_instance`] reverse index (#3010).
+    pub fn jobs_of(&self, ik: Key) -> impl Iterator<Item = &Job> + '_ {
+        self.jobs_by_instance
+            .get(&ik)
+            .into_iter()
+            .flatten()
+            .filter_map(move |key| self.jobs.get(key))
     }
 }

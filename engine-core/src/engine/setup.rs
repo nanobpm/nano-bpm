@@ -78,6 +78,10 @@ impl Engine {
             #[cfg(test)]
             resource_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
+            entries_examined: std::cell::Cell::new(0),
+            #[cfg(test)]
+            inject_backlog_scan: std::cell::Cell::new(false),
+            #[cfg(test)]
             cascade_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
@@ -869,6 +873,10 @@ impl Engine {
             scope_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
             resource_scan_count: std::cell::Cell::new(0),
+            #[cfg(test)]
+            entries_examined: std::cell::Cell::new(0),
+            #[cfg(test)]
+            inject_backlog_scan: std::cell::Cell::new(false),
             #[cfg(test)]
             cascade_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]

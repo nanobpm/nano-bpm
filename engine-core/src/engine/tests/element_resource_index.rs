@@ -330,3 +330,44 @@ fn root_scope_lookup_is_narrowed_to_one_instance() {
         assert!(st.timers_on_in(ik, 0).all(|t| t.instance_key == ik));
     }
 }
+
+// #3010: the per-instance view of the same index returns exactly one
+// instance's records, so instance teardown never reads another instance's.
+#[test]
+fn per_instance_index_returns_only_the_instances_own_records() {
+    let mut engine = Engine::new();
+    engine
+        .apply_command(Command::DeployProcess(guarded()))
+        .unwrap();
+    let keys = start(&mut engine, 3);
+    let st = engine.state();
+    for &ik in &keys {
+        assert_eq!(st.jobs_of(ik).count(), 1);
+        assert_eq!(st.timers_of(ik).count(), 1);
+        assert_eq!(st.message_subscriptions_of(ik).count(), 1);
+        assert_eq!(st.signal_subscriptions_of(ik).count(), 1);
+        assert_eq!(st.conditional_subscriptions_of(ik).count(), 1);
+        assert!(st.jobs_of(ik).all(|j| j.instance_key == ik));
+        assert!(st.timers_of(ik).all(|t| t.instance_key == ik));
+    }
+
+    let tasks = ProcessBuilder::new("tasks")
+        .start_event("s")
+        .user_task("review")
+        .end_event("e")
+        .connect("s", "review")
+        .connect("review", "e")
+        .build()
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(tasks)).unwrap();
+    let owner = engine
+        .apply_command(Command::create_instance("tasks"))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let st = engine.state();
+    assert_eq!(st.user_tasks_of(owner).count(), 1);
+    assert_eq!(st.user_tasks_of(keys[0]).count(), 0);
+    st.assert_element_resource_index_consistent();
+}
