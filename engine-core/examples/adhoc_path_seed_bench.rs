@@ -3,10 +3,16 @@
 //! `toolCallResult`); the bench then completes every tool job and times the
 //! drain. Path-seed cleanup is keyed by the tool's `#innerInstance` (#3082), so
 //! the drain must grow ~linearly (O(n log n)); a regression to scanning every
-//! seed per completion shows up as the `seeded` rows growing faster than the
-//! `baseline` rows (same workload, no path seeds recorded).
+//! seed per completion shows up as the `seeded` rows growing super-linearly.
 //!
-//! The baseline itself still grows super-linearly from per-completion scans
+//! The `legacy` rows run the legacy (pre-#2906) ad-hoc semantics, which
+//! differ in more than seed bookkeeping: they record no path seed, collect the
+//! activation-time `toolCallResult` instead of the completed one, and skip the
+//! seed-capture scan. The gap between the rows is therefore legacy-versus-current
+//! semantics, not the cost of path seeds alone; read the `seeded` rows' growth
+//! curve, not the row difference.
+//!
+//! The legacy rows themselves still grow super-linearly from per-completion scans
 //! outside path-seed handling (tracked in #3562).
 //!
 //! `cargo run --release --example adhoc_path_seed_bench -- [N...]`
@@ -50,8 +56,8 @@ const XML: &str = r#"
 
 fn run(n: usize, seeded: bool) {
     let mut engine = Engine::new();
-    // The baseline runs the pre-#2906 semantics, which record no path seed, so
-    // the difference between the two rows is the cost of path seeds alone.
+    // `seeded == false` selects the legacy (pre-#2906) semantics: a reference
+    // curve, not a seed-only control (see the module docs).
     engine.set_adhoc_script_tools(seeded);
     let def = parse_bpmn(XML).unwrap().remove(0);
     engine.apply_command(Command::DeployProcess(def)).unwrap();
@@ -107,7 +113,7 @@ fn run(n: usize, seeded: bool) {
         .map(|a| a.path_seeds.len())
         .sum();
     assert_eq!(leftover, 0, "every completed tool dropped its path seed");
-    let mode = if seeded { "seeded" } else { "baseline" };
+    let mode = if seeded { "seeded" } else { "legacy" };
     println!(
         "{mode:>8} n={n:>6}  activate {activate:>10.2?}  complete-all {drain:>10.2?}  per-completion {:>8.2?}",
         drain / n.max(1) as u32
