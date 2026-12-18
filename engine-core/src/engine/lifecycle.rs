@@ -350,16 +350,52 @@ impl Engine {
             .map(|d| d.message_key)
             .collect();
         let selected = next.and_then(|i| deferred.get(i)).cloned();
-        for message_key in removed {
-            self.emit(
-                log,
-                Event::MessageStartDeferredRemoved {
-                    partition: self.partition_id,
+        // #3645: the dropped prefix is unbounded, so once continuations are
+        // enabled it is dropped a byte-/record-budgeted slice per command and
+        // the rest resumes through a durable `DeferredStartDrain`
+        // continuation, never inside the releasing command.
+        let mut budget = self.fanout_teardown_continuations.then(|| {
+            // Room is reserved for the trailing continuation record, so a
+            // chunk that stops early still fits the budget.
+            let reserve = super::fanout::journal_bytes(&[Event::FanoutContinuationRecorded {
+                partition: self.partition_id,
+                key: Key::MAX,
+                continuation: crate::state::FanoutContinuation::DeferredStartDrain {
                     process_id: process_id.clone(),
                     correlation_key: correlation_key.clone(),
-                    message_key,
                 },
-            );
+            }]);
+            let bytes = (self.fanout_byte_budget != super::fanout::LEGACY_FANOUT_BYTE_BUDGET)
+                .then(|| self.fanout_byte_budget.saturating_sub(reserve));
+            (
+                super::fanout_budget::truncate(usize::MAX, self.fanout_cap),
+                bytes,
+                bytes.map_or(0, |_| super::fanout::journal_bytes(log)),
+            )
+        });
+        let mut emitted = 0usize;
+        let total = removed.len();
+        for message_key in removed {
+            let event = Event::MessageStartDeferredRemoved {
+                partition: self.partition_id,
+                process_id: process_id.clone(),
+                correlation_key: correlation_key.clone(),
+                message_key,
+            };
+            if let Some((records, bytes, spent)) = budget.as_mut() {
+                let cost = bytes.map_or(0, |_| self.emission_bytes(&event));
+                if !message_start_lock::admit_deferred_drop(*records, emitted, *spent, cost, *bytes)
+                {
+                    break;
+                }
+                *spent = spent.saturating_add(cost);
+            }
+            self.emit(log, event);
+            emitted = emitted.saturating_add(1);
+        }
+        if emitted < total {
+            self.record_deferred_start_drain(log, process_id, correlation_key);
+            return;
         }
         let Some(d) = selected else {
             return;

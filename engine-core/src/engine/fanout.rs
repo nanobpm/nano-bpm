@@ -1220,7 +1220,47 @@ impl Engine {
                 }
                 self.cancel_instance_chunk(log, instance_key);
             }
+            Some(state::FanoutContinuation::DeferredStartDrain {
+                process_id,
+                correlation_key,
+            }) => {
+                // Cleared first: the chunk records a fresh continuation if
+                // dead entries are still left after its slice.
+                self.clear_fanout(log, key);
+                self.start_next_deferred_message_start(log, queue, process_id, correlation_key);
+            }
         }
+    }
+
+    /// Records a [`state::FanoutContinuation::DeferredStartDrain`] (#3645)
+    /// for `(process_id, correlation_key)` unless one is already pending.
+    pub(super) fn record_deferred_start_drain(
+        &mut self,
+        log: &mut Vec<Event>,
+        process_id: String,
+        correlation_key: String,
+    ) {
+        let pending = self.state.pending_fanouts.values().any(|c| {
+            matches!(c, state::FanoutContinuation::DeferredStartDrain {
+                process_id: p,
+                correlation_key: k,
+            } if *p == process_id && *k == correlation_key)
+        });
+        if pending {
+            return;
+        }
+        let key = self.mint_key();
+        self.emit(
+            log,
+            Event::FanoutContinuationRecorded {
+                partition: self.partition_id,
+                key,
+                continuation: state::FanoutContinuation::DeferredStartDrain {
+                    process_id,
+                    correlation_key,
+                },
+            },
+        );
     }
 
     /// The `operationReference` a command runs under: its own, or — for a
@@ -1247,6 +1287,7 @@ impl Engine {
                 operation_reference,
                 ..
             } => *operation_reference,
+            state::FanoutContinuation::DeferredStartDrain { .. } => None,
         }
     }
 
@@ -1288,6 +1329,9 @@ impl Engine {
                     terminate_suspended: true,
                 })
             }
+            // Drops queue entries and starts a fresh instance: nothing cold
+            // to page in.
+            state::FanoutContinuation::DeferredStartDrain { .. } => None,
         }
     }
 
@@ -1302,7 +1346,8 @@ impl Engine {
             state::FanoutContinuation::SignalBroadcast {
                 watermark, cursor, ..
             } => Some((*cursor, *watermark)),
-            state::FanoutContinuation::CancelInstance { .. } => None,
+            state::FanoutContinuation::CancelInstance { .. }
+            | state::FanoutContinuation::DeferredStartDrain { .. } => None,
         }
     }
 

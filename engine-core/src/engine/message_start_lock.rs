@@ -75,6 +75,27 @@ where
     None
 }
 
+/// Whether a deferred-start drain (#3645) may drop one more expired entry in
+/// this command: at most `records` drops, and — when byte-bounded — only
+/// while the command's output `spent` plus this record's `cost` fits
+/// `bytes`. The first drop of a command always goes, so a continuation chain
+/// always progresses.
+pub(crate) fn admit_deferred_drop(
+    records: usize,
+    emitted: usize,
+    spent: u64,
+    cost: u64,
+    bytes: Option<u64>,
+) -> bool {
+    if emitted >= records {
+        return false;
+    }
+    match bytes {
+        None => true,
+        Some(budget) => emitted == 0 || spent.saturating_add(cost) <= budget,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -147,6 +168,29 @@ mod tests {
 #[cfg(kani)]
 mod kani_proofs {
     use super::*;
+
+    /// The deferred-drop admission (#3645) never exceeds the record cap,
+    /// always admits a chunk's first drop under a non-zero cap, and admits a
+    /// later drop only within the byte budget.
+    #[kani::proof]
+    fn deferred_drop_admission_is_bounded() {
+        let records: usize = kani::any();
+        let emitted: usize = kani::any();
+        let spent: u64 = kani::any();
+        let cost: u64 = kani::any();
+        let bytes: Option<u64> = kani::any();
+        let admitted = admit_deferred_drop(records, emitted, spent, cost, bytes);
+        kani::cover!(admitted && emitted > 0 && bytes.is_some());
+        if admitted {
+            assert!(emitted < records);
+            if let Some(b) = bytes {
+                assert!(emitted == 0 || spent.saturating_add(cost) <= b);
+            }
+        }
+        if emitted == 0 && records > 0 {
+            assert!(admitted);
+        }
+    }
 
     /// The publish decision is total; it locks exactly a non-empty key with a
     /// free lock and defers exactly a held lock with a time-to-live.

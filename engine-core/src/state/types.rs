@@ -2592,6 +2592,15 @@ pub enum FanoutContinuation {
         )]
         forced: bool,
     },
+    /// A message-start deferred-queue drain (#3645) with expired, suspended
+    /// or deleted entries left to drop after the lock on
+    /// `(process_id, correlation_key)` was released. Each chunk drops a
+    /// budgeted slice and, once the dead prefix is gone, starts the next
+    /// live deferred start under a fresh lock.
+    DeferredStartDrain {
+        process_id: String,
+        correlation_key: String,
+    },
 }
 
 /// An open **signal** subscription holding a token on a signal catch element (or
