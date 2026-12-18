@@ -65,13 +65,33 @@ const POST_ENV_KEYS = new Set(["steps", "env", "defaults", "outputs", "environme
 /** A named member reference: `vars.X`, `SECRETS . y`. */
 const MEMBER_RE = /(?<![\w.-])(vars|secrets)\s*\.\s*([A-Za-z_][A-Za-z0-9_]*)/gi;
 
+/**
+ * Index of the `}}` closing an expression that starts at `from`, skipping
+ * single-quoted string literals ('' escapes a quote): `format('}}', x)` does
+ * not end the expression. -1 when unterminated (including an open literal).
+ */
+export function closingDelimiter(text, from) {
+  let inStr = false;
+  for (let i = from; i < text.length; i++) {
+    const c = text[i];
+    if (inStr) {
+      if (c === "'") {
+        if (text[i + 1] === "'") i++;
+        else inStr = false;
+      }
+    } else if (c === "'") inStr = true;
+    else if (c === "}" && text[i + 1] === "}") return i;
+  }
+  return -1;
+}
+
 /** The expressions GitHub evaluates in a string value; null when a `${{` is unterminated. */
 function expressionsOf(text, implicit) {
   const out = [];
   const re = /\$\{\{/g;
   let m;
   while ((m = re.exec(text))) {
-    const close = text.indexOf("}}", m.index + 3);
+    const close = closingDelimiter(text, m.index + 3);
     if (close < 0) return null;
     out.push({ expr: text.slice(m.index + 3, close), at: m.index + 3 });
     re.lastIndex = close + 2;
