@@ -196,3 +196,36 @@ fn admit_recipient_progresses_and_stops_at_the_budget() {
         }
     }
 }
+
+/// #3049: exhaustive over boundary values — a recipient's call-activity
+/// teardown is delivered when it fits what the chunk has left, deferred to a
+/// fresh chunk when only that fits, and chunked through continuations when it
+/// exceeds a whole chunk.
+#[test]
+fn plan_recipient_teardown_fits_defers_or_chunks() {
+    use super::{plan_recipient_teardown, RecipientTeardown as R};
+    let values = [0u64, 1, 9, 10, 11, u64::MAX];
+    for teardown in values {
+        for spent in values {
+            for budget in values {
+                for delivered in [0usize, 1, usize::MAX] {
+                    let left = budget.saturating_sub(spent);
+                    let expected = if teardown == 0 || teardown <= left {
+                        R::Deliver
+                    } else if delivered > 0 && teardown <= budget {
+                        R::Defer
+                    } else {
+                        R::ChunkTeardown
+                    };
+                    assert_eq!(
+                        plan_recipient_teardown(teardown, spent, budget, delivered),
+                        expected
+                    );
+                }
+            }
+        }
+    }
+    assert_eq!(plan_recipient_teardown(11, 0, 10, 0), R::ChunkTeardown);
+    assert_eq!(plan_recipient_teardown(5, 6, 10, 1), R::Defer);
+    assert_eq!(plan_recipient_teardown(4, 6, 10, 1), R::Deliver);
+}
