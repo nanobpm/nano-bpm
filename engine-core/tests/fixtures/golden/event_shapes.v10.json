@@ -235,6 +235,7 @@
   "DecisionTable.type_ref",
   "DeploymentCreated",
   "DeploymentCreated.deployment_key",
+  "DeploymentCreated.reused_process_definition_key",
   "DeploymentInstallCommitted",
   "DeploymentInstallCommitted.seq",
   "DeploymentInstallCommitted.unit",
