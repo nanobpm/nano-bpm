@@ -5217,20 +5217,35 @@ impl State {
                             job.instance_key,
                             job_key,
                         ));
+                        self.element_resources
+                            .live
+                            .jobs
+                            .remove(&(job.instance_key, job_key));
                     }
                 }
             }
         }
-        self.user_tasks
-            .retain(|_, t| !victims.contains(&t.instance_key));
-        self.incidents
-            .retain(|_, i| !victims.contains(&i.instance_key));
         let ix = &mut self.element_resources;
+        self.user_tasks.retain(|_, t| {
+            let keep = !victims.contains(&t.instance_key);
+            if !keep {
+                ix.live.user_tasks.remove(&(t.instance_key, t.key));
+            }
+            keep
+        });
+        self.incidents.retain(|_, i| {
+            let keep = !victims.contains(&i.instance_key);
+            if !keep {
+                ix.live.incidents.remove(&(i.instance_key, i.key));
+            }
+            keep
+        });
         self.timers.retain(|_, t| {
             let keep = !victims.contains(&t.instance_key);
             if !keep {
                 ix.timers
                     .remove(&(t.element_instance_key, t.instance_key, t.key));
+                ix.live.timers.remove(&(t.instance_key, t.key));
             }
             keep
         });
@@ -5242,6 +5257,9 @@ impl State {
             if !keep {
                 ix.message_subscriptions
                     .remove(&(s.element_instance_key, s.instance_key, s.key));
+                ix.live
+                    .message_subscriptions
+                    .remove(&(s.instance_key, s.key));
             }
             keep
         });
@@ -5250,6 +5268,9 @@ impl State {
             if !keep {
                 ix.signal_subscriptions
                     .remove(&(s.element_instance_key, s.instance_key, s.key));
+                ix.live
+                    .signal_subscriptions
+                    .remove(&(s.instance_key, s.key));
             }
             keep
         });
@@ -5261,6 +5282,9 @@ impl State {
                     s.instance_key,
                     s.key,
                 ));
+                ix.live
+                    .conditional_subscriptions
+                    .remove(&(s.instance_key, s.key));
             }
             keep
         });
@@ -6217,10 +6241,10 @@ pub fn restore_instance_snapshot(state: &mut State, snapshot: InstanceSnapshot) 
         state.put_conditional_subscription(sub);
     }
     for task in user_tasks {
-        state.user_tasks.insert(task.key, task);
+        state.put_user_task(task);
     }
     for incident in incidents {
-        state.incidents.insert(incident.key, incident);
+        state.put_incident(incident);
     }
     reconcile_incident_index(state, key);
 }
@@ -6303,6 +6327,7 @@ pub(crate) fn resync_job_index(state: &mut State, job_key: Key) {
     } else {
         state.activated_jobs.remove(&job_key);
     }
+    state.resync_live_job(job_key);
 }
 
 /// Which derived job indexes a job belongs to, as a pure function of its state

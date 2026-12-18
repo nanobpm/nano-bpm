@@ -1358,6 +1358,8 @@ impl Engine {
                 message_subscriptions: &message_subscriptions,
                 signal_subscriptions: &signal_subscriptions,
                 conditional_subscriptions: &conditional_subscriptions,
+                user_tasks: &user_tasks,
+                incidents: &incidents,
             });
 
         if self.state.instances.contains_key(&key) {

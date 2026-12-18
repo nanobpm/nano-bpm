@@ -808,11 +808,9 @@ impl Engine {
     /// Whether a user task of `instance_key` is running a `canceling`
     /// listener chain.
     pub(super) fn canceling_chain_running(&self, instance_key: Key) -> bool {
-        self.state.user_tasks.values().any(|t| {
-            t.instance_key == instance_key
-                && t.state == state::UserTaskState::Created
-                && Self::defers_canceling(t)
-        })
+        self.state
+            .live_user_tasks_of(instance_key)
+            .any(Self::defers_canceling)
     }
 
     fn defers_canceling(t: &state::UserTask) -> bool {
@@ -892,10 +890,8 @@ impl Engine {
                 // the chain, so every one still open here is the chain's.
                 Event::IncidentResolved { incident_key, .. } => {
                     !self.state.incidents.get(incident_key).is_some_and(|i| {
-                        self.state.user_tasks.values().any(|t| {
-                            t.instance_key == instance_key
-                                && t.element_instance_key == i.element_instance_key
-                                && kept(&t.key)
+                        self.state.live_user_tasks_of(instance_key).any(|t| {
+                            t.element_instance_key == i.element_instance_key && kept(&t.key)
                         })
                     })
                 }
@@ -1082,46 +1078,33 @@ impl Engine {
     /// eager path by `descendant_teardown_iter_matches_discard_events`.
     fn descendant_teardown_iter(&self, child: Key) -> impl Iterator<Item = Event> + '_ {
         use super::boundary::{
-            conditional_cancel_event, conditional_sub_open, job_cancel_event, job_in_play,
-            message_sub_open, signal_cancel_event, signal_sub_open, timer_cancel_event, timer_live,
-            user_task_cancel_event, user_task_live,
+            conditional_cancel_event, job_cancel_event, signal_cancel_event, timer_cancel_event,
+            user_task_cancel_event,
         };
         // Same predicates and constructors as the eager path (one source of
         // truth in `boundary`); only the iteration is lazy here.
         let now = self.now;
         let st = &self.state;
+        // Each source is the child's slice of the per-instance live index
+        // (#2821), so the walk never visits another instance's records nor
+        // the child's already-settled ones.
         let jobs = st
-            .jobs_by_instance
-            .get(&child)
-            .into_iter()
-            .flatten()
-            .filter_map(|key| st.jobs.get(key))
-            .filter(move |j| j.instance_key == child && job_in_play(j))
+            .live_jobs_of(child)
             .map(move |j| job_cancel_event(j, child, now));
         let timers = st
-            .timers
-            .values()
-            .filter(move |t| t.instance_key == child && timer_live(t))
+            .live_timers_of(child)
             .map(move |t| timer_cancel_event(t, child));
         let messages = st
-            .message_subscriptions
-            .values()
-            .filter(move |s| s.instance_key == child && message_sub_open(s))
+            .live_message_subscriptions_of(child)
             .map(Self::disarm_subscription_event);
         let signals = st
-            .signal_subscriptions
-            .values()
-            .filter(move |s| s.instance_key == child && signal_sub_open(s))
+            .live_signal_subscriptions_of(child)
             .map(move |s| signal_cancel_event(s, child));
         let conditionals = st
-            .conditional_subscriptions
-            .values()
-            .filter(move |s| s.instance_key == child && conditional_sub_open(s))
+            .live_conditional_subscriptions_of(child)
             .map(move |s| conditional_cancel_event(s, child));
         let user_tasks = st
-            .user_tasks
-            .values()
-            .filter(move |t| t.instance_key == child && user_task_live(t))
+            .live_user_tasks_of(child)
             .map(move |t| user_task_cancel_event(t, child, now));
         jobs.chain(timers)
             .chain(messages)
@@ -1136,10 +1119,11 @@ impl Engine {
     /// The cancel records of one phase, lazily and ordered by key: 0 jobs, 1
     /// timers, 2 message subscriptions, 3 signal subscriptions, 4
     /// conditional subscriptions, 5 user tasks without a `canceling`
-    /// listener, 6 open incidents. Each source is a key-ordered map (jobs
-    /// through the per-instance `jobs_by_instance` index), so callers cap
-    /// the walk with `take` instead of materializing and sorting the
-    /// partition's records (#2663).
+    /// listener, 6 open incidents. Each source is the instance's slice of
+    /// the per-instance live index (#2821), key-ordered, so callers cap the
+    /// walk with `take` (#2663) and the walk itself visits only the
+    /// instance's still-live records: never another instance's, and never
+    /// the prefix an earlier chunk already cancelled.
     fn cancel_phase_iter(
         &self,
         instance_key: Key,
@@ -1147,65 +1131,30 @@ impl Engine {
     ) -> Box<dyn Iterator<Item = Event> + '_> {
         let now = self.now;
         match phase {
-            0 => Box::new(
-                self.state
-                    .jobs_by_instance
-                    .get(&instance_key)
-                    .into_iter()
-                    .flatten()
-                    .filter_map(|key| self.state.jobs.get(key))
-                    .filter(move |j| {
-                        j.instance_key == instance_key
-                            && matches!(
-                                j.state,
-                                state::JobState::Created
-                                    | state::JobState::Activated
-                                    | state::JobState::Failed
-                            )
-                    })
-                    .map(move |j| Event::JobCanceled {
-                        job_key: j.key,
-                        instance_key,
-                        canceled_at: now,
-                        deadline: None, // stamped centrally in `emit` (#1440)
-                    }),
-            ),
-            1 => Box::new(
-                self.state
-                    .timers
-                    .values()
-                    .filter(move |t| {
-                        t.instance_key == instance_key && t.state == state::TimerState::Created
-                    })
-                    .map(move |t| Event::TimerCanceled {
-                        timer_key: t.key,
-                        instance_key,
-                        element_instance_key: t.element_instance_key,
-                        element_id: t.element_id.clone(),
-                    }),
-            ),
+            0 => Box::new(self.state.live_jobs_of(instance_key).map(move |j| {
+                Event::JobCanceled {
+                    job_key: j.key,
+                    instance_key,
+                    canceled_at: now,
+                    deadline: None, // stamped centrally in `emit` (#1440)
+                }
+            })),
+            1 => Box::new(self.state.live_timers_of(instance_key).map(move |t| {
+                Event::TimerCanceled {
+                    timer_key: t.key,
+                    instance_key,
+                    element_instance_key: t.element_instance_key,
+                    element_id: t.element_id.clone(),
+                }
+            })),
             2 => Box::new(
                 self.state
-                    .message_subscriptions
-                    .values()
-                    .filter(move |s| {
-                        s.instance_key == instance_key
-                            && matches!(
-                                s.state,
-                                state::MessageSubscriptionState::Open
-                                    | state::MessageSubscriptionState::Opening
-                            )
-                    })
+                    .live_message_subscriptions_of(instance_key)
                     .map(Self::disarm_subscription_event),
             ),
             3 => Box::new(
                 self.state
-                    .signal_subscriptions
-                    .values()
-                    .filter(move |s| {
-                        s.instance_key == instance_key
-                            && s.state == state::MessageSubscriptionState::Open
-                    })
+                    .live_signal_subscriptions_of(instance_key)
                     .map(move |s| Event::SignalSubscriptionCanceled {
                         subscription_key: s.key,
                         instance_key,
@@ -1215,12 +1164,7 @@ impl Engine {
             ),
             4 => Box::new(
                 self.state
-                    .conditional_subscriptions
-                    .values()
-                    .filter(move |s| {
-                        s.instance_key == instance_key
-                            && s.state == state::MessageSubscriptionState::Open
-                    })
+                    .live_conditional_subscriptions_of(instance_key)
                     .map(move |s| Event::ConditionalSubscriptionCanceled {
                         subscription_key: s.key,
                         instance_key,
@@ -1242,21 +1186,15 @@ impl Engine {
             // element (`JobWorkerElementIncidentTest#
             // shouldResolveIncidentIfTaskIsTerminated`) — none may linger on
             // a terminated instance.
-            6 => Box::new(
-                self.state
-                    .incidents
-                    .values()
-                    .filter(move |i| {
-                        i.instance_key == instance_key && i.state == state::IncidentState::Active
-                    })
-                    .map(move |i| Event::IncidentResolved {
-                        incident_key: i.key,
-                        instance_key,
-                        job_key: i.job_key,
-                        resolved_at: now,
-                        operation_reference: None,
-                    }),
-            ),
+            6 => Box::new(self.state.live_incidents_of(instance_key).map(move |i| {
+                Event::IncidentResolved {
+                    incident_key: i.key,
+                    instance_key,
+                    job_key: i.job_key,
+                    resolved_at: now,
+                    operation_reference: None,
+                }
+            })),
             _ => Box::new(std::iter::empty()),
         }
     }
@@ -1270,31 +1208,25 @@ impl Engine {
         &self,
         instance_key: Key,
     ) -> impl Iterator<Item = (Key, Key, ElementId, Option<crate::model::TaskListener>)> + '_ {
-        self.state
-            .user_tasks
-            .values()
-            .filter(move |t| {
-                t.instance_key == instance_key && t.state == state::UserTaskState::Created
-            })
-            .map(move |t| {
-                let listener = if t.pending.is_none() {
-                    self.task_listeners_of(
-                        instance_key,
-                        &t.element_id,
-                        crate::model::TaskListenerEventType::Canceling,
-                    )
-                    .first()
-                    .cloned()
-                } else {
-                    None
-                };
-                (
-                    t.key,
-                    t.element_instance_key,
-                    t.element_id.clone(),
-                    listener,
+        self.state.live_user_tasks_of(instance_key).map(move |t| {
+            let listener = if t.pending.is_none() {
+                self.task_listeners_of(
+                    instance_key,
+                    &t.element_id,
+                    crate::model::TaskListenerEventType::Canceling,
                 )
-            })
+                .first()
+                .cloned()
+            } else {
+                None
+            };
+            (
+                t.key,
+                t.element_instance_key,
+                t.element_id.clone(),
+                listener,
+            )
+        })
     }
 
     /// The `canceling` listener chains to start, by user-task key, at most

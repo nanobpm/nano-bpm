@@ -1969,3 +1969,67 @@ fn cap_one_ticks_serve_every_backlogged_source_each_tick() {
     }
     assert_eq!((timers_left, messages_left), (0, 0), "everything drains");
 }
+
+/// #2821: a chunked cancel's TRAVERSAL is bounded, not just what it emits.
+/// The collectors read the instance's slice of the per-instance live index,
+/// so a chunk visits at most its budget (plus the one-past-the-cap probe)
+/// per phase: never another instance's records (a large bystander backlog
+/// on the partition), and never the prefix an earlier chunk already
+/// cancelled (cancelled jobs stay in `jobs` / `jobs_by_instance`). Before
+/// the index every chunk re-walked the instance's cancelled jobs and every
+/// timer / subscription / user task / incident on the partition.
+#[test]
+fn chunked_cancel_traversal_is_bounded_per_chunk() {
+    use crate::state::element_index::{live_visits, reset_live_visits};
+    // Per command: the up-front budget check and the chunk each read at
+    // most `CAP + 1` live records per phase source.
+    let per_command = 2 * 9 * (CAP + 1);
+    for bystanders in [0usize, 64] {
+        let mut engine = Engine::new();
+        engine.set_fanout_cap(CAP);
+        engine
+            .apply_command(Command::DeployProcess(process_with_timer_boundary()))
+            .unwrap();
+        for _ in 0..bystanders {
+            engine
+                .apply_command(Command::create_instance("ship"))
+                .unwrap();
+        }
+        let n = 40;
+        let (inst, _) = mi_instance(&mut engine, n);
+        reset_live_visits();
+        let first = engine
+            .apply_command(Command::cancel_instance(inst))
+            .unwrap();
+        assert_eq!(recorded(&first), 1, "chunked");
+        assert!(live_visits() > 0, "the collectors walk the live index");
+        assert!(
+            live_visits() <= per_command,
+            "first chunk visited {} records with {bystanders} bystanders",
+            live_visits()
+        );
+        let mut chunks = 1;
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            reset_live_visits();
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            assert!(
+                live_visits() <= per_command,
+                "chunk {chunks} visited {} records with {bystanders} bystanders: \
+                 the traversal re-walks cancelled or foreign records",
+                live_visits()
+            );
+            chunks += 1;
+        }
+        assert!(chunks >= n / CAP, "the cancel ran chunked");
+        assert_eq!(
+            engine.state().instances[&inst].state,
+            ProcessInstanceState::Terminated
+        );
+        assert_eq!(engine.state().live_jobs_of(inst).count(), 0);
+        // The bystanders keep their live records, untouched.
+        let live_timers = engine.state().element_resources.live.timers.len();
+        assert_eq!(live_timers, bystanders);
+    }
+}
