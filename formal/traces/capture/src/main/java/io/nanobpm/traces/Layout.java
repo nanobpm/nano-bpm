@@ -30,8 +30,10 @@ import org.xml.sax.SAXException;
  * <p>AGENTS.md: all BPMN models need DI. Zeebe's fluent builder does not lay out every model it
  * builds, so the harvest lays those out here: a layered left-to-right layout per container
  * (process or sub-process), sub-processes drawn expanded around their children, boundary events
- * on their host's bottom edge. The model itself is kept byte for byte: any existing diagram is
- * dropped and a complete one is inserted before the closing {@code definitions} tag. It needs
+ * on their host's bottom edge, a collaboration's pools around their process (black-box pools
+ * below) with its message flows. The model itself is kept byte for byte: any existing diagram is
+ * dropped and a complete one is inserted before the closing {@code definitions} tag (anything
+ * after it, such as a trailing comment, stays after it). It needs
  * only the JDK, so the harness depends on no other tool (#3608 replaced the external layout
  * binary it used before).
  */
@@ -45,7 +47,7 @@ final class Layout {
   private static final Pattern OPAQUE =
       Pattern.compile("<!\\[CDATA\\[[\\s\\S]*?(?:]]>|$)|<!--[\\s\\S]*?(?:-->|$)");
   private static final Pattern DEFINITIONS_END =
-      Pattern.compile("</([\\w.-]+:)?definitions\\s*>\\s*$");
+      Pattern.compile("</([\\w.-]+:)?definitions\\s*>");
 
   /** Containers whose flow-node children are laid out inside them. */
   private static final Set<String> CONTAINERS =
@@ -68,6 +70,8 @@ final class Layout {
   private static final int GAP_X = 50;
   private static final int GAP_Y = 40;
   private static final int PAD = 30;
+  /** Width of a pool's label band, left of its process's layout. */
+  private static final int POOL_LABEL = 30;
 
   private Layout() {}
 
@@ -113,10 +117,12 @@ final class Layout {
     }
     final List<StringBuilder> shapes = new ArrayList<>();
     final List<List<Element>> flows = new ArrayList<>();
+    final List<Box> roots = new ArrayList<>();
     for (final Element process : processes) {
       final List<Element> own = new ArrayList<>();
       final Box root = layoutContainer(process, boxes, own);
       root.offset(PAD, PAD + planeY);
+      roots.add(root);
       planeY += root.h + GAP_Y;
       final StringBuilder sb = new StringBuilder();
       for (final Box c : root.children) {
@@ -145,6 +151,7 @@ final class Layout {
     if (!collaborations.isEmpty()) {
       final StringBuilder allShapes = new StringBuilder();
       final StringBuilder allEdges = new StringBuilder();
+      collaboration(collaborations, processes, roots, boxes, planeY, allShapes, allEdges);
       for (int i = 0; i < shapes.size(); i++) {
         allShapes.append(shapes.get(i));
         allEdges.append(edges.get(i));
@@ -161,11 +168,118 @@ final class Layout {
       }
     }
     final String stripped = stripDiagrams(xml);
-    final var end = DEFINITIONS_END.matcher(stripped);
-    if (!end.find()) {
+    final int end = closingDefinitions(stripped);
+    if (end < 0) {
       throw new IOException("no closing definitions tag");
     }
-    return stripped.substring(0, end.start()) + di + stripped.substring(end.start());
+    return stripped.substring(0, end) + di + stripped.substring(end);
+  }
+
+  /**
+   * Emits a pool per participant (around its process's layout, or below everything for a
+   * black-box pool) and an edge per message flow, for every collaboration in the model.
+   */
+  private static void collaboration(
+      final List<Element> collaborations,
+      final List<Element> processes,
+      final List<Box> roots,
+      final Map<String, Box> boxes,
+      final int startY,
+      final StringBuilder shapes,
+      final StringBuilder edges)
+      throws IOException {
+    final Map<String, Box> byProcess = new HashMap<>();
+    for (int i = 0; i < processes.size(); i++) {
+      byProcess.put(processes.get(i).getAttribute("id"), roots.get(i));
+    }
+    int y = startY;
+    final List<Element> messageFlows = new ArrayList<>();
+    for (final Element c : collaborations) {
+      for (final Element p : children(c, Set.of("participant"))) {
+        final Box root = byProcess.remove(p.getAttribute("processRef"));
+        final Box pool = new Box(p.getAttribute("id"), "participant");
+        if (root != null) {
+          pool.x = root.x - POOL_LABEL;
+          pool.y = root.y;
+          pool.w = root.w + POOL_LABEL;
+          pool.h = root.h;
+        } else {
+          pool.x = PAD - POOL_LABEL;
+          pool.y = PAD + y;
+          pool.w = 600;
+          pool.h = 60;
+          y += pool.h + GAP_Y;
+        }
+        boxes.put(pool.id, pool);
+        shapes
+            .append("      <bpmndi:BPMNShape id=\"")
+            .append(pool.id)
+            .append("_di\" bpmnElement=\"")
+            .append(pool.id)
+            .append("\" isHorizontal=\"true\">\n        ")
+            .append(bounds(pool.x, pool.y, pool.w, pool.h))
+            .append("\n      </bpmndi:BPMNShape>\n");
+      }
+      messageFlows.addAll(children(c, Set.of("messageFlow")));
+    }
+    for (final Element f : messageFlows) {
+      final Box s = boxes.get(f.getAttribute("sourceRef"));
+      final Box t = boxes.get(f.getAttribute("targetRef"));
+      if (s == null || t == null) {
+        throw new IOException(
+            "message flow " + f.getAttribute("id") + " joins an element that is not laid out");
+      }
+      edges.append(messageEdge(f.getAttribute("id"), s, t));
+    }
+  }
+
+  /** A vertical message-flow edge between two shapes in different pools. */
+  private static String messageEdge(final String id, final Box s, final Box t) {
+    final boolean down = t.y >= s.y + s.h;
+    final int sx = s.x + s.w / 2;
+    final int sy = down ? s.y + s.h : s.y;
+    final int tx = t.x + t.w / 2;
+    final int ty = down ? t.y : t.y + t.h;
+    final StringBuilder e =
+        new StringBuilder("      <bpmndi:BPMNEdge id=\"")
+            .append(id)
+            .append("_di\" bpmnElement=\"")
+            .append(id)
+            .append("\">\n");
+    final int[][] pts =
+        sx == tx
+            ? new int[][] {{sx, sy}, {tx, ty}}
+            : new int[][] {{sx, sy}, {sx, (sy + ty) / 2}, {tx, (sy + ty) / 2}, {tx, ty}};
+    for (final int[] p : pts) {
+      e.append(String.format(Locale.ROOT, "        <di:waypoint x=\"%d\" y=\"%d\" />\n", p[0], p[1]));
+    }
+    return e.append("      </bpmndi:BPMNEdge>\n").toString();
+  }
+
+  /**
+   * The offset of the closing {@code definitions} tag: the last one in real markup, so trailing
+   * comments or processing instructions after the root (and look-alike text inside a comment or
+   * CDATA section) are kept where they are. {@code -1} when there is none.
+   */
+  static int closingDefinitions(final String xml) {
+    final List<int[]> opaque = opaqueRanges(xml);
+    final Matcher m = DEFINITIONS_END.matcher(xml);
+    int last = -1;
+    while (m.find()) {
+      if (enclosing(opaque, m.start()) == null) {
+        last = m.start();
+      }
+    }
+    return last;
+  }
+
+  private static List<int[]> opaqueRanges(final String xml) {
+    final List<int[]> opaque = new ArrayList<>();
+    final Matcher o = OPAQUE.matcher(xml);
+    while (o.find()) {
+      opaque.add(new int[] {o.start(), o.end()});
+    }
+    return opaque;
   }
 
   private static void diagram(
@@ -194,11 +308,7 @@ final class Layout {
    * section or a comment (documentation, a script) is model content and is kept verbatim.
    */
   static String stripDiagrams(final String xml) {
-    final List<int[]> opaque = new ArrayList<>();
-    final Matcher o = OPAQUE.matcher(xml);
-    while (o.find()) {
-      opaque.add(new int[] {o.start(), o.end()});
-    }
+    final List<int[]> opaque = opaqueRanges(xml);
     final StringBuilder out = new StringBuilder();
     final Matcher m = DIAGRAM.matcher(xml);
     int from = 0;

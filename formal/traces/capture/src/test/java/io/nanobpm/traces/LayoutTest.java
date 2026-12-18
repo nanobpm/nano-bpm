@@ -150,6 +150,51 @@ public class LayoutTest {
   }
 
   @Test
+  public void drawsPoolsAndMessageFlowsOfACollaboration() throws IOException {
+    final String collab =
+        """
+          <bpmn:collaboration id="c">
+            <bpmn:participant id="poolP" processRef="p" />
+            <bpmn:participant id="blackBox" />
+            <bpmn:messageFlow id="m1" sourceRef="a" targetRef="blackBox" />
+            <bpmn:messageFlow id="m2" sourceRef="blackBox" targetRef="start" />
+          </bpmn:collaboration>
+        """;
+    final String xml =
+        model("").replace("<bpmn:process id=\"p\"", collab + "<bpmn:process id=\"p\"");
+    // Pools and message flows are DI coverage too: shapes/edges only for the process are partial.
+    final String processOnly =
+        Layout.addDi(model("")).replace("<bpmn:process id=\"p\"", collab + "<bpmn:process id=\"p\"");
+    assertThrows(IllegalArgumentException.class, () -> Scenarios.requireDi(processOnly, DIR));
+    final String laid = Layout.addDi(xml);
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(1, count(laid, "<bpmndi:BPMNDiagram"));
+    assertTrue(laid.contains("bpmnElement=\"c\">"));
+    final int[] pool = bounds(laid, "poolP");
+    for (final String id : new String[] {"start", "a", "sub", "end"}) {
+      final int[] b = bounds(laid, id);
+      assertTrue(id + " inside its pool", b[0] >= pool[0] && b[1] >= pool[1]);
+      assertTrue(id + " inside its pool", b[0] + b[2] <= pool[0] + pool[2]);
+      assertTrue(id + " inside its pool", b[1] + b[3] <= pool[1] + pool[3]);
+    }
+    final int[] box = bounds(laid, "blackBox");
+    assertTrue("black-box pool below", box[1] >= pool[1] + pool[3]);
+  }
+
+  @Test
+  public void keepsTrailingCommentsAndProcessingInstructions() throws IOException {
+    final String tail = "<!-- generated model --><?nano keep?>\n";
+    final String xml = model("") + tail;
+    final String laid = Layout.addDi(xml);
+    Scenarios.requireDi(laid, DIR);
+    assertTrue(laid.endsWith("</bpmn:definitions>\n" + tail));
+    // A closing tag inside a trailing comment is text, not the root's end.
+    final String fake = model("") + "<!-- </bpmn:definitions> -->\n";
+    final String laidFake = Layout.addDi(fake);
+    assertTrue(laidFake.endsWith("</bpmn:definitions>\n<!-- </bpmn:definitions> -->\n"));
+  }
+
+  @Test
   public void refusesAModelWithoutAProcess() {
     assertThrows(
         IOException.class,
