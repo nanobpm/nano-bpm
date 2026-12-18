@@ -613,7 +613,6 @@ struct SealDiscovery {
     group: Option<(PathBuf, Option<u64>)>,
     /// The current pass has read the manifest to its end.
     eof: bool,
-    line: String,
     /// The partial line being read (a step can stop mid-line).
     buf: Vec<u8>,
     /// The partial line exceeded `MANIFEST_LINE_MAX` and is being skipped.
@@ -630,8 +629,37 @@ struct SealDiscovery {
 }
 
 /// Most pass-0 offered ordinals [`SealDiscovery`] records (8 bytes each,
-/// 256 KiB total), keeping discovery inside its 1 MiB memory bound.
+/// 256 KiB total), keeping discovery inside [`DISCOVERY_MEMORY_BUDGET`].
 const DISCOVERY_OFFERED_MAX: usize = 32 << 10;
+
+/// Single accounted memory budget for startup seal discovery (#3526).
+const DISCOVERY_MEMORY_BUDGET: usize = 1 << 20;
+
+/// Worst-case bytes [`SealDiscovery`] holds at once, summed from its
+/// constants: the partial-line buffer (`buf`, at most `MANIFEST_LINE_MAX`,
+/// parsed in place as `&str` with invalid UTF-8 rejected, so there is no
+/// decoded or lossily expanded copy); the typed entry parsed from the line,
+/// whose only owned field (`file`) is a substring of it; the path joined from
+/// that `file` and the retained current-group path, each bounded by the line
+/// plus the archive directory (`DISCOVERY_DIR_ALLOWANCE`); the manifest
+/// `BufReader`'s internal buffer; and the offered-ordinal list.
+const DISCOVERY_WORST_CASE_BYTES: usize = MANIFEST_LINE_MAX // buf
+    + MANIFEST_LINE_MAX // parsed `file` (bounded by the line)
+    + 2 * (MANIFEST_LINE_MAX + DISCOVERY_DIR_ALLOWANCE) // joined + group path
+    + DISCOVERY_READER_BUF
+    + DISCOVERY_OFFERED_MAX * std::mem::size_of::<u64>();
+
+/// Allowance for the archive directory prefix of a joined segment path
+/// (Linux `PATH_MAX`).
+const DISCOVERY_DIR_ALLOWANCE: usize = 4 << 10;
+
+/// Capacity of the manifest reader's buffer (`BufReader`'s default).
+const DISCOVERY_READER_BUF: usize = 8 << 10;
+
+const _: () = assert!(
+    DISCOVERY_WORST_CASE_BYTES <= DISCOVERY_MEMORY_BUDGET,
+    "startup seal discovery exceeds its memory budget"
+);
 
 /// Segment groups one [`SealDiscovery::step`] may examine before yielding.
 const DISCOVERY_STEP_GROUPS: usize = 64;
@@ -682,7 +710,6 @@ impl SealDiscovery {
             reader: None,
             group: None,
             eof: false,
-            line: String::new(),
             buf: Vec::new(),
             too_long: false,
             group_idx: 0,
@@ -783,7 +810,10 @@ impl SealDiscovery {
             match File::open(&self.manifest) {
                 Ok(f) => {
                     use std::io::Read as _;
-                    self.reader = Some(std::io::BufReader::new(f.take(self.limit)));
+                    self.reader = Some(std::io::BufReader::with_capacity(
+                        DISCOVERY_READER_BUF,
+                        f.take(self.limit),
+                    ));
                     self.buf.clear();
                     self.too_long = false;
                 }
@@ -807,10 +837,13 @@ impl SealDiscovery {
                     return self.take_group();
                 }
             }
-            self.line.clear();
-            self.line.push_str(&String::from_utf8_lossy(&self.buf));
+            // Parse in place: no decoded copy, and invalid UTF-8 is skipped
+            // rather than lossily expanded (up to 3x) past the budget.
+            let entry = std::str::from_utf8(&self.buf)
+                .ok()
+                .and_then(|line| manifest_entry(&self.dir, line));
             self.buf.clear();
-            let Some((seg, count)) = manifest_entry(&self.dir, &self.line) else {
+            let Some((seg, count)) = entry else {
                 continue;
             };
             match self.group.as_mut() {
@@ -894,16 +927,195 @@ fn read_line_step(
     }
 }
 
+/// The only manifest fields discovery reads. Parsed straight into this typed
+/// shape (other fields are skipped without being materialised), so a line
+/// costs at most its own bytes plus the `file` string, never a full
+/// `serde_json::Value` tree (#3526).
+///
+/// Deserialized by a hand-written map visitor, not the derive: the derive also
+/// binds a JSON array positionally (`["a.gz",5]`) and rejects duplicate keys,
+/// while the earlier `Value::get` reading accepted objects only and kept the
+/// last value of a repeated key. This visitor matches that reading exactly.
+struct ManifestEntryFields {
+    file: String,
+    instances: Option<LenientCount>,
+}
+
+impl<'de> serde::Deserialize<'de> for ManifestEntryFields {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ManifestEntryFields;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a manifest entry object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<ManifestEntryFields, A::Error> {
+                // Last occurrence of a key wins, as in `serde_json::Map`.
+                // A non-string `file` is remembered as such so a later valid
+                // one still wins and a later invalid one still rejects.
+                let mut file: Option<LenientStr> = None;
+                let mut instances = None;
+                while let Some(key) = a.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "file" => file = Some(a.next_value::<LenientStr>()?),
+                        "instances" => instances = Some(a.next_value::<LenientCount>()?),
+                        _ => {
+                            a.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                match file {
+                    Some(LenientStr::Str(file)) => Ok(ManifestEntryFields { file, instances }),
+                    _ => Err(serde::de::Error::custom("missing or non-string `file`")),
+                }
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// `file` as discovery reads it: a string, or anything else (drained as it
+/// streams), so a later duplicate key can still override it.
+enum LenientStr {
+    Str(String),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientStr {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, s: &str) -> Result<LenientStr, E> {
+                Ok(LenientStr::Str(s.to_owned()))
+            }
+            fn visit_string<E>(self, s: String) -> Result<LenientStr, E> {
+                Ok(LenientStr::Str(s))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_unit<E>(self) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientStr, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientStr::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientStr, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientStr::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// `instances` as discovery reads it: a `u64`, or anything else (ignored,
+/// so the count is unknown), matching the earlier `Value::as_u64` reading.
+///
+/// Deserialized by a streaming visitor, never `#[serde(untagged)]`: the
+/// untagged derive buffers the whole value (a large array or object) before
+/// trying a variant, which would break the discovery memory budget (#3526).
+/// Non-`u64` shapes are drained with [`serde::de::IgnoredAny`] as they stream.
+enum LenientCount {
+    Count(u64),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientCount {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientCount;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E>(self, n: u64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Count(n))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_unit<E>(self) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_none<E>(self) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> Result<LenientCount, D2::Error> {
+                d.deserialize_any(V)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientCount, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientCount::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientCount, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientCount::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// One manifest line's segment path and record count, or `None` for a line
 /// that does not parse or names no plain file in `dir`.
 fn manifest_entry(dir: &Path, line: &str) -> Option<(PathBuf, Option<u64>)> {
-    let v = serde_json::from_str::<serde_json::Value>(line.trim_end()).ok()?;
-    let file = v.get("file").and_then(|f| f.as_str())?;
-    if file.contains(['/', '\\']) || file.is_empty() {
+    let e = serde_json::from_str::<ManifestEntryFields>(line.trim_end()).ok()?;
+    if e.file.contains(['/', '\\']) || e.file.is_empty() {
         return None;
     }
-    let n = v.get("instances").and_then(serde_json::Value::as_u64);
-    Some((dir.join(file), n))
+    let n = match e.instances {
+        Some(LenientCount::Count(n)) => Some(n),
+        Some(LenientCount::Other) | None => None,
+    };
+    Some((dir.join(e.file), n))
 }
 
 /// Request header naming the shard on `POST /archive` (same as `/ingest`).
@@ -3178,6 +3390,30 @@ mod tests {
         manifest
     }
 
+    /// A manifest line that is not valid UTF-8 is skipped, never lossily
+    /// decoded: lossy decoding can triple a capped line past the discovery
+    /// memory budget, and would offer a segment named by the U+FFFD rewrite.
+    #[test]
+    fn discovery_skips_invalid_utf8_lines() {
+        let tmp = tmp("seal-utf8");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1)), ("seg-b", Some(1))]);
+        std::fs::write(dir.join("seg-\u{FFFD}"), b"x").unwrap();
+        let mut bytes = std::fs::read(&manifest).unwrap();
+        let split = bytes.iter().position(|b| *b == b'\n').unwrap() + 1;
+        let bad: &[u8] = b"{\"file\":\"seg-\xff\",\"instances\":1}\n";
+        bytes.splice(split..split, bad.iter().copied());
+        std::fs::write(&manifest, bytes).unwrap();
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let (_, offers) = drain_discovery(&mut d);
+        let names: Vec<_> = offers
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["seg-a", "seg-b"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Discovery sums a segment's contiguous manifest lines, propagates a
     /// missing count as `None`, and skips junk, an over-long line and
     /// segments that no longer exist.
@@ -3279,7 +3515,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #3526: a non-`u64` `instances` of any shape (including a large nested
+    /// array or object, drained as it streams) reads as an unknown count.
+    #[test]
+    fn lenient_count_streams_every_non_count_shape() {
+        let big = format!("[{}0]", "[1,{\"a\":[2]}],".repeat(4096));
+        for v in [
+            "null",
+            "-1",
+            "1.5",
+            "true",
+            "\"7\"",
+            "{\"x\":[1,2]}",
+            big.as_str(),
+        ] {
+            let line = format!("{{\"file\":\"a.gz\",\"instances\":{v}}}");
+            let got = manifest_entry(Path::new("/d"), &line);
+            assert_eq!(got, Some((PathBuf::from("/d/a.gz"), None)), "{v:.40}");
+        }
+        let got = manifest_entry(Path::new("/d"), r#"{"file":"a.gz","instances":9}"#);
+        assert_eq!(got, Some((PathBuf::from("/d/a.gz"), Some(9))));
+    }
+
     /// Drains `d`, returning (yields, offers).
+    /// #3526: the typed manifest parse reads exactly what the old
+    /// `serde_json::Value` reading did, for every shape of `file`/`instances`.
+    #[test]
+    fn manifest_entry_typed_parse_matches_value_reading() {
+        fn by_value(dir: &Path, line: &str) -> Option<(PathBuf, Option<u64>)> {
+            let v = serde_json::from_str::<serde_json::Value>(line.trim_end()).ok()?;
+            let file = v.get("file").and_then(|f| f.as_str())?;
+            if file.contains(['/', '\\']) || file.is_empty() {
+                return None;
+            }
+            Some((
+                dir.join(file),
+                v.get("instances").and_then(serde_json::Value::as_u64),
+            ))
+        }
+        let dir = Path::new("/d");
+        let lines = [
+            r#"{"file":"a.gz","instances":3}"#,
+            r#"{"file":"a.gz","instances":3,"extra":{"deep":[1,2,{"x":null}]}}\n"#,
+            r#"{"file":"a.gz"}"#,
+            r#"{"file":"a.gz","instances":null}"#,
+            r#"{"file":"a.gz","instances":-1}"#,
+            r#"{"file":"a.gz","instances":1.5}"#,
+            r#"{"file":"a.gz","instances":"7"}"#,
+            r#"{"file":"a.gz","instances":[1]}"#,
+            r#"{"file":"a\u0067.gz","instances":18446744073709551615}"#,
+            r#"{"file":"","instances":1}"#,
+            r#"{"file":"x/y.gz","instances":1}"#,
+            r#"{"file":"x\\y.gz","instances":1}"#,
+            r#"{"file":3,"instances":1}"#,
+            r#"{"instances":1}"#,
+            r#"[1,2]"#,
+            r#"["a.gz",3]"#,
+            r#"["a.gz"]"#,
+            r#"["a.gz",[1]]"#,
+            r#"{"file":"a.gz","file":"b.gz"}"#,
+            r#"{"file":"a.gz","file":3}"#,
+            r#"{"file":3,"file":"b.gz"}"#,
+            r#"{"file":"a.gz","instances":3,"instances":"x"}"#,
+            r#"{"file":"a.gz","instances":"x","instances":4}"#,
+            r#"not json"#,
+            "",
+        ];
+        for line in lines {
+            assert_eq!(
+                manifest_entry(dir, line),
+                by_value(dir, line),
+                "line {line:?}"
+            );
+        }
+    }
+
     fn drain_discovery(d: &mut SealDiscovery) -> (usize, Vec<(PathBuf, Option<u64>)>) {
         let (mut yields, mut offers) = (0, Vec::new());
         loop {

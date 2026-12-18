@@ -142,6 +142,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                     subscription.state = MessageSubscriptionState::Correlated;
                 }
             }
+            state.resync_live_message_subscription(*subscription_key);
         }
 
         Event::MessageSubscriptionCanceled {
@@ -150,6 +151,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             if let Some(subscription) = state.message_subscriptions.get_mut(subscription_key) {
                 subscription.state = MessageSubscriptionState::Canceled;
             }
+            state.resync_live_message_subscription(*subscription_key);
         }
 
         // A signal subscription was opened on a signal intermediate catch event
@@ -184,6 +186,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                     subscription.state = MessageSubscriptionState::Correlated;
                 }
             }
+            state.resync_live_signal_subscription(*subscription_key);
         }
 
         // An open signal subscription was cancelled because the element it
@@ -194,6 +197,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             if let Some(subscription) = state.signal_subscriptions.get_mut(subscription_key) {
                 subscription.state = MessageSubscriptionState::Canceled;
             }
+            state.resync_live_signal_subscription(*subscription_key);
         }
 
         Event::ConditionalSubscriptionCreated {
@@ -228,6 +232,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                     subscription.state = MessageSubscriptionState::Correlated;
                 }
             }
+            state.resync_live_conditional_subscription(*subscription_key);
         }
 
         // An open conditional subscription was cancelled because the element it
@@ -238,6 +243,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             if let Some(subscription) = state.conditional_subscriptions.get_mut(subscription_key) {
                 subscription.state = MessageSubscriptionState::Canceled;
             }
+            state.resync_live_conditional_subscription(*subscription_key);
         }
 
         // A signal was broadcast: records no durable state (signals are not
@@ -279,6 +285,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             if let Some(subscription) = state.message_subscriptions.get_mut(subscription_key) {
                 subscription.state = MessageSubscriptionState::Canceled;
             }
+            state.resync_live_message_subscription(*subscription_key);
         }
 
         // A match found on the message partition for a subscription whose instance
@@ -310,6 +317,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                     });
                 }
             }
+            state.resync_live_message_subscription(*subscription_key);
         }
 
         // The instance partition answered an ack-paced delivery (#1949). An
@@ -386,6 +394,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                     }
                 }
             }
+            state.resync_live_message_subscription(*subscription_key);
         }
 
         // The instance partition's answer to an ack-paced delivery (#1949),

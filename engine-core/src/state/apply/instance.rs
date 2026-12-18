@@ -935,6 +935,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     if let Some(incident) = state.incidents.get_mut(&incident_key) {
                         incident.state = IncidentState::Resolved;
                     }
+                    state.resync_live_incident(incident_key);
                 }
             }
             if let Some(instance) = state.instances.get_mut(instance_key) {
