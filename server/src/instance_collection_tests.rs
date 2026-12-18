@@ -414,6 +414,29 @@ async fn statistics_metadata_is_cluster_wide() {
             .all(|d| d.process_id != "await-payment" || d.version == 1),
         "precondition: n1's read model has not projected v2"
     );
+    // A v2 instance with no `orderId` raises an incident (the message
+    // correlation key cannot be resolved), so both the v2 version-statistics
+    // row and the incidents-by-definition row exist on every gateway.
+    let body: models::ProcessInstanceCreationInstruction =
+        serde_json::from_value(serde_json::json!({"processDefinitionId": "await-payment"}))
+            .expect("valid creation instruction");
+    let v2_instance = match n0.create_process_instance_impl(&body).await {
+        Ok(apis::process_instance::CreateProcessInstanceResponse::Status200_TheProcessInstanceWasCreated(r)) => {
+            r.process_instance_key.0.parse::<u64>().expect("key")
+        }
+        other => panic!("expected 200 create, got {other:?}"),
+    };
+    let mut incident_message = None;
+    for _ in 0..1000 {
+        if let Ok(errors) = n0.active_incident_errors().await
+            && let Some(e) = errors.iter().find(|e| e.instance.key == v2_instance)
+        {
+            incident_message = Some(e.message.clone());
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+    }
+    let incident_message = incident_message.expect("the v2 instance raised an incident");
     for gateway in [&n0, &n1] {
         let Resp::Status200_TheProcessDefinitionInstanceStatisticResult(r) = gateway
             .get_process_definition_instance_statistics_impl(&None)
@@ -447,6 +470,40 @@ async fn statistics_metadata_is_cluster_wide() {
                 i.active_instances_with_incident_count + i.active_instances_without_incident_count
             })
             .sum();
-        assert_eq!(total, keys.len() as i64);
+        assert_eq!(total, keys.len() as i64 + 1);
+        let names: Vec<_> = v
+            .items
+            .iter()
+            .map(|i| {
+                (
+                    i.process_definition_version,
+                    i.process_definition_name.clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            names,
+            vec![
+                (1, types::Nullable::Null),
+                (2, types::Nullable::Present("Await payment".to_string())),
+            ],
+            "version names on a gateway"
+        );
+        let body: models::IncidentProcessInstanceStatisticsByDefinitionQuery =
+            serde_json::from_value(serde_json::json!({
+                "filter": {"errorHashCode": java_string_hash(&incident_message)}
+            }))
+            .expect("valid query");
+        let apis::incident::GetProcessInstanceStatisticsByDefinitionResponse::Status200_TheProcessInstanceIncidentStatisticsGroupedByProcessDefinitionAreSuccessfullyReturned(r) = gateway
+            .get_process_instance_statistics_by_definition_impl(&body)
+            .await
+            .unwrap()
+        else {
+            panic!("expected 200");
+        };
+        assert_eq!(r.items.len(), 1, "{:?}", r.items);
+        assert_eq!(r.items[0].process_definition_version, 2);
+        assert_eq!(r.items[0].process_definition_name, "Await payment");
+        assert_eq!(r.items[0].active_instances_with_error_count, 1);
     }
 }
