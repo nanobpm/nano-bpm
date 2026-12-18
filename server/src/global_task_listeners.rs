@@ -180,7 +180,8 @@ fn not_found(id: &str) -> models::ProblemDetail {
 impl ServerImpl {
     /// Every global task listener (search), cloned from the replicated state.
     async fn global_task_listener_all(&self) -> Vec<GlobalTaskListener> {
-        self.cluster_variable_read_handle()
+        self.state_read_handle()
+            .await
             .with(|j| j.engine().global_task_listeners().iter().cloned().collect())
             .await
     }
@@ -188,7 +189,8 @@ impl ServerImpl {
     /// One global task listener, looked up inside the engine actor turn.
     async fn global_task_listener_get(&self, id: &str) -> Option<GlobalTaskListener> {
         let id = id.to_string();
-        self.cluster_variable_read_handle()
+        self.state_read_handle()
+            .await
             .with(move |j| j.engine().global_task_listeners().get(&id).cloned())
             .await
     }
