@@ -147,7 +147,7 @@ export function extensionEdits(patches, specDir = SPEC_DIR) {
 export function applyToSpec(specDir, outDir, patches = parse(readFileSync(PATCHES_PATH, 'utf8'))) {
   cpSync(specDir, outDir, { recursive: true });
   const docs = new Map();
-  for (const { file, path, key, value } of extensionEdits(patches)) {
+  for (const { file, path, key, value } of extensionEdits(patches, specDir)) {
     if (!docs.has(file)) docs.set(file, parseDocument(readFileSync(join(outDir, file), 'utf8')));
     const doc = docs.get(file);
     if (!doc.hasIn(path)) throw new Error(`${file}: ${path.join('.')} not found in the spec`);

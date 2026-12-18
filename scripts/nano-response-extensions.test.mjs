@@ -2,7 +2,7 @@
 // strict response-schema validation, derived from spec-patches/patches.yaml
 // and documented in docs/camunda-compatibility.md.
 import assert from 'node:assert/strict';
-import { cpSync, mkdtempSync, readdirSync, readFileSync } from 'node:fs';
+import { cpSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { test } from 'node:test';
@@ -121,4 +121,18 @@ test('--apply-to-spec refuses an extension that upstream already declares', () =
       ]),
     /already upstream/,
   );
+});
+
+test('--apply-to-spec discovers nested response schemas in the supplied spec, not the repo spec', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'nano-ext-'));
+  mkdirSync(join(dir, 'in'));
+  writeFileSync(
+    join(dir, 'in', 'only-here.yaml'),
+    'components:\n  schemas:\n    WidgetResponse:\n      type: object\n      properties:\n        part:\n          $ref: "#/components/schemas/WidgetPart"\n    WidgetPart:\n      type: object\n      properties:\n        id:\n          type: string\n',
+  );
+  applyToSpec(join(dir, 'in'), join(dir, 'out'), [
+    { file: 'only-here.yaml', target: 'components.schemas.WidgetPart.properties', merge: { lag: { type: 'integer' } } },
+  ]);
+  const out = parse(readFileSync(join(dir, 'out', 'only-here.yaml'), 'utf8'));
+  assert.deepEqual(out.components.schemas.WidgetPart.properties.lag, { type: 'integer' });
 });
