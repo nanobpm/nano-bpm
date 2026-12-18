@@ -45,6 +45,20 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use permissions::{AuthorizationResourceType, PermissionType};
 pub use validate::{IdentityRejection, RejectionKind};
 
+/// How one identity record folded into an [`IdentityState`] (#3053).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityApply {
+    /// Applied in full (a sync: every entity it carries was taken or is
+    /// covered by a newer local change).
+    Applied,
+    /// Skipped as older than this state: idempotent replay, nothing owed.
+    Stale,
+    /// A whole-state sync merged, but refused an entity this state cannot
+    /// prove it saw deleted (a missed legacy create): the sync is owed again
+    /// from a fresher capture, or a stamped full sync.
+    Incomplete,
+}
+
 /// An engine key (the same `u64` as `crate::Key`; restated here so this
 /// leaf module stays below `state` in the module layering).
 pub type Key = u64;
@@ -971,6 +985,14 @@ impl IdentityState {
     /// (#2803), so a delayed sync or delta never rewinds an entity.
     /// Returns whether the record was applied (completely, for a sync).
     pub fn apply(&mut self, record: &IdentityRecord, revision: u64) -> bool {
+        self.apply_outcome(record, revision) == IdentityApply::Applied
+    }
+
+    /// [`apply`](Self::apply), telling a skipped stale record apart from a
+    /// whole-state sync merged incompletely (#3053): the latter refused a
+    /// missing legacy entity, so its deliverer must retry with a fresher
+    /// seed, while a stale record is simply idempotent replay.
+    pub fn apply_outcome(&mut self, record: &IdentityRecord, revision: u64) -> IdentityApply {
         use revision::{admit, Admission, RecordShape};
         // An unstamped seed (captured before the first stamped change, or
         // from an older binary) reaching a state that holds stamped changes
@@ -979,7 +1001,7 @@ impl IdentityState {
         // with no stamped history replaces as before.
         if let IdentityRecord::Synced(state) = record {
             if state.revision == 0 && self.revision != 0 {
-                return self.merge_older_sync(state);
+                return Self::sync_outcome(self.merge_older_sync(state));
             }
         }
         let entity = record.entity_key();
@@ -993,7 +1015,7 @@ impl IdentityState {
         // a legacy change this replica genuinely missed is repaired only by
         // an authoritative full sync.
         if revision == 0 && self.revision != 0 && entity.is_some() {
-            return false;
+            return IdentityApply::Stale;
         }
         let (current, incoming, shape) = match (record, &entity) {
             (IdentityRecord::Synced(state), _) => {
@@ -1019,9 +1041,9 @@ impl IdentityState {
                 // An older whole-state sync still repairs every entity this
                 // state holds no newer change to (#2803).
                 if let IdentityRecord::Synced(state) = record {
-                    return self.merge_older_sync(state);
+                    return Self::sync_outcome(self.merge_older_sync(state));
                 }
-                return false;
+                return IdentityApply::Stale;
             }
         };
         self.fold(record);
@@ -1036,7 +1058,15 @@ impl IdentityState {
             }
             None => self.revision = next,
         }
-        true
+        IdentityApply::Applied
+    }
+
+    fn sync_outcome(complete: bool) -> IdentityApply {
+        if complete {
+            IdentityApply::Applied
+        } else {
+            IdentityApply::Incomplete
+        }
     }
 
     /// Every entity this state holds, as the record creating it, keyed by
