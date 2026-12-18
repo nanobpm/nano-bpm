@@ -683,6 +683,16 @@ struct OffheapValidated {
     reads: u64,
 }
 
+impl OffheapValidated {
+    /// Drops `key`'s cached proof: called whenever its off-heap row is
+    /// (re)written or removed, so a replacement row is re-peeked by the next
+    /// capture instead of inheriting the old row's validation (#3579 review).
+    fn forget(&mut self, key: Key) {
+        self.spilled.remove(&key);
+        self.cold.remove(&key);
+    }
+}
+
 pub struct Journal {
     engine: Engine,
     /// Global partition id this journal's engine owns (0 for single-partition).
@@ -4403,6 +4413,7 @@ impl Journal {
                 let Some(snapshot) = self.engine.snapshot_instance(key) else {
                     continue;
                 };
+                self.offheap_validated.forget(key);
                 if store.put_cold(key, &snapshot).is_ok() {
                     // Total: `self.cold` is `Some` for the whole sweep (bound
                     // above and never cleared here).
@@ -4501,6 +4512,7 @@ impl Journal {
                 let Some(snapshot) = self.engine.snapshot_instance(key) else {
                     continue;
                 };
+                self.offheap_validated.forget(key);
                 if store.put_cold(key, &snapshot).is_ok() {
                     // Total: `self.cold` is `Some` for the whole sweep (bound
                     // above and never cleared here).
@@ -4530,6 +4542,7 @@ impl Journal {
         let Some(snapshot) = self.engine.snapshot_instance_unpinned(key) else {
             return false;
         };
+        self.offheap_validated.forget(key);
         if store.put_cold(key, &snapshot).is_err() {
             self.engine.rehydrate_instance(snapshot);
             return false;
@@ -5725,6 +5738,7 @@ impl Journal {
     /// (see `spill_charge`). Every rehydrate outside the shed loop's own
     /// failed-write rollback goes through here.
     fn rehydrate_variables(&mut self, key: Key, variables: Arc<BTreeMap<String, Value>>) {
+        self.offheap_validated.forget(key);
         self.engine.rehydrate_variables(key, variables);
         self.spill_charge = self.spill_charge.saturating_add(1);
     }
@@ -5767,6 +5781,7 @@ impl Journal {
                     // Total: the early return above guarantees at least one of
                     // varstore / spill_store is `Some`; with varstore `None`
                     // here, the spill store is present by construction.
+                    self.offheap_validated.forget(key);
                     spill.put(key, &vars).is_ok()
                 } else {
                     false
@@ -7715,8 +7730,11 @@ impl Journal {
         // Incremental (#3579): only rows not proven present by an earlier capture
         // are peeked; a pending writer failure or new store wiring revalidates
         // every row. The decision is the pure kernel `rows_to_check`.
+        // Consume BOTH flags unconditionally: a short-circuit would leave
+        // `stale` set and buy a second full revalidation next capture.
         let signalled = self.offheap_validated.signal.take();
-        let revalidate_all = signalled || std::mem::take(&mut self.offheap_validated.stale);
+        let stale = std::mem::take(&mut self.offheap_validated.stale);
+        let revalidate_all = signalled || stale;
         if revalidate_all {
             self.offheap_validated.spilled.clear();
             self.offheap_validated.cold.clear();
@@ -7731,6 +7749,17 @@ impl Journal {
             .filter(|i| i.variables_spilled)
             .map(|i| i.key)
             .collect();
+        // Prune BEFORE validating (#3579 review): an early return on an
+        // unreadable row must not leave keys of instances that left the
+        // off-heap set cached, or the cache grows with completed work
+        // throughout a snapshot outage.
+        {
+            let spilled_now: std::collections::BTreeSet<Key> =
+                spilled_keys.iter().copied().collect();
+            self.offheap_validated
+                .spilled
+                .retain(|k| spilled_now.contains(k));
+        }
         let spilled_known: Vec<bool> = spilled_keys
             .iter()
             .map(|k| self.offheap_validated.spilled.contains(k))
@@ -7789,6 +7818,10 @@ impl Journal {
             .as_ref()
             .map(|c| c.index.keys().collect())
             .unwrap_or_default();
+        {
+            let cold_now: std::collections::BTreeSet<Key> = cold_keys.iter().copied().collect();
+            self.offheap_validated.cold.retain(|k| cold_now.contains(k));
+        }
         let cold_known: Vec<bool> = cold_keys
             .iter()
             .map(|k| self.offheap_validated.cold.contains(k))
@@ -7836,17 +7869,10 @@ impl Journal {
         }
         self.fold_succeeded();
 
-        // Prune the cache to the current off-heap set: a key that left it (its
-        // row removed by the journal) must be re-checked if it ever returns as a
-        // different row, and finished instances must not accumulate (#3579).
-        let spilled_now: std::collections::BTreeSet<Key> = spilled_keys.into_iter().collect();
-        self.offheap_validated
-            .spilled
-            .retain(|k| spilled_now.contains(k) && !orphans.contains(k));
-        let cold_now: std::collections::BTreeSet<Key> = cold_keys.into_iter().collect();
-        self.offheap_validated
-            .cold
-            .retain(|k| cold_now.contains(k) && !orphans.contains(k));
+        // Orphans are never cached as validated (#3579).
+        for key in &orphans {
+            self.offheap_validated.forget(*key);
+        }
 
         // Journal the VariablesLost incident for each orphan BEFORE the seal
         // (#1384), mirroring `try_engine_snapshot_quarantining_with_incidents`.

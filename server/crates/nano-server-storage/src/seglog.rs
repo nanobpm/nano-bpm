@@ -5354,6 +5354,113 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #3579 review: a row rehydrated and re-spilled between captures is a NEW
+    /// row; the capture must re-peek it rather than inherit the old row's
+    /// validation, so a missing replacement is caught during capture.
+    #[test]
+    fn streaming_capture_repeeks_a_row_respilled_between_captures() {
+        use nanobpmn_engine_core::Value;
+
+        let dir = temp_dir("streaming-respill-repeek");
+        let (mut journal, _recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut vars = std::collections::BTreeMap::new();
+        vars.insert("data".to_string(), Value::Str("p".to_string()));
+        let events = journal
+            .apply_synced(Command::create_instance_with("demo", vars))
+            .unwrap();
+        let key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_cold_spill(Arc::clone(&store), 0, 0);
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("first capture");
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).expect("first write");
+
+        // Restore and re-spill with no capture in between, then lose the new row.
+        journal.rehydrate_all_cold();
+        assert_eq!(journal.force_cold_spill_all(), 1);
+        store.forget(&[key]).expect("delete the replacement row");
+
+        let before = journal.offheap_validation_reads();
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("capture must quarantine, not abort");
+        assert_eq!(
+            journal.offheap_validation_reads() - before,
+            1,
+            "re-spilled row re-peeked"
+        );
+        assert!(
+            !cold_keys.contains(&key),
+            "lost replacement row excluded during capture"
+        );
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered)
+            .expect("the write succeeds without the lost row");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3579 review: a writer-failure signal overlapping a store rewiring costs
+    /// ONE full revalidation, not two (both flags are consumed together).
+    #[test]
+    fn overlapping_invalidation_signals_revalidate_once() {
+        use nanobpmn_engine_core::Value;
+
+        let dir = temp_dir("streaming-overlap-signals");
+        let (mut journal, _recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut keys = Vec::new();
+        for i in 0..2 {
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+            let events = journal
+                .apply_synced(Command::create_instance_with("demo", vars))
+                .unwrap();
+            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
+        }
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_cold_spill(Arc::clone(&store), 0, 0);
+        assert_eq!(journal.force_cold_spill_all(), 2);
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("first capture");
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).expect("first write");
+
+        // Raise the writer-failure signal...
+        store.forget(&[keys[0]]).expect("delete a validated row");
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("second capture");
+        assert!(write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).is_err());
+        // ...and mark the cache stale by wiring a variable spill store.
+        journal.set_spill(Arc::clone(&store), usize::MAX);
+
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("full revalidation");
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).expect("write");
+        let before = journal.offheap_validation_reads();
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("unchanged capture");
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).expect("write");
+        assert_eq!(
+            journal.offheap_validation_reads() - before,
+            0,
+            "the stale flag was consumed by the first full revalidation"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// RED for #1463 (multi-partition arm): the combined `msnapshot.bin` write
     /// must stream every owned partition's cold set too — one partition's
     /// cold-spilled instances must not be folded into memory, and a reopen
