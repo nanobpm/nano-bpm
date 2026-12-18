@@ -24614,11 +24614,14 @@ async fn restart_during_backoff_rearms_the_wake_and_serves_the_long_poll() {
     // process-local wake task is scheduled (that is what a bounce drops).
     let backoff_ms: u64 = 1_500;
     let (events, _commit) = server
-        .apply_job_command_direct(
+        .apply_job_command_direct_ref(
             job_key,
             Command::fail_job_with_backoff(job_key, 2, "flaky upstream", backoff_ms as i64),
+            None,
+            |result| result,
         )
         .await
+        .expect("the round-trip answers in time")
         .expect("the fail applies");
     let backoff_until = events
         .iter()
