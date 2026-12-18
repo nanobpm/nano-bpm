@@ -240,13 +240,29 @@ export function staticCredentialViolations(text) {
 
 const unquote = (t) => t.replace(/["']/g, '');
 
+/**
+ * The shell words of a command line, quotes removed (#3543 review). Adjacent quoted and unquoted
+ * fragments form ONE word (`"$D"/../x` is `$D/../x`), so a path check never sees a truncated
+ * prefix. The single tokenizer for every parser in this guard.
+ */
+export function shellWords(line) {
+  return (line.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? []).map(unquote);
+}
+
 /** The S3 writes in a shell text: `{ src, key, createOnly }` (downloads from s3:// are skipped). */
 export function s3Writes(run) {
   const out = [];
-  for (const cmd of joinContinuations(run).split(/\n|;|&&|\|\||\bdo\b|\bthen\b/)) {
-    const toks = (cmd.match(/"[^"]*"|'[^']*'|\S+/g) ?? []).map(unquote);
+  // A command substitution (`r="$(aws ...)"`, `` `aws ...` ``) still runs the write: its body is
+  // a command of its own, so substitution boundaries (and pipes) split commands too (#3543 review).
+  const flat = joinContinuations(run).replace(/"?\$\(|\)"?|`/g, '\n');
+  for (const cmd of flat.split(/\n|;|&&|\|\||\||\bdo\b|\bthen\b/)) {
+    const toks = shellWords(cmd);
     const i = toks.findIndex((t, k) => t === 'aws' && (toks[k + 1] === 's3' || toks[k + 1] === 's3api'));
-    if (i < 0) continue;
+    if (i < 0) {
+      // Fail closed: a write the detector sees but this parser cannot is never silently skipped.
+      if (S3_WRITE.test(cmd)) out.push({ src: '', key: '', createOnly: false, unparsed: cmd.trim() });
+      continue;
+    }
     if (toks[i + 1] === 's3' && /^(?:cp|sync|mv)$/.test(toks[i + 2] ?? '')) {
       const pos = toks.slice(i + 3).filter((t, k, a) => !t.startsWith('-') && !(k > 0 && /^--(?:content-type|cache-control|exclude|include|region|storage-class)$/.test(a[k - 1])));
       const [src = '', dst = ''] = pos;
@@ -270,7 +286,11 @@ export function s3MirrorViolations(run, dir) {
   const why = [];
   const text = unquote(joinContinuations(run));
   const d = dir ? unquote(dir).replace(/\/+$/, '') : null;
-  for (const { src, key, createOnly } of s3Writes(run)) {
+  for (const { src, key, createOnly, unparsed } of s3Writes(run)) {
+    if (unparsed !== undefined) {
+      why.push(`cannot parse the S3 write ${JSON.stringify(unparsed)}: write it as a plain \`aws s3 ...\` / \`aws s3api put-object ...\` command`);
+      continue;
+    }
     const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
     const generated = (f) => /^[\w.-]+$/.test(f) && new RegExp(`>\\s*${esc(f)}(?:\\s|$)`).test(text);
     // No `..` component: `<dir>/../x` is lexically under the dir but resolves outside it.
@@ -498,7 +518,12 @@ export function binaryViolations(raw) {
         if (/\bdist\b/.test(t.text)) why.push(`${name}: mirror only the verified published copy, never the local \`dist\``);
       // The mirror reads exactly the directory the published-release verifier checked (#2460).
       const verifiedDir = postAt >= 0
-        ? (joinContinuations(steps[postAt].text).match(/verify-published-release\.sh\s+(?:"[^"]*"|'[^']*'|\S+)\s+(?:"[^"]*"|'[^']*'|\S+)\s+("[^"]*"|'[^']*'|\S+)/)?.[1] ?? null)
+        ? (() => {
+          const line = joinContinuations(steps[postAt].text).split('\n').find((l) => /verify-published-release\.sh/.test(l)) ?? '';
+          const w = shellWords(line);
+          const k = w.findIndex((x) => /verify-published-release\.sh$/.test(x));
+          return k >= 0 ? (w[k + 3] ?? null) : null;
+        })()
         : null;
       for (const t of steps) {
         const run = typeof t.obj?.run === 'string' ? t.obj.run : '';
@@ -1476,6 +1501,22 @@ test('binaryViolations: the S3 mirror source is bound to the verifier output dir
   assert.match(why(GOOD.replace(mirror, '      - run: aws s3api put-object --if-none-match \'*\' --bucket b --key latest/x --body "$RUNNER_TEMP/published/../x"')), /verified output dir/);
   assert.match(why(GOOD.replace(mirror,
     '      - run: |\n          for f in "$RUNNER_TEMP"/published/../*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
+  // Adjacent quoted/unquoted fragments are one shell word (#3543 review).
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/published"/../unverified/x s3://b/latest/x')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3api put-object --if-none-match \'*\' --bucket b --key latest/x --body "$RUNNER_TEMP/published"/../unverified/x')), /verified output dir/);
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP"/published/x s3://b/latest/x')), []);
+  // The verifier's dir argument spelled with adjacent fragments is read whole, not as `$RUNNER_TEMP`.
+  const split = GOOD.replace('"$RUNNER_TEMP/published" .github', '"$RUNNER_TEMP"/published .github');
+  assert.notEqual(split, GOOD);
+  assert.deepEqual(binaryViolations(split), []);
+  assert.match(binaryViolations(split.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/other/x" s3://b/latest/x')).join('\n'), /verified output dir/);
+  assert.deepEqual(shellWords('a "$D"/x \'y\'z "p q"'), ['a', '$D/x', 'yz', 'p q']);
+  // Captured output still runs the write: parsed, or fail closed (#3543 review).
+  for (const c of ['result="$(aws s3api put-object --bucket b --key processos/v1/x --body other/x)"',
+    'r=$(aws s3 cp other/x s3://b/latest/x)', 'r=`aws s3 cp other/x s3://b/latest/x`'])
+    assert.match(why(GOOD.replace(mirror, `      - run: ${c}`)), /verified output dir/, c);
+  assert.match(why(GOOD.replace(mirror, '      - run: result="$(aws s3api put-object --bucket b --key processos/v1/x --body other/x)"')), /create-only/);
+  assert.match(s3MirrorViolations('x=1 eval "aws s3 cp a s3://b/c"', '/d').join('\n'), /cannot parse|verified output dir/);
 });
 
 test('publishesBinaryAssets: an s3api-only publishing job is detected and enforced (#3543 review)', () => {
