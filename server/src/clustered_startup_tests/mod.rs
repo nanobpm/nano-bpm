@@ -18758,25 +18758,159 @@ async fn rf3_repair_fails_closed_off_leader_and_queued_tick_rechecks() {
 }
 
 /// Moves partition `p`'s leadership to `nodes[to]` (an up-to-date follower
-/// calls an election) and waits until every node agrees.
-async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
-    let leader_of = |n: &ServerImpl| {
+/// calls an election) and waits until every node agrees. The one canonical
+/// leadership-transfer helper for the RF=3 suites (#3055).
+pub(super) async fn rf3_transfer_leadership(nodes: [&ServerImpl; 3], p: u64, to: usize) {
+    rf3_transfer_leadership_polling(nodes, p, to, std::time::Duration::from_millis(20)).await;
+}
+
+/// Whether the transfer target should call an election now (#3055).
+///
+/// Only a FOLLOWER whose log is at least every replica's may campaign:
+/// - re-electing a CANDIDATE bumps its term and abandons the vote in flight;
+/// - a LAGGING target can never win a vote (every peer holds a longer log),
+///   yet each election still raises its term, deposing whichever peer leads
+///   — the only node that could replicate the missing entries to it. A poll
+///   faster than an election timeout then runs the target's term away from
+///   every peer's, and the group never re-forms (the livelock that failed
+///   `by_key_reads_reach_the_owner_read_model_while_a_peer_leads` on a loaded
+///   runner).
+fn rf3_should_campaign(
+    state: openraft::ServerState,
+    last_log: Option<u64>,
+    max_peer_last_log: Option<u64>,
+) -> bool {
+    state == openraft::ServerState::Follower && last_log >= max_peer_last_log
+}
+
+/// Whether an earlier election trigger is still unacknowledged (#3055).
+///
+/// `trigger().elect()` only enqueues a command; the core runs each queued
+/// election unconditionally, so a second trigger enqueued before the first
+/// is processed restarts the candidacy the first one started and discards
+/// its votes. A trigger issued at `term` is acknowledged once the target's
+/// metrics report a higher term (the election ran). `stale` bounds the wait
+/// so a trigger the core dropped cannot wedge the transfer.
+fn rf3_trigger_outstanding(pending_term: Option<u64>, current_term: u64, stale: bool) -> bool {
+    match pending_term {
+        Some(t) => current_term <= t && !stale,
+        None => false,
+    }
+}
+
+#[test]
+fn rf3_trigger_outstanding_until_the_core_acknowledges_it() {
+    assert!(!rf3_trigger_outstanding(None, 3, false));
+    // Delayed core: metrics still show the trigger-time term.
+    assert!(rf3_trigger_outstanding(Some(3), 3, false));
+    // The election ran: the term moved past the trigger-time term.
+    assert!(!rf3_trigger_outstanding(Some(3), 4, false));
+    // A dropped trigger never wedges the transfer.
+    assert!(!rf3_trigger_outstanding(Some(3), 3, true));
+}
+
+#[test]
+fn rf3_should_campaign_only_as_an_up_to_date_follower() {
+    use openraft::ServerState as S;
+    assert!(rf3_should_campaign(S::Follower, Some(7), Some(7)));
+    assert!(rf3_should_campaign(S::Follower, None, None));
+    assert!(!rf3_should_campaign(S::Follower, Some(6), Some(7)));
+    assert!(!rf3_should_campaign(S::Follower, None, Some(1)));
+    assert!(!rf3_should_campaign(S::Candidate, Some(7), Some(7)));
+    assert!(!rf3_should_campaign(S::Leader, Some(7), Some(7)));
+    assert!(!rf3_should_campaign(S::Learner, Some(7), Some(7)));
+}
+
+/// [`rf3_transfer_leadership`] with an explicit poll interval.
+async fn rf3_transfer_leadership_polling(
+    nodes: [&ServerImpl; 3],
+    p: u64,
+    to: usize,
+    poll: std::time::Duration,
+) {
+    let metrics_of = |n: &ServerImpl| {
         n.raft_registry()
             .get(p)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .map(|part| part.raft.metrics().borrow().clone())
     };
-    for _ in 0..500 {
-        if nodes.iter().all(|n| leader_of(n) == Some(to as u64)) {
+    // Only the target may campaign while leadership moves. A follower's
+    // triggered election is always refused while its peers hold the
+    // incumbent's leader lease; it still deposes the incumbent, and the
+    // deposed incumbent's own election timer then races the target's. Left
+    // enabled, the incumbent can win that race on every attempt (#3055).
+    let set_peer_elections = |enabled: bool| {
+        for (i, n) in nodes.iter().enumerate() {
+            if i != to
+                && let Some(part) = n.raft_registry().get(p)
+            {
+                part.raft.runtime_config().elect(enabled);
+            }
+        }
+    };
+    set_peer_elections(false);
+    // The term and time of the last unacknowledged election trigger.
+    let mut pending: Option<(u64, std::time::Instant)> = None;
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while std::time::Instant::now() < deadline {
+        let views: Vec<_> = nodes.iter().map(|n| metrics_of(n)).collect();
+        if views
+            .iter()
+            .all(|m| m.as_ref().and_then(|m| m.current_leader) == Some(to as u64))
+        {
+            set_peer_elections(true);
             return;
         }
-        if leader_of(nodes[to]) != Some(to as u64)
+        let max_peer_last_log = views
+            .iter()
+            .filter_map(|m| m.as_ref().and_then(|m| m.last_log_index))
+            .max();
+        if let Some(Some(target)) = views.get(to)
+            && target.current_leader != Some(to as u64)
+            && !rf3_trigger_outstanding(
+                pending.map(|(t, _)| t),
+                target.current_term,
+                pending.is_some_and(|(_, at)| at.elapsed() > std::time::Duration::from_secs(2)),
+            )
+            && rf3_should_campaign(target.state, target.last_log_index, max_peer_last_log)
             && let Some(part) = nodes[to].raft_registry().get(p)
         {
+            pending = Some((target.current_term, std::time::Instant::now()));
             part.raft.trigger().elect().await.ok();
         }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        tokio::time::sleep(poll).await;
+        tokio::task::yield_now().await;
     }
-    panic!("node {to} never became the agreed leader of partition {p}");
+    set_peer_elections(true);
+    let views: Vec<String> = nodes
+        .iter()
+        .map(|n| match metrics_of(n) {
+            Some(m) => format!(
+                "{{state {:?}, vote {}, leader {:?}, last_log {:?}, applied {:?}}}",
+                m.state, m.vote, m.current_leader, m.last_log_index, m.last_applied
+            ),
+            None => "{no group}".to_string(),
+        })
+        .collect();
+    panic!("node {to} never became the agreed leader of partition {p}: {views:?}");
+}
+
+/// #3055: re-triggering an election while the target is still a CANDIDATE
+/// bumps its term and abandons the vote in flight, so a poll faster than a
+/// vote round trip (a loaded CI runner) livelocks the transfer. The helper
+/// must converge even when it polls with no delay at all.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_transfer_leadership_converges_under_a_tight_poll() {
+    let (node0, node1, node2) = boot_rf3_intake_cluster().await;
+    let nodes = [&node0, &node1, &node2];
+    rf3_transfer_leadership_polling(nodes, 0, 1, std::time::Duration::ZERO).await;
+    rf3_transfer_leadership_polling(nodes, 0, 2, std::time::Duration::ZERO).await;
+    for node in nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
 }
 
 /// Whether every replica of partitions 1 and 2 lacks `process_id`.
@@ -19671,28 +19805,7 @@ async fn by_key_reads_reach_the_owner_read_model_while_a_peer_leads() {
 
     // Move partition 0's leadership off its owner (node 0) to node 1, with
     // the owner alive and following.
-    let leader_of = |node: &ServerImpl| {
-        node.raft_registry()
-            .get(0)
-            .and_then(|part| part.raft.metrics().borrow().current_leader)
-    };
-    let mut moved = false;
-    for _ in 0..LEADER_SHIP_POLL_ITERS {
-        if [&node0, &node1, &node2]
-            .iter()
-            .all(|n| leader_of(n) == Some(1))
-        {
-            moved = true;
-            break;
-        }
-        if leader_of(&node1) != Some(1)
-            && let Some(part) = node1.raft_registry().get(0)
-        {
-            part.raft.trigger().elect().await.ok();
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
-    assert!(moved, "every node agrees node 1 leads partition 0");
+    rf3_transfer_leadership([&node0, &node1, &node2], 0, 1).await;
 
     // Every node routes the read to the owner's read model; the owner
     // serves it locally.
