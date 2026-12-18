@@ -284,3 +284,22 @@ fn validation_preserves_the_submitted_job_type_verbatim() {
         validate_global_task_listener("l", Some("  \t"), Some(&events), None, None, None).is_err()
     );
 }
+
+/// Every job type the registry accepts must mint a job: a type longer than
+/// `MAX_JOB_TYPE_LENGTH` is rejected for both literal shapes (a `=`-prefixed
+/// literal is quoted as FEEL, whose result is capped), and the boundary
+/// length is accepted (#3363 review).
+#[test]
+fn validation_caps_the_job_type_length_for_every_literal_shape() {
+    use nanobpmn_engine_core::MAX_JOB_TYPE_LENGTH;
+    let events = [models::GlobalTaskListenerEventTypeEnum::Creating];
+    let check =
+        |t: &str| validate_global_task_listener("l", Some(t), Some(&events), None, None, None);
+    for prefix in ["", "="] {
+        let at = format!("{prefix}{}", "x".repeat(MAX_JOB_TYPE_LENGTH - prefix.len()));
+        assert!(check(&at).is_ok(), "{prefix:?} at the limit is accepted");
+        let over = format!("{at}x");
+        let err = check(&over).expect_err("over the limit is rejected");
+        assert!(err.contains("at most"), "{err}");
+    }
+}

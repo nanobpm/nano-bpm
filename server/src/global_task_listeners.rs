@@ -13,7 +13,7 @@
 use nanobpm_gateway_rest::{apis, models};
 use nanobpmn_engine_core::{
     Command, DEFAULT_GLOBAL_LISTENER_RETRIES, Event, GlobalListenerSource, GlobalTaskListener,
-    GlobalTaskListenerEventType, ProblemKind,
+    GlobalTaskListenerEventType, MAX_JOB_TYPE_LENGTH, ProblemKind,
 };
 use nanobpmn_search::query;
 
@@ -69,7 +69,8 @@ pub(crate) fn global_task_listener_result(
 }
 
 /// Validates a create/update body into an engine listener (Zeebe
-/// `GlobalListenerValidator` parity): a non-blank job type, at least one
+/// `GlobalListenerValidator` parity): a non-blank job type of at most
+/// [`MAX_JOB_TYPE_LENGTH`] characters, at least one
 /// event type, and positive retries. `Err` is the 400 detail.
 pub(crate) fn validate_global_task_listener(
     id: &str,
@@ -86,6 +87,16 @@ pub(crate) fn validate_global_task_listener(
     let job_type = job_type.unwrap_or_default();
     if job_type.trim().is_empty() {
         errors.push("No type provided.".to_string());
+    }
+    // A listener job type longer than a job type may be can never mint a
+    // job: a `=`-prefixed literal is quoted as a FEEL string, whose result is
+    // capped at `MAX_JOB_TYPE_LENGTH` (#3363 review). Reject it up front for
+    // every literal, so whatever the registry accepts always mints.
+    let type_len = job_type.chars().count();
+    if type_len > MAX_JOB_TYPE_LENGTH {
+        errors.push(format!(
+            "The type must be at most {MAX_JOB_TYPE_LENGTH} characters, but was {type_len}."
+        ));
     }
     let mut types: Vec<GlobalTaskListenerEventType> = Vec::new();
     match event_types {

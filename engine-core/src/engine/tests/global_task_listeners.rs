@@ -387,3 +387,18 @@ fn distributed_cluster_variable_delete_copy_restates_the_earlier_write() {
     }
     .eventless_success_restates_earlier_write());
 }
+
+/// #3363 review: a `=`-prefixed literal at the longest job type the server
+/// accepts (`MAX_JOB_TYPE_LENGTH`) still mints its listener job verbatim,
+/// with quotes and backslashes in it, rather than failing FEEL's result cap.
+#[test]
+fn eq_prefixed_literal_at_the_job_type_limit_mints_verbatim() {
+    let raw = format!("=\"\\{}", "x".repeat(crate::MAX_JOB_TYPE_LENGTH - 3));
+    assert_eq!(raw.chars().count(), crate::MAX_JOB_TYPE_LENGTH);
+    let mut engine = Engine::new();
+    deploy_user_task(&mut engine, false);
+    create(&mut engine, global("g", &raw, &[G::Creating], 0, false));
+    let created = engine.apply_command(Command::create_instance("p")).unwrap();
+    let (_, job_type, _) = listener_job(&created).expect("listener job minted");
+    assert_eq!(job_type, raw);
+}

@@ -22,7 +22,8 @@ fn listener_chain_order_is_a_grouped_permutation() {
     let model_len: usize = kani::any();
     kani::assume(model_len <= 1);
     let mut buf = [Slot::Model(0); 4];
-    let len = fill_chain(model_len, &priorities, &after, &mut buf);
+    let mut scratch = [Slot::Model(0); 3];
+    let len = fill_chain(model_len, &priorities, &after, &mut buf, &mut scratch);
     assert!(len == 3 + model_len);
     let out = &buf[..len];
     let mut seen = [false; 3];

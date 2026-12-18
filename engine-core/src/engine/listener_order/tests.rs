@@ -44,12 +44,13 @@ fn mismatched_lengths_use_the_common_prefix() {
     assert_eq!(order_chain(0, &[1, 2], &[false]), vec![Slot::Global(0)]);
 }
 
-/// Exhaustive equivalence with the reference up to 4 globals, priorities in
+/// Exhaustive equivalence with the reference up to 6 globals (three merge
+/// passes, odd and even run splits), priorities in
 /// {-1, 0, 1} and up to 2 model listeners.
 #[test]
 fn kernel_matches_reference_exhaustively() {
     let vals = [-1i32, 0, 1];
-    for n in 0..=4usize {
+    for n in 0..=6usize {
         let combos = 3usize.pow(n as u32) * (1usize << n);
         for c in 0..combos {
             let mut rest = c;
@@ -70,4 +71,14 @@ fn kernel_matches_reference_exhaustively() {
             }
         }
     }
+}
+
+/// #3363 review: a large registry with priorities rising in id order (the
+/// insertion sort's quadratic worst case) orders like the reference.
+#[test]
+fn large_registry_matches_reference() {
+    let n = 2_000usize;
+    let prios: Vec<i32> = (0..n).map(|i| (i / 3) as i32).collect();
+    let after: Vec<bool> = (0..n).map(|i| i % 7 == 0).collect();
+    assert_eq!(order_chain(2, &prios, &after), reference(2, &prios, &after));
 }
