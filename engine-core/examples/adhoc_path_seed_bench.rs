@@ -2,9 +2,10 @@
 //! activates `N` tools at once, each with a per-call path seed (`toolCall`,
 //! `toolCallResult`); the bench then completes every tool job and times the
 //! drain. The timings are end-to-end: path-seed cleanup is keyed by the tool's
-//! `#innerInstance` (#3082), but the drain also includes per-completion scans
-//! and output-collection copying (tracked in #3562), so the `seeded` rows can
-//! grow super-linearly without any seed-cleanup regression. The seed-cleanup
+//! `#innerInstance` (#3082), and the per-completion scans and output-collection
+//! copies that made the drain quadratic are gone (#3562; pinned by
+//! `engine::tests::adhoc_drain_scaling`), so per-completion cost should stay
+//! roughly flat as `N` grows. The seed-cleanup
 //! correctness check is the assertion that no path seed survives the drain.
 //!
 //! The `legacy` rows run the legacy (pre-#2906) ad-hoc semantics, which

@@ -74,6 +74,14 @@ pub struct ElementResourceIndex {
     pub conditional_subscriptions: ResourceIndex,
     /// `(instance_key, user-task key)` for every user-task record (#3010).
     pub user_tasks: BTreeSet<(Key, Key)>,
+    /// `(instance_key, job key)` of every job that still holds secret
+    /// provenance (#3562). Empty in the common case, so the per-write
+    /// provenance revocation and the equal-write suppression check read
+    /// `O(log n + provenance jobs)` instead of walking every job of the
+    /// instance (which made draining `n` ad-hoc tools `O(n²)`). Tracks
+    /// `Job::secret_provenance`: [`State::put_job`] and
+    /// [`State::resync_provenance_job`] are its writers.
+    pub provenance_jobs: BTreeSet<(Key, Key)>,
     /// The per-instance live index (#2821), derived alongside so the
     /// rebuild and the drift assertion cover it too.
     pub live: LiveResourceIndex,
@@ -499,6 +507,11 @@ impl State {
     pub fn put_job(&mut self, job: Job) {
         let new = pair(&job);
         let key = job.key;
+        if let Some(old) = self.jobs.get(&key) {
+            self.element_resources
+                .provenance_jobs
+                .remove(&(old.instance_key, key));
+        }
         if let Some(old) = self.jobs.insert(key, job) {
             let ix = &mut self.element_resources;
             ix.jobs.remove(&pair(&old));
@@ -510,6 +523,27 @@ impl State {
         }
         self.element_resources.jobs.insert(new);
         self.resync_live_job(key);
+        self.resync_provenance_job(key);
+    }
+    /// Re-reads job `key`'s secret provenance into the provenance index
+    /// (#3562). Call after any write to `Job::secret_provenance`.
+    pub fn resync_provenance_job(&mut self, key: Key) {
+        if let Some(job) = self.jobs.get(&key) {
+            let entry = (job.instance_key, key);
+            if job.secret_provenance.is_empty() {
+                self.element_resources.provenance_jobs.remove(&entry);
+            } else {
+                self.element_resources.provenance_jobs.insert(entry);
+            }
+        }
+    }
+    /// Keys of the jobs of instance `ik` that hold secret provenance,
+    /// ascending (#3562).
+    pub fn provenance_jobs_of(&self, ik: Key) -> impl Iterator<Item = Key> + '_ {
+        self.element_resources
+            .provenance_jobs
+            .range((ik, Key::MIN)..=(ik, Key::MAX))
+            .map(|&(_, k)| k)
     }
     /// Inserts (or replaces) a timer record, keeping the element index in lockstep.
     pub fn put_timer(&mut self, timer: Timer) {
@@ -938,6 +972,7 @@ impl State {
         let ix = &mut self.element_resources;
         for v in removed.jobs {
             ix.jobs.remove(&pair(v));
+            ix.provenance_jobs.remove(&(v.instance_key, v.key));
         }
         for v in removed.timers {
             ix.timers.remove(&pair(v));
@@ -997,6 +1032,12 @@ impl State {
             message_subscriptions: derive(&self.message_subscriptions),
             signal_subscriptions: derive(&self.signal_subscriptions),
             conditional_subscriptions: derive(&self.conditional_subscriptions),
+            provenance_jobs: self
+                .jobs
+                .values()
+                .filter(|j| !j.secret_provenance.is_empty())
+                .map(|j| (j.instance_key, j.key))
+                .collect(),
             live: LiveResourceIndex {
                 jobs: self
                     .jobs
