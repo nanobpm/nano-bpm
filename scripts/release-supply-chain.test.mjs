@@ -215,13 +215,13 @@ const VERIFIER = /\bscripts\/verify-(?:release-dir|published-release|release-art
  * shell to set it, a verifier's output is never piped.
  */
 export function verifierPipeViolations(run) {
-  const why = [];
-  for (const line of joinContinuations(run).split('\n')) {
-    const at = line.search(VERIFIER);
-    if (at >= 0 && /(?:^|[^|])\|(?!\|)/.test(line.slice(at)))
-      why.push('a release verifier must not be piped (a pipe without pipefail hides its failure); redirect to a file instead');
-  }
-  return why;
+  // Conservative across lines: a pipe anywhere after the first verifier may close a `{ ... }` or
+  // `( ... )` group that contains it (#3543 review), so any later pipe in the step is flagged.
+  const text = joinContinuations(run);
+  const at = text.search(VERIFIER);
+  return at >= 0 && /(?:^|[^|])\|(?!\|)/.test(text.slice(at))
+    ? ['a release verifier must not be piped (a pipe without pipefail hides its failure); redirect to a file instead']
+    : [];
 }
 
 /**
@@ -277,8 +277,9 @@ export function s3MirrorViolations(run, dir) {
     const under = (f) => d !== null && !f.split('/').includes('..') && (f === d || f.startsWith(`${d}/`));
     // A loop variable is bound only when EVERY word it iterates is.
     const v = /^\$\{?(\w+)\}?$/.exec(src)?.[1];
-    const loop = v ? new RegExp(`\\bfor\\s+${v}\\s+in\\s+([^;\\n]*)`).exec(text)?.[1].trim().split(/\s+/) : null;
-    const bound = under(src) || generated(src) || (loop !== null && loop.length > 0 && loop.every((w) => under(w) || generated(w)));
+    // Every loop binding the variable must be bound: two loops may reuse one name (#3543 review).
+    const loops = v ? [...text.matchAll(new RegExp(`\\bfor\\s+${v}\\s+in\\s+([^;\\n]*)`, 'g'))].map((m) => m[1].trim().split(/\s+/)) : [];
+    const bound = under(src) || generated(src) || (loops.length > 0 && loops.every((l) => l.length > 0 && l.every((w) => under(w) || generated(w))));
     if (!bound) why.push(`mirrors ${JSON.stringify(src)}: an S3 source must be the verified output dir of scripts/verify-published-release.sh (arg 3)`);
     if (!/(?:^|\/)latest(?:\/|$)/.test(key) && !createOnly)
       why.push(`writes ${JSON.stringify(key)} without a create-only condition: only latest/ may be overwritten (use \`aws s3api put-object --if-none-match '*'\`)`);
@@ -1439,6 +1440,11 @@ test('binaryViolations: a verifier piped to a logger is flagged (#2460)', () => 
     const block = GOOD.replace(v, `      - run: |\n          ${v.slice(13)} 2>&1 \\\n            | logger -t release`);
     assert.match(binaryViolations(block).join('\n'), /must not be piped/);
   }
+  // A verifier inside a multiline shell group piped as a whole (#3543 review).
+  for (const g of ['{\n  scripts/verify-release-dir.sh dist w.yml\n} | tee verify.log',
+    '(\n  scripts/verify-release-dir.sh dist w.yml\n) | tee verify.log',
+    '{ echo start\n  scripts/verify-release-dir.sh dist w.yml; } 2>&1 | logger'])
+    assert.match(verifierPipeViolations(g).join('\n'), /must not be piped/, g);
   // `||` is not a pipe; it is still flagged as failure-tolerant only by other rules.
   assert.deepEqual(verifierPipeViolations('scripts/verify-release-dir.sh dist w.yml > log'), []);
 });
@@ -1460,6 +1466,11 @@ test('binaryViolations: the S3 mirror source is bound to the verifier output dir
     '      - run: |\n          for f in "$RUNNER_TEMP"/published/* other/*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
   assert.match(why(GOOD.replace(mirror,
     '      - run: |\n          for f in other/*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
+  // Two loops reusing one variable: each upload is bound by every loop over it (#3543 review).
+  assert.match(why(GOOD.replace(mirror,
+    '      - run: |\n          for f in "$RUNNER_TEMP"/published/*; do aws s3 cp "$f" s3://b/latest/x; done\n          for f in other/*; do aws s3 cp "$f" s3://b/latest/y; done')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror,
+    '      - run: |\n          for f in other/*; do aws s3 cp "$f" s3://b/latest/y; done\n          for f in "$RUNNER_TEMP"/published/*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
   // Parent-directory traversal out of the verified dir, direct and in a loop (#3543 review).
   assert.match(why(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/published/../unverified/x" s3://b/latest/x')), /verified output dir/);
   assert.match(why(GOOD.replace(mirror, '      - run: aws s3api put-object --if-none-match \'*\' --bucket b --key latest/x --body "$RUNNER_TEMP/published/../x"')), /verified output dir/);
