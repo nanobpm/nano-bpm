@@ -1718,7 +1718,7 @@ async fn identity_gates_on_peer_capability() {
                 node,
                 &[
                     F,
-                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                    nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
                 ],
             )
             .await;
@@ -1738,8 +1738,8 @@ async fn identity_gates_on_peer_capability() {
                 node,
                 &[
                     F,
-                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
-                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+                    nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                    nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
                 ],
             )
             .await;
@@ -1763,6 +1763,72 @@ async fn identity_gates_on_peer_capability() {
             .await;
     }
     assert!(server.identity_cluster_ready(&policy).await.is_ok());
+    // #3455 review: a MIXED roll — one peer upgraded (`-v3`), one still on
+    // v0.24.1 (`-v2` only) — must refuse until every peer advertises `-v3`.
+    // Three members (this node plus nodes 1 and 2), so both kinds of peer
+    // are in the topology.
+    let three = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+            "http://127.0.0.1:3".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 3,
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], three);
+    assert_eq!(server.engine.topology().num_nodes(), 3, "precondition");
+    server
+        .peers
+        .seed_link_with_features(
+            1,
+            &[
+                F,
+                nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            ],
+        )
+        .await;
+    server
+        .peers
+        .seed_link_with_features(
+            2,
+            &[
+                F,
+                nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+            ],
+        )
+        .await;
+    let err = server
+        .identity_cluster_ready(&policy)
+        .await
+        .expect_err("a mixed cluster with one v0.24.1 peer must refuse the policy");
+    assert_eq!(err.0, 503, "{err:?}");
+}
+
+/// #3455 review: the reverse direction of a mixed roll. A v0.24.1 (or
+/// earlier) LEADER accepts the policy once every peer advertises its own
+/// token (`-v2`, or `-v1` before v0.24.1). This build advertises neither, so
+/// such a leader, seeing an upgraded peer, refuses the policy until the
+/// whole cluster runs this build — it cannot accept it before every peer
+/// advertises `-v3`.
+#[test]
+fn an_older_leaders_policy_gate_refuses_while_an_upgraded_peer_is_present() {
+    use nano_falcon_protocol::cluster_join::{
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE, local_features_header, parse_features,
+    };
+    let upgraded = parse_features(Some(&local_features_header()));
+    for older_leader_requires in [
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+    ] {
+        assert!(
+            !upgraded.iter().any(|f| f == older_leader_requires),
+            "an older leader requiring {older_leader_requires} would accept the policy mid-roll"
+        );
+    }
 }
 
 /// #2805: without Raft, an identity change a peer missed (its link failed

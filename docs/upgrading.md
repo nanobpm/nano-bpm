@@ -48,13 +48,20 @@ cannot happen:
   retryable `503`, and a policy-bearing entry or snapshot is never sent to
   that member. Once the policy is in force, such a member can no longer
   join. Roll the whole cluster forward before enabling enforcement.
-- **A cluster that already enforces the policy on v0.24.1 cannot roll.**
-  The first upgraded node recovers the policy from its log and requires
-  `authz-enforcement-policy-v3` from every peer, which the remaining
-  v0.24.1 members do not advertise, so a mixed cluster loses quorum.
-  Upgrade such a cluster with a **coordinated full-cluster restart**: stop
-  every node, upgrade all of them, then start them together. Clusters that
-  have not enabled enforcement roll as usual.
+- **An older leader refuses the policy mid-roll too.** This release
+  advertises only `authz-enforcement-policy-v3`, not the older `-v2` / `-v1`
+  tokens. A v0.24.1 (or earlier) leader accepts the policy command only
+  while every peer advertises its own token, so once any member runs this
+  release, that leader refuses it. The policy can be set only after every
+  current voter and observer advertises `-v3`, whichever member leads.
+- **A cluster that already applied the policy on an earlier release cannot
+  roll.** The first upgraded node recovers the policy from its log and
+  requires `authz-enforcement-policy-v3` from every peer, which the remaining
+  older members do not advertise, and those members' leaders no longer admit
+  the upgraded node, which advertises only `-v3`. A mixed cluster loses
+  quorum. Upgrade such a cluster with a **coordinated full-cluster restart**:
+  stop every node, upgrade all of them, then start them together. Clusters
+  that have never set the policy roll as usual.
 - **Scope.** The fence covers only entries stamped 13 and snapshots
   written at format 11. A successful restart on this release does not by
   itself write either: a coordinated restart of a cluster that enforced the
