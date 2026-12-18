@@ -224,6 +224,14 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
         let leader = leader_view(&nodes[0], p).expect("a leader without the observer");
         assert_ne!(leader, u64::from(OBSERVER));
     }
+    // #3620 item 1: the per-request capability admission of a gateway write
+    // ignores the unreachable observer on every voter.
+    for voter in &nodes[..3] {
+        assert!(
+            voter.fail_job_variables_cluster_ready(true).await.is_ok(),
+            "an unreachable observer must not refuse gateway writes"
+        );
+    }
     // Heal: the observer catches up again.
     for i in 0..3u32 {
         nodes[i as usize].peers.heal_node(OBSERVER).await;
@@ -340,6 +348,86 @@ async fn observer_learns_every_partition_and_never_votes_owns_or_leads() {
             );
         }
     }
+
+    // #3620 item 4: definition reads served BY the observer (it owns no
+    // read-model shard) see the deployment through its definition mirror.
+    let mut last = None;
+    observer.sync_observer_definition_mirror(&mut last).await;
+    use apis::process_definition::{
+        GetProcessDefinitionResponse as GetResp, GetProcessDefinitionXmlResponse as XmlResp,
+        SearchProcessDefinitionsResponse as SearchResp,
+    };
+    match observer.search_process_definitions_impl(&None).await {
+        Ok(SearchResp::Status200_TheProcessDefinitionSearchResult(r)) => {
+            assert_eq!(r.items.len(), 1, "the observer sees the deployment");
+        }
+        other => panic!("observer definition search: {other:?}"),
+    }
+    let key = observer
+        .store
+        .process_definitions()
+        .first()
+        .expect("mirrored definition")
+        .key;
+    let path = models::GetProcessDefinitionPathParams {
+        process_definition_key: key.to_string(),
+    };
+    assert!(matches!(
+        observer.get_process_definition_impl(&path).await,
+        Ok(GetResp::Status200_TheProcessDefinitionIsSuccessfullyReturned(_))
+    ));
+    let path = models::GetProcessDefinitionXmlPathParams {
+        process_definition_key: key.to_string(),
+    };
+    assert!(!matches!(
+        observer.get_process_definition_xml_impl(&path).await,
+        Ok(XmlResp::Status404_TheProcessDefinitionWithTheGivenKeyWasNotFound(_))
+    ));
+
+    // #3620 item 2: a membership naming a configured observer a VOTER (a
+    // former voter whose wiped data was re-replicated that membership) is
+    // demoted by the leader's reconcile; `add_learner` alone never would.
+    let leader = &nodes[leader_view(&nodes[0], 0).expect("p0 leader") as usize];
+    let part = leader.raft_registry().get(0).expect("leader hosts p0");
+    let mut voters: Vec<u64> = part
+        .raft
+        .metrics()
+        .borrow()
+        .membership_config
+        .membership()
+        .voter_ids()
+        .collect();
+    voters.push(u64::from(OBSERVER));
+    part.change_voters_to(voters)
+        .await
+        .expect("promote the observer to voter (the hazard)");
+    let observer_votes = || {
+        part.raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .any(|v| v == u64::from(OBSERVER))
+    };
+    assert!(observer_votes(), "setup: the observer is a voter");
+    leader
+        .reconcile_leader_durable_learners(0, &leader.engine.topology().clone())
+        .await;
+    assert!(
+        eventually(|| !observer_votes()).await,
+        "the leader demotes the observer from the voter set"
+    );
+    assert!(
+        part.raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .learner_ids()
+            .any(|l| l == u64::from(OBSERVER)),
+        "the demoted observer stays a learner"
+    );
 
     for node in &nodes {
         for p in 0..3u64 {
@@ -1044,4 +1132,17 @@ async fn observer_gateway_forwards_decision_and_conditional_evaluations_to_a_vot
     );
 
     shutdown_cluster(&nodes, handles).await;
+}
+
+/// #3620 item 2: the leader's membership validation demotes exactly the
+/// configured observers from a voter set, and never empties it.
+#[test]
+fn voters_without_observers_demotes_only_observers() {
+    assert_eq!(crate::voters_without_observers(&[0, 1, 2], &[3]), None);
+    assert_eq!(
+        crate::voters_without_observers(&[0, 1, 3], &[3]),
+        Some(vec![0, 1])
+    );
+    assert_eq!(crate::voters_without_observers(&[3], &[3]), None);
+    assert_eq!(crate::voters_without_observers(&[], &[3]), None);
 }

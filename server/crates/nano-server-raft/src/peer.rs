@@ -3508,7 +3508,11 @@ mod tests {
         let mut link = fake_link(&[]);
         link.out_app = out_app;
         // Fill the queue: the first frame fits, the lane is now stalled.
-        assert!(link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0).await.is_ok());
+        assert!(
+            link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0)
+                .await
+                .is_ok()
+        );
         let sends = async {
             let a = link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0).await;
             let b = link.send_retirement_digest(0, vec![1]).await;

@@ -27451,6 +27451,49 @@ impl ServerImpl {
         });
     }
 
+    /// ADR 0072 (#3620): an observer owns no read-model shard, so definition
+    /// reads (process/decision definition search, get-by-key, XML) would see
+    /// nothing. Every second, project the deployments its partition-0 replica
+    /// engine holds (delivered through the Raft log like on every member) into
+    /// the read model's definition mirror. No-op on a voting node.
+    fn spawn_observer_definition_mirror(&self) {
+        if !self.engine.topology().is_local_observer() {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            let mut last = None;
+            loop {
+                server.sync_observer_definition_mirror(&mut last).await;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    /// One pass of [`Self::spawn_observer_definition_mirror`]: rebuilds the
+    /// mirror when the replica's deployment set differs from `last`.
+    async fn sync_observer_definition_mirror(&self, last: &mut Option<Vec<Event>>) {
+        let Some(handle) = self.engine_handle_for(0) else {
+            return;
+        };
+        let Some(events) = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(|journal| deployment_replication_events(journal)),
+        )
+        .await
+        .ok()
+        .flatten() else {
+            return;
+        };
+        if last.as_ref() == Some(&events) {
+            return;
+        }
+        match self.store.replace_definition_mirror(&events) {
+            Ok(()) => *last = Some(events),
+            Err(e) => tracing::warn!("observer definition mirror rebuild failed: {e}"),
+        }
+    }
+
     fn spawn_leader_durable_recovery(&self) {
         if !raft_enabled()
             || self.replication_mode != ReplicationMode::LeaderDurable
@@ -27607,10 +27650,36 @@ impl ServerImpl {
     /// bootstrap `add_learner` that could not land (unlike the failover
     /// self-promote, the initial bootstrap has no re-announce), so a starved boot
     /// cannot permanently strand a replica off the log.
+    ///
+    /// ADR 0072 (#3620): it first demotes any configured OBSERVER still in the
+    /// voter set (a former voter reconfigured as an observer whose wiped data
+    /// was re-replicated a membership naming it a voter — `add_learner` never
+    /// demotes), so an observer can never vote or back the write quorum.
     async fn reconcile_leader_durable_learners(&self, p: u64, topology: &cluster::Topology) {
         let Some(part) = self.raft.get(p) else {
             return;
         };
+        let voters: Vec<u64> = part
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        if let Some(keep) = voters_without_observers(&voters, &topology.observers) {
+            match part.change_voters_to(keep.clone()).await {
+                Ok(()) => tracing::warn!(
+                    "raft: node {} demoted configured observer(s) from partition {p}'s voters \
+                     {voters:?} -> {keep:?} (ADR 0072)",
+                    topology.node_id,
+                ),
+                Err(e) => tracing::warn!(
+                    "raft: demoting observer voters of partition {p} ({voters:?}) failed: {e}"
+                ),
+            }
+            return;
+        }
         let present: std::collections::BTreeSet<u64> = {
             let metrics = part.raft.metrics();
             let m = metrics.borrow();
@@ -41038,6 +41107,20 @@ fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String
     })
 }
 
+/// ADR 0072 membership validation (#3620): the voter set partition leaders
+/// must converge to when a configured `observers` node is among `voters` —
+/// the voters minus every observer — or `None` when no observer votes (or
+/// demoting would leave no voter, which a valid topology never produces).
+/// Pure, so the decision is unit-tested.
+fn voters_without_observers(voters: &[u64], observers: &[u32]) -> Option<Vec<u64>> {
+    let is_observer = |v: &u64| observers.iter().any(|o| u64::from(*o) == *v);
+    if !voters.iter().any(is_observer) {
+        return None;
+    }
+    let keep: Vec<u64> = voters.iter().copied().filter(|v| !is_observer(v)).collect();
+    (!keep.is_empty()).then_some(keep)
+}
+
 /// The cluster topology from env, refusing to start on an invalid
 /// `NANOBPMN_OBSERVERS` (ADR 0072), or on observers without Raft: an observer
 /// is a Raft learner, so without Raft it would receive nothing.
@@ -42796,6 +42879,7 @@ async fn main() {
     // in every other configuration (single node / RF=1 / quorum mode).
     server.spawn_leader_durable_recovery();
     server.spawn_observer_learner_reconcile();
+    server.spawn_observer_definition_mirror();
     server.spawn_deployment_log_reconciler();
     if security_config.file.security.initialization.enabled {
         match identity_init::from_loaded(&security_config) {
