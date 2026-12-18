@@ -613,7 +613,6 @@ struct SealDiscovery {
     group: Option<(PathBuf, Option<u64>)>,
     /// The current pass has read the manifest to its end.
     eof: bool,
-    line: String,
     /// The partial line being read (a step can stop mid-line).
     buf: Vec<u8>,
     /// The partial line exceeded `MANIFEST_LINE_MAX` and is being skipped.
@@ -637,14 +636,22 @@ const DISCOVERY_OFFERED_MAX: usize = 32 << 10;
 const DISCOVERY_MEMORY_BUDGET: usize = 1 << 20;
 
 /// Worst-case bytes [`SealDiscovery`] holds at once, summed from its
-/// constants: the partial-line buffer (`buf`) and its decoded copy (`line`),
-/// each at most `MANIFEST_LINE_MAX`; the typed entry parsed from the line,
-/// whose only owned field (`file`) is a substring of it; the manifest
+/// constants: the partial-line buffer (`buf`, at most `MANIFEST_LINE_MAX`,
+/// parsed in place as `&str` with invalid UTF-8 rejected, so there is no
+/// decoded or lossily expanded copy); the typed entry parsed from the line,
+/// whose only owned field (`file`) is a substring of it; the path joined from
+/// that `file` and the retained current-group path, each bounded by the line
+/// plus the archive directory (`DISCOVERY_DIR_ALLOWANCE`); the manifest
 /// `BufReader`'s internal buffer; and the offered-ordinal list.
-const DISCOVERY_WORST_CASE_BYTES: usize = 2 * MANIFEST_LINE_MAX // buf + line
+const DISCOVERY_WORST_CASE_BYTES: usize = MANIFEST_LINE_MAX // buf
     + MANIFEST_LINE_MAX // parsed `file` (bounded by the line)
+    + 2 * (MANIFEST_LINE_MAX + DISCOVERY_DIR_ALLOWANCE) // joined + group path
     + DISCOVERY_READER_BUF
     + DISCOVERY_OFFERED_MAX * std::mem::size_of::<u64>();
+
+/// Allowance for the archive directory prefix of a joined segment path
+/// (Linux `PATH_MAX`).
+const DISCOVERY_DIR_ALLOWANCE: usize = 4 << 10;
 
 /// Capacity of the manifest reader's buffer (`BufReader`'s default).
 const DISCOVERY_READER_BUF: usize = 8 << 10;
@@ -703,7 +710,6 @@ impl SealDiscovery {
             reader: None,
             group: None,
             eof: false,
-            line: String::new(),
             buf: Vec::new(),
             too_long: false,
             group_idx: 0,
@@ -831,10 +837,13 @@ impl SealDiscovery {
                     return self.take_group();
                 }
             }
-            self.line.clear();
-            self.line.push_str(&String::from_utf8_lossy(&self.buf));
+            // Parse in place: no decoded copy, and invalid UTF-8 is skipped
+            // rather than lossily expanded (up to 3x) past the budget.
+            let entry = std::str::from_utf8(&self.buf)
+                .ok()
+                .and_then(|line| manifest_entry(&self.dir, line));
             self.buf.clear();
-            let Some((seg, count)) = manifest_entry(&self.dir, &self.line) else {
+            let Some((seg, count)) = entry else {
                 continue;
             };
             match self.group.as_mut() {
@@ -3282,6 +3291,30 @@ mod tests {
         }
         std::fs::write(&manifest, lines).unwrap();
         manifest
+    }
+
+    /// A manifest line that is not valid UTF-8 is skipped, never lossily
+    /// decoded: lossy decoding can triple a capped line past the discovery
+    /// memory budget, and would offer a segment named by the U+FFFD rewrite.
+    #[test]
+    fn discovery_skips_invalid_utf8_lines() {
+        let tmp = tmp("seal-utf8");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1)), ("seg-b", Some(1))]);
+        std::fs::write(dir.join("seg-\u{FFFD}"), b"x").unwrap();
+        let mut bytes = std::fs::read(&manifest).unwrap();
+        let split = bytes.iter().position(|b| *b == b'\n').unwrap() + 1;
+        let bad: &[u8] = b"{\"file\":\"seg-\xff\",\"instances\":1}\n";
+        bytes.splice(split..split, bad.iter().copied());
+        std::fs::write(&manifest, bytes).unwrap();
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let (_, offers) = drain_discovery(&mut d);
+        let names: Vec<_> = offers
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["seg-a", "seg-b"]);
+        let _ = std::fs::remove_dir_all(dir);
     }
 
     /// Discovery sums a segment's contiguous manifest lines, propagates a
