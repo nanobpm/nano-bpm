@@ -818,6 +818,25 @@ impl PeerLink {
             .map_err(|_| PeerError::Closed)
     }
 
+    /// Nonblocking variant of [`send_oneway`](Self::send_oneway) for the
+    /// best-effort digest broadcasts (#3620): enqueues the frame only when the
+    /// app lane's writer queue has room, else drops it with `Err(Closed)`. A
+    /// slow or stalled peer (e.g. an observer on a slow link) then costs the
+    /// broadcasting leader's clock loop nothing — the next round resends.
+    pub fn try_send_oneway(&self, frame: ClientFrame) -> Result<(), PeerError> {
+        if !self.is_app_connected() {
+            return Err(PeerError::Closed);
+        }
+        #[allow(
+            clippy::expect_used,
+            reason = "ClientFrame is a derived-Serialize wire type with no fallible fields; serialization cannot fail"
+        )]
+        let txt = serde_json::to_string(&frame).expect("ClientFrame serializes");
+        self.out_app
+            .try_send(Message::Text(txt.into()))
+            .map_err(|_| PeerError::Closed)
+    }
+
     /// Broadcasts a best-effort lease digest for `partition` to this follower.
     pub async fn send_lease_digest(
         &self,
@@ -826,13 +845,12 @@ impl PeerLink {
         workers: Vec<(u64, String)>,
         sent_at: u64,
     ) -> Result<(), PeerError> {
-        self.send_oneway(ClientFrame::LeaseDigest {
+        self.try_send_oneway(ClientFrame::LeaseDigest {
             partition,
             leases,
             sent_at,
             workers,
         })
-        .await
     }
 
     /// Fire-and-forget a best-effort retirement digest for `partition` to this
@@ -844,8 +862,7 @@ impl PeerLink {
         partition: u64,
         keys: Vec<u64>,
     ) -> Result<(), PeerError> {
-        self.send_oneway(ClientFrame::RetirementDigest { partition, keys })
-            .await
+        self.try_send_oneway(ClientFrame::RetirementDigest { partition, keys })
     }
 
     /// Fire-and-forget the retirement low-water mark to this peer (a follower
@@ -857,11 +874,10 @@ impl PeerLink {
         partition: u64,
         low_water: u64,
     ) -> Result<(), PeerError> {
-        self.send_oneway(ClientFrame::RetirementWatermark {
+        self.try_send_oneway(ClientFrame::RetirementWatermark {
             partition,
             low_water,
         })
-        .await
     }
 
     /// Fire-and-forget a leader-durable promotion announcement to this peer (ADR
@@ -2190,9 +2206,16 @@ impl PeerSet {
     /// Conservative by construction — it checks the whole static topology (a
     /// superset of every partition's voters and learners), and an unreachable
     /// peer counts as unsupported. Trivially `true` on a single node.
+    ///
+    /// Observers (ADR 0072, #3620) are excluded: an unreachable observer must
+    /// never block gateway writes. Their compatibility is enforced on rejoin
+    /// instead: once the leader replicates a feature-bearing entry it records
+    /// the requirement ([`require_feature`](Self::require_feature)), and every
+    /// later dial to an observer that does not advertise it is refused, so it
+    /// is never streamed an entry it cannot decode.
     pub async fn all_peers_support(&self, feature: &str) -> bool {
         for node_id in 0..self.topology.num_nodes() {
-            if node_id == self.topology.node_id {
+            if node_id == self.topology.node_id || self.topology.is_observer(node_id) {
                 continue;
             }
             match self.link(node_id).await {
@@ -3434,6 +3457,70 @@ mod tests {
         peers.seed_link_with_features(1, &[F]).await;
         let link = peers.link(1).await.expect("seeded link");
         assert!(link.supports(F));
+    }
+
+    /// #3620 item 1: an unreachable OBSERVER never blocks the per-request
+    /// capability admission (`all_peers_support`), while an unreachable voter
+    /// still does. Red before the fix: node 2 (the observer) was dialed and
+    /// counted as unsupported.
+    #[tokio::test]
+    async fn unreachable_observer_does_not_block_capability_admission() {
+        const F: &str = "some-feature";
+        let topology = |observers: Vec<u32>| crate::cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://self-unused".to_string(),
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:1".to_string(),
+            ],
+            num_partitions: 4,
+            replication_factor: 2,
+            observers,
+        };
+        // Voter 1 supports F; observer 2 is unreachable (dead port).
+        let peers = PeerSet::new(topology(vec![2]));
+        peers.seed_link_with_features(1, &[F]).await;
+        peers.fail_node(2).await;
+        assert!(
+            peers.all_peers_support(F).await,
+            "an unreachable observer must not gate gateway writes"
+        );
+        // The same node as a VOTER still gates.
+        let peers = PeerSet::new(topology(Vec::new()));
+        peers.seed_link_with_features(1, &[F]).await;
+        peers.fail_node(2).await;
+        assert!(!peers.all_peers_support(F).await);
+        // Compatibility is enforced on the observer's rejoin instead: once
+        // required, a cached observer link lacking F is never handed out.
+        let peers = PeerSet::new(topology(vec![2]));
+        peers.seed_link_with_features(1, &[F]).await;
+        peers.seed_link_with_features(2, &[]).await;
+        peers.require_feature(F).await;
+        assert!(peers.link(2).await.is_err());
+    }
+
+    /// #3620 item 3: the best-effort digest sends never await writer-queue
+    /// capacity, so a stalled observer app lane (full queue, nobody draining)
+    /// cannot stall the voters' clock loop.
+    #[tokio::test]
+    async fn digest_send_to_a_stalled_app_lane_does_not_block() {
+        let (out_app, _rx_kept_undrained) = mpsc::channel::<Message>(1);
+        let mut link = fake_link(&[]);
+        link.out_app = out_app;
+        // Fill the queue: the first frame fits, the lane is now stalled.
+        assert!(link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0).await.is_ok());
+        let sends = async {
+            let a = link.send_lease_digest(0, vec![(1, 2)], Vec::new(), 0).await;
+            let b = link.send_retirement_digest(0, vec![1]).await;
+            let c = link.send_retirement_watermark(0, 1).await;
+            (a, b, c)
+        };
+        let (a, b, c) = tokio::time::timeout(std::time::Duration::from_secs(5), sends)
+            .await
+            .expect("digest sends to a stalled lane must not block");
+        assert!(matches!(a, Err(PeerError::Closed)));
+        assert!(matches!(b, Err(PeerError::Closed)));
+        assert!(matches!(c, Err(PeerError::Closed)));
     }
 
     /// Two-node topology whose peer node 1 points at a dead port, for exercising
