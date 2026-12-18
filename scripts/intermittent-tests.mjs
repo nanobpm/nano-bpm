@@ -2211,6 +2211,44 @@ export function drainRuns({ runs, triggerId, workflows, process, log = console.e
 }
 
 /**
+ * Process backfill runs in the given order. A run that throws (expired logs,
+ * unfetchable compare) is logged and the remaining runs are still processed
+ * (#2966); a MissingScriptsDepsError is an environment fault and aborts.
+ * Returns the failed runs as [{ id, error }].
+ */
+export function backfillRuns({ ids, process, log = console.error }) {
+  const failed = [];
+  for (const id of ids) {
+    try {
+      process(id);
+    } catch (e) {
+      if (e instanceof MissingScriptsDepsError) throw e;
+      const error = String(e?.stderr || e?.message || e).trim();
+      log(`backfill: run ${id} failed: ${error}`);
+      failed.push({ id, error });
+    }
+  }
+  return failed;
+}
+
+/**
+ * Pure outcome of a backfill: each failed run becomes an ::error:: annotation
+ * and a summary line, and the exit code is 1 when any run failed (after every
+ * run was processed). Returns { exitCode, annotations, summary }.
+ */
+export function backfillOutcome({ repo, total, failed }) {
+  const url = (id) => `https://github.com/${repo}/actions/runs/${id}`;
+  const oneLine = (m) => String(m).split("\n")[0];
+  const annotations = failed.map((f) => `::error::backfill: run ${url(f.id)} could not be processed: ${oneLine(f.error)}`);
+  const head = failed.length
+    ? `${failed.length} of ${total} run(s) could not be processed:`
+    : `all ${total} run(s) processed`;
+  const lines = failed.map((f) => `- ${url(f.id)}: ${oneLine(f.error)}`);
+  const summary = `## intermittent-tests (backfill)\n\n${[head, ...lines].join("\n")}\n`;
+  return { exitCode: failed.length ? 1 : 0, annotations, summary };
+}
+
+/**
  * The `workflow_run.workflows` list of a watcher workflow file: the ONE list of
  * watched workflows (the drift-guard test reads it through this too).
  */
@@ -2450,7 +2488,11 @@ function main(argv) {
     if (o.workflow) args.push("--workflow", o.workflow);
     const ids = ghJson(args).map((r) => r.databaseId).reverse();
     const issues = trackedIssues(o.repo);
-    for (const id of ids) processRun(o.repo, id, { dryRun: o.dryRun, issues });
+    const failed = backfillRuns({ ids, process: (id) => processRun(o.repo, id, { dryRun: o.dryRun, issues }) });
+    const out = backfillOutcome({ repo: o.repo, total: ids.length, failed });
+    for (const a of out.annotations) console.error(a);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, out.summary);
+    process.exitCode = out.exitCode;
   } else if (o.cmd === "list") {
     const open = trackedIssues(o.repo).filter((i) => i.state === "OPEN");
     for (const i of open) console.log(`https://github.com/${o.repo}/issues/${i.number}\t${trackedName(i) ?? i.title}`);

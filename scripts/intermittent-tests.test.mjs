@@ -23,6 +23,8 @@ import {
   canonicalTest,
   relativeTestFile,
   drainRuns,
+  backfillRuns,
+  backfillOutcome,
   failureExcerpt,
   nextestBlockMask,
   namesPath,
@@ -2234,4 +2236,43 @@ test("classifyFailures: a real red in one test never suppresses an unrelated sus
   assert.equal(by("a.test.mjs", "suite > leaf"), false);
   assert.equal(by("b.test.mjs", "suite > leaf"), true);
   assert.equal(by("a.test.mjs", "suite > leaf extra"), true);
+});
+
+test("backfillRuns: a run that throws is reported and the remaining runs are still processed (#2966)", () => {
+  const seen = [];
+  const logs = [];
+  const failed = backfillRuns({
+    ids: [1, 2, 3],
+    log: (m) => logs.push(m),
+    process: (id) => { seen.push(id); if (id === 2) throw new Error("logs expired"); },
+  });
+  assert.deepEqual(seen, [1, 2, 3]);
+  assert.deepEqual(failed, [{ id: 2, error: "logs expired" }]);
+  assert.match(logs[0], /backfill: run 2 failed: logs expired/);
+});
+
+test("backfillRuns: a MissingScriptsDepsError aborts (environment fault, not per-run)", () => {
+  assert.throws(
+    () => backfillRuns({ ids: [1, 2], log: () => {}, process: () => { throw new MissingScriptsDepsError("missing"); } }),
+    MissingScriptsDepsError,
+  );
+});
+
+test("backfillOutcome: failures become annotations, a summary and a failing exit code", () => {
+  const ok = backfillOutcome({ repo: "o/r", total: 2, failed: [] });
+  assert.equal(ok.exitCode, 0);
+  assert.deepEqual(ok.annotations, []);
+  const bad = backfillOutcome({ repo: "o/r", total: 3, failed: [{ id: 7, error: "boom" }] });
+  assert.equal(bad.exitCode, 1);
+  assert.deepEqual(bad.annotations, ["::error::backfill: run https://github.com/o/r/actions/runs/7 could not be processed: boom"]);
+  assert.match(bad.summary, /1 of 3 run\(s\) could not be processed/);
+  assert.match(bad.summary, /actions\/runs\/7/);
+});
+
+test("backfill: main processes runs through backfillRuns, never a bare abort-on-first-error loop", () => {
+  const src = readFileSync(join(root, "scripts/intermittent-tests.mjs"), "utf8");
+  const block = src.slice(src.indexOf('o.cmd === "backfill"'), src.indexOf('o.cmd === "list"'));
+  assert.match(block, /backfillRuns\(/);
+  assert.match(block, /backfillOutcome\(/);
+  assert.doesNotMatch(block, /for \(const id of ids\) processRun/);
 });
