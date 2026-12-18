@@ -620,7 +620,7 @@ impl Engine {
                 // down (the members not parked on a live called instance).
                 let scope = self.signal_recipient_scope(subscription_key);
                 let mut chunking = false;
-                if let Some((instance_key, _, members)) = &scope {
+                if let Some((instance_key, _, members, _)) = &scope {
                     teardown = teardown
                         .saturating_add(self.scope_members_teardown_bytes(*instance_key, members));
                     // A scope teardown already under way runs until only
@@ -644,6 +644,22 @@ impl Engine {
                         pending.delivered,
                     )
                 };
+                // Nothing left that a continuation can take (no called
+                // instance to cancel, no member the scope chunks may
+                // terminate — e.g. the one member the trigger must tear down
+                // itself is oversized on its own): chunking could never make
+                // progress, so the trigger goes, alone in its chunk, like an
+                // oversized member of a scope chunk (#3559 review).
+                let plan = if plan == fanout_budget::RecipientTeardown::ChunkTeardown
+                    && roots.is_empty()
+                    && scope.as_ref().is_none_or(|(instance_key, _, members, _)| {
+                        self.chunkable_scope_members(*instance_key, members)
+                            .is_empty()
+                    }) {
+                    fanout_budget::RecipientTeardown::Deliver
+                } else {
+                    plan
+                };
                 if plan == fanout_budget::RecipientTeardown::Deliver {
                     // What is left fits: the trigger tears it down, so the
                     // scope is no longer halted by its chunks.
@@ -661,7 +677,7 @@ impl Engine {
                             pending.spent,
                             pending.delivered,
                         );
-                        if let Some((instance_key, scope_eik, members)) = scope {
+                        if let Some((instance_key, scope_eik, members, _)) = scope {
                             if !self
                                 .chunkable_scope_members(instance_key, &members)
                                 .is_empty()
@@ -988,22 +1004,31 @@ impl Engine {
     /// root), and `members` are the element instances inside it, sorted.
     /// `None` for a non-interrupting recipient, a closed subscription, or a
     /// scope with nothing inside it.
-    fn signal_recipient_scope(&self, subscription_key: Key) -> Option<(Key, Key, Vec<Key>)> {
+    fn signal_recipient_scope(&self, subscription_key: Key) -> Option<(Key, Key, Vec<Key>, bool)> {
         let s = self
             .state
             .signal_subscriptions
             .get(&subscription_key)
             .filter(|s| s.state == state::MessageSubscriptionState::Open)?;
-        let members = match &s.kind {
-            state::MessageSubscriptionKind::InterruptingBoundary { .. } => {
-                self.scope_descendants(s.instance_key, s.element_instance_key)
-            }
+        let (members, clears_compensation) = match &s.kind {
+            state::MessageSubscriptionKind::InterruptingBoundary { .. } => (
+                self.scope_descendants(s.instance_key, s.element_instance_key),
+                true,
+            ),
             state::MessageSubscriptionKind::EventSubProcess {
                 interrupting: true, ..
-            } => self.event_subprocess_scope_members(s.instance_key, s.element_instance_key),
+            } => (
+                self.event_subprocess_scope_members(s.instance_key, s.element_instance_key),
+                false,
+            ),
             _ => return None,
         };
-        (!members.is_empty()).then_some((s.instance_key, s.element_instance_key, members))
+        (!members.is_empty()).then_some((
+            s.instance_key,
+            s.element_instance_key,
+            members,
+            clears_compensation,
+        ))
     }
 
     /// The members a scope-teardown chunk may terminate on their own (#3559):
@@ -1033,21 +1058,6 @@ impl Engine {
             leaves.pop();
         }
         leaves
-    }
-
-    /// The journal bytes terminating each of `members` alone would emit
-    /// (#3559), in order, with the events themselves.
-    fn scope_member_teardowns(&self, instance_key: Key, members: &[Key]) -> Vec<Vec<Event>> {
-        if members.is_empty() {
-            return Vec::new();
-        }
-        let index = self.teardown_index(instance_key);
-        members
-            .iter()
-            .map(|m| {
-                self.element_teardown_events(instance_key, std::slice::from_ref(m), Some(&index))
-            })
-            .collect()
     }
 
     /// The journal bytes terminating `members` (a scope's members, nested
@@ -1095,7 +1105,9 @@ impl Engine {
     /// inside the scope; waits (emits nothing) while only members parked on
     /// a called instance under its own chunked cancel remain.
     fn scope_teardown_chunk(&mut self, log: &mut Vec<Event>, key: Key, subscription_key: Key) {
-        let Some((instance_key, _, members)) = self.signal_recipient_scope(subscription_key) else {
+        let Some((instance_key, _, members, clears_compensation)) =
+            self.signal_recipient_scope(subscription_key)
+        else {
             return self.clear_fanout(log, key);
         };
         if self.instance_is_halted(instance_key) {
@@ -1104,14 +1116,74 @@ impl Engine {
             return;
         }
         let leaves = self.chunkable_scope_members(instance_key, &members);
-        let teardowns = self.scope_member_teardowns(instance_key, &leaves);
-        let bytes: Vec<u64> = teardowns.iter().map(|e| journal_bytes(e)).collect();
-        let take = fanout_budget::plan_scope_teardown_chunk(&bytes, self.fanout_byte_budget);
-        for events in teardowns.into_iter().take(take) {
+        let teardowns = self.scope_teardown_prefix(instance_key, &leaves, clears_compensation);
+        // Charge what `emit` actually journals (#3559 review): it stamps
+        // terminal deadlines and settles a canceled job's agent history, so
+        // the pre-emit estimate only decides whether the next member is
+        // tried; the bytes spent are measured off the log.
+        let mut spent = 0u64;
+        let mut taken = 0usize;
+        for (estimate, events) in teardowns {
+            if !fanout_budget::scope_teardown_member_fits(
+                spent,
+                estimate,
+                self.fanout_byte_budget,
+                taken,
+            ) {
+                break;
+            }
+            let from = log.len();
             for event in events {
                 self.emit(log, event);
             }
+            spent = spent.saturating_add(journal_bytes(log.get(from..).unwrap_or_default()));
+            taken = taken.saturating_add(1);
         }
+    }
+
+    /// The teardown events of the leading `members` a scope-teardown chunk
+    /// may take (#3559), each with its estimated journal bytes: built one
+    /// member at a time and stopped after the first that no longer fits the
+    /// byte budget, so a chunk never materializes the rest of a wide scope
+    /// (#3559 review). With `clears_compensation` (an interrupting
+    /// boundary), each member also drops the compensation state scoped to
+    /// it: once it is gone, the trigger's scope-wide cleanup can no longer
+    /// see it.
+    fn scope_teardown_prefix(
+        &self,
+        instance_key: Key,
+        members: &[Key],
+        clears_compensation: bool,
+    ) -> Vec<(u64, Vec<Event>)> {
+        let mut out = Vec::new();
+        if members.is_empty() {
+            return out;
+        }
+        let index = self.teardown_index(instance_key);
+        let mut spent = 0u64;
+        for (taken, member) in members.iter().enumerate() {
+            let mut events = self.element_teardown_events(
+                instance_key,
+                std::slice::from_ref(member),
+                Some(&index),
+            );
+            if clears_compensation {
+                self.push_scoped_compensation_cleared(&mut events, instance_key, *member);
+            }
+            let bytes = journal_bytes(&events);
+            let fits = fanout_budget::scope_teardown_member_fits(
+                spent,
+                bytes,
+                self.fanout_byte_budget,
+                taken,
+            );
+            out.push((bytes, events));
+            if !fits {
+                break;
+            }
+            spent = spent.saturating_add(bytes);
+        }
+        out
     }
 
     /// Clears a pending continuation at `key`, if one is recorded.
