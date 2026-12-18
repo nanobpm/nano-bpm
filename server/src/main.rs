@@ -692,12 +692,18 @@ impl ServerImpl {
     /// partition (each holds the fanned-out copy of every deployment), unioned
     /// with this node's read-model rows. Never depends on whether this
     /// gateway's read model has projected a deployment.
-    async fn definition_catalogue(&self) -> definition_catalogue::DefinitionCatalogue {
+    ///
+    /// Reads each partition with `try_with`, never `with`: a dead partition
+    /// actor fails the statistics request with a structured error rather
+    /// than panicking it (#3586 review).
+    async fn definition_catalogue(
+        &self,
+    ) -> Result<definition_catalogue::DefinitionCatalogue, String> {
         use definition_catalogue::DefinitionMeta;
         let mut primary: Vec<DefinitionMeta> = Vec::new();
         for handle in self.engine.all() {
             let metas = handle
-                .with(|j| {
+                .try_with(|j| {
                     let state = j.engine().state();
                     state
                         .process_versions
@@ -711,7 +717,12 @@ impl ServerImpl {
                         })
                         .collect::<Vec<_>>()
                 })
-                .await;
+                .await
+                .ok_or_else(|| {
+                    "a local partition engine is unavailable; cannot read deployment metadata, \
+                     retry later"
+                        .to_string()
+                })?;
             primary.extend(metas);
         }
         let fallback = self
@@ -724,7 +735,9 @@ impl ServerImpl {
                 version: d.version,
                 name: d.name,
             });
-        definition_catalogue::DefinitionCatalogue::new(primary, fallback)
+        Ok(definition_catalogue::DefinitionCatalogue::new(
+            primary, fallback,
+        ))
     }
 
     /// A clone of the replicated cluster-variable state (the REST read source).
@@ -35186,7 +35199,16 @@ impl ServerImpl {
                 );
             }
         };
-        let catalogue = self.definition_catalogue().await;
+        let catalogue = match self.definition_catalogue().await {
+            Ok(catalogue) => catalogue,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let mut groups: std::collections::BTreeMap<String, (i64, i64)> =
             std::collections::BTreeMap::new();
         for inst in instances {
@@ -35283,7 +35305,16 @@ impl ServerImpl {
                 );
             }
         };
-        let catalogue = self.definition_catalogue().await;
+        let catalogue = match self.definition_catalogue().await {
+            Ok(catalogue) => catalogue,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         for inst in instances {
             if &inst.process_definition_id != id {
                 continue;
@@ -35434,7 +35465,16 @@ impl ServerImpl {
             String,
             (String, i32, std::collections::BTreeSet<u64>),
         > = std::collections::BTreeMap::new();
-        let catalogue = self.definition_catalogue().await;
+        let catalogue = match self.definition_catalogue().await {
+            Ok(catalogue) => catalogue,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
+                        statistics_unavailable(detail),
+                    ),
+                );
+            }
+        };
         let errors = match self.active_incident_errors().await {
             Ok(facts) => facts,
             Err((_, detail)) => {
