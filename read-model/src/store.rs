@@ -35281,6 +35281,10 @@ mod agent_instance_search_tests {
         let (summaries, page) = store
             .with_agent_search_snapshot(|snap| {
                 let summaries = snap.summaries(&AgentInstancePushdown::default())?;
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "the snapshot must not hold the shared conn (the export would hang)"
+                );
                 // A committed export between the phases: payload of row 1
                 // changes, row 3 is deleted.
                 export(agent(1, 64));
@@ -35304,6 +35308,45 @@ mod agent_instance_search_tests {
         assert_eq!(store.try_agent_instances_by_keys(&[1, 3]).unwrap().len(), 1);
         drop(store);
         remove_scratch(&path);
+    }
+
+    /// #3398: phase two looks each key up on the shard phase one found it
+    /// on. Two shards, keys requested in alternating shard order: every key
+    /// must come back with its own prompt, never another shard's row.
+    #[test]
+    fn agent_search_snapshot_loads_each_key_from_its_own_shard() {
+        let shards = [
+            ReadStore::open(None).unwrap(),
+            ReadStore::open(None).unwrap(),
+        ];
+        for k in 1..=6 {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + k,
+                agent_instance: agent(k, 16 * k as usize),
+            };
+            shards[(k % 2) as usize].export(&[&event]).unwrap();
+        }
+        let guards: Vec<_> = shards
+            .iter()
+            .map(|s| s.agent_search_guard().unwrap())
+            .collect();
+        let keys = [1, 2, 3, 4, 5, 6];
+        let (summaries, page) = super::AgentSearchSnapshot::read(&guards, |snap| {
+            let summaries = snap.summaries(&AgentInstancePushdown::default())?;
+            Ok::<_, rusqlite::Error>((summaries, snap.by_keys(&keys)?))
+        })
+        .unwrap();
+        drop(guards);
+        assert_eq!(summaries.len(), 6);
+        assert_eq!(page.len(), 6);
+        for (row, k) in page.iter().zip(keys) {
+            assert_eq!(row.agent_instance_key, k);
+            assert_eq!(
+                store_prompt_len(row),
+                store_prompt_len(&agent_row(16 * k as usize)),
+                "key {k} returned another row's prompt"
+            );
+        }
     }
 
     /// #3398: the read-only search connection closes before the writable
@@ -35425,6 +35468,10 @@ mod agent_instance_search_tests {
         let conn = store.prune_connection().unwrap().expect("file-backed");
         let elapsed = store
             .with_agent_search_snapshot(|_snap| {
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "the snapshot must not hold the shared conn (the export would hang)"
+                );
                 // A commit that lands after the reader started.
                 let event = Event::AgentInstanceCreated {
                     instance_key: 1_100,
