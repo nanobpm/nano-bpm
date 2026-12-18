@@ -244,11 +244,21 @@ impl Engine {
         instance_key: Key,
         element_id: &str,
     ) -> Option<crate::model::AdHocSubProcessDef> {
+        self.adhoc_def_ref(instance_key, element_id).cloned()
+    }
+
+    /// Borrowing form of [`Self::adhoc_def_of`]: the single lookup both derive
+    /// from. Use it for read-only probes (a membership test, one tool field) so
+    /// hot paths never deep-clone the whole catalog (`tools` + `inner_flows`).
+    pub(super) fn adhoc_def_ref(
+        &self,
+        instance_key: Key,
+        element_id: &str,
+    ) -> Option<&crate::model::AdHocSubProcessDef> {
         self.process_of_instance(instance_key)?
             .adhoc
             .iter()
             .find(|d| d.container_id == element_id)
-            .cloned()
     }
 
     /// Teardown events for a tool's dedicated inner-instance wrapper (gap #9).
@@ -468,12 +478,7 @@ impl Engine {
         // the whole `AdHocSubProcessDef` (all `tools` + `inner_flows`). This runs
         // on every tool activation AND completion (including mid-chain), so clone
         // only the matched tool's `io`, never the entire catalog.
-        self.process_of_instance(instance_key)
-            .and_then(|p| {
-                p.adhoc
-                    .iter()
-                    .find(|d| d.container_id == container_element_id)
-            })
+        self.adhoc_def_ref(instance_key, container_element_id)
             .and_then(|def| def.tools.iter().find(|t| t.element_id == tool_element_id))
             .map(|t| t.io.clone())
             .unwrap_or_default()
@@ -905,7 +910,7 @@ impl Engine {
             })?;
         // A nested ad-hoc container shares the user-task shape only by id;
         // it never parks on a form, so it is not this retry's concern.
-        if self.adhoc_def_of(instance_key, element_id).is_some() {
+        if self.adhoc_def_ref(instance_key, element_id).is_some() {
             return None;
         }
         let vars = self.variables_for_element(instance_key, child_key);
@@ -1152,7 +1157,7 @@ impl Engine {
                 Some(crate::model::AdHocToolKind::ServiceTask { job_type }) => {
                     Some(job_type.clone())
                 }
-                _ if self.adhoc_def_of(instance_key, &element_id).is_some() => {
+                _ if self.adhoc_def_ref(instance_key, &element_id).is_some() => {
                     Some(element_id.clone())
                 }
                 _ => None,
@@ -3642,7 +3647,7 @@ impl Engine {
         container_element_id: &str,
         tool_element_id: &str,
     ) -> bool {
-        self.adhoc_def_of(instance_key, container_element_id)
+        self.adhoc_def_ref(instance_key, container_element_id)
             .and_then(|def| {
                 def.tools
                     .iter()
