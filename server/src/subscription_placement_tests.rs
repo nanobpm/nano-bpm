@@ -4,7 +4,7 @@ use super::*;
 /// is local and the host pump can route subscription open/correlate across
 /// them without a peer hop. This exercises the cross-partition placement
 /// machinery end-to-end inside one process.
-fn single_node_multi_partition() -> ServerImpl {
+pub(super) fn single_node_multi_partition() -> ServerImpl {
     let topology = cluster::Topology {
         node_id: 0,
         peers: vec!["http://n0".into()],

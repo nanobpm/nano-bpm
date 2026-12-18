@@ -669,29 +669,66 @@ impl ServerImpl {
     ///
     /// Reads each partition with `try_with`, never `with`: a dead partition
     /// actor fails the statistics request with a structured error rather
-    /// than panicking it (#3586 review).
+    /// than panicking it (#3586 review). Each read is bounded by
+    /// [`Self::statistics_read_timeout`], so a live but stalled actor fails it
+    /// too (#3626).
+    /// The deadline of each actor-backed statistics read (#3626).
+    fn statistics_read_timeout(&self) -> Duration {
+        Duration::from_millis(self.statistics_read_timeout_ms.load(Ordering::Relaxed))
+    }
+
+    /// [`Self::cluster_instance_facts`] for a statistics endpoint, bounded by
+    /// [`Self::statistics_read_timeout`] (#3626): a stalled owner fails the
+    /// request closed (503) instead of hanging it.
+    async fn statistics_instance_facts<
+        T: serde::de::DeserializeOwned + instance_collection::FactKey,
+    >(
+        &self,
+        query: instance_collection::InstanceFactQuery,
+    ) -> Result<Vec<T>, (u16, String)> {
+        let deadline = self.statistics_read_timeout();
+        tokio::time::timeout(deadline, self.cluster_instance_facts(query))
+            .await
+            .unwrap_or_else(|_| {
+                Err((
+                    503,
+                    format!(
+                        "the instance fact collection did not complete within {deadline:?}; \
+                         retry later"
+                    ),
+                ))
+            })
+    }
+
     async fn definition_catalogue(
         &self,
     ) -> Result<definition_catalogue::DefinitionCatalogue, String> {
         use definition_catalogue::DefinitionMeta;
         let mut primary: Vec<DefinitionMeta> = Vec::new();
         for handle in self.engine.all() {
-            let metas = handle
-                .try_with(|j| {
-                    let state = j.engine().state();
-                    state
-                        .process_versions
-                        .values()
-                        .chain(state.processes.values())
-                        .map(|d| DefinitionMeta {
-                            key: d.key,
-                            process_id: d.definition.id.clone(),
-                            version: d.version,
-                            name: d.definition.name.clone(),
-                        })
-                        .collect::<Vec<_>>()
-                })
+            let deadline = self.statistics_read_timeout();
+            let read = handle.try_with(|j| {
+                let state = j.engine().state();
+                state
+                    .process_versions
+                    .values()
+                    .chain(state.processes.values())
+                    .map(|d| DefinitionMeta {
+                        key: d.key,
+                        process_id: d.definition.id.clone(),
+                        version: d.version,
+                        name: d.definition.name.clone(),
+                    })
+                    .collect::<Vec<_>>()
+            });
+            let metas = tokio::time::timeout(deadline, read)
                 .await
+                .map_err(|_| {
+                    format!(
+                        "a local partition engine did not answer within {deadline:?}; cannot \
+                         read deployment metadata, retry later"
+                    )
+                })?
                 .ok_or_else(|| {
                     "a local partition engine is unavailable; cannot read deployment metadata, \
                      retry later"
@@ -2414,11 +2451,22 @@ pub struct ServerImpl {
     /// mixed-version test sets it to model the previous release, which has
     /// every older capability but not the ones named here.
     withheld_cluster_features: Arc<std::sync::RwLock<Vec<&'static str>>>,
+    /// The deadline, in milliseconds, of every actor-backed read a statistics
+    /// endpoint awaits (#3626): a live partition actor stalled on journal I/O
+    /// fails the request with the structured statistics-unavailable error
+    /// instead of hanging it. [`STATISTICS_READ_TIMEOUT`] in production; a
+    /// test shortens it.
+    statistics_read_timeout_ms: Arc<AtomicU64>,
     /// Test seam (#2478 review): when set, [`Self::owned_partitions_raft_fence`]
     /// fails 503, modelling a replica that lags its partition leader, so the
     /// production `deleteHistory` path's use of the fence is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_fault: Arc<std::sync::atomic::AtomicBool>,
+    /// Test seam (#3626 review): when set, [`Self::owned_partitions_raft_fence`]
+    /// never completes, modelling a stalled owner, so the statistics deadline
+    /// over the clustered fact-collection wait is pinned.
+    #[cfg(test)]
+    owned_partitions_raft_fence_stall: Arc<std::sync::atomic::AtomicBool>,
     /// Whether this node's `/cluster` handshake response advertises its
     /// release version (#1702). Always `true` in production; a test clears it
     /// to model a pre-#1702 binary. Separate from
@@ -3327,8 +3375,13 @@ impl ServerImpl {
             pipeline_bytes_watermark,
             advertise_cluster_features: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             withheld_cluster_features: Arc::new(std::sync::RwLock::new(Vec::new())),
+            statistics_read_timeout_ms: Arc::new(AtomicU64::new(
+                u64::try_from(STATISTICS_READ_TIMEOUT.as_millis()).unwrap_or(u64::MAX),
+            )),
             #[cfg(test)]
             owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            owned_partitions_raft_fence_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             advertise_cluster_version: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             drain_guard: Arc::new(crate::drain_guard::DrainGuard::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
@@ -22197,6 +22250,13 @@ impl ServerImpl {
         {
             return Err((503, "injected: partition lags its leader".to_string()));
         }
+        #[cfg(test)]
+        if self
+            .owned_partitions_raft_fence_stall
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            std::future::pending::<()>().await;
+        }
         let replicated = self.raft_replicated();
         for p in 0..self.engine.partition_count() as u64 {
             if self.engine.owner_of(p).is_some() {
@@ -34873,7 +34933,7 @@ impl ServerImpl {
             .map_err(|e| (500, format!("process instance filter: {e}")))
         {
             Ok(filter) => {
-                self.cluster_instance_facts::<instance_collection::ElementFact>(
+                self.statistics_instance_facts::<instance_collection::ElementFact>(
                     instance_collection::InstanceFactQuery::DefinitionElements {
                         process_definition_key: raw.clone(),
                         filter,
@@ -34960,7 +35020,7 @@ impl ServerImpl {
     ) -> Result<apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse, ()> {
         use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
         let instances = match self
-            .cluster_instance_facts::<instance_collection::InstanceFact>(
+            .statistics_instance_facts::<instance_collection::InstanceFact>(
                 instance_collection::InstanceFactQuery::ActiveInstances,
             )
             .await
@@ -35066,7 +35126,7 @@ impl ServerImpl {
         let mut groups: std::collections::BTreeMap<String, (i32, i64, i64)> =
             std::collections::BTreeMap::new();
         let instances = match self
-            .cluster_instance_facts::<instance_collection::InstanceFact>(
+            .statistics_instance_facts::<instance_collection::InstanceFact>(
                 instance_collection::InstanceFactQuery::ActiveInstances,
             )
             .await
@@ -35163,7 +35223,7 @@ impl ServerImpl {
     async fn active_incident_errors(
         &self,
     ) -> Result<Vec<instance_collection::IncidentErrorFact>, (u16, String)> {
-        self.cluster_instance_facts(instance_collection::InstanceFactQuery::ActiveIncidentErrors)
+        self.statistics_instance_facts(instance_collection::InstanceFactQuery::ActiveIncidentErrors)
             .await
     }
 
@@ -44616,6 +44676,9 @@ mod correlation_attribution_tests;
 
 /// Bound on the read-model projection barrier a `deleteHistory` resource
 /// deletion waits on before enumerating the history to delete (#2395).
+/// The default deadline of every actor-backed statistics read (#3626).
+const STATISTICS_READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
 const DELETE_HISTORY_PROJECTION_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// The pure decision of a retried `deleteHistory` deletion (#2280): with a
