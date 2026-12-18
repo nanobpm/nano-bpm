@@ -906,55 +906,102 @@ const GNU_ONLY = [
   [new RegExp(String.raw`\bdate\b${ARGS}(?:-[a-zA-Z]*d|--date\b)`), 'date -d'],
   [new RegExp(String.raw`\bgrep\b${ARGS}(?:-[a-zA-Z]*P|--perl-regexp\b)`), 'grep -P'],
 ];
-// Masks literal quoted text so quoted | ; & are not command boundaries, but keeps
-// command substitutions ($(...) and backticks) inside double quotes visible: they
-// execute, so `x="$(find . -printf ...)"` must still be inspected.
-export function maskQuoted(line) {
+// A small shell lexer for the portability guard (#2658). It works on the WHOLE
+// script, not line by line, so a quoted string or a `$(...)` substitution that
+// spans several lines is handled as one shell word:
+// - literal quoted text is masked (newlines kept, so line structure survives):
+//   a quoted `|`/`;`/`#`, or a banned option mentioned only inside a string
+//   (`echo 'do not use sed -i'`), is neither a command boundary nor a finding;
+// - a quoted word that is a plain option literal (`'-P'`, `"-i"`, `-n'P'`,
+//   `'--date=now'`) is de-quoted, since the shell passes it as that option;
+// - command substitutions (`$(...)`, backticks), also inside double quotes, run,
+//   so they stay visible and are lexed recursively;
+// - comments (`#` at a word start, outside quotes) are blanked;
+// - here-document bodies are kept line by line as code (conservative: a body
+//   may be piped to a shell), with quotes in a body never spanning lines.
+const OPTION_LITERAL = /^[-\w=.,%+:/@]*$/;
+export function maskQuoted(text) {
   let out = '', i = 0;
-  const n = line.length;
-  // Copies a $(...) substitution starting at j (line[j..j+1] === '$('), masking quotes inside it.
-  const subst = (j) => {
-    let depth = 0, k = j + 1;
+  const n = text.length;
+  const heredocs = [];
+  const atWordStart = () => i === 0 || /[\s;|&()]/.test(text[i - 1]);
+  const quoted = (content) => (OPTION_LITERAL.test(content) ? content : null);
+  // Lexes a `$(` substitution starting at i; returns its text with quotes masked.
+  const subst = () => {
+    let depth = 0, k = i + 1;
     for (; k < n; k++) {
-      if (line[k] === '(') depth++;
-      else if (line[k] === ')' && --depth === 0) break;
-      else if (line[k] === "'" || line[k] === '"') {
-        const close = line.indexOf(line[k], k + 1);
+      if (text[k] === '(') depth++;
+      else if (text[k] === ')' && --depth === 0) break;
+      else if (text[k] === '\\') k++;
+      else if (text[k] === "'" || text[k] === '"') {
+        const close = text.indexOf(text[k], k + 1);
         if (close < 0) break;
         k = close;
       }
     }
     const end = Math.min(k + 1, n);
-    return [line.slice(j, j + 2) + maskQuoted(line.slice(j + 2, end)), end];
+    const body = text.slice(i + 2, end - (text[end - 1] === ')' ? 1 : 0));
+    const res = '$(' + maskQuoted(body) + (text[end - 1] === ')' ? ')' : '');
+    i = end;
+    return res;
   };
+  const backtick = () => {
+    const close = text.indexOf('`', i + 1);
+    if (close < 0) { const r = text.slice(i); i = n; return r; }
+    const r = '`' + maskQuoted(text.slice(i + 1, close)) + '`';
+    i = close + 1;
+    return r;
+  };
+  const blank = (s) => s.replace(/[^\n]/g, '_');
   while (i < n) {
-    const c = line[i];
+    const c = text[i];
     if (c === "'") {
-      const close = line.indexOf("'", i + 1);
-      if (close < 0) { out += line.slice(i); break; }
-      out += "'" + '_'.repeat(close - i - 1) + "'"; i = close + 1;
+      const close = text.indexOf("'", i + 1);
+      if (close < 0) { out += text.slice(i); break; }
+      const content = text.slice(i + 1, close);
+      const lit = quoted(content);
+      out += lit ?? "'" + blank(content) + "'";
+      i = close + 1;
     } else if (c === '"') {
-      out += '"'; i++;
-      while (i < n && line[i] !== '"') {
-        if (line[i] === '\\' && i + 1 < n) { out += '__'; i += 2; }
-        else if (line[i] === '$' && line[i + 1] === '(') { const [t, e] = subst(i); out += t; i = e; }
-        else if (line[i] === '`') {
-          const close = line.indexOf('`', i + 1);
-          if (close < 0) { out += line.slice(i); i = n; }
-          else { out += '`' + maskQuoted(line.slice(i + 1, close)) + '`'; i = close + 1; }
-        } else { out += '_'; i++; }
+      const start = i;
+      let masked = '"', hasSubst = false;
+      i++;
+      while (i < n && text[i] !== '"') {
+        if (text[i] === '\\' && i + 1 < n) { masked += text[i + 1] === '\n' ? '_\n' : '__'; i += 2; }
+        else if (text[i] === '$' && text[i + 1] === '(') { masked += subst(); hasSubst = true; }
+        else if (text[i] === '`') { masked += backtick(); hasSubst = true; }
+        else { masked += text[i] === '\n' ? '\n' : '_'; i++; }
       }
-      if (i < n) { out += '"'; i++; }
-    } else if (c === '\\' && i + 1 < n) { out += line.slice(i, i + 2); i += 2; }
+      if (i < n) { masked += '"'; i++; }
+      const lit = hasSubst ? null : quoted(text.slice(start + 1, i - 1));
+      out += lit ?? masked;
+    } else if (c === '$' && text[i + 1] === '(') out += subst();
+    else if (c === '`') out += backtick();
+    else if (c === '#' && atWordStart()) {
+      const nl = text.indexOf('\n', i);
+      const end = nl < 0 ? n : nl;
+      out += ' '.repeat(end - i);
+      i = end;
+    } else if (c === '<' && text[i + 1] === '<' && text[i + 2] !== '<') {
+      const m = /^<<-?[ \t]*(['"]?)(\w+)\1/.exec(text.slice(i));
+      if (m) { heredocs.push(m[2]); out += m[0]; i += m[0].length; } else { out += '<<'; i += 2; }
+    } else if (c === '\n' && heredocs.length) {
+      out += '\n'; i++;
+      while (heredocs.length && i < n) {
+        const nl = text.indexOf('\n', i);
+        const end = nl < 0 ? n : nl;
+        const line = text.slice(i, end);
+        if (line.trim() === heredocs[0]) heredocs.shift();
+        out += maskQuoted(line) + (nl < 0 ? '' : '\n');
+        i = nl < 0 ? n : nl + 1;
+      }
+    } else if (c === '\\' && i + 1 < n) { out += text.slice(i, i + 2); i += 2; }
     else { out += c; i++; }
   }
   return out;
 }
-// Quoted text is masked BEFORE comments are stripped, so a ` #` inside a quoted
-// argument (`grep -e ' #' -P f`) is not mistaken for a comment that hides the rest.
 export function gnuOnlyViolations(text) {
-  const masked = text.split('\n').map((l) => maskQuoted(l).replace(/(^|\s)#.*$/, '')).join('\n');
-  return joinContinuations(masked).split('\n')
+  return joinContinuations(maskQuoted(text)).split('\n')
     .flatMap((l) => GNU_ONLY.filter(([re]) => re.test(l)).map(([, what]) => `${what}: ${l.trim()}`));
 }
 
@@ -984,6 +1031,31 @@ test('gnuOnlyViolations flags each banned construct and ignores comments', () =>
     assert.equal(gnuOnlyViolations(l).length, 1, l);
   }
   assert.deepEqual(gnuOnlyViolations("# find -printf is banned\nfind . -mindepth 1 -maxdepth 1"), []);
+});
+
+test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', () => {
+  for (const l of [
+    // a banned option passed as a quoted argument is still that option
+    "grep '-P' x f", 'sed "-i" s/a/b/ f', "date '--date=now'", "grep -n'P' x f",
+    // after a backslash-newline continuation
+    "sed -e 's/a/b/' \\\n  -i f", 'x="$(date \\\n  -d now)"',
+    // in a multiline $(...) substitution, bare and inside double quotes
+    "x=$(\n  find . \\\n    -printf '%f'\n)", 'x="$(\n  find . |\n  grep -n \\\n   -P y\n)"',
+    // after a multiline quoted string has closed
+    "echo 'a\nb'; sed -i s/a/b/ f",
+    // a here-document body may be fed to a shell: it is inspected as code
+    "sh <<'EOF'\nreadlink -f x\nEOF"]) {
+    assert.equal(gnuOnlyViolations(l).length, 1, l);
+  }
+  for (const l of [
+    // a banned option only inside a string literal is not run
+    "echo 'do not use sed -i here'", 'echo "date -d is GNU-only"', "fail 'grep -P\n  is not portable'",
+    'x="a\nsed -i b"', "msg=\"$(printf '%s' 'stat -c')\"",
+    // an apostrophe in a comment does not open a quote that hides later code
+    "# don't\nfind . -name x"]) {
+    assert.deepEqual(gnuOnlyViolations(l), [], l);
+  }
+  assert.equal(gnuOnlyViolations("# don't\nsed -i x f").length, 1);
 });
 
 // Behavioural: run publish-release-assets.sh against a fake `gh` backed by a
