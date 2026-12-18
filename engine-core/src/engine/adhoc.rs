@@ -2700,11 +2700,27 @@ impl Engine {
         // Whether the tool projects its result through output mappings (a
         // call-activity tool always does, via its bridge): decides what the
         // hand-off carries on the inner instance (#2906).
-        let has_outputs = precomputed_output.is_some()
-            || !self
-                .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
-                .outputs
-                .is_empty();
+        //
+        // A call-activity bridge always supplies `precomputed_output`, even when
+        // the tool declares no output mappings (`Some(empty)`), so that alone
+        // does not mean "explicit output mappings" (#2981). An unmapped
+        // call-activity tool with `propagateAllChildVariables=true` propagated
+        // the child's values into the nearest scope defining each name — for a
+        // seeded name, the inner instance — and the bridge wrote them into the
+        // tool scope, so the hand-off reads them there like any unmapped tool.
+        // With propagation off, nothing crossed back: the seed is carried as-is
+        // (the empty projection overlays nothing).
+        let explicit_outputs = !self
+            .adhoc_tool_io(instance_key, &container_element_id, &tool_element_id)
+            .outputs
+            .is_empty();
+        let has_outputs = explicit_outputs
+            || (precomputed_output.is_some()
+                && !self.adhoc_tool_propagates_all_child(
+                    instance_key,
+                    &container_element_id,
+                    &tool_element_id,
+                ));
         let precomputed_ref = precomputed_output.clone();
         let output_updates = match precomputed_output {
             // Call-activity tool bridge (#1159): the output mapping was already
@@ -3631,6 +3647,32 @@ impl Engine {
     /// tool child's local scope is torn down on completion, so the raw child
     /// variables never leak past the intended projections when propagation is
     /// off.
+    /// Whether an ad-hoc tool's catalog entry propagates all child variables
+    /// (`propagateAllChildVariables`, Zeebe default `true`). `true` for every
+    /// non-call-activity tool. The single lookup shared by the call-activity
+    /// bridge and the mid-chain hand-off (#2981), so they cannot disagree.
+    fn adhoc_tool_propagates_all_child(
+        &self,
+        instance_key: Key,
+        container_element_id: &str,
+        tool_element_id: &str,
+    ) -> bool {
+        self.adhoc_def_of(instance_key, container_element_id)
+            .and_then(|def| {
+                def.tools
+                    .iter()
+                    .find(|t| t.element_id == tool_element_id)
+                    .map(|t| match &t.kind {
+                        crate::model::AdHocToolKind::CallActivity {
+                            propagate_all_child_variables,
+                            ..
+                        } => *propagate_all_child_variables,
+                        _ => true,
+                    })
+            })
+            .unwrap_or(true)
+    }
+
     pub(super) fn complete_adhoc_call_activity_tool(
         &mut self,
         instance_key: Key,
@@ -3651,21 +3693,8 @@ impl Engine {
         };
         // Honour `propagateAllChildVariables` (Zeebe default `true`) as declared
         // on the tool's catalog entry.
-        let propagate_all_child = self
-            .adhoc_def_of(instance_key, &container_element_id)
-            .and_then(|def| {
-                def.tools
-                    .iter()
-                    .find(|t| t.element_id == element_id)
-                    .map(|t| match &t.kind {
-                        crate::model::AdHocToolKind::CallActivity {
-                            propagate_all_child_variables,
-                            ..
-                        } => *propagate_all_child_variables,
-                        _ => true,
-                    })
-            })
-            .unwrap_or(true);
+        let propagate_all_child =
+            self.adhoc_tool_propagates_all_child(instance_key, &container_element_id, &element_id);
         // Project the tool's output mapping against the child's produced
         // variables (NOT the tool child's scope, which the child never wrote) —
         // the fix for the all-null result. A failing mapping halts the tool with

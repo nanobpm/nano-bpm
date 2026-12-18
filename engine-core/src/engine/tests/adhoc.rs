@@ -9070,3 +9070,63 @@ fn adhoc_parked_boundary_handler_sees_the_chained_hosts_updated_seed() {
 fn adhoc_parked_boundary_handler_sees_the_deferred_chained_hosts_updated_seed() {
     parked_boundary_handler_sees_updated_seed(true, true);
 }
+
+/// #2981: a seeded chain `Head (callActivity, no outputs) -> Next (job)` with
+/// `r = ""` seeded. The child returns `r = 24`. `propagate` sets the call
+/// activity's `propagateAllChildVariables`; returns the `r` the follow-up sees.
+fn seeded_call_activity_chain_follow_up_r(propagate: bool) -> Option<Value> {
+    let mut engine = Engine::new();
+    let head = format!(
+        r#"<bpmn:callActivity id="Head"><bpmn:extensionElements>
+             <zeebe:calledElement processId="child" propagateAllChildVariables="{propagate}" />
+           </bpmn:extensionElements></bpmn:callActivity>
+           <bpmn:serviceTask id="Next"><bpmn:extensionElements>
+             <zeebe:taskDefinition type="next" /></bpmn:extensionElements></bpmn:serviceTask>
+           <bpmn:sequenceFlow id="inner" sourceRef="Head" targetRef="Next" />"#
+    );
+    let defs = leaf_r_processes(
+        &head,
+        r#"<bpmn:process id="child">
+             <bpmn:startEvent id="cs" />
+             <bpmn:serviceTask id="cw"><bpmn:extensionElements>
+               <zeebe:taskDefinition type="child-work" /></bpmn:extensionElements></bpmn:serviceTask>
+             <bpmn:endEvent id="ce" />
+             <bpmn:sequenceFlow id="c1" sourceRef="cs" targetRef="cw" />
+             <bpmn:sequenceFlow id="c2" sourceRef="cw" targetRef="ce" />
+           </bpmn:process>"#,
+    );
+    start_seeded_r_turn(&mut engine, defs, "Head");
+    let job = engine
+        .activate_jobs("child-work", "W", 10, 1_000, 0)
+        .pop()
+        .expect("child job");
+    engine
+        .apply_command(Command::complete_job_with(
+            job.key,
+            vars(&[("r", Value::Int(24))]),
+        ))
+        .unwrap();
+    let next = engine
+        .activate_jobs("next", "W", 10, 1_000, 0)
+        .pop()
+        .expect("Next chained from Head");
+    next.variables.get("r").cloned()
+}
+
+#[test]
+fn adhoc_seeded_call_activity_chain_propagates_child_value_to_follow_up() {
+    assert_eq!(
+        seeded_call_activity_chain_follow_up_r(true),
+        Some(Value::Int(24)),
+        "propagateAllChildVariables=true: the child's value replaces the seed"
+    );
+}
+
+#[test]
+fn adhoc_seeded_call_activity_chain_without_propagation_keeps_the_seed() {
+    assert_eq!(
+        seeded_call_activity_chain_follow_up_r(false),
+        Some(Value::Str(String::new())),
+        "propagateAllChildVariables=false: nothing crosses back, the seed stays"
+    );
+}
