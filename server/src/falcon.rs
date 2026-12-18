@@ -1567,6 +1567,7 @@ async fn handle_client_frame_body(
         ClientFrame::ResumeInstance { .. } => "resume_instance",
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
         ClientFrame::DeleteDecisionInstance { .. } => "delete_decision_instance",
+        ClientFrame::ForwardInstanceLessCreate { .. } => "forward_instance_less_create",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
         ClientFrame::ListDecisionRequirementsEvaluations { .. } => {
@@ -2365,6 +2366,41 @@ async fn handle_client_frame_body(
                 .local_decision_requirements_history_keys(decision_requirements_key)
                 .await;
             conn.send(key_listing_reply(corr, page, keys));
+        }
+        ClientFrame::ForwardInstanceLessCreate { corr, command } => {
+            // A gateway leading no partition (#3680) forwards a decision or
+            // conditional evaluation here; apply it on a partition this node
+            // leads (never forwarded on) and answer with its events.
+            //
+            // Spawned, like `ForwardCreate` (#3680 review): the apply drives a
+            // Raft commit and, for a conditional start, the subscription
+            // routing, so awaiting it inline would stall every other frame on
+            // this peer connection (job completions included). The reply is
+            // tagged with `corr`, so its relaxed ordering is safe.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let frame = match server.apply_forwarded_instance_less_create(command).await {
+                    Ok(reply) => match serde_json::to_value(&reply) {
+                        Ok(body) => ServerFrame::CommandResult {
+                            corr,
+                            status: 200,
+                            body: Some(body),
+                        },
+                        Err(e) => ServerFrame::CommandResult {
+                            corr,
+                            status: 500,
+                            body: Some(Value::String(format!("events not encodable: {e}"))),
+                        },
+                    },
+                    Err((status, message)) => ServerFrame::CommandResult {
+                        corr,
+                        status,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
+            });
         }
         ClientFrame::ListDecisionEvaluations { corr, filter, page } => {
             // A gateway collecting a filtered decision-deletion batch (#3206
@@ -6746,6 +6782,10 @@ mod asyncapi_spec_guard {
             }),
             "applyResourceDeletion" => json!({
                 "type": tag, "corr": 1, "partition": 1, "resourceKey": 1, "kind": "Process"
+            }),
+            "forwardInstanceLessCreate" => json!({
+                "type": tag, "corr": 1,
+                "command": {"EvaluateConditionalStartEvents": {"variables": {}}}
             }),
             "installDeployment" => json!({"type": tag, "corr": 1, "events": []}),
             "installDeploymentIntoPartition" => json!({
