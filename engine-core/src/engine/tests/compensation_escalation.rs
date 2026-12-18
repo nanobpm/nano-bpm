@@ -3335,18 +3335,33 @@ fn assert_boundary_lifecycle_occurrences(
 /// not the order they are declared in the model.
 ///
 /// Verified against camunda/camunda at
-/// `2c7474d0c2936f9dc241c8fa1457548242c266b2`:
-/// - `DbCompensationSubscriptionState.findSubscriptionsByProcessInstanceKey`
-///   iterates the column family keyed by `(tenant, processInstanceKey,
-///   recordKey)`. Record keys come from the key generator when the
-///   subscription is CREATED (on activity completion), so iteration is oldest
-///   first.
-/// - `BpmnCompensationSubscriptionBehaviour.triggerCompensationInScope` walks
-///   that list in order. For each subscription it writes the boundary's
-///   ACTIVATING/ACTIVATED/COMPLETING/COMPLETED events, appends the handler's
-///   `ACTIVATE_ELEMENT` command and the `TRIGGERED` event. It then descends
-///   (`triggerCompensationFromTopToBottom`). All handlers are activated in one
-///   batch.
+/// `2c7474d0c2936f9dc241c8fa1457548242c266b2` (re-checked line by line in
+/// #3587; paths under `zeebe/engine/src/main/java/io/camunda/zeebe/engine/`):
+/// - Subscription creation: `processing/bpmn/task/JobWorkerTaskProcessor.java`
+///   `finalizeCompletion` (L82-84) calls
+///   `BpmnCompensationSubscriptionBehaviour.createCompensationSubscription`
+///   (L68-90), which takes `keyGenerator.nextKey()` (L73) and writes
+///   `CompensationSubscriptionIntent.CREATED` under that key (L88). So a
+///   subscription's record key is allocated when its activity COMPLETES.
+/// - Scan order: `state/compensation/DbCompensationSubscriptionState.java`
+///   keys the `COMPENSATION_SUBSCRIPTION` column family by
+///   `(tenant, processInstanceKey, recordKey)` (L43-52, `put` L114-121), and
+///   `findSubscriptionsByProcessInstanceKey` (L64-76) collects with
+///   `whileEqualPrefix` on `(tenant, processInstanceKey)`, i.e. in ascending
+///   record-key order: oldest subscription (earliest completion) first.
+/// - Trigger order: `triggerCompensationInScope` (L149-183) keeps that list's
+///   order through its `stream().filter(..).toList()` steps and `forEach`es it
+///   (L179-181). Per subscription, `triggerCompensationForSubscription`
+///   (L210-229) calls `activateCompensationHandler` (L235-258), which writes
+///   the boundary's ELEMENT_ACTIVATING/ACTIVATED/COMPLETING/COMPLETED follow-up
+///   EVENTS (`activateAndCompleteCompensationBoundaryEvent`, L285-313) and
+///   then appends the handler's `ACTIVATE_ELEMENT` follow-up COMMAND
+///   (L252-255); it then writes the `TRIGGERED` event (L315-329) and descends
+///   (`triggerCompensationFromTopToBottom`, L331-342). Follow-up events are
+///   applied in the current batch, follow-up commands are processed after it,
+///   in append order, so every boundary completes before the first handler's
+///   ELEMENT_ACTIVATING, and handlers activate in subscription order, all
+///   from the one throw.
 ///
 /// The model declares `bookX` before `bookY`, but `bookY` completes first, so
 /// `cancelY` must come first. A declaration-order traversal fails this test.
