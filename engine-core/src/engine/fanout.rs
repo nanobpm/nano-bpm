@@ -614,29 +614,35 @@ impl Engine {
                 // descendants torn down through their own chunked-cancel
                 // continuations first.
                 let roots = self.signal_recipient_call_roots(subscription_key);
-                let mut teardown = self
-                    .call_teardown_bytes_capped(&roots, self.fanout_byte_budget.saturating_add(1));
                 // #3559: plus the same-instance subtree the trigger tears
                 // down (the members not parked on a live called instance).
                 let scope = self.signal_recipient_scope(subscription_key);
-                let mut chunking = false;
-                if let Some((instance_key, _, members, _)) = &scope {
-                    teardown = teardown
-                        .saturating_add(self.scope_members_teardown_bytes(*instance_key, members));
-                    // A scope teardown already under way runs until only
-                    // what its chunks cannot take is left, so the trigger's
-                    // own records (correlation, the handler's path) are not
-                    // added to a nearly full remainder.
-                    chunking = matches!(
+                // A scope teardown already under way runs until only what
+                // its chunks cannot take is left, so the trigger's own
+                // records (correlation, the handler's path) are not added to
+                // a nearly full remainder. Checked before sizing, so a
+                // waiting retry does not rebuild the whole remaining
+                // teardown just to defer (#3559 review).
+                let chunking = scope.as_ref().is_some_and(|(instance_key, _, members, _)| {
+                    matches!(
                         self.state.pending_fanouts.get(&subscription_key),
                         Some(state::FanoutContinuation::ScopeTeardown { .. })
                     ) && !self
                         .chunkable_scope_members(*instance_key, members)
-                        .is_empty();
-                }
+                        .is_empty()
+                });
                 let plan = if chunking {
                     fanout_budget::RecipientTeardown::Defer
                 } else {
+                    let mut teardown = self.call_teardown_bytes_capped(
+                        &roots,
+                        self.fanout_byte_budget.saturating_add(1),
+                    );
+                    if let Some((instance_key, _, members, _)) = &scope {
+                        teardown = teardown.saturating_add(
+                            self.scope_members_teardown_bytes(*instance_key, members),
+                        );
+                    }
                     fanout_budget::plan_recipient_teardown(
                         teardown,
                         pending.spent,
