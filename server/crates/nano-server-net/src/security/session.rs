@@ -257,6 +257,11 @@ impl SessionHandle {
         Self::capture_key_at(store, key, now_secs())
     }
 
+    /// The key of the captured session.
+    pub fn key(&self) -> SessionKey {
+        self.key
+    }
+
     /// The session's principal when it was captured.
     pub fn principal(&self) -> &Principal {
         &self.principal

@@ -1952,3 +1952,41 @@ fn strip_app_cookie_drops_only_the_app_credential() {
     console_login::strip_app_cookie(&mut only);
     assert!(only.get(header::COOKIE).is_none());
 }
+
+/// Review #3371 (round 7): the app grant is mutable, so the gate and the
+/// revocation handle must not resolve it separately. The provider admits
+/// only under the console session the login layer pinned as the request's
+/// revocation handle: a grant that now resolves to another session (a
+/// concurrent handoff rebound it after capture), or a request with no
+/// captured handle, abstains.
+#[test]
+fn app_admission_is_pinned_to_the_captured_session() {
+    let now = super::now_secs();
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let s1 = console.create_at(alice(), None, now).unwrap().id;
+    let s2 = console.create_at(alice(), None, now).unwrap().id;
+    let apps = Arc::new(AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    ));
+    let t = mint(&apps, &s1, "acme", now).unwrap();
+    let id = redeem(&apps, &t, "acme", now).unwrap();
+    let headers = hdrs(&[
+        ("host", APP_HOST),
+        ("sec-fetch-site", "same-origin"),
+        ("cookie", &format!("{APP_COOKIE}={id}")),
+    ]);
+    let provider = AppSessionProvider {
+        sessions: Arc::clone(&apps),
+    };
+    let path = "/console/app-view/acme/x";
+    let k1 = session::SessionKey::of(&s1);
+    let k2 = session::SessionKey::of(&s2);
+    let admit = |pin: Option<session::SessionKey>| {
+        let parts = RequestParts::new(&headers, None, path, None).with_pinned_session(pin);
+        provider.authenticate(&parts)
+    };
+    assert!(matches!(admit(Some(k1)), Some(Ok(p)) if p == alice()));
+    assert!(admit(Some(k2)).is_none(), "grant of another session");
+    assert!(admit(None).is_none(), "no captured revocation handle");
+}

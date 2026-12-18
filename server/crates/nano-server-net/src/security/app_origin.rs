@@ -801,7 +801,16 @@ impl AuthProvider for AppSessionProvider {
             return None;
         }
         let app = app_of_path(req.path)?;
-        let (principal, _) = self.sessions.lookup_request(req.headers, app)?;
+        let (principal, key) = self.sessions.lookup_request(req.headers, app)?;
+        // Admit only under the session the login layer captured as this
+        // request's revocation handle. The grant is mutable (a concurrent
+        // handoff may rebind it), so a lookup here that resolves to any other
+        // session — or a request with no captured handle — abstains: the
+        // connection's principal and its revocation handle always name the
+        // same session, and console logout always closes it.
+        if req.pinned_session != Some(key) {
+            return None;
+        }
         // The same canonical origin routing matched: `Origin` must be the
         // configured app origin exactly (a `Host` spelled `:443` by a proxy
         // still matches), else the usual same-origin provenance rules apply.
