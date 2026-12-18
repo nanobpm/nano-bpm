@@ -1048,4 +1048,46 @@ fn resource_deletion_grant_suffices_for_history_cleanup() {
             None,
         )
         .expect("internal decision history cleanup is not checked");
+
+/// #3276 review: pause / soft pause / resume need `EXPORTER:PAUSE`
+/// (`spec/exporting.yaml`); a caller without it changes nothing.
+#[test]
+fn exporting_phase_changes_need_exporter_pause() {
+    use crate::ExportingPhase;
+    let (mut engine, _) = engine_with(ENABLED);
+    for phase in [
+        ExportingPhase::Paused,
+        ExportingPhase::SoftPaused,
+        ExportingPhase::Exporting,
+    ] {
+        let msg = forbidden(as_user(
+            &mut engine,
+            "alice",
+            Command::SetExportingPhase { phase },
+        ));
+        assert!(msg.contains("'EXPORTER'"), "{msg}");
+    }
+    assert_eq!(engine.exporting_phase(), ExportingPhase::Exporting);
+    grant(
+        &mut engine,
+        "alice",
+        R::Exporter,
+        ResourceMatcher::Any,
+        &[P::Pause],
+    );
+    let paused = as_user(
+        &mut engine,
+        "alice",
+        Command::SetExportingPhase {
+            phase: ExportingPhase::Paused,
+        },
+    )
+    .expect("authorized pause");
+    assert!(
+        paused
+            .iter()
+            .any(|e| matches!(e, Event::ExportingPhaseSet { .. })),
+        "{paused:?}"
+    );
+    assert_eq!(engine.exporting_phase(), ExportingPhase::Paused);
 }
