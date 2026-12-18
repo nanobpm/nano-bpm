@@ -86,7 +86,15 @@ never promotes itself.
 - **Refusal.** One pure kernel (`nano_server_runtime::observer_promotion::decide_promotion`)
   decides. The request is refused (409) on a node that is not an observer, and while **any**
   voter is reachable: a reachable voter means the voting cluster can still recover itself, and a
-  second lineage beside it would be a split brain. Promotion is all-or-nothing across partitions.
+  second lineage beside it would be a split brain.
+- **All-or-nothing.** Before any lineage changes, a preflight
+  (`observer_promotion::preflight_partitions`) refuses the request (409) if the observer hosts no
+  replica of some partition, or its replica is divergence-latched. Then every partition is
+  promoted **locally** first, without telling any peer. If one fails, every partition touched so
+  far is rolled back to a leaderless receiver, the request answers 500 naming the failed
+  partition, and nothing was announced; the operator retries. Only when every partition is
+  promoted is each one announced and its members re-added. After a rollback, a retry reports
+  `appliedIndex` as unknown (the engine state is kept, the lost lineage's index is not).
 - **Lineage.** For each partition the observer forms a fresh single-voter group on its applied
   state, at the next promotion epoch, exactly as a `leader-durable` failover does
   (`promote_partition`), in both replication modes. `change_voters_to` on the old group is not
@@ -100,9 +108,21 @@ never promotes itself.
   The bound is the observer's replication lag at the moment of the disaster (a lost completion
   redelivers; a lost create was acknowledged to its producer and is not recovered). Entries the
   returning voters still hold past that point are discarded when they rejoin as receivers.
+- **Unsafe across restarts (known limits).** Until these land, do not restart the promoted
+  observer or the returning voters after a promotion; take a backup of the promoted node first:
+  - the promoted lineage's Raft log is volatile, so a restart of the promoted observer loses the
+    recovered state and later writes and boots it as an observer again
+    (https://github.com/nanobpm/nano-bpm/issues/3703);
+  - a returning voter keeps its adopted receiver lineage only in memory, so another restart can
+    let the old voters re-form their quorum beside the promoted observer
+    (https://github.com/nanobpm/nano-bpm/issues/3704);
+  - no authoritative recovery snapshot is published, so a returning voter whose engine is ahead of
+    the recovery point can apply new commands over stale state
+    (https://github.com/nanobpm/nano-bpm/issues/3705).
 - **Test.** `clustered_startup_tests::observer_rf3::manual_observer_promotion_recovers_every_partition_after_losing_all_voters`:
   3 voters + 1 observer, promotion refused on a voter and while voters are reachable, then every
-  voter is killed, the observer is promoted and every partition recovers its applied state and
+  voter is killed, an injected failure on the last partition rolls the others back, the retry
+  promotes the observer and every partition recovers its applied state and
   takes writes.
 
 ### Not in this decision's first slice

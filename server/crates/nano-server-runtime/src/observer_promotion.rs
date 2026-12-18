@@ -19,6 +19,12 @@ pub enum PromotionRefusal {
     VoterReachable(u32),
     /// The cluster has no partitions to promote.
     NoPartitions,
+    /// This observer hosts no replica of the partition, so it has no state to
+    /// recover it from.
+    PartitionNotHosted(u64),
+    /// This observer's replica of the partition is latched on a divergence
+    /// (#1664): it must never lead from its own diverged lineage.
+    PartitionDiverged(u64),
 }
 
 impl std::fmt::Display for PromotionRefusal {
@@ -35,6 +41,15 @@ impl std::fmt::Display for PromotionRefusal {
                  is lost"
             ),
             Self::NoPartitions => write!(f, "the cluster has no partitions"),
+            Self::PartitionNotHosted(p) => write!(
+                f,
+                "this observer hosts no replica of partition {p}; nothing was promoted"
+            ),
+            Self::PartitionDiverged(p) => write!(
+                f,
+                "this observer's replica of partition {p} has diverged and cannot lead; nothing \
+                 was promoted"
+            ),
         }
     }
 }
@@ -69,9 +84,84 @@ pub fn decide_promotion(
     Ok(num_partitions)
 }
 
+/// Preflight of an allowed promotion, run before ANY partition's lineage is
+/// changed, so a partition that could never be promoted refuses the whole
+/// request instead of failing half-way (all-or-nothing). `hosted[p]` is
+/// whether this observer hosts a replica of partition `p`, `diverged[p]`
+/// whether that replica is latched on a divergence. A missing flag fails
+/// closed (not hosted, diverged).
+pub fn preflight_partitions(
+    hosted: &[bool],
+    diverged: &[bool],
+    num_partitions: u64,
+) -> Result<(), PromotionRefusal> {
+    let mut p = 0u64;
+    while p < num_partitions {
+        let i = match usize::try_from(p) {
+            Ok(i) => i,
+            Err(_) => return Err(PromotionRefusal::PartitionNotHosted(p)),
+        };
+        let is_hosted = match hosted.get(i) {
+            Some(h) => *h,
+            None => false,
+        };
+        if !is_hosted {
+            return Err(PromotionRefusal::PartitionNotHosted(p));
+        }
+        let is_diverged = match diverged.get(i) {
+            Some(d) => *d,
+            None => true,
+        };
+        if is_diverged {
+            return Err(PromotionRefusal::PartitionDiverged(p));
+        }
+        p += 1;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preflight_refuses_an_unhosted_or_diverged_partition() {
+        assert_eq!(
+            preflight_partitions(&[true, true], &[false, false], 2),
+            Ok(())
+        );
+        assert_eq!(
+            preflight_partitions(&[true, false], &[false, false], 2),
+            Err(PromotionRefusal::PartitionNotHosted(1))
+        );
+        assert_eq!(
+            preflight_partitions(&[true, true], &[false, true], 2),
+            Err(PromotionRefusal::PartitionDiverged(1))
+        );
+        // Missing flags fail closed.
+        assert_eq!(
+            preflight_partitions(&[true], &[false], 2),
+            Err(PromotionRefusal::PartitionNotHosted(1))
+        );
+        assert_eq!(
+            preflight_partitions(&[true, true], &[false], 2),
+            Err(PromotionRefusal::PartitionDiverged(1))
+        );
+    }
+
+    /// Exhaustive over 3 partitions: allowed iff every partition is hosted and
+    /// none diverged.
+    #[test]
+    fn preflight_exhaustive_three_partitions() {
+        for h in 0u8..8 {
+            for d in 0u8..8 {
+                let hosted = [h & 1 != 0, h & 2 != 0, h & 4 != 0];
+                let div = [d & 1 != 0, d & 2 != 0, d & 4 != 0];
+                let ok = preflight_partitions(&hosted, &div, 3).is_ok();
+                assert_eq!(ok, h == 7 && d == 0);
+            }
+        }
+    }
 
     #[test]
     fn a_voter_is_never_promoted() {

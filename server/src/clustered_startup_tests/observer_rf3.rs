@@ -402,11 +402,15 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
     // Refused on a voter, and while the voters are reachable.
     assert_eq!(
         nodes[0].promote_observer().await.err(),
-        Some(PromotionRefusal::NotAnObserver)
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::NotAnObserver
+        ))
     );
     assert!(matches!(
         observer.promote_observer().await.err(),
-        Some(PromotionRefusal::VoterReachable(_))
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::VoterReachable(_)
+        ))
     ));
     // Never automatic: the observer still leads nothing.
     for p in 0..3u64 {
@@ -429,6 +433,33 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         }
     }
 
+    // All-or-nothing: a failure on the last partition rolls back the ones
+    // already promoted, so none is left promoted and writable.
+    *observer
+        .rebuild_depth_probe
+        .fail_observer_promotion_at
+        .lock()
+        .expect("probe lock") = Some(2);
+    assert_eq!(
+        observer.promote_observer().await.err(),
+        Some(crate::ObserverPromotionError::Failed {
+            partition: 2,
+            rolled_back: vec![0, 1, 2],
+        })
+    );
+    for p in 0..3u64 {
+        assert!(
+            !observer.i_lead_raft(p),
+            "p{p} is not left promoted after a failed promotion"
+        );
+    }
+    *observer
+        .rebuild_depth_probe
+        .fail_observer_promotion_at
+        .lock()
+        .expect("probe lock") = None;
+
+    // The retry promotes every partition.
     let report = observer
         .promote_observer()
         .await
@@ -455,8 +486,10 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         );
         // Recovered up to the observer's last applied entry.
         assert_eq!(obs_jobs(observer, p as u64).await, 1, "p{p} state kept");
+        // A rolled-back partition is a fresh receiver, so the retry no
+        // longer knows the lost lineage's applied index; the state is kept.
         assert!(
-            r.applied_index.unwrap_or(0) >= applied_before[p],
+            r.applied_index.is_none_or(|i| i >= applied_before[p]),
             "p{p} recovered up to the observer's applied entry: {r:?}"
         );
     }
