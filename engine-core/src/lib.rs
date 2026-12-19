@@ -142,6 +142,11 @@ pub use global_listeners::{
 };
 mod lease;
 pub use caller::CallerClaims;
+pub use engine::exporting_phase::{
+    aggregate as aggregate_exporting_phases,
+    compaction_watermark as exporting_compaction_watermark, next_hold as next_exporting_hold,
+    AggregatedExportingPhase, ExportingPhase,
+};
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
 };

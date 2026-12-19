@@ -12,6 +12,7 @@
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
+mod exporting_gate;
 mod identity_api;
 mod identity_forward;
 mod identity_init;
@@ -2817,6 +2818,9 @@ pub struct ServerImpl {
     /// authoritative apply and its per-partition fan-out of one write never
     /// interleave with another's. The state itself lives in the engine.
     cluster_variable_writes: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes this gateway's exporting pause/resume fan-outs (#3276), so
+    /// two concurrent requests never interleave their per-partition writes.
+    exporting_phase_writes: Arc<tokio::sync::Mutex<()>>,
     /// The secret provider trusted `camunda.secrets.<name>` references resolve
     /// against at job activation (#1640, env-pointer store — ADR 0027 §5).
     /// `None` unless the operator opted in via
@@ -3525,6 +3529,7 @@ impl ServerImpl {
             deferred_history_cleanups_in_flight: Arc::default(),
             deferred_history_cleanup_retries: Arc::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
+            exporting_phase_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
             usage_page_snapshot: Arc::default(),
@@ -5751,23 +5756,31 @@ fn spawn_exporter(
         .name("nanobpmn-exporter".into())
         .spawn(move || {
             let mut since_prune = 0usize;
+            // #3276: the exporting-phase gate holds every batch after a hard
+            // pause (boot tail included) until the matching resume.
+            let mut gate = exporting_gate::ExportingGate::new(store.as_ref());
             // Boot-tail redelivery (#2634) runs here, ahead of every live
             // batch, so it never blocks startup. Its outcome is applied exactly
-            // like a live batch's.
-            let boot = redeliver_boot_tail(partition, boot_tail, store.as_ref());
+            // like a live batch's. A boot-tail segment held by a hard pause is
+            // redelivered the same way once the resume releases it.
+            let deliver_boot = |tail: Vec<Event>, since_prune: &mut usize| {
+                let boot = redeliver_boot_tail(partition, tail, store.as_ref());
+                let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
+                if delta != 0 {
+                    inflight_saturating_add_signed(&inflight, delta);
+                }
+                store.outcome_published();
+                if !boot.terminal_keys.is_empty() {
+                    instances_changed.notify_waiters();
+                    *since_prune += boot.terminal_keys.len();
+                    retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
+                }
+            };
+            let boot_now = gate.boot(boot_tail, store.as_ref());
+            deliver_boot(boot_now, &mut since_prune);
             // #2634 review: only now may the reconcile sweep inspect this
             // sink's in-flight index (it held tail-completed keys until here).
             store.boot_redelivered();
-            let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
-            if delta != 0 {
-                inflight_saturating_add_signed(&inflight, delta);
-            }
-            store.outcome_published();
-            if !boot.terminal_keys.is_empty() {
-                instances_changed.notify_waiters();
-                since_prune += boot.terminal_keys.len();
-                retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
-            }
             // Exporter profiling (NANOBPMN_EXPORTER_PROFILE): every 5 s log the
             // projection rate, busy%, and — critically — the share of busy time
             // spent inside `store.export` (the single SQLite writer). If busy≈100%
@@ -5789,9 +5802,13 @@ fn spawn_exporter(
                 let before_recv = std::time::Instant::now();
                 let first = match carried.take() {
                     Some(marker) => marker,
-                    None => match rx.recv() {
-                        Ok(first) => first,
-                        Err(_) => break,
+                    None => match gate.recv(&rx, store.as_ref()) {
+                        Some(exporting_gate::GateItem::Batch(first)) => first,
+                        Some(exporting_gate::GateItem::Boot(tail)) => {
+                            deliver_boot(tail, &mut since_prune);
+                            continue;
+                        }
+                        None => break,
                     },
                 };
                 if profile {
@@ -5799,7 +5816,7 @@ fn spawn_exporter(
                 }
                 let before_batch = std::time::Instant::now();
                 let mut batch = vec![first];
-                while let Ok(next) = rx.try_recv() {
+                while let Some(next) = gate.try_recv_batch(&rx, store.as_ref()) {
                     if next.adopted_state.is_some() {
                         carried = Some(next);
                         break;
@@ -6604,6 +6621,22 @@ async fn settle_job_proposal(
 
 #[cfg(test)]
 mod await_job_command_durable_tests;
+
+/// Maps a failed exporting pause / resume (#3276) onto its REST problem:
+/// `Ok` for the `500` variant, `Err` for the `503` one. An authorization
+/// refusal (`403`, the engine's `EXPORTER:PAUSE` check, possibly relayed by
+/// the partition leader) keeps its `FORBIDDEN` problem under the `500`
+/// variant, which [`engine_forbidden`] answers as `403` — it must never
+/// become a retryable `503`.
+fn exporting_phase_error(
+    (status, detail): (u16, String),
+) -> Result<models::ProblemDetail, models::ProblemDetail> {
+    match status {
+        403 => Ok(rejection(ProblemKind::Forbidden, detail)),
+        500 => Ok(problem("Internal error", 500, detail)),
+        _ => Err(rejection(ProblemKind::Unavailable, detail)),
+    }
+}
 
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
     problem(kind.title(), kind.status(), detail)
@@ -30935,6 +30968,13 @@ impl ServerImpl {
     /// Partition 0's bounded linearizable read barrier: `true` once this
     /// leader has applied every entry committed before its term.
     async fn partition0_read_barrier(&self) -> bool {
+        self.partition_read_barrier(0).await
+    }
+
+    /// Partition `p`'s bounded linearizable read barrier: `true` once this
+    /// node is confirmed (quorum round-trip) as `p`'s leader and has applied
+    /// every entry committed before its term.
+    async fn partition_read_barrier(&self, p: u64) -> bool {
         #[cfg(test)]
         if self
             .fail_reconcile_barrier_for_test
@@ -30942,7 +30982,7 @@ impl ServerImpl {
         {
             return false;
         }
-        let Some(part) = self.raft.get(0) else {
+        let Some(part) = self.raft.get(p) else {
             return false;
         };
         matches!(
@@ -36295,18 +36335,192 @@ impl ServerImpl {
         Ok(totals)
     }
 
-    /// `GET /v2/exporting` (#3206): the physical tenant's exporting phase.
-    /// Nano does not serve `pauseExporting` / `resumeExporting` (501, #3206
-    /// follow-up), so its exporter — the read-model projection — never
-    /// pauses and the phase is always `EXPORTING`.
+    /// `GET /v2/exporting` (#3206, #3276): the physical tenant's exporting
+    /// phase, aggregated over every partition's replicated phase
+    /// ([`nanobpmn_engine_core::aggregate_exporting_phases`]): a single phase
+    /// only when every partition reports it, else `MIXED`.
     async fn get_exporting_status_impl(
         &self,
     ) -> Result<apis::exporting::GetExportingStatusResponse, ()> {
+        use apis::exporting::GetExportingStatusResponse as Resp;
+        use nanobpmn_engine_core::AggregatedExportingPhase as A;
+        let mut phases = Vec::new();
+        for p in 0..self.engine.partition_count() as u64 {
+            match self.exporting_phase_on(p, None).await {
+                Ok(phase) => phases.push(phase),
+                // A `403` (no `EXPORTER:PAUSE`, #3276 review) stays FORBIDDEN
+                // and reveals no phase; anything else is unavailability.
+                Err(e) => {
+                    return Ok(match exporting_phase_error(e) {
+                        Ok(p) => {
+                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                        }
+                        Err(p) => Resp::Status503_TheServiceIsCurrentlyUnavailable(p),
+                    });
+                }
+            }
+        }
+        let code = match nanobpmn_engine_core::aggregate_exporting_phases(&phases) {
+            A::Exporting => models::ExportingStatusCode::Exporting,
+            A::Paused => models::ExportingStatusCode::Paused,
+            A::SoftPaused => models::ExportingStatusCode::SoftPaused,
+            A::Mixed => models::ExportingStatusCode::Mixed,
+        };
         Ok(
-            apis::exporting::GetExportingStatusResponse::Status200_TheCurrentExportingStatusOfThePhysicalTenant(
-                models::ExportingStatusResponse::new(models::ExportingStatusCode::Exporting),
+            Resp::Status200_TheCurrentExportingStatusOfThePhysicalTenant(
+                models::ExportingStatusResponse::new(code),
             ),
         )
+    }
+
+    /// `POST /v2/exporting/pause[?soft=true]` (#3276).
+    async fn pause_exporting_impl(
+        &self,
+        query_params: &models::PauseExportingQueryParams,
+    ) -> Result<apis::exporting::PauseExportingResponse, ()> {
+        use apis::exporting::PauseExportingResponse as Resp;
+        let phase = if query_params.soft.unwrap_or(false) {
+            nanobpmn_engine_core::ExportingPhase::SoftPaused
+        } else {
+            nanobpmn_engine_core::ExportingPhase::Paused
+        };
+        Ok(match self.set_exporting_phase_everywhere(phase).await {
+            Ok(()) => Resp::Status204_ExportingWasSuccessfullyPaused,
+            Err(e) => match exporting_phase_error(e) {
+                Ok(p) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p),
+                Err(p) => Resp::Status503_TheServiceIsCurrentlyUnavailable(p),
+            },
+        })
+    }
+
+    /// `POST /v2/exporting/resume` (#3276).
+    async fn resume_exporting_impl(&self) -> Result<apis::exporting::ResumeExportingResponse, ()> {
+        use apis::exporting::ResumeExportingResponse as Resp;
+        Ok(
+            match self
+                .set_exporting_phase_everywhere(nanobpmn_engine_core::ExportingPhase::Exporting)
+                .await
+            {
+                Ok(()) => Resp::Status204_ExportingWasSuccessfullyResumed,
+                Err(e) => match exporting_phase_error(e) {
+                    Ok(p) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p),
+                    Err(p) => Resp::Status503_TheServiceIsCurrentlyUnavailable(p),
+                },
+            },
+        )
+    }
+
+    /// Sets `phase` on EVERY partition (#3276), each through its own
+    /// replicated log ([`Command::SetExportingPhase`]), like Zeebe's
+    /// cluster-wide pause/resume. Refused (503) before any partition is
+    /// touched while a peer does not advertise
+    /// [`falcon::cluster_join::FEATURE_EXPORTING_CONTROL`] (rolling upgrade).
+    /// Idempotent per partition, so an interrupted fan-out converges on retry
+    /// (the status reads `MIXED` until it does).
+    async fn set_exporting_phase_everywhere(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+    ) -> Result<(), (u16, String)> {
+        check_exporting_phase_request(
+            phase,
+            legacy_journal_in_use(),
+            self.engine.partition_count() as u64,
+        )?;
+        let _serialized = self.exporting_phase_writes.lock().await;
+        // Every cluster member, not just static partition owners: with one
+        // partition at RF 3 the owner set is this node alone, yet every
+        // replica applies the record.
+        if !self
+            .peers
+            .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_CONTROL)
+            .await
+        {
+            return Err((
+                503,
+                "exporting control unavailable: a cluster member is unreachable or does not \
+                 support replicated exporting control yet (rolling upgrade in progress)"
+                    .to_string(),
+            ));
+        }
+        for p in 0..self.engine.partition_count() as u64 {
+            self.exporting_phase_on(p, Some(phase)).await?;
+        }
+        Ok(())
+    }
+
+    /// Sets (`Some`) and/or reads the replicated exporting phase of global
+    /// partition `p` (#3276): locally when this node leads it, else through
+    /// the leader's `ExportingPhase` peer frame. Returns the phase after the
+    /// (optional) change.
+    async fn exporting_phase_on(
+        &self,
+        p: u64,
+        phase: Option<nanobpmn_engine_core::ExportingPhase>,
+    ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        let Some(node) = self.route_by_leader(key) else {
+            return self.exporting_phase_local(p, phase).await;
+        };
+        let link = self.peer_link(node).await?;
+        match link.exporting_phase(p, phase).await {
+            Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
+                .map_err(|e| (502, format!("malformed exporting-phase reply: {e}"))),
+            Ok(r) => Err((r.status, peer_detail(&r))),
+            Err(e) => Err((503, e.to_string())),
+        }
+    }
+
+    /// The local half of [`Self::exporting_phase_on`], also the handler of the
+    /// intra-cluster `ExportingPhase` frame: applies the change through the
+    /// partition's replicated funnel, then reads the partition's phase.
+    pub(crate) async fn exporting_phase_local(
+        &self,
+        p: u64,
+        phase: Option<nanobpmn_engine_core::ExportingPhase>,
+    ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        if let Some(phase) = phase {
+            // Re-checked on the node that PERSISTS the record: a forwarded
+            // `ExportingPhase` frame lands here too (single funnel).
+            check_exporting_phase_request(
+                phase,
+                legacy_journal_in_use(),
+                self.engine.partition_count() as u64,
+            )?;
+            let (_events, commit) = self
+                .apply_partition_command_durable_ref(
+                    key,
+                    Command::SetExportingPhase { phase },
+                    None,
+                )
+                .await?;
+            commit.wait().await;
+            return Ok(phase);
+        }
+        // A former leader reached through stale routing must not serve a
+        // phase its successor already changed: confirm leadership first.
+        if self.raft_replicated() && !self.partition_read_barrier(p).await {
+            return Err((
+                503,
+                format!("exporting status unavailable: leadership of partition {p} not confirmed"),
+            ));
+        }
+        let Some(handle) = self.engine_handle_for(p) else {
+            return Err((503, format!("partition {p} is not hosted on this node")));
+        };
+        // #3276 review: reading the phase needs the same `EXPORTER:PAUSE`
+        // as changing it (`spec/exporting.yaml`). Checked here, on the node
+        // that serves the phase, so the gateway read and a forwarded
+        // `ExportingPhase` frame (which carries the original caller) are
+        // both covered; a refused caller learns nothing about the phase.
+        let caller = nano_server_storage::caller_scope::engine_caller();
+        handle
+            .with(move |j| {
+                j.engine()
+                    .authorized_exporting_phase(caller.as_ref())
+                    .map_err(|e| (e.problem_kind().status(), e.to_string()))
+            })
+            .await
     }
 
     /// `POST /v2/clock/reset` (#3206): reset the engine clock to system time.
@@ -41314,6 +41528,42 @@ fn check_cluster_variable_journal_mode(
     Ok(())
 }
 
+/// Admission check for a replicated exporting-phase change (#3276), run
+/// before any partition is written and again on the persisting node.
+///
+/// - Soft pause is refused: its "export but do not acknowledge" semantics are
+///   not yet safe against compaction and snapshot recovery (follow-ups linked
+///   from the PR), so it is a hard 503 rather than a half-working mode.
+/// - A legacy unsegmented multi-partition journal is refused, for the same
+///   reason as [`check_cluster_variable_journal_mode`]: `ExportingPhaseSet`
+///   carries no partition key, so `demux_legacy_shared_log` would route every
+///   partition's phase to partition 0 on restart.
+fn check_exporting_phase_request(
+    phase: nanobpmn_engine_core::ExportingPhase,
+    legacy_journal: bool,
+    partitions: u64,
+) -> Result<(), (u16, String)> {
+    if phase == nanobpmn_engine_core::ExportingPhase::SoftPaused {
+        return Err((
+            503,
+            "soft pause (soft=true) is not supported yet: use a hard pause".to_string(),
+        ));
+    }
+    if legacy_journal && partitions > 1 {
+        return Err((
+            503,
+            format!(
+                "exporting control unavailable: the journal is unsegmented \
+                 (NANOBPMN_JOURNAL_SEGMENTED=0) with {partitions} partitions, and that legacy \
+                 format cannot attribute a replicated exporting-phase record to the partition \
+                 that committed it — enable segmented journals (unset \
+                 NANOBPMN_JOURNAL_SEGMENTED or set it to 1) or run single-partition"
+            ),
+        ));
+    }
+    Ok(())
+}
+
 fn check_raft_journal_mode(raft: bool, segmented: bool) -> Result<(), String> {
     if raft && !segmented {
         return Err("NANOBPMN_RAFT is enabled but the journal is unsegmented \
@@ -42501,7 +42751,7 @@ async fn main() {
                         // Never delete a segment the read model has not yet
                         // projected: bound compaction by the exporter watermark
                         // as well as the snapshot.
-                        let watermark = covered.min(store.exported_position() as u64);
+                        let watermark = covered.min(store.compaction_watermark());
                         // Compaction archives (decodes + deflates) whole sealed
                         // segments: blocking file I/O that can run for minutes
                         // under a large backlog, so it runs on the blocking pool,
@@ -46958,3 +47208,6 @@ fn usage_coverage_start_time(coverage_starts_at: u64) -> Option<chrono::DateTime
         .ok()
         .and_then(chrono::DateTime::from_timestamp_millis)
 }
+
+#[cfg(test)]
+mod exporting_phase_error_tests;

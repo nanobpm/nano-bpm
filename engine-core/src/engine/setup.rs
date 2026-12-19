@@ -676,6 +676,11 @@ impl Engine {
         self.state.lenient_completion || self.legacy_lenient_completion
     }
 
+    /// The partition's replicated exporting phase (#3276).
+    pub fn exporting_phase(&self) -> crate::ExportingPhase {
+        self.state.exporting_phase
+    }
+
     /// Whether the REPLICATED lenient-completion flag has been committed (#1661).
     /// One-way: once `true` it stays `true` for the partition's life.
     pub fn replicated_lenient_completion(&self) -> bool {

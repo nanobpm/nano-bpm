@@ -5728,6 +5728,90 @@ impl ReadStore {
         v.max(0) as usize
     }
 
+    /// The exporting phase this shard's exporter last recorded (#3276), and
+    /// the compaction hold that came with it: `(phase, hold)`. Persisted in
+    /// `meta` beside `exported_position`, so a restart resumes in the same
+    /// phase and keeps holding compaction at the same position. A shard that
+    /// never recorded one is `(Exporting, None)`.
+    ///
+    /// Fails closed: a read error is never mistaken for "no setting" (that
+    /// would restart an already-paused shard unpaused). It is retried a few
+    /// times, then reported as `(Paused, Some(0))` — export held and
+    /// compaction pinned — with an error log, until the read succeeds.
+    pub fn exporting_state(&self) -> (nanobpmn_engine_core::ExportingPhase, Option<u64>) {
+        const ATTEMPTS: u32 = 5;
+        let mut attempt = 0;
+        loop {
+            match self.try_exporting_state() {
+                Ok(state) => return state,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= ATTEMPTS {
+                        tracing::error!(
+                            error = %e,
+                            "reading the exporting phase failed; failing closed (paused, compaction held)"
+                        );
+                        return (nanobpmn_engine_core::ExportingPhase::Paused, Some(0));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+                }
+            }
+        }
+    }
+
+    /// [`ReadStore::exporting_state`] without the fail-closed fallback: a
+    /// missing setting is `(Exporting, None)`, a read error is `Err`.
+    pub fn try_exporting_state(
+        &self,
+    ) -> rusqlite::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        use nanobpmn_engine_core::ExportingPhase;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let get = |k: &str| -> rusqlite::Result<Option<i64>> {
+            conn.query_row("SELECT v FROM meta WHERE k = ?1", params![k], |r| r.get(0))
+                .optional()
+        };
+        let phase = match get("exporting_phase")? {
+            None | Some(0) => ExportingPhase::Exporting,
+            Some(1) => ExportingPhase::Paused,
+            Some(2) => ExportingPhase::SoftPaused,
+            Some(other) => {
+                return Err(rusqlite::Error::IntegralValueOutOfRange(0, other));
+            }
+        };
+        let hold = get("exporting_hold")?.map(|v| v.max(0) as u64);
+        Ok((phase, hold))
+    }
+
+    /// Records the exporting phase and compaction hold (#3276); see
+    /// [`ReadStore::exporting_state`]. `hold: None` lifts the hold.
+    pub fn record_exporting_state(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+        hold: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        use nanobpmn_engine_core::ExportingPhase;
+        let code: i64 = match phase {
+            ExportingPhase::Exporting => 0,
+            ExportingPhase::Paused => 1,
+            ExportingPhase::SoftPaused => 2,
+        };
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', ?1)",
+            params![code],
+        )?;
+        match hold {
+            Some(h) => tx.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', ?1)",
+                params![i64::try_from(h).unwrap_or(i64::MAX)],
+            )?,
+            None => tx.execute("DELETE FROM meta WHERE k = 'exporting_hold'", [])?,
+        };
+        tx.commit()
+    }
+
     /// Advances `exported_position` by `n` events **without** projecting them
     /// into the instance/variable tables. Used by the remote-only projection
     /// sink: the heavy projection is offloaded to a remote target, but this
@@ -14959,6 +15043,8 @@ fn project_event(
         | Event::RaftEntryApplied { .. }
         // Replicated lenient-completion mode (#1661): engine-internal config.
         | Event::LenientCompletionSet { .. }
+        // Replicated exporting phase (#3276): host exporter control.
+        | Event::ExportingPhaseSet { .. }
         // A retained call-activity release (#2118): engine-internal; the
         // child's variables are projected from its own variable events.
         | Event::CallReleaseOutputsRetained { .. }
@@ -36789,6 +36875,89 @@ mod open_wait_rows_tests {
                         .collect()
                 ),
                 keys(want)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod exporting_state_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use nanobpmn_engine_core::ExportingPhase;
+
+    use super::ReadStore;
+
+    struct TmpDb(std::path::PathBuf);
+    impl Drop for TmpDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = self.0.clone().into_os_string();
+                p.push(suffix);
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    fn tmp_db(tag: &str) -> TmpDb {
+        TmpDb(std::env::temp_dir().join(format!(
+            "nano-exporting-{tag}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )))
+    }
+
+    /// A pause and its compaction hold survive a reopen; a resume is durably
+    /// lifted across the next reopen.
+    #[test]
+    fn phase_and_hold_survive_reopen() {
+        let db = tmp_db("reopen");
+        {
+            let s = ReadStore::open(Some(&db.0)).unwrap();
+            assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+            s.advance_exported(5).unwrap();
+            s.record_exporting_state(ExportingPhase::Paused, Some(5))
+                .unwrap();
+            s.advance_exported(3).unwrap();
+        }
+        {
+            let s = ReadStore::open(Some(&db.0)).unwrap();
+            assert_eq!(s.exporting_state(), (ExportingPhase::Paused, Some(5)));
+            assert_eq!(s.exported_position(), 8);
+            assert_eq!(
+                nanobpmn_engine_core::exporting_compaction_watermark(
+                    s.exported_position() as u64,
+                    s.exporting_state().1
+                ),
+                5,
+                "the hold caps compaction below the advanced cursor"
+            );
+            s.record_exporting_state(ExportingPhase::Exporting, None)
+                .unwrap();
+        }
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+    }
+
+    /// A read failure (unreadable or unknown persisted phase) is an error,
+    /// never "no setting": the infallible accessor fails closed.
+    #[test]
+    fn read_failure_fails_closed() {
+        for bad in ["'garbage'", "7"] {
+            let s = ReadStore::open(None).unwrap();
+            {
+                let conn = s.conn.lock().unwrap();
+                conn.execute_batch(&format!(
+                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', {bad})"
+                ))
+                .ok();
+            }
+            assert!(s.try_exporting_state().is_err(), "{bad}");
+            assert_eq!(
+                s.exporting_state(),
+                (ExportingPhase::Paused, Some(0)),
+                "{bad}"
             );
         }
     }

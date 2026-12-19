@@ -64,6 +64,12 @@ pub const FEATURE_CLUSTER_VARIABLES: &str = "cluster-variables-v1";
 /// only when every voter and learner advertises this.
 pub const FEATURE_GLOBAL_LISTENERS: &str = "global-listeners-v1";
 
+/// Replicated exporting control (#3276): this binary decodes and applies
+/// `Command::SetExportingPhase` / `Event::ExportingPhaseSet` and serves the
+/// intra-cluster `ExportingPhase` frame. A gateway pauses or resumes exporting
+/// only when every peer advertises it (ADR 0066 rolling-upgrade gate).
+pub const FEATURE_EXPORTING_CONTROL: &str = "exporting-control-v1";
+
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
 /// leader stamps claims only while EVERY other member advertises this, so a
@@ -515,6 +521,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_REPLICATED_LENIENT_COMPLETION,
     FEATURE_CLUSTER_VARIABLES,
     FEATURE_GLOBAL_LISTENERS,
+    FEATURE_EXPORTING_CONTROL,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,

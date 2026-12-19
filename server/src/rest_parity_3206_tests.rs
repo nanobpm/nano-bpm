@@ -184,22 +184,6 @@ async fn list_secrets_returns_camunda_references() {
     }
 }
 
-/// #3206 review: an operation Nano cannot back with Zeebe's semantics stays
-/// an unimplemented 501 rather than reporting success. Exporting pause/resume
-/// (no cluster-wide exporter control) has a follow-up issue. Global
-/// task-listener CRUD is served since #3277 (replicated registry wired into
-/// the listener chain) and usage metrics from the durable usage ledger since
-/// #3278.
-#[test]
-fn operations_without_real_semantics_stay_unimplemented() {
-    for op in ["pauseExporting", "resumeExporting"] {
-        assert!(
-            !response_contract::is_implemented(op),
-            "{op} must stay a 501 stub"
-        );
-    }
-}
-
 /// #3278: the usage-metrics response counts assignees distinctly across
 /// tenants, counts only tenants with usage, and lists tenants only on request.
 #[test]
@@ -278,6 +262,76 @@ async fn exporting_status_and_clock_reset_are_served() {
         server.reset_clock_impl().await,
         Ok(apis::clock::ResetClockResponse::Status204_TheClockWasSuccessfullyResetToTheSystemTime)
     ));
+}
+
+/// #3276: hard pause and resume are served (soft pause is refused) through the replicated
+/// exporting phase, and `GET /v2/exporting` reports the phase they set.
+#[tokio::test]
+async fn pause_and_resume_exporting_set_the_reported_phase() {
+    use apis::exporting::GetExportingStatusResponse as Status;
+    for op in ["pauseExporting", "resumeExporting"] {
+        assert!(response_contract::is_implemented(op), "{op} must be served");
+    }
+    let server = ServerImpl::default();
+    let status = || async {
+        match server.get_exporting_status_impl().await {
+            Ok(Status::Status200_TheCurrentExportingStatusOfThePhysicalTenant(r)) => r.status,
+            other => panic!("expected 200, got {other:?}"),
+        }
+    };
+    let pause = |soft| models::PauseExportingQueryParams { soft };
+    assert!(matches!(
+        server.pause_exporting_impl(&pause(None)).await,
+        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
+    ));
+    assert_eq!(status().await, models::ExportingStatusCode::Paused);
+    // Soft pause is refused outright for now (503) and leaves the phase as is.
+    assert!(matches!(
+        server.pause_exporting_impl(&pause(Some(true))).await,
+        Ok(apis::exporting::PauseExportingResponse::Status503_TheServiceIsCurrentlyUnavailable(_))
+    ));
+    assert_eq!(status().await, models::ExportingStatusCode::Paused);
+    assert!(matches!(
+        server.resume_exporting_impl().await,
+        Ok(apis::exporting::ResumeExportingResponse::Status204_ExportingWasSuccessfullyResumed)
+    ));
+    assert_eq!(status().await, models::ExportingStatusCode::Exporting);
+}
+
+/// #3276 review: with authorizations enforced, an authenticated caller
+/// without `EXPORTER:PAUSE` cannot read the exporting status: the read is
+/// refused as `FORBIDDEN` (answered `403` by `engine_forbidden`) and the body
+/// carries no phase.
+#[tokio::test]
+async fn exporting_status_read_needs_exporter_pause() {
+    use apis::exporting::GetExportingStatusResponse as Status;
+    use nano_server_storage::caller_scope;
+    use nanobpmn_engine_core::CallerClaims;
+    use nanobpmn_engine_core::identity::IdentityCommand;
+    use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
+    let server = ServerImpl::default();
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    let alice = Some(CallerClaims::user("alice"));
+    let resp = caller_scope::scope(alice.clone(), server.get_exporting_status_impl())
+        .await
+        .expect("handler");
+    let Status::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem) = &resp else {
+        panic!("expected the FORBIDDEN problem, got {resp:?}");
+    };
+    let body = serde_json::to_vec(problem).expect("problem json");
+    assert!(engine_forbidden::is_forbidden_problem(&body), "{resp:?}");
+    for phase in ["EXPORTING", "PAUSED", "SOFT_PAUSED", "MIXED"] {
+        assert!(
+            !String::from_utf8_lossy(&body).contains(phase),
+            "a refused read must not reveal the phase: {resp:?}"
+        );
+    }
 }
 
 #[tokio::test]
