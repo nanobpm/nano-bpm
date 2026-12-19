@@ -86,10 +86,11 @@ for h in "${harnesses[@]}"; do
   # Bound column: the last cell of the table row.
   bound="$(awk -F'|' '{print $(NF-1)}' <<<"$row")"
   # Every "<n> MiB|GiB peak RSS" in the cell counts (grouped rows record one
-  # per harness). The number must be a whole token: a digit, comma or dot
-  # before it means unsupported formatting ("10,000 MiB"), which is an error
+  # per harness). The number must be a whole token: a letter, sign, comma or
+  # underscore before it, or a digit group split by whitespace, means
+  # unsupported formatting ("10,000", "10 000", "1e4", "1E+4"), which is an error
   # rather than a suffix silently parsed as "000 MiB".
-  if grep -qE '[0-9.,][0-9]*[,][0-9]+(\.[0-9]+)? ?(MiB|GiB) peak RSS' <<<"$bound"; then
+  if perl -ne 'exit 0 if /(?:[A-Za-z,+_-]|[0-9]\s+)(?<![0-9.])[0-9]+(?:\.[0-9]+)? ?(?:MiB|GiB) peak RSS/; exit 1' <<<"$bound"; then
     err "$h: README Bound column records a peak RSS with unsupported number formatting; write plain digits (e.g. \"10000 MiB peak RSS\")"
     continue
   fi

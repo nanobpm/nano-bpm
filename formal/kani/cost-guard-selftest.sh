@@ -53,6 +53,12 @@ expect_fail "over cap" "not under"
 # A formatted number must not be parsed by its suffix ("10,000" -> "000").
 setup; sed_readme 's/12 MiB/10,000 MiB/'
 expect_fail "comma number" "unsupported number formatting"
+setup; sed_readme 's/12 MiB/10 000 MiB/'
+expect_fail "space-grouped number" "unsupported number formatting"
+setup; sed_readme 's/12 MiB/1e4 MiB/'
+expect_fail "scientific number" "unsupported number formatting"
+setup; sed_readme 's/12 MiB/1E+4 MiB/'
+expect_fail "scientific signed number" "unsupported number formatting"
 
 # Grouped row: a later over-cap measurement must fail even if the first passes.
 setup; sed_readme 's/12 MiB peak RSS/12 MiB peak RSS; x: 20 GiB peak RSS/'
