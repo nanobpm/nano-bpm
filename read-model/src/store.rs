@@ -5282,6 +5282,11 @@ pub struct ReadStore {
     /// so this reader closes first and `conn`, the last connection, can
     /// checkpoint and remove the `-wal`/`-shm` files on a clean shutdown.
     search_conn: Mutex<Option<Connection>>,
+    /// Pool of read-only WAL connections backing
+    /// [`Self::with_read_conn`](crate::query::conn) (ADR 0073), so query-layer
+    /// searches never hold `conn`. `None` for an in-memory store, which reads
+    /// through `conn`. Declared before `conn` so its readers close first.
+    pub(crate) read_pool: Option<crate::query::conn::ReadPool>,
     pub(crate) conn: Mutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -5407,6 +5412,9 @@ impl ReadStore {
             path: path.map(|p| p.to_path_buf()),
             archive_path,
             search_conn: Mutex::new(None),
+            read_pool: search_file.clone().map(|file| {
+                crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+            }),
             search_file,
         };
         store.ensure_schema()?;
@@ -16250,7 +16258,7 @@ impl ReadStore {
 }
 
 #[cfg(test)]
-mod writability_tests {
+pub(crate) mod writability_tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use nanobpmn_engine_core::Event;

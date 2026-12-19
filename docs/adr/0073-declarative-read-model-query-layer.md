@@ -78,9 +78,15 @@ collide with a `SCHEMA` index.
 
 ### 6. Read-only WAL connection pool
 
-The layer executes only through `ReadStore::with_read_conn` (`read-model/src/query/conn.rs`). It is
-backed by the store's single connection today; the `read-pool` task swaps the backing for a pool of
-read-only WAL connections, separate from the writer, without changing the signature.
+The layer executes only through `ReadStore::with_read_conn` (`read-model/src/query/conn.rs`). On a
+file-backed store it is backed by a bounded pool of read-only connections to the same WAL file,
+separate from the writer connection, so a slow search blocks neither the exporter nor other
+searches. Each call runs inside one read transaction (one consistent committed snapshot), rolled
+back on return. The pool opens connections lazily up to `NANOBPMN_READ_POOL_SIZE` (default 4,
+minimum 1) per store; a caller that finds them all busy waits for one rather than falling back to
+the writer. A long reader only delays how far a checkpoint can advance; it never blocks the writer.
+In-memory stores (engine-wasm, `:memory:`, `file:` URIs) keep reading through their single
+connection.
 
 ### 7. Observability, harnesses and benchmark
 
