@@ -1453,30 +1453,34 @@ fn globalise(
 mod tests {
     use super::*;
 
-    /// A readiness hook armed for one specific model: the target's address
-    /// and the sender to signal.
-    type ReadinessHook = Option<(usize, std::sync::mpsc::Sender<()>)>;
+    /// Readiness hooks armed per model: each target's address and the
+    /// sender to signal. One entry per model (#3760 review) so concurrently
+    /// running tests never overwrite each other's hook.
+    type ReadinessHooks = Vec<(usize, std::sync::mpsc::Sender<()>)>;
 
     /// Test-only readiness hook (#3398): the next blocking search worker *on
     /// the armed model* to pass its first cancellation check signals here, so
     /// a test can cancel it at the post-lock check deterministically. Keyed
     /// by model (#3760 review) so a concurrently running test's search on
     /// another model can never consume the signal.
-    static PAST_FIRST_CHECK: std::sync::Mutex<ReadinessHook> = std::sync::Mutex::new(None);
+    static PAST_FIRST_CHECK: std::sync::Mutex<ReadinessHooks> = std::sync::Mutex::new(Vec::new());
 
     fn model_id(model: &ReadModel) -> usize {
         std::ptr::from_ref(model) as usize
     }
 
     fn arm_past_first_cancel_check(model: &ReadModel, tx: std::sync::mpsc::Sender<()>) {
-        *PAST_FIRST_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = Some((model_id(model), tx));
+        let id = model_id(model);
+        let mut hooks = PAST_FIRST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.retain(|(armed, _)| *armed != id);
+        hooks.push((id, tx));
     }
 
     pub(super) fn signal_past_first_cancel_check(model: &ReadModel) {
-        let mut hook = PAST_FIRST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
-        if hook.as_ref().is_some_and(|(id, _)| *id == model_id(model))
-            && let Some((_, tx)) = hook.take()
-        {
+        let id = model_id(model);
+        let mut hooks = PAST_FIRST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = hooks.iter().position(|(armed, _)| *armed == id) {
+            let (_, tx) = hooks.swap_remove(pos);
             let _ = tx.send(());
         }
     }
@@ -1493,6 +1497,22 @@ mod tests {
         assert!(rx.try_recv().is_err(), "another model consumed the hook");
         signal_past_first_cancel_check(&armed);
         assert!(rx.try_recv().is_ok(), "the armed model did not signal");
+    }
+
+    /// #3760 review: arming a hook for one model never drops another
+    /// model's armed hook (concurrent tests each keep their own).
+    #[test]
+    fn readiness_hooks_for_distinct_models_coexist() {
+        let a = ReadModel::single_in_memory();
+        let b = ReadModel::single_in_memory();
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        arm_past_first_cancel_check(&a, tx_a);
+        arm_past_first_cancel_check(&b, tx_b);
+        signal_past_first_cancel_check(&a);
+        signal_past_first_cancel_check(&b);
+        assert!(rx_a.try_recv().is_ok(), "model a's hook was overwritten");
+        assert!(rx_b.try_recv().is_ok(), "model b's hook was overwritten");
     }
 
     fn shard() -> Arc<ReadStore> {
