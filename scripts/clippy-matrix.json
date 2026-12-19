@@ -119,33 +119,6 @@
       "why": "all(feature = \"wasm\", not(feature = \"native\")) + wasm32-only paths. --lib: the #[cfg(test)] suites call native-only methods."
     },
     {
-      "id": "processos",
-      "job": "processos",
-      "dir": "processos",
-      "target": "host",
-      "scope": "all-targets",
-      "noDefaultFeatures": true,
-      "features": [],
-      "env": {
-        "DUCKDB_DOWNLOAD_LIB": "1"
-      },
-      "why": "links a prebuilt DuckDB; `duckdb-bundled` only forwards to duckdb/bundled (no cfg in processos source — see exemptFeatures)."
-    },
-    {
-      "id": "processos-windows",
-      "job": "processos",
-      "dir": "processos",
-      "target": "x86_64-pc-windows-msvc",
-      "xwin": true,
-      "scope": "all-targets",
-      "noDefaultFeatures": true,
-      "features": [],
-      "env": {
-        "DUCKDB_DOWNLOAD_LIB": "1"
-      },
-      "why": "the Windows-only not(unix) code (#1372): the Windows binaries ship (publish-processos-binaries.yml), so that code is linted, not frozen. Cross-checked from Linux via cargo-xwin (check only, no link)."
-    },
-    {
       "id": "server-all-features",
       "job": "server-clippy",
       "dir": "server",
@@ -229,11 +202,7 @@
     "load-testing/rust-worker": "load-test harness, not shipped; not in any production build.",
     "third_party/openraft-0.9.24": "vendored upstream source (patched dependency), not our code."
   },
-  "exemptFeatures": {
-    "processos": {
-      "duckdb-bundled": "dependency forwarding only (duckdb/bundled); no #[cfg(feature)] in processos source, so it compiles no distinct processos code."
-    }
-  },
+  "exemptFeatures": {},
   "unlintedCfg": [
     {
       "file": "read-model/src/backend/mod.rs",

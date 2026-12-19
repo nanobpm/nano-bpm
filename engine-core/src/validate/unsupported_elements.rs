@@ -5,8 +5,8 @@
 //! definition it does not model as `{ tag, element_id }` in
 //! `capture.unmodelled` (an explicit ignore-list keeps out non-flow noise).
 //! #853 must reject each recorded entry that is genuinely unsupported —
-//! deriving the *supported* set from the canonical registry (`processos`
-//! `ELEMENT_KIND_SPECS` / engine-core `ElementKind`) so it cannot drift — with
+//! deriving the *supported* set from the canonical registry (engine-core
+//! `ElementKind`) so it cannot drift — with
 //! [`ParseError::UnsupportedElement`](crate::bpmn::ParseError::UnsupportedElement).
 //!
 //! Do **not** edit `crate::bpmn`'s streaming parser / catch-all (the tags are
@@ -17,8 +17,7 @@
 //!
 //! The *supported* set is not written here — it is the parser's own modelled
 //! `match` arms in [`crate::bpmn`], which correspond one-to-one to the canonical
-//! [`crate::model::ElementKind`] registry (mirrored by `processos`'s
-//! `ELEMENT_KIND_SPECS`). A tag reaches `capture.unmodelled` **only** when the
+//! [`crate::model::ElementKind`] registry. A tag reaches `capture.unmodelled` **only** when the
 //! parser has no arm that models it *and* it is not genuinely-ignorable non-flow
 //! noise (`is_ignorable_tag`). So the candidate list handed to this validator is
 //! already exactly `all tags − supported − noise`; this rule simply rejects the
@@ -328,13 +327,12 @@ mod tests {
             parse_bpmn(&element_properties).err(),
         );
 
-        // Open-ended `nano:*` semantic extensions (`processos` round-trips these
+        // Open-ended `nano:*` semantic extensions (optimization tooling round-trips these
         // as `nano:cost` / `nano:time` / `nano:role`, and captures *every* nano
         // child — so no tag allowlist could cover them) live inside
         // `<extensionElements>` like any other vendor metadata. They must deploy
-        // clean: this is the exact defect that regressed the `processos`
-        // `definition_to_xml_labeled_preserves_nano_extensions_across_round_trip`
-        // round-trip, and `nano:sla` stands in for a nano tag no list knows.
+        // clean: this is the exact defect that regressed an external
+        // nano-extension round-trip test, and `nano:sla` stands in for a nano tag no list knows.
         let nano_extensions = r#"<bpmn:definitions
                  xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
                  xmlns:zeebe="http://camunda.org/schema/zeebe/1.0"

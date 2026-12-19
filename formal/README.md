@@ -37,7 +37,6 @@ formal/
 │   ├── feel-diff.sh          # build Lean, generate a corpus, check Rust against it
 │   ├── Feel/                 # FEEL reference semantics + generator (this slice, #1230)
 │   ├── Replay/               # replay determinism (#1231) — adds files here only
-│   ├── Roundtrip/            # processos IR ⇄ BPMN round-trip (#1232) — adds files here only
 │   └── Refinement/           # Nano join guard ⇔ Zeebe (Aeneas spike, #1961) — see SPIKE.md
 └── parity/                   # Zeebe parity coverage matrix (see below)
     ├── zeebe-pin.json        # the Zeebe commit the matrix is derived from
@@ -447,7 +446,6 @@ lakefile or a shared barrel file.
 |---|---|---|
 | `Feel` | `formal/lean/Feel/` | FEEL reference semantics + differential fuzz (#1230) |
 | `Replay` | `formal/lean/Replay/` | replay determinism (#1231) |
-| `Roundtrip` | `formal/lean/Roundtrip/` | processos IR ⇄ BPMN round-trip (#1232) |
 
 `lakefile.lean` also declares the `feelfuzz` executable (`Feel.Fuzz`). Every
 target is a `@[default_target]`, so `lake build` builds them all. The package
@@ -455,7 +453,7 @@ sets `warningAsError := true`, so any Lean warning fails the build — keep new
 code warning-clean.
 
 **Per-slice convention.** Add your `.lean` files under your own directory
-(`Feel/`, `Replay/`, `Roundtrip/`); the matching lib target globs its
+(`Feel/`, `Replay/`); the matching lib target globs its
 submodules automatically. Do not edit `lakefile.lean`, `lean-toolchain`, or
 another slice's directory.
 

@@ -5,7 +5,7 @@
       "id": "bpmn:nano:cost",
       "kind": "bpmn-attribute",
       "issue": 1240,
-      "note": "Per-element cost annotation (`<nano:cost value=\u2026 currency=\u2026 per=\u2026/>` inside `<bpmn:extensionElements>`), read by processos' what-if annotation survey. Camunda 8 has no cost semantics; the tag is inert metadata to the engine (it deploys clean and never changes token flow), so it is a Nano-only extension, not a behavioural difference.",
+      "note": "Per-element cost annotation (`<nano:cost value=\u2026 currency=\u2026 per=\u2026/>` inside `<bpmn:extensionElements>`), read by optimization what-if tooling. Camunda 8 has no cost semantics; the tag is inert metadata to the engine (it deploys clean and never changes token flow), so it is a Nano-only extension, not a behavioural difference.",
       "match": {
         "xmlLocalName": "cost",
         "xmlNamespace": "http://nano.camunda.io/schema/semantic/1.0"
@@ -27,7 +27,7 @@
       "id": "bpmn:nano:role",
       "kind": "bpmn-attribute",
       "issue": 1240,
-      "note": "Per-element role annotation (`<nano:role>\u2026</nano:role>`), a processos what-if label. Inert to the engine; Camunda 8 lacks it.",
+      "note": "Per-element role annotation (`<nano:role>\u2026</nano:role>`), an optimization what-if label. Inert to the engine; Camunda 8 lacks it.",
       "match": {
         "xmlLocalName": "role",
         "xmlNamespace": "http://nano.camunda.io/schema/semantic/1.0"
@@ -38,7 +38,7 @@
       "id": "bpmn:nano:sla",
       "kind": "bpmn-attribute",
       "issue": 1240,
-      "note": "Per-element service-level annotation (`<nano:sla>\u2026</nano:sla>`). Inert to the engine; Camunda 8 lacks it. Stands in for the open-ended `nano:*` semantic-annotation family processos round-trips.",
+      "note": "Per-element service-level annotation (`<nano:sla>\u2026</nano:sla>`). Inert to the engine; Camunda 8 lacks it. Stands in for the open-ended `nano:*` semantic-annotation family the BPMN parser keeps as round-trippable extensions.",
       "match": {
         "xmlLocalName": "sla",
         "xmlNamespace": "http://nano.camunda.io/schema/semantic/1.0"
@@ -49,7 +49,7 @@
       "id": "bpmn:nano:flowClass",
       "kind": "bpmn-attribute",
       "issue": 1240,
-      "note": "Sequence-flow classification annotation (`<nano:flowClass>…</nano:flowClass>`), the fourth type of the nano-moddle descriptor (processos/assets/bpmn/nano-moddle.json) — its descriptor restricts it to `bpmn:SequenceFlow`, so the acceptance probe carries it on a flow, not a task (`match.on: \"sequenceFlow\"`). Inert to the engine; Camunda 8 lacks it.",
+      "note": "Sequence-flow classification annotation (`<nano:flowClass>…</nano:flowClass>`), the fourth type of the nano-moddle descriptor (formal/parity/nano-moddle.json) — its descriptor restricts it to `bpmn:SequenceFlow`, so the acceptance probe carries it on a flow, not a task (`match.on: \"sequenceFlow\"`). Inert to the engine; Camunda 8 lacks it.",
       "match": {
         "xmlLocalName": "flowClass",
         "xmlNamespace": "http://nano.camunda.io/schema/semantic/1.0",
