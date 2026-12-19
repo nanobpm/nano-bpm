@@ -1709,8 +1709,16 @@ export function planUpsert(issues, t, run) {
   // same-named test in another file no longer matches that issue — even when
   // the run is already listed (it gets its own issue instead of a noop).
   let body = String(existing.body ?? "");
-  const adopt = file !== null && trackedTests(existing).length === 1 && trackedFile(existing) === null;
-  if (adopt) {
+  const grouped = trackedTests(existing).length > 1;
+  const adopt = file !== null && fileOf(existing) === null;
+  if (adopt && grouped) {
+    // A grouped issue records each test's file on a marker line right after
+    // that test's marker, so only this test adopts the file.
+    const lines = body.split("\n");
+    const at = lines.indexOf(markerFor(t.name));
+    lines.splice(at + 1, 0, `<!-- intermittent-test-file: ${file} -->`);
+    body = lines.join("\n");
+  } else if (adopt) {
     const fileLine = `Test file: \`${file}\``;
     const at = body.indexOf("## Failing runs");
     body = at >= 0 ? `${body.slice(0, at)}${fileLine}\n\n${body.slice(at)}` : `${body}\n\n${fileLine}`;
@@ -1750,6 +1758,10 @@ export const LEDGER_LABEL = "intermittent-test-ledger";
 export const LEDGER_TITLE = "Intermittent-test watcher: candidate ledger";
 export const LEDGER_MAX_AGE_DAYS = 30;
 export const LEDGER_MAX_ENTRIES = 400;
+// GitHub rejects issue bodies over 65,536 characters; keep headroom.
+export const LEDGER_MAX_BODY_CHARS = 60000;
+// A candidate needs at most a handful of runs to show recurrence.
+export const LEDGER_MAX_RUNS = 10;
 const LEDGER_BEGIN = "<!-- ledger:begin -->";
 const LEDGER_END = "<!-- ledger:end -->";
 const FILE_MARKER_RE = /^<!-- intermittent-test-file: (.+) -->$/;
@@ -1836,18 +1848,42 @@ export function ledgerBody(entries) {
   ].join("\n");
 }
 
-/** Drop stale candidates (no run in maxAgeDays) and cap the ledger, newest kept. */
-export function pruneLedger(entries, today, { maxAgeDays = LEDGER_MAX_AGE_DAYS, maxEntries = LEDGER_MAX_ENTRIES } = {}) {
+/**
+ * Drop stale candidates (no run in maxAgeDays), keep each candidate's newest
+ * maxRuns runs, and cap the ledger by entry count and by serialized body size
+ * (so saving never exceeds GitHub's issue-body limit), newest kept.
+ */
+export function pruneLedger(
+  entries,
+  today,
+  { maxAgeDays = LEDGER_MAX_AGE_DAYS, maxEntries = LEDGER_MAX_ENTRIES, maxRuns = LEDGER_MAX_RUNS, maxBodyChars = LEDGER_MAX_BODY_CHARS } = {},
+) {
   const cutoff = new Date(Date.parse(today) - maxAgeDays * 86400000).toISOString().slice(0, 10);
   const last = (e) => e.runs.reduce((m, r) => (String(r.date ?? "") > m ? String(r.date ?? "") : m), "");
-  return entries
+  const kept = entries
     .filter((e) => last(e) >= cutoff)
+    .map((e) => (e.runs.length > maxRuns ? { ...e, runs: e.runs.slice(e.runs.length - maxRuns) } : e))
     .sort((x, y) => (last(y) > last(x) ? 1 : last(y) < last(x) ? -1 : 0))
     .slice(0, maxEntries);
+  while (kept.length > 0 && ledgerBody(kept).length > maxBodyChars) kept.pop();
+  return kept;
 }
 
-const sameTest = (e, t) => e.name === t.name && (e.file ?? null) === (t.file ?? null);
 const runKey = (runs) => [...new Set(runs.map((r) => r.url))].sort().join("\n");
+
+/**
+ * The ledger entry for test t, with the same identity rules as planUpsert:
+ * name + file, else a unique same-named entry when either side is file-less
+ * (a log-only sighting). A filed sighting adopts its file onto the entry.
+ */
+function ledgerEntryFor(entries, t) {
+  const file = t.file ?? null;
+  const named = entries.filter((e) => e.name === t.name);
+  let e = named.find((x) => (x.file ?? null) === file);
+  if (!e && named.length === 1 && (file === null || (named[0].file ?? null) === null)) e = named[0];
+  if (e && file !== null && (e.file ?? null) === null) e.file = file;
+  return e ?? null;
+}
 
 /**
  * Pure plan for one run's suspected failures. Returns
@@ -1859,15 +1895,21 @@ export function planRun({ issues, ledger, suspects, run, defaultBranch }) {
   const b = runBreakage(suspects);
   if (b.breakage) return { breakage: b.reason, actions: [], ledger };
   const actions = [];
-  let next = ledger.map((e) => ({ ...e, runs: [...e.runs] }));
+  // Expired candidates must not count towards recurrence: prune first.
+  const live = run.date ? pruneLedger(ledger, run.date) : ledger;
+  let next = live.map((e) => ({ ...e, runs: [...e.runs] }));
+  // Each update is applied to this view so a later suspect on the same issue
+  // (a grouped issue) builds on it instead of overwriting it.
+  const view = issues.map((i) => ({ ...i }));
   const promote = [];
   for (const t of suspects) {
-    const up = planUpsert(issues, t, run);
+    const up = planUpsert(view, t, run);
     if (up.action !== "create") {
+      if (up.action === "update") view.find((i) => i.number === up.number).body = up.body;
       actions.push({ tests: [t.name], ...up });
       continue;
     }
-    let e = next.find((x) => sameTest(x, t));
+    let e = ledgerEntryFor(next, t);
     if (!e) {
       e = { name: t.name, file: t.file ?? null, runs: [] };
       next.push(e);
