@@ -2586,3 +2586,15 @@ test("#3659: grouped issues adopt per-test files, and same-run updates merge", (
   // A same-named test in another file no longer matches the grouped issue.
   assert.equal(planUpsert([{ ...issue, body: last.body }], { name: "x", file: "other.mjs" }, ref3659(4, "main")).action, "create");
 });
+
+test("#3659: a test name containing the ledger end delimiter round-trips intact", () => {
+  const entries = [{ name: "a <!-- ledger:end --> b", file: null, runs: [ref3659(1, "feat/x")] }];
+  assert.deepEqual(parseLedger(ledgerBody(entries)), entries);
+});
+
+test("#3659: a backfilled run 60 days before a sighting on another branch does not promote", () => {
+  const ledger = [{ name: T1.name, file: T1.file, runs: [ref3659(1, "feat/x", "2026-12-17")] }];
+  const p = planRun({ issues: [], ledger, suspects: [T1], run: ref3659(2, "feat/y", "2026-10-18"), defaultBranch: "main" });
+  assert.equal(p.actions.some((a) => a.action === "create"), false);
+  assert.ok(p.actions.some((a) => a.action === "candidate"));
+});

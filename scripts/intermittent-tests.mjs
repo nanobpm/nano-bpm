@@ -1843,7 +1843,8 @@ export function ledgerBody(entries) {
     "",
     LEDGER_BEGIN,
     "```json",
-    JSON.stringify(entries, null, 1),
+    // Escape < and > so no test name can forge a ledger delimiter.
+    JSON.stringify(entries, null, 1).replace(/</g, "\\u003c").replace(/>/g, "\\u003e"),
     "```",
     LEDGER_END,
   ].join("\n");
@@ -1873,6 +1874,16 @@ export function pruneLedger(
     .slice(0, maxEntries);
   while (kept.length > 0 && ledgerBody(kept).length > maxBodyChars) kept.pop();
   return kept;
+}
+
+/** The runs within LEDGER_MAX_AGE_DAYS of run (undated runs always count). */
+function windowRuns(runs, run) {
+  const t = Date.parse(run.date ?? "");
+  if (Number.isNaN(t)) return runs;
+  return runs.filter((r) => {
+    const u = Date.parse(r.date ?? "");
+    return Number.isNaN(u) || Math.abs(u - t) <= LEDGER_MAX_AGE_DAYS * 86400000;
+  });
 }
 
 const runKey = (runs) => [...new Set(runs.map((r) => r.url))].sort().join("\n");
@@ -1921,7 +1932,7 @@ export function planRun({ issues, ledger, suspects, run, defaultBranch }) {
       next.push(e);
     }
     if (!e.runs.some((r) => r.url === run.url)) e.runs.push(run);
-    if (recurs(e.runs, defaultBranch)) promote.push(e);
+    if (recurs(windowRuns(e.runs, run), defaultBranch)) promote.push(e);
     else actions.push({ tests: [t.name], action: "candidate", runs: e.runs.length });
   }
   next = next.filter((e) => !promote.includes(e));
