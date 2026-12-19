@@ -528,6 +528,10 @@ impl Engine {
         if let Some(rejection) = self.pending_cancel_rejection(&command) {
             return Err(rejection);
         }
+        // #3464: ordinary work inside a deferred boundary's scope is frozen.
+        if let Some(rejection) = self.deferred_boundary_rejection(&command) {
+            return Err(rejection);
+        }
         let mut log: Vec<Event> = Vec::new();
         let mut queue: VecDeque<Step> = VecDeque::new();
 
@@ -6934,8 +6938,14 @@ impl Engine {
             _ => Target::Unchecked,
         };
         // A completion/re-drive target whose element instance teardown removed.
+        // An element (an execution-listener advance, a re-drive) inside a
+        // deferred boundary's scope is frozen too (#3464): only `canceling`
+        // task-listener chains (`AdvanceTaskListener`, unchecked here) run.
         let element_instance = match eik {
-            Some(eik) => target(!instance.active.contains_key(&eik)),
+            Some(eik) => target(
+                !instance.active.contains_key(&eik)
+                    || self.in_deferred_boundary_scope(instance_key, eik),
+            ),
             None => Target::Unchecked,
         };
         // A multi-instance body / ad-hoc container owner teardown removed: its
@@ -6946,6 +6956,7 @@ impl Engine {
         let owner = match owner {
             Some(owner) => target(
                 self.torn_down_scopes.contains(&owner)
+                    || self.in_deferred_boundary_scope(instance_key, owner)
                     || !instance.multi_instances.contains_key(&owner)
                         && !instance.adhoc_instances.contains_key(&owner),
             ),
