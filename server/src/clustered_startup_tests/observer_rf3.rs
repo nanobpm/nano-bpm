@@ -893,3 +893,145 @@ async fn leader_durable_reclaim_while_observer_disconnected_readds_it() {
     );
     shutdown_cluster(&nodes, handles).await;
 }
+
+/// #3682: the observer's gateway leads no partition (ADR 0072), so
+/// `apply_or_forward_instance_less_create` takes its `led_partitions().is_empty()`
+/// branch and forwards a standalone decision evaluation and an unkeyed
+/// conditional start evaluation to a voter partition leader over
+/// `ForwardInstanceLessCreate` (#3680). Both answer 200 and commit on a
+/// voter's partition.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn observer_gateway_forwards_decision_and_conditional_evaluations_to_a_voter() {
+    use apis::conditional::EvaluateConditionalsResponse as CondResp;
+    use apis::decision_definition::EvaluateDecisionResponse as DecResp;
+    let (nodes, _peers, handles) = boot_observer_cluster(ReplicationMode::Quorum).await;
+    let observer = &nodes[OBSERVER as usize];
+    assert!(
+        observer.led_partitions().is_empty(),
+        "the observer leads no partition"
+    );
+
+    let mut bpmn_names = std::collections::HashMap::new();
+    bpmn_names.insert("cond-start".to_string(), "cond-start.bpmn".to_string());
+    let mut drg_names = std::collections::HashMap::new();
+    drg_names.insert("greet-drg".to_string(), "greet.dmn".to_string());
+    nodes[0]
+        .deploy_resources_locally(
+            vec![super::instance_less_forward_rf3::conditional_start_process()],
+            &bpmn_names,
+            vec![issue_1292_drg("hallo")],
+            &drg_names,
+            "<default>",
+        )
+        .await
+        .expect("deploy through partition 0's leader");
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        assert!(
+            await_observer_learner(leader, p).await,
+            "the observer is a learner of p{p}"
+        );
+        observer_catches_up(&nodes, leader, p).await;
+    }
+
+    // Decision evaluation through the observer's gateway.
+    let mut variables = std::collections::HashMap::new();
+    variables.insert(
+        "lang".to_string(),
+        nanobpm_gateway_rest::types::Object(serde_json::json!("de")),
+    );
+    let mut by_id = models::DecisionEvaluationById::new("root".to_string());
+    by_id.variables = Some(variables);
+    let mut decision_key = None;
+    for _ in 0..250 {
+        match observer
+            .evaluate_decision_impl(
+                &models::DecisionEvaluationInstruction::DecisionEvaluationById(by_id.clone()),
+            )
+            .await
+            .expect("evaluate returns a response")
+        {
+            DecResp::Status200_TheDecisionWasEvaluated(r) => {
+                decision_key = Some(r.decision_evaluation_key.0.parse::<u64>().expect("key"));
+                break;
+            }
+            // The deployment reaches a peer leader's partition asynchronously.
+            _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    }
+    let decision_key = decision_key.expect("the observer's decision evaluation forwards and 200s");
+    let p = nanobpmn_engine_core::partition_of(decision_key);
+    let voter = leader_view(&nodes[0], p).expect("leader");
+    assert_ne!(
+        voter,
+        u64::from(OBSERVER),
+        "committed on a voter's partition"
+    );
+    assert!(
+        eventually(|| nodes.iter().any(|n| !n
+            .store
+            .decision_instances_by_evaluation_key(decision_key)
+            .is_empty()))
+        .await,
+        "the forwarded evaluation is committed on a voter's partition"
+    );
+
+    // Unkeyed conditional evaluation through the observer's gateway.
+    let body = models::ConditionalEvaluationInstruction {
+        tenant_id: None,
+        process_definition_key: None,
+        variables: [(
+            "amount".to_string(),
+            nanobpm_gateway_rest::types::Object(serde_json::json!(1000)),
+        )]
+        .into_iter()
+        .collect(),
+    };
+    let mut instance_key = None;
+    for _ in 0..250 {
+        match observer
+            .evaluate_conditionals_impl(&body)
+            .await
+            .expect("evaluate returns a response")
+        {
+            CondResp::Status200_SuccessfullyEvaluatedRoot(r) if !r.process_instances.is_empty() => {
+                assert_eq!(r.process_instances.len(), 1, "exactly one instance starts");
+                instance_key = Some(
+                    r.process_instances[0]
+                        .process_instance_key
+                        .0
+                        .parse::<u64>()
+                        .expect("key"),
+                );
+                break;
+            }
+            _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+        }
+    }
+    let instance_key =
+        instance_key.expect("the observer's conditional evaluation forwards and 200s");
+    let p = nanobpmn_engine_core::partition_of(instance_key);
+    let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+    assert!(
+        !leader.led_partitions().is_empty() && leader.led_partitions().contains(&p),
+        "a voter leads the instance's partition"
+    );
+    let handle = leader.engine_handle_for(p).expect("leader engine");
+    let mut present = false;
+    for _ in 0..250 {
+        if handle
+            .with(move |j| j.engine().instance(instance_key).is_some())
+            .await
+        {
+            present = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        present,
+        "the forwarded conditional start is committed on a voter's partition"
+    );
+
+    shutdown_cluster(&nodes, handles).await;
+}
