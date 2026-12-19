@@ -497,3 +497,28 @@ fn listener_writes_are_pending_until_acknowledged() {
     assert_eq!(p0.apply_command(ack(latest)).unwrap().len(), 1);
     assert!(p0.global_task_listeners().pending.is_empty());
 }
+
+/// PR #3702 review: a stale/equal distributed CREATE copy applies
+/// eventlessly too, restating the earlier fan-out write that may still await
+/// fsync, so its ack must wait on the writer barrier like a distributed
+/// delete. Every `distributed` copy command family is classified; the
+/// authoritative creates (which reject duplicates) are not.
+#[test]
+fn distributed_create_copies_restate_the_earlier_write() {
+    let listener = Command::CreateGlobalTaskListener {
+        listener: global("l", "t", &[], 0, false),
+        distributed: true,
+        revision: 1,
+    };
+    assert!(listener.eventless_success_restates_earlier_write());
+    let var = Command::CreateClusterVariable {
+        tenant_id: None,
+        name: "v".into(),
+        value: crate::model::Value::Int(1),
+        kind: crate::ClusterVariableKind::Json,
+        metadata: Default::default(),
+        distributed: true,
+        revision: 1,
+    };
+    assert!(var.eventless_success_restates_earlier_write());
+}
