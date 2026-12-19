@@ -103,9 +103,33 @@ pub(crate) struct ExportingGate {
 
 impl ExportingGate {
     /// A gate starting in the phase the sink last recorded.
+    ///
+    /// The read is retried until it succeeds, like [`Self::record`]: the gate
+    /// keeps its phase for the exporter's lifetime and only a phase event
+    /// changes it, so a guessed phase would stick. Guessing `Exporting` would
+    /// unpause a paused shard; guessing `Paused` would hold an exporting shard
+    /// forever, since a resume against an already-exporting engine commits no
+    /// phase event to lift it. Blocking here exports nothing, which is the
+    /// safe side of both.
     pub(crate) fn new(sink: &dyn ProjectionSink) -> Self {
+        let mut attempt = 0u64;
+        let phase = loop {
+            match sink.exporting_state() {
+                Ok((phase, _)) => break phase,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt == 1 || attempt.is_multiple_of(64) {
+                        tracing::warn!(
+                            attempt,
+                            "reading the exporting phase failed ({e}); retrying"
+                        );
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        };
         Self {
-            paused: sink.exporting_state().0 == ExportingPhase::Paused,
+            paused: phase == ExportingPhase::Paused,
             held_boot: Vec::new(),
             held: VecDeque::new(),
             held_bytes: 0,
@@ -343,6 +367,56 @@ mod tests {
                 Some(Event::JobLockExpired { job_key, .. }) => format!("e{job_key}"),
                 _ => "?".into(),
             },
+        }
+    }
+
+    /// A sink whose phase read fails `failures` times before returning `phase`.
+    struct FlakyRead {
+        failures: Mutex<u32>,
+        phase: ExportingPhase,
+    }
+
+    impl ProjectionSink for FlakyRead {
+        fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            Ok(ExportOutcome {
+                terminal_keys: Vec::new(),
+                inflight_delta: 0,
+            })
+        }
+        fn exporting_state(&self) -> anyhow::Result<(ExportingPhase, Option<u64>)> {
+            let mut left = self.failures.lock().unwrap_or_else(|e| e.into_inner());
+            if *left > 0 {
+                *left -= 1;
+                anyhow::bail!("transient read failure");
+            }
+            Ok((self.phase, None))
+        }
+    }
+
+    /// Review of #3276: a failed startup read must not freeze a guessed
+    /// phase into the gate. An exporting shard whose first reads fail still
+    /// starts exporting (no phase event would ever lift a synthetic pause),
+    /// and a paused one still starts paused.
+    #[test]
+    fn new_retries_a_failed_phase_read_instead_of_guessing() {
+        for phase in [ExportingPhase::Exporting, ExportingPhase::Paused] {
+            let sink = FlakyRead {
+                failures: Mutex::new(3),
+                phase,
+            };
+            let mut gate = ExportingGate::new(&sink);
+            assert_eq!(
+                gate.is_paused(),
+                phase == ExportingPhase::Paused,
+                "{phase:?}"
+            );
+            gate.intake(plain(1), &sink);
+            let expect: Vec<String> = if phase == ExportingPhase::Paused {
+                vec![]
+            } else {
+                vec!["e1".into()]
+            };
+            assert_eq!(drain(&mut gate), expect, "{phase:?}");
         }
     }
 
