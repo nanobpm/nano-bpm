@@ -27560,3 +27560,39 @@ fn observer_definition_mirror_token_tracks_every_mirror_input() {
         seen.push(t);
     }
 }
+
+/// #3479 review: a shutdown recovery that resumes its durable log after a
+/// promotion was adopted keeps the OLD lineage, so it must not clear the
+/// adoption mark; only a fresh receiver binds the adopted epoch.
+#[test]
+fn recovery_resuming_a_durable_log_keeps_the_adoption_mark() {
+    assert_eq!(recovery_install_adoption_token(false, 42), 0);
+    assert_eq!(recovery_install_adoption_token(true, 42), 42);
+    assert_eq!(recovery_install_adoption_token(true, 0), 0);
+}
+
+/// #3479 review: a peer's promotion adopted while this owner still LEADS its
+/// old group must fail the local-leader fence too: `ensure_linearizable` only
+/// proves the obsolete log. Without the adoption check this returns Ok.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_fails_closed_on_adoption_while_leading() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    {
+        let mut map = n0.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(0, (7, 1));
+    }
+    n0.promotion_adoption_pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, 42);
+    let adopted = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("a leader whose partition adopted a newer promotion must fail closed");
+    assert_eq!(adopted.0, 503, "{adopted:?}");
+    assert!(adopted.1.contains("lineage"), "{adopted:?}");
+    parity_shutdown(nodes, serve).await;
+}

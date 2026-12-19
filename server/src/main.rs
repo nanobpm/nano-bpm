@@ -21422,8 +21422,30 @@ impl ServerImpl {
             let me = u64::from(self.engine.topology().node_id);
             let leader = live_current_leader(&part.raft.metrics().borrow());
             if leader == Some(me) {
+                let before = self.local_read_lineage(&part, p);
+                let adopting_before = self.promotion_adoption_pending(p);
                 match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
-                    Ok(Ok(_)) => continue,
+                    Ok(Ok(_)) => {
+                        // #3479 review: the barrier only proves this group's
+                        // own log. A promotion adopted (or a rebuild) around
+                        // it means that log is no longer the partition's.
+                        let same_live_group =
+                            self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
+                                && live_current_leader(&part.raft.metrics().borrow()) == Some(me)
+                                && !adopting_before
+                                && !self.promotion_adoption_pending(p);
+                        let after = self.local_read_lineage(&part, p);
+                        if !follower_fence_lineage_holds(before, before, after, same_live_group) {
+                            return Err((
+                                503,
+                                format!(
+                                    "partition {p}'s Raft lineage changed during the fence; \
+                                     nothing was deleted, retry later"
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
                     Ok(Err(e)) => {
                         return Err((
                             503,
@@ -28543,7 +28565,11 @@ impl ServerImpl {
         };
         match rebuilt {
             Ok(part) => {
-                self.install_raft_group(p, Arc::new(part), adoption_token);
+                // A resumed durable log is the OLD lineage: it must not bind a
+                // promotion adopted before this recovery took the lock (#3479
+                // review), so only a fresh receiver may clear the mark.
+                let observed = recovery_install_adoption_token(rebuilt_fresh, adoption_token);
+                self.install_raft_group(p, Arc::new(part), observed);
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {
@@ -38293,6 +38319,14 @@ pub(crate) struct ReadLineage {
 /// led by the leader it asked (`same_live_group`), and its lineage is the
 /// same before the read-index request and after the apply wait. A rebuild,
 /// retirement or promotion in between fails closed.
+/// Pure decision (#3479 review): the adoption token a shutdown recovery
+/// passes to `install_raft_group`. Only a FRESH receiver joins the adopted
+/// lineage; a resumed durable log is the old one, so it passes 0 (no
+/// generation) and leaves any pending adoption marked.
+fn recovery_install_adoption_token(rebuilt_fresh: bool, observed: u64) -> u64 {
+    if rebuilt_fresh { observed } else { 0 }
+}
+
 fn follower_fence_lineage_holds(
     local_before: ReadLineage,
     leader: ReadLineage,
