@@ -20856,13 +20856,25 @@ impl ServerImpl {
             tokio::sync::Semaphore::const_new(AGENT_SEARCH_CONCURRENCY);
         let body = body.clone();
         let result = Arc::clone(&self.store)
-            .agent_search_cancellable(&AGENT_SEARCH_PERMITS, move |snapshot| {
-                Ok(nanobpmn_search::agent::search_agent_instances(
-                    body.as_ref(),
-                    |pushdown| snapshot.summaries(pushdown),
-                    |keys| snapshot.by_keys(keys),
-                ))
-            })
+            .agent_search_cancellable(
+                &AGENT_SEARCH_PERMITS,
+                move |snapshot| {
+                    // Only the SQL-bound page runs inside the shard snapshots.
+                    Ok(nanobpmn_search::agent::search_agent_instance_page(
+                        body.as_ref(),
+                        |pushdown| snapshot.summaries(pushdown),
+                        |keys| snapshot.by_keys(keys),
+                    ))
+                },
+                // The REST projection runs after they are released (#3657),
+                // still on the blocking worker.
+                |page| {
+                    page.and_then(|page| {
+                        page.into_result()
+                            .map_err(nanobpmn_search::SearchError::Projection)
+                    })
+                },
+            )
             .await
             .map_err(|_| ())?
             .ok_or(())?
