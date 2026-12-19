@@ -38543,7 +38543,7 @@ fn wait_state_scope(
     let by_element = query::key_candidates(query::element_instance_key_candidates(
         &f.element_instance_key,
     ))
-    .map(|eiks| {
+    .and_then(|eiks| {
         eiks.into_iter()
             // A wait's `elementInstanceKey` is its host key: an element
             // instance, or — for a process-level event sub-process wait
@@ -38556,8 +38556,7 @@ fn wait_state_scope(
             // a wait the full scan would return (fail open to the full scan).
             .map(|k| instance_of(k).or_else(|| is_process_instance(k).then_some(k)))
             .collect::<Option<Vec<_>>>()
-    })
-    .flatten();
+    });
     let mut keys = match (by_instance, by_element) {
         (None, None) => return None,
         (Some(k), None) | (None, Some(k)) => k,
