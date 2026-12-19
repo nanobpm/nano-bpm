@@ -114,10 +114,7 @@ fn engine_with(def: ProcessDefinition, envelope: bool) -> (Engine, Vec<Event>) {
 }
 
 fn start(engine: &mut Engine, journal: &mut Vec<Event>) -> Key {
-    let vars = vars(&[(
-        "items",
-        Value::List(vec![Value::Int(1), Value::Int(2)]),
-    )]);
+    let vars = vars(&[("items", Value::List(vec![Value::Int(1), Value::Int(2)]))]);
     let created = engine
         .apply_command_at(Command::create_instance_with("p", vars), 0)
         .unwrap();
@@ -184,8 +181,7 @@ fn assert_deferred(def: ProcessDefinition, expected_chains: usize) {
     assert!(engine.boundary_canceling_listeners_required());
     for i in 0..expected_chains {
         assert!(!completed_via(&engine, inst), "boundary waits on chain {i}");
-        assert!(user_task_states(&engine, inst)
-            .contains(&crate::state::UserTaskState::Created));
+        assert!(user_task_states(&engine, inst).contains(&crate::state::UserTaskState::Created));
         // One job at a time: the shared helper locks every activatable job.
         let job = engine
             .activate_jobs("on-cancel", "test-worker", 1, 60_000, 0)
@@ -236,7 +232,11 @@ fn latch_is_one_way_and_restored_by_replay_and_snapshot() {
     let second = start(&mut engine, &mut more);
     let fired = engine.trigger_timers(20_000);
     assert_eq!(latches(&fired), 0, "recorded once");
-    assert_eq!(listener_jobs(&fired), 1, "latched: a disabled envelope is ignored");
+    assert_eq!(
+        listener_jobs(&fired),
+        1,
+        "latched: a disabled envelope is ignored"
+    );
     assert!(!completed_via(&engine, second));
 }
 

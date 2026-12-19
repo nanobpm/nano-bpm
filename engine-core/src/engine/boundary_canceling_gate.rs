@@ -109,9 +109,11 @@ mod kani_proofs {
         let chains: usize = kani::any();
         let d = boundary_gate_decision(latched, envelope, chains);
         kani::cover!(d == BoundaryGateDecision::Defer { record_latch: true });
-        kani::cover!(d == BoundaryGateDecision::Defer {
-            record_latch: false
-        });
+        kani::cover!(
+            d == BoundaryGateDecision::Defer {
+                record_latch: false
+            }
+        );
         let defers = chains > 0 && (latched || envelope);
         assert!((d != BoundaryGateDecision::Synchronous) == defers);
         assert!(

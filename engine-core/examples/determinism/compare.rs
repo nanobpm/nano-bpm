@@ -283,6 +283,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("message_correlation_ack_used", FieldRule::Exact),
     ("remote_buffered_delivery_latched", FieldRule::Exact),
     ("event_gateway_runtime_latched", FieldRule::Exact),
+    ("boundary_canceling_listeners_latched", FieldRule::Exact),
     ("message_correlation_ack_v2_latched", FieldRule::Exact),
     ("start_dispatch_ack_latched", FieldRule::Exact),
     ("start_dispatch_watermarks", FieldRule::Exact),
