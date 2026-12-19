@@ -99,8 +99,12 @@ for h in "${harnesses[@]}"; do
     if (@n > 1 && grep { $b =~ $lab->($_) } @n) {
       my $re = $lab->($h); my @seg;
       while ($b =~ /$re([^;]*)/g) { push @seg, $1 }
-      print join(";", @seg);
-    } else { print $b }' <<<"$bound")"
+      # Unlabelled segments (shared measurements) still face the cap check.
+      my @shared = grep { my $s = $_; !grep { $s =~ $lab->($_) } @n } split /;/, $b;
+      print join(";", @seg), "\n", join(";", @shared);
+    } else { print $b, "\n" }' <<<"$bound")"
+  # Line 1: this harness's own segments (presence); line 2: shared segments.
+  own="${bound%%$'\n'*}"
   # Every "<n> MiB|GiB peak RSS" in the cell counts (grouped rows record one
   # per harness). The number must be a whole token: a letter, sign, comma or
   # underscore before it, or a digit group split by whitespace, means
@@ -111,7 +115,7 @@ for h in "${harnesses[@]}"; do
     continue
   fi
   mapfile -t ms < <(grep -oE '(^|[^0-9.,])[0-9]+(\.[0-9]+)? ?(MiB|GiB) peak RSS' <<<"$bound" | sed -E 's/^[^0-9]//' || true)
-  if [[ ${#ms[@]} -eq 0 ]]; then
+  if ! grep -qE '(^|[^0-9.,])[0-9]+(\.[0-9]+)? ?(MiB|GiB) peak RSS' <<<"$own"; then
     is_grandfathered "$h" ||
       err "$h: README Bound column records no measured peak RSS (\"<n> MiB peak RSS\"); run formal/kani/check.sh $h and record it"
     continue

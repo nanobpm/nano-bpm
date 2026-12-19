@@ -74,6 +74,9 @@ run || { echo "selftest: labelled group failed" >&2; cat "$tmp/err" >&2; exit 1;
 # ...and a repeated label cannot hide a later over-cap measurement.
 sed_readme 's/a: 12 MiB peak RSS;/a: 12 MiB peak RSS; a: 20 GiB peak RSS;/'
 expect_fail "repeated label" "20 GiB peak RSS is not under"
+# ...and an unlabelled shared segment still faces the cap.
+sed_readme 's/a: 12 MiB peak RSS; a: 20 GiB peak RSS;/a: 12 MiB peak RSS; group total 12000 MiB peak RSS;/'
+expect_fail "labelled group shared segment" "12000 MiB peak RSS is not under"
 
 # An empty (but read) base list still forbids every exemption.
 setup; : >"$tmp/base"
