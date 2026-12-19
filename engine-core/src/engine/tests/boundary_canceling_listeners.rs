@@ -605,3 +605,80 @@ fn modification_cannot_discard_a_deferred_boundary_continuation() {
     let sub_eik = deferred_task(&engine, inst).element_instance_key;
     terminate(&mut engine, inst, sub_eik).unwrap();
 }
+
+/// `s -> sub[ ss -> a -> se, interrupting timer ESP `esp` (8s) ] -> e`,
+/// interrupting timer `t` (5s) on `sub` leading to `te`.
+fn nested_esp_def() -> ProcessDefinition {
+    ProcessBuilder::new("p")
+        .start_event("s")
+        .sub_process("sub", "ss")
+        .start_event("ss")
+        .contained_in("ss", "sub")
+        .user_task("a")
+        .contained_in("a", "sub")
+        .end_event("se")
+        .contained_in("se", "sub")
+        .event_sub_process(
+            "esp",
+            "esp_s",
+            crate::model::EventSubProcessTrigger::Timer(crate::model::TimerDef {
+                kind: crate::model::TimerDefKind::Duration,
+                expr: "PT8S".into(),
+            }),
+            true,
+        )
+        .contained_in("esp", "sub")
+        .start_event("esp_s")
+        .contained_in("esp_s", "esp")
+        .end_event("esp_e")
+        .contained_in("esp_e", "esp")
+        .timer_boundary_event("t", "sub", 5_000)
+        .end_event("e")
+        .end_event("te")
+        .connect("s", "sub")
+        .connect("ss", "a")
+        .connect("a", "se")
+        .connect("esp_s", "esp_e")
+        .connect("sub", "e")
+        .connect("t", "te")
+        .build()
+        .unwrap()
+}
+
+/// Review of #3464: an interrupting event sub-process trigger inside the
+/// deferred scope must be disarmed with the boundaries, or its firing
+/// cancels the running `canceling` chain and strands the outer boundary.
+#[test]
+fn nested_event_subprocess_during_deferral_does_not_strand_the_outer_boundary() {
+    for split in [true, false] {
+        let (mut engine, mut journal) = engine_with(nested_esp_def(), true);
+        let inst = start(&mut engine, &mut journal);
+        let mut fired = if split {
+            engine.trigger_timers(6_000)
+        } else {
+            Vec::new()
+        };
+        fired.extend(engine.trigger_timers(10_000));
+        assert_eq!(listener_jobs(&fired), 1, "split={split}: {fired:?}");
+        assert!(
+            !fired.iter().any(|e| matches!(
+                e,
+                Event::ElementActivated { element_id, .. } if element_id == "esp"
+            )),
+            "split={split}: the nested event sub-process must not fire: {fired:?}"
+        );
+        assert!(!completed_via(&engine, inst), "split={split}");
+        let job = engine
+            .activate_jobs("on-cancel", "test-worker", 1, 60_000, 0)
+            .into_iter()
+            .next()
+            .expect("canceling listener job");
+        engine
+            .apply_command(Command::complete_job(job.key))
+            .unwrap();
+        assert!(
+            completed_via(&engine, inst),
+            "split={split}: outer flow taken"
+        );
+    }
+}

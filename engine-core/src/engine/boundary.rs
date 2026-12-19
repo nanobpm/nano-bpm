@@ -2172,9 +2172,14 @@ impl Engine {
         // (a sub-process / multi-instance body): a descendant trigger firing
         // while a canceling listener runs would interrupt a deferred task
         // synchronously and lose the outer boundary's resumption.
+        // Event sub-process triggers on the element (when it is a scope) and
+        // its nested scopes are disarmed for the same reason: an interrupting
+        // one would cancel the running chains and drop the saved deferral.
         events.extend(self.disarm_boundaries_on(element_instance_key));
+        events.extend(self.disarm_event_subprocess_events(instance_key, element_instance_key));
         for descendant in self.scope_descendants(instance_key, element_instance_key) {
             events.extend(self.disarm_boundaries_on(descendant));
+            events.extend(self.disarm_event_subprocess_events(instance_key, descendant));
         }
         let deferral = state::BoundaryInterruptDeferral {
             boundary_element_id: boundary_element_id.to_string(),
