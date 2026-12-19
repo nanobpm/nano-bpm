@@ -38,6 +38,27 @@ pub(crate) type DistributionFuture<'a> =
 pub(crate) const DISTRIBUTION_RESUME_INTERVAL: std::time::Duration =
     std::time::Duration::from_secs(5);
 
+/// Upper bound on one distribution step: applying a copy on one partition,
+/// or committing its acknowledgement on partition 0. A stalled recipient
+/// (a local engine actor or durability wait that never answers) must not
+/// hold the per-node distribution lock forever. Abandoning the wait is safe:
+/// an already-enqueued apply still settles (copies are revisioned and
+/// idempotent), and the record is acknowledged only after every copy
+/// returned success, so a timed-out copy leaves it pending for the resumer.
+pub(crate) const DISTRIBUTION_STEP_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Runs one distribution step under `bound`; a timeout is a retryable 503.
+pub(crate) async fn bounded_step<T>(
+    bound: std::time::Duration,
+    what: &str,
+    step: impl std::future::Future<Output = Result<T, (u16, String)>>,
+) -> Result<T, (u16, String)> {
+    match tokio::time::timeout(bound, step).await {
+        Ok(result) => result,
+        Err(_) => Err((503, format!("{what} did not complete within {bound:?}"))),
+    }
+}
+
 /// Whether `command` is an AUTHORITATIVE partition-0 configuration write —
 /// one that records a pending distribution which must then be drained.
 /// Distributed copies and acknowledgements are not.
@@ -136,13 +157,16 @@ impl ServerImpl {
         );
         for p in 1..partitions {
             let copy = distribution.copy.clone();
-            let applied = if is_listener {
-                self.apply_global_task_listener_on(p, copy)
-                    .await
-                    .map(|_| ())
-            } else {
-                self.apply_cluster_variable_on(p, copy).await.map(|_| ())
-            };
+            let applied = bounded_step(DISTRIBUTION_STEP_BOUND, "the copy", async {
+                if is_listener {
+                    self.apply_global_task_listener_on(p, copy)
+                        .await
+                        .map(|_| ())
+                } else {
+                    self.apply_cluster_variable_on(p, copy).await.map(|_| ())
+                }
+            })
+            .await;
             if let Err((status, detail)) = applied {
                 tracing::warn!(
                     partition = p,
@@ -162,9 +186,16 @@ impl ServerImpl {
             }
         }
         let key = nanobpmn_engine_core::compose_key(0, 0);
-        self.apply_partition_command(key, distribution.acknowledgement())
-            .await
-            .map(|_| ())
+        bounded_step(
+            DISTRIBUTION_STEP_BOUND,
+            "the partition-0 acknowledgement",
+            async {
+                self.apply_partition_command(key, distribution.acknowledgement())
+                    .await
+                    .map(|_| ())
+            },
+        )
+        .await
     }
 
     /// Re-drives partition 0's pending distributions in the background on
@@ -195,5 +226,28 @@ impl ServerImpl {
                 }
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A recipient that never answers must not hold the distribution lock
+    /// forever: the step times out as a retryable 503.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_step_times_out() {
+        let r: Result<(), _> =
+            bounded_step(DISTRIBUTION_STEP_BOUND, "the copy", std::future::pending()).await;
+        assert_eq!(r.map_err(|(s, _)| s), Err(503));
+    }
+
+    #[tokio::test]
+    async fn completed_step_passes_through() {
+        let r = bounded_step(DISTRIBUTION_STEP_BOUND, "x", async {
+            Ok::<_, (u16, String)>(7)
+        })
+        .await;
+        assert_eq!(r, Ok(7));
     }
 }
