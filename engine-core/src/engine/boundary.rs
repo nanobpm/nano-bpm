@@ -2252,6 +2252,21 @@ impl Engine {
                     && self.in_deferred_boundary_scope(job.instance_key, job.element_instance_key))
                 .then_some(EngineError::JobNotActive { job_key: *job_key })
             }
+            // A user-task completion / assignment / update inside the frozen
+            // scope would record interrupted work as completed (and propagate
+            // its variables) or mutate a task the boundary already interrupted.
+            // A task with its own `canceling` chain is already rejected by its
+            // pending transition; a sibling without one is rejected here.
+            C::CompleteUserTask { user_task_key, .. }
+            | C::AssignUserTask { user_task_key, .. }
+            | C::UnassignUserTask { user_task_key }
+            | C::UpdateUserTask { user_task_key, .. } => {
+                let task = self.state.user_tasks.get(user_task_key)?;
+                self.in_deferred_boundary_scope(task.instance_key, task.element_instance_key)
+                    .then_some(EngineError::UserTaskNotActive {
+                        user_task_key: *user_task_key,
+                    })
+            }
             C::ActivateAdHocActivities {
                 ad_hoc_instance_key,
                 ..

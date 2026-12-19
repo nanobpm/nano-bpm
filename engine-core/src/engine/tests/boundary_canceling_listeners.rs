@@ -949,3 +949,149 @@ fn canceling_listener_expression_incident_recovers_during_deferral() {
     assert!(activated(&done, "te"), "{done:?}");
     assert!(completed_via(&engine, inst));
 }
+
+/// `s -> sub[ ss -> fork -> (a, b) ]`, interrupting timer `t` (5s) on `sub`
+/// leading to `te`. Only `a` carries a (task-local) canceling listener; `b`
+/// is a plain user task, or (with `call`) a call activity of `child`.
+fn one_listener_sub_def(call: bool) -> ProcessBuilder {
+    let b = ProcessBuilder::new("p")
+        .start_event("s")
+        .sub_process("sub", "ss")
+        .start_event("ss")
+        .contained_in("ss", "sub")
+        .parallel_gateway("fork")
+        .contained_in("fork", "sub")
+        .user_task("a")
+        .with_task_listeners(
+            "a",
+            vec![crate::model::TaskListener {
+                event_type: crate::model::TaskListenerEventType::Canceling,
+                job_type: "on-cancel".to_string(),
+                retries: None,
+            }],
+        )
+        .contained_in("a", "sub");
+    let b = if call {
+        b.call_activity("b", "child")
+    } else {
+        b.user_task("b")
+    };
+    b.contained_in("b", "sub")
+        .end_event("be")
+        .contained_in("be", "sub")
+        .timer_boundary_event("t", "sub", 5_000)
+        .end_event("e")
+        .end_event("te")
+        .connect("s", "sub")
+        .connect("ss", "fork")
+        .connect("fork", "a")
+        .connect("fork", "b")
+        .connect("b", "be")
+        .connect("sub", "e")
+        .connect("t", "te")
+}
+
+fn deploy_and_start(engine: &mut Engine, defs: Vec<ProcessDefinition>) -> Key {
+    engine.set_boundary_canceling_listeners(true);
+    for def in defs {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    let created = engine
+        .apply_command_at(Command::create_instance("p"), 0)
+        .unwrap();
+    created.iter().find_map(|e| e.instance_key()).unwrap()
+}
+
+fn finish_cancel_chain(engine: &mut Engine) -> Vec<Event> {
+    let jobs = engine.activate_jobs("on-cancel", "test-worker", 10, 60_000, 0);
+    assert_eq!(jobs.len(), 1, "{jobs:?}");
+    engine
+        .apply_command(Command::complete_job(jobs[0].key))
+        .unwrap()
+}
+
+/// Review of #3464: a sibling user task WITHOUT a canceling listener sits in
+/// the deferred scope with no pending transition. Completing, assigning,
+/// unassigning or updating it must be rejected, or interrupted work would be
+/// recorded as completed and propagate variables out of the frozen scope.
+#[test]
+fn sibling_user_task_commands_during_deferral_are_rejected() {
+    let mut engine = Engine::new();
+    let inst = deploy_and_start(
+        &mut engine,
+        vec![one_listener_sub_def(false).build().unwrap()],
+    );
+    let b = engine
+        .state
+        .user_tasks
+        .values()
+        .find(|t| t.element_id.as_str() == "b")
+        .expect("task b")
+        .key;
+    let fired = engine.trigger_timers(6_000);
+    assert!(!activated(&fired, "te"), "{fired:?}");
+    let cmds = [
+        Command::CompleteUserTask {
+            user_task_key: b,
+            variables: vars(&[("leak", Value::Int(1))]),
+        },
+        Command::AssignUserTask {
+            user_task_key: b,
+            assignee: "x".to_string(),
+            allow_override: true,
+        },
+        Command::UnassignUserTask { user_task_key: b },
+    ];
+    for cmd in cmds {
+        let err = engine.apply_command(cmd).unwrap_err();
+        assert!(
+            matches!(err, EngineError::UserTaskNotActive { .. }),
+            "{err:?}"
+        );
+    }
+    let done = finish_cancel_chain(&mut engine);
+    assert!(activated(&done, "te"), "{done:?}");
+    assert!(completed_via(&engine, inst));
+    assert!(engine.variables(inst).get("leak").is_none());
+}
+
+/// Review of #3464: a called child that finishes while its call activity sits
+/// in a deferred boundary's scope must not complete the call activity or
+/// propagate child variables into the frozen subtree.
+#[test]
+fn child_completion_during_deferral_is_frozen() {
+    let child = ProcessBuilder::new("child")
+        .start_event("cs")
+        .service_task("cw", "child-work")
+        .end_event("ce")
+        .connect("cs", "cw")
+        .connect("cw", "ce")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    let inst = deploy_and_start(
+        &mut engine,
+        vec![child, one_listener_sub_def(true).build().unwrap()],
+    );
+    let fired = engine.trigger_timers(6_000);
+    assert!(!activated(&fired, "te"), "{fired:?}");
+    let work = engine.activate_jobs("child-work", "test-worker", 1, 60_000, 0);
+    assert_eq!(work.len(), 1, "{work:?}");
+    let events = engine
+        .apply_command(Command::complete_job_with(
+            work[0].key,
+            vars(&[("leak", Value::Int(1))]),
+        ))
+        .unwrap();
+    let leaked = events.iter().any(|e| {
+        matches!(e, Event::VariablesUpdated { instance_key, .. } if *instance_key == inst)
+            || matches!(e, Event::ElementCompleted { instance_key, element_id, .. }
+                if *instance_key == inst && element_id.as_str() == "b")
+    });
+    assert!(!leaked, "{events:?}");
+    let done = finish_cancel_chain(&mut engine);
+    assert!(activated(&done, "te"), "{done:?}");
+    assert!(!activated(&done, "be"), "{done:?}");
+    assert!(completed_via(&engine, inst));
+    assert!(engine.variables(inst).get("leak").is_none());
+}
