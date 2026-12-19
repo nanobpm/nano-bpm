@@ -26,9 +26,9 @@ in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
 that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
 request field on job commands is still accepted.
 
-## Cluster version 15: ordered configuration distribution (#3606)
+## Cluster version 16: ordered configuration distribution (#3606)
 
-The release that ships #3606 bumps the supported cluster version to **15**
+The release that ships #3606 bumps the supported cluster version to **16**
 (`CLUSTER_VERSION_CONFIG_DISTRIBUTION`, capability
 `config-distribution-v1`). Distributed copies of cluster variables and global
 task listeners now carry an authoritative revision, and partition 0
@@ -38,7 +38,7 @@ revision and apply a copy last-writer-wins.
 - **While any member runs the previous release**, the transport does not
   replicate a distribution-carrying entry to it.
 - **An entry carrying a distribution** (a revisioned copy or an
-  acknowledgement) carries cluster version 15. Other entries keep their
+  acknowledgement) carries cluster version 16. Other entries keep their
   previous stamp.
 - **Entries already in the log** keep their previous shape on replay.
 

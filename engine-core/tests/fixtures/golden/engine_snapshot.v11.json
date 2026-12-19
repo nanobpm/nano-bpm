@@ -67,21 +67,6 @@
     "activated_jobs": [],
     "cluster_variables": {
       "next_id": 1,
-      "pending": {
-        "tenants": {
-          "<default>": {
-            "apiCfg": 1
-          }
-        }
-      },
-      "revision": 1,
-      "revisions": {
-        "tenants": {
-          "<default>": {
-            "apiCfg": 1
-          }
-        }
-      },
       "tenants": {
         "<default>": {
           "apiCfg": {

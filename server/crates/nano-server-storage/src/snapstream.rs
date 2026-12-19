@@ -95,6 +95,7 @@ pub(crate) struct ControlFrame {
         alias = "policy_control",
         alias = "revision_control",
         alias = "script_tools_control",
+        alias = "teardown_control",
         alias = "config_distribution_control"
     )]
     control: EngineSnapshot,
@@ -112,6 +113,8 @@ pub(crate) struct ControlFrame {
 /// enforcement policy was ever applied or staged (#2827), `revision_control`
 /// once the state depends on identity revisions (#2803), `script_tools_control`
 /// once a script-task ad-hoc tool definition ever was (#2906),
+/// `teardown_control` once a forced teardown continuation ever was (#3558,
+/// whose `forced` flag a pre-#3049 reader would drop),
 /// `config_distribution_control` once a revisioned configuration write ever
 /// applied (#3606). A reader
 /// predating a latch requires one of
@@ -150,6 +153,8 @@ fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
         "config_distribution_control"
     } else if version >= nanobpmn_engine_core::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION {
+        "teardown_control"
+    } else if version >= nanobpmn_engine_core::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION {
         "script_tools_control"
     } else if version >= nanobpmn_engine_core::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION {
         "revision_control"
@@ -1456,10 +1461,10 @@ mod tests {
             )]
             control: EngineSnapshot,
         }
-        /// Byte-for-byte the pre-#3606 (#2906) control frame shape.
+        /// Byte-for-byte the pre-#3558 (#2906) control frame shape.
         #[derive(serde::Deserialize)]
         #[allow(dead_code, reason = "decode-only witness of the old reader")]
-        struct PreConfigDistributionControlFrame {
+        struct PreTeardownControlFrame {
             covered_events: u64,
             #[serde(
                 alias = "latched_control",
@@ -1470,14 +1475,30 @@ mod tests {
             )]
             control: EngineSnapshot,
         }
-        for mask in 0u8..64 {
-            let (start_ack, fanout, policy, revision, script, config) = (
+        /// Byte-for-byte the pre-#3606 (#3558) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreConfigDistributionControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control"
+            )]
+            control: EngineSnapshot,
+        }
+        for mask in 0u8..128 {
+            let (start_ack, fanout, policy, revision, script, teardown, config) = (
                 mask & 1 != 0,
                 mask & 2 != 0,
                 mask & 4 != 0,
                 mask & 8 != 0,
                 mask & 16 != 0,
                 mask & 32 != 0,
+                mask & 64 != 0,
             );
             let engine = engine_with_instances(3);
             let (control, instances) =
@@ -1486,6 +1507,7 @@ mod tests {
             snap.state.start_dispatch_ack_latched = start_ack;
             snap.state.fanout_continuations_latched = fanout;
             snap.state.adhoc_script_tools_latched = script;
+            snap.state.fanout_teardown_latched = teardown;
             // #3606: the configuration-distribution fence, set through a
             // revision counter (sticky, survives snapshot recovery).
             if config {
@@ -1502,7 +1524,7 @@ mod tests {
                 snap.state.identity.revision = 1;
             }
             let path = tmp_path(&format!(
-                "latched-{start_ack}-{fanout}-{policy}-{revision}-{script}-{config}"
+                "latched-{start_ack}-{fanout}-{policy}-{revision}-{script}-{teardown}-{config}"
             ));
             write_streaming_snapshot(StreamWrite {
                 path: &path,
@@ -1522,32 +1544,38 @@ mod tests {
             let pre_latch = serde_json::from_str::<PreLatchControlFrame>(control_line);
             assert_eq!(
                 pre_latch.is_err(),
-                start_ack || fanout || policy || revision || script || config,
+                start_ack || fanout || policy || revision || script || teardown || config,
                 "a pre-#2404 reader must refuse iff any latch is set"
             );
             let pre_fanout = serde_json::from_str::<PreFanoutControlFrame>(control_line);
             assert_eq!(
                 pre_fanout.is_err(),
-                fanout || policy || revision || script || config,
+                fanout || policy || revision || script || teardown || config,
                 "a pre-#2578 reader must refuse iff the fan-out, policy, revision or script-tool latch is set"
             );
             let pre_policy = serde_json::from_str::<PrePolicyControlFrame>(control_line);
             assert_eq!(
                 pre_policy.is_err(),
-                policy || revision || script || config,
+                policy || revision || script || teardown || config,
                 "a pre-#2827 reader must refuse iff the policy, revisions or script-tool latch is set"
             );
             let pre_revision = serde_json::from_str::<PreRevisionControlFrame>(control_line);
             assert_eq!(
                 pre_revision.is_err(),
-                revision || script || config,
+                revision || script || teardown || config,
                 "a pre-#2803 reader must refuse iff revisions are held or the script-tool latch is set"
             );
             let pre_script = serde_json::from_str::<PreScriptToolsControlFrame>(control_line);
             assert_eq!(
                 pre_script.is_err(),
-                script || config,
-                "a pre-#2906 reader must refuse iff the script-tool or config-distribution latch is set"
+                script || teardown || config,
+                "a pre-#2906 reader must refuse iff the script-tool, teardown or config-distribution latch is set"
+            );
+            let pre_teardown = serde_json::from_str::<PreTeardownControlFrame>(control_line);
+            assert_eq!(
+                pre_teardown.is_err(),
+                teardown || config,
+                "a pre-#3558 reader must refuse iff the forced-teardown or config-distribution latch is set"
             );
             let pre_config =
                 serde_json::from_str::<PreConfigDistributionControlFrame>(control_line);
@@ -1560,6 +1588,7 @@ mod tests {
             assert_eq!(restored.state.start_dispatch_ack_latched, start_ack);
             assert_eq!(restored.state.fanout_continuations_latched, fanout);
             assert_eq!(restored.state.adhoc_script_tools_latched, script);
+            assert_eq!(restored.state.fanout_teardown_latched, teardown);
             assert_eq!(restored.state.config_distribution_required(), config);
             assert_eq!(restored.state.enforcement_policy_required(), policy);
             assert_eq!(restored.state.identity_revision_required(), revision);

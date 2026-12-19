@@ -2407,6 +2407,16 @@ pub enum Event {
     },
     /// A chunked fan-out (#2578) finished: removes its pending continuation.
     FanoutContinuationCleared { partition: u64, key: Key },
+    /// The replay fence of a forced (#3589) teardown continuation (#3558):
+    /// written immediately before the `FanoutContinuationRecorded` of a
+    /// `CancelInstance { forced: true }`. A pre-#3049 build would silently
+    /// drop that record's unknown `forced` flag on journal replay (the
+    /// migrate-by-replay fallback a v11 snapshot routes it to) and resume
+    /// the teardown as an ordinary cancel, running `canceling` listeners
+    /// forced teardown must skip. This variant is unknown to such a build,
+    /// so its replay rejects it as `UnknownVariant` (fail closed) instead.
+    /// Latches `State::fanout_teardown_latched`; no other state change.
+    FanoutTeardownForced { partition: u64, key: Key },
     /// A signal subscription was opened: on a signal intermediate catch event
     /// (the token rests on it) or as a signal boundary on an activity. Signals
     /// correlate by **name only**, so there is no correlation key.
@@ -3566,7 +3576,8 @@ impl Event {
             // Continuation bookkeeping (#2578): the chunks it drives carry
             // their own instance keys.
             | Event::FanoutContinuationRecorded { .. }
-            | Event::FanoutContinuationCleared { .. } => None,
+            | Event::FanoutContinuationCleared { .. }
+            | Event::FanoutTeardownForced { .. } => None,
         }
     }
 
@@ -3855,7 +3866,8 @@ impl Event {
             | Event::MessageStartDeferredRemoved { partition, .. }
             | Event::MessageStartLockReleased { partition, .. }
             | Event::FanoutContinuationRecorded { partition, .. }
-            | Event::FanoutContinuationCleared { partition, .. } => *partition,
+            | Event::FanoutContinuationCleared { partition, .. }
+            | Event::FanoutTeardownForced { partition, .. } => *partition,
             // Emitted on the source partition, whose own minted `delivery_key`
             // proves it: `instance_key` is `0` when a suspended definition
             // suppressed the start (no instance minted), so it cannot route.

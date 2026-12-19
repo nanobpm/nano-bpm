@@ -49,7 +49,7 @@ use std::path::{Path, PathBuf};
 
 use nanobpmn_engine_core::{
     decode_event_json, Command, Engine, EngineSnapshot, Event, EventDecodeError, JobState, Key,
-    ProcessBuilder, PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
+    ProcessBuilder, SNAPSHOT_FORMAT_VERSION,
 };
 
 /// Directory holding the checked-in golden corpus (owned by #1069), relative to
@@ -220,9 +220,9 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
         // restore it EMPTY with unknown coverage (the "incomplete" marker:
         // their history was never recorded) — assert exactly that, then
         // normalize to what a from-genesis replay folds, which is complete.
-        // Format 10 is the first to carry the ledger (#3278), so its archived
-        // snapshot already holds the folded ledger, not the unknown marker.
-        if version < PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION {
+        // The ledger landed while format v10 was current (no bump), so the v10
+        // archive was recorded WITH it and must already match the replay.
+        if version < 10 {
             assert_eq!(
                 expected_state.usage,
                 nanobpmn_engine_core::UsageLedger::unknown_coverage(),
@@ -231,7 +231,7 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
         } else {
             assert_eq!(
                 expected_state.usage, replayed_state.usage,
-                "archived format {version}: a ledger-bearing snapshot matches the replayed ledger"
+                "archived format {version}: the recorded usage ledger replays identically"
             );
         }
         assert_eq!(replayed_state.usage.coverage_starts_at, 0);

@@ -942,8 +942,8 @@ pub fn required_features_for_with(
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_EVENT_GATEWAY_RUNTIME,
         FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS, FEATURE_FANOUT_BYTE_BOUNDS,
-        FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
-        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_FANOUT_TEARDOWN_CONTINUATIONS, FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY,
+        FEATURE_IDENTITY_REVISION, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_PROCESS_INSTANCE_HISTORY_DELETION,
         FEATURE_RECEIVE_TASK, FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
@@ -1086,6 +1086,14 @@ pub fn required_features_for_with(
             // would chunk a broadcast by count only on a peer without it.
             if item.fanout_byte_bounds && !required.contains(&FEATURE_FANOUT_BYTE_BOUNDS) {
                 required.push(FEATURE_FANOUT_BYTE_BOUNDS);
+            }
+            // #3049: an entry marked for the fan-out teardown continuations
+            // would tear a signal recipient's descendants down inline on a
+            // peer without them.
+            if item.fanout_teardown_continuations
+                && !required.contains(&FEATURE_FANOUT_TEARDOWN_CONTINUATIONS)
+            {
+                required.push(FEATURE_FANOUT_TEARDOWN_CONTINUATIONS);
             }
             // #3080: an entry marked for the reused-definition record would
             // journal an identical redeployment's `DeploymentCreated`
@@ -1701,6 +1709,35 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #3049: an entry marked for the fan-out teardown continuations never
+    /// ships to a peer without `fanout-teardown-continuations-v1` (it would
+    /// tear a signal recipient's descendants down inline and diverge); an
+    /// unmarked one requires nothing.
+    #[test]
+    fn a_fanout_teardown_continuations_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.fanout_teardown_continuations = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #3278 (#3357 review): a retained entry marked `usage_assigned_at`
     /// never ships to a peer without `usage-metrics-v1`; an unmarked one
     /// requires nothing.
@@ -1885,6 +1922,7 @@ mod codec_tests {
                     adhoc_tool_boundaries: false,
                     adhoc_script_tools: false,
                     fanout_byte_bounds: false,
+                    fanout_teardown_continuations: false,
                     deployment_reused_definition: false,
                     usage_assigned_at: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
@@ -2799,6 +2837,7 @@ mod codec_tests {
                         adhoc_tool_boundaries: false,
                         adhoc_script_tools: false,
                         fanout_byte_bounds: false,
+                        fanout_teardown_continuations: false,
                         deployment_reused_definition: false,
                         usage_assigned_at: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,

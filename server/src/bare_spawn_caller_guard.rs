@@ -54,7 +54,13 @@ fn is_bare_spawn(line: &str) -> bool {
 
 #[test]
 fn request_owned_tasks_spawn_through_the_caller_scope() {
-    let offenders = offending_sites(include_str!("main.rs"), is_bare_spawn, ALLOWED);
+    let offenders = {
+        let mut offenders = offending_sites(include_str!("main.rs"), is_bare_spawn, ALLOWED);
+        for (_, src) in crate::search::FAMILY_SOURCES {
+            offenders.extend(offending_sites(src, is_bare_spawn, ALLOWED));
+        }
+        offenders
+    };
     assert!(
         offenders.is_empty(),
         "bare `tokio::spawn` in non-allowlisted production function(s): {offenders:?}. \

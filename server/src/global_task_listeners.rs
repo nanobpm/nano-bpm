@@ -452,7 +452,7 @@ impl ServerImpl {
     ) -> Result<apis::global_listener::SearchGlobalTaskListenersResponse, ()> {
         use apis::global_listener::SearchGlobalTaskListenersResponse as Resp;
         let all = self.global_task_listener_all().await;
-        let (items, page) = search_global_task_listeners(all, body.as_ref());
+        let (items, page) = page_or_400!(search_global_task_listeners(all, body.as_ref()), Resp);
         Ok(Resp::Status200_TheGlobalUserTaskListenerSearchResult(
             models::GlobalTaskListenerSearchQueryResult::new(page, items),
         ))
@@ -464,10 +464,13 @@ impl ServerImpl {
 pub(crate) fn search_global_task_listeners(
     mut matched: Vec<GlobalTaskListener>,
     body: Option<&models::GlobalTaskListenerSearchQueryRequest>,
-) -> (
-    Vec<models::GlobalTaskListenerResult>,
-    models::SearchQueryPageResponse,
-) {
+) -> Result<
+    (
+        Vec<models::GlobalTaskListenerResult>,
+        models::SearchQueryPageResponse,
+    ),
+    query::InvalidCursor,
+> {
     let filter = body.and_then(|q| q.filter.as_ref());
     matched.retain(|l| match filter {
         None => true,
@@ -506,9 +509,9 @@ pub(crate) fn search_global_task_listeners(
         &sort,
         project,
         |l| l.id.clone(),
-    );
+    )?;
     let items = page.items.iter().map(global_task_listener_result).collect();
-    (items, page.response)
+    Ok((items, page.response))
 }
 
 #[cfg(test)]
