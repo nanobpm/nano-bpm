@@ -1462,6 +1462,22 @@ pub async fn origin_guard(
         }
         return resp;
     }
+    // The app hostname is reserved on every port (review #3371): browsers
+    // share cookies across ports, so the app host on another port must never
+    // fall through to the console.
+    if !apps.origin.matches(req.headers(), authority.as_deref())
+        && req
+            .headers()
+            .get(header::HOST)
+            .and_then(|v| v.to_str().ok())
+            .or(authority.as_deref())
+            .is_some_and(|h| apps.origin.same_host(h))
+    {
+        return refused(
+            StatusCode::MISDIRECTED_REQUEST,
+            "the app origin is only served on its configured authority",
+        );
+    }
     if apps.origin.matches(req.headers(), authority.as_deref()) {
         if !(guard.serves_app_view && is_app_origin_route(&path)) {
             return refused(StatusCode::NOT_FOUND, "not found");

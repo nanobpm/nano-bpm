@@ -1775,7 +1775,30 @@ async fn app_view_proxy_inner(
         // `set-cookie` — survive intact.
         out_headers.append(k.clone(), v.clone());
     }
+    if app_view_sse_unbuffered(&up_headers) {
+        out_headers.insert(
+            "x-accel-buffering",
+            axum::http::HeaderValue::from_static("no"),
+        );
+    }
     out
+}
+
+/// Whether the gateway should write its own fixed `X-Accel-Buffering: no`
+/// (review #3371): the app's `x-accel-*` headers are stripped, but a
+/// `text/event-stream` response that opted out of proxy buffering must not
+/// be delayed by a buffering reverse proxy. Only that one fixed value is
+/// ever emitted; every other `X-Accel-*` directive stays stripped.
+fn app_view_sse_unbuffered(up: &axum::http::HeaderMap) -> bool {
+    let sse = up
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"));
+    sse && up.get_all("x-accel-buffering").iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("no"))
+    })
 }
 
 /// Ask the running app for its effective agentic mode on its loopback-only
@@ -5982,7 +6005,8 @@ mod loopback_gate_tests {
 #[cfg(test)]
 mod app_view_proxy_tests {
     use super::{
-        app_view_rewrite_location, app_view_strip_request_header, app_view_strip_response_header,
+        app_view_rewrite_location, app_view_sse_unbuffered, app_view_strip_request_header,
+        app_view_strip_response_header,
     };
 
     #[test]
@@ -6036,6 +6060,33 @@ mod app_view_proxy_tests {
                 "{bad:?} must be rejected"
             );
         }
+    }
+
+    #[test]
+    fn sse_buffering_opt_out_is_rewritten_as_a_fixed_value() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+        let mk = |ct: &str, xab: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+            if let Some(v) = xab {
+                h.insert("x-accel-buffering", HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+        assert!(app_view_sse_unbuffered(&mk(
+            "text/event-stream",
+            Some("no")
+        )));
+        assert!(app_view_sse_unbuffered(&mk(
+            "Text/Event-Stream; charset=utf-8",
+            Some(" NO ")
+        )));
+        assert!(!app_view_sse_unbuffered(&mk("text/event-stream", None)));
+        assert!(!app_view_sse_unbuffered(&mk(
+            "text/event-stream",
+            Some("yes")
+        )));
+        assert!(!app_view_sse_unbuffered(&mk("text/html", Some("no"))));
     }
 
     #[test]

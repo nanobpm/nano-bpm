@@ -2233,3 +2233,39 @@ fn debug_never_prints_first_time_app_cookies() {
     assert!(!dump.contains(&cred), "fresh app cookie in Debug output");
     assert!(!dump.contains(&n.id), "console cookie in Debug output");
 }
+
+/// Review #3371: the app hostname is reserved on every port. Browsers share
+/// cookies across ports, so `apps.example.com:8443` must not fall through to
+/// the console routes.
+#[tokio::test]
+async fn app_host_on_another_port_is_misdirected_not_console() {
+    use axum::routing::any;
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let apps = Arc::new(AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        console,
+    ));
+    let app = axum::Router::new()
+        .route("/{*rest}", any(|| async { "console" }))
+        .layer(axum::middleware::from_fn_with_state(
+            OriginGuard {
+                apps,
+                serves_app_view: true,
+            },
+            origin_guard,
+        ));
+    for path in ["/console/", "/v2/topology", "/console/app-view/acme/x"] {
+        let req = Request::get(path)
+            .header(header::HOST, "apps.example.com:8443")
+            .body(Body::empty())
+            .unwrap();
+        let r = send(&app, req).await;
+        assert_eq!(r.status(), StatusCode::MISDIRECTED_REQUEST, "{path}");
+    }
+    // The console host on any port is unaffected.
+    let req = Request::get("/console/")
+        .header(header::HOST, CONSOLE_HOST)
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, req).await.status(), StatusCode::OK);
+}
