@@ -53,6 +53,12 @@ const SCHEMA_VERSION: i64 = 1;
 /// per-partition event position cursor.
 pub struct VarStore {
     conn: Mutex<Connection>,
+    /// A read-only connection to the same file, used only by [`VarPin`]
+    /// reads (#3807): the off-actor snapshot writer reads every captured
+    /// payload, and on `conn` it serialised with the engine actor's spills and
+    /// rehydrations for the whole capture. `None` for an in-memory store (a
+    /// second connection cannot see it), which reads through `conn`.
+    reader: Option<Mutex<Connection>>,
     /// Per-partition pending-spill watermark recorded by
     /// [`mark_capture`](VarStore::mark_capture) when a lean checkpoint captures
     /// its control-only snapshot, and consumed by the following
@@ -62,7 +68,15 @@ pub struct VarStore {
     /// `views` then `conn`, so a preserve-then-overwrite is atomic with
     /// respect to pin reads.
     views: Mutex<VarViews>,
+    /// Test-only seam (#3807): runs in [`VarPin::try_get`] between the live
+    /// read and the preserved-payload check, with the key, so a test can land
+    /// a write in that window.
+    #[cfg(test)]
+    after_live_read: Mutex<Option<AfterLiveRead>>,
 }
+
+#[cfg(test)]
+type AfterLiveRead = Box<dyn Fn(Key) + Send>;
 
 /// The live [`VarPin`] views, by pin id (#1893).
 #[derive(Default)]
@@ -159,28 +173,45 @@ impl VarPin {
     }
 
     /// [`VarStore::try_get`] as of this pin's capture: the preserved payload
-    /// if it changed since, else the live one. Holds the views lock across
-    /// both reads so no write slips in between.
+    /// if it changed since, else the live one.
+    ///
+    /// Takes neither `views` nor `conn` (#3807): the live payload is read on
+    /// the store's read-only connection, and only then are the preserved
+    /// payloads checked. Every write records its pre-image in the view before
+    /// it commits, so if the live read saw a newer payload, the later check
+    /// finds the pre-image and returns it.
     pub fn try_get(&self, key: Key) -> rusqlite::Result<Option<BTreeMap<String, Value>>> {
         let store = &self.inner.store;
-        let views = store.views.lock().unwrap_or_else(|e| e.into_inner());
-        let preserved = self
-            .inner
+        // A pre-image, once recorded, stays for the life of the view.
+        let json = match self.preserved(key) {
+            Some(row) => row,
+            None => {
+                let live = store.read_live(key)?;
+                #[cfg(test)]
+                if let Some(hook) = store
+                    .after_live_read
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .as_ref()
+                {
+                    hook(key);
+                }
+                self.preserved(key).unwrap_or(live)
+            }
+        };
+        json.map(|j| crate::varspill::decode(&j)).transpose()
+    }
+
+    /// The pre-image of `key` recorded for this capture, if its payload
+    /// changed since the capture.
+    fn preserved(&self, key: Key) -> Option<Option<String>> {
+        self.inner
             .view
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .rows
             .get(&key)
-            .cloned();
-        let json = match preserved {
-            Some(row) => row,
-            None => {
-                let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
-                VarStore::select_current(&conn, key)?
-            }
-        };
-        drop(views);
-        json.map(|j| crate::varspill::decode(&j)).transpose()
+            .cloned()
     }
 }
 
@@ -269,10 +300,22 @@ impl VarStore {
                 )?;
             }
         }
+        // Opened after the schema and WAL mode are in place (#3807).
+        let reader = match path {
+            Some(p) => Some(Mutex::new(Connection::open_with_flags(
+                p,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?)),
+            None => None,
+        };
         Ok(Self {
             conn: Mutex::new(conn),
+            reader,
             captured: Mutex::new(BTreeMap::new()),
             views: Mutex::new(VarViews::default()),
+            #[cfg(test)]
+            after_live_read: Mutex::new(None),
         })
     }
 
@@ -309,6 +352,26 @@ impl VarStore {
         match pin.filter(|p| p.pins(self)) {
             Some(pin) => pin.try_get(key),
             None => self.try_get(key),
+        }
+    }
+
+    /// The current payload of `key` for a [`VarPin`] read (#3807): on the
+    /// read-only connection when file-backed, so it never waits on `conn`.
+    /// Its two reads (pending, then checkpointed) run in one read transaction
+    /// so a concurrent promotion cannot fall between them.
+    fn read_live(&self, key: Key) -> rusqlite::Result<Option<String>> {
+        match &self.reader {
+            Some(reader) => {
+                let mut reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+                let tx = reader.transaction()?;
+                let row = Self::select_current(&tx, key)?;
+                tx.finish()?;
+                Ok(row)
+            }
+            None => {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                Self::select_current(&conn, key)
+            }
         }
     }
 
@@ -914,5 +977,74 @@ mod tests {
         assert_eq!(pin.try_get(1).unwrap(), Some(vars("a1")));
         assert_eq!(pin.try_get(3).unwrap(), Some(vars("c1")));
         assert_eq!(store.try_get(3).unwrap(), Some(vars("c-old")));
+    }
+
+    fn file_store(tag: &str) -> (std::path::PathBuf, Arc<VarStore>) {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-varstore-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = VarStore::open(Some(&dir.join("vars.sqlite"))).unwrap();
+        (dir, Arc::new(store))
+    }
+
+    /// #3807: the off-actor snapshot writer reads every captured payload
+    /// through a [`VarPin`]. It must not wait on the locks the engine actor
+    /// takes to spill and rehydrate (`views`, `conn`); holding both here
+    /// stands in for the actor.
+    #[test]
+    fn pin_reads_never_wait_on_the_actor_side_locks() {
+        let (dir, store) = file_store("pin-locks");
+        store.checkpoint(0, 1, &[(1, &vars("a1"))], &[]).unwrap();
+        store.put_current(0, 2, &vars("b1")).unwrap();
+        let pin = store.pin_view([1, 2]);
+        let views_guard = store.views.lock().unwrap();
+        let conn_guard = store.conn.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let _ = tx.send((pin.try_get(1), pin.try_get(2)));
+            pin
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(conn_guard);
+        drop(views_guard);
+        let pin = reader.join().unwrap();
+        let (a, b) = got.expect("pin read blocked on the actor-side locks");
+        assert_eq!(a.unwrap(), Some(vars("a1")));
+        assert_eq!(b.unwrap(), Some(vars("b1")));
+        drop(pin);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3807: a write landing between the pin's live read and its check of
+    /// the preserved payloads must not leak into the capture: the writer
+    /// records the pre-image before it commits, so the pre-image wins.
+    #[test]
+    fn write_between_live_read_and_preserved_check_reads_as_of_capture() {
+        let (dir, store) = file_store("pin-race");
+        store
+            .checkpoint(0, 1, &[(1, &vars("a1")), (2, &vars("b1"))], &[])
+            .unwrap();
+        let pin = store.pin_view([1, 2]);
+        store.put_current(0, 2, &vars("b2")).unwrap();
+        let hook_store = Arc::clone(&store);
+        *store.after_live_read.lock().unwrap() = Some(Box::new(move |key| {
+            if key == 1 {
+                hook_store.put_current(0, 1, &vars("a2")).unwrap();
+            }
+        }));
+        assert_eq!(pin.try_get(1).unwrap(), Some(vars("a1")));
+        assert_eq!(pin.try_get(2).unwrap(), Some(vars("b1")));
+        *store.after_live_read.lock().unwrap() = None;
+        assert_eq!(store.try_get(1).unwrap(), Some(vars("a2")));
+        drop(pin);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
