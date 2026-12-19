@@ -3564,8 +3564,10 @@ fn reopen_sweep_resolved_incidents(
 /// evictable). Sweeps run about once a minute; the grace must outlast the
 /// longest wait a still-running instance can sit through between visible
 /// activations (e.g. a five-minute polling timer) many times over, so a later
-/// activation can still restore it. A key seen live again resets nothing: its
-/// next activation restores it outright.
+/// activation can still restore it. A key seen live again resets its count
+/// to `1` (still restorable): only consecutive absences settle a retirement,
+/// so isolated misses of a long-waiting live instance never add up (#3724
+/// review).
 const SWEEP_SETTLE_STRIKES: i64 = 60;
 
 /// #3707: the `sweep_retired` marker of a row whose sweep retirement is
@@ -3604,6 +3606,12 @@ fn settle_absent_sweep_retired(
     };
     for (k, strikes) in retired {
         if live.contains(&(k as Key)) {
+            if strikes > 1 {
+                tx.cexecute(
+                    "UPDATE process_instances SET sweep_retired = 1 WHERE key = ?1 AND sweep_retired > 0",
+                    params![k],
+                )?;
+            }
             continue;
         }
         let next = strikes.saturating_add(1);
@@ -10665,7 +10673,13 @@ fn reconcile_retained_instances(
         // #3707 review: the adopted state is authoritative, so it also clears
         // the sweep's retirement marker, even when the state already matches.
         // Otherwise a swept row the snapshot confirms completed stays
-        // restorable, and replaying an old activation would reopen it.
+        // restorable, and replaying an old activation would reopen it. The
+        // sweep's inferred end date goes with the marker, so the terminal-date
+        // fallback below supplies the snapshot's instead (#3724 review).
+        tx.cexecute(
+            "UPDATE process_instances SET end_date_ms = NULL WHERE key = ?1 AND sweep_retired != 0",
+            params![inst.key as i64],
+        )?;
         tx.cexecute(
             "UPDATE process_instances SET state = ?2, sweep_retired = 0 \
              WHERE key = ?1 AND (state != ?2 OR sweep_retired != 0)",
@@ -21522,12 +21536,18 @@ mod definition_xml_tests {
         let store = ReadStore::open(None).unwrap();
         let refs: Vec<&Event> = events.iter().collect();
         store.export(&refs).unwrap();
-        // The sweep misses the instance and retires it.
+        // The sweep misses the instance and retires it, inferring an end date.
+        super::test_clock::set(Some(1_000_000_000_000));
         let live = std::collections::BTreeSet::new();
         assert_eq!(
             store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
             1
         );
+        assert_eq!(
+            store.process_instance(inst).and_then(|r| r.end_date_ms),
+            Some(1_000_000_000_000)
+        );
+        super::test_clock::set(Some(1_000_000_500_000));
 
         // The leader completes it; the follower sees that only in a snapshot.
         engine
@@ -21540,6 +21560,13 @@ mod definition_xml_tests {
             "precondition: the snapshot retains the completed instance"
         );
         store.reconcile_from_engine_state(engine.state()).unwrap();
+        // #3724 review: the sweep's inferred end date is replaced by the
+        // snapshot reconciliation's terminal-date fallback.
+        assert_eq!(
+            store.process_instance(inst).and_then(|r| r.end_date_ms),
+            Some(1_000_000_500_000)
+        );
+        super::test_clock::set(None);
 
         // A replayed old activation, element row absent, must not reopen it.
         store
@@ -21730,6 +21757,43 @@ mod definition_xml_tests {
         assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
         assert!(store.process_instance(20).is_none());
         assert!(store.process_instance(21).is_some());
+    }
+
+    /// #3724 review: a live observation resets the absence count, so isolated
+    /// misses of a long-waiting live instance, separated by live sightings,
+    /// never settle its retirement (which would make it evictable and no
+    /// longer restorable).
+    #[test]
+    fn alternating_missing_and_live_sweeps_never_settle() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(23)]).unwrap();
+        store
+            .export(&[
+                &created_event(24),
+                &Event::ProcessInstanceCompleted { instance_key: 24 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let live: std::collections::BTreeSet<u64> = [23].into_iter().collect();
+        for _ in 0..2 * super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        // Still restorable by an activation.
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 23,
+                element_instance_key: 923,
+                element_id: "late".to_string(),
+                scope: 23,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(23).map(|r| r.state),
+            Some(nanobpmn_engine_core::ProcessInstanceState::Active)
+        );
     }
 
     /// #3707 review: the engine terminating an instance the orphan sweep had
