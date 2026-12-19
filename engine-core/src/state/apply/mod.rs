@@ -64,11 +64,39 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         Event::FanoutContinuationRecorded {
             key, continuation, ..
         } => {
-            state.pending_fanouts.insert(*key, continuation.clone());
+            if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
+                process_id,
+                correlation_key,
+                ..
+            }) = state.pending_fanouts.insert(*key, continuation.clone())
+            {
+                state
+                    .deferred_start_drains
+                    .remove(&(process_id, correlation_key));
+            }
+            if let crate::state::FanoutContinuation::DeferredStartDrain {
+                process_id,
+                correlation_key,
+                ..
+            } = continuation
+            {
+                state
+                    .deferred_start_drains
+                    .insert((process_id.clone(), correlation_key.clone()), *key);
+            }
             state.fanout_continuations_latched = true;
         }
         Event::FanoutContinuationCleared { key, .. } => {
-            state.pending_fanouts.remove(key);
+            if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
+                process_id,
+                correlation_key,
+                ..
+            }) = state.pending_fanouts.remove(key)
+            {
+                state
+                    .deferred_start_drains
+                    .remove(&(process_id, correlation_key));
+            }
         }
         Event::ResourceDeletionFenceChanged {
             resource_key,

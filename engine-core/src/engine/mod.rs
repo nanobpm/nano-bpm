@@ -370,6 +370,13 @@ pub struct Engine {
     /// current drain, whose next deferred start runs on the next quiescent
     /// pass. Per-command scratch.
     pending_lock_releases: Vec<(String, String)>,
+    /// Per-command scratch for deferred-start drains (#3645): the measured
+    /// `(log length, bytes)` prefix of the command log, so every release in
+    /// every quiescent pass serializes only the newly appended suffix
+    /// (r4982436137), and the dead entries dropped so far, so one command's
+    /// releases share one record cap (r4982436183). Reset by `run_with`.
+    deferred_drain_memo: (usize, u64),
+    deferred_drain_drops: usize,
     /// Still-open persistent subscriptions that took a buffered message and
     /// may take the next one (#1874). Per-command scratch.
     buffer_requeue: VecDeque<Key>,

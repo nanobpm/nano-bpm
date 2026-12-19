@@ -162,6 +162,8 @@ impl Engine {
             timer_holds: std::collections::BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
+            deferred_drain_memo: (0, 0),
+            deferred_drain_drops: 0,
             buffer_requeue: std::collections::VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,

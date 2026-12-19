@@ -203,6 +203,8 @@ impl Engine {
         let mut driver = Breakpointing {
             breakpoints: &session.breakpoints,
         };
+        // The byte memo measured another command's log in between.
+        self.deferred_drain_memo = (0, 0);
         let result = self.run_with(&mut session.log, paused.queue, paused.cursor, &mut driver);
         self.settle(session, result);
     }
@@ -216,6 +218,8 @@ impl Engine {
         };
         self.operation_reference = session.operation_reference;
         let mut driver = SingleStep;
+        // The byte memo measured another command's log in between.
+        self.deferred_drain_memo = (0, 0);
         let result = self.run_with(&mut session.log, paused.queue, paused.cursor, &mut driver);
         self.settle(session, result);
     }

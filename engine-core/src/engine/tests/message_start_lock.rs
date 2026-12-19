@@ -601,3 +601,430 @@ fn suppressed_dispatch_release_is_owned_by_its_delivery_key_partition() {
     event.advance_allocator(source_partition, &mut next_local);
     assert_eq!(next_local, 42);
 }
+
+/// #3645: the byte budget each releasing command runs under in the
+/// deferred-drain regressions below.
+#[cfg(feature = "serde")]
+const DRAIN_BUDGET: u64 = 8 * 1024;
+/// Expired deferred starts queued behind the holder: far more than one
+/// command's byte budget can carry as `MessageStartDeferredRemoved`.
+#[cfg(feature = "serde")]
+const DRAIN_BACKLOG: i64 = 400;
+
+/// A holder on `k`, then a large backlog of deferred starts that expire at
+/// 5_000, then one live deferred start (`n = -1`).
+#[cfg(feature = "serde")]
+fn expired_backlog(cap: usize) -> (Engine, Key) {
+    let mut engine = deployed();
+    engine.set_fanout_cap(cap);
+    engine.set_fanout_byte_budget(DRAIN_BUDGET);
+    engine.set_fanout_teardown_continuations(true);
+    let holder = started(
+        &engine
+            .apply_command_at(publish("k", 0, 600_000), 1_000)
+            .unwrap(),
+    );
+    assert_eq!(holder.len(), 1);
+    for n in 1..=DRAIN_BACKLOG {
+        engine
+            .apply_command_at(publish("k", n, 3_000), 2_000)
+            .unwrap();
+    }
+    engine
+        .apply_command_at(publish("k", -1, 600_000), 2_000)
+        .unwrap();
+    (engine, holder[0])
+}
+
+/// Drives every pending continuation at `now`, asserting each command stays
+/// within the byte budget; returns every command's output.
+#[cfg(feature = "serde")]
+fn drive_continuations(engine: &mut Engine, now: u64) -> Vec<Vec<Event>> {
+    let mut outs = Vec::new();
+    for _ in 0..10_000 {
+        let keys = engine.pending_fanout_keys();
+        let Some(key) = keys.first() else {
+            return outs;
+        };
+        outs.push(
+            engine
+                .apply_command_at(Command::ContinueFanout { key: *key }, now)
+                .unwrap(),
+        );
+    }
+    panic!("continuations never drained");
+}
+
+#[cfg(feature = "serde")]
+fn removed_count(events: &[Event]) -> usize {
+    events
+        .iter()
+        .filter(|e| matches!(e, Event::MessageStartDeferredRemoved { .. }))
+        .count()
+}
+
+#[cfg(feature = "serde")]
+fn assert_drain_bounded_then_starts_live(engine: &mut Engine, release: Vec<Event>, now: u64) {
+    use crate::engine::fanout::journal_bytes;
+    let drained_in_release = removed_count(&release);
+    assert!(
+        (drained_in_release as i64) < DRAIN_BACKLOG,
+        "the releasing command must not drain the whole backlog ({drained_in_release})"
+    );
+    let outs = drive_continuations(engine, now);
+    assert!(outs.len() > 1, "the drain spans commands");
+    for out in &outs {
+        let bytes = journal_bytes(out);
+        // Every chunk fits the budget, the one starting the live successor
+        // too (r4979434019): that start runs in a chunk that dropped nothing.
+        assert!(bytes <= DRAIN_BUDGET, "a drain chunk emitted {bytes} bytes");
+        if !started(out).is_empty() {
+            assert_eq!(removed_count(out), 1, "the start chunk drops nothing else");
+        }
+    }
+    let total: usize = drained_in_release + outs.iter().map(|o| removed_count(o)).sum::<usize>();
+    // Every expired entry plus the started live one is removed exactly once.
+    assert_eq!(total as i64, DRAIN_BACKLOG + 1);
+    let next: Vec<Key> = outs.iter().flat_map(|o| started(o)).collect();
+    assert_eq!(next.len(), 1, "exactly the live deferred start runs");
+    assert_eq!(n_of(engine, next[0]), Some(Value::Int(-1)));
+    assert!(engine.state().pending_fanouts.is_empty());
+    assert!(engine.state().message_start_deferred.is_empty());
+}
+
+/// Red/green for #3645: a holder completing normally releases its lock in a
+/// command whose output stays bounded, however large the expired deferred
+/// backlog; the drain resumes through durable continuations.
+#[cfg(feature = "serde")]
+#[test]
+fn deferred_drain_on_completion_is_bounded_per_command() {
+    use crate::engine::fanout::journal_bytes;
+    let (mut engine, _) = expired_backlog(10_000);
+    let release = complete_one(&mut engine, 6_000);
+    assert!(
+        journal_bytes(&release) <= 2 * DRAIN_BUDGET,
+        "releasing command emitted {} bytes",
+        journal_bytes(&release)
+    );
+    assert_drain_bounded_then_starts_live(&mut engine, release, 6_000);
+}
+
+/// Red/green for #3645: the final chunk of a chunked cancellation releases
+/// the lock without draining the backlog inside the chunk.
+#[cfg(feature = "serde")]
+#[test]
+fn deferred_drain_on_final_cancel_chunk_is_bounded_per_command() {
+    let (mut engine, holder) = expired_backlog(10_000);
+    // A small record cap chunks the cancel itself.
+    engine.set_fanout_cap(1);
+    let mut release = engine
+        .apply_command_at(
+            Command::CancelInstance {
+                instance_key: holder,
+                terminate_suspended: true,
+            },
+            6_000,
+        )
+        .unwrap();
+    // Drive the cancel chunks until the holder is terminated.
+    for _ in 0..100 {
+        if release
+            .iter()
+            .any(|e| matches!(e, Event::ProcessInstanceTerminated { .. }))
+        {
+            break;
+        }
+        let key = holder;
+        assert!(engine.state().pending_fanouts.contains_key(&key));
+        release = engine
+            .apply_command_at(Command::ContinueFanout { key }, 6_000)
+            .unwrap();
+    }
+    assert!(release
+        .iter()
+        .any(|e| matches!(e, Event::ProcessInstanceTerminated { .. })));
+    assert!(removed_count(&release) <= 1, "{release:?}");
+    // r4979434084: the releasing chunk never forces a drop past its budget.
+    assert!(
+        crate::engine::fanout::journal_bytes(&release) <= DRAIN_BUDGET,
+        "final cancel chunk emitted {} bytes",
+        crate::engine::fanout::journal_bytes(&release)
+    );
+    assert_drain_bounded_then_starts_live(&mut engine, release, 6_000);
+}
+
+/// #3645: the continuation is durable — replaying the journal mid-drain
+/// rebuilds it, so a restart resumes the drain.
+#[cfg(feature = "serde")]
+#[test]
+fn deferred_drain_continuation_survives_replay() {
+    let mut engine = deployed();
+    engine.set_fanout_cap(5);
+    engine.set_fanout_teardown_continuations(true);
+    let mut journal = Vec::new();
+    journal.extend(
+        engine
+            .apply_command_at(publish("k", 0, 600_000), 1_000)
+            .unwrap(),
+    );
+    for n in 1..=20 {
+        journal.extend(
+            engine
+                .apply_command_at(publish("k", n, 3_000), 2_000)
+                .unwrap(),
+        );
+    }
+    journal.extend(complete_one(&mut engine, 6_000));
+    assert_eq!(engine.pending_fanout_keys().len(), 1);
+    let replayed = Engine::replay(journal.iter().cloned());
+    assert_eq!(
+        replayed.state().pending_fanouts,
+        engine.state().pending_fanouts
+    );
+    // The derived drain index is rebuilt by replay and matches its source.
+    assert_eq!(replayed.state().deferred_start_drains.len(), 1);
+    assert_eq!(
+        replayed.state().deferred_start_drains,
+        replayed.state().derive_deferred_start_drains()
+    );
+    assert_eq!(
+        engine.state().deferred_start_drains,
+        engine.state().derive_deferred_start_drains()
+    );
+}
+
+/// r4979433946: while a drain is pending the lock is free, but a publication
+/// on the same key must not overtake the older live deferred start still
+/// queued behind the dead prefix — it defers behind it.
+#[cfg(feature = "serde")]
+#[test]
+fn publication_during_pending_drain_keeps_publish_order() {
+    let (mut engine, _) = expired_backlog(10_000);
+    let _ = complete_one(&mut engine, 6_000);
+    assert_eq!(engine.state().deferred_start_drains.len(), 1);
+    let interleaved = engine
+        .apply_command_at(publish("k", -2, 600_000), 6_000)
+        .unwrap();
+    assert!(started(&interleaved).is_empty(), "{interleaved:?}");
+    assert!(interleaved
+        .iter()
+        .any(|e| matches!(e, Event::MessageStartDeferred { .. })));
+    let outs = drive_continuations(&mut engine, 6_000);
+    let next: Vec<Key> = outs.iter().flat_map(|o| started(o)).collect();
+    assert_eq!(next.len(), 1);
+    assert_eq!(n_of(&engine, next[0]), Some(Value::Int(-1)));
+}
+
+/// r4979433881: a chunk scans only its admitted slice plus one lookahead,
+/// never the whole dead prefix, and still drains it all across chunks.
+#[cfg(feature = "serde")]
+#[test]
+fn deferred_drain_with_small_record_cap_drains_everything() {
+    let (mut engine, _) = expired_backlog(3);
+    engine.set_fanout_byte_budget(crate::engine::fanout::LEGACY_FANOUT_BYTE_BUDGET);
+    let release = complete_one(&mut engine, 6_000);
+    assert!(removed_count(&release) <= 3);
+    let outs = drive_continuations(&mut engine, 6_000);
+    assert!(outs.iter().all(|o| removed_count(o) <= 4));
+    let next: Vec<Key> = outs.iter().flat_map(|o| started(o)).collect();
+    assert_eq!(next.len(), 1);
+    assert_eq!(n_of(&engine, next[0]), Some(Value::Int(-1)));
+    assert!(engine.state().message_start_deferred.is_empty());
+    assert!(engine.state().deferred_start_drains.is_empty());
+}
+
+#[test]
+fn admit_deferred_drop_is_exhaustively_correct() {
+    use crate::engine::message_start_lock::admit_deferred_drop;
+    for records in [0usize, 1, 3] {
+        for emitted in [0usize, 1, 2, 3] {
+            for (spent, cost) in [(0u64, 5u64), (5, 5), (8, 5), (u64::MAX, 1)] {
+                for bytes in [None, Some(10u64)] {
+                    for fresh in [false, true] {
+                        let expected = emitted < records
+                            && bytes.is_none_or(|b| {
+                                (fresh && emitted == 0) || spent.saturating_add(cost) <= b
+                            });
+                        assert_eq!(
+                            admit_deferred_drop(records, emitted, spent, cost, bytes, fresh),
+                            expected
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// r4980592719: when `TriggerTimers` expires every remaining deferred entry
+/// between drain chunks, the stale drain no longer reserves the (now empty)
+/// queue, so a TTL-zero publication starts an instance instead of being
+/// dropped.
+#[cfg(feature = "serde")]
+#[test]
+fn stale_drain_on_emptied_queue_does_not_drop_ttl_zero_publication() {
+    let (mut engine, _) = expired_backlog(10_000);
+    let _ = complete_one(&mut engine, 6_000);
+    assert_eq!(engine.state().deferred_start_drains.len(), 1);
+    engine
+        .apply_command_at(Command::TriggerTimers { now: 700_000 }, 700_000)
+        .unwrap();
+    assert!(engine
+        .state()
+        .message_start_deferred
+        .get("p")
+        .and_then(|m| m.get("k"))
+        .is_none_or(|q| q.is_empty()));
+    let out = engine
+        .apply_command_at(publish("k", 7, 0), 700_000)
+        .unwrap();
+    assert_eq!(started(&out).len(), 1, "{out:?}");
+}
+
+/// r4980592789: a continuation key minted by this partition (a
+/// `DeferredStartDrain`) advances the allocator on recovery, so replay never
+/// re-issues a pending drain's key.
+#[test]
+fn deferred_drain_continuation_key_advances_allocator() {
+    let partition = 1u64;
+    let key = (partition << crate::state::LOCAL_BITS) | 41;
+    let event = Event::FanoutContinuationRecorded {
+        partition,
+        key,
+        continuation: crate::state::FanoutContinuation::DeferredStartDrain {
+            process_id: "p".into(),
+            correlation_key: "k".into(),
+            operation_reference: None,
+        },
+    };
+    assert_eq!(event.max_key(), key);
+    let mut next_local = 0u64;
+    event.advance_allocator(partition, &mut next_local);
+    assert_eq!(next_local, 41);
+}
+
+/// r4982436228: a tickless driver's unbounded fan-out never forces a
+/// continuation it cannot drive, even with teardown continuations on — the
+/// live successor behind an expired entry starts in the releasing command.
+#[test]
+fn unbounded_fanout_drain_starts_live_successor_without_continuation() {
+    let mut engine = deployed();
+    engine.unbound_fanout();
+    engine.set_fanout_teardown_continuations(true);
+    engine
+        .apply_command_at(publish("k", 0, 600_000), 1_000)
+        .unwrap();
+    engine
+        .apply_command_at(publish("k", 1, 3_000), 2_000)
+        .unwrap();
+    engine
+        .apply_command_at(publish("k", -1, 600_000), 2_000)
+        .unwrap();
+    let release = complete_one(&mut engine, 6_000);
+    let next = started(&release);
+    assert_eq!(next.len(), 1, "{release:?}");
+    assert_eq!(n_of(&engine, next[0]), Some(Value::Int(-1)));
+    assert!(engine.state().pending_fanouts.is_empty());
+}
+
+/// r4982436183: every lock released in one command shares one record cap,
+/// so releasing two queues with dead backlogs drops at most `cap` in total.
+#[test]
+fn releases_in_one_command_share_the_drop_cap() {
+    let mut engine = deployed();
+    engine.set_fanout_cap(3);
+    engine.set_fanout_byte_budget(crate::engine::fanout::LEGACY_FANOUT_BYTE_BUDGET);
+    engine.set_fanout_teardown_continuations(true);
+    for key in ["k", "j"] {
+        engine
+            .apply_command_at(publish(key, 0, 600_000), 1_000)
+            .unwrap();
+        for n in 1..=5 {
+            engine
+                .apply_command_at(publish(key, n, 3_000), 2_000)
+                .unwrap();
+        }
+    }
+    // Release both locks within one command's drain.
+    engine.now = 6_000;
+    for key in ["k", "j"] {
+        engine
+            .state
+            .message_start_locks
+            .get_mut("p")
+            .unwrap()
+            .remove(key);
+        engine.pending_lock_releases.push(("p".into(), key.into()));
+    }
+    engine.deferred_drain_memo = (0, 0);
+    engine.deferred_drain_drops = 0;
+    let mut log = Vec::new();
+    let mut queue = VecDeque::new();
+    engine.start_next_deferred_message_starts(&mut log, &mut queue);
+    let removed = log
+        .iter()
+        .filter(|e| matches!(e, Event::MessageStartDeferredRemoved { .. }))
+        .count();
+    assert!(removed <= 3, "one command dropped {removed} entries");
+}
+
+/// r4985072274: a drain scheduled by a tagged command inherits its
+/// `operationReference`, so every later chunk stays auditable to it.
+#[cfg(feature = "serde")]
+#[test]
+fn deferred_drain_inherits_operation_reference() {
+    let (mut engine, _) = expired_backlog(10_000);
+    let jobs = engine.activate_jobs("w", "worker", 1, 60_000, 6_000);
+    engine
+        .apply_command_records_at(
+            Command::complete_job_with(jobs[0].key, BTreeMap::new()),
+            6_000,
+            Some(42),
+        )
+        .unwrap();
+    let keys = engine.pending_fanout_keys();
+    assert_eq!(keys.len(), 1);
+    assert_eq!(engine.fanout_operation_reference(keys[0]), Some(42));
+    // The next chunk re-records the continuation under the same reference.
+    engine
+        .apply_command_at(Command::ContinueFanout { key: keys[0] }, 6_000)
+        .unwrap();
+    for key in engine.pending_fanout_keys() {
+        assert_eq!(engine.fanout_operation_reference(key), Some(42));
+    }
+}
+
+/// r4985072302: under a byte budget the releasing command starts a live
+/// queue head only if its removal, lock and start fit what is left;
+/// otherwise a fresh chunk starts it.
+#[cfg(feature = "serde")]
+#[test]
+fn live_head_start_that_does_not_fit_goes_to_a_fresh_chunk() {
+    let mut engine = deployed();
+    engine.set_fanout_teardown_continuations(true);
+    engine
+        .apply_command_at(publish("k", 0, 600_000), 1_000)
+        .unwrap();
+    let big = Command::CorrelateMessage {
+        message_name: "go".into(),
+        correlation_key: "k".into(),
+        variables: vars(&[
+            ("n", Value::Int(-1)),
+            ("pad", Value::Str("x".repeat(4_096))),
+        ]),
+        business_id: None,
+        message_key: None,
+        time_to_live: Some(600_000),
+        message_id: None,
+        deadline: None,
+    };
+    engine.apply_command_at(big, 2_000).unwrap();
+    // A budget the releasing command alone nearly exhausts.
+    engine.set_fanout_byte_budget(2 * 1024);
+    let release = complete_one(&mut engine, 6_000);
+    assert!(started(&release).is_empty(), "{release:?}");
+    let outs = drive_continuations(&mut engine, 6_000);
+    let next: Vec<Key> = outs.iter().flat_map(|o| started(o)).collect();
+    assert_eq!(next.len(), 1);
+    assert_eq!(n_of(&engine, next[0]), Some(Value::Int(-1)));
+}
