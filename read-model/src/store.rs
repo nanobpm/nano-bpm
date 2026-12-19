@@ -221,7 +221,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -2864516101754344756;
+const SCHEMA_FINGERPRINT: i64 = 2853679495333759399;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -4585,7 +4585,7 @@ fn decode_archive_record_v1(
     if !tables.values().all(serde_json::Value::is_array) {
         return Err(ArchiveDecodeError::Invalid("tables"));
     }
-    normalize_pre_v43_instance_rows(&mut tables);
+    normalize_pre_v45_instance_rows(&mut tables);
     Ok(ArchivedInstance {
         format: 1,
         instance_key,
@@ -4593,10 +4593,10 @@ fn decode_archive_record_v1(
     })
 }
 
-/// Records archived before v43 (#3708) have `process_instances` rows without
+/// Records archived before v45 (#3708) have `process_instances` rows without
 /// `end_date_ms`. That column alone is backfilled as `null`; every other
 /// required column stays strictly validated by `decode_rows`.
-fn normalize_pre_v43_instance_rows(tables: &mut serde_json::Map<String, serde_json::Value>) {
+fn normalize_pre_v45_instance_rows(tables: &mut serde_json::Map<String, serde_json::Value>) {
     let Some(serde_json::Value::Array(rows)) = tables.get_mut("process_instances") else {
         return;
     };
@@ -20660,7 +20660,7 @@ mod definition_xml_tests {
         }
     }
 
-    /// #3708: migrating a pre-v43 store backfills terminal instances' end from
+    /// #3708: migrating a pre-v45 store backfills terminal instances' end from
     /// their latest element-instance end, else their start.
     #[test]
     fn migration_backfills_process_instance_end_date() {
@@ -22158,11 +22158,11 @@ mod definition_xml_tests {
         assert!(rec.incident_rows().unwrap().is_empty());
     }
 
-    /// #3708 (review): a complete record archived before v43 has no
+    /// #3708 (review): a complete record archived before v45 has no
     /// `end_date_ms`; it still decodes (end date `None`), while a record
     /// missing any other required column still does not.
     #[test]
-    fn a_pre_v43_archived_instance_row_without_end_date_decodes() {
+    fn a_pre_v45_archived_instance_row_without_end_date_decodes() {
         let store = ReadStore::open(None).unwrap();
         let key = (1u64 << 63) | 9;
         seed_terminal_with_children(&store, key);
@@ -22186,7 +22186,7 @@ mod definition_xml_tests {
         let row = v["tables"]["process_instances"][0].as_object_mut().unwrap();
         assert!(row.remove("end_date_ms").is_some());
         let rec = super::decode_archive_record(&v.to_string()).unwrap();
-        let cold = rec.process_instance_row().expect("pre-v43 row decodes");
+        let cold = rec.process_instance_row().expect("pre-v45 row decodes");
         assert_eq!(cold.end_date_ms, None);
         let row = v["tables"]["process_instances"][0].as_object_mut().unwrap();
         assert!(row.remove("start_date_ms").is_some());
