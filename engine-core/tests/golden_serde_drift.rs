@@ -1624,6 +1624,12 @@ fn build_event_witnesses() -> Vec<Event> {
             partition: 0,
             key: 40,
         },
+        // #3558: the forced-teardown replay fence, written only by a chunked
+        // forced teardown the executed corpus never exceeds the cap for.
+        Event::FanoutTeardownForced {
+            partition: 0,
+            key: 41,
+        },
         // The #1402 carried-selection frame: a split gateway journals the
         // outgoing-flow indices it picked while ACTIVATING so completion takes
         // exactly those flows. The executed corpus completes its gateways in

@@ -683,7 +683,8 @@ impl Engine {
             }
             let cost = self.emission_bytes(&Event::ProcessInstanceTerminating {
                 instance_key: *root,
-            }) + self.emission_bytes(&self.cancel_continuation_record(*root, true));
+            }) + self.emission_bytes(&self.forced_teardown_fence(*root))
+                + self.emission_bytes(&self.cancel_continuation_record(*root, true));
             if !fanout_budget::admit_registration(
                 spent,
                 cost,
@@ -1099,8 +1100,27 @@ impl Engine {
         instance_key: Key,
         forced: bool,
     ) {
+        if forced && !self.state.fanout_teardown_fenced {
+            // #3558: the replay fence a pre-#3049 reader rejects, written
+            // once per partition (keyed on the journaled fence, not the
+            // capability latch a drain or legacy restore sets unfenced): replay is all-or-nothing from the first
+            // record (a pruned prefix fails closed, and a v11 snapshot is
+            // refused), so the first fence already rejects every later
+            // forced record. The registration cost reserves it regardless.
+            let fence = self.forced_teardown_fence(instance_key);
+            self.emit(log, fence);
+        }
         let record = self.cancel_continuation_record(instance_key, forced);
         self.emit(log, record);
+    }
+
+    /// The replay fence (#3558) written before a forced cancel continuation
+    /// of `instance_key`; see [`Event::FanoutTeardownForced`].
+    fn forced_teardown_fence(&self, instance_key: Key) -> Event {
+        Event::FanoutTeardownForced {
+            partition: self.partition_id,
+            key: instance_key,
+        }
     }
 
     /// The `FanoutContinuationRecorded` of a chunked cancel of `instance_key`.
@@ -1751,4 +1771,44 @@ pub(crate) fn journal_bytes(events: &[Event]) -> u64 {
     };
     let _ = events;
     total
+}
+
+#[cfg(test)]
+mod teardown_fence_tests {
+    use super::Engine;
+    use crate::Event;
+
+    fn fences(log: &[Event]) -> usize {
+        log.iter()
+            .filter(|e| matches!(e, Event::FanoutTeardownForced { .. }))
+            .count()
+    }
+
+    /// r4989223671 (#3558): the capability latch can be set WITHOUT a
+    /// journaled fence — by a `DeferredStartDrain` record, or backfilled on a
+    /// legacy v10 snapshot restore. A later forced record must still be
+    /// fenced, or a pre-#3049 build replaying complete history drops `forced`.
+    #[test]
+    fn forced_record_is_fenced_when_latch_was_set_unfenced() {
+        let mut engine = Engine::new();
+        engine.state.fanout_teardown_latched = true;
+        let mut log = Vec::new();
+        engine.record_forced_cancel_continuation(&mut log, 7);
+        assert_eq!(fences(&log), 1, "latched-but-unfenced state still fences");
+        assert!(matches!(
+            log.first(),
+            Some(Event::FanoutTeardownForced { .. })
+        ));
+        engine.record_forced_cancel_continuation(&mut log, 8);
+        assert_eq!(fences(&log), 1, "the fence is written once");
+    }
+
+    /// The unforced path never writes the fence.
+    #[test]
+    fn unforced_record_is_never_fenced() {
+        let mut engine = Engine::new();
+        let mut log = Vec::new();
+        engine.record_cancel_continuation(&mut log, 7);
+        assert_eq!(fences(&log), 0);
+    }
 }
