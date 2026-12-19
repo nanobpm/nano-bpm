@@ -469,6 +469,35 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         .unwrap_or_else(|e| e.into_inner())
         .remove(&1);
 
+    // #3590 review: a local promotion whose reservation a newer lineage
+    // superseded before it took the installation lock leaves the installed
+    // member alone and reports failure, never an obsolete lineage.
+    let installed = observer.raft_registry().get(1).expect("observer hosts p1");
+    observer
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(1, (seen, 1));
+    assert!(
+        observer
+            .promote_partition_local(1, crate::fence::RECOVERY_EPOCH_STRIDE, true)
+            .await
+            .is_none(),
+        "a superseded reservation is refused under the installation lock"
+    );
+    assert!(
+        Arc::ptr_eq(
+            &installed,
+            &observer.raft_registry().get(1).expect("observer hosts p1")
+        ),
+        "the newer lineage's member is preserved"
+    );
+    observer
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&1);
+
     // All-or-nothing: a failure on the last partition rolls back the ones
     // already promoted, so none is left promoted and writable.
     *observer
@@ -482,6 +511,17 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
             partition: 2,
             rolled_back: vec![0, 1, 2],
         })
+    );
+    // #3590 review: the partitions promoted before the failure were held
+    // (no proposal, no background serving) while staged.
+    assert_eq!(
+        *observer
+            .rebuild_depth_probe
+            .staged_held_at_failure
+            .lock()
+            .expect("probe lock"),
+        vec![true, true],
+        "a staged lineage accepts no write before every partition is published"
     );
     for p in 0..3u64 {
         assert!(

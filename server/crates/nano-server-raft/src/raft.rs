@@ -6295,9 +6295,30 @@ pub struct RaftPartition {
     /// wait for a fresh capture, not just a snapshot index an older (possibly
     /// stale) snapshot already covers.
     published_builds: Arc<AtomicU64>,
+    /// Whether this member refuses every proposal (#3590): a lineage a
+    /// manual observer promotion staged but has not published yet must not
+    /// acknowledge a write that a later partition's failure would roll back.
+    proposals_held: Arc<AtomicBool>,
 }
 
 impl RaftPartition {
+    /// Holds every proposal on this member (#3590): each is refused with the
+    /// retryable [`ProposeError::Leader`] until
+    /// [`release_proposals`](Self::release_proposals).
+    pub fn hold_proposals(&self) {
+        self.proposals_held.store(true, Ordering::SeqCst);
+    }
+
+    /// Lifts [`hold_proposals`](Self::hold_proposals).
+    pub fn release_proposals(&self) {
+        self.proposals_held.store(false, Ordering::SeqCst);
+    }
+
+    /// Whether proposals are currently held.
+    pub fn proposals_held(&self) -> bool {
+        self.proposals_held.load(Ordering::SeqCst)
+    }
+
     /// Boots a single-voter (RF=1) Raft group for `partition_id` on `node_id`,
     /// backed by `engine`, and initializes it so it elects itself leader. The
     /// returned partition is ready to accept [`propose`](Self::propose).
@@ -6380,6 +6401,7 @@ impl RaftPartition {
             recovering: recovering_flag,
             outbound_open,
             published_builds,
+            proposals_held: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -6473,6 +6495,7 @@ impl RaftPartition {
             recovering: recovering_flag,
             outbound_open,
             published_builds,
+            proposals_held: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -6713,6 +6736,7 @@ impl RaftPartition {
             recovering: recovering_flag,
             outbound_open,
             published_builds,
+            proposals_held: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -7138,6 +7162,9 @@ impl RaftPartition {
         operation_reference: Option<i64>,
         caller: Option<nanobpmn_engine_core::CallerClaims>,
     ) -> Result<ReplicatedItem, ProposeError> {
+        if self.proposals_held() {
+            return Err(ProposeError::Leader);
+        }
         self.batcher
             .submit(command, now, operation_reference, caller)
             .await
@@ -9057,6 +9084,28 @@ mod tests {
             .await
             .expect("propose");
         assert!(other.deployment.is_none());
+    }
+
+    /// #3590: a held member refuses every proposal with the retryable
+    /// `ProposeError::Leader` (nothing reaches the log), and accepts again
+    /// once released.
+    #[tokio::test]
+    async fn held_proposals_are_refused_until_released() {
+        let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let part = RaftPartition::bootstrap_single(0, 0, "http://self".into(), engine.clone())
+            .await
+            .expect("bootstrap single-voter raft");
+        part.hold_proposals();
+        let before = part.raft.metrics().borrow().last_log_index;
+        assert!(matches!(
+            part.propose_result(wait_process_command(), 1).await,
+            Err(ProposeError::Leader)
+        ));
+        assert_eq!(part.raft.metrics().borrow().last_log_index, before);
+        part.release_proposals();
+        part.propose(wait_process_command(), 2)
+            .await
+            .expect("released member accepts proposals");
     }
 
     /// #1570: proposing `CancelInstance` through `RaftPartition::propose`

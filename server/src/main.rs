@@ -7135,6 +7135,10 @@ pub(crate) struct RebuildDepthProbe {
     /// Fault injection for the observer promotion rollback (#3590): the
     /// partition whose local promotion is made to fail.
     pub(crate) fail_observer_promotion_at: Arc<std::sync::Mutex<Option<u64>>>,
+    /// Whether each partition an observer promotion had already promoted
+    /// locally refused proposals (and was not served) when the injected
+    /// failure hit (#3590): a staged lineage must never acknowledge a write.
+    pub(crate) staged_held_at_failure: Arc<std::sync::Mutex<Vec<bool>>>,
     /// Receiver rebuilds that installed a new member (#3590): a duplicate
     /// promotion announcement must never rebuild an adopted receiver twice.
     pub(crate) receiver_rebuilds: Arc<std::sync::atomic::AtomicUsize>,
@@ -27529,7 +27533,15 @@ impl ServerImpl {
         if node == self.engine.topology().node_id {
             return true;
         }
-        let probe = self.peers.link(node).await.map(|link| link.is_connected());
+        // A fresh dial, never the breaker's cooldown short-circuit: a voter
+        // that refused an earlier attempt opened the breaker, and reading that
+        // cooldown as "unreachable" would let an immediate retry promote
+        // beside the live, refusing voter.
+        let probe = self
+            .peers
+            .link_fresh_probe(node)
+            .await
+            .map(|link| link.is_connected());
         promotion_witness_answered(&probe)
     }
 
@@ -27625,6 +27637,18 @@ impl ServerImpl {
         }
     }
 
+    /// Whether the promotion register for `p` still holds this node's
+    /// reservation at `epoch` (#3590), i.e. no newer lineage was adopted.
+    fn holds_recovery_reservation(&self, p: u64, epoch: u64) -> bool {
+        let me = self.engine.topology().node_id as u64;
+        self.promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied()
+            == Some((epoch, me))
+    }
+
     /// Whether `p` is a lineage a manual observer promotion staged locally
     /// but has not published yet (#3590).
     fn observer_lineage_staged(&self, p: u64) -> bool {
@@ -27696,6 +27720,17 @@ impl ServerImpl {
             );
             return None;
         }
+        // The observer promotion reserved `epoch` before taking this lock: a
+        // newer announcement may have installed its receiver meanwhile.
+        // Re-validate under the installation lock and never replace a newer
+        // lineage with an obsolete one.
+        if require_seeded && !self.holds_recovery_reservation(p, epoch) {
+            tracing::error!(
+                "observer promotion: partition {p} epoch {epoch} was superseded before \
+                 installation; refusing to lead it (#3590)"
+            );
+            return None;
+        }
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
         let topology = self.engine.topology().clone();
@@ -27740,6 +27775,13 @@ impl ServerImpl {
                     return None;
                 }
             };
+        // An observer promotion's lineage accepts no proposal (client write
+        // or background serving) until every partition is promoted and
+        // published: a later partition's failure rolls this one back, which
+        // must never undo an acknowledged write (#3590).
+        if require_seeded {
+            part.hold_proposals();
+        }
         let mut members = std::collections::BTreeMap::new();
         members.insert(
             me,
@@ -27954,6 +27996,22 @@ impl ServerImpl {
                 .is_some_and(|f| f == p);
             #[cfg(not(test))]
             let injected = false;
+            #[cfg(test)]
+            if injected {
+                let held = promoted_parts
+                    .iter()
+                    .map(
+                        |(q, _, part): &(u64, u64, Arc<crate::raft::RaftPartition>)| {
+                            part.proposals_held() && !self.led_partitions().contains(q)
+                        },
+                    )
+                    .collect();
+                *self
+                    .rebuild_depth_probe
+                    .staged_held_at_failure
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner()) = held;
+            }
             let part = if injected || prev.is_none() {
                 None
             } else {
@@ -27980,7 +28038,13 @@ impl ServerImpl {
                     // it unseeded (`rebuild_engine_for_receiver`), so the
                     // preflight refuses it until a leader reseeds it.
                     let mut rolled_back = Vec::new();
-                    for q in 0..=p {
+                    for (q, &epoch_q) in (0..=p).zip(epochs.iter()) {
+                        // A newer lineage adopted meanwhile is preserved:
+                        // only a partition still holding this promotion's
+                        // reservation is rolled back.
+                        if !self.holds_recovery_reservation(q, epoch_q) {
+                            continue;
+                        }
                         if self.rebuild_as_receiver(q, crate::fence::NO_LEADER).await {
                             rolled_back.push(q);
                         }
@@ -27998,6 +28062,9 @@ impl ServerImpl {
         // Phase 2: every partition is promoted. Publish them (unstage), then
         // announce each and re-add the members as learners, then fence
         // returning voters.
+        for (_, _, part) in &promoted_parts {
+            part.release_proposals();
+        }
         drop(staged);
         let mut fenced = Vec::with_capacity(promoted_parts.len());
         for (p, epoch, part) in &promoted_parts {
@@ -30305,7 +30372,9 @@ impl ServerImpl {
         (0..self.engine.topology().num_partitions)
             .filter(|&p| {
                 self.raft.get(p).is_some_and(|part| {
-                    part.raft.metrics().borrow().current_leader == Some(node_id)
+                    // A staged observer lineage (#3590) is not served yet.
+                    !part.proposals_held()
+                        && part.raft.metrics().borrow().current_leader == Some(node_id)
                 })
             })
             .collect()

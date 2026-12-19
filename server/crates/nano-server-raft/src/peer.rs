@@ -2255,9 +2255,18 @@ impl PeerSet {
     /// share the single in-flight dial (serialized by the map lock).
     pub async fn link(&self, node_id: u32) -> Result<PeerLink, PeerError> {
         let link_start = std::time::Instant::now();
-        let result = self.link_inner(node_id).await;
+        let result = self.link_inner(node_id, true).await;
         crate::metrics::record_peer_link(link_start.elapsed());
         result
+    }
+
+    /// Like [`link`](Self::link), but never short-circuits on the circuit
+    /// breaker: with no cached live link it always dials (#3590). For a
+    /// liveness probe that must not read a cooldown as "peer down" — a manual
+    /// observer promotion must contact every voter, because an open breaker
+    /// (opened by an earlier refusal) says nothing about the voter now.
+    pub async fn link_fresh_probe(&self, node_id: u32) -> Result<PeerLink, PeerError> {
+        self.link_inner(node_id, false).await
     }
 
     /// Returns a link whose RAFT lane is live, for replication RPCs. Prefers the
@@ -2294,7 +2303,7 @@ impl PeerSet {
         self.link(node_id).await
     }
 
-    async fn link_inner(&self, node_id: u32) -> Result<PeerLink, PeerError> {
+    async fn link_inner(&self, node_id: u32, honour_breaker: bool) -> Result<PeerLink, PeerError> {
         if self.unreachable.lock().await.contains(&node_id) {
             return Err(PeerError::Connect(format!(
                 "node {node_id} marked unreachable (fault injection)"
@@ -2326,7 +2335,7 @@ impl PeerSet {
         // queues on the lock; the first to acquire it dials and — on failure —
         // marks the peer down, so every subsequent caller in the burst re-checks
         // here, finds the breaker open, and fast-fails instead of redialing.
-        if !self.breaker_admit_dial(node_id).await {
+        if honour_breaker && !self.breaker_admit_dial(node_id).await {
             return Err(PeerError::Connect(format!(
                 "node {node_id} circuit-open (unreachable, cooling down)"
             )));
@@ -3447,6 +3456,30 @@ mod tests {
             second_msg.contains("circuit-open"),
             "second call within cooldown must short-circuit, got: {second_msg}"
         );
+    }
+
+    /// #3590: a promotion liveness probe never reads the breaker's cooldown as
+    /// a verdict. With the circuit open, `link` short-circuits but
+    /// `link_fresh_probe` dials again on every consecutive call.
+    #[tokio::test]
+    async fn fresh_probe_dials_through_an_open_breaker() {
+        let peers = peers_with_dead_peer();
+        assert!(peers.link(1).await.is_err(), "arm the breaker");
+        for _ in 0..3 {
+            let msg = match peers.link_fresh_probe(1).await {
+                Ok(_) => panic!("dead peer: probe must fail"),
+                Err(e) => e.to_string(),
+            };
+            assert!(
+                !msg.contains("circuit-open"),
+                "a fresh probe must really dial, got: {msg}"
+            );
+        }
+        let gated = match peers.link(1).await {
+            Ok(_) => panic!("dead peer: link must fail"),
+            Err(e) => e.to_string(),
+        };
+        assert!(gated.contains("circuit-open"), "breaker still gates link");
     }
 
     /// After the cooldown elapses, exactly one probe dial is admitted again (so a
