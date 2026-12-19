@@ -21,6 +21,11 @@ paths:
         if every replica reports that phase; otherwise it is `MIXED`, which means a pause or
         resume is still in flight or was only partially applied. Backup tooling should treat
         only `PAUSED` and `SOFT_PAUSED` as confirmation that exporting is paused.
+
+        Current limitation: the status is currently leader-confirmed (quorum-committed): each
+        partition's leader phase is read after a read barrier, and follower replicas are not
+        yet consulted, so `MIXED` from a lagging follower is not reported. Every-replica
+        aggregation is tracked in https://github.com/nanobpm/nano-bpm/issues/3740.
       responses:
         "200":
           description: The current exporting status of the physical tenant.
