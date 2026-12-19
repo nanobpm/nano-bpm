@@ -1504,6 +1504,10 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // `ScopeChildren::counts` (#3075), per-command scratch; not serialized,
     // listed so the map-field coverage guard stays a superset.
     include_str!("../../src/engine/drain_watch.rs"),
+    // `SharedSet::map` / `SharedQueue::items` (#3220, #3376): internal
+    // backing maps of the shared collections, which serialize as sequences;
+    // listed so the map-field coverage guard stays a superset.
+    include_str!("../../src/shared_map.rs"),
 ];
 
 /// The map field names (`name: BTreeMap<K, _>`, also `HashMap`/`IndexMap`,
@@ -1528,10 +1532,12 @@ pub fn map_fields_in(source: &str) -> BTreeSet<String> {
         let ty = ty.trim_start();
         let ty = ty.strip_prefix("Option<").unwrap_or(ty);
         let ty = ty.strip_prefix("std::collections::").unwrap_or(ty);
+        let ty = ty.strip_prefix("crate::shared_map::").unwrap_or(ty);
         // ANY key type, not just a literal `String`: a key-type alias
         // (`BTreeMap<ElementId, Element>`, `ElementId = String`) or a
         // numeric key still serializes as a JSON object whose keys are DATA.
-        if ["BTreeMap<", "HashMap<", "IndexMap<"]
+        // `SharedMap` (#3220, #3376) serializes exactly as a `BTreeMap`.
+        if ["BTreeMap<", "SharedMap<", "HashMap<", "IndexMap<"]
             .iter()
             .any(|p| ty.starts_with(p))
         {

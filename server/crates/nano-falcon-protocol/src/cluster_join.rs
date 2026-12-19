@@ -277,6 +277,14 @@ pub const FEATURE_DECISION_INSTANCE_DELETION_FORWARD: &str =
 /// answers a retryable 503.
 pub const FEATURE_INSTANCE_LESS_CREATE_FORWARD: &str = "instance-less-create-forward-v1";
 
+/// Forwarded evaluation dedupe (#3692): this binary honours the
+/// `forwardId` / `recoverOnly` fields of `ForwardInstanceLessCreate`, so a
+/// gateway whose forwarded evaluation timed out or lost its link after the
+/// send recovers the committed outcome from this leader instead of
+/// reporting an unknown outcome. A gateway only sends a recovery to a leader
+/// advertising this; an older leader would apply it again.
+pub const FEATURE_INSTANCE_LESS_CREATE_DEDUPE: &str = "instance-less-create-dedupe-v1";
+
 /// Fenced by-key decision-evaluation resolution (#3140 review): on a
 /// by-key `DeleteDecisionInstance` miss this binary proves its owned
 /// partitions are applied through a leader-confirmed Raft position and its
@@ -583,6 +591,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,
+    FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
