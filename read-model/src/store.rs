@@ -13042,7 +13042,8 @@ fn set_user_task_terminal(
 
 /// The instance key when `event` is a terminal event whose row is still in a
 /// state `project_event` finishes: Active for a completion, Active or
-/// Terminating for a termination (#3708). `None` for a re-delivered terminal.
+/// Terminating for a termination (#3708), or any sweep-retired row (#3707).
+/// `None` for a re-delivered terminal.
 fn terminal_transition_key(
     tx: &rusqlite::Transaction,
     event: &Event,
@@ -13060,15 +13061,19 @@ fn terminal_transition_key(
         ),
         _ => return Ok(None),
     };
-    let state: Option<i64> = tx
+    // A sweep-retired row (pending or settled marker) is terminal only by
+    // inference; the engine's terminal event is its first authoritative one,
+    // so it is a genuine transition for archive capture and engine
+    // retirement (#3707 review). The gauge delta is unaffected.
+    let row: Option<(i64, i64)> = tx
         .query_row(
-            "SELECT state FROM process_instances WHERE key = ?1",
+            "SELECT state, sweep_retired FROM process_instances WHERE key = ?1",
             params![instance_key as i64],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(state
-        .filter(|s| states.iter().any(|t| instance_state_code(*t) == *s))
+    Ok(row
+        .filter(|(s, swept)| *swept != 0 || states.iter().any(|t| instance_state_code(*t) == *s))
         .map(|_| instance_key))
 }
 
@@ -21644,6 +21649,45 @@ mod definition_xml_tests {
                 end > 1,
                 "terminal event must restamp the end date, got {end}"
             );
+        }
+    }
+
+    /// #3707 review: a terminal event that settles a sweep-retired row is the
+    /// row's first authoritative terminal, so it must report the key (archive
+    /// capture, engine retirement) exactly once, without moving the gauge the
+    /// sweep already moved. Covers both pending and settled sweep markers.
+    #[test]
+    fn terminal_event_after_sweep_reports_key_once() {
+        for settled in [false, true] {
+            for terminal in [
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+                Event::ProcessInstanceTerminated { instance_key: 10 },
+            ] {
+                let store = ReadStore::open(None).unwrap();
+                store.export(&[&created_event(10)]).unwrap();
+                let live = std::collections::BTreeSet::new();
+                assert_eq!(
+                    store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+                    1
+                );
+                if settled {
+                    store
+                        .conn
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE process_instances SET sweep_retired = ?1 WHERE key = 10",
+                            rusqlite::params![crate::store::SWEEP_SETTLED],
+                        )
+                        .unwrap();
+                }
+                let first = store.export(&[&terminal]).unwrap();
+                assert_eq!(first.terminal_keys, vec![10]);
+                assert_eq!(first.inflight_delta, 0);
+                let again = store.export(&[&terminal]).unwrap();
+                assert!(again.terminal_keys.is_empty());
+                assert_eq!(again.inflight_delta, 0);
+            }
         }
     }
 
