@@ -65,8 +65,9 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             key, continuation, ..
         } => {
             // #3558: one-way fence for a forced teardown continuation,
-            // whose `forced` flag a pre-#3049 reader would drop.
-            state.fanout_teardown_latched |= continuation.is_forced_teardown();
+            // whose `forced` flag a pre-#3049 reader would drop, and for a
+            // deferred-start drain an older reader cannot decode (#3645).
+            state.fanout_teardown_latched |= continuation.requires_teardown_capability();
             if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
                 process_id,
                 correlation_key,

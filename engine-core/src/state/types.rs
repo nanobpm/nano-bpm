@@ -2620,6 +2620,16 @@ impl FanoutContinuation {
             FanoutContinuation::CancelInstance { forced: true, .. }
         )
     }
+
+    /// Whether this continuation depends on
+    /// `fanout-teardown-continuations-v1` (#3558): a forced teardown (see
+    /// [`Self::is_forced_teardown`]) or a [`Self::DeferredStartDrain`]
+    /// (#3645, r4988784874), a variant an older reader cannot decode. Either
+    /// latches `State::fanout_teardown_latched`, so the requirement survives
+    /// compaction and restart.
+    pub fn requires_teardown_capability(&self) -> bool {
+        self.is_forced_teardown() || matches!(self, FanoutContinuation::DeferredStartDrain { .. })
+    }
 }
 
 /// An open **signal** subscription holding a token on a signal catch element (or

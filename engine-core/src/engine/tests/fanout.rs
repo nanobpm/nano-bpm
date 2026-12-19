@@ -2674,3 +2674,42 @@ fn at_once_cancel_tasks_stream_running_chains_lazily() {
         running.len()
     );
 }
+
+/// r4988784874: a pending [`crate::state::FanoutContinuation::DeferredStartDrain`]
+/// also depends on `fanout-teardown-continuations-v1`, so recording it latches
+/// the same one-way fence; after the drain clears, a compact/restart (snapshot
+/// round trip) still reports the requirement and the current format.
+#[test]
+fn deferred_start_drain_latches_the_teardown_fence() {
+    use crate::state::{apply, FanoutContinuation, State};
+    let mut state = State::default();
+    apply(
+        &mut state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 78,
+            continuation: FanoutContinuation::DeferredStartDrain {
+                process_id: "p".into(),
+                correlation_key: "k".into(),
+                operation_reference: None,
+            },
+        },
+    );
+    assert!(state.fanout_teardown_latched);
+    assert_eq!(
+        state.snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    apply(
+        &mut state,
+        &Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 78,
+        },
+    );
+    assert!(state.fanout_teardown_latched, "the fence is one-way");
+    assert_eq!(
+        state.snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+}
