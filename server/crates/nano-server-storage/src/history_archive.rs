@@ -1341,7 +1341,10 @@ pub struct ExporterArchive {
 /// Receives the partition's manifest entry count from each successful epoch
 /// reservation (#3621): the deletion-coverage boundary nano-exporter
 /// measured under the partition lock that fenced every earlier writer.
-pub type BoundarySink = Box<dyn FnMut(u64) + Send>;
+/// Returns whether the boundary is settled (durably recorded, or no longer
+/// needed); `false` (e.g. a transient database error) keeps the writer
+/// retrying on [`BOUNDARY_RETRY_INTERVAL`].
+pub type BoundarySink = Box<dyn FnMut(u64) -> bool + Send>;
 
 /// How often a writer whose exporter reported no manifest entry count
 /// re-reserves to obtain one (#3621), so an exporter upgraded under a
@@ -1613,10 +1616,10 @@ impl ExporterArchive {
             // pending, fail closed).
             match entries {
                 Some(Some(n)) => {
-                    if let Some(sink) = self.boundary_sink.as_mut() {
-                        sink(n);
+                    let settled = self.boundary_sink.as_mut().is_none_or(|sink| sink(n));
+                    if settled {
+                        self.boundary_retry = None;
                     }
-                    self.boundary_retry = None;
                 }
                 Some(None) => tracing::warn!(
                     partition = self.partition,
@@ -3206,7 +3209,10 @@ mod tests {
         )
         .unwrap()
         .with_owner_check(Box::new(|| true))
-        .with_boundary_sink(Box::new(move |n| sink.lock().unwrap().push(n)));
+        .with_boundary_sink(Box::new(move |n| {
+            sink.lock().unwrap().push(n);
+            true
+        }));
         let line = [r#"{"instanceKey":1}"#.to_string()];
         assert!(a.append(&line, 0).is_err());
         assert!(a.append(&line, 0).is_err());
@@ -3249,7 +3255,10 @@ mod tests {
         )
         .unwrap()
         .with_owner_check(Box::new(|| true))
-        .with_boundary_sink(Box::new(move |n| sink.lock().unwrap().push(n)))
+        .with_boundary_sink(Box::new(move |n| {
+            sink.lock().unwrap().push(n);
+            true
+        }))
         .with_boundary_retry_interval(std::time::Duration::ZERO);
         let line = [r#"{"instanceKey":1}"#.to_string()];
         for _ in 0..4 {
@@ -3259,6 +3268,53 @@ mod tests {
         assert_eq!(a.fence, Fence::Reserved);
         let paths: Vec<String> = rx.try_iter().collect();
         assert_eq!(paths.len(), 7, "{paths:?}");
+    }
+
+    /// #3621: a sink that fails to record the boundary (a transient
+    /// database error) keeps the writer retrying until a later count is
+    /// recorded; once one is, no further re-reservation happens.
+    #[test]
+    fn a_failed_boundary_recording_is_retried() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 3", "7"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 4", "8"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 204 No Content", ""),
+                ],
+                &tx,
+            );
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("retry-record"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| true))
+        .with_boundary_sink(Box::new(move |n| {
+            let mut seen = sink.lock().unwrap();
+            seen.push(n);
+            seen.len() > 1
+        }))
+        .with_boundary_retry_interval(std::time::Duration::ZERO);
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        for _ in 0..3 {
+            a.append(&line, 0).unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![3, 4]);
+        let paths: Vec<String> = rx.try_iter().collect();
+        assert_eq!(paths.len(), 5, "{paths:?}");
     }
 
     /// #3507: an old owner fenced by a 409 that has since lost leadership

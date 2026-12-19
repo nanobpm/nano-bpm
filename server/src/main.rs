@@ -6138,7 +6138,7 @@ fn record_deletion_coverage_boundary(
     dir: &std::path::Path,
     partition: u64,
 ) {
-    record_deletion_coverage_boundary_with(store, partition, || {
+    let _settled = record_deletion_coverage_boundary_with(store, partition, || {
         nano_server_storage::history_cold::manifest_entry_count(dir, partition)
     });
 }
@@ -6149,21 +6149,21 @@ fn record_deletion_coverage_boundary_with(
     store: &std::sync::Weak<ReadStore>,
     partition: u64,
     count: impl FnOnce() -> std::io::Result<u64>,
-) {
+) -> bool {
     let Some(strong) = store.upgrade() else {
-        return;
+        return true;
     };
     let pending = strong.instance_history_deletion_boundary_pending();
     drop(strong);
     match pending {
         Ok(true) => {}
-        Ok(false) => return,
+        Ok(false) => return true,
         Err(e) => {
             tracing::warn!(
                 partition,
                 "history deletion coverage: boundary check failed: {e}"
             );
-            return;
+            return false;
         }
     }
     let recorded = count()
@@ -6177,16 +6177,22 @@ fn record_deletion_coverage_boundary_with(
             None => Ok((n, false)),
         });
     match recorded {
-        Ok((entries, true)) => tracing::info!(
-            partition,
-            entries,
-            "history deletion coverage: append-order boundary recorded"
-        ),
-        Ok((_, false)) => {}
-        Err(e) => tracing::warn!(
-            partition,
-            "history deletion coverage: recording the boundary failed: {e}"
-        ),
+        Ok((entries, true)) => {
+            tracing::info!(
+                partition,
+                entries,
+                "history deletion coverage: append-order boundary recorded"
+            );
+            true
+        }
+        Ok((_, false)) => true,
+        Err(e) => {
+            tracing::warn!(
+                partition,
+                "history deletion coverage: recording the boundary failed: {e}"
+            );
+            false
+        }
     }
 }
 
@@ -6203,7 +6209,7 @@ fn exporter_deletion_coverage_sink(
 ) -> nano_server_storage::history_archive::BoundarySink {
     let store = Arc::downgrade(store);
     Box::new(move |entries| {
-        record_deletion_coverage_boundary_with(&store, partition, || Ok(entries));
+        record_deletion_coverage_boundary_with(&store, partition, || Ok(entries))
     })
 }
 

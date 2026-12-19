@@ -659,6 +659,8 @@ enum CrashPoint {
     AfterWatermark,
     /// Watermark and content are durable, the ack is not sent.
     AfterContent,
+    /// A reservation's proof marker is durable, its fence is not (#3621).
+    AfterProof,
 }
 
 /// One partition's writer (opened lazily), durable generation watermark and
@@ -1032,15 +1034,23 @@ impl ArchiveDir {
             floor.map(|g| g.epoch),
         )
         .ok_or_else(|| std::io::Error::other("archive writer epoch exhausted"))?;
-        // The proof marker names the epoch it applies to, written before
-        // the fence: a crash in between leaves a marker for an epoch never
-        // reserved, which is ignored (older exporters ignore the file).
-        let proof_text = if proving { epoch } else { 0 };
-        persist_text(
-            &self.dir,
-            &proof_path(&self.dir, partition),
-            &proof_text.to_string(),
-        )?;
+        // The proof marker names the epochs it applies to. Before the fence
+        // is durable it keeps the current epoch's proof alongside the new
+        // one, so a crash in between leaves the old fence still proved (a
+        // delayed unproved batch stays fenced) and only an extra entry for
+        // an epoch never reserved, which is ignored. Once the fence is
+        // durable the marker is narrowed to the new epoch alone. Older
+        // exporters ignore the file.
+        let proof_path = proof_path(&self.dir, partition);
+        let mut proved = Vec::with_capacity(2);
+        if slot.proof && slot.fence > 0 {
+            proved.push(slot.fence);
+        }
+        if proving {
+            proved.push(epoch);
+        }
+        persist_text(&self.dir, &proof_path, &proof_text(&proved))?;
+        self.maybe_crash(CrashPoint::AfterProof)?;
         persist_text(
             &self.dir,
             &fence_path(&self.dir, partition),
@@ -1048,6 +1058,10 @@ impl ArchiveDir {
         )?;
         slot.fence = epoch;
         slot.proof = proving;
+        let narrowed: &[u64] = if proving { &[epoch] } else { &[] };
+        if narrowed != proved.as_slice() {
+            persist_text(&self.dir, &proof_path, &proof_text(narrowed))?;
+        }
         // A new writer may run under a different deletion-coverage floor:
         // never let it reuse a copy the previous owner wrote.
         Self::forget_all(slot);
@@ -1068,7 +1082,8 @@ impl ArchiveDir {
             // stale anyway: the node retries at a newer one.
             slot.newest = durable_newest(&self.dir, partition)?;
             slot.fence = durable_fence(&self.dir, partition)?;
-            slot.proof = slot.fence > 0 && durable_proof(&self.dir, partition)? == slot.fence;
+            slot.proof =
+                slot.fence > 0 && durable_proof(&self.dir, partition)?.contains(&slot.fence);
             slot.committed = None;
             Self::forget_all(slot);
             slot.writer = Some(w);
@@ -1160,18 +1175,36 @@ fn proof_path(dir: &std::path::Path, partition: u64) -> std::path::PathBuf {
 
 /// The durable reservation-proof marker; absent is 0, an unreadable value
 /// fails closed.
-fn durable_proof(dir: &std::path::Path, partition: u64) -> std::io::Result<u64> {
+fn durable_proof(dir: &std::path::Path, partition: u64) -> std::io::Result<Vec<u64>> {
     let path = proof_path(dir, partition);
     match std::fs::read_to_string(&path) {
-        Ok(t) => t.trim().parse::<u64>().map_err(|_| {
-            std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                format!("{}: malformed archive reservation proof", path.display()),
-            )
-        }),
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Ok(t) => t
+            .split_whitespace()
+            .map(|e| {
+                e.parse::<u64>().map_err(|_| {
+                    std::io::Error::new(
+                        std::io::ErrorKind::InvalidData,
+                        format!("{}: malformed archive reservation proof", path.display()),
+                    )
+                })
+            })
+            .filter(|e| !matches!(e, Ok(0)))
+            .collect(),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(e) => Err(e),
     }
+}
+
+/// The proof marker's text: the proved epochs, space-separated (`0`: none).
+fn proof_text(epochs: &[u64]) -> String {
+    if epochs.is_empty() {
+        return "0".to_string();
+    }
+    epochs
+        .iter()
+        .map(u64::to_string)
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 /// A batch's [`ARCHIVE_RESERVED_EPOCH_HEADER`] (#3621); `Err` when present
@@ -3021,6 +3054,31 @@ mod tests {
         let (e2, _) = ad.reserve_epoch(3, None).unwrap();
         ad.append(3, &rec(3, "plain"), Some(NODE_MS + 3), g(e2, 1))
             .unwrap();
+    }
+
+    /// #3621: a crash after the new proof marker is durable but before the
+    /// new fence is keeps the current fence proved across a restart, so a
+    /// delayed unproved batch of the current epoch stays fenced.
+    #[test]
+    fn a_crash_between_proof_and_fence_keeps_the_current_epoch_proved() {
+        for proving in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let ad = ArchiveDir::new(dir.path().to_path_buf());
+            let (epoch, _) = ad.reserve_epoch_proving(3, None, true).unwrap();
+            ad.crash_at(Some(CrashPoint::AfterProof));
+            assert!(ad.reserve_epoch_proving(3, None, proving).is_err());
+            drop(ad);
+            let ad = ArchiveDir::new(dir.path().to_path_buf());
+            assert!(
+                matches!(
+                    ad.append(3, &rec(1, "late"), Some(NODE_MS), g(epoch, 9)),
+                    Err(AppendError::Superseded { .. })
+                ),
+                "proving={proving}"
+            );
+            ad.append_proved(3, &rec(1, "ok"), Some(NODE_MS), g(epoch, 9), Some(epoch))
+                .unwrap();
+        }
     }
 
     /// #3507 cross-owner fencing: a request still in flight from an earlier
