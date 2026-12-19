@@ -216,7 +216,11 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
+<<<<<<< HEAD
 const SCHEMA_FINGERPRINT: i64 = 4892381662035757968;
+=======
+const SCHEMA_FINGERPRINT: i64 = -4563841115260932682;
+>>>>>>> 734ecc8d (fix(read-model): spare sweep-retired rows from pruning; reopen sweep-closed incidents on restore)
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -417,7 +421,11 @@ CREATE TABLE incidents (
     job_key                INTEGER,
     created_at_ms          INTEGER NOT NULL,
     process_definition_id  TEXT NOT NULL,
-    process_definition_key TEXT NOT NULL
+    process_definition_key TEXT NOT NULL,
+    -- #3707: 1 while the incident's Resolved state was INFERRED by the orphan
+    -- sweep, not projected from an engine `IncidentResolved`. Such an incident
+    -- is reopened when its instance is restored to Active.
+    sweep_resolved         INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
 -- A ProcessDefinitionSuspensionChanged projected BEFORE its definition's
@@ -3330,6 +3338,49 @@ fn terminal_state_predicate(column: &str) -> String {
     let [completed, terminated] = TERMINAL_INSTANCE_STATE_CODES;
     format!("{column} IN ({completed}, {terminated})")
 }
+/// Like [`terminal_state_predicate`], but excludes rows the orphan sweep
+/// retired (`sweep_retired = 1`, #3707): their terminal state is inferred and
+/// may be undone by a later activation, which needs the row and its elements.
+/// Every eviction selection uses this, so a recoverable retirement is never
+/// pruned before it is authoritatively settled.
+fn evictable_terminal_predicate(column: &str) -> String {
+    format!("{} AND sweep_retired = 0", terminal_state_predicate(column))
+}
+
+/// #3707: reopens the incidents the orphan sweep closed on `instance_key`
+/// and re-derives the instance's `has_incident`, for an instance being
+/// restored to Active. Incidents the engine resolved are never reopened.
+fn reopen_sweep_resolved_incidents(
+    tx: &rusqlite::Transaction,
+    instance_key: i64,
+) -> rusqlite::Result<()> {
+    let reopened = tx.cexecute(
+        "UPDATE incidents SET state = ?2, sweep_resolved = 0 \
+         WHERE instance_key = ?1 AND sweep_resolved = 1",
+        params![instance_key, incident_state_code(IncidentState::Active)],
+    )?;
+    if reopened > 0 {
+        tx.cexecute(
+            "UPDATE process_instances SET has_incident = 1 WHERE key = ?1",
+            params![instance_key],
+        )?;
+    }
+    Ok(())
+}
+
+/// #3707: an authoritative terminal state settles the sweep's inferred
+/// incident closures, so they are never reopened by a replayed activation.
+fn settle_sweep_resolved_incidents(
+    tx: &rusqlite::Transaction,
+    instance_key: i64,
+) -> rusqlite::Result<()> {
+    tx.cexecute(
+        "UPDATE incidents SET sweep_resolved = 0 WHERE instance_key = ?1 AND sweep_resolved = 1",
+        params![instance_key],
+    )?;
+    Ok(())
+}
+
 fn instance_state_from(code: i64) -> ProcessInstanceState {
     match code {
         1 => ProcessInstanceState::Completed,
@@ -4896,7 +4947,7 @@ fn prune_oldest_terminal_gated(
     }
     let select = format!(
         "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
-        terminal_state_predicate("state")
+        evictable_terminal_predicate("state")
     );
     // #2291: the terminal-archive re-capture runs under the SAME write-lock
     // critical section as the eviction that relies on it, so no exporter write
@@ -4955,7 +5006,7 @@ fn prune_oldest_terminal_gated(
         let mut ins = tx.prepare(&format!(
             "INSERT INTO _evict(key) SELECT key FROM process_instances \
              WHERE key = ?1 AND {}",
-            terminal_state_predicate("state")
+            evictable_terminal_predicate("state")
         ))?;
         for (k, digest) in keys.iter().zip(&digests) {
             if archive_line_digest(&archive_line_for_instance(&tx, *k)?) == *digest {
@@ -6704,7 +6755,7 @@ impl ReadStore {
                SELECT key FROM process_instances WHERE {} \
                ORDER BY key DESC LIMIT -1 OFFSET ?1 \
              ) ORDER BY key ASC LIMIT ?2",
-            terminal_state_predicate("state")
+            evictable_terminal_predicate("state")
         );
         // #2291: re-capture the candidates into the terminal archive before the
         // gated delete (outside the transaction: it ATTACHes).
@@ -7092,7 +7143,8 @@ impl ReadStore {
             // Close any still-open incident so the reconciled instance does not
             // surface as having an open incident.
             let _ = tx.cexecute(
-                "UPDATE incidents SET state = ?2 WHERE instance_key = ?1 AND state = ?3",
+                "UPDATE incidents SET state = ?2, sweep_resolved = 1 \
+                 WHERE instance_key = ?1 AND state = ?3",
                 params![*k, resolved, active_inc],
             );
         }
@@ -7132,6 +7184,9 @@ impl ReadStore {
                 params![*k as i64, active, completed],
             ) {
                 restored += 1;
+                if reopen_sweep_resolved_incidents(&tx, *k as i64).is_err() {
+                    return 0;
+                }
             }
         }
         if tx.commit().is_err() {
@@ -10158,6 +10213,7 @@ fn reconcile_retained_instances(
              WHERE key = ?1 AND (state != ?2 OR sweep_retired != 0)",
             params![inst.key as i64, code],
         )?;
+        settle_sweep_resolved_incidents(tx, inst.key as i64)?;
         reconcile_instance_fields(tx, state, prov, inst, known)?;
         // An element the snapshot no longer holds open ended on the leader:
         // a completed instance's elements completed, otherwise they were
@@ -12702,6 +12758,7 @@ fn project_event(
                 "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired = 1",
                 params![*instance_key as i64],
             )?;
+            settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
             // `AND state = 0` (Active): only a genuine Active->terminal transition
             // updates a row (1 change => delta -1); a re-delivered completion
             // finds the row already terminal (0 changes) and must not move the
@@ -12736,6 +12793,7 @@ fn project_event(
                 "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired = 1",
                 params![*instance_key as i64],
             )?;
+            settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
             // `AND state = 0`: count a genuine Active->Terminated transition only
             // (see ProcessInstanceCompleted).
             let transitioned = tx.cexecute(
@@ -12842,6 +12900,7 @@ fn project_event(
             )? == 1
             {
                 delta = 1;
+                reopen_sweep_resolved_incidents(tx, *instance_key as i64)?;
             }
             // A token parked in `ACTIVATING` on an activation-time incident
             // never emits `ElementActivated`, so stamp its scope here. `0` is
@@ -14174,7 +14233,7 @@ fn project_event(
             operation_reference: _,
         } => {
             tx.cexecute(
-                "UPDATE incidents SET state = ?2 WHERE key = ?1",
+                "UPDATE incidents SET state = ?2, sweep_resolved = 0 WHERE key = ?1",
                 params![
                     *incident_key as i64,
                     incident_state_code(IncidentState::Resolved)
@@ -20665,6 +20724,172 @@ mod definition_xml_tests {
         // Idempotent.
         assert_eq!(store.restore_live_completed(&[10]), 0);
         assert_eq!(store.active_instance_count(), 1);
+    }
+
+    /// #3707 review: a sweep-retired row must survive terminal pruning until
+    /// it is authoritatively settled, or the next activation finds no row to
+    /// restore. Covers sweep -> prune -> activation.
+    #[test]
+    fn terminal_pruning_spares_sweep_retired_rows_until_settled() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &created_event(11),
+                &Event::ProcessInstanceCompleted { instance_key: 11 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
+        // Only the authoritative completion (11) is evictable: keeping one spares it.
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        let mut conn = store.conn.lock().unwrap();
+        let evicted = super::prune_oldest_terminal(
+            &mut conn,
+            10,
+            None,
+            &store.write_lock,
+            super::ARCHIVE_HOOK_MAX_BYTES,
+        )
+        .unwrap()
+        .count;
+        drop(conn);
+        assert_eq!(evicted, 1);
+        assert!(store.process_instance(11).is_none());
+        assert!(store.process_instance(10).is_some());
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 10,
+                element_instance_key: 900,
+                element_id: "waitPoll".to_string(),
+                scope: 10,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+        // Once authoritatively settled, it is evictable again.
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 10 }])
+            .unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        assert_eq!(
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                None,
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES
+            )
+            .unwrap()
+            .count,
+            1
+        );
+    }
+
+    /// #3707 review: restoring a swept instance reopens the incidents the
+    /// sweep closed (an outstanding incident on a parallel branch), on both
+    /// the activation path and the boot repair, but never one the engine
+    /// resolved.
+    #[test]
+    fn restoring_a_swept_instance_reopens_sweep_resolved_incidents() {
+        use nanobpmn_engine_core::{IncidentState, ProcessInstanceState};
+        let raised = |inc: u64, pi: u64| Event::IncidentRaised {
+            incident_key: inc,
+            instance_key: pi,
+            element_instance_key: inc + 1000,
+            element_id: "t".to_string(),
+            kind: nanobpmn_engine_core::IncidentKind::JobNoRetries,
+            reason: "boom".to_string(),
+            job_key: None,
+            created_at: 5,
+            redrive: None,
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &raised(1, 10),
+                &raised(2, 10),
+                &Event::IncidentResolved {
+                    incident_key: 2,
+                    instance_key: 10,
+                    job_key: None,
+                    resolved_at: 6,
+                    operation_reference: None,
+                },
+                &created_event(20),
+                &raised(3, 20),
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 2);
+        assert!(!store.process_instance(10).unwrap().has_incident);
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Resolved);
+
+        // Activation path.
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 10,
+                element_instance_key: 900,
+                element_id: "waitPoll".to_string(),
+                scope: 10,
+                race: None,
+            }])
+            .unwrap();
+        let row = store.process_instance(10).unwrap();
+        assert_eq!(row.state, ProcessInstanceState::Active);
+        assert!(row.has_incident);
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Active);
+        assert_eq!(store.incident(2).unwrap().state, IncidentState::Resolved);
+
+        // Boot-repair path.
+        assert_eq!(store.restore_live_completed(&[20]), 1);
+        assert!(store.process_instance(20).unwrap().has_incident);
+        assert_eq!(store.incident(3).unwrap().state, IncidentState::Active);
+    }
+
+    /// #3707 review: an authoritative terminal event settles the sweep's
+    /// incident closures, so a later restore path never reopens them.
+    #[test]
+    fn terminal_event_settles_sweep_resolved_incidents() {
+        use nanobpmn_engine_core::IncidentState;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &Event::IncidentRaised {
+                    incident_key: 1,
+                    instance_key: 10,
+                    element_instance_key: 1001,
+                    element_id: "t".to_string(),
+                    kind: nanobpmn_engine_core::IncidentKind::JobNoRetries,
+                    reason: "boom".to_string(),
+                    job_key: None,
+                    created_at: 5,
+                    redrive: None,
+                },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
+        store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .unwrap();
+        // Even a forced restore cannot reopen a settled closure.
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            super::reopen_sweep_resolved_incidents(&tx, 10).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Resolved);
     }
 
     #[test]
