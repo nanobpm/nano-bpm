@@ -6361,9 +6361,12 @@ impl ReadStore {
                      FROM terminal_archive.process_instances a \
                      WHERE main.process_instances.key = a.key \
                        AND a.end_date_ms IS NOT NULL \
-                       AND main.process_instances.state IN (1, 2) \
-                       AND a.state IN (1, 2)",
-                    [],
+                       AND main.process_instances.state IN (?1, ?2) \
+                       AND a.state IN (?1, ?2)",
+                    rusqlite::params![
+                        instance_state_code(ProcessInstanceState::Completed),
+                        instance_state_code(ProcessInstanceState::Terminated),
+                    ],
                 )?;
             }
             for table in TERMINAL_ARCHIVE_DEP_TABLES {
@@ -20613,24 +20616,36 @@ mod definition_xml_tests {
             .export(&[
                 &created_event(42),
                 &Event::ProcessInstanceCompleted { instance_key: 42 },
+                &created_event(43),
+                &Event::ProcessInstanceTerminated { instance_key: 43 },
             ])
             .unwrap();
-        let recorded = store.process_instance(42).unwrap().end_date_ms;
-        assert!(recorded.is_some());
+        let recorded42 = store.process_instance(42).unwrap().end_date_ms;
+        let recorded43 = store.process_instance(43).unwrap().end_date_ms;
+        assert!(recorded42.is_some());
+        assert!(recorded43.is_some());
         store.reset().unwrap();
-        store.export(&[&created_event(42)]).unwrap();
         store
-            .conn
-            .lock()
-            .unwrap()
-            .execute(
-                "UPDATE process_instances SET state = 1, end_date_ms = 9999999999999 \
-                 WHERE key = 42",
-                [],
-            )
+            .export(&[&created_event(42), &created_event(43)])
             .unwrap();
+        for (key, state) in [
+            (42_i64, super::ProcessInstanceState::Completed),
+            (43_i64, super::ProcessInstanceState::Terminated),
+        ] {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE process_instances SET state = ?1, end_date_ms = 9999999999999 \
+                     WHERE key = ?2",
+                    rusqlite::params![super::instance_state_code(state), key],
+                )
+                .unwrap();
+        }
         store.replay_terminal_archive().unwrap();
-        assert_eq!(store.process_instance(42).unwrap().end_date_ms, recorded);
+        assert_eq!(store.process_instance(42).unwrap().end_date_ms, recorded42);
+        assert_eq!(store.process_instance(43).unwrap().end_date_ms, recorded43);
         drop(store);
         for p in [
             path.clone(),
