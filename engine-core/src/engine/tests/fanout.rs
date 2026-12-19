@@ -1701,7 +1701,8 @@ fn forced_teardown_continuation_latches_the_snapshot_fence() {
     apply(&mut unforced, &record(false));
     assert!(!unforced.fanout_teardown_latched);
     assert!(
-        unforced.snapshot_format_version() < crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
+        unforced.snapshot_format_version()
+            < crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
     );
 
     let mut forced = State::default();
