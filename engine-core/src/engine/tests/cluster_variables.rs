@@ -711,8 +711,11 @@ fn recipient_journal_is_fenced_before_its_first_revisioned_copy() {
     );
     // The fence is in the journal as an externally tagged variant an older
     // reader cannot decode.
-    let json = serde_json::to_string(&first[0]).unwrap();
-    assert!(json.contains("ConfigDistributionActivated"), "{json}");
+    #[cfg(feature = "serde")]
+    {
+        let json = serde_json::to_string(&first[0]).unwrap();
+        assert!(json.contains("ConfigDistributionActivated"), "{json}");
+    }
     assert_eq!(
         replay(&follower).cluster_variables(),
         follower.cluster_variables()
