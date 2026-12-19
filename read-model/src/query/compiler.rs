@@ -1,5 +1,6 @@
 //! The compiler: one API for every resource, filter -> SQL `WHERE`,
-//! `ORDER BY` and keyset pagination (`(sort, key) > (?, ?) LIMIT n + 1`).
+//! `ORDER BY` and keyset pagination (`sort > ? OR (sort = ? AND key after ?)`,
+//! `LIMIT n + 1`; ties break by ascending unsigned key).
 //!
 //! Predicates on undeclared fields are rejected (fail closed). Predicates whose
 //! operator the field does not push down are returned as the *residual*: the
@@ -30,7 +31,7 @@ impl Predicate {
 }
 
 /// The sort key of a search. The key column is always the final tie-breaker,
-/// in the same direction.
+/// ascending in unsigned order whatever the sort direction.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Sort {
     pub field: String,
@@ -170,15 +171,17 @@ pub fn compile(
         let n = p.values.len();
         let clause = match p.op {
             Op::Eq => format!("{c} = ?"),
-            Op::Neq => format!("{c} IS NOT ?"),
+            // Value operators never match an absent value (like the
+            // `nano-search` matchers): `$neq`/`$notIn` exclude NULL.
+            Op::Neq => format!("({c} IS NOT NULL AND {c} <> ?)"),
             Op::Gt => format!("{c} > ?"),
             Op::Gte => format!("{c} >= ?"),
             Op::Lt => format!("{c} < ?"),
             Op::Lte => format!("{c} <= ?"),
             Op::In if n == 0 => "0".to_owned(),
             Op::In => format!("{c} IN ({})", placeholders(n)),
-            Op::NotIn if n == 0 => "1".to_owned(),
-            Op::NotIn => format!("({c} IS NULL OR {c} NOT IN ({}))", placeholders(n)),
+            Op::NotIn if n == 0 => format!("{c} IS NOT NULL"),
+            Op::NotIn => format!("({c} IS NOT NULL AND {c} NOT IN ({}))", placeholders(n)),
             Op::Like => format!("{c} GLOB ?"),
             Op::IsNull => format!("{c} IS NULL"),
             Op::IsNotNull => format!("{c} IS NOT NULL"),
@@ -210,19 +213,25 @@ pub fn compile(
     };
     let descending = spec.sort.as_ref().is_some_and(|s| s.descending);
     // A `searchBefore` walks backwards: flip the scan, the caller reverses.
-    let ascending = descending == (spec.direction == PageDirection::Before);
+    let backwards = spec.direction == PageDirection::Before;
+    let ascending = descending == backwards;
     let cmp = if ascending { ">" } else { "<" };
     let dir = if ascending { "ASC" } else { "DESC" };
+    // Ties on the sort value always break by ascending key (the reference
+    // `sort_items` contract), whatever the sort direction.
+    let key_dir = if backwards { "DESC" } else { "ASC" };
 
     if let Some(cur) = cursor.or(spec.cursor.as_ref()) {
+        let key_after = key_after_clause(key, cur.key, backwards);
         match sort_field {
             Some(f) => {
-                clauses.push(format!("({}, {key}) {cmp} (?, ?)", f.column));
+                let s = f.column;
+                clauses.push(format!("({s} {cmp} ? OR ({s} = ? AND {key_after}))"));
+                params.push(cur.sort_value.clone());
                 params.push(cur.sort_value.clone());
             }
-            None => clauses.push(format!("{key} {cmp} ?")),
+            None => clauses.push(key_after),
         }
-        params.push(Value::Int(cur.key));
     }
 
     let select_sort = match sort_field {
@@ -234,9 +243,12 @@ pub fn compile(
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
     }
+    // Engine keys are `u64` stored as `i64`: unsigned order puts the
+    // non-negative half first, then the (high-partition) negative half.
+    let key_order = format!("({key} < 0) {key_dir}, {key} {key_dir}");
     match sort_field {
-        Some(f) => sql.push_str(&format!(" ORDER BY {} {dir}, {key} {dir}", f.column)),
-        None => sql.push_str(&format!(" ORDER BY {key} {dir}")),
+        Some(f) => sql.push_str(&format!(" ORDER BY {} {dir}, {key_order}", f.column)),
+        None => sql.push_str(&format!(" ORDER BY {key_order}")),
     }
     sql.push_str(" LIMIT ?");
     params.push(Value::Int(i64::try_from(fetch).unwrap_or(i64::MAX)));
@@ -245,6 +257,36 @@ pub fn compile(
         params,
         residual,
     })
+}
+
+/// SQL for "`key` lies strictly beyond `cursor` in unsigned key order",
+/// forwards (`>`) or, when `backwards`, (`<`). The cursor is inlined as an
+/// integer literal (no injection surface: it is an `i64`).
+fn key_after_clause(key: &str, cursor: i64, backwards: bool) -> String {
+    match (backwards, cursor >= 0) {
+        (false, true) => format!("({key} < 0 OR {key} > {cursor})"),
+        (false, false) => format!("({key} < 0 AND {key} > {cursor})"),
+        (true, true) => format!("({key} >= 0 AND {key} < {cursor})"),
+        (true, false) => format!("({key} >= 0 OR {key} < {cursor})"),
+    }
+}
+
+/// Unsigned order of engine keys stored as `i64`.
+pub fn key_cmp(a: i64, b: i64) -> std::cmp::Ordering {
+    (a as u64).cmp(&(b as u64))
+}
+
+/// The canonical display order of two `(sort value, key)` rows under `spec`
+/// (ignoring the page direction): sort value in the sort's direction, ties by
+/// ascending unsigned key. The SQL `ORDER BY`, the shard merge and the
+/// reference harness all follow this one definition.
+pub fn row_order(spec: &QuerySpec, a: (&Value, i64), b: (&Value, i64)) -> std::cmp::Ordering {
+    let by_sort = match &spec.sort {
+        None => std::cmp::Ordering::Equal,
+        Some(s) if s.descending => b.0.cmp(a.0),
+        Some(_) => a.0.cmp(b.0),
+    };
+    by_sort.then_with(|| key_cmp(a.1, b.1))
 }
 
 /// Camunda wildcard match (the semantics [`like_to_glob`] compiles).
@@ -294,13 +336,13 @@ pub fn eval_predicate(value: &Value, p: &Predicate) -> bool {
     };
     match p.op {
         Op::Eq => cmp(|o| o.is_eq()),
-        Op::Neq => first != Some(value),
+        Op::Neq => *value != Value::Null && first != Some(value),
         Op::Gt => cmp(|o| o.is_gt()),
         Op::Gte => cmp(|o| o.is_ge()),
         Op::Lt => cmp(|o| o.is_lt()),
         Op::Lte => cmp(|o| o.is_le()),
         Op::In => *value != Value::Null && p.values.contains(value),
-        Op::NotIn => !p.values.contains(value),
+        Op::NotIn => *value != Value::Null && !p.values.contains(value),
         Op::Like => match (value, first) {
             (Value::Text(t), Some(Value::Text(pat))) => like_matches(pat, t),
             _ => false,
