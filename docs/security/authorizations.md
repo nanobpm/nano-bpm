@@ -206,12 +206,12 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   silently drop.
 - **Versioned through `CLUSTER_VERSION`.** An entry carrying the policy (the
   command, or an install of its record, as `Command::carries_enforcement_policy`
-  derives) is stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` (13)
+  derives) is stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` (14)
   whatever other latch is set (#3455), so every release that does not enforce
   the policy per command (v0.21 through v0.24.0, and v0.24.1, which supports
   at most 12) refuses it on log reload (downgrade refused) instead of applying
   attributed commands unchecked. v0.24.1 enforces the policy per command
-  but rejects stamp 13 on reload. Entries committed under the original legacy
+  but rejects stamp 14 on reload. Entries committed under the original legacy
   stamp, `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), still reload. The
   command is refused 503 until every peer advertises
   `authz-enforcement-policy-v3`, and such an entry never replicates to a peer
@@ -224,7 +224,7 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   leader refuses to enable the policy mid-roll. A cluster that already enforces
   the policy on v0.24.1 must therefore upgrade with a coordinated full-cluster
   restart, not a rolling upgrade, or it risks losing quorum; see
-  [Upgrading: cluster version 13](../upgrading.md#cluster-version-13-authorization-enforcement-policy-stamp-3455).
+  [Upgrading: cluster version 14](../upgrading.md#cluster-version-14-authorization-enforcement-policy-stamp-3455).
 - **Fenced in snapshots too.** Once a partition has applied or staged the
   policy (`State::enforcement_policy_required`, sticky), its snapshots are
   written at `SNAPSHOT_FORMAT_VERSION` 11 under the `enforcement_control`

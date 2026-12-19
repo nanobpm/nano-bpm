@@ -668,7 +668,7 @@ pub const CLUSTER_VERSION_FANOUT_BYTE_BOUNDS: u32 = 10;
 /// (#2584): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
 const FANOUT_BYTE_BOUNDS_FIELD_BYTES: u64 = 47;
-/// Serialized size of `,"cluster_version":13` (#2827, #3455): charged
+/// Serialized size of `,"cluster_version":14` (#2827, #3455): charged
 /// whenever an entry carries the policy, an upper bound whatever other latch
 /// is set.
 const AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
@@ -17567,7 +17567,7 @@ mod tests {
             stage: Default::default(),
             fragment: None,
         };
-        let current = r#""cluster_version":13"#;
+        let current = r#""cluster_version":14"#;
         // (command, script-tools mark, the literal stamp v0.24.1 wrote)
         let fixtures: [(Command, bool, &str); 6] = [
             (identity(false), false, r#""cluster_version":7"#),

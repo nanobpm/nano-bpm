@@ -62,12 +62,12 @@ cannot happen:
   quorum. Upgrade such a cluster with a **coordinated full-cluster restart**:
   stop every node, upgrade all of them, then start them together. Clusters
   that have never set the policy roll as usual.
-- **Scope.** The fence covers only entries stamped 13 and snapshots
+- **Scope.** The fence covers only entries stamped 14 and snapshots
   written at format 11. A successful restart on this release does not by
   itself write either: a coordinated restart of a cluster that enforced the
   policy on v0.24.1 can keep running on its older entries (stamp 7) and
   format-8 snapshots, which v0.24.1 still reloads. The fence engages only
-  once this release has written a version-13 entry or a format-11 snapshot.
+  once this release has written a version-14 entry or a format-11 snapshot.
   A downgrade after compaction has removed every such entry, and a safe
   rolling transition for already-enforcing clusters, are tracked in
   https://github.com/nanobpm/nano-bpm/issues/3597.
