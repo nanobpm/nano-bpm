@@ -2,8 +2,6 @@
 // handshake must not count as a ready TLS proxy.
 
 import { createServer as createNetServer, type Server, type Socket } from "node:net";
-import { createServer as createTlsServer } from "node:tls";
-import { generateKeyPairSync } from "node:crypto";
 
 import { expect, test } from "@playwright/test";
 
