@@ -498,6 +498,13 @@ pub const FEATURE_RECEIVE_TASK: &str =
 /// gateway pages only peers advertising this.
 pub const FEATURE_PAGED_COLLECTION: &str = "paged-collection-v1";
 
+/// Paged instance-fact collection (#3411): this binary answers a
+/// `CollectInstanceFacts` frame carrying a `page` request with one
+/// byte-bounded [`crate::collection_page::FactPage`]. A binary advertising
+/// only [`FEATURE_PAGED_COLLECTION`] predates it and answers the whole fact
+/// array, so a gateway pages only peers advertising this.
+pub const FEATURE_PAGED_INSTANCE_FACTS: &str = "paged-instance-facts-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -551,6 +558,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_FANOUT_BYTE_BOUNDS,
     FEATURE_DEPLOYMENT_REUSED_DEFINITION,
     FEATURE_PAGED_COLLECTION,
+    FEATURE_PAGED_INSTANCE_FACTS,
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,
     FEATURE_RAFT_READ_INDEX,
 ];
