@@ -99,6 +99,8 @@ impl Engine {
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
+            deferred_drain_memo: (0, 0),
+            deferred_drain_drops: 0,
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
@@ -353,7 +355,9 @@ impl Engine {
     /// Enables (#3049) splitting an interrupting signal recipient's
     /// call-activity descendant teardown that alone exceeds the fan-out byte
     /// budget into chunked-cancel continuations, so no single command has to
-    /// carry it. Off by default: it changes what a `BroadcastSignal` chunk
+    /// carry it — and (#3645) draining a released message-start lock's dead
+    /// deferred-start prefix through `DeferredStartDrain` continuations, a
+    /// budgeted slice per command. Off by default: it changes what a `BroadcastSignal` chunk
     /// emits, so a replicated host may enable it only for entries every
     /// replica applies the same way.
     pub fn set_fanout_teardown_continuations(&mut self, enabled: bool) {
@@ -912,6 +916,8 @@ impl Engine {
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
+            deferred_drain_memo: (0, 0),
+            deferred_drain_drops: 0,
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,

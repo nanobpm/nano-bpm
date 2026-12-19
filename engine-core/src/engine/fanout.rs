@@ -1024,9 +1024,31 @@ impl Engine {
             partition: self.partition_id,
             key: instance_key,
         };
-        let cost = self.emission_bytes(&clear).saturating_add(
+        let mut cost = self.emission_bytes(&clear).saturating_add(
             self.emission_bytes(&Event::ProcessInstanceTerminated { instance_key }),
         );
+        // r4980592912: the lock release may append a `DeferredStartDrain`
+        // continuation for the released queue; reserve it here.
+        if let Some(holder) = self.state.message_start_lock_holders.get(&instance_key) {
+            let queued = self
+                .state
+                .message_start_deferred
+                .get(&holder.process_id)
+                .and_then(|m| m.get(&holder.correlation_key))
+                .is_some_and(|q| !q.is_empty());
+            if holder.lock_partition == self.partition_id && queued {
+                cost =
+                    cost.saturating_add(self.emission_bytes(&Event::FanoutContinuationRecorded {
+                        partition: self.partition_id,
+                        key: Key::MAX,
+                        continuation: state::FanoutContinuation::DeferredStartDrain {
+                            process_id: holder.process_id.clone(),
+                            correlation_key: holder.correlation_key.clone(),
+                            operation_reference: self.operation_reference,
+                        },
+                    }));
+            }
+        }
         fanout_budget::admit_record(budget.spent, cost, limit, budget.emitted)
     }
 
@@ -1206,7 +1228,47 @@ impl Engine {
                 }
                 self.cancel_instance_chunk(log, instance_key);
             }
+            Some(state::FanoutContinuation::DeferredStartDrain {
+                process_id,
+                correlation_key,
+                ..
+            }) => {
+                // Cleared first: the chunk records a fresh continuation if
+                // dead entries are still left after its slice.
+                self.clear_fanout(log, key);
+                self.drain_deferred_message_starts(log, queue, process_id, correlation_key, true);
+            }
         }
+    }
+
+    /// Records a [`state::FanoutContinuation::DeferredStartDrain`] (#3645)
+    /// for `(process_id, correlation_key)` unless one is already pending.
+    pub(super) fn record_deferred_start_drain(
+        &mut self,
+        log: &mut Vec<Event>,
+        process_id: String,
+        correlation_key: String,
+    ) {
+        // Indexed (r4979433785): no scan of every pending continuation.
+        if self
+            .state
+            .deferred_start_drain_pending(&process_id, &correlation_key)
+        {
+            return;
+        }
+        let key = self.mint_key();
+        self.emit(
+            log,
+            Event::FanoutContinuationRecorded {
+                partition: self.partition_id,
+                key,
+                continuation: state::FanoutContinuation::DeferredStartDrain {
+                    process_id,
+                    correlation_key,
+                    operation_reference: self.operation_reference,
+                },
+            },
+        );
     }
 
     /// The `operationReference` a command runs under: its own, or — for a
@@ -1230,6 +1292,10 @@ impl Engine {
                 ..
             }
             | state::FanoutContinuation::CancelInstance {
+                operation_reference,
+                ..
+            }
+            | state::FanoutContinuation::DeferredStartDrain {
                 operation_reference,
                 ..
             } => *operation_reference,
@@ -1274,6 +1340,9 @@ impl Engine {
                     terminate_suspended: true,
                 })
             }
+            // Drops queue entries and starts a fresh instance: nothing cold
+            // to page in.
+            state::FanoutContinuation::DeferredStartDrain { .. } => None,
         }
     }
 
@@ -1288,7 +1357,8 @@ impl Engine {
             state::FanoutContinuation::SignalBroadcast {
                 watermark, cursor, ..
             } => Some((*cursor, *watermark)),
-            state::FanoutContinuation::CancelInstance { .. } => None,
+            state::FanoutContinuation::CancelInstance { .. }
+            | state::FanoutContinuation::DeferredStartDrain { .. } => None,
         }
     }
 
