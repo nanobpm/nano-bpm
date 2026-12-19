@@ -1,5 +1,6 @@
 use super::*;
 
+mod deferred_history_failover_rf3;
 mod instance_less_forward_rf3;
 mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
