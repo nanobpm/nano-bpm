@@ -695,7 +695,7 @@ impl Engine {
     /// recovery — the retained log/snapshot keeps requiring
     /// `config-distribution-v1` from a peer.
     pub fn config_distribution_ever_used(&self) -> bool {
-        self.state.cluster_variables.revision != 0 || self.state.global_task_listeners.revision != 0
+        self.state.config_distribution_required()
     }
 
     /// Partition 0's pending distributions (#3606), each as the copy to fan
