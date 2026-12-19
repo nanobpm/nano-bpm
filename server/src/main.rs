@@ -5366,6 +5366,13 @@ fn build_server(
     ));
     // Tombstones are recorded whether or not cold reads are on, so they are
     // reclaimed against a readable archive either way.
+    // #3051: bind every shard to the archive cold reads serve, whatever the
+    // retention mode, BEFORE the sweeper starts: a boundary counted there
+    // stays usable, a boundary counted in another archive is never reused,
+    // and an unbound or mismatched shard reclaims no tombstones.
+    for (pid, shard, _, _) in &pending {
+        bind_deletion_coverage_archive(shard, *pid, cold_target.as_ref());
+    }
     if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
         spawn_tombstone_sweeper(server.store.clone(), dir.clone());
     }
@@ -6175,8 +6182,33 @@ fn unix_now_ms() -> u64 {
 /// count is the archive's extent when coverage started. Best effort: on
 /// failure the boundary stays pending (fail closed) and the first cold read
 /// records it.
-fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, partition: u64) {
-    match store.instance_history_deletion_boundary_pending() {
+///
+/// Holds only a [`Weak`](std::sync::Weak) store across the unbounded
+/// manifest read (#3051 review): a hung archive must not keep the store
+/// alive, or the pruner's shutdown check never sees the server drop it.
+fn record_deletion_coverage_boundary(
+    store: &std::sync::Weak<ReadStore>,
+    dir: &std::path::Path,
+    partition: u64,
+) {
+    record_deletion_coverage_boundary_with(store, partition, || {
+        nano_server_storage::history_cold::manifest_entry_count(dir, partition)
+    });
+}
+
+/// [`record_deletion_coverage_boundary`] with the manifest count injected,
+/// so a test can hold the count blocked and drop the store meanwhile.
+fn record_deletion_coverage_boundary_with(
+    store: &std::sync::Weak<ReadStore>,
+    partition: u64,
+    count: impl FnOnce() -> std::io::Result<u64>,
+) {
+    let Some(strong) = store.upgrade() else {
+        return;
+    };
+    let pending = strong.instance_history_deletion_boundary_pending();
+    drop(strong);
+    match pending {
         Ok(true) => {}
         Ok(false) => return,
         Err(e) => {
@@ -6187,13 +6219,15 @@ fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, p
             return;
         }
     }
-    let recorded = nano_server_storage::history_cold::manifest_entry_count(dir, partition)
+    let recorded = count()
         .map_err(|e| e.to_string())
-        .and_then(|n| {
-            store
+        .and_then(|n| match store.upgrade() {
+            Some(store) => store
                 .record_instance_history_deletion_boundary(n)
                 .map(|r| (n, r))
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string()),
+            // The store was dropped while the manifest was read: shutdown.
+            None => Ok((n, false)),
         });
     match recorded {
         Ok((entries, true)) => tracing::info!(
@@ -6205,6 +6239,85 @@ fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, p
         Err(e) => tracing::warn!(
             partition,
             "history deletion coverage: recording the boundary failed: {e}"
+        ),
+    }
+}
+
+/// Records the deletion-coverage boundary (#3046) on its own thread
+/// (#3051): listing a mounted archive directory has no timeout, so a hung
+/// archive must block only this one-shot worker, never the pruner (appends
+/// and WAL checkpoints continue; coverage stays pending). Appending meanwhile
+/// is still sound: a later count only leaves more records uncovered.
+fn spawn_deletion_coverage_measure(store: Arc<ReadStore>, dir: PathBuf, partition: u64) {
+    let store = Arc::downgrade(&store);
+    if let Err(e) = std::thread::Builder::new()
+        .name("nanobpmn-coverage-measure".into())
+        .spawn(move || record_deletion_coverage_boundary(&store, &dir, partition))
+    {
+        tracing::warn!(
+            partition,
+            "history deletion coverage: cannot spawn the manifest count ({e}); \
+             the first cold read records the boundary"
+        );
+    }
+}
+
+/// The identity of a history archive target (#3051): a stable FNV-1a
+/// fingerprint of its kind and location, stored with the deletion-coverage
+/// boundary so a restart against another archive cannot reuse a manifest
+/// position counted in this one.
+fn history_archive_identity(target: Option<&ArchiveTarget>) -> u64 {
+    // #3051 review: hash the path's raw OS bytes, never `Path::display()`,
+    // which is lossy (invalid UTF-8 collapses to U+FFFD) and would let two
+    // distinct directories share an identity. For a UTF-8 path the bytes
+    // are the same as before, so stored identities stay valid.
+    let label: Vec<u8> = match target {
+        Some(ArchiveTarget::Dir(dir)) => {
+            let mut l = b"dir:".to_vec();
+            l.extend_from_slice(dir.as_os_str().as_encoded_bytes());
+            l
+        }
+        Some(ArchiveTarget::Exporter(endpoint)) => format!("exporter:{endpoint}").into_bytes(),
+        Some(ArchiveTarget::S3(cfg)) => format!("s3:{cfg}").into_bytes(),
+        None => b"none".to_vec(),
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &label {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Binds `store` to the history archive cold reads serve (#3051), whatever
+/// the retention mode. Logs when the boundary belongs to another archive.
+fn bind_deletion_coverage_archive(
+    store: &ReadStore,
+    partition: u64,
+    cold_target: Option<&ArchiveTarget>,
+) {
+    // #3051 review: with no archive configured there is nothing to bind to.
+    // Binding the identity of "no archive" would claim the tombstones for it
+    // for good, so enabling a real archive later could never reclaim them.
+    // An unbound shard reclaims nothing and leaves its boundary pending.
+    if cold_target.is_none() {
+        return;
+    }
+    match store
+        .bind_instance_history_deletion_coverage_archive(history_archive_identity(cold_target))
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::error!(
+            partition,
+            "the history-deletion coverage boundary was counted in a different history \
+             archive than the one now configured; archived history is reported unavailable \
+             rather than served (#3051)"
+        ),
+        Err(e) => tracing::warn!(
+            partition,
+            "cannot bind the history-deletion coverage archive ({e}); the shard stays \
+             unbound, so it reclaims no tombstones and archived history is reported \
+             unavailable (#3051)"
         ),
     }
 }
@@ -6338,7 +6451,7 @@ fn spawn_adaptive_pruner(
         .name("nanobpmn-pruner".into())
         .spawn(move || {
             if let Some(dir) = boundary_dir {
-                record_deletion_coverage_boundary(&store, &dir, partition);
+                spawn_deletion_coverage_measure(store.clone(), dir, partition);
             }
             let mut archive_failing = false;
             // Last time this shard's archive acknowledged a batch (or the
@@ -8511,9 +8624,43 @@ fn resolve_archive_target(
     fn non_blank(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|d| !d.is_empty())
     }
-    non_blank(archive_dir)
-        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
-        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())))
+    match non_blank(archive_dir) {
+        // A relative directory is resolved against the startup working
+        // directory (#3051), so the archive identity stored with the
+        // deletion-coverage boundary names one archive whatever directory a
+        // later restart runs from. If it cannot be resolved there is no
+        // archive target: no archiving and no cold reads, never a guess.
+        // #3051 review: symlinks are resolved too, so retargeting a
+        // configured symlink to another archive between restarts changes
+        // the identity, and archive I/O uses the same pinned directory.
+        Some(d) => resolve_archive_dir(Path::new(d)).map(ArchiveTarget::Dir),
+        None => non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())),
+    }
+}
+
+/// Resolves an archive directory to the physical path it names now
+/// (#3051): absolute, with every symlink in its existing prefix resolved.
+/// A not-yet-created tail has no symlinks to resolve and is appended as
+/// is. `None` when no prefix can be resolved (fail closed: no archive).
+fn resolve_archive_dir(dir: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(dir).ok()?;
+    let mut existing = abs.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(mut real) => {
+                for part in tail.iter().rev() {
+                    real.push(part);
+                }
+                return Some(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tail.push(existing.file_name()?);
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
@@ -8600,8 +8747,26 @@ fn resolve_retention(
     archive_s3: Option<nano_server_storage::history_archive_s3::S3Config>,
     high_bytes: u64,
 ) -> RetentionCfg {
+    // #3051 review: a directory that is configured but cannot be resolved
+    // is a misconfigured archive, not an absent one. Fail closed: never
+    // fall through to another target or to a deleting policy.
+    let dir_configured = archive_dir.is_some_and(|d| !d.trim().is_empty());
+    let dir_target = resolve_archive_target(archive_dir, None);
+    if dir_configured && dir_target.is_none() {
+        let explicit_drop = matches!(
+            retention.map(str::to_ascii_lowercase).as_deref(),
+            Some("drop") | Some("adaptive") | Some("auto") | Some("dynamic")
+        );
+        if !explicit_drop {
+            tracing::error!(
+                "NANOBPMN_HISTORY_ARCHIVE_DIR cannot be resolved; history \
+                 retention is off so nothing is deleted without archiving"
+            );
+            return RetentionCfg::Off;
+        }
+    }
     // Precedence: directory, then S3 object storage, then exporter endpoint.
-    let archive = resolve_archive_target(archive_dir, None)
+    let archive = dir_target
         .or_else(|| archive_s3.map(ArchiveTarget::S3))
         .or_else(|| resolve_archive_target(None, archive_endpoint));
     let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
