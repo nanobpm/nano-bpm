@@ -2386,3 +2386,36 @@ test("rustPathDepDirs: a dotted-key path dependency joins the closure (#2991)", 
   const t = { framework: "nextest", binary: "app", test: "t::x", name: "app t::x" };
   assert.equal(classify(t, ["lib/src/lib.rs"], { repoFiles, crateDirs: dirs }).intermittent, false);
 });
+
+test("suspectClassifier: an unknown Cargo closure is resolved once per crate and every suspect stays a real red (#3605)", () => {
+  const log = ["FAIL [ 0.1s] app::tests one", "FAIL [ 0.1s] app::tests two"].join("\n");
+  const failures = parseLog(log);
+  const repoFiles = ["app/Cargo.toml", "app/src/lib.rs"];
+  const reads = new Map();
+  const fileAt = (p) => {
+    reads.set(p, (reads.get(p) ?? 0) + 1);
+    return p === "app/Cargo.toml" ? "[package\nname = " : null;
+  };
+  const v = runVerdicts(log, failures, suspectClassifier({ changed: ["docs/unrelated.md"], ctxFor: () => ({}), repoFiles: () => repoFiles, fileAt }));
+  assert.equal(v.length, 2);
+  for (const { c } of v) {
+    assert.equal(c.intermittent, false);
+    assert.match(c.reason, /unattributed: .*Cargo\.toml/);
+  }
+  assert.equal(v[0].c.reason, v[1].c.reason, "the memoised failure is rethrown unchanged");
+  assert.equal(reads.get("app/Cargo.toml"), 1);
+  // The closure itself is resolved once: the classifier rethrows the very same
+  // error object for every suspect of the crate, rather than re-parsing the
+  // cached manifest and building a fresh (equal-looking) error per suspect.
+  const classifyOne = suspectClassifier({ changed: ["docs/unrelated.md"], ctxFor: () => ({}), repoFiles: () => repoFiles, fileAt });
+  const caught = failures.map((t) => {
+    try {
+      classifyOne(t);
+    } catch (e) {
+      return e;
+    }
+    return assert.fail("an unknown closure must throw");
+  });
+  assert.ok(caught[0] instanceof Error);
+  assert.strictEqual(caught[1], caught[0], "the memoised closure failure is the same error object");
+});
