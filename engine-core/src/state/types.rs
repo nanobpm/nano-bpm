@@ -5262,6 +5262,16 @@ impl State {
                             .live
                             .jobs
                             .remove(&(job.instance_key, job_key));
+                        self.element_resources
+                            .live
+                            .retained_jobs
+                            .remove(&(job.instance_key, job_key));
+                        if let JobKind::TaskListener { user_task_key, .. } = &job.kind {
+                            self.element_resources
+                                .live
+                                .canceling_listener_jobs
+                                .remove(&(*user_task_key, job_key));
+                        }
                     }
                 }
             }
@@ -5272,11 +5282,17 @@ impl State {
             if !keep {
                 ix.user_tasks.remove(&(t.instance_key, t.key));
                 ix.live.user_tasks.remove(&(t.instance_key, t.key));
+                for slot in &mut ix.live.cancel_slots {
+                    slot.remove(&(t.instance_key, t.key));
+                }
                 ix.live.canceling_user_tasks.remove(&(
                     t.instance_key,
                     t.element_instance_key,
                     t.key,
                 ));
+                ix.live
+                    .canceling_user_task_keys
+                    .remove(&(t.instance_key, t.key));
             }
             keep
         });
