@@ -1272,12 +1272,14 @@ impl PeerLink {
 
     /// Asks this peer for the instance facts its owned shards hold for
     /// `query` (#3282), behind its Raft fence. A 200 reply carries the facts
-    /// as a JSON array.
+    /// as a JSON array, or — with a `page` request (#3411) — one
+    /// byte-bounded `FactPage`.
     pub async fn collect_instance_facts(
         &self,
         query: serde_json::Value,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
-        self.request(|corr| ClientFrame::CollectInstanceFacts { corr, query })
+        self.request(|corr| ClientFrame::CollectInstanceFacts { corr, query, page })
             .await
     }
 
