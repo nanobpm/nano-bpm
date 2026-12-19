@@ -86,8 +86,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use nano_server_storage::history_archive::{
-    ARCHIVE_GENERATION_HEADER, ARCHIVE_MANIFEST_ENTRIES_HEADER, ARCHIVED_AT_HEADER,
-    ArchiveGeneration, PARTITION_HEADER,
+    ARCHIVE_GENERATION_HEADER, ARCHIVE_MANIFEST_ENTRIES_HEADER, ARCHIVE_RESERVED_EPOCH_HEADER,
+    ARCHIVED_AT_HEADER, ArchiveGeneration, PARTITION_HEADER,
 };
 use nano_server_storage::remote_sink::{
     EXPORTER_SECRET_HEADER, exporter_secret_ok, validate_exporter_secret,
@@ -478,6 +478,12 @@ async fn archive(
         );
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let Ok(proof) = reserved_epoch_of(&headers) else {
+        tracing::warn!(
+            "nano-exporter: partition {partition} archive batch with a malformed {ARCHIVE_RESERVED_EPOCH_HEADER}"
+        );
+        return StatusCode::BAD_REQUEST.into_response();
+    };
     let records = match parse_archive_records(&body) {
         Ok(r) => r,
         Err(e) => {
@@ -494,7 +500,7 @@ async fn archive(
         let dir = dir.clone();
         let written = tokio::task::spawn_blocking(move || {
             let _work = work; // holds the admission permit until the write ends
-            dir.append(partition, &lines, archived_at, generation)
+            dir.append_proved(partition, &lines, archived_at, generation, proof)
         })
         .await;
         match written {
@@ -562,10 +568,11 @@ async fn archive_epoch(
     let Ok(floor) = generation_of(&headers) else {
         return StatusCode::BAD_REQUEST.into_response();
     };
+    let proving = headers.contains_key(ARCHIVE_RESERVED_EPOCH_HEADER);
     let dir = dir.clone();
     let reserved = tokio::task::spawn_blocking(move || {
         let _work = work;
-        dir.reserve_epoch(partition, floor)
+        dir.reserve_epoch_proving(partition, floor, proving)
     })
     .await;
     match reserved {
@@ -661,6 +668,9 @@ struct PartitionSlot {
     /// The durable reserved writer epoch (#3507; 0: none reserved). Batches
     /// from an older epoch are superseded.
     fence: u64,
+    /// Whether the writer that reserved `fence` proves it on every append
+    /// (#3621, [`ARCHIVE_RESERVED_EPOCH_HEADER`]).
+    proof: bool,
     /// Batches this process made durable whose content is still the newest
     /// copy of each of their instances, oldest first, at most
     /// [`MAX_REMEMBERED`] (#3507).
@@ -752,7 +762,10 @@ enum Admission {
 
 /// The pure ordering decision for one generation-stamped batch.
 /// A batch from an epoch older than the reserved `fence` is superseded
-/// whatever its generation (#3507).
+/// whatever its generation (#3507). Once an epoch is reserved, a batch of a
+/// newer, unreserved epoch (an older node that issues epochs locally) is
+/// superseded too (#3621): only the reserved epoch proves the writer holds
+/// the current reservation, so nothing lands past the measured boundary.
 fn admit_generation(
     generation: ArchiveGeneration,
     digest: &[u8; 32],
@@ -760,7 +773,7 @@ fn admit_generation(
     committed: Option<&(ArchiveGeneration, [u8; 32])>,
     fence: u64,
 ) -> Admission {
-    if generation.epoch < fence {
+    if generation.epoch < fence || (fence > 0 && generation.epoch != fence) {
         return Admission::Superseded;
     }
     match newest {
@@ -850,12 +863,28 @@ impl ArchiveDir {
     /// that sends none) and ordered by its `generation`; `Ok` once it is
     /// `fsync`ed, and only then. A batch without a generation (an older
     /// node) is written unordered, as before generations existed.
+    #[cfg(test)]
     fn append(
         &self,
         partition: u64,
         lines: &[String],
         archived_at: Option<u64>,
         generation: Option<ArchiveGeneration>,
+    ) -> Result<(), AppendError> {
+        self.append_proved(partition, lines, archived_at, generation, None)
+    }
+
+    /// [`Self::append`] carrying the writer's proof of reservation
+    /// (`proof`: the reserved epoch it claims, #3621). When the reserved
+    /// epoch was reserved by a proving writer, only an append proving that
+    /// exact epoch is admitted.
+    fn append_proved(
+        &self,
+        partition: u64,
+        lines: &[String],
+        archived_at: Option<u64>,
+        generation: Option<ArchiveGeneration>,
+        proof: Option<u64>,
     ) -> Result<(), AppendError> {
         let slot = self.slot(partition);
         let mut slot = match slot.try_lock() {
@@ -894,13 +923,18 @@ impl ArchiveDir {
             Self::writer(slot)?.append(lines, at)?;
             return Ok(());
         };
-        match admit_generation(
-            generation,
-            &digest,
-            slot.newest,
-            slot.committed.as_ref(),
-            slot.fence,
-        ) {
+        let unproved = slot.proof && proof != Some(slot.fence);
+        match if unproved {
+            Admission::Superseded
+        } else {
+            admit_generation(
+                generation,
+                &digest,
+                slot.newest,
+                slot.committed.as_ref(),
+                slot.fence,
+            )
+        } {
             Admission::Retry => return Ok(()),
             Admission::Superseded => {
                 let fenced = ArchiveGeneration {
@@ -967,10 +1001,22 @@ impl ArchiveDir {
     /// without a generation) is then superseded. Also returns the manifest's
     /// entry count, measured under the same partition lock once the fence is
     /// durable (#3621): no earlier writer's append can land past it.
+    #[cfg(test)]
     fn reserve_epoch(
         &self,
         partition: u64,
         floor: Option<ArchiveGeneration>,
+    ) -> Result<(u64, u64), AppendError> {
+        self.reserve_epoch_proving(partition, floor, false)
+    }
+
+    /// [`Self::reserve_epoch`] by a writer that declares (`proving`) it
+    /// proves the reservation on every append (#3621).
+    fn reserve_epoch_proving(
+        &self,
+        partition: u64,
+        floor: Option<ArchiveGeneration>,
+        proving: bool,
     ) -> Result<(u64, u64), AppendError> {
         let slot = self.slot(partition);
         let mut slot = match slot.try_lock() {
@@ -986,12 +1032,22 @@ impl ArchiveDir {
             floor.map(|g| g.epoch),
         )
         .ok_or_else(|| std::io::Error::other("archive writer epoch exhausted"))?;
+        // The proof marker names the epoch it applies to, written before
+        // the fence: a crash in between leaves a marker for an epoch never
+        // reserved, which is ignored (older exporters ignore the file).
+        let proof_text = if proving { epoch } else { 0 };
+        persist_text(
+            &self.dir,
+            &proof_path(&self.dir, partition),
+            &proof_text.to_string(),
+        )?;
         persist_text(
             &self.dir,
             &fence_path(&self.dir, partition),
             &epoch.to_string(),
         )?;
         slot.fence = epoch;
+        slot.proof = proving;
         // A new writer may run under a different deletion-coverage floor:
         // never let it reuse a copy the previous owner wrote.
         Self::forget_all(slot);
@@ -1012,6 +1068,7 @@ impl ArchiveDir {
             // stale anyway: the node retries at a newer one.
             slot.newest = durable_newest(&self.dir, partition)?;
             slot.fence = durable_fence(&self.dir, partition)?;
+            slot.proof = slot.fence > 0 && durable_proof(&self.dir, partition)? == slot.fence;
             slot.committed = None;
             Self::forget_all(slot);
             slot.writer = Some(w);
@@ -1091,6 +1148,43 @@ fn durable_fence(dir: &std::path::Path, partition: u64) -> std::io::Result<u64> 
         }),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
         Err(e) => Err(e),
+    }
+}
+
+/// The partition's reservation-proof marker (#3621): the epoch whose
+/// reserving writer proves it on every append (0: none). A dotfile, never
+/// listed or served.
+fn proof_path(dir: &std::path::Path, partition: u64) -> std::path::PathBuf {
+    dir.join(format!(".archive-epoch-proof-p{partition}"))
+}
+
+/// The durable reservation-proof marker; absent is 0, an unreadable value
+/// fails closed.
+fn durable_proof(dir: &std::path::Path, partition: u64) -> std::io::Result<u64> {
+    let path = proof_path(dir, partition);
+    match std::fs::read_to_string(&path) {
+        Ok(t) => t.trim().parse::<u64>().map_err(|_| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!("{}: malformed archive reservation proof", path.display()),
+            )
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(e),
+    }
+}
+
+/// A batch's [`ARCHIVE_RESERVED_EPOCH_HEADER`] (#3621); `Err` when present
+/// but not a decimal epoch.
+fn reserved_epoch_of(headers: &HeaderMap) -> Result<Option<u64>, ()> {
+    match headers.get(ARCHIVE_RESERVED_EPOCH_HEADER) {
+        None => Ok(None),
+        Some(v) => v
+            .to_str()
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .map(Some)
+            .ok_or(()),
     }
 }
 
@@ -2837,6 +2931,96 @@ mod tests {
             }
         }
         assert_eq!(next_reserved_epoch(u64::MAX, None, None), None);
+    }
+
+    /// #3621: once an epoch is reserved, a delayed legacy request that
+    /// issued its epoch locally is fenced whether its epoch equals or
+    /// exceeds the reserved one (only the reserved epoch proves the
+    /// reservation), so it cannot land past the measured boundary.
+    #[test]
+    fn unreserved_epochs_at_or_past_the_reservation_are_fenced() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        ad.append(3, &rec(1, "legacy"), Some(NODE_MS), g(10, 1))
+            .unwrap();
+        let (epoch, entries) = ad.reserve_epoch(3, g(1, 0)).unwrap();
+        assert_eq!(epoch, 11);
+        assert_eq!(entries, 1);
+        for (e, q) in [(11, 1), (11, 9), (12, 1), (u64::MAX, 0)] {
+            // An equal epoch is still admitted only for the reserving
+            // writer; a strictly newer one never is.
+            if e == epoch {
+                continue;
+            }
+            assert!(
+                matches!(
+                    ad.append(3, &rec(2, "late"), Some(NODE_MS + 1), g(e, q)),
+                    Err(AppendError::Superseded { .. })
+                ),
+                "{e}.{q}"
+            );
+        }
+        for e in [9, 10, 12, 99] {
+            assert_eq!(
+                admit_generation(
+                    ArchiveGeneration { epoch: e, seq: 5 },
+                    &[0; 32],
+                    None,
+                    None,
+                    11
+                ),
+                Admission::Superseded,
+                "{e}"
+            );
+        }
+        assert_eq!(
+            admit_generation(
+                ArchiveGeneration { epoch: 11, seq: 5 },
+                &[0; 32],
+                None,
+                None,
+                11
+            ),
+            Admission::Write
+        );
+        ad.append(3, &rec(2, "new"), Some(NODE_MS + 2), g(epoch, 1))
+            .unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS + 2]);
+    }
+
+    /// #3621: a proving writer's reservation admits only appends proving
+    /// that epoch, so a delayed legacy request whose local epoch equals the
+    /// reserved one is fenced too, across an exporter restart.
+    #[test]
+    fn a_proving_reservation_fences_an_unproved_equal_epoch() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        ad.append(3, &rec(1, "legacy"), Some(NODE_MS), g(10, 1))
+            .unwrap();
+        let (epoch, _) = ad.reserve_epoch_proving(3, None, true).unwrap();
+        assert_eq!(epoch, 11);
+        for proof in [None, Some(10), Some(12)] {
+            assert!(
+                matches!(
+                    ad.append_proved(3, &rec(2, "late"), Some(NODE_MS + 1), g(11, 1), proof),
+                    Err(AppendError::Superseded { .. })
+                ),
+                "{proof:?}"
+            );
+        }
+        drop(ad);
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        assert!(matches!(
+            ad.append(3, &rec(2, "late"), Some(NODE_MS + 1), g(11, 1)),
+            Err(AppendError::Superseded { .. })
+        ));
+        ad.append_proved(3, &rec(2, "new"), Some(NODE_MS + 2), g(11, 1), Some(11))
+            .unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS + 2]);
+        // A non-proving reservation lifts the requirement.
+        let (e2, _) = ad.reserve_epoch(3, None).unwrap();
+        ad.append(3, &rec(3, "plain"), Some(NODE_MS + 3), g(e2, 1))
+            .unwrap();
     }
 
     /// #3507 cross-owner fencing: a request still in flight from an earlier
