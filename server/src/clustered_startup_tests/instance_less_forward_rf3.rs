@@ -15,7 +15,7 @@ use super::*;
 /// `cond-start` with a conditional start event satisfied by `amount > 100`.
 /// The instance waits at a service task, so it stays in hot engine state
 /// (an exporter cannot evict it before the test looks).
-fn conditional_start_process() -> ProcessDefinition {
+pub(super) fn conditional_start_process() -> ProcessDefinition {
     ProcessBuilder::new("cond-start")
         .conditional_start_event("start", "=amount > 100")
         .service_task("work", "cond-start-work")
