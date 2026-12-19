@@ -31966,7 +31966,7 @@ impl ServerImpl {
         // (not console-gated): the `nanobpm_job_type_workers` gauge folds these
         // live REST consumers in on every build, so a default-feature gateway
         // never publishes a false zero-worker starvation signal for a REST-only
-        // fleet — a signal the ProcessOS advisor reads straight off `/metrics`.
+        // fleet — a signal the optimization advisor reads straight off `/metrics`.
         // Only the console *routes* that render the data stay feature-gated.
         //
         // A `max_jobs_to_activate <= 0` request can drain nothing, so it is not a
@@ -43329,7 +43329,7 @@ async fn main() {
             // hint — waiting jobs, subscribed workers, drain rate, and a
             // starved / under-provisioned / server-bound classification with a
             // suggested worker count. Derived from the same gauges the monitor tick
-            // publishes and the shared advisor the ProcessOS cockpit uses, so the
+            // publishes and the shared advisor the optimization cockpit uses, so the
             // thresholds are computed once (never in TypeScript). A GET
             // observability read, served in observe (read-only) mode too, gated by
             // the console feature + `console_enabled()` like the other reads.
@@ -43909,7 +43909,7 @@ async fn main() {
                 // consumers so the provisioning signal counts both transports.
                 // Always built (not console-gated): the published
                 // `nanobpm_job_type_workers` gauge is a public `/metrics` contract
-                // the ProcessOS advisor reads on any build, so it must not report
+                // the optimization advisor reads on any build, so it must not report
                 // 0 for an active REST-only fleet on a default-feature gateway.
                 let rest_workers = crate::consumers::rest_workers_per_type();
                 let mut current: std::collections::HashSet<String> =

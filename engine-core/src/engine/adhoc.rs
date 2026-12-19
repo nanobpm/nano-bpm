@@ -1137,7 +1137,7 @@ impl Engine {
         // container's ad-hoc catalog, not the flat element graph: the parser
         // flattens an ad-hoc container to a single job activity and prunes its
         // inner tools, keeping each tool's id + kind in `ProcessDefinition.adhoc`
-        // (so the executable element map — and the processos model round-trip —
+        // (so the executable element map — and any model round-trip —
         // stays identical to a plain container). A JOB_WORKER-style service-task
         // tool emits a job; a user-task tool creates a real user task and parks
         // the child until it is completed (ADR 0023 v1 scopes tools =
@@ -1658,8 +1658,8 @@ impl Engine {
             //
             // Only a BOUND callee (`process_id: Some`) spawns: the ad-hoc catalog
             // deliberately supports an UNBOUND call-activity tool (`processId`
-            // absent → `process_id: None`, round-tripped as `UnboundCall` by
-            // `processos`), which names no callee to instantiate. An unbound tool
+            // absent → `process_id: None`, round-tripped as an unbound call by
+            // model tooling), which names no callee to instantiate. An unbound tool
             // falls through to the pass-through completion arm below (its
             // pre-#1159 behaviour) rather than being handed an empty callee that
             // would raise a spurious `CalledElementError`. A FEEL-expression

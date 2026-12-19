@@ -1773,7 +1773,7 @@ pub struct AdHocTool {
     pub io: IoMapping,
     /// The tool's own `zeebe:properties` (empty if none). Retained on the
     /// catalog for the same reason as `io`: the pruned tool element is gone
-    /// from the executable graph, so a re-emitter (processos edit/layout)
+    /// from the executable graph, so a re-emitter (a BPMN editor or layout tool)
     /// restores them from here instead of silently dropping them.
     #[cfg_attr(feature = "serde", serde(default))]
     pub properties: std::collections::BTreeMap<String, String>,
@@ -3690,8 +3690,8 @@ pub(crate) fn validate_compensation_references(
 }
 
 /// Structural validation of every [`ElementKind::EventSubProcess`] — the single
-/// canonical check shared by the BPMN parser, the programmatic builder and the
-/// processos IR (all of which assemble through [`ProcessBuilder::build`]).
+/// canonical check shared by the BPMN parser, the programmatic builder and any
+/// external IR (all of which assemble through [`ProcessBuilder::build`]).
 ///
 /// An event sub-process is entered only by its trigger, so it must have no
 /// incoming or outgoing sequence flow; its `start_event` must name a start

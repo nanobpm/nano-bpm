@@ -4,9 +4,9 @@
 #   make setup       — check the toolchain (rust, uv, java), provision the Python
 #                      build env via `uv sync`, then generate the REST stubs.
 #   make all         — build nano top-to-bottom: generate the REST stubs, then
-#                      compile the gateway (server) and ProcessOS (debug).
+#                      compile the gateway (server) (debug).
 #   make all-release — same, but build optimized release binaries of the gateway
-#                      (nano) and ProcessOS.
+#                      (nano).
 #   make release     — the optimized self-contained distribution (gateway with the
 #                      embedded web console + Swagger).
 #   make debug       — the same full self-contained stack as `make release`, but an
@@ -35,7 +35,6 @@ STUB_IMPLS := $(PROJECT_ROOT)/server/src/stub_impls.rs
 RESPONSE_CONTRACT := $(PROJECT_ROOT)/server/src/response_contract_schema.json
 ENGINE_DIR := $(PROJECT_ROOT)/engine-core
 CONSOLE_DIR := $(PROJECT_ROOT)/console
-PROCESSOS_DIR := $(PROJECT_ROOT)/processos
 WASM_DIR := $(PROJECT_ROOT)/engine-wasm
 # The ONE pinned wasm-pack version (`make install-wasm-pack`; CI and release
 # workflows install through that target). engine-wasm/pkg is not committed
@@ -89,7 +88,7 @@ FMT_TOOLCHAIN := nightly-2026-06-26
 # decode would inject a literal space into the recipe line, which the shell
 # would word-split again).
 FMT_CRATES := $(call encode,$(ENGINE_DIR)) $(call encode,$(PROJECT_ROOT)/server) \
-	$(call encode,$(PROCESSOS_DIR)) $(call encode,$(WASM_DIR)) $(call encode,$(READ_MODEL_DIR))
+	$(call encode,$(WASM_DIR)) $(call encode,$(READ_MODEL_DIR))
 
 # Checkout paths containing a space (#1716). Two distinct failure classes:
 #
@@ -143,7 +142,7 @@ endif
 .DEFAULT_GOAL := build
 
 .PHONY: setup
-setup: check-deps git-merge-drivers ## Verify the toolchain, provision the Python build env (uv sync), then generate the REST stubs — run this first
+setup: check-deps ## Verify the toolchain, provision the Python build env (uv sync), then generate the REST stubs — run this first
 	$(UV) sync
 	$(MAKE) generate
 	@echo
@@ -152,14 +151,6 @@ setup: check-deps git-merge-drivers ## Verify the toolchain, provision the Pytho
 .PHONY: bootstrap
 bootstrap: setup ## Minimal fresh-clone setup: `make setup` (codegen; needs Java + uv) plus a console/dist stub if the frontend is unbuilt
 	@[ -f "$(PROJECT_ROOT)/console/dist/index.html" ] || { mkdir -p "$(PROJECT_ROOT)/console/dist" && echo stub > "$(PROJECT_ROOT)/console/dist/index.html" && echo "  stubbed console/dist (build the real console with: cd console && npm install && npm run build)"; }
-
-.PHONY: git-merge-drivers
-git-merge-drivers: ## Register the `keep-ours` merge driver used by .gitattributes for checked-in derived artifacts (processos/assets/ir.gbnf). Idempotent; no-op outside a git work tree.
-	@if [ "$$(git rev-parse --is-inside-work-tree 2>/dev/null)" = true ]; then \
-	  git config merge.keep-ours.driver true && \
-	  git config merge.keep-ours.name "keep the current side (derived artifact; regenerate + drift-guard is the source of truth)" && \
-	  echo "  registered git merge driver 'keep-ours' (see .gitattributes)"; \
-	fi
 
 .PHONY: check-deps
 check-deps: ## Check that the required toolchain is installed (rust, uv, java) and report optional tools
@@ -186,22 +177,19 @@ check-deps: ## Check that the required toolchain is installed (rust, uv, java) a
 	fi
 
 .PHONY: all
-all: $(GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Build nano top-to-bottom: generate REST stubs, then compile the gateway (nano) and ProcessOS
+all: $(GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Build nano top-to-bottom: generate REST stubs, then compile the gateway (nano)
 	cd "$(GENERATED_DIR)" && cargo build
 	cd "$(PROJECT_ROOT)/server" && cargo build
-	cd "$(PROCESSOS_DIR)" && cargo build
 	@echo
-	@echo "Built nano top-to-bottom: generated REST crate + gateway (server) + ProcessOS."
+	@echo "Built nano top-to-bottom: generated REST crate + gateway (server)."
 
 .PHONY: all-release
-all-release: $(GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Build optimized release binaries of nano (gateway) and ProcessOS top-to-bottom
+all-release: $(GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Build optimized release binaries of nano (gateway) top-to-bottom
 	cd "$(GENERATED_DIR)" && cargo build --release
 	cd "$(PROJECT_ROOT)/server" && cargo build --release
-	cd "$(PROCESSOS_DIR)" && cargo build --release
 	@echo
 	@echo "Built release binaries:"
 	@echo "  gateway (nano): $(PROJECT_ROOT)/server/target/release/nanobpm-gateway-rest-server"
-	@echo "  ProcessOS:      $(PROCESSOS_DIR)/target/release/processos"
 
 .PHONY: generate
 generate: ## Generate the Rust REST layer + server stub impls from spec/ (needs local Java)
@@ -536,22 +524,6 @@ release-tags: ## Cut release tags for every train whose version is bumped but un
 	@# The release pre-flight parses workflows with the `yaml` package (#2559).
 	@test -d "$(PROJECT_ROOT)/scripts/node_modules/yaml" || npm ci --prefix "$(PROJECT_ROOT)/scripts" --no-audit --no-fund --ignore-scripts
 	node "$(PROJECT_ROOT)/scripts/release-tags.mjs" $(if $(filter 1,$(PUSH)),--push)
-
-.PHONY: processos-build
-processos-build: ## Build ProcessOS, the separate optimization-plane server (Stage T1: Insights)
-	cd processos && cargo build
-
-.PHONY: processos-build-release
-processos-build-release: ## Build ProcessOS in release (opt-level=s, lto) -> processos/target/release/processos
-	cd processos && cargo build --release
-
-.PHONY: processos-test
-processos-test: ## Test the ProcessOS crate
-	cd processos && cargo test
-
-.PHONY: processos-run
-processos-run: ## Run ProcessOS (PROCESSOS_PORT=8090, NANO_BASE_URL=http://localhost:8080)
-	cd processos && cargo run
 
 .PHONY: fmt
 fmt: ## Format every hand-written crate with the pinned nightly rustfmt (see FMT_TOOLCHAIN)

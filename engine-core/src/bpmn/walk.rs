@@ -549,7 +549,7 @@ pub(crate) fn parse_with_captures(
                                 // when the child finishes (see the `CallActivity`
                                 // arm of `Engine::run_activation_body`). Inline
                                 // expansion (ProcessDefinition::inline_call_activities)
-                                // is a legacy opt-in used by the processos harness,
+                                // is a legacy opt-in for external tooling,
                                 // not the default execution path.
                                 let idx = acc.add_node(attrs, NodeKind::Call);
                                 if let (Some(i), Some(c)) = (idx, attr(attrs, "calledElement")) {

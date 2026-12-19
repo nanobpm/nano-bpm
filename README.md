@@ -712,7 +712,7 @@ the full design rationale.
 Every TLS connection Nano makes or serves itself — native TLS on the public
 listener (when configured, see below), peer TLS on `/cluster`, the
 raft `wss://` uplink, the console's outbound HTTPS, the remote export sink and
-ProcessOS's model clients — uses one rustls provider, `aws-lc-rs`, built in one
+the optimization plane's model clients — uses one rustls provider, `aws-lc-rs`, built in one
 place (`server/crates/nano-tls`). It negotiates the hybrid post-quantum key
 exchange **`X25519MLKEM768`** (X25519 + ML-KEM-768) by default, which protects
 recorded traffic against "harvest now, decrypt later".
@@ -1252,7 +1252,7 @@ GET /console/api/traces/{instanceKey}
 | `NANOBPMN_TRACE_FILE_FLUSH_MS` | 1000 | How often the writer thread flushes its buffer to the file, on an absolute deadline that does not move when new traces arrive. A crash can lose at most one flush interval of traces. |
 
 > **Roadmap:** beyond the Camunda-compatible engine, see
-> [`docs/process-optimization-design.md`](docs/process-optimization-design.md) for
+> [ProcessOS](https://github.com/nanobpm/processos), its own repository, for
 > the closed-loop **runtime process optimization** direction — execution trace
 > export, deterministic recorded-input replay, WASM-powered simulation, a cost/SLA
 > model, canary experiments, and an LLM-in-the-loop reasoning plane built on the

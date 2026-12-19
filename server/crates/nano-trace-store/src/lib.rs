@@ -131,7 +131,7 @@ struct Inner {
     /// When true, fold an ordered per-instance *recorded-input* log — the external
     /// stimuli the engine consumed (job / user-task outputs, message variables,
     /// timer fires, set-variables deltas) — so a historical instance can be
-    /// replayed against a candidate model (ProcessOS T2). See
+    /// replayed against a candidate model (the optimization plane, T2). See
     /// `NANOBPMN_TRACE_STIMULI`. Same footprint/privacy caveats as `capture_vars`.
     capture_stimuli: bool,
     /// Byte cap applied to each captured variable snapshot.
@@ -206,7 +206,7 @@ struct InstanceTrace {
     incidents: Vec<IncidentRec>,
     path: Vec<String>,
     /// The instance's creation inputs (`ProcessInstanceCreated.variables`), kept
-    /// only when variable capture is enabled. This is the signal ProcessOS T2
+    /// only when variable capture is enabled. This is the signal the optimization plane's T2
     /// replay needs (the original inputs, not the current merged state).
     creation_variables: Option<VarSnapshot>,
     /// Running merged instance variables, maintained only while capture is on so

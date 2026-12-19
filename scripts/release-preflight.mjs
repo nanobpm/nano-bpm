@@ -6,7 +6,7 @@
 // publish-c8ctl-binaries.yml stopped 70 minutes after tagging because the
 // `gateway-release` environment had no PLUGIN_RELEASE_APP_CLIENT_ID variable /
 // PLUGIN_RELEASE_APP_PRIVATE_KEY secret — by then the tag, the npm publish and
-// the ProcessOS release were already out. A release prerequisite was only
+// the repo release were already out. A release prerequisite was only
 // checked by the late job that needed it.
 //
 // Single source of truth: the required names are DERIVED from the workflow

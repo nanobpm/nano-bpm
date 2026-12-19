@@ -2,14 +2,14 @@
 //! provisioning classification (starved / under-provisioned / server-bound /
 //! adequate) and the Little's-Law worker sizing.
 //!
-//! This logic began life inside `processos` (`processos/src/advisor.rs`), but the
+//! This logic began life inside the optimization plane's advisor, but the
 //! console fleet-sizing hint (#1294) needs the *same* classification server-side
 //! so the thresholds are not reimplemented in TypeScript. The one-way dependency
-//! rule is firm — **Nano never links ProcessOS** — so the shared piece lives here,
-//! on the Nano side (a `server/crates/*` leaf), and ProcessOS consumes it by re-export
-//! (ProcessOS may link Nano crates; it already embeds `engine-core`). Both the
-//! gateway's `/console/api/provisioning` endpoint and the ProcessOS cockpit's
-//! `advisor_advise` route call into this crate, so there is one implementation of
+//! rule is firm — **Nano never links the optimization plane** — so the shared piece
+//! lives here, on the Nano side (a `server/crates/*` leaf), and the optimization
+//! plane (its own repository) consumes it by re-export, pinned by git revision.
+//! Both the gateway's `/console/api/provisioning` endpoint and the optimization
+//! cockpit's `advisor_advise` route call into this crate, so there is one implementation of
 //! the thresholds and Little's-Law sizing, tested once.
 //!
 //! Reads a live Nano instance's Prometheus `/metrics` and, from the per-job-type
@@ -355,7 +355,7 @@ impl Snapshot {
     /// counterpart to [`parse_snapshot`] for callers that hold the metric handles.
     ///
     /// [`parse_snapshot`] recovers the signals from a rendered `/metrics` body — the
-    /// right shape for an external consumer (the ProcessOS cockpit) that only has
+    /// right shape for an external consumer (the optimization cockpit) that only has
     /// the text. An *internal* caller that already holds the metric handles (the
     /// gateway's own monitor) can skip the serialize→re-parse round trip entirely:
     /// it reads the handful of series it needs straight off the registry and builds
