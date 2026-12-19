@@ -1252,8 +1252,11 @@ impl Engine {
     /// front (#3559 review), parent first: `scope_eik` itself when the
     /// trigger terminates it (`includes_scope`: an interrupting boundary's
     /// attached activity; an event sub-process's host scope stays live),
-    /// then every member with another member, or a live called instance,
-    /// inside it, shallowest first.
+    /// then every member with another member inside it, shallowest first.
+    /// A call activity whose only descendant is its called instance is not
+    /// announced: that instance's teardown is registered within the chunk's
+    /// byte budget across commands (#3589), so announcing every live call
+    /// up front would put an unbounded record set in one command.
     fn scope_teardown_announcements(
         &self,
         instance_key: Key,
@@ -1266,10 +1269,6 @@ impl Engine {
             .iter()
             .map(|m| self.scope_of(instance_key, *m))
             .filter(|p| member_set.contains(p))
-            .collect();
-        let calling: BTreeSet<Key> = self
-            .call_activity_children_of(&member_set)
-            .into_keys()
             .collect();
         // Depth inside the scope: the members between `m` and `scope_eik`,
         // bounded by the member count so a malformed chain cannot loop.
@@ -1285,7 +1284,7 @@ impl Engine {
         let mut containers: Vec<(usize, Key)> = members
             .iter()
             .copied()
-            .filter(|m| parents.contains(m) || calling.contains(m))
+            .filter(|m| parents.contains(m))
             .map(|m| (depth(m), m))
             .collect();
         containers.sort_unstable();
