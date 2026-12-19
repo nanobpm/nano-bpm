@@ -269,31 +269,97 @@ fn archive_identity_distinguishes_archives() {
     );
 }
 
-/// #3051 review: the coverage measure holds only a `Weak` store, so a hung
-/// archive read cannot keep the store (and the pruner) alive after shutdown;
-/// once the store is gone the measure is a no-op, and while it lives the
-/// boundary is recorded.
+/// #3051 review: `Path::display()` is lossy, so two directories differing
+/// only in invalid UTF-8 bytes must still get distinct archive identities;
+/// a UTF-8 path keeps the identity it had (stored boundaries stay valid).
+#[cfg(unix)]
 #[test]
-fn coverage_measure_holds_only_a_weak_store() {
-    use std::sync::Arc;
+fn archive_identity_is_lossless_for_non_utf8_paths() {
+    use std::ffi::OsStr;
+    use std::os::unix::ffi::OsStrExt;
 
-    use super::{ReadStore, record_deletion_coverage_boundary};
+    let a = ArchiveTarget::Dir(PathBuf::from(OsStr::from_bytes(b"/arch/\xff")));
+    let b = ArchiveTarget::Dir(PathBuf::from(OsStr::from_bytes(b"/arch/\xfe")));
+    assert_ne!(
+        history_archive_identity(Some(&a)),
+        history_archive_identity(Some(&b))
+    );
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in "dir:/arch/a".bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    assert_eq!(
+        history_archive_identity(Some(&ArchiveTarget::Dir(PathBuf::from("/arch/a")))),
+        h
+    );
+}
 
-    let dir = tempfile::tempdir().unwrap();
-    let store = Arc::new(ReadStore::open(None).unwrap());
-    let weak = Arc::downgrade(&store);
+/// A file-backed store whose deletion-coverage boundary is pending, as after
+/// a v31 upgrade (the shape `pre_upgrade_archive_records_are_unavailable_after_a_v31_upgrade`
+/// builds), bound to archive `id`.
+fn pending_store(tmp: &tempfile::TempDir, id: u64) -> std::sync::Arc<super::ReadStore> {
+    let db = tmp.path().join("read-model.sqlite");
+    drop(super::ReadStore::open(Some(&db)).unwrap());
+    {
+        let conn = rusqlite::Connection::open(&db).unwrap();
+        conn.execute_batch(
+            "DROP TABLE deleted_process_instances; \
+             UPDATE meta SET v = 31 WHERE k = 'schema_version'; \
+             UPDATE meta SET v = 5 WHERE k = 'exported_position'; \
+             DELETE FROM meta WHERE k = 'instance_history_deletion_coverage_from_ms';",
+        )
+        .unwrap();
+    }
+    let store = std::sync::Arc::new(super::ReadStore::open(Some(&db)).unwrap());
     assert!(
         store
-            .bind_instance_history_deletion_coverage_archive(7)
+            .bind_instance_history_deletion_coverage_archive(id)
             .unwrap()
     );
-    let pending = store.instance_history_deletion_boundary_pending().unwrap();
-    record_deletion_coverage_boundary(&weak, dir.path(), 0);
-    if pending {
-        assert!(!store.instance_history_deletion_boundary_pending().unwrap());
-    }
+    assert!(
+        store.instance_history_deletion_boundary_pending().unwrap(),
+        "an upgraded store awaits its boundary"
+    );
+    store
+}
+
+/// #3051 review: with a pending boundary the measure reads the manifest and
+/// records the boundary.
+#[test]
+fn coverage_measure_records_a_pending_boundary() {
+    let tmp = tempfile::tempdir().unwrap();
+    let store = pending_store(&tmp, 7);
+    let weak = std::sync::Arc::downgrade(&store);
+    super::record_deletion_coverage_boundary(&weak, tmp.path(), 0);
+    assert!(!store.instance_history_deletion_boundary_pending().unwrap());
+}
+
+/// #3051 review: the measure holds only a `Weak` store across the manifest
+/// read, so the store can be dropped while a read is blocked (a hung
+/// archive), and the measure then records nothing and does not panic.
+#[test]
+fn a_blocked_coverage_measure_never_keeps_the_store_alive() {
+    use std::sync::{Arc, mpsc};
+
+    let tmp = tempfile::tempdir().unwrap();
+    let store = pending_store(&tmp, 7);
+    let weak = Arc::downgrade(&store);
+    let (entered_tx, entered_rx) = mpsc::channel::<()>();
+    let (release_tx, release_rx) = mpsc::channel::<()>();
+    let measure = std::thread::spawn(move || {
+        super::record_deletion_coverage_boundary_with(&weak, 0, move || {
+            entered_tx.send(()).unwrap();
+            release_rx.recv().unwrap();
+            Ok(0)
+        });
+    });
+    entered_rx.recv().unwrap();
+    // The read is in flight: only this test owns the store.
     assert_eq!(Arc::strong_count(&store), 1);
+    let gone = Arc::downgrade(&store);
     drop(store);
-    // The store is gone: nothing to record, and nothing panics.
-    record_deletion_coverage_boundary(&weak, dir.path(), 0);
+    assert!(gone.upgrade().is_none(), "the store is released mid-read");
+    release_tx.send(()).unwrap();
+    measure.join().unwrap();
 }

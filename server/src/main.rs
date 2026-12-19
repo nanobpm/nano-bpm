@@ -6107,6 +6107,18 @@ fn record_deletion_coverage_boundary(
     dir: &std::path::Path,
     partition: u64,
 ) {
+    record_deletion_coverage_boundary_with(store, partition, || {
+        nano_server_storage::history_cold::manifest_entry_count(dir, partition)
+    });
+}
+
+/// [`record_deletion_coverage_boundary`] with the manifest count injected,
+/// so a test can hold the count blocked and drop the store meanwhile.
+fn record_deletion_coverage_boundary_with(
+    store: &std::sync::Weak<ReadStore>,
+    partition: u64,
+    count: impl FnOnce() -> std::io::Result<u64>,
+) {
     let Some(strong) = store.upgrade() else {
         return;
     };
@@ -6123,7 +6135,7 @@ fn record_deletion_coverage_boundary(
             return;
         }
     }
-    let recorded = nano_server_storage::history_cold::manifest_entry_count(dir, partition)
+    let recorded = count()
         .map_err(|e| e.to_string())
         .and_then(|n| match store.upgrade() {
             Some(store) => store
@@ -6171,14 +6183,22 @@ fn spawn_deletion_coverage_measure(store: Arc<ReadStore>, dir: PathBuf, partitio
 /// boundary so a restart against another archive cannot reuse a manifest
 /// position counted in this one.
 fn history_archive_identity(target: Option<&ArchiveTarget>) -> u64 {
-    let label = match target {
-        Some(ArchiveTarget::Dir(dir)) => format!("dir:{}", dir.display()),
-        Some(ArchiveTarget::Exporter(endpoint)) => format!("exporter:{endpoint}"),
-        Some(ArchiveTarget::S3(cfg)) => format!("s3:{cfg}"),
-        None => "none".to_string(),
+    // #3051 review: hash the path's raw OS bytes, never `Path::display()`,
+    // which is lossy (invalid UTF-8 collapses to U+FFFD) and would let two
+    // distinct directories share an identity. For a UTF-8 path the bytes
+    // are the same as before, so stored identities stay valid.
+    let label: Vec<u8> = match target {
+        Some(ArchiveTarget::Dir(dir)) => {
+            let mut l = b"dir:".to_vec();
+            l.extend_from_slice(dir.as_os_str().as_encoded_bytes());
+            l
+        }
+        Some(ArchiveTarget::Exporter(endpoint)) => format!("exporter:{endpoint}").into_bytes(),
+        Some(ArchiveTarget::S3(cfg)) => format!("s3:{cfg}").into_bytes(),
+        None => b"none".to_vec(),
     };
     let mut h: u64 = 0xcbf2_9ce4_8422_2325;
-    for b in label.bytes() {
+    for &b in &label {
         h ^= u64::from(b);
         h = h.wrapping_mul(0x0000_0100_0000_01b3);
     }
