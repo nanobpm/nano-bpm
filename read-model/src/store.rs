@@ -352,7 +352,11 @@ CREATE TABLE process_instances (
     parent_process_instance_key INTEGER,
     parent_element_instance_key INTEGER,
     suspended_date_ms INTEGER,
-    end_date_ms INTEGER
+    end_date_ms INTEGER,
+    -- #3707: 1 while the row's terminal state was INFERRED by the orphan sweep
+    -- (`reconcile_orphaned_active`), not projected from an engine terminal
+    -- event. Only such a row may be restored to Active by a new activation.
+    sweep_retired INTEGER NOT NULL DEFAULT 0
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
@@ -7355,7 +7359,7 @@ impl ReadStore {
         let mut reconciled = 0usize;
         for k in &orphans {
             if let Ok(1) = tx.cexecute(
-                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                "UPDATE process_instances SET state = ?2, has_incident = 0, sweep_retired = 1, \
                  end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND state = 0",
                 params![*k, completed, now_ms() as i64],
             ) {
@@ -13069,6 +13073,13 @@ fn project_event(
         }
 
         Event::ProcessInstanceCompleted { instance_key } => {
+            // #3707: an engine terminal event makes the row's terminal state
+            // authoritative, so a sweep-inferred retirement is no longer
+            // restorable by a later (replayed) activation.
+            tx.cexecute(
+                "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired = 1",
+                params![*instance_key as i64],
+            )?;
             // `AND state = 0` (Active): only a genuine Active->terminal transition
             // updates a row (1 change => delta -1); a re-delivered completion
             // finds the row already terminal (0 changes) and must not move the
@@ -13098,6 +13109,13 @@ fn project_event(
         }
 
         Event::ProcessInstanceTerminated { instance_key } => {
+            // #3707: an engine terminal event makes the row's terminal state
+            // authoritative, so a sweep-inferred retirement is no longer
+            // restorable by a later (replayed) activation.
+            tx.cexecute(
+                "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired = 1",
+                params![*instance_key as i64],
+            )?;
             // `AND state = 0`: count a genuine Active->Terminated transition only
             // (see ProcessInstanceCompleted).
             let transitioned = tx.cexecute(
@@ -13202,10 +13220,14 @@ fn project_event(
             // it to `Active`, otherwise it reads `COMPLETED` while timers keep
             // firing and tasks keep completing. Only a genuinely new element
             // row counts: a re-delivered activation of an already-projected
-            // element never resurrects a finished instance.
+            // element never resurrects a finished instance. And only a row the
+            // sweep retired (`sweep_retired = 1`) is eligible: a missing element
+            // row does not prove a new activation after a snapshot seed or a
+            // terminal-archive recovery, so an authoritatively completed
+            // instance is never reopened by a replayed old activation.
             if tx.cexecute(
-                "UPDATE process_instances SET state = ?2 \
-                 WHERE key = ?1 AND state = ?3 AND NOT EXISTS \
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0 \
+                 WHERE key = ?1 AND state = ?3 AND sweep_retired = 1 AND NOT EXISTS \
                  (SELECT 1 FROM element_instances WHERE element_instance_key = ?4)",
                 params![
                     *instance_key as i64,
@@ -21204,6 +21226,68 @@ mod definition_xml_tests {
             .unwrap();
         store.export(&[&activating(102)]).unwrap();
         assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+        assert_eq!(store.active_instance_count(), 0);
+        // Not even a never-projected element key reopens it now: the engine's
+        // terminal event made the completion authoritative.
+        store.export(&[&activating(103)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+        assert_eq!(store.active_instance_count(), 0);
+    }
+
+    /// #3707 review: a missing element row does not prove a new activation.
+    /// After a snapshot seed (open tokens only) or a terminal-archive recovery
+    /// (no element history), replaying an OLD activation of an authoritatively
+    /// completed or terminated instance finds no element row. It must never
+    /// reopen the instance: only a sweep-retired row is restorable.
+    #[test]
+    fn replayed_activation_never_reopens_an_authoritatively_terminal_instance() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let activating = |pi: u64, ei: u64| Event::ElementActivating {
+            instance_key: pi,
+            element_instance_key: ei,
+            element_id: "waitPoll".to_string(),
+            scope: pi,
+            race: None,
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &Event::ProcessInstanceCompleted { instance_key: 10 },
+                &created_event(11),
+                &Event::ProcessInstanceTerminated { instance_key: 11 },
+            ])
+            .unwrap();
+        // Element keys never projected: what a seed or archive recovery leaves.
+        store
+            .export(&[&activating(10, 500), &activating(11, 501)])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(
+            store.process_instance(11).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), 0);
+
+        // A sweep-retired row whose genuine completion is then re-delivered is
+        // authoritative too.
+        store.export(&[&created_event(12)]).unwrap();
+        let live = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            1
+        );
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 12 }])
+            .unwrap();
+        store.export(&[&activating(12, 502)]).unwrap();
+        assert_eq!(
+            store.process_instance(12).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
         assert_eq!(store.active_instance_count(), 0);
     }
 
