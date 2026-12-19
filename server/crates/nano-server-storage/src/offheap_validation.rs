@@ -31,7 +31,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 /// write failed on a row, or the store wiring changed) every row is checked.
 /// Returns the indices to check, ascending.
 pub fn rows_to_check(validated: &[bool], revalidate_all: bool) -> Vec<usize> {
-    let mut out = Vec::new();
+    // Sized up front: at most one index per row, so `push` never reallocates
+    // (and the Kani harness need not model reallocation, #3579).
+    let mut out = Vec::with_capacity(validated.len());
     let mut i = 0usize;
     while i < validated.len() {
         let known_present = match validated.get(i) {
@@ -96,7 +98,9 @@ mod tests {
 mod proofs {
     use super::*;
 
-    /// No panic, and every unvalidated row is checked (bound: 4 rows).
+    /// No panic, and exactly the unvalidated rows are checked, ascending
+    /// (bound: 4 rows). Checked by walking `out` in lock-step with the rows,
+    /// not with `contains`, so the formula stays linear in the bound.
     #[kani::proof]
     #[kani::unwind(6)]
     fn offheap_rows_to_check_covers_unvalidated() {
@@ -104,12 +108,15 @@ mod proofs {
         let all: bool = kani::any();
         let out = rows_to_check(&validated, all);
         let mut i = 0;
+        let mut j = 0;
         while i < 4 {
             if all || !validated[i] {
-                assert!(out.contains(&i));
+                assert!(j < out.len() && out[j] == i);
+                j += 1;
             }
             i += 1;
         }
+        assert!(j == out.len());
         kani::cover!(!all && out.len() == 2);
     }
 }
