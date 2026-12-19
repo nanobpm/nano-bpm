@@ -21,9 +21,11 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { createHash, generateKeyPairSync, randomBytes, sign, type KeyObject } from "node:crypto";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server } from "node:http";
-import { createServer as createNetServer, connect } from "node:net";
+import { createServer as createNetServer } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+
+import { waitForPort, waitForTls } from "./readiness";
 
 /** The OIDC client id the console registers with the IdP. */
 export const CLIENT_ID = "nano-console";
@@ -49,23 +51,6 @@ export async function freePort(): Promise<number> {
       s.close(() => resolve(port));
     });
   });
-}
-
-async function waitForPort(port: number, what: string, timeoutMs = 30_000): Promise<void> {
-  const deadline = Date.now() + timeoutMs;
-  for (;;) {
-    const ok = await new Promise<boolean>((resolve) => {
-      const c = connect(port, "127.0.0.1");
-      c.once("connect", () => {
-        c.destroy();
-        resolve(true);
-      });
-      c.once("error", () => resolve(false));
-    });
-    if (ok) return;
-    if (Date.now() > deadline) throw new Error(`${what} did not listen on ${port}`);
-    await new Promise((r) => setTimeout(r, 100));
-  }
 }
 
 const b64url = (b: Buffer | string) => Buffer.from(b).toString("base64url");
@@ -378,7 +363,8 @@ export class Proxy {
         // A missing/non-executable binary emits `error`, not `exit`.
         proc.once("error", (err) => reject(new Error(`caddy failed to start: ${err.message}`)));
       });
-      await Promise.race([waitForPort(listen, "caddy"), exited]);
+      // TLS, not TCP: Caddy listens before its internal cert exists (#3763).
+      await Promise.race([waitForTls(listen, "caddy"), exited]);
       return new Proxy(proc, listen, dir);
     } catch (e) {
       // As in Gateway.boot: a failed readiness check would leave the child
