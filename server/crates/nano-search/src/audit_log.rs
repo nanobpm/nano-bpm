@@ -12,7 +12,7 @@ use crate::{convert::ms_to_datetime, models, query, types};
 pub fn search_audit_logs(
     rows: &[readstore::AuditLogRow],
     body: Option<&models::AuditLogSearchQueryRequest>,
-) -> models::AuditLogSearchQueryResult {
+) -> Result<models::AuditLogSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     run(
         rows,
@@ -27,7 +27,7 @@ pub fn search_audit_logs(
 pub fn search_user_task_audit_logs(
     rows: &[readstore::AuditLogRow],
     body: Option<&models::UserTaskAuditLogSearchQueryRequest>,
-) -> models::AuditLogSearchQueryResult {
+) -> Result<models::AuditLogSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     run(
         rows,
@@ -42,7 +42,7 @@ fn run(
     keep: impl Fn(&readstore::AuditLogRow) -> bool,
     sort: Option<&Vec<models::AuditLogSearchQuerySortRequest>>,
     page: Option<&models::SearchQueryPageRequest>,
-) -> models::AuditLogSearchQueryResult {
+) -> Result<models::AuditLogSearchQueryResult, query::InvalidCursor> {
     let mut matched: Vec<&readstore::AuditLogRow> = rows.iter().filter(|r| keep(r)).collect();
     let sort = query::sort_keys(sort, |r: &models::AuditLogSearchQuerySortRequest| {
         (r.field.clone(), r.order)
@@ -55,9 +55,9 @@ fn run(
     );
     let sorted: Vec<(u64, &readstore::AuditLogRow)> =
         matched.into_iter().map(|r| (r.key, r)).collect();
-    let page = query::paginate(sorted, page);
+    let page = query::paginate(sorted, page)?;
     let items = page.items.into_iter().map(audit_log_result).collect();
-    models::AuditLogSearchQueryResult::new(page.response, items)
+    Ok(models::AuditLogSearchQueryResult::new(page.response, items))
 }
 
 fn s(key: Option<u64>) -> Option<String> {

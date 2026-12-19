@@ -47,6 +47,12 @@ impl IdentityProblem {
     }
 }
 
+impl From<crate::query::InvalidCursor> for IdentityProblem {
+    fn from(e: crate::query::InvalidCursor) -> Self {
+        IdentityProblem::invalid(e.detail())
+    }
+}
+
 impl std::fmt::Display for IdentityProblem {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(&self.detail)

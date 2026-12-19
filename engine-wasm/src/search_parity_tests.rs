@@ -898,7 +898,8 @@ fn core_searches_match_the_server_for_every_spec_operator_sort_and_page() {
         }),
         server: Box::new(|b| {
             let body = server_body::<models::UserTaskSearchQuery>(b)?;
-            let r = nanobpmn_search::user_task::search_user_tasks(src, body.as_ref());
+            let r = nanobpmn_search::user_task::search_user_tasks(src, body.as_ref())
+                .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(r).unwrap())
         }),
         sample: sample(eng.borrow_mut().search_user_tasks_json("{}").unwrap()),
@@ -915,7 +916,8 @@ fn core_searches_match_the_server_for_every_spec_operator_sort_and_page() {
         }),
         server: Box::new(|b| {
             let body = server_body::<models::ProcessInstanceSearchQuery>(b)?;
-            let r = nanobpmn_search::process_instance::search_process_instances(src, body.as_ref());
+            let r = nanobpmn_search::process_instance::search_process_instances(src, body.as_ref())
+                .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(r).unwrap())
         }),
         sample: sample(
@@ -940,7 +942,8 @@ fn core_searches_match_the_server_for_every_spec_operator_sort_and_page() {
         }),
         server: Box::new(move |b| {
             let body = server_body::<models::VariableSearchQuery>(b)?;
-            let r = nanobpmn_search::variable::search_variables(src, truncate, body.as_ref());
+            let r = nanobpmn_search::variable::search_variables(src, truncate, body.as_ref())
+                .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(r).unwrap())
         }),
         sample: sample(
@@ -1082,7 +1085,8 @@ fn incident_search_matches_the_server_for_every_spec_operator_sort_and_page() {
         }),
         server: Box::new(|b| {
             let body = server_body::<models::IncidentSearchQuery>(b)?;
-            let r = nanobpmn_search::incident::search_incidents(src, body.as_ref());
+            let r = nanobpmn_search::incident::search_incidents(src, body.as_ref())
+                .map_err(|e| e.to_string())?;
             Ok(serde_json::to_value(r).unwrap())
         }),
         sample: all["items"][1].clone(),

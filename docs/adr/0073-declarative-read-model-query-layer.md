@@ -1,0 +1,161 @@
+# ADR 0073 — Declarative, pushdown-first read-model query layer
+
+Status: **Accepted**
+Date: 2026-12-18
+Relates to: epic https://github.com/nanobpm/nano-bpm/issues/3641 (this decision); the opt-in
+pushdown layer, https://github.com/nanobpm/nano-bpm/issues/1890; ADR 0064 (separate cargo
+workspaces).
+
+## Context
+
+The read model (`read-model/`, one SQLite database per partition) answers every search route of the
+gateway and of engine-wasm. Today most search handlers call an unbounded full-table loader
+(`element_instances()`, `jobs()`, `try_agent_instances()`, `message_subscriptions()`,
+`decision_instances()`, `process_instances()`, `incidents()`, `user_tasks()`, …), and
+`server/crates/nano-search` filters, sorts and pages the whole table in memory. The opt-in pushdown
+layer (`nano-search/src/pushdown.rs`, #1890) narrows candidates by equality for a few endpoints only.
+At production scale (about 1.5M element instances, 600k jobs, 20k agent instances of ~25KB each) a
+single search reads and deserialises the whole table while it holds the store's only connection
+lock, so one slow search stalls every other route.
+
+Fixing routes one by one does not scale and drifts: each fix invents its own SQL, its own paging and
+its own idea of which filters are "safe" to push down.
+
+## Decision
+
+### 1. One declarative layer, one compiler
+
+Each searchable resource is **declared**, not hand-coded (`read-model/src/query/field.rs`):
+
+- `ResourceDecl { name, table, key_column, fields }` — one table and its unique integer key.
+- `FieldDecl { name, column, ty, ops, sortable }` — the API field, the column (or deterministic
+  expression) it reads, its type, the operators pushed into SQL, and whether it may be a sort key
+  (a sort column must be NOT NULL, because row-value keyset comparison does not order NULLs).
+- `IndexDecl { name, table, columns, where_clause }` — declared **next to the fields** it serves.
+
+One compiler (`query::compile`) turns a `QuerySpec` (a conjunction of `Predicate`s, a `Sort`, a
+cursor, a direction and a page size) into:
+
+- `WHERE` — `=`, `IS NOT`, `<`/`<=`/`>`/`>=`, `IN`, null-safe `NOT IN`, `IS NULL`/`IS NOT NULL`.
+  Values are type-checked against the field; NULL is only expressible as `IsNull`. Camunda `$like`
+  is never pushed down: SQLite `GLOB` stops at an embedded NUL and `LIKE` is case-insensitive, so
+  both disagree with the in-memory matcher; `$like` is always a residual predicate. Fields of type
+  `ColumnType::Key` (engine keys, `u64` stored as `i64`) compare and sort in unsigned order in SQL,
+  in cursors and in the in-memory order (`value_cmp`), like the implicit key tie-breaker.
+- `ORDER BY sort dir, key dir` — the key is always the tie-breaker.
+- keyset pagination — `(sort, key) > (?, ?) LIMIT n + 1` (`<` for descending, flipped and reversed
+  for `searchBefore`), never `OFFSET`. The extra row answers "has more" without a `COUNT`.
+
+Unknown fields and unsortable sorts are **errors** (fail closed), never ignored.
+
+### 2. In-memory matcher fallback, and the matcher stays the reference
+
+A predicate whose operator a field does not push down is returned as the **residual**. The read API
+evaluates it in memory over the pushed-down candidate set, in keyset chunks, until a page is full.
+The existing nano-search matchers remain the reference semantics: every family migration proves the
+layer equal to them with the differential harness (§7) before it switches a route.
+
+### 3. Narrow, then fetch — under an explicit row budget
+
+`query::select_page` reads in two phases. Phase 1 selects only `(key, sort)`. Phase 2 hands the
+page's keys to the caller's `fetch`, so wide columns (agent-instance blobs, variables) are read for
+the returned page only. Phase 1 runs under an explicit `RowBudget`: a search that would scan more
+candidates than its budget fails with `ReadModelError::RowBudgetExceeded`; it never degrades into a
+silent full scan.
+
+### 4. No unbounded loaders on request paths
+
+Once every family has migrated, the unbounded `Vec` loaders become unreachable from request and
+non-test server code, and a CI guard fails any server path that calls one (task
+`remove-loaders-guard`).
+
+### 5. Indexes declared with fields, applied idempotently
+
+Each family's `INDEXES` are created at every store open by `query::resources::apply_indexes`
+(`CREATE INDEX IF NOT EXISTS`). They live outside `SCHEMA` and the migration list in `store.rs`,
+so a family adds an index without editing either. Names carry the `qx_` prefix, so they can never
+collide with a `SCHEMA` index.
+
+### 6. Read-only WAL connection pool
+
+The layer executes only through `ReadStore::with_read_conn` (`read-model/src/query/conn.rs`). It is
+backed by the store's single connection today; the `read-pool` task swaps the backing for a pool of
+read-only WAL connections, separate from the writer, without changing the signature.
+
+### 7. Observability, harnesses and benchmark
+
+- Every search returns `QueryStats` (rows scanned, rows returned, statements, residual predicates
+  and, on request, the `EXPLAIN QUERY PLAN`). The `metrics-bench` task wires them into per-route
+  rows-scanned/returned metrics and a slow-query WARN carrying the route and plan.
+- `query::testing::differential_walk` compares the layer with the in-memory reference over every
+  page, forwards and backwards (results, order, `has_more`), per operator.
+- `query::testing::{explain_spec, plan_uses_index, plan_scans}` assert that each declared filter
+  is served by its index and never by a table scan.
+- An nwf-scale CI benchmark pre-registers every search route with a latency budget.
+
+### 8. engine-wasm parity through `source.rs`
+
+`nano-search`'s `ReadSource` gains `select_keys` (phase 1). The gateway's sharded read model runs it
+on every shard and merges the pages (`query::merge_key_pages`, proven equal to a single store);
+engine-wasm's in-memory `ReadStore` runs it directly. Both keep one pipeline.
+
+## Seams (shared by every task of the epic)
+
+**(a) Connection contract.** The query layer executes only through
+
+```rust
+impl ReadStore {
+    pub fn with_read_conn<R>(
+        &self,
+        f: impl FnOnce(&rusqlite::Connection) -> Result<R, ReadModelError>,
+    ) -> Result<R, ReadModelError>;
+}
+```
+
+Nothing in `read-model/src/query/` takes the writer lock directly.
+
+**(b) Per-family declaration modules.**
+`read-model/src/query/resources/{jobs,message_subscriptions,decisions,process,element_instances,remaining,agent_wait}.rs`
+each own `pub const RESOURCES: &[ResourceDecl]` and `pub const INDEXES: &[IndexDecl]`, registered in
+`read-model/src/query/resources/mod.rs` (`FAMILIES`).
+
+**(c) Per-family handler modules.**
+`server/src/search/{jobs,message_subscriptions,decisions,process,element_instances,remaining,agent_wait}.rs`
+hold the handlers as `impl ServerImpl` blocks; `main.rs` only declares `mod search` and the
+generated API trait impl dispatches to the `*_impl` methods. A family migration never edits
+`main.rs`.
+
+**(d) `pushdown.rs`.** Migrations stop calling it from their own handler module but never delete
+its code; `remove-loaders-guard` removes what is dead.
+
+**(e) Route registry and benchmark** live in the server workspace (`metrics-bench`).
+
+### Handler-to-family table (as moved out of `server/src/main.rs`)
+
+| File | Functions |
+|---|---|
+| `server/src/search/jobs.rs` | `search_jobs_impl` |
+| `server/src/search/message_subscriptions.rs` | `search_message_subscriptions_impl`, `search_correlated_message_subscriptions_impl`, `matched_message_subscriptions` |
+| `server/src/search/decisions.rs` | `search_decision_instances_impl`, `search_decision_definitions_impl`, `search_decision_requirements_impl` |
+| `server/src/search/process.rs` | `search_process_instances_impl`, `search_process_definitions_impl` |
+| `server/src/search/element_instances.rs` | `search_element_instances_impl`, `search_element_instance_incidents_impl`, `get_process_definition_statistics_impl`, `get_process_instance_statistics_impl` (flow-node statistics) |
+| `server/src/search/remaining.rs` | `search_incidents_impl`, `search_user_tasks_impl`, `search_variables_impl`, `search_resources_impl`, `search_cluster_variables_impl`, `search_audit_logs_impl`, `search_user_task_audit_logs_impl`, `search_agent_instance_history_impl`, `search_batch_operations_impl`, `search_batch_operation_items_impl` |
+| `server/src/search/agent_wait.rs` | `search_agent_instances_impl`, `search_element_instance_wait_states_impl`, `collect_wait_states` |
+
+On `main` each of these had exactly one definition (no cfg-split variants), and there are no
+separate event-wait or message-start-subscription search handlers. Two handlers stay in `main.rs`
+on purpose: `list_secrets_impl` (reads the secret store, not the read model) and
+`get_process_instance_wait_state_statistics_impl` (a statistics route that calls
+`collect_wait_states`). Non-search loader callers (`created_jobs_in_window`,
+`update_jobs_batch_operation_impl`, `resolve_incident_operator`, get-by-key,
+`server/src/instance_collection.rs`, …) are not moved; `remove-loaders-guard` owns them.
+
+## Consequences
+
+- Every search route costs O(page + index seek) once migrated, and the cost is visible per route.
+- A family migration is a change to three files (declarations, handler, route registry) plus tests,
+  so seven migrations can run in parallel without conflicts.
+- SQL semantics must match the matchers exactly; the differential harness is the gate, and a
+  predicate the compiler cannot express exactly stays residual.
+- Phase 1 on the sharded gateway runs once per shard and merges, so each shard reads at most one
+  page (plus residual chunks) per request.
