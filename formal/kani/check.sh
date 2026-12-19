@@ -79,6 +79,8 @@ ALL_HARNESSES=(
   message_start_instances_share_one_root
   listener_chain_order_is_a_grouped_permutation
   event_gateway_trigger_first_wins
+  boundary_canceling_gate_decision_total_and_sound
+  boundary_canceling_last_deferred_chain_is_none_deferring
   mi_start_total_and_sound
   compensation_trigger_order_total_and_sound
   stranded_completion_total_and_sound

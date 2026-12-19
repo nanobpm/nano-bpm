@@ -3895,9 +3895,8 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // #3464: the leader's replicated decision
                                 // whether this command may latch the boundary
                                 // `canceling`-listener deferral.
-                                journal.set_boundary_canceling_listeners(
-                                    boundary_canceling_listeners,
-                                );
+                                journal
+                                    .set_boundary_canceling_listeners(boundary_canceling_listeners);
                                 journal.set_message_correlation_ack_v2(message_correlation_ack_v2);
                                 // #2404: the leader's replicated decision
                                 // whether this command may latch the
