@@ -7535,7 +7535,7 @@ impl ReadStore {
         let mut restored = 0usize;
         for k in live {
             if let Ok(1) = tx.cexecute(
-                "UPDATE process_instances SET state = ?2, sweep_retired = 0 \
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0, end_date_ms = NULL \
                  WHERE key = ?1 AND state = ?3",
                 params![*k as i64, active, completed],
             ) {
@@ -13257,8 +13257,9 @@ fn project_event(
             // authoritative, so a sweep-inferred retirement is no longer
             // restorable by a later (replayed) activation.
             tx.cexecute(
-                "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired != 0",
-                params![*instance_key as i64],
+                "UPDATE process_instances SET sweep_retired = 0, \
+                 end_date_ms = MAX(?2, start_date_ms) WHERE key = ?1 AND sweep_retired != 0",
+                params![*instance_key as i64, now_ms as i64],
             )?;
             settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
             // `AND state = 0` (Active): only a genuine Active->terminal transition
@@ -13298,11 +13299,12 @@ fn project_event(
             // still visible to the guard). The gauge is not moved: the sweep
             // already took the row out of the in-flight count.
             tx.cexecute(
-                "UPDATE process_instances SET state = ?2, has_incident = 0, sweep_retired = 0 \
-                 WHERE key = ?1 AND sweep_retired != 0",
+                "UPDATE process_instances SET state = ?2, has_incident = 0, sweep_retired = 0, \
+                 end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND sweep_retired != 0",
                 params![
                     *instance_key as i64,
-                    instance_state_code(ProcessInstanceState::Terminated)
+                    instance_state_code(ProcessInstanceState::Terminated),
+                    now_ms as i64
                 ],
             )?;
             settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
@@ -13421,7 +13423,7 @@ fn project_event(
             // terminal-archive recovery, so an authoritatively completed
             // instance is never reopened by a replayed old activation.
             if tx.cexecute(
-                "UPDATE process_instances SET state = ?2, sweep_retired = 0 \
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0, end_date_ms = NULL \
                  WHERE key = ?1 AND state = ?3 AND sweep_retired > 0 AND NOT EXISTS \
                  (SELECT 1 FROM element_instances WHERE element_instance_key = ?4)",
                 params![
@@ -21411,6 +21413,9 @@ mod definition_xml_tests {
         store.export(&[&activating(101)]).unwrap();
         assert_eq!(state(&store), Some(ProcessInstanceState::Active));
         assert_eq!(store.active_instance_count(), 1);
+        // A running instance carries no end date: the sweep's inferred one
+        // is cleared with the restoration.
+        assert_eq!(store.process_instance(10).unwrap().end_date_ms, None);
         // A further activation does not double-count.
         store.export(&[&activating(102)]).unwrap();
         assert_eq!(store.active_instance_count(), 1);
@@ -21569,7 +21574,8 @@ mod definition_xml_tests {
             .lock()
             .unwrap()
             .execute(
-                "UPDATE process_instances SET state = ?2, sweep_retired = 0 WHERE key = ?1",
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0, \
+                 end_date_ms = start_date_ms WHERE key = ?1",
                 rusqlite::params![
                     10i64,
                     super::instance_state_code(ProcessInstanceState::Completed)
@@ -21585,6 +21591,7 @@ mod definition_xml_tests {
             store.process_instance(10).map(|r| r.state),
             Some(ProcessInstanceState::Active)
         );
+        assert_eq!(store.process_instance(10).unwrap().end_date_ms, None);
         assert_eq!(
             store.process_instance(11).map(|r| r.state),
             Some(ProcessInstanceState::Completed)
@@ -21593,6 +21600,51 @@ mod definition_xml_tests {
         // Idempotent.
         assert_eq!(store.restore_live_completed(&[10]), 0);
         assert_eq!(store.active_instance_count(), 1);
+    }
+
+    /// #3707 review: a genuine completion or termination arriving after the
+    /// sweep retired the row replaces the sweep's inferred end date with the
+    /// engine's terminal instant (the `state = 0` update skips the row).
+    #[test]
+    fn terminal_event_after_sweep_replaces_inferred_end_date() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        for (terminal, want) in [
+            (
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+                ProcessInstanceState::Completed,
+            ),
+            (
+                Event::ProcessInstanceTerminated { instance_key: 10 },
+                ProcessInstanceState::Terminated,
+            ),
+        ] {
+            let store = ReadStore::open(None).unwrap();
+            store.export(&[&created_event(10)]).unwrap();
+            let live = std::collections::BTreeSet::new();
+            assert_eq!(
+                store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+                1
+            );
+            // Pin the sweep's inferred end date to a sentinel below any clock
+            // reading, so the terminal event's own instant is observable.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE process_instances SET start_date_ms = 0, end_date_ms = 1 WHERE key = 10",
+                    [],
+                )
+                .unwrap();
+            store.export(&[&terminal]).unwrap();
+            let row = store.process_instance(10).unwrap();
+            assert_eq!(row.state, want);
+            let end = row.end_date_ms.unwrap();
+            assert!(
+                end > 1,
+                "terminal event must restamp the end date, got {end}"
+            );
+        }
     }
 
     /// #3707 review: a sweep-retired row must survive terminal pruning until
