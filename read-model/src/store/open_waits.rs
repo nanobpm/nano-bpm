@@ -194,11 +194,7 @@ fn unsigned_after(col: &str, cursor: i64) -> String {
 
 /// The `WHERE` clauses of one source in one `element_instance_key` sign
 /// segment, or `None` when the cursor lies beyond the whole segment.
-fn segment_clauses(
-    src: &Source,
-    q: &OpenWaitQuery<'_>,
-    negative: bool,
-) -> Option<Vec<String>> {
+fn segment_clauses(src: &Source, q: &OpenWaitQuery<'_>, negative: bool) -> Option<Vec<String>> {
     let eik = "element_instance_key";
     let mut clauses = Vec::new();
     if let Some(open) = &src.open {
@@ -431,7 +427,11 @@ mod tests {
                     let instance = k % 12 + 1;
                     // Element instances shared by groups of three rows, half of
                     // them in the negative (high-partition) half.
-                    let eik = if k % 2 == 0 { k / 3 + 1 } else { high(k / 3 + 1) };
+                    let eik = if k % 2 == 0 {
+                        k / 3 + 1
+                    } else {
+                        high(k / 3 + 1)
+                    };
                     let open = k % 3 != 0;
                     let js = if !open {
                         job_state_code(JobState::Completed)

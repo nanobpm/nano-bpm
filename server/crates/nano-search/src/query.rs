@@ -1840,6 +1840,28 @@ pub fn positional_window(page: Option<&models::SearchQueryPageRequest>) -> Optio
     }
 }
 
+/// The keyset window of a page request over a list in its default key order
+/// (#3756): the forward cursor to resume after (`None`: from the start) and
+/// the page size, or `None` when the request cannot be served by a keyset
+/// read (a non-zero `from` offset, or a backward cursor) and the caller must
+/// fall back to [`paginate`]. An undecodable cursor is an [`InvalidCursor`],
+/// as in [`paginate`].
+pub fn keyset_window<K: CursorKey>(
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Result<Option<(Option<K>, usize)>, InvalidCursor> {
+    match page {
+        Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
+            let after = decode_page_cursor("after", p.after.as_deref(), K::decode)?;
+            Ok(Some((after, clamp_page_limit(p.limit))))
+        }
+        Some(models::SearchQueryPageRequest::CursorBackwardPagination(_)) => Ok(None),
+        _ => Ok(match positional_window(page) {
+            Some((0, limit)) => Some((None, limit)),
+            _ => None,
+        }),
+    }
+}
+
 /// The page envelope for a window of `total` matches whose first / last row
 /// keys are `first` / `last` (cursors are the encoded keys).
 pub fn page_response<K: CursorKey>(
@@ -2071,6 +2093,42 @@ mod tests {
 
     /// #3277: `$neq` on a set-valued field excludes a listener carrying the
     /// value among others; positive operators remain existential.
+    /// #3756: a keyset window is a first page or a forward cursor page;
+    /// an offset or a backward cursor falls back to `paginate`.
+    #[test]
+    fn keyset_window_classifies_page_requests() {
+        let req = |v: serde_json::Value| -> models::SearchQueryPageRequest {
+            serde_json::from_value(v).expect("page request")
+        };
+        let w = |p: Option<&models::SearchQueryPageRequest>| keyset_window::<(u64, u64)>(p);
+        assert_eq!(w(None), Ok(Some((None, DEFAULT_PAGE_LIMIT))));
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"limit": 7})))),
+            Ok(Some((None, 7)))
+        );
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"from": 0, "limit": 7})))),
+            Ok(Some((None, 7)))
+        );
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"from": 3, "limit": 7})))),
+            Ok(None)
+        );
+        let after = (5u64, u64::MAX).encode();
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"after": after, "limit": 2})))),
+            Ok(Some((Some((5, u64::MAX)), 2)))
+        );
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"before": after, "limit": 2})))),
+            Ok(None)
+        );
+        assert_eq!(
+            w(Some(&req(serde_json::json!({"after": "bm90", "limit": 2})))),
+            Err(InvalidCursor { field: "after" })
+        );
+    }
+
     #[test]
     fn event_type_neq_excludes_over_the_whole_set() {
         let f = |j: serde_json::Value| -> Option<Vec<models::GlobalTaskListenerEventTypeFilterProperty>> {

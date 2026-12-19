@@ -37330,7 +37330,12 @@ mod open_wait_rows_tests {
         let store = fixture();
         for scoped in [false, true] {
             let jobs = plan(&store, &open_jobs_sql(scoped), scoped);
-            assert!(jobs.contains("idx_jobs_open"), "jobs plan: {jobs}");
+            // Either open-rows partial index serves it (#3756 added the
+            // wait-order one, `qx_jobs_open_wait_order`).
+            assert!(
+                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_wait_order"),
+                "jobs plan: {jobs}"
+            );
             // A scan of the (open-rows-only) partial index is fine; a bare
             // table scan is the #3634 defect.
             assert!(
@@ -37338,7 +37343,11 @@ mod open_wait_rows_tests {
                 "jobs plan: {jobs}"
             );
             let tasks = plan(&store, &open_user_tasks_sql(scoped), scoped);
-            assert!(tasks.contains("idx_user_tasks_open"), "tasks plan: {tasks}");
+            assert!(
+                tasks.contains("idx_user_tasks_open")
+                    || tasks.contains("qx_user_tasks_open_wait_order"),
+                "tasks plan: {tasks}"
+            );
             assert!(
                 !tasks.split(" | ").any(|r| r == "SCAN user_tasks"),
                 "tasks plan: {tasks}"
