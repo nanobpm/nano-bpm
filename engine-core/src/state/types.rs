@@ -3292,7 +3292,7 @@ pub struct BufferedMessage {
     pub variables: BTreeMap<String, crate::model::Value>,
     /// Instances this message already correlated to (Zeebe
     /// `existMessageCorrelation`): never correlated to them again.
-    pub correlated_instances: BTreeSet<Key>,
+    pub correlated_instances: SharedSet<Key>,
     /// Message-partition-local enqueue order (#1874): the position of this
     /// message's `MessageBuffered` among every message this partition ever
     /// buffered. Buffered correlation takes the OLDEST eligible message by

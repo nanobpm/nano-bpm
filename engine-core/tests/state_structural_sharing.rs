@@ -43,14 +43,36 @@ const STRUCTS: &[(&str, &str)] = &[
         "GlobalTaskListenerState",
     ),
     (include_str!("../src/state/types.rs"), "DeferredStartQueue"),
+    // Value of `State::buffered_messages`: its `correlated_instances` grows with
+    // every correlation, so a post-snapshot `get_mut` must not deep-clone it.
+    (include_str!("../src/state/types.rs"), "BufferedMessage"),
 ];
 
-/// Fields that are deliberately not shared, each bounded by construction.
-const ALLOWED: &[(&str, &str)] = &[
+/// `(struct, field, inner type)`: a deliberately unshared inner type, bounded
+/// by construction. Only that exact inner type is exempt; the rest of the
+/// field's type (e.g. its outer map) is still checked.
+const ALLOWED: &[(&str, &str, &str)] = &[
     // Per-job inner `Vec`: capped at `SETTLED_TOKENS_PER_JOB_CAP` lease tokens,
     // so a path copy clones a constant-size value.
-    ("State", "settled_jobs"),
+    ("State", "settled_jobs", "Vec<JobSettlement>"),
+    // Published variables: fixed at publish time, never mutated in place.
+    (
+        "BufferedMessage",
+        "variables",
+        "BTreeMap<String, crate::model::Value>",
+    ),
 ];
+
+/// `ty` with the exempt inner type of `struct_name::field` blanked out.
+fn without_allowed(struct_name: &str, field: &str, ty: &str) -> String {
+    let mut ty = ty.to_owned();
+    for (s, f, inner) in ALLOWED {
+        if *s == struct_name && *f == field {
+            ty = ty.replace(inner, "_");
+        }
+    }
+    ty
+}
 
 const DEEP: &[&str] = &[
     "BTreeMap<",
@@ -62,7 +84,7 @@ const DEEP: &[&str] = &[
 ];
 
 /// `(field, type)` of every field declared in `struct name { … }` in `src`,
-/// joining a type that wraps onto the next line.
+/// joining a type that wraps over several lines up to its top-level comma.
 fn fields(src: &str, name: &str) -> Vec<(String, String)> {
     let header = format!("pub struct {name} {{");
     let start = src
@@ -91,12 +113,36 @@ fn fields(src: &str, name: &str) -> Vec<(String, String)> {
             continue;
         }
         let mut ty = ty.trim().to_owned();
-        if ty.is_empty() {
-            ty = lines.next().unwrap_or_default().to_owned();
+        // Accumulate until the type closes with a comma at bracket depth 0.
+        while !type_complete(&ty) {
+            let Some(next) = lines.next() else { break };
+            if next.starts_with("//") {
+                continue;
+            }
+            ty.push(' ');
+            ty.push_str(next);
         }
+        let ty = ty.trim().trim_end_matches(',').trim().to_owned();
         out.push((field.to_owned(), ty));
     }
     out
+}
+
+/// Whether `ty` ends in a comma outside every `<>`/`()`/`[]` pair.
+fn type_complete(ty: &str) -> bool {
+    let mut depth: i64 = 0;
+    let mut last_top_comma = false;
+    for c in ty.chars() {
+        last_top_comma = false;
+        match c {
+            '<' | '(' | '[' => depth += 1,
+            '>' | ')' | ']' => depth -= 1,
+            ',' if depth == 0 => last_top_comma = true,
+            c if c.is_whitespace() => continue,
+            _ => {}
+        }
+    }
+    last_top_comma
 }
 
 fn is_deep(ty: &str) -> bool {
@@ -120,7 +166,7 @@ fn snapshot_cloned_collections_are_structurally_shared() {
         let fs = fields(src, name);
         assert!(!fs.is_empty(), "no fields parsed for {name}");
         for (field, ty) in fs {
-            if is_deep(&ty) && !ALLOWED.contains(&(name, field.as_str())) {
+            if is_deep(&without_allowed(name, &field, &ty)) {
                 deep.push(format!("{name}::{field}: {ty}"));
             }
         }
@@ -133,11 +179,20 @@ fn snapshot_cloned_collections_are_structurally_shared() {
 
 #[test]
 fn guard_detects_a_deep_field() {
-    let src = "pub struct S {\n    /// doc\n    pub a: crate::shared_map::SharedMap<u64, u64>,\n    pub b:\n        std::collections::BTreeMap<u64, u64>,\n    c: [BTreeSet<(u64, u64)>; 3],\n    d: SharedMap<String, BTreeMap<String, u64>>,\n    e: SharedMap<String, MyVec<u64>>,\n}\n";
+    let src = "pub struct S {\n    /// doc\n    pub a: crate::shared_map::SharedMap<u64, u64>,\n    pub b:\n        std::collections::BTreeMap<u64, u64>,\n    c: [BTreeSet<(u64, u64)>; 3],\n    d: SharedMap<String, BTreeMap<String, u64>>,\n    e: SharedMap<String, MyVec<u64>>,\n    f: SharedMap<\n        String,\n        BTreeMap<String, u64>,\n    >,\n    g: SharedMap<String, u64>,\n}\n";
     let deep: Vec<_> = fields(src, "S")
         .into_iter()
         .filter(|(_, ty)| is_deep(ty))
         .map(|(f, _)| f)
         .collect();
-    assert_eq!(deep, ["b", "c", "d"]);
+    assert_eq!(deep, ["b", "c", "d", "f"]);
+}
+
+#[test]
+fn allowed_inner_type_does_not_exempt_the_outer_map() {
+    // The original O(n)-clone `settled_jobs` shape must still fail.
+    let ty = "BTreeMap<Key, Vec<JobSettlement>>";
+    assert!(is_deep(&without_allowed("State", "settled_jobs", ty)));
+    let ty = "SharedMap<Key, Vec<JobSettlement>>";
+    assert!(!is_deep(&without_allowed("State", "settled_jobs", ty)));
 }
