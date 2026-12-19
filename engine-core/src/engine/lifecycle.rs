@@ -434,18 +434,14 @@ impl Engine {
             emitted = emitted.saturating_add(1);
         }
         self.deferred_drain_drops = self.deferred_drain_drops.saturating_add(emitted);
-        // A live successor is started under a byte budget only by a chunk
-        // that dropped nothing and has room for its removal, lock and start
-        // (r4979434019, r4985072302); otherwise it goes to a fresh chunk,
-        // which always starts it (forced progress).
+        // A live successor is started under a byte budget only by a fresh
+        // chunk that dropped nothing (#3737): its start's output (instance
+        // creation, activations, jobs) is model-dependent and cannot be
+        // estimated up front, so a releasing command that already spent
+        // part of its budget never starts it inline (r4979434019,
+        // r4985072302). The fresh chunk always starts it (forced progress).
         let start_fits = match budget {
-            Some((_, Some(limit), spent)) => {
-                emitted == 0
-                    && (fresh
-                        || selected.is_some_and(|i| {
-                            self.deferred_start_fits(&process_id, &correlation_key, i, spent, limit)
-                        }))
-            }
+            Some((_, Some(_), _)) => emitted == 0 && fresh,
             _ => true,
         };
         if emitted < total || more || (selected.is_some() && !start_fits) {
@@ -520,51 +516,6 @@ impl Engine {
         };
         self.deferred_drain_memo = (log.len(), bytes);
         bytes
-    }
-
-    /// Whether starting the deferred entry at `index` fits the remaining
-    /// byte budget of a releasing command (r4985072302): its removal, lock
-    /// acquisition and an estimate of the start, at least its variables
-    /// once more than the removal record already carries.
-    fn deferred_start_fits(
-        &self,
-        process_id: &str,
-        correlation_key: &str,
-        index: usize,
-        spent: u64,
-        limit: u64,
-    ) -> bool {
-        let Some(d) = self
-            .state
-            .message_start_deferred
-            .get(process_id)
-            .and_then(|m| m.get(correlation_key))
-            .and_then(|q| q.get(index))
-        else {
-            return false;
-        };
-        let removal = Event::MessageStartDeferredRemoved {
-            partition: self.partition_id,
-            process_id: process_id.to_string(),
-            correlation_key: correlation_key.to_string(),
-            message_key: d.message_key,
-        };
-        let acquired = Event::MessageStartLockAcquired {
-            partition: self.partition_id,
-            process_id: process_id.to_string(),
-            correlation_key: correlation_key.to_string(),
-            message_key: d.message_key,
-        };
-        // The start carries the payload at least once more.
-        let start = Event::VariablesUpdated {
-            instance_key: Key::MAX,
-            variables: d.variables.clone(),
-        };
-        let cost = self
-            .emission_bytes(&removal)
-            .saturating_add(self.emission_bytes(&acquired))
-            .saturating_add(self.emission_bytes(&start));
-        spent.saturating_add(cost) <= limit
     }
 
     pub(super) fn activate(
