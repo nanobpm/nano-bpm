@@ -36076,9 +36076,16 @@ impl ServerImpl {
                 "The endTime must not be before the startTime.".to_string(),
             )));
         }
-        let epoch_ms =
-            |t: &chrono::DateTime<chrono::Utc>| u64::try_from(t.timestamp_millis()).unwrap_or(0);
-        let (start, end) = (epoch_ms(&query.start_time), epoch_ms(&query.end_time));
+        // A window wholly before 1970 holds no usage: the ledger's first
+        // bucket is the epoch, so clamping its end to 0 would wrongly count it.
+        let Some((start, end)) = usage_window_ms(&query.start_time, &query.end_time) else {
+            return Ok(Resp::Status200_TheUsageMetricsSearchResult(
+                usage_metrics_response(
+                    &nanobpmn_engine_core::UsageTotals::default(),
+                    query.with_tenants.unwrap_or(false),
+                ),
+            ));
+        };
         let mut totals = match self.cluster_usage_totals(start, end).await {
             Ok(totals) => totals,
             Err(detail) => {
@@ -46818,6 +46825,36 @@ mod skip_routed_retry_tests;
 /// Maps merged usage totals onto the REST `UsageMetricsResponse` (#3278):
 /// overall counts (assignees distinct across tenants), the number of tenants
 /// with usage, and — only when `with_tenants` — the per-tenant breakdown.
+/// The inclusive `[start, end]` usage window in epoch milliseconds, or `None`
+/// when it lies wholly before the epoch (#3357). A pre-epoch start clamps to 0.
+fn usage_window_ms(
+    start: &chrono::DateTime<chrono::Utc>,
+    end: &chrono::DateTime<chrono::Utc>,
+) -> Option<(u64, u64)> {
+    let end = u64::try_from(end.timestamp_millis()).ok()?;
+    Some((u64::try_from(start.timestamp_millis()).unwrap_or(0), end))
+}
+
+#[cfg(test)]
+mod usage_window_ms_tests {
+    use super::usage_window_ms;
+
+    fn at(ms: i64) -> chrono::DateTime<chrono::Utc> {
+        chrono::DateTime::from_timestamp_millis(ms).expect("valid instant")
+    }
+
+    #[test]
+    fn a_wholly_pre_epoch_window_is_empty() {
+        assert_eq!(usage_window_ms(&at(-120_000), &at(-1)), None);
+    }
+
+    #[test]
+    fn a_window_straddling_the_epoch_clamps_its_start() {
+        assert_eq!(usage_window_ms(&at(-5), &at(0)), Some((0, 0)));
+        assert_eq!(usage_window_ms(&at(10), &at(20)), Some((10, 20)));
+    }
+}
+
 fn usage_metrics_response(
     totals: &nanobpmn_engine_core::UsageTotals,
     with_tenants: bool,

@@ -332,3 +332,46 @@ fn zero_clock_starts_and_evaluations_are_counted_and_complete() {
     assert_eq!(usage.process_instances, 1);
     assert!(usage.decision_instances >= 1);
 }
+
+/// #3357 review: `UserTaskCreated.created_at` is always a real timestamp, so a
+/// model-assigned task created at engine clock 0 counts as TU and leaves the
+/// ledger complete (only a legacy `UserTaskAssigned` with `assigned_at == 0`
+/// is untimed).
+#[test]
+fn an_initially_assigned_task_at_clock_zero_counts_and_stays_complete() {
+    use crate::model::UserTaskProps;
+    let def = ProcessBuilder::new("preassigned")
+        .start_event("start")
+        .user_task_with(
+            "review",
+            UserTaskProps {
+                assignee: Some("dave".to_string()),
+                candidate_groups: None,
+                candidate_users: None,
+                due_date: None,
+                follow_up_date: None,
+                priority: None,
+                form_id: None,
+                form_binding_type: crate::model::BindingType::Latest,
+                form_version_tag: None,
+                external_form_reference: None,
+            },
+        )
+        .end_event("end")
+        .connect("start", "review")
+        .connect("review", "end")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.now = 0;
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    engine
+        .apply_command(Command::create_instance("preassigned"))
+        .unwrap();
+    let window = engine.state().usage.totals(0, 0);
+    assert!(window.overall().assignees.contains("dave"));
+    assert!(
+        !window.incomplete,
+        "a timed creation must not mark the ledger incomplete"
+    );
+}
