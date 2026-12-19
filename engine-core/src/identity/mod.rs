@@ -803,29 +803,29 @@ pub struct IdentityState {
     pub initialized: bool,
     /// Users by username.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub users: BTreeMap<String, User>,
+    pub users: crate::shared_map::SharedMap<String, User>,
     /// Groups by id.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub groups: BTreeMap<String, NamedEntity>,
+    pub groups: crate::shared_map::SharedMap<String, NamedEntity>,
     /// Roles by id.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub roles: BTreeMap<String, NamedEntity>,
+    pub roles: crate::shared_map::SharedMap<String, NamedEntity>,
     /// Tenants by id.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub tenants: BTreeMap<String, NamedEntity>,
+    pub tenants: crate::shared_map::SharedMap<String, NamedEntity>,
     /// Mapping rules by id.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub mapping_rules: BTreeMap<String, MappingRule>,
+    pub mapping_rules: crate::shared_map::SharedMap<String, MappingRule>,
     /// Authorizations by key. Decoded with [`authorizations_by_key`] so the
     /// state also decodes when a tagged envelope buffers it (#2805).
     #[cfg_attr(
         feature = "serde",
         serde(default, deserialize_with = "authorizations_by_key")
     )]
-    pub authorizations: BTreeMap<Key, Authorization>,
+    pub authorizations: crate::shared_map::SharedMap<Key, Authorization>,
     /// Every membership.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub memberships: BTreeSet<Membership>,
+    pub memberships: crate::shared_map::SharedSet<Membership>,
     /// The replicated enforcement policy (#2827). Off by default, and
     /// omitted when off so states written before it keep their encoding.
     #[cfg_attr(
@@ -851,9 +851,12 @@ pub struct IdentityState {
     /// when empty, so states written before it keep their encoding.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(
+            default,
+            skip_serializing_if = "crate::shared_map::SharedMap::is_empty"
+        )
     )]
-    pub entity_revisions: BTreeMap<String, u64>,
+    pub entity_revisions: crate::shared_map::SharedMap<String, u64>,
     /// The highest revision of a whole-state sync this state installed as
     /// newer than itself (#2803): the full-sync baseline watermark. Unstamped
     /// entities carry no entity revision, so a sync older than this baseline
@@ -873,7 +876,9 @@ pub struct IdentityState {
 /// internally tagged enum (e.g. the falcon `installDeployment` frame) hands
 /// the keys over as strings, which a plain `u64` key refuses.
 #[cfg(feature = "serde")]
-fn authorizations_by_key<'de, D>(d: D) -> Result<BTreeMap<Key, Authorization>, D::Error>
+fn authorizations_by_key<'de, D>(
+    d: D,
+) -> Result<crate::shared_map::SharedMap<Key, Authorization>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
