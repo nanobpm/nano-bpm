@@ -221,7 +221,7 @@ pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
 /// every member advertises this, every replica applies the entry under its
 /// mark (an unmarked entry tears down inline, as before), a marked entry
 /// never ships to a peer that does not advertise it, and it carries
-/// `CLUSTER_VERSION` 13, which a previous release refuses on log reload.
+/// `CLUSTER_VERSION` 14, which a previous release refuses on log reload.
 pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continuations-v1";
 /// Ad-hoc script tools (#2906): an ad-hoc container may carry an inline-FEEL
 /// script-task tool (a definition shape a previous release cannot decode), and
