@@ -1019,7 +1019,12 @@ impl ServerImpl {
             self.engine.partition_count() as u64,
         )?;
         let key = nanobpmn_engine_core::compose_key(p, 0);
-        let (events, _commit) = self.apply_partition_command(key, command).await?;
+        // Durable funnel (PR #3702 review): a non-Raft write whose journal
+        // writer vanished unacknowledged is a 503, never a success the
+        // distributor would then acknowledge on partition 0.
+        let (events, _commit) = self
+            .apply_partition_command_durable_ref(key, command, None)
+            .await?;
         // At most one lifecycle event per applied command (an idempotent
         // distributed delete of an already-absent variable emits none). Both
         // create and update events carry the complete post-mutation record

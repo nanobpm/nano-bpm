@@ -1903,6 +1903,17 @@ impl Command {
                     distributed: true,
                     ..
                 }
+                // PR #3702 review: a stale/equal distributed CREATE copy is
+                // a no-op too, restating a fan-out write that may still be
+                // awaiting fsync — so every distributed copy family waits.
+                | Command::CreateGlobalTaskListener {
+                    distributed: true,
+                    ..
+                }
+                | Command::CreateClusterVariable {
+                    distributed: true,
+                    ..
+                }
         ) || self.routed_delivery_key().is_some()
     }
 
