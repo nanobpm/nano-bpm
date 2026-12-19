@@ -29,3 +29,14 @@ CADDY_BIN=$(command -v caddy) npm run test:e2e:tls
 ```
 
 Both binaries are required: the suite fails, never skips, without them. CI runs it as `server (console login TLS e2e)`, part of `server (clippy + test)`, with the gateway from the `server-build` archive and a pinned, checksummed Caddy.
+
+## Readiness probes
+
+A probe must be as strong as the protocol the test speaks (#3763). The proxy is
+ready only once a TLS handshake for `localhost` completes and the leaf verifies
+against Caddy's own root (`<storage>/pki/authorities/local/root.crt`;
+`waitForTls` in `readiness.ts`). Certificate checks are never disabled. Caddy opens its socket before its internal CA and leaf cert
+exist, so a TCP connect alone races the first browser request. The gateway is
+plain HTTP behind the proxy, so a TCP probe is sufficient there; the mock IdP
+is in-process and listening before `MockIdp.start` returns.
+`readiness.spec.ts` pins this.

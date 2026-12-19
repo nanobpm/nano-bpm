@@ -938,6 +938,24 @@ impl ReadModel {
             .collect()
     }
 
+    /// The OPEN jobs (`Created`/`Activated`) of every shard — or of one
+    /// process instance — read through each shard's open-row partial index
+    /// (#3634), never the retained terminal history.
+    pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.open_jobs(instance))
+            .collect()
+    }
+
+    /// The OPEN (`Created`) user tasks, like [`Self::open_jobs`] (#3634).
+    pub fn open_user_tasks(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.open_user_tasks(instance))
+            .collect()
+    }
+
     pub fn user_tasks_of_instance(&self, key: Key) -> Vec<UserTaskRow> {
         self.shards
             .iter()

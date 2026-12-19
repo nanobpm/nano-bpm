@@ -20,6 +20,7 @@ mod boundary_ledger;
 pub mod cluster_join;
 pub mod collection_page;
 pub mod install_transfer;
+pub mod reply_transfer;
 
 use nanobpmn_engine_core::{Event, InstallStage};
 use serde::{Deserialize, Serialize};
@@ -615,6 +616,30 @@ mod lease_contract_tests {
             serde_json::to_value(ReadKind::ProcessInstanceElementStatistics).unwrap(),
             "processInstanceElementStatistics"
         );
+    }
+
+    /// #3278: the cluster-wide usage-metrics query round-trips its exact wire
+    /// shape and stays intra-cluster.
+    #[test]
+    fn query_usage_metrics_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "queryUsageMetrics", "corr": 3,
+            "startTime": 10, "endTime": 20
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::QueryUsageMetrics {
+                corr: 3,
+                start_time: 10,
+                end_time: 20,
+                assignee_after: None,
+                snapshot: None,
+            }
+        ));
+        assert_eq!(frame.corr(), 3);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
     /// #1600 (#1556 step 4): `PublishMessage`, `RouteSubscription` and
@@ -1480,6 +1505,13 @@ pub enum ClientFrame {
         corr: u64,
         #[schemars(with = "serde_json::Value")]
         command: nanobpmn_engine_core::Command,
+        /// The forwarding gateway's peer-link receive limit in bytes (#3690
+        /// review): the owner slices the committed reply to the smaller of
+        /// this and its own limit, so it fits both ends of the link.
+        /// `#[serde(default)]` keeps older peers' frames decoding (`None`:
+        /// the owner's own limit only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_reply_bytes: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a process-definition suspend (`suspended = true`)
@@ -1588,6 +1620,30 @@ pub enum ClientFrame {
         corr: u64,
         #[schemars(with = "serde_json::Map<String, Value>")]
         query: Value,
+    },
+    /// **Intra-cluster only.** A gateway serving `getUsageMetrics` (#3278)
+    /// asks each peer for the usage-ledger totals of the partitions it owns
+    /// over the inclusive window `[start_time, end_time]` (epoch ms). Answered
+    /// by a `CommandResult`: 200 with the per-tenant totals as JSON
+    /// (`nanobpmn_engine_core::UsageTotals`). Only sent to a peer advertising
+    /// `FEATURE_USAGE_METRICS` (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    QueryUsageMetrics {
+        corr: u64,
+        start_time: u64,
+        end_time: u64,
+        /// The page cursor (#3357 review): the last `(tenant, assignee)` the
+        /// previous page carried. `None` asks for the first page, which alone
+        /// carries the counts; every page carries a byte-bounded slice of the
+        /// assignees after the cursor, so a reply always fits the transport.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        assignee_after: Option<(String, String)>,
+        /// The paging snapshot a continuation belongs to (#3357 review): the
+        /// `snapshot` id the first page's reply carried. A continuation whose
+        /// snapshot the peer no longer holds is refused (409), never answered
+        /// from a different snapshot.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        snapshot: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a resource deletion (#1954) to its owner, which
@@ -1877,6 +1933,13 @@ pub enum ClientFrame {
         /// stream create protocol carries no reference and always sends `None`.
         #[serde(default)]
         operation_reference: Option<i64>,
+        /// The forwarding gateway's peer-link receive limit in bytes (#3690
+        /// review): the owner slices the committed reply to the smaller of
+        /// this and its own limit, so it fits both ends of the link.
+        /// `#[serde(default)]` keeps older peers' frames decoding (`None`:
+        /// the owner's own limit only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_reply_bytes: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway forwards a GET-by-key read to the peer
     /// that owns the key's partition. Each node only projects its own partitions
@@ -2242,6 +2305,7 @@ impl ClientFrame {
             Self::ListDecisionRequirementsEvaluations { corr, .. } => *corr,
             Self::ListDecisionEvaluations { corr, .. } => *corr,
             Self::CollectInstanceFacts { corr, .. } => *corr,
+            Self::QueryUsageMetrics { corr, .. } => *corr,
             Self::DeleteResource { corr, .. } => *corr,
             Self::ResumeInstance { corr, .. } => *corr,
             Self::MigrateInstance { corr, .. } => *corr,
@@ -2454,6 +2518,30 @@ pub enum ServerFrame {
         process_instance_key: String,
         process_completed: bool,
         variables: Value,
+    },
+    /// **Intra-cluster only.** One slice of a [`ServerFrame::CommandResult`]
+    /// too large for one cluster WebSocket message (#3690): a committed
+    /// forwarded write (a decision evaluation's output and audit, a created
+    /// instance's variables) can exceed the peer message limit, and the
+    /// writer already committed it, so it is never re-evaluated. The replying
+    /// node serializes the result's `{status, body}` to JSON once and cuts it
+    /// ([`reply_transfer`]); the requesting node appends slice `seq` for
+    /// `corr` (strictly in order, from `seq` 0) and resolves the request on
+    /// the `last` one exactly as if one `CommandResult` had arrived. Only a
+    /// reply that would not fit one message is sliced, so a peer predating
+    /// #3690 (which ignores the unknown tag) sees no change for any reply it
+    /// could have received before.
+    #[serde(rename_all = "camelCase")]
+    CommandResultSlice {
+        corr: u64,
+        /// The slice's position in its reply, from 0.
+        seq: u64,
+        /// A slice of the reply's serialized `{status, body}` JSON, cut on a
+        /// char boundary.
+        bytes: String,
+        /// Whether this slice completes the reply.
+        #[serde(default)]
+        last: bool,
     },
     /// Grants the client additional submission (create-side) capacity.
     SubmissionCredits {

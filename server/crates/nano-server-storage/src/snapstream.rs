@@ -500,9 +500,9 @@ pub struct SpillStores {
     /// lean payload as of the capture, never a newer re-spilled one. See
     /// [`crate::varstore::VarPin`].
     pub varstore_pin: Option<crate::varstore::VarPin>,
-    /// Raised when this write cannot resolve a captured off-heap row (missing
-    /// or unreadable), so the journal's next capture revalidates every row
-    /// rather than trusting its incremental cache (#3579).
+    /// Receives the key of a captured off-heap row this write cannot resolve
+    /// (missing or unreadable), so the journal's next capture re-peeks it on
+    /// the engine actor (#3579).
     pub revalidate: Option<crate::offheap_validation::RevalidateSignal>,
 }
 
@@ -563,10 +563,11 @@ pub fn write_streaming_snapshot_from_stores(
             let revalidate = revalidate.clone();
             move |key| {
                 read_cold_from_store(key, cold_store.as_ref(), absences.as_ref(), &pins)
-                    .inspect_err(|_| raise_revalidate(revalidate.as_ref()))
+                    .inspect_err(|_| raise_revalidate(revalidate.as_ref(), key))
             }
         },
         resolve_spilled: move |snap| {
+            let key = snap.instance.key;
             resolve_spilled_from_stores(
                 snap,
                 varstore.as_ref(),
@@ -576,7 +577,7 @@ pub fn write_streaming_snapshot_from_stores(
                 &pins,
                 varstore_pin.as_ref(),
             )
-            .inspect_err(|_| raise_revalidate(revalidate.as_ref()))
+            .inspect_err(|_| raise_revalidate(revalidate.as_ref(), key))
         },
         control_only,
     })
@@ -976,6 +977,7 @@ fn write_multi_streaming_snapshot_inner(
         } = stores;
         // Reuse the single-partition spill-resolution closure logic per row.
         let resolve = |snap: &mut InstanceSnapshot| {
+            let key = snap.instance.key;
             resolve_spilled_from_stores(
                 snap,
                 varstore.as_ref(),
@@ -985,7 +987,7 @@ fn write_multi_streaming_snapshot_inner(
                 &pins,
                 varstore_pin.as_ref(),
             )
-            .inspect_err(|_| raise_revalidate(revalidate.as_ref()))
+            .inspect_err(|_| raise_revalidate(revalidate.as_ref(), key))
         };
         let push = |chunk: &mut Vec<(u64, InstanceSnapshot)>,
                     w: &mut BufWriter<File>,
@@ -1007,7 +1009,7 @@ fn write_multi_streaming_snapshot_inner(
         }
         for key in cold_keys {
             let snap = read_cold_from_store(key, cold_store.as_ref(), absences.as_ref(), &pins)
-                .inspect_err(|_| raise_revalidate(revalidate.as_ref()))?;
+                .inspect_err(|_| raise_revalidate(revalidate.as_ref(), key))?;
             push(&mut chunk, &mut w, snap)?;
         }
     }
@@ -1062,9 +1064,11 @@ fn flush_multi_chunk(
 /// (a lean var-store miss with a surviving legacy spill row is refused).
 /// Reads a cold instance's row, failing closed when absent or unreadable. A
 /// DEFINITIVE absence is recorded in `absences` first (#1447).
-fn raise_revalidate(signal: Option<&crate::offheap_validation::RevalidateSignal>) {
+/// Records `key` as a row the writer could not resolve, so the next capture
+/// re-peeks it on the engine actor (#3579).
+fn raise_revalidate(signal: Option<&crate::offheap_validation::RevalidateSignal>, key: Key) {
     if let Some(signal) = signal {
-        signal.raise();
+        signal.raise(key);
     }
 }
 

@@ -105,7 +105,7 @@ pub(crate) fn encode_rpc_payload(json: String) -> (String, bool) {
 pub const DEFAULT_MAX_RPC_PAYLOAD_BYTES: usize = 256 * 1024 * 1024;
 
 /// Floor on the decoded-RPC cap: room for one minimal AppendEntries.
-const MIN_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
+pub const MIN_RPC_PAYLOAD_BYTES: usize = 64 * 1024;
 
 /// Output amplification bound (#2427): the journal events one applied Raft
 /// entry emits are ASSUMED to be at most this many times the entry's
@@ -169,15 +169,25 @@ pub fn max_rpc_payload_bytes() -> usize {
 /// to 2x) plus the JSON frame envelope. Both the `/cluster` acceptor and the
 /// peer dialer apply it so neither side buffers an unbounded frame (#2302).
 pub fn max_cluster_ws_message_bytes() -> usize {
-    ws_message_bytes_for_rpc_cap(max_rpc_payload_bytes())
+    cluster_ws_message_bytes_for_rpc_cap(max_rpc_payload_bytes())
 }
 
 /// [`max_cluster_ws_message_bytes`] for an explicit RPC cap, so a test can
 /// derive the limit a node started with a small `NANOBPMN_RAFT_MAX_RPC_BYTES`
 /// enforces without mutating the process-wide cap (#3374).
 pub fn ws_message_bytes_for_rpc_cap(rpc_cap: usize) -> usize {
-    rpc_cap.saturating_mul(2).saturating_add(64 * 1024)
+    cluster_ws_message_bytes_for_rpc_cap(rpc_cap)
 }
+
+/// The intra-cluster WebSocket message bound for a decoded-RPC `cap`.
+pub const fn cluster_ws_message_bytes_for_rpc_cap(cap: usize) -> usize {
+    cap.saturating_mul(2).saturating_add(64 * 1024)
+}
+
+/// The smallest intra-cluster WebSocket message bound any configuration
+/// allows: what a reply must fit under to reach every peer.
+pub const MIN_CLUSTER_WS_MESSAGE_BYTES: usize =
+    cluster_ws_message_bytes_for_rpc_cap(MIN_RPC_PAYLOAD_BYTES);
 
 /// Headroom reserved in a decoded InstallSnapshot RPC for everything other
 /// than the chunk bytes (vote, snapshot meta incl. membership, offset, enum
@@ -936,7 +946,7 @@ pub fn required_features_for_with(
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
         FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
-        FEATURE_TERMINAL_DEADLINES,
+        FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -1088,6 +1098,12 @@ pub fn required_features_for_with(
                 && !required.contains(&FEATURE_DEPLOYMENT_REUSED_DEFINITION)
             {
                 required.push(FEATURE_DEPLOYMENT_REUSED_DEFINITION);
+            }
+            // #3278 (#3357 review): an entry marked `usage_assigned_at` is
+            // cluster version 14, undecodable on a peer without usage
+            // metrics; a retained marked entry must not ship to one.
+            if item.usage_assigned_at && !required.contains(&FEATURE_USAGE_METRICS) {
+                required.push(FEATURE_USAGE_METRICS);
             }
             // #2906: an entry marked for the ad-hoc script-tool semantics
             // would route a tool's job result the previous way on a peer
@@ -1710,6 +1726,34 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #3278 (#3357 review): a retained entry marked `usage_assigned_at`
+    /// never ships to a peer without `usage-metrics-v1`; an unmarked one
+    /// requires nothing.
+    #[test]
+    fn a_usage_assigned_at_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.usage_assigned_at = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #2751: an entry carrying a receive-task definition never ships to a
     /// peer without `receive-task-v1` (it cannot deserialize the element
     /// kind); one without requires nothing.
@@ -1868,6 +1912,7 @@ mod codec_tests {
                     fanout_byte_bounds: false,
                     fanout_teardown_continuations: false,
                     deployment_reused_definition: false,
+                    usage_assigned_at: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                 },
@@ -2762,6 +2807,7 @@ mod codec_tests {
                         fanout_byte_bounds: false,
                         fanout_teardown_continuations: false,
                         deployment_reused_definition: false,
+                        usage_assigned_at: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,
                     },

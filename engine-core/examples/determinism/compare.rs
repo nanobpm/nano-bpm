@@ -293,6 +293,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("fanout_teardown_latched", FieldRule::Exact),
     ("identity_revision_latched", FieldRule::Exact),
     ("receive_task_latched", FieldRule::Exact),
+    ("usage", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
     ("message_start_subscriptions", FieldRule::Exact),
@@ -1466,6 +1467,8 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/caller.rs"),
     include_str!("../../src/model.rs"),
     include_str!("../../src/state/types.rs"),
+    // `UsageLedger::buckets` (#3278), the usage ledger carried by `State`.
+    include_str!("../../src/state/usage.rs"),
     include_str!("../../src/engine/mod.rs"),
     include_str!("../../src/engine/memory.rs"),
     // `EventGatewayRaceIndex::owners` (moved out of mod.rs, #2265); not

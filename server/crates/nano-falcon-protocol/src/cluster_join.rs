@@ -509,6 +509,17 @@ pub const FEATURE_RECEIVE_TASK: &str =
 /// gateway pages only peers advertising this.
 pub const FEATURE_PAGED_COLLECTION: &str = "paged-collection-v1";
 
+/// Cluster-wide usage metrics (#3278): this binary answers the intra-cluster
+/// `QueryUsageMetrics` frame with the usage-ledger totals of the partitions it
+/// owns. An older binary decodes no such frame, so a gateway serves
+/// `getUsageMetrics` only while every peer advertises this; otherwise it fails
+/// closed (500 — the Camunda `getUsageMetrics` contract defines no 503) rather
+/// than reporting a partial count. It also gates journalling
+/// `UserTaskAssigned::assigned_at`: a replicated entry stamps it only while
+/// every member advertises this, so a mixed-version group keeps byte-identical
+/// event digests (the assignment's usage is then reported incomplete).
+pub const FEATURE_USAGE_METRICS: &str = "usage-metrics-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -565,6 +576,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,
     FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
     FEATURE_RAFT_READ_INDEX,
+    FEATURE_USAGE_METRICS,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.
