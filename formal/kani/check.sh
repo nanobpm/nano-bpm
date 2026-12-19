@@ -91,6 +91,7 @@ ALL_HARNESSES=(
   handoff_has_outputs_is_exact
   message_start_publish_decision_total_and_sound
   deferred_drop_admission_is_bounded
+  live_start_admission_is_bounded
   start_message_guard_exact
   publication_decision_kernel_is_safe
   take_flow_arrival_total_and_exact
