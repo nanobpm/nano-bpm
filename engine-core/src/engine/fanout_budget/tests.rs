@@ -257,3 +257,34 @@ fn teardown_admission_kernels() {
     assert!(!admit_listener_start(15, Some(15), 3));
     assert!(admit_listener_start(15, Some(15), 0));
 }
+
+#[test]
+fn plan_scope_teardown_chunk_takes_the_fitting_prefix_and_always_one() {
+    use super::plan_scope_teardown_chunk as plan;
+    assert_eq!(plan(&[], 10), 0);
+    assert_eq!(plan(&[11], 10), 1);
+    assert_eq!(plan(&[4, 6, 1], 10), 2);
+    assert_eq!(plan(&[4, 6, 0], 10), 3);
+    assert_eq!(plan(&[11, 1], 10), 1);
+    assert_eq!(plan(&[u64::MAX, u64::MAX], u64::MAX), 1);
+    // Exhaustive over a small domain: the prefix is maximal and fits.
+    let values = [0u64, 1, 5, 10, 11];
+    for a in values {
+        for b in values {
+            for c in values {
+                for budget in values {
+                    let bytes = [a, b, c];
+                    let taken = plan(&bytes, budget);
+                    assert!(taken >= 1);
+                    let sum = |n: usize| bytes[..n].iter().sum::<u64>();
+                    if taken > 1 {
+                        assert!(sum(taken) <= budget);
+                    }
+                    if taken < 3 {
+                        assert!(sum(taken + 1) > budget);
+                    }
+                }
+            }
+        }
+    }
+}

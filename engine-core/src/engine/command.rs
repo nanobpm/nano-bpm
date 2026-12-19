@@ -1601,7 +1601,7 @@ impl Engine {
                             && t.due_at <= now
                             // A suspended instance makes no progress: its timers
                             // do not fire until it is resumed (Camunda parity).
-                            && !self.instance_is_halted(t.instance_key)
+                            && !self.element_is_halted(t.instance_key, t.element_instance_key)
                             // Held by the host (#2104): stays armed, retried
                             // on a later tick.
                             && !holds.contains(&t.instance_key)
@@ -3098,7 +3098,7 @@ impl Engine {
                         // subscription stays `Open` for a future message but this
                         // one does not re-correlate on resume. Drop-on-suspend is
                         // the documented suspension semantics for messages.
-                        if self.instance_is_halted(instance_key) {
+                        if self.element_is_halted(instance_key, element_instance_key) {
                             continue;
                         }
                         // The instance lives on this partition: correlate and
@@ -3507,6 +3507,7 @@ impl Engine {
                     .is_some_and(|s| {
                         s.state == state::MessageSubscriptionState::Opening
                             && !s.correlated_message_keys.contains(&message_key)
+                            && !self.scope_teardown_halts(instance_key, s.element_instance_key)
                     })
                     && !self.instance_is_halted(instance_key);
                 if advance {
@@ -6343,6 +6344,9 @@ impl Engine {
                 debug_assert_eq!(got, full, "#3075: targeted drain sweep diverged");
             }
         }
+        // #3559: a scope halted by a pending teardown is torn down by its
+        // chunks and then its trigger; it must not complete in between.
+        drained.retain(|(instance_key, eik, _)| !self.scope_teardown_halts(*instance_key, *eik));
         drained.sort();
 
         let mut followups = Vec::new();
@@ -7743,7 +7747,7 @@ impl Engine {
             let instance_key = job.instance_key;
             // A suspended instance makes no progress: none of its jobs activate
             // until it is resumed (Camunda parity).
-            if self.instance_is_halted(instance_key) {
+            if self.element_is_halted(instance_key, job.element_instance_key) {
                 continue;
             }
             // Consuming replicated keys makes issuance deterministic. Replay
