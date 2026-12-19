@@ -27537,11 +27537,7 @@ impl ServerImpl {
         // that refused an earlier attempt opened the breaker, and reading that
         // cooldown as "unreachable" would let an immediate retry promote
         // beside the live, refusing voter.
-        let probe = self
-            .peers
-            .link_fresh_probe(node)
-            .await
-            .map(|link| link.is_connected());
+        let probe = self.peers.link_fresh_probe(node).await.map(|_link| ());
         promotion_witness_answered(&probe)
     }
 
@@ -40629,9 +40625,11 @@ pub(crate) struct ObserverPromotion {
 /// non-answer counts as unreachable; a peer that answered and refused the
 /// link ([`nano_server_raft::peer::PeerError::peer_answered`]) is alive, so the promotion fails
 /// closed beside it.
-fn promotion_witness_answered(probe: &Result<bool, nano_server_raft::peer::PeerError>) -> bool {
+fn promotion_witness_answered(probe: &Result<(), nano_server_raft::peer::PeerError>) -> bool {
     match probe {
-        Ok(connected) => *connected,
+        // A completed handshake proves the voter answered, even if a lane
+        // closes before the caller looks at the link.
+        Ok(()) => true,
         Err(e) => e.peer_answered(),
     }
 }

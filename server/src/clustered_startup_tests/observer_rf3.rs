@@ -903,8 +903,8 @@ async fn promote_observer_endpoint_requires_an_explicit_generation() {
 #[test]
 fn a_voter_refusing_the_handshake_counts_as_reachable() {
     use nano_server_raft::peer::PeerError;
-    assert!(crate::promotion_witness_answered(&Ok(true)));
-    assert!(!crate::promotion_witness_answered(&Ok(false)));
+    // A completed handshake is an answer even if a lane has since closed.
+    assert!(crate::promotion_witness_answered(&Ok(())));
     assert!(crate::promotion_witness_answered(&Err(PeerError::Refused(
         "observer set mismatch".into()
     ))));
