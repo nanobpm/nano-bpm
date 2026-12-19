@@ -398,6 +398,7 @@ impl Serialize for ReplicatedCommand {
                 self.command.carries_receive_task(),
                 self.fanout_byte_bounds,
                 self.deployment_reused_definition,
+                self.command.carries_distribution_revision(),
             ),
             entry_version: self.entry_version,
         }
@@ -554,7 +555,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CONFIG_DISTRIBUTION;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -619,6 +620,19 @@ pub const CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS: u32 = 12;
 /// fail closed on log reload; the outbound capability gate protects
 /// replication.
 pub const CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION: u32 = 13;
+/// The cluster version of an entry carrying a configuration distribution
+/// (#3606, derived by `Command::carries_distribution_revision`): a
+/// revisioned distributed cluster-variable / global-listener copy, or a
+/// distribution acknowledgement. A binary supporting at most
+/// [`CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION`] would drop the unknown
+/// `revision` when reloading a committed-but-unapplied copy and apply it
+/// last-writer-wins (silently losing the ordering), so the stamp makes it
+/// fail closed on log reload instead; the outbound capability gate protects
+/// only replication. Content-derived, so a legacy entry keeps its stamp.
+pub const CLUSTER_VERSION_CONFIG_DISTRIBUTION: u32 = 14;
+/// Serialized size of `,"cluster_version":14` (#3606): charged whenever an
+/// entry carries a distribution, an upper bound whatever other latch is set.
+const CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
 /// (#3080): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -689,8 +703,11 @@ pub fn cluster_version_for(
     receive_task: bool,
     fanout_byte_bounds: bool,
     deployment_reused_definition: bool,
+    distribution_revision: bool,
 ) -> u32 {
-    if deployment_reused_definition {
+    if distribution_revision {
+        CLUSTER_VERSION_CONFIG_DISTRIBUTION
+    } else if deployment_reused_definition {
         CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
     } else if adhoc_script_tools {
         CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
@@ -817,6 +834,11 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let distribution = if self.command.carries_distribution_revision() {
+            CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES
+        } else {
+            0
+        };
         let adhoc_script = if self.adhoc_script_tools {
             ADHOC_SCRIPT_TOOLS_FIELD_BYTES
         } else {
@@ -838,6 +860,7 @@ impl ReplicatedCommand {
             0
         };
         self.command.approx_bytes()
+            + distribution
             + reused_definition
             + adhoc_script
             + identity_revision
@@ -1147,6 +1170,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             legacy_command.command.carries_receive_task(),
             wire.fanout_byte_bounds,
             wire.deployment_reused_definition,
+            legacy_command.command.carries_distribution_revision(),
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -17493,7 +17517,11 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
+            CLUSTER_VERSION_CONFIG_DISTRIBUTION
+        );
+        assert_eq!(
+            CLUSTER_VERSION_CONFIG_DISTRIBUTION,
+            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION + 1
         );
         assert_eq!(
             CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION,
@@ -17526,7 +17554,7 @@ mod tests {
         assert_eq!(
             cluster_version_for(
                 false, false, false, false, true, false, false, false, false, false, false, false,
-                false
+                false, false
             ),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
@@ -17600,6 +17628,114 @@ mod tests {
                 bare.approx_bytes()
                     >= plain.approx_bytes() + IDENTITY_REVISION_CLUSTER_VERSION_FIELD_BYTES
             );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+
+    /// #3606 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION` drops the unknown
+    /// `revision` of a distributed copy (and cannot decode an
+    /// acknowledgement), so an entry carrying a distribution must be stamped
+    /// `CLUSTER_VERSION_CONFIG_DISTRIBUTION` (the old decoder refuses it on
+    /// log reload instead of silently applying it unordered), its charge
+    /// covers the stamp, and a stripped stamp is refused. Legacy shapes (an
+    /// unrevisioned copy, an authoritative write) keep their previous stamp,
+    /// so retained legacy logs still decode.
+    #[test]
+    fn config_distribution_entry_is_rejected_by_previous_release_decoder() {
+        use nanobpmn_engine_core::DistributionTarget;
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 =
+            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        let listener = nanobpmn_engine_core::GlobalTaskListener {
+            id: "l".into(),
+            job_type: "j".into(),
+            event_types: Vec::new(),
+            retries: 1,
+            after_non_global: false,
+            priority: 0,
+            source: Default::default(),
+        };
+        let create_var = |distributed, revision| Command::CreateClusterVariable {
+            tenant_id: None,
+            name: "v".into(),
+            value: nanobpmn_engine_core::Value::Null,
+            kind: Default::default(),
+            metadata: Default::default(),
+            distributed,
+            revision,
+        };
+        let delete_var = |distributed, revision| Command::DeleteClusterVariable {
+            tenant_id: None,
+            name: "v".into(),
+            distributed,
+            revision,
+        };
+        let create_listener = |distributed, revision| Command::CreateGlobalTaskListener {
+            listener: listener.clone(),
+            distributed,
+            revision,
+        };
+        let delete_listener = |distributed, revision| Command::DeleteGlobalTaskListener {
+            id: "l".into(),
+            distributed,
+            revision,
+        };
+        let ack = Command::AcknowledgeDistribution {
+            target: DistributionTarget::GlobalTaskListener { id: "l".into() },
+            revision: 3,
+        };
+        let families: [&dyn Fn(bool, u64) -> Command; 4] =
+            [&create_var, &delete_var, &create_listener, &delete_listener];
+        let mut carrying = vec![(None, ack)];
+        for family in families {
+            // Legacy shapes: an unrevisioned copy and an authoritative write.
+            for legacy in [family(true, 0), family(false, 0)] {
+                assert!(!legacy.carries_distribution_revision());
+                let json = serde_json::to_string(&ReplicatedCommand::new(legacy, 1)).unwrap();
+                assert!(
+                    cluster_version(&json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                    "{json}"
+                );
+            }
+            carrying.push((Some(family(true, 0)), family(true, 7)));
+        }
+        for (plain, command) in carrying {
+            assert!(command.carries_distribution_revision());
+            let bare = ReplicatedCommand::new(command.clone(), 1);
+            let json = serde_json::to_string(&bare).unwrap();
+            assert_eq!(
+                cluster_version(&json),
+                CLUSTER_VERSION_CONFIG_DISTRIBUTION,
+                "{json}"
+            );
+            assert!(cluster_version(&json) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+            assert_eq!(back.command, command);
+            let forged = json.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_CONFIG_DISTRIBUTION}"#),
+                "",
+            );
+            assert_ne!(forged, json);
+            assert!(
+                CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES
+                    >= (json.len() - forged.len()) as u64
+            );
+            // The same copy without its revision is charged less the stamp.
+            if let Some(plain) = plain {
+                let plain = ReplicatedCommand::new(plain, 1);
+                assert!(
+                    bare.approx_bytes()
+                        >= plain.approx_bytes() + CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES
+                );
+            }
             assert!(
                 serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
                 "{forged}"

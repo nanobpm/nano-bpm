@@ -185,6 +185,9 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         | Command::DeleteGlobalTaskListener { .. } => Surface::NotSurfaced {
             reason: "operator-managed global user-task listeners (REST global-task-listeners surface); not exposed by the in-browser test engine",
         },
+        Command::AcknowledgeDistribution { .. } => Surface::NotSurfaced {
+            reason: "host-internal: partition 0 acknowledges a completed cross-partition configuration distribution (#3606); the single-partition in-browser engine never distributes",
+        },
         Command::EvaluateDecision { .. } => Surface::Surfaced {
             js_method: "evaluateDecision",
         },

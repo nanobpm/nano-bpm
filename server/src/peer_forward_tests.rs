@@ -609,6 +609,7 @@ fn create_var(name: &str) -> nanobpmn_engine_core::Command {
         kind: Default::default(),
         metadata: Default::default(),
         distributed: false,
+        revision: 0,
     }
 }
 

@@ -836,6 +836,7 @@ impl ServerImpl {
             kind: cluster_variable_engine_kind(kind),
             metadata: cluster_variable_engine_metadata(&metadata),
             distributed: false,
+            revision: 0,
         })
         .await?
         .ok_or_else(|| (500, "cluster variable vanished after create".to_string()))
@@ -870,6 +871,7 @@ impl ServerImpl {
             tenant_id: tenant.map(str::to_string),
             name: name.to_string(),
             distributed: false,
+            revision: 0,
         })
         .await
         .map(|_| ())
@@ -888,20 +890,21 @@ impl ServerImpl {
     /// the write fails closed with 503 and no partition is touched. Writes from
     /// this gateway are serialized so its fan-outs never interleave.
     ///
-    /// Consistency contract (slice 1 — Zeebe parity): partition 0 is the sole
-    /// authority — every mutation validates and commits there first, and the
-    /// fan-out copies carry the full resulting record, so concurrent writes
-    /// (possibly through different gateways) converge **last-writer-wins by
-    /// authoritative commit order**: a stale copy can only overwrite a newer
-    /// value on a follower partition when its own authoritative commit was
-    /// later, in which case it IS the newest value. Revisions/tombstones and a
-    /// durable, restart-resuming distributor (so a fan-out interrupted by a
-    /// gateway failure is retried to completion independently of the REST
-    /// request) are follow-up slices; an interrupted fan-out surfaces as the
-    /// request's error and is logged (`cluster variable fan-out incomplete`)
-    /// so an operator can re-issue the write — a create retries as 409 and a
-    /// delete as 404, so the recovery write is an UPDATE (or a re-create after
-    /// a delete).
+    /// Consistency contract (#3606): partition 0 is the sole authority —
+    /// every mutation validates and commits there first, stamped with a
+    /// monotonic revision, and records a pending distribution in the SAME
+    /// proposal. The node that writes partition 0 then distributes it
+    /// (`config_distribution`): it applies a revisioned copy of partition
+    /// 0's current record on every other partition and acknowledges it on
+    /// partition 0. A partition applies a copy only when it is newer than
+    /// the revision it holds (kept after a delete as a tombstone), so copies
+    /// racing through different gateways, or a resumed distribution and a
+    /// live one, converge on the latest write in any delivery order, and a
+    /// stale update cannot resurrect a deleted variable. An interrupted
+    /// distribution surfaces as the request's error but stays pending on
+    /// partition 0; the background resumer re-drives it until acknowledged,
+    /// so no client re-issue is needed. Peers must also advertise
+    /// [`falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION`].
     ///
     /// Untagged legacy journal (ADR 0066): with `NANOBPMN_JOURNAL_SEGMENTED=0`
     /// and more than one partition the journal records no producing
@@ -929,7 +932,9 @@ impl ServerImpl {
                     format!("cluster variables unavailable: peer {node} unreachable: {m}"),
                 )
             })?;
-            if !link.supports(falcon::cluster_join::FEATURE_CLUSTER_VARIABLES) {
+            if !link.supports(falcon::cluster_join::FEATURE_CLUSTER_VARIABLES)
+                || !link.supports(falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION)
+            {
                 return Err((
                     503,
                     format!(
@@ -941,39 +946,10 @@ impl ServerImpl {
         }
         let (tenant, name) = cluster_variable_target(&command)
             .ok_or_else(|| (500, "not a cluster-variable command".to_string()))?;
+        // Partition 0 commits the write and, on the node that writes it,
+        // distributes it to every other partition (#3606: revisioned copies,
+        // pending until acknowledged — see `config_distribution`).
         let record = self.apply_cluster_variable_on(0, command).await?;
-        let copy = match &record {
-            Some(v) => Command::CreateClusterVariable {
-                tenant_id: tenant.clone(),
-                name: name.clone(),
-                value: v.value.clone(),
-                kind: v.kind,
-                metadata: v.metadata.clone(),
-                distributed: true,
-            },
-            None => Command::DeleteClusterVariable {
-                tenant_id: tenant.clone(),
-                name: name.clone(),
-                distributed: true,
-            },
-        };
-        let partition_count = self.engine.partition_count() as u64;
-        for p in 1..partition_count {
-            if let Err(e) = self.apply_cluster_variable_on(p, copy.clone()).await {
-                // Partition 0 has already committed; the remaining copies are
-                // best-effort (slice 1 — see the consistency contract above).
-                // Log loudly so an interrupted fan-out is diagnosable, then
-                // surface the failure to the caller.
-                tracing::error!(
-                    partition = p,
-                    error = %e.1,
-                    "cluster variable fan-out incomplete: partition {p} did not receive \
-                     the copy of {tenant:?}/{name}; re-issue the write to converge it \
-                     (a create retries as 409, a delete as 404 — re-issue as an update)"
-                );
-                return Err(e);
-            }
-        }
         Ok(record.map(|v| StoredClusterVariable::from_engine(tenant.as_deref(), &name, &v)))
     }
 
@@ -1021,6 +997,22 @@ impl ServerImpl {
         p: u64,
         command: Command,
     ) -> Result<Option<nanobpmn_engine_core::ClusterVariable>, (u16, String)> {
+        let authoritative = p == 0 && config_distribution::is_authoritative_config_write(&command);
+        let record = self.commit_cluster_variable_local(p, command).await?;
+        if authoritative {
+            // #3606: the write recorded a pending distribution in the same
+            // proposal; drain it now (the resumer retries what this misses).
+            self.distribute_pending().await?;
+        }
+        Ok(record)
+    }
+
+    /// The commit half of [`Self::apply_cluster_variable_local`].
+    async fn commit_cluster_variable_local(
+        &self,
+        p: u64,
+        command: Command,
+    ) -> Result<Option<nanobpmn_engine_core::ClusterVariable>, (u16, String)> {
         let (tenant, name) = cluster_variable_target(&command)
             .ok_or_else(|| (400, "not a cluster-variable command".to_string()))?;
         // The journal-mode guard must hold on the node that PERSISTS the
@@ -1034,7 +1026,12 @@ impl ServerImpl {
             self.engine.partition_count() as u64,
         )?;
         let key = nanobpmn_engine_core::compose_key(p, 0);
-        let (events, _commit) = self.apply_partition_command(key, command).await?;
+        // Durable funnel (PR #3702 review): a non-Raft write whose journal
+        // writer vanished unacknowledged is a 503, never a success the
+        // distributor would then acknowledge on partition 0.
+        let (events, _commit) = self
+            .apply_partition_command_durable_ref(key, command, None)
+            .await?;
         // At most one lifecycle event per applied command (an idempotent
         // distributed delete of an already-absent variable emits none). Both
         // create and update events carry the complete post-mutation record
@@ -1528,6 +1525,8 @@ impl ServerImpl {
 mod cluster_variable_tests;
 
 mod global_task_listeners;
+
+mod config_distribution;
 
 #[cfg(test)]
 mod converted_lock_poison_tests;
@@ -2817,6 +2816,10 @@ pub struct ServerImpl {
     /// authoritative apply and its per-partition fan-out of one write never
     /// interleave with another's. The state itself lives in the engine.
     cluster_variable_writes: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes this node's drains of partition 0's pending configuration
+    /// distributions (#3606, `config_distribution`): the write path and the
+    /// background resumer share one distributor.
+    config_distribution: Arc<tokio::sync::Mutex<()>>,
     /// The secret provider trusted `camunda.secrets.<name>` references resolve
     /// against at job activation (#1640, env-pointer store — ADR 0027 §5).
     /// `None` unless the operator opted in via
@@ -3523,6 +3526,7 @@ impl ServerImpl {
             deferred_history_cleanups_in_flight: Arc::default(),
             deferred_history_cleanup_retries: Arc::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
+            config_distribution: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
             job_statistics: JobStatisticsState::default(),
@@ -29739,7 +29743,8 @@ impl ServerImpl {
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
-            FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
+            FEATURE_CLUSTER_VARIABLES as CV, FEATURE_CONFIG_DISTRIBUTION as CD,
+            FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
             FEATURE_FANOUT_BOUNDS as FB, FEATURE_GLOBAL_LISTENERS as GL, FEATURE_IDENTITY as ID,
             FEATURE_IDENTITY_REVISION as IR, FEATURE_MESSAGE_BUFFERING as MB,
@@ -29757,9 +29762,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 22] = [
+        const FEATURES: [&str; 23] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
-            RDD, RDDH, GL,
+            RDD, RDDH, GL, CD,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29854,6 +29859,10 @@ impl ServerImpl {
                         // holding the global listener registry is
                         // undecodable by a pre-#3277 peer; sticky.
                         engine.global_task_listeners_ever_used(),
+                        // #3606: a (possibly retained) log or snapshot
+                        // holding revisioned configuration distribution;
+                        // sticky.
+                        engine.config_distribution_ever_used(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
@@ -42749,6 +42758,7 @@ async fn main() {
     server.spawn_leader_durable_recovery();
     server.spawn_observer_learner_reconcile();
     server.spawn_deployment_log_reconciler();
+    server.spawn_distribution_resumer();
     if security_config.file.security.initialization.enabled {
         match identity_init::from_loaded(&security_config) {
             Ok(m) => {

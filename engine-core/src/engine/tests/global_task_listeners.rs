@@ -34,6 +34,7 @@ fn create(engine: &mut Engine, l: GlobalTaskListener) -> Vec<Event> {
         .apply_command(Command::CreateGlobalTaskListener {
             listener: l,
             distributed: false,
+            revision: 0,
         })
         .unwrap()
 }
@@ -106,6 +107,7 @@ fn crud_validates_ids_and_preserves_source() {
         engine.apply_command(Command::CreateGlobalTaskListener {
             listener: l.clone(),
             distributed: false,
+            revision: 0,
         }),
         Err(EngineError::GlobalTaskListenerAlreadyExists { .. })
     ));
@@ -114,6 +116,7 @@ fn crud_validates_ids_and_preserves_source() {
         .apply_command(Command::CreateGlobalTaskListener {
             listener: l.clone(),
             distributed: true,
+            revision: 0,
         })
         .unwrap();
     let mut updated = global("a", "job-2", &[G::Completing], 3, true);
@@ -121,7 +124,7 @@ fn crud_validates_ids_and_preserves_source() {
     let events = engine
         .apply_command(Command::UpdateGlobalTaskListener { listener: updated })
         .unwrap();
-    let Some(Event::GlobalTaskListenerUpdated { listener }) = events.first() else {
+    let Some(Event::GlobalTaskListenerUpdated { listener, .. }) = events.first() else {
         panic!("updated event: {events:?}");
     };
     assert_eq!(listener.source, GlobalListenerSource::Configuration);
@@ -136,6 +139,7 @@ fn crud_validates_ids_and_preserves_source() {
         .apply_command(Command::DeleteGlobalTaskListener {
             id: "a".into(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     assert!(engine.global_task_listeners().get("a").is_none());
@@ -143,6 +147,7 @@ fn crud_validates_ids_and_preserves_source() {
         engine.apply_command(Command::DeleteGlobalTaskListener {
             id: "a".into(),
             distributed: false,
+            revision: 0,
         }),
         Err(EngineError::GlobalTaskListenerNotFound { .. })
     ));
@@ -151,6 +156,7 @@ fn crud_validates_ids_and_preserves_source() {
         .apply_command(Command::DeleteGlobalTaskListener {
             id: "a".into(),
             distributed: true,
+            revision: 0,
         })
         .unwrap()
         .is_empty());
@@ -247,6 +253,7 @@ fn in_flight_chain_is_pinned_against_concurrent_crud() {
         .apply_command(Command::DeleteGlobalTaskListener {
             id: "b".into(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     create(&mut engine, global("z", "late", &[G::Creating], 99, false));
@@ -331,6 +338,7 @@ fn initial_assignee_survives_assigning_global_deleted_mid_creating_chain() {
         .apply_command(Command::DeleteGlobalTaskListener {
             id: "a".into(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     let next = complete_one(&mut engine, "creator");
@@ -369,11 +377,13 @@ fn distributed_delete_copies_restate_the_earlier_write() {
     assert!(Command::DeleteGlobalTaskListener {
         id: "l".into(),
         distributed: true,
+        revision: 0,
     }
     .eventless_success_restates_earlier_write());
     assert!(!Command::DeleteGlobalTaskListener {
         id: "l".into(),
         distributed: false,
+        revision: 0,
     }
     .eventless_success_restates_earlier_write());
 }
@@ -384,6 +394,7 @@ fn distributed_cluster_variable_delete_copy_restates_the_earlier_write() {
         tenant_id: None,
         name: "v".into(),
         distributed: true,
+        revision: 0,
     }
     .eventless_success_restates_earlier_write());
 }
@@ -401,4 +412,113 @@ fn eq_prefixed_literal_at_the_job_type_limit_mints_verbatim() {
     let created = engine.apply_command(Command::create_instance("p")).unwrap();
     let (_, job_type, _) = listener_job(&created).expect("listener job minted");
     assert_eq!(job_type, raw);
+}
+
+// ---- #3606: ordered, durable cross-partition distribution ----
+
+fn copy_cmd(l: GlobalTaskListener, revision: u64) -> Command {
+    Command::CreateGlobalTaskListener {
+        listener: l,
+        distributed: true,
+        revision,
+    }
+}
+
+/// Copies from two gateways arriving out of order: the older one is a
+/// no-op, and the bookkeeping replays identically from the event log.
+#[test]
+fn out_of_order_listener_copies_keep_the_newest_revision() {
+    let mut follower = Engine::new();
+    let mut log = Vec::new();
+    log.extend(
+        follower
+            .apply_command(copy_cmd(global("a", "new", &[G::All], 0, false), 2))
+            .unwrap(),
+    );
+    let stale = follower
+        .apply_command(copy_cmd(global("a", "old", &[G::All], 0, false), 1))
+        .unwrap();
+    assert!(stale.is_empty(), "{stale:?}");
+    assert_eq!(
+        follower.global_task_listeners().get("a").unwrap().job_type,
+        "new"
+    );
+    assert_eq!(
+        &Engine::replay(log).state.global_task_listeners,
+        follower.global_task_listeners()
+    );
+}
+
+/// A delete overtaken by an older create: the tombstone keeps it deleted,
+/// even on a partition the create never reached.
+#[test]
+fn listener_delete_then_stale_create_stays_deleted() {
+    let mut follower = Engine::new();
+    let deleted = follower
+        .apply_command(Command::DeleteGlobalTaskListener {
+            id: "a".into(),
+            distributed: true,
+            revision: 5,
+        })
+        .unwrap();
+    assert_eq!(
+        deleted.len(),
+        1,
+        "a revisioned delete records its tombstone"
+    );
+    assert!(follower
+        .apply_command(copy_cmd(global("a", "old", &[G::All], 0, false), 4))
+        .unwrap()
+        .is_empty());
+    assert!(follower.global_task_listeners().get("a").is_none());
+    assert_eq!(follower.global_task_listeners().revision_of("a"), 5);
+}
+
+/// Authoritative CRUD records a pending distribution per listener in the
+/// same proposal; an acknowledgement of the latest revision clears it.
+#[test]
+fn listener_writes_are_pending_until_acknowledged() {
+    let mut p0 = Engine::new();
+    create(&mut p0, global("a", "job", &[G::All], 0, false));
+    p0.apply_command(Command::UpdateGlobalTaskListener {
+        listener: global("a", "job-2", &[G::All], 0, false),
+    })
+    .unwrap();
+    let state = p0.global_task_listeners();
+    let latest = state.revision_of("a");
+    assert_eq!(latest, 2);
+    assert_eq!(state.pending.get("a"), Some(&latest));
+    let ack = |revision| Command::AcknowledgeDistribution {
+        target: crate::event::DistributionTarget::GlobalTaskListener { id: "a".into() },
+        revision,
+    };
+    assert!(p0.apply_command(ack(1)).unwrap().is_empty());
+    assert_eq!(p0.global_task_listeners().pending.get("a"), Some(&latest));
+    assert_eq!(p0.apply_command(ack(latest)).unwrap().len(), 1);
+    assert!(p0.global_task_listeners().pending.is_empty());
+}
+
+/// PR #3702 review: a stale/equal distributed CREATE copy applies
+/// eventlessly too, restating the earlier fan-out write that may still await
+/// fsync, so its ack must wait on the writer barrier like a distributed
+/// delete. Every `distributed` copy command family is classified; the
+/// authoritative creates (which reject duplicates) are not.
+#[test]
+fn distributed_create_copies_restate_the_earlier_write() {
+    let listener = Command::CreateGlobalTaskListener {
+        listener: global("l", "t", &[], 0, false),
+        distributed: true,
+        revision: 1,
+    };
+    assert!(listener.eventless_success_restates_earlier_write());
+    let var = Command::CreateClusterVariable {
+        tenant_id: None,
+        name: "v".into(),
+        value: crate::model::Value::Int(1),
+        kind: crate::ClusterVariableKind::Json,
+        metadata: Default::default(),
+        distributed: true,
+        revision: 1,
+    };
+    assert!(var.eventless_success_restates_earlier_write());
 }

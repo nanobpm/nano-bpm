@@ -50,6 +50,7 @@ fn create(tenant: Option<&str>, name: &str, value: Value, distributed: bool) -> 
         kind: ClusterVariableKind::Json,
         metadata: BTreeMap::new(),
         distributed,
+        revision: 0,
     }
 }
 
@@ -144,6 +145,7 @@ fn snapshot_and_tail_recovery_preserves_values_and_kinds() {
             kind: ClusterVariableKind::SecretReference,
             metadata: BTreeMap::new(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     let json = serde_json::to_string(&engine.snapshot_control_only()).unwrap();
@@ -197,6 +199,7 @@ fn command_semantics_are_deterministic_rejections() {
             tenant_id: Some("t".into()),
             name: "y".into(),
             distributed: false,
+            revision: 0,
         }),
         Err(missing())
     );
@@ -228,6 +231,7 @@ fn distributed_copies_are_idempotent_upserts() {
         tenant_id: None,
         name: "x".into(),
         distributed: true,
+        revision: 0,
     };
     assert_eq!(engine.apply_command(delete()).unwrap().len(), 1);
     assert!(
@@ -294,6 +298,7 @@ fn lifecycle_events_carry_the_full_post_mutation_record() {
             tenant_id: None,
             name: "x".into(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     assert_eq!(events.len(), 1);
@@ -321,6 +326,7 @@ fn update_event_carries_the_preserved_kind() {
             kind: ClusterVariableKind::SecretReference,
             metadata: BTreeMap::new(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     let events = engine
@@ -363,6 +369,7 @@ fn cluster_variables_ever_used_is_sticky_across_delete_and_snapshot() {
             tenant_id: None,
             name: "x".into(),
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     assert!(engine.state.cluster_variables.is_empty());
@@ -373,4 +380,255 @@ fn cluster_variables_ever_used_is_sticky_across_delete_and_snapshot() {
         restored.cluster_variables_ever_used(),
         "sticky across snapshot"
     );
+}
+
+// ---- #3606: ordered, durable cross-partition distribution ----
+
+fn copy(name: &str, value: i64, revision: u64) -> Command {
+    Command::CreateClusterVariable {
+        tenant_id: None,
+        name: name.to_string(),
+        value: Value::Int(value),
+        kind: ClusterVariableKind::Json,
+        metadata: BTreeMap::new(),
+        distributed: true,
+        revision,
+    }
+}
+
+fn delete_copy(name: &str, revision: u64) -> Command {
+    Command::DeleteClusterVariable {
+        tenant_id: None,
+        name: name.to_string(),
+        distributed: true,
+        revision,
+    }
+}
+
+/// An engine that records every emitted event, so a test can replay it.
+#[derive(Default)]
+struct Recorded {
+    engine: Engine,
+    log: Vec<Event>,
+}
+
+impl Recorded {
+    fn apply_command(&mut self, cmd: Command) -> Result<Vec<Event>, EngineError> {
+        let events = self.engine.apply_command(cmd)?;
+        self.log.extend(events.iter().cloned());
+        Ok(events)
+    }
+
+    fn cluster_variables(&self) -> &crate::cluster_vars::ClusterVariableState {
+        self.engine.cluster_variables()
+    }
+}
+
+fn replay(r: &Recorded) -> Engine {
+    Engine::replay(r.log.clone())
+}
+
+fn value_of(engine: &Recorded, name: &str) -> Option<Value> {
+    engine
+        .cluster_variables()
+        .get(None, name)
+        .map(|v| v.value.clone())
+}
+
+/// Two gateways deliver their copies to a follower partition out of
+/// authoritative commit order: the older copy arriving last must not win.
+#[test]
+fn out_of_order_copies_across_gateways_keep_the_newest_revision() {
+    let mut follower = Recorded::default();
+    // Gateway B's copy (revision 2) overtakes gateway A's (revision 1).
+    assert_eq!(follower.apply_command(copy("cfg", 2, 2)).unwrap().len(), 1);
+    let stale = follower.apply_command(copy("cfg", 1, 1)).unwrap();
+    assert!(stale.is_empty(), "a stale copy emits nothing: {stale:?}");
+    assert_eq!(value_of(&follower, "cfg"), Some(Value::Int(2)));
+    // A re-delivery of the applied revision is an idempotent no-op.
+    assert!(follower
+        .apply_command(copy("cfg", 2, 2))
+        .unwrap()
+        .is_empty());
+    // A newer one still lands.
+    follower.apply_command(copy("cfg", 3, 3)).unwrap();
+    assert_eq!(value_of(&follower, "cfg"), Some(Value::Int(3)));
+    // The bookkeeping survives replay (it is folded from the events).
+    let replayed = replay(&follower);
+    assert_eq!(replayed.cluster_variables(), follower.cluster_variables());
+}
+
+/// A delete overtaken by an older update: the tombstone rejects the stale
+/// update, so the deleted variable is not resurrected — also when the
+/// delete copy reaches a partition that never held the variable.
+#[test]
+fn delete_then_stale_update_stays_deleted() {
+    let mut follower = Recorded::default();
+    follower.apply_command(copy("cfg", 1, 1)).unwrap();
+    let deleted = follower.apply_command(delete_copy("cfg", 3)).unwrap();
+    assert_eq!(deleted.len(), 1);
+    assert!(follower
+        .apply_command(copy("cfg", 2, 2))
+        .unwrap()
+        .is_empty());
+    assert_eq!(value_of(&follower, "cfg"), None);
+    assert_eq!(follower.cluster_variables().revisions.get(None, "cfg"), 3);
+
+    // The delete arrives before the create ever did: it still tombstones.
+    let mut fresh = Recorded::default();
+    assert_eq!(fresh.apply_command(delete_copy("cfg", 3)).unwrap().len(), 1);
+    assert!(fresh.apply_command(copy("cfg", 2, 2)).unwrap().is_empty());
+    assert_eq!(value_of(&fresh, "cfg"), None);
+    // A re-create after the delete (a newer revision) lands.
+    fresh.apply_command(copy("cfg", 9, 4)).unwrap();
+    assert_eq!(value_of(&fresh, "cfg"), Some(Value::Int(9)));
+    let replayed = replay(&fresh);
+    assert_eq!(replayed.cluster_variables(), fresh.cluster_variables());
+}
+
+/// A legacy copy (revision 0, from a gateway that predates revisions during
+/// a rolling upgrade) keeps last-writer-wins only while the variable has no
+/// revisioned history; once one landed, the unordered legacy copy is ignored.
+#[test]
+fn legacy_copies_win_only_without_revisioned_history() {
+    let mut follower = Recorded::default();
+    follower.apply_command(copy("cfg", 1, 0)).unwrap();
+    follower.apply_command(copy("cfg", 2, 0)).unwrap();
+    assert_eq!(value_of(&follower, "cfg"), Some(Value::Int(2)));
+    follower.apply_command(copy("cfg", 5, 5)).unwrap();
+    assert!(follower
+        .apply_command(copy("cfg", 1, 0))
+        .unwrap()
+        .is_empty());
+    assert_eq!(value_of(&follower, "cfg"), Some(Value::Int(5)));
+    assert!(follower
+        .apply_command(delete_copy("cfg", 0))
+        .unwrap()
+        .is_empty());
+    assert_eq!(value_of(&follower, "cfg"), Some(Value::Int(5)));
+}
+
+/// Authoritative writes are stamped with strictly increasing revisions and
+/// record a pending distribution in the SAME proposal; only an
+/// acknowledgement covering the latest revision clears it.
+#[test]
+fn authoritative_writes_record_pending_distribution_until_acknowledged() {
+    let mut p0 = Recorded::default();
+    let revision_of = |events: &[Event]| match events.first() {
+        Some(Event::ClusterVariableCreated {
+            revision,
+            distributed,
+            ..
+        })
+        | Some(Event::ClusterVariableUpdated {
+            revision,
+            distributed,
+            ..
+        })
+        | Some(Event::ClusterVariableDeleted {
+            revision,
+            distributed,
+            ..
+        }) => {
+            assert!(!distributed, "an authoritative write is not a copy");
+            *revision
+        }
+        other => panic!("lifecycle event expected: {other:?}"),
+    };
+    let r1 = revision_of(
+        &p0.apply_command(create(None, "a", Value::Int(1), false))
+            .unwrap(),
+    );
+    let r2 = revision_of(
+        &p0.apply_command(Command::UpdateClusterVariable {
+            tenant_id: None,
+            name: "a".into(),
+            value: Value::Int(2),
+            metadata: BTreeMap::new(),
+        })
+        .unwrap(),
+    );
+    let r3 = revision_of(
+        &p0.apply_command(create(None, "b", Value::Int(1), false))
+            .unwrap(),
+    );
+    assert!(0 < r1 && r1 < r2 && r2 < r3);
+    assert_eq!(p0.cluster_variables().pending.get(None, "a"), r2);
+    assert_eq!(p0.cluster_variables().pending.get(None, "b"), r3);
+
+    let ack = |name: &str, revision| Command::AcknowledgeDistribution {
+        target: crate::event::DistributionTarget::ClusterVariable {
+            tenant_id: None,
+            name: name.to_string(),
+        },
+        revision,
+    };
+    // An ack of the overtaken revision leaves the newer one pending.
+    assert!(p0.apply_command(ack("a", r1)).unwrap().is_empty());
+    assert_eq!(p0.cluster_variables().pending.get(None, "a"), r2);
+    assert_eq!(p0.apply_command(ack("a", r2)).unwrap().len(), 1);
+    assert_eq!(p0.cluster_variables().pending.get(None, "a"), 0);
+    // A delete is pending too, and survives replay until acknowledged.
+    let r4 = revision_of(
+        &p0.apply_command(Command::DeleteClusterVariable {
+            tenant_id: None,
+            name: "a".into(),
+            distributed: false,
+            revision: 0,
+        })
+        .unwrap(),
+    );
+    assert!(r4 > r3);
+    let replayed = replay(&p0);
+    assert_eq!(replayed.cluster_variables().pending.get(None, "a"), r4);
+    assert_eq!(replayed.cluster_variables(), p0.cluster_variables());
+    // Acknowledging an unknown or already-cleared target is a no-op.
+    assert!(p0.apply_command(ack("a", r2)).unwrap().is_empty());
+    assert!(p0.apply_command(ack("zzz", 99)).unwrap().is_empty());
+}
+
+/// The pending distributions are the copies of partition 0's CURRENT state
+/// (a tombstone becomes a delete copy); applying them on a follower and the
+/// acknowledgement on partition 0 converges both and drains the queue.
+#[test]
+fn pending_distributions_converge_a_follower_and_drain_on_ack() {
+    let mut p0 = Engine::new();
+    let mut follower = Engine::new();
+    p0.apply_command(create(None, "a", Value::Int(1), false))
+        .unwrap();
+    p0.apply_command(create(Some("t1"), "b", Value::Int(2), false))
+        .unwrap();
+    p0.apply_command(Command::DeleteClusterVariable {
+        tenant_id: None,
+        name: "a".into(),
+        distributed: false,
+        revision: 0,
+    })
+    .unwrap();
+    let pending = p0.pending_distributions();
+    assert_eq!(pending.len(), 2, "{pending:?}");
+    // Delivered in reverse, and twice: order and duplicates are harmless.
+    for d in pending.iter().rev().chain(pending.iter()) {
+        follower.apply_command(d.copy.clone()).unwrap();
+    }
+    assert_eq!(follower.cluster_variables().get(None, "a"), None);
+    assert_eq!(
+        follower
+            .cluster_variables()
+            .get(Some("t1"), "b")
+            .map(|v| v.value.clone()),
+        Some(Value::Int(2))
+    );
+    assert_eq!(
+        follower.cluster_variables().revisions,
+        p0.cluster_variables().revisions
+    );
+    assert!(
+        follower.pending_distributions().is_empty(),
+        "copies are not pending"
+    );
+    for d in &pending {
+        p0.apply_command(d.acknowledgement()).unwrap();
+    }
+    assert!(p0.pending_distributions().is_empty());
 }

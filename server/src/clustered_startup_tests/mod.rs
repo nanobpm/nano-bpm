@@ -1018,6 +1018,7 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
                 kind: Default::default(),
                 metadata: Default::default(),
                 distributed: false,
+                revision: 0,
             },
             1,
         )
@@ -1030,6 +1031,7 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
                 tenant_id: None,
                 name: "x".into(),
                 distributed: false,
+                revision: 0,
             },
             2,
         )
@@ -1050,7 +1052,15 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
     assert!(!server.peers.requires_feature(F), "precondition");
     let _transport = server.raft_transport_for_start().await;
     assert!(server.peers.requires_feature(F));
-    assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+    // The recovered state carries revisioned (#3606) configuration, so it
+    // also requires the config-distribution feature.
+    assert_eq!(
+        server.required_cluster_features().await,
+        Some(vec![
+            F,
+            nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION
+        ])
+    );
 }
 
 /// PR #1944 review: a node whose recovered state has EVER buffered a

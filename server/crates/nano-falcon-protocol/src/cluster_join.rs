@@ -64,6 +64,15 @@ pub const FEATURE_CLUSTER_VARIABLES: &str = "cluster-variables-v1";
 /// only when every voter and learner advertises this.
 pub const FEATURE_GLOBAL_LISTENERS: &str = "global-listeners-v1";
 
+/// Ordered, durable configuration distribution (#3606): partition 0 stamps
+/// every cluster-variable / global-listener write with a revision and
+/// records it pending until `AcknowledgeDistribution`; other partitions
+/// apply a revisioned copy only when it is newer (tombstones included). A
+/// peer predating it cannot decode the acknowledgement and would apply the
+/// copies last-writer-wins, so its replica would diverge; a gateway writes
+/// configuration only when every voter and learner advertises this.
+pub const FEATURE_CONFIG_DISTRIBUTION: &str = "config-distribution-v1";
+
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
 /// leader stamps claims only while EVERY other member advertises this, so a
@@ -504,6 +513,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_REPLICATED_LENIENT_COMPLETION,
     FEATURE_CLUSTER_VARIABLES,
     FEATURE_GLOBAL_LISTENERS,
+    FEATURE_CONFIG_DISTRIBUTION,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,
