@@ -364,7 +364,9 @@ export class Proxy {
         proc.once("error", (err) => reject(new Error(`caddy failed to start: ${err.message}`)));
       });
       // TLS, not TCP: Caddy listens before its internal cert exists (#3763).
-      await Promise.race([waitForTls(listen, "caddy"), exited]);
+      // Verified against Caddy's own root, written under its storage dir.
+      const caRoot = join(dir, "data", "pki", "authorities", "local", "root.crt");
+      await Promise.race([waitForTls(listen, "caddy", caRoot), exited]);
       return new Proxy(proc, listen, dir);
     } catch (e) {
       // As in Gateway.boot: a failed readiness check would leave the child
