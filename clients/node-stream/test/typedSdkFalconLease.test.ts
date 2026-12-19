@@ -129,7 +129,14 @@ describeIf('typed SDK leased Falcon activation (real server, #3714)', () => {
         awaitCompletion: true,
         requestTimeout: 20_000,
       } as never);
-      expect((result as { processInstanceKey?: string }).processInstanceKey).toMatch(/^\d+$/);
+      const piKey = (result as { processInstanceKey?: string }).processInstanceKey;
+      expect(piKey).toMatch(/^\d+$/);
+      // awaitCompletion answers 200 with a key even when its wait times out,
+      // so assert the instance really completed (full lease round trip).
+      const piRes = await fetch(`${baseUrl}/v2/process-instances/${piKey}`);
+      expect(piRes.status).toBe(200);
+      const pi = (await piRes.json()) as { state?: string };
+      expect(pi.state).toBe('COMPLETED');
       expect(sub.delivered).toBe(1);
       expect(leased).toBe(1);
       sub.unsubscribe();
