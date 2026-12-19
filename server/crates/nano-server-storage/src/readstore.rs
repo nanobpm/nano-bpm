@@ -149,8 +149,15 @@ pub trait ProjectionSink: Send + Sync {
     /// The exporting phase and compaction hold this sink's watermark keeper
     /// last recorded (#3276), persisted so a restart resumes in that phase.
     /// `(Exporting, None)` for a sink that keeps no watermark.
-    fn exporting_state(&self) -> (nanobpmn_engine_core::ExportingPhase, Option<u64>) {
-        (nanobpmn_engine_core::ExportingPhase::Exporting, None)
+    ///
+    /// A read error is returned, never replaced by a guess: the caller (the
+    /// exporting gate) retries until the real phase is known, so a transient
+    /// failure can neither unpause a paused shard nor leave an exporting one
+    /// stuck behind a synthetic pause that no phase event would ever lift.
+    fn exporting_state(
+        &self,
+    ) -> anyhow::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        Ok((nanobpmn_engine_core::ExportingPhase::Exporting, None))
     }
 
     /// Records that the exporter entered `phase` (#3276), setting or lifting
@@ -171,7 +178,9 @@ pub fn record_store_exporting_phase(
     store: &ReadStore,
     phase: nanobpmn_engine_core::ExportingPhase,
 ) -> anyhow::Result<()> {
-    let (_, hold) = store.exporting_state();
+    // Fallible read: a failure is retried by the caller instead of computing
+    // the new hold from the fail-closed placeholder.
+    let (_, hold) = store.try_exporting_state()?;
     let hold =
         nanobpmn_engine_core::next_exporting_hold(phase, hold, store.exported_position() as u64);
     Ok(store.record_exporting_state(phase, hold)?)
@@ -203,8 +212,10 @@ impl ProjectionSink for ReadStore {
         Ok(crate::seglog::reseed_from_adopted_state(self, state)?)
     }
 
-    fn exporting_state(&self) -> (nanobpmn_engine_core::ExportingPhase, Option<u64>) {
-        ReadStore::exporting_state(self)
+    fn exporting_state(
+        &self,
+    ) -> anyhow::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        Ok(ReadStore::try_exporting_state(self)?)
     }
 
     fn record_exporting_phase(
