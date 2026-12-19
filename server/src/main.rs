@@ -6215,6 +6215,13 @@ fn bind_deletion_coverage_archive(
     partition: u64,
     cold_target: Option<&ArchiveTarget>,
 ) {
+    // #3051 review: with no archive configured there is nothing to bind to.
+    // Binding the identity of "no archive" would claim the tombstones for it
+    // for good, so enabling a real archive later could never reclaim them.
+    // An unbound shard reclaims nothing and leaves its boundary pending.
+    if cold_target.is_none() {
+        return;
+    }
     match store
         .bind_instance_history_deletion_coverage_archive(history_archive_identity(cold_target))
     {

@@ -363,3 +363,20 @@ fn a_blocked_coverage_measure_never_keeps_the_store_alive() {
     release_tx.send(()).unwrap();
     measure.join().unwrap();
 }
+
+/// #3051 review: starting without an archive must not bind the shard (or
+/// claim its tombstones for "no archive"), so enabling a real archive on a
+/// later restart can still reclaim tombstones written under it.
+#[test]
+fn no_archive_then_first_archive_keeps_tombstones_reclaimable() {
+    use nanobpmn_engine_core::Event;
+    let store = super::ReadStore::open(None).unwrap();
+    super::bind_deletion_coverage_archive(&store, 1, None);
+    assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+    let a = ArchiveTarget::Dir(PathBuf::from("/arch/a"));
+    super::bind_deletion_coverage_archive(&store, 1, Some(&a));
+    store
+        .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+        .unwrap();
+    assert!(store.instance_history_tombstones_reclaimable().unwrap());
+}
