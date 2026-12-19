@@ -146,7 +146,7 @@ async fn unit_view(node: &ServerImpl) -> (Vec<Event>, u64, bool, bool) {
             let s = j.state();
             let has = |id: &str| s.process_versions.values().any(|d| d.definition.id == id);
             (
-                s.staged_deployment_install.clone(),
+                s.staged_deployment_install.iter().cloned().collect(),
                 s.staged_deployment_install_unit,
                 has(CALLER),
                 has(CALLEE),

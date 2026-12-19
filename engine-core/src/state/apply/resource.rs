@@ -1,7 +1,5 @@
 //! Resource-family appliers: decision/form/generic-resource deploys and decision evaluation.
 
-use std::collections::BTreeMap;
-
 use crate::event::Event;
 use crate::state::types::*;
 
@@ -518,8 +516,8 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
 /// Returns the removed version (from `versions`, or from the latest index for
 /// a pre-retention snapshot), for the deletion archive.
 fn remove_version<T: Clone>(
-    versions: &mut BTreeMap<Key, T>,
-    latest: &mut BTreeMap<String, T>,
+    versions: &mut crate::shared_map::SharedMap<Key, T>,
+    latest: &mut crate::shared_map::SharedMap<String, T>,
     key: Key,
     key_of: impl Fn(&T) -> Key,
     version_of: impl Fn(&T) -> i32,
