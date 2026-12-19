@@ -140,21 +140,62 @@ fn fact_json_bytes(fact: &KeyedFact) -> usize {
     serde_json::to_vec(fact).map_or(usize::MAX, |v| v.len().saturating_add(1))
 }
 
+/// A single fact whose JSON alone exceeds the page budget, so no page can
+/// carry it within the peer message limit (#3411 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct OversizedFact {
+    /// The fact's key.
+    pub key: u64,
+    /// The fact's JSON length, in bytes (with its array brackets).
+    pub bytes: usize,
+    /// The page budget it exceeds.
+    pub budget_bytes: usize,
+}
+
+impl std::fmt::Display for OversizedFact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "instance fact {} is {} bytes, over the {}-byte collection page budget",
+            self.key, self.bytes, self.budget_bytes
+        )
+    }
+}
+
 /// The owner side of a fact collection: [`page_keys`] for keyed facts. The
 /// page holds the facts (first one kept per key) strictly after `after`,
 /// ascending by key, whose JSON fits `budget_bytes` — always at least one
-/// when any remain.
-pub fn page_facts(facts: Vec<KeyedFact>, after: Option<u64>, budget_bytes: usize) -> FactPage {
+/// when any remain. Unlike a key, a fact has no size bound, so a fact whose
+/// JSON alone exceeds the budget fails the page with [`OversizedFact`]
+/// rather than sending a frame that overflows the peer message limit
+/// (which would disconnect the peer on every attempt).
+pub fn page_facts(
+    facts: Vec<KeyedFact>,
+    after: Option<u64>,
+    budget_bytes: usize,
+) -> Result<FactPage, OversizedFact> {
     let (items, next) = page_by_key(
         facts.into_iter().map(|f| (f.key, f)).collect(),
         after,
         budget_bytes,
         |_, fact| fact_json_bytes(fact),
     );
-    FactPage {
+    if let Some((key, first)) = items.first() {
+        // `[` + fact + `]`: the separator counted by `fact_json_bytes`
+        // stands in for one bracket.
+        let bytes = fact_json_bytes(first).saturating_add(1);
+        if bytes > budget_bytes {
+            return Err(OversizedFact {
+                key: *key,
+                bytes,
+                budget_bytes,
+            });
+        }
+    }
+    Ok(FactPage {
         facts: items.into_iter().map(|(_, f)| f).collect(),
         next,
-    }
+    })
 }
 
 /// The ONE paging rule behind [`page_keys`] and [`page_facts`]: the items
@@ -468,14 +509,19 @@ mod tests {
             fact: serde_json::json!("duplicate"),
         });
         let expected: Vec<KeyedFact> = (0..300u64).map(fact).collect();
-        for budget in [1, 200, 1000, 1 << 20] {
+        let max_fact = expected
+            .iter()
+            .map(|f| serde_json::to_vec(f).unwrap().len() + 2)
+            .max()
+            .unwrap();
+        for budget in [max_fact, 200, 1000, 1 << 20] {
             let mut pages = 0usize;
             let got = block_on(collect_paged_facts(usize::MAX, |req| {
                 pages += 1;
-                let page = page_facts(facts.clone(), req.after, budget);
+                let page = page_facts(facts.clone(), req.after, budget).unwrap();
                 let body = serde_json::to_string(&page.facts).unwrap();
                 assert!(
-                    page.facts.len() == 1 || body.len() <= budget,
+                    body.len() <= budget,
                     "page of {} bytes over budget {budget}",
                     body.len()
                 );
@@ -503,8 +549,30 @@ mod tests {
         }));
         assert!(matches!(res, Err(PagedCollectError::Fetch("503"))));
         assert_eq!(
-            serde_json::to_value(page_facts(Vec::new(), None, 100)).unwrap(),
+            serde_json::to_value(page_facts(Vec::new(), None, 100).unwrap()).unwrap(),
             serde_json::json!({"facts": []})
         );
+    }
+
+    /// #3411 review: a single fact larger than the page budget (e.g. one
+    /// with thousands of incident keys) fails the page instead of producing
+    /// a frame over the peer message limit — whether it is the first fact,
+    /// or reached after the cursor.
+    #[test]
+    fn oversized_single_fact_fails_the_page() {
+        let big = KeyedFact {
+            key: 7,
+            fact: serde_json::json!({"activeIncidentKeys": (0..5000u64).collect::<Vec<_>>()}),
+        };
+        let budget = 1000;
+        let err = page_facts(vec![big.clone()], None, budget).unwrap_err();
+        assert_eq!((err.key, err.budget_bytes), (7, budget));
+        assert!(err.bytes > budget);
+        let err = page_facts(vec![fact(1), big.clone(), fact(9)], Some(1), budget).unwrap_err();
+        assert_eq!(err.key, 7);
+        // A fact exactly at the budget still fits.
+        let exact = serde_json::to_vec(&vec![fact(3)]).unwrap().len();
+        assert!(page_facts(vec![fact(3)], None, exact).is_ok());
+        assert!(page_facts(vec![fact(3)], None, exact - 1).is_err());
     }
 }
