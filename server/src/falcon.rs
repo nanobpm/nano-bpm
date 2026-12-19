@@ -311,6 +311,19 @@ impl Connection {
         self.tx.try_send(frame).is_ok()
     }
 
+    /// Reserves one outbound slot for the reply to a committing frame
+    /// (#3690), waiting (backpressure) while the writer queue is full rather
+    /// than letting [`send`](Self::send) drop the reply after the commit.
+    /// Taken BEFORE the write is applied, so a committed result always has a
+    /// slot to go out through. `None` when the connection is gone: the write
+    /// is then not applied at all.
+    async fn reserve_reply(&self) -> Option<mpsc::OwnedPermit<ServerFrame>> {
+        if self.closed.load(Ordering::Relaxed) {
+            return None;
+        }
+        self.tx.clone().reserve_owned().await.ok()
+    }
+
     /// Grants `n` submission credits, accounting them in `submission_outstanding`
     /// only if the frame is actually enqueued. `send` drops frames when the
     /// outbound buffer is full (slow-consumer guard); incrementing `outstanding`
@@ -2377,29 +2390,23 @@ async fn handle_client_frame_body(
             // routing, so awaiting it inline would stall every other frame on
             // this peer connection (job completions included). The reply is
             // tagged with `corr`, so its relaxed ordering is safe.
+            //
+            // The reply is a committed result: delivered through a slot
+            // reserved before the apply and sliced to the peer's message cap
+            // (#3690).
+            let cap = server.cluster_ws_cap();
             let server = server.clone();
-            let conn = conn.clone();
-            nano_server_raft::caller::spawn(async move {
-                let frame = match server.apply_forwarded_instance_less_create(command).await {
+            spawn_committed_reply(conn, corr, Some(cap), async move {
+                match server.apply_forwarded_instance_less_create(command).await {
                     Ok(reply) => match serde_json::to_value(&reply) {
-                        Ok(body) => ServerFrame::CommandResult {
-                            corr,
-                            status: 200,
-                            body: Some(body),
-                        },
-                        Err(e) => ServerFrame::CommandResult {
-                            corr,
-                            status: 500,
-                            body: Some(Value::String(format!("events not encodable: {e}"))),
-                        },
+                        Ok(body) => (200, Some(body)),
+                        Err(e) => (
+                            500,
+                            Some(Value::String(format!("events not encodable: {e}"))),
+                        ),
                     },
-                    Err((status, message)) => ServerFrame::CommandResult {
-                        corr,
-                        status,
-                        body: Some(Value::String(message)),
-                    },
-                };
-                conn.send(frame);
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
             });
         }
         ClientFrame::ListDecisionEvaluations { corr, filter, page } => {
@@ -3129,10 +3136,14 @@ async fn handle_client_frame_body(
             // tagged with `corr`, so relaxed reply ordering is safe (same rationale
             // as `pipeline_job_command` / `spawn_forward_stream_reply`). Spawning
             // lets concurrent forwarded creates batch through the partition Batcher.
+            //
+            // The reply is a committed result: delivered through a slot
+            // reserved before the create and sliced to the peer's message cap
+            // (#3690).
             let vars = to_engine_vars(variables);
+            let cap = server.cluster_ws_cap();
             let server = server.clone();
-            let conn = conn.clone();
-            nano_server_raft::caller::spawn(async move {
+            spawn_committed_reply(conn, corr, Some(cap), async move {
                 match server
                     .create_forwarded(
                         process_definition_id,
@@ -3148,17 +3159,9 @@ async fn handle_client_frame_body(
                     )
                     .await
                 {
-                    Ok(body) => conn.send(ServerFrame::CommandResult {
-                        corr,
-                        status: 200,
-                        body: Some(body),
-                    }),
-                    Err((status, message)) => conn.send(ServerFrame::CommandResult {
-                        corr,
-                        status,
-                        body: Some(Value::String(message)),
-                    }),
-                };
+                    Ok(body) => (200, Some(body)),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
             });
         }
         ClientFrame::UpdateJob {
@@ -3684,11 +3687,61 @@ fn spawn_forward_stream_reply<F>(conn: &Arc<Connection>, corr: u64, fut: F)
 where
     F: std::future::Future<Output = (u16, Option<Value>)> + Send + 'static,
 {
+    spawn_committed_reply(conn, corr, None, fut);
+}
+
+/// Spawns `fut` (a write that commits) and delivers its `{status, body}` as
+/// the reply to `corr` with guaranteed delivery (#3690): an outbound slot is
+/// reserved BEFORE `fut` runs, so the committed result is never dropped by a
+/// full writer queue, and with `slice_cap` (the requesting peer's message
+/// cap, on the cluster channel) a result too large for one message goes out
+/// as [`ServerFrame::CommandResultSlice`]s of the already-committed result,
+/// never re-evaluated. If the connection is already gone, `fut` never runs.
+fn spawn_committed_reply<F>(conn: &Arc<Connection>, corr: u64, slice_cap: Option<usize>, fut: F)
+where
+    F: std::future::Future<Output = (u16, Option<Value>)> + Send + 'static,
+{
     let conn = conn.clone();
     nano_server_raft::caller::spawn(async move {
+        let Some(permit) = conn.reserve_reply().await else {
+            return;
+        };
         let (status, body) = fut.await;
-        conn.send(ServerFrame::CommandResult { corr, status, body });
+        deliver_committed_reply(permit, corr, status, body, slice_cap).await;
     });
+}
+
+/// Sends a committed reply through its reserved slot `permit` (see
+/// [`spawn_committed_reply`]). Further slices of a sliced reply wait for
+/// writer capacity (never dropped); only a closed connection loses them.
+async fn deliver_committed_reply(
+    permit: mpsc::OwnedPermit<ServerFrame>,
+    corr: u64,
+    status: u16,
+    body: Option<Value>,
+    slice_cap: Option<usize>,
+) {
+    let frames = match slice_cap {
+        None => vec![ServerFrame::CommandResult { corr, status, body }],
+        Some(cap) => nano_falcon_protocol::reply_transfer::slice_reply(corr, status, body, cap)
+            .unwrap_or_else(|e| {
+                vec![ServerFrame::CommandResult {
+                    corr,
+                    status: 500,
+                    body: Some(Value::String(e)),
+                }]
+            }),
+    };
+    let mut frames = frames.into_iter();
+    let Some(first) = frames.next() else {
+        return;
+    };
+    let tx = permit.send(first);
+    for frame in frames {
+        if tx.send(frame).await.is_err() {
+            return;
+        }
+    }
 }
 
 /// Peer-side handler for a forwarded by-key mutation (cancel / update-retries /
@@ -3713,18 +3766,16 @@ where
             return;
         }
     };
-    match apply(key).await {
-        Ok(()) => conn.send(ServerFrame::CommandResult {
-            corr,
-            status: 204,
-            body: None,
-        }),
-        Err((status, message)) => conn.send(ServerFrame::CommandResult {
-            corr,
-            status,
-            body: Some(Value::String(message)),
-        }),
+    // A committed reply (#3690): reserve its outbound slot before applying,
+    // so a full writer queue delays the apply instead of dropping the result.
+    let Some(permit) = conn.reserve_reply().await else {
+        return;
     };
+    let (status, body) = match apply(key).await {
+        Ok(()) => (204, None),
+        Err((status, message)) => (status, Some(Value::String(message))),
+    };
+    deliver_committed_reply(permit, corr, status, body, None).await;
 }
 
 pub(crate) fn to_engine_vars(
@@ -4672,6 +4723,123 @@ mod registry_tests {
 
         // Single-node (no Raft): the spawn path does not apply; creates are inline.
         assert!(!should_spawn_fire_and_forget(false, false, true));
+    }
+
+    fn reply_test_connection(queue: usize) -> (Arc<Connection>, mpsc::Receiver<ServerFrame>) {
+        let (tx, rx) = mpsc::channel::<ServerFrame>(queue);
+        let conn = Arc::new(Connection {
+            id: 1,
+            tx,
+            subs: Mutex::new(HashMap::new()),
+            submission_outstanding: AtomicI64::new(0),
+            submission_window: 0,
+            create_slots: Arc::new(tokio::sync::Semaphore::new(0)),
+            await_slots: Arc::new(tokio::sync::Semaphore::new(8)),
+            limits: FalconLimits::client_from_env(),
+            closed: AtomicBool::new(false),
+            disconnected: tokio::sync::watch::channel(false).0,
+            wants_redispatch: Arc::new(AtomicBool::new(false)),
+            last_seen_ms: AtomicU64::new(0),
+            shutdown: Notify::new(),
+        });
+        (conn, rx)
+    }
+
+    /// #3690: a committed reply must not be dropped by a full writer queue.
+    /// The slot is reserved BEFORE the write applies, so a full queue delays
+    /// the apply (backpressure) instead of losing its committed result.
+    #[tokio::test]
+    async fn committed_reply_waits_for_a_full_writer_queue() {
+        let (conn, mut rx) = reply_test_connection(1);
+        assert!(conn.send(ServerFrame::Heartbeat), "fill the queue");
+        assert!(!conn.send(ServerFrame::Heartbeat), "the queue is full");
+        let applied = Arc::new(AtomicBool::new(false));
+        let flag = applied.clone();
+        spawn_committed_reply(&conn, 5, Some(64 * 1024), async move {
+            flag.store(true, Ordering::SeqCst);
+            (200, Some(serde_json::json!({"ok": true})))
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !applied.load(Ordering::SeqCst),
+            "a write must not apply without a reserved reply slot"
+        );
+        assert!(matches!(rx.recv().await, Some(ServerFrame::Heartbeat)));
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert!(applied.load(Ordering::SeqCst));
+        assert!(matches!(
+            reply,
+            Some(ServerFrame::CommandResult {
+                corr: 5,
+                status: 200,
+                body: Some(_)
+            })
+        ));
+    }
+
+    /// #3690: a write on a connection that is already gone never applies, so
+    /// it never commits a result nobody can receive.
+    #[tokio::test]
+    async fn committed_reply_does_not_apply_on_a_closed_connection() {
+        let (conn, rx) = reply_test_connection(4);
+        drop(rx);
+        let applied = Arc::new(AtomicBool::new(false));
+        let flag = applied.clone();
+        spawn_committed_reply(&conn, 5, None, async move {
+            flag.store(true, Ordering::SeqCst);
+            (204, None)
+        });
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!applied.load(Ordering::SeqCst));
+    }
+
+    /// #3690: with a reduced peer message limit, a committed reply larger
+    /// than one message goes out as slices, each within the limit, through a
+    /// writer queue too small to hold them all (later slices wait for room,
+    /// never dropped), and reassembles to exactly the committed result.
+    #[tokio::test]
+    async fn oversized_committed_reply_is_sliced_within_the_peer_limit() {
+        let cap = 4096;
+        let (conn, mut rx) = reply_test_connection(1);
+        let body = serde_json::json!({
+            "evaluatedDecisions": (0..400)
+                .map(|i| serde_json::json!({"i": i, "output": "é\"x\n".repeat(8)}))
+                .collect::<Vec<_>>(),
+        });
+        assert!(serde_json::to_string(&body).unwrap().len() > 4 * cap);
+        let expected = body.clone();
+        spawn_committed_reply(&conn, 9, Some(cap), async move { (200, Some(body)) });
+        let mut slices = nano_falcon_protocol::reply_transfer::ReplyReassembly::new(usize::MAX);
+        let mut count = 0;
+        let done = loop {
+            let frame = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+                .await
+                .unwrap()
+                .unwrap();
+            let len = serde_json::to_string(&frame).unwrap().len();
+            assert!(
+                len <= cap,
+                "a {len}-byte frame exceeds the {cap}-byte peer limit"
+            );
+            count += 1;
+            let ServerFrame::CommandResultSlice {
+                corr,
+                seq,
+                bytes,
+                last,
+            } = frame
+            else {
+                panic!("expected a slice, got {frame:?}");
+            };
+            assert_eq!(corr, 9);
+            if let Some(done) = slices.accept(corr, seq, &bytes, last).unwrap() {
+                break done;
+            }
+        };
+        assert!(count > 4);
+        assert_eq!(done, (200, Some(expected)));
     }
 
     fn test_connection(id: ConnId) -> Arc<Connection> {
@@ -5878,8 +6046,9 @@ mod asyncapi_spec_guard {
         "heartbeat",
     ];
 
-    /// Every server→client frame — `ServerFrame` has no internal-only variants,
-    /// so this is the full enum and the guard below derives it from the type.
+    /// The public server→client frames: every `ServerFrame` variant except the
+    /// intra-cluster ones in `INTERNAL_SERVER`; the guard below derives both
+    /// from the type.
     const PUBLIC_SERVER: &[&str] = &[
         "welcome",
         "job",
@@ -5890,6 +6059,10 @@ mod asyncapi_spec_guard {
         "workerAdvice",
         "heartbeat",
     ];
+
+    /// Server frames sent only on the authenticated `/cluster` channel, never
+    /// to a public `/falcon` client, and therefore absent from the spec.
+    const INTERNAL_SERVER: &[&str] = &["commandResultSlice"];
 
     /// Compile-time tripwire: an exhaustive match (no `_` arm) over every
     /// `ServerFrame` variant. Adding a variant breaks the build *here*, forcing
@@ -5907,6 +6080,9 @@ mod asyncapi_spec_guard {
             | ServerFrame::Pressure { .. }
             | ServerFrame::WorkerAdvice { .. }
             | ServerFrame::Heartbeat => {}
+            // Intra-cluster only (#3690): never sent on `/falcon`, so not in
+            // the public spec — listed in `INTERNAL_SERVER` instead.
+            ServerFrame::CommandResultSlice { .. } => {}
         }
     }
 
@@ -5967,6 +6143,12 @@ mod asyncapi_spec_guard {
                 recommended_concurrency: 1,
             },
             ServerFrame::Heartbeat,
+            ServerFrame::CommandResultSlice {
+                corr: 1,
+                seq: 0,
+                bytes: String::new(),
+                last: true,
+            },
         ];
         let tags: BTreeSet<String> = all
             .iter()
@@ -5978,7 +6160,11 @@ mod asyncapi_spec_guard {
                     .to_string()
             })
             .collect();
-        let expected: BTreeSet<String> = PUBLIC_SERVER.iter().map(|s| s.to_string()).collect();
+        let expected: BTreeSet<String> = PUBLIC_SERVER
+            .iter()
+            .chain(INTERNAL_SERVER)
+            .map(|s| s.to_string())
+            .collect();
         assert_eq!(
             tags, expected,
             "ServerFrame's serialized `type` tags drifted from the documented server frames."
