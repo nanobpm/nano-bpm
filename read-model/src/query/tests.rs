@@ -420,15 +420,15 @@ fn compiled_keyset_sql_has_the_documented_shape() {
     let q = compile(&QT, &spec, None, 11).unwrap();
     assert_eq!(
         q.sql,
-        "SELECT key, name FROM qt WHERE n > ? AND (name, key) < (?, ?) \
-         ORDER BY name DESC, key DESC LIMIT ?"
+        "SELECT key, name FROM qt WHERE n > ? AND (name < ? OR (name = ? AND (key < 0 OR key > 7))) \
+         ORDER BY name DESC, (key < 0) ASC, key ASC LIMIT ?"
     );
     assert_eq!(
         q.params,
         vec![
             Value::Int(1),
             Value::Text("m".into()),
-            Value::Int(7),
+            Value::Text("m".into()),
             Value::Int(11)
         ]
     );
@@ -511,4 +511,159 @@ fn merged_shard_pages_equal_the_single_store_page() {
             }
         }
     }
+}
+
+/// Walks every page of `spec` forwards on `store` and returns the keys.
+fn walk_keys(store: &ReadStore, spec: &QuerySpec) -> Vec<i64> {
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let mut spec = spec.clone();
+    let mut out = Vec::new();
+    loop {
+        let (page, _) = store
+            .select_keys(
+                &QT,
+                &spec,
+                opts,
+                &mut |_: &Connection, _: i64, _: &[Predicate]| Ok(true),
+            )
+            .unwrap();
+        out.extend(page.items.iter().copied());
+        if !page.has_more {
+            return out;
+        }
+        spec.cursor = page.last;
+    }
+}
+
+fn row(key: i64, name: &str, tag: Option<&str>) -> Row {
+    Row {
+        key,
+        name: name.into(),
+        n: 0,
+        tag: tag.map(Into::into),
+    }
+}
+
+#[test]
+fn negative_predicates_exclude_absent_values() {
+    let store = ReadStore::open(None).unwrap();
+    setup(
+        &store,
+        &[
+            row(1, "a", None),
+            row(2, "a", Some("x")),
+            row(3, "a", Some("y")),
+        ],
+    );
+    for (op, values) in [
+        (Op::Neq, vec![Value::Text("x".into())]),
+        (Op::NotIn, vec![Value::Text("x".into())]),
+        (Op::NotIn, vec![]),
+    ] {
+        let p = Predicate::new("tag", op, values);
+        let spec = QuerySpec {
+            predicates: vec![p.clone()],
+            limit: 1,
+            ..QuerySpec::default()
+        };
+        let want: Vec<i64> = if p.values.is_empty() {
+            vec![2, 3]
+        } else {
+            vec![3]
+        };
+        assert_eq!(walk_keys(&store, &spec), want, "{p:?}");
+        assert!(!eval_predicate(&Value::Null, &p), "{p:?}");
+    }
+}
+
+#[test]
+fn descending_sorts_break_ties_by_ascending_key_across_pages() {
+    let store = ReadStore::open(None).unwrap();
+    setup(
+        &store,
+        &[
+            row(1, "a", None),
+            row(2, "b", None),
+            row(3, "b", None),
+            row(4, "b", None),
+        ],
+    );
+    let spec = QuerySpec {
+        sort: Some(Sort {
+            field: "name".into(),
+            descending: true,
+        }),
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    assert_eq!(walk_keys(&store, &spec), vec![2, 3, 4, 1]);
+}
+
+#[test]
+fn keys_follow_unsigned_order_for_high_partition_keys() {
+    let high = ((1u64 << 63) | 42) as i64;
+    let store = ReadStore::open(None).unwrap();
+    setup(
+        &store,
+        &[
+            row(high, "a", None),
+            row(1, "a", None),
+            row(-1, "a", None),
+            row(5, "a", None),
+        ],
+    );
+    for sort in [
+        None,
+        Some(Sort {
+            field: "name".into(),
+            descending: false,
+        }),
+    ] {
+        let spec = QuerySpec {
+            sort,
+            limit: 1,
+            ..QuerySpec::default()
+        };
+        assert_eq!(walk_keys(&store, &spec), vec![1, 5, high, -1], "{spec:?}");
+    }
+}
+
+#[test]
+fn merged_shard_pages_deduplicate_replicated_rows() {
+    let shards = [
+        ReadStore::open(None).unwrap(),
+        ReadStore::open(None).unwrap(),
+    ];
+    for s in &shards {
+        setup(
+            s,
+            &[row(1, "a", None), row(2, "a", None), row(3, "a", None)],
+        );
+    }
+    let spec = QuerySpec {
+        limit: 2,
+        ..QuerySpec::default()
+    };
+    let opts = ReadOptions {
+        budget: RowBudget(10_000),
+        explain: false,
+    };
+    let pages = shards
+        .iter()
+        .map(|s| {
+            s.select_keys(
+                &QT,
+                &spec,
+                opts,
+                &mut |_: &Connection, _: i64, _: &[Predicate]| Ok(true),
+            )
+            .unwrap()
+        })
+        .collect();
+    let (got, _) = merge_key_pages(&spec, pages);
+    assert_eq!(got.items, vec![1, 2]);
+    assert!(got.has_more);
 }

@@ -9,7 +9,7 @@
 use rusqlite::Connection;
 
 use super::ReadModelError;
-use super::compiler::{Cursor, PageDirection, Predicate, QuerySpec, compile};
+use super::compiler::{Cursor, PageDirection, Predicate, QuerySpec, compile, row_order};
 use super::field::{ResourceDecl, Value};
 
 /// Candidate rows read per phase-1 chunk when residual predicates must be
@@ -197,10 +197,11 @@ pub fn merge_key_pages(
         has_more |= page.has_more;
         rows.extend(page.rows);
     }
-    rows.sort_by(|a, b| (&a.sort_value, a.key).cmp(&(&b.sort_value, b.key)));
-    if spec.sort.as_ref().is_some_and(|s| s.descending) {
-        rows.reverse();
-    }
+    rows.sort_by(|a, b| row_order(spec, (&a.sort_value, a.key), (&b.sort_value, b.key)));
+    // Replicated resources (definitions, resources) live on several shards:
+    // one key is one row, so keep its first occurrence before paging.
+    let mut seen = std::collections::HashSet::new();
+    rows.retain(|c| seen.insert(c.key));
     if rows.len() > spec.limit {
         has_more = true;
         match spec.direction {

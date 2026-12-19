@@ -76,10 +76,7 @@ pub fn reference_order<R>(
             (s, k)
         })
         .collect();
-    out.sort();
-    if spec.sort.as_ref().is_some_and(|s| s.descending) {
-        out.reverse();
-    }
+    out.sort_by(|a, b| super::compiler::row_order(spec, (&a.0, a.1), (&b.0, b.1)));
     out
 }
 
