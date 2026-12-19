@@ -931,12 +931,21 @@ const GNU_ONLY = [
 //   shell), with quotes in a body never spanning lines.
 const WORD_BREAK = /[\s;|&()<>]/;
 const EXPANSION = '__'; // what the enclosing command sees for a substitution
-const HEREDOC = /^<<-?[ \t]*(?:'([^']*)'|"([^"]*)"|((?:\\.|[^\s;|&()<>'"\\])+))/;
+const HEREDOC = /^<<(-?)[ \t]*((?:'[^']*'|"[^"]*"|\\.|[^\s;|&()<>'"\\])+)/;
+// The delimiter a here-document word names: every quoted/escaped fragment, dequoted.
+const heredocDelimiter = (w) => w.replace(/'([^']*)'|"([^"]*)"|\\(.)/g, (_, a, b, c) => a ?? b ?? c);
+const CASE_WORD = /^(case|in|esac)(?=[\s;|&()]|$)/;
 function lexShell(text, start = 0, inSubst = false) {
   let out = '', i = start, depth = 0;
   const n = text.length;
   const heredocs = [], segs = [];
-  const atWordStart = () => i === start || /[\s;|&()]/.test(text[i - 1]);
+  // `case` nesting: 'word' (before `in`), 'pattern' (an arm's `)` ends it, not a
+  // substitution) or 'body' (until `;;`/`;&`/`;;&`).
+  const cases = [];
+  // Word starts are judged on the lexed output (continuations already joined),
+  // so `foo\<newline>#bar` is one word; an escaped blank is not a break.
+  let escapedAt = -1;
+  const atWordStart = () => out.length === 0 || (out.length !== escapedAt && /[\s;|&()]/.test(out[out.length - 1]));
   const blank = (s) => s.replace(/[\s\S]/g, '_');
   // The option prefix a quoted word contributes, given the (already emitted)
   // unquoted start of its word: `-` + word chars (+ `=`), the rest masked.
@@ -961,7 +970,7 @@ function lexShell(text, start = 0, inSubst = false) {
   while (i < n) {
     const c = text[i];
     if (c === '\\' && text[i + 1] === '\n') i += 2;
-    else if (c === '\\' && i + 1 < n) { out += text.slice(i, i + 2); i += 2; }
+    else if (c === '\\' && i + 1 < n) { out += text.slice(i, i + 2); i += 2; escapedAt = out.length; }
     else if (c === "'") {
       const close = text.indexOf("'", i + 1);
       if (close < 0) { out += text.slice(i); i = n; break; }
@@ -993,7 +1002,7 @@ function lexShell(text, start = 0, inSubst = false) {
     else if (c === '<' && text[i + 1] === '<') {
       const m = HEREDOC.exec(text.slice(i));
       if (m) {
-        heredocs.push(m[1] ?? m[2] ?? m[3].replace(/\\(.)/g, '$1'));
+        heredocs.push({ delim: heredocDelimiter(m[2]), tabs: m[1] === '-' });
         out += m[0];
         i += m[0].length;
       } else { out += '<<'; i += 2; }
@@ -1003,12 +1012,27 @@ function lexShell(text, start = 0, inSubst = false) {
         const nl = text.indexOf('\n', i);
         const end = nl < 0 ? n : nl;
         const line = text.slice(i, end);
-        if (line.trim() === heredocs[0]) heredocs.shift();
+        // Exact match; `<<-` strips leading tabs only.
+        if ((heredocs[0].tabs ? line.replace(/^\t+/, '') : line) === heredocs[0].delim) heredocs.shift();
         const r = lexShell(line);
         segs.push(...r.segs);
         out += r.out + (nl < 0 ? '' : '\n');
         i = nl < 0 ? n : nl + 1;
       }
+    } else if (/[a-z]/.test(c) && atWordStart() && CASE_WORD.test(text.slice(i, i + 5))) {
+      const w = CASE_WORD.exec(text.slice(i, i + 5))[1];
+      const top = cases.length - 1;
+      if (w === 'case') cases.push('word');
+      else if (w === 'in' && cases[top] === 'word') cases[top] = 'pattern';
+      else if (w === 'esac' && cases[top] !== 'word') cases.pop();
+      out += w; i += w.length;
+    } else if (cases.at(-1) === 'pattern' && (c === ')' || c === '(')) {
+      if (c === ')') cases[cases.length - 1] = 'body';
+      out += c; i++;
+    } else if (cases.at(-1) === 'body' && text.startsWith(';;', i) || cases.at(-1) === 'body' && text.startsWith(';&', i)) {
+      const t = text.startsWith(';;&', i) ? 3 : 2;
+      cases[cases.length - 1] = 'pattern';
+      out += text.slice(i, i + t); i += t;
     } else if (inSubst && c === '(') { depth++; out += c; i++; }
     else if (inSubst && c === ')') {
       i++;
@@ -1075,6 +1099,13 @@ test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', 
     "sh <<'EOF'\nreadlink -f x\nEOF",
     // a `)` in a here-document body inside $(...) does not close the substitution
     "x=\"$(cat <<'EOF'\n)\nEOF\nsed -i s/a/b/ f\n)\"",
+    // a `#` inside a continued word is not a comment
+    "echo foo\\\n#bar; sed -i s/a/b/ f",
+    // heredoc terminators must match exactly (leading space is not stripped)
+    "x=\"$(cat <<'EOF'\n EOF\n)\nEOF\nsed -i s/a/b/ f\n)\"",
+    // an unparenthesized case arm's `)` does not close the substitution
+    "x=\"$(case foo in\n foo) sed -i s/a/b/ f;;\nesac)\"",
+    "x=\"$(case foo in\n (foo) echo;;\n bar) sed -i s/a/b/ f;;\nesac)\"",
     // an escaped double quote does not close the string
     'x="$(printf \'%s\' "\\"")"\nsed -i s/a/b/ f',
     // a quoted option keeps its prefix around a substitution
@@ -1096,7 +1127,11 @@ test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', 
     // a here-string is not a here-document: what follows is still lexed as code
     "cat <<<word\nmsg='do not use\nsed -i\nhere'",
     // a hyphenated here-document delimiter is the whole word, so the body ends
-    "cat <<END-OF-TEXT\nhi\nEND-OF-TEXT\nmsg='do not use\nsed -i\nhere'"]) {
+    "cat <<END-OF-TEXT\nhi\nEND-OF-TEXT\nmsg='do not use\nsed -i\nhere'",
+    // a delimiter of concatenated fragments is the whole dequoted word
+    "cat <<E'OF'\nhi\nEOF\nmsg='do not use\nsed -i\nhere'", "cat <<-\"E\"OF\nhi\n\tEOF\nmsg='do not use\nsed -i\nhere'",
+    // a case statement's own words are not findings
+    "case x in a) echo;; esac\necho \"$(case y in (b) echo ok;; esac)\""]) {
     assert.deepEqual(gnuOnlyViolations(l), [], l);
   }
   assert.equal(gnuOnlyViolations("# don't\nsed -i x f").length, 1);
