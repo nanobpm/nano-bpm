@@ -530,6 +530,10 @@ impl Engine {
         if let Some(rejection) = self.pending_cancel_rejection(&command) {
             return Err(rejection);
         }
+        // #3464: ordinary work inside a deferred boundary's scope is frozen.
+        if let Some(rejection) = self.deferred_boundary_rejection(&command) {
+            return Err(rejection);
+        }
         let mut log: Vec<Event> = Vec::new();
         let mut queue: VecDeque<Step> = VecDeque::new();
 
@@ -1280,6 +1284,7 @@ impl Engine {
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1335,6 +1340,7 @@ impl Engine {
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1408,6 +1414,7 @@ impl Engine {
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1476,6 +1483,7 @@ impl Engine {
                         variables,
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -5120,6 +5128,46 @@ impl Engine {
                     }
                 }
 
+                // 5b. An interrupting timer boundary deferred behind a resting
+                //     user task's `canceling` listeners (#3464) resumes by id
+                //     on the target definition once the last chain drains: its
+                //     mapped boundary must still be an interrupting timer boundary
+                //     attached to the interrupted element's mapped target, or
+                //     the resumption would take a flow the target lacks.
+                for deferral in self
+                    .state
+                    .user_tasks
+                    .values()
+                    .filter(|t| t.instance_key == instance_key)
+                    .filter_map(|t| t.pending.as_ref()?.interrupting_boundary.as_ref())
+                {
+                    let target_element = mapped
+                        .get(&deferral.element_id)
+                        .unwrap_or(&deferral.element_id);
+                    let target_boundary = mapped
+                        .get(&deferral.boundary_element_id)
+                        .unwrap_or(&deferral.boundary_element_id);
+                    let attached = target.definition.element(target_boundary).is_some_and(|e| {
+                        e.kind.attached_to() == Some(target_element.as_str())
+                            && matches!(
+                                e.kind,
+                                ElementKind::TimerBoundaryEvent {
+                                    interrupting: true,
+                                    ..
+                                }
+                            )
+                    });
+                    if !attached {
+                        return Err(EngineError::MigrationCatchEventDetached {
+                            instance_key,
+                            element_id: deferral.element_id.clone(),
+                            target_element_id: target_element.clone(),
+                            catch_event_id: deferral.boundary_element_id.clone(),
+                            target_catch_event_id: target_boundary.clone(),
+                        });
+                    }
+                }
+
                 // 6. All preconditions hold: emit the migration fact. The applier
                 //    rewrites the instance's process id and re-points every active
                 //    element instance and its attached runtime.
@@ -6005,6 +6053,31 @@ impl Engine {
                     }
                     continue;
                 }
+                if let Step::InterruptViaBoundary {
+                    instance_key,
+                    element_instance_key,
+                    ref element_id,
+                    ref boundary_element_id,
+                } = step
+                {
+                    let emitted_from = log.len();
+                    if !self.step_targets_dead_scope(&step) {
+                        let element_id = element_id.clone();
+                        let boundary_element_id = boundary_element_id.clone();
+                        self.take_interrupting_boundary(
+                            log,
+                            &mut queue,
+                            instance_key,
+                            element_instance_key,
+                            &element_id,
+                            boundary_element_id,
+                        );
+                    }
+                    if let Drive::Pause = driver.after_step(&log[emitted_from..]) {
+                        return Some(Paused { queue, cursor });
+                    }
+                    continue;
+                }
                 let (events, followups) = self.process_step(step, &queue);
                 let emitted_from = log.len();
                 for event in events {
@@ -6729,6 +6802,11 @@ impl Engine {
                 element_instance_key,
                 ..
             }
+            | Step::InterruptViaBoundary {
+                instance_key,
+                element_instance_key,
+                ..
+            }
             | Step::ResumeSeededActivation {
                 instance_key,
                 element_instance_key,
@@ -6862,9 +6940,15 @@ impl Engine {
         // terminate / interrupting boundary leaves it live until then, so a still-
         // queued sibling activation must be rejected here rather than recreate a
         // token inside the dead scope and wedge the drain).
+        // A scope inside an interrupting boundary's deferral (#3464) is frozen
+        // as well: the element is already interrupted, only its `canceling`
+        // chains may still run, and a new activation there (an intermediate
+        // catch's terminate end, say) could tear down a chain and discard the
+        // boundary's saved continuation.
         let scope = match scope {
             Some(scope) if scope != 0 => target(
                 self.torn_down_scopes.contains(&scope)
+                    || self.in_deferred_boundary_scope(instance_key, scope)
                     || (!instance.active.contains_key(&scope)
                         && !instance.multi_instances.contains_key(&scope)
                         && !instance.adhoc_instances.contains_key(&scope)),
@@ -6872,8 +6956,14 @@ impl Engine {
             _ => Target::Unchecked,
         };
         // A completion/re-drive target whose element instance teardown removed.
+        // An element (an execution-listener advance, a re-drive) inside a
+        // deferred boundary's scope is frozen too (#3464): only `canceling`
+        // task-listener chains (`AdvanceTaskListener`, unchecked here) run.
         let element_instance = match eik {
-            Some(eik) => target(!instance.active.contains_key(&eik)),
+            Some(eik) => target(
+                !instance.active.contains_key(&eik)
+                    || self.in_deferred_boundary_scope(instance_key, eik),
+            ),
             None => Target::Unchecked,
         };
         // A multi-instance body / ad-hoc container owner teardown removed: its
@@ -6884,6 +6974,7 @@ impl Engine {
         let owner = match owner {
             Some(owner) => target(
                 self.torn_down_scopes.contains(&owner)
+                    || self.in_deferred_boundary_scope(instance_key, owner)
                     || !instance.multi_instances.contains_key(&owner)
                         && !instance.adhoc_instances.contains_key(&owner),
             ),
@@ -7372,6 +7463,10 @@ impl Engine {
             }
             Step::TriggerEventSubProcess { .. } => {
                 debug_assert!(false, "TriggerEventSubProcess is dispatched by run_with");
+                (Vec::new(), Vec::new())
+            }
+            Step::InterruptViaBoundary { .. } => {
+                debug_assert!(false, "InterruptViaBoundary is dispatched by run_with");
                 (Vec::new(), Vec::new())
             }
             Step::ActivateMiChild {

@@ -177,6 +177,7 @@ impl Engine {
                 variables: BTreeMap::new(),
                 corrections: crate::model::UserTaskCorrections::default(),
                 chain: Vec::new(),
+                interrupting_boundary: None,
             };
             return self.start_task_listener_chain(
                 user_task_key,
@@ -209,6 +210,7 @@ impl Engine {
             variables: BTreeMap::new(),
             corrections: crate::model::UserTaskCorrections::default(),
             chain: Vec::new(),
+            interrupting_boundary: None,
         };
         self.start_task_listener_chain(
             user_task_key,
@@ -357,6 +359,35 @@ impl Engine {
                 // chains: the final chunk terminates the instance, or leaves it
                 // to the last chain to drain after it.
                 if terminating && self.cancel_is_pending(instance_key) {
+                } else if let (false, Some(deferral)) =
+                    (terminating, pending.interrupting_boundary.clone())
+                {
+                    // An interrupting timer boundary deferred on this chain
+                    // (#3464): the task is cancelled now; once no other task
+                    // still runs a chain deferred on the same interruption,
+                    // the boundary interrupts its element and takes its flow.
+                    let others: Vec<bool> = self
+                        .state
+                        .user_tasks
+                        .values()
+                        .filter(|t| t.instance_key == instance_key && t.key != user_task_key)
+                        .map(|t| {
+                            t.pending.as_ref().is_some_and(|p| {
+                                p.event_type == crate::model::TaskListenerEventType::Canceling
+                                    && p.interrupting_boundary.as_ref().is_some_and(|d| {
+                                        d.element_instance_key == deferral.element_instance_key
+                                    })
+                            })
+                        })
+                        .collect();
+                    if super::boundary_canceling_gate::last_deferred_chain(&others) {
+                        steps.push(Step::InterruptViaBoundary {
+                            instance_key,
+                            element_instance_key: deferral.element_instance_key,
+                            element_id: deferral.element_id,
+                            boundary_element_id: deferral.boundary_element_id,
+                        });
+                    }
                 } else if terminating {
                     let others_canceling = self.state.user_tasks.values().any(|t| {
                         t.instance_key == instance_key
@@ -421,6 +452,7 @@ impl Engine {
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     events.extend(self.start_task_listener_chain(
                         user_task_key,
