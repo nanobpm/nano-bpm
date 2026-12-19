@@ -73,8 +73,9 @@ jobs:
           key: zeebe-traces-m2-${{ hashFiles('formal/parity/zeebe-pin.json') }}
       # Maven bootstrap closure (core extensions), keyed independently of the
       # Zeebe pin so a pin bump does not re-fetch it from Central (#3749).
+      # Restored even on a full-cache hit, so a hit that finds it unseeded
+      # still seeds it below (the full restore supplies the extension).
       - id: bootstrap
-        if: steps.restore.outputs.cache-hit != 'true'
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository/com/soebes
@@ -89,7 +90,7 @@ jobs:
             echo "::error title=Zeebe cold build failed::If the log shows ExtensionResolutionException, Maven Central could not serve Zeebe's bootstrap core extension even after retries (#3749)."
             exit 1
           fi
-      - if: steps.restore.outputs.cache-hit != 'true' && steps.bootstrap.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+      - if: steps.bootstrap.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository/com/soebes

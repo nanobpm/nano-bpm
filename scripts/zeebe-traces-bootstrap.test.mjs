@@ -32,4 +32,13 @@ test('bootstrap extension cache is restored before the cold build, keyed indepen
   const save = steps.find((s) => /actions\/cache\/save@/.test(s.uses ?? '') && s.with?.key === r.with.key);
   assert.ok(save, 'bootstrap cache must be saved under the same key');
   assert.match(save.if, /refs\/heads\/main/);
+  // Seeded on a full-cache hit too: neither step may be gated on the pin cache.
+  assert.doesNotMatch(r.if ?? '', /steps\.restore\./);
+  assert.doesNotMatch(save.if, /steps\.restore\./);
+});
+
+test('CI runs this guard', () => {
+  const ci = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
+  assert.match(ci, /run: node --test scripts\/zeebe-traces-bootstrap\.test\.mjs/);
+  assert.match(ci, /- 'scripts\/zeebe-traces-bootstrap\.test\.mjs'/);
 });
