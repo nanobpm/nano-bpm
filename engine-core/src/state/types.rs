@@ -4008,6 +4008,18 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub fanout_teardown_latched: bool,
+    /// Whether this partition's journal carries an
+    /// [`crate::Event::FanoutTeardownForced`] replay fence (#3558). Tracked
+    /// apart from `fanout_teardown_latched`: that capability latch is also
+    /// set by a `DeferredStartDrain` record or backfilled on a legacy
+    /// snapshot restore, neither of which journals the fence, so gating the
+    /// fence on it would let a later forced record reach the journal
+    /// unfenced. Set only by applying the fence itself. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub fanout_teardown_fenced: bool,
     /// Whether this partition has EVER applied or staged a process definition
     /// holding an [`crate::model::ElementKind::ReceiveTask`] (#2751). Never
     /// cleared (a deleted definition still sits in a retained snapshot or log
