@@ -2829,6 +2829,8 @@ pub struct ServerImpl {
     /// real fsync-backed log can widen it instead of racing host fsync
     /// latency under load (#2657).
     resource_deletion_proposal_limit: std::time::Duration,
+    /// The latest `QueryUsageMetrics` paging snapshot (#3357 review).
+    usage_page_snapshot: Arc<std::sync::Mutex<Vec<UsagePageSnapshot>>>,
     /// Job-statistics aggregation state (#907). Empty until that slice fills it.
     #[allow(dead_code)]
     job_statistics: JobStatisticsState,
@@ -3525,6 +3527,7 @@ impl ServerImpl {
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
+            usage_page_snapshot: Arc::default(),
             job_statistics: JobStatisticsState::default(),
             #[cfg(feature = "console")]
             trace_store: Arc::new(nano_trace_store::TraceStore::from_env()),
@@ -36081,6 +36084,217 @@ impl ServerImpl {
         call_hierarchy_node_from_owner(owner, status, body)
     }
 
+    /// `GET /v2/system/usage-metrics` (#3278): Zeebe's usage metrics — started
+    /// root process instances, evaluated decision instances and distinct task
+    /// assignees — over the inclusive `[startTime, endTime]` window, from the
+    /// partitions' durable usage ledgers (so pruned or deleted instances still
+    /// count), merged across every node of the cluster. Assignees are distinct
+    /// cluster-wide. `tenantId` restricts the counts to one tenant;
+    /// `withTenants` adds the per-tenant breakdown. Any peer that cannot answer
+    /// fails the request (500) rather than reporting a partial count.
+    async fn get_usage_metrics_impl(
+        &self,
+        query: &models::GetUsageMetricsQueryParams,
+    ) -> Result<apis::system::GetUsageMetricsResponse, ()> {
+        use apis::system::GetUsageMetricsResponse as Resp;
+        if query.end_time < query.start_time {
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                "The endTime must not be before the startTime.".to_string(),
+            )));
+        }
+        // A window wholly before 1970 holds no usage: the ledger's first
+        // bucket is the epoch, so clamping its end to 0 would wrongly count it.
+        let Some((start, end)) = usage_window_ms(&query.start_time, &query.end_time) else {
+            return Ok(Resp::Status200_TheUsageMetricsSearchResult(
+                usage_metrics_response(
+                    &nanobpmn_engine_core::UsageTotals::default(),
+                    query.with_tenants.unwrap_or(false),
+                ),
+            ));
+        };
+        let mut totals = match self.cluster_usage_totals(start, end).await {
+            Ok(totals) => totals,
+            Err(detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Usage metrics unavailable",
+                        500,
+                        detail,
+                    )),
+                );
+            }
+        };
+        if let Some(tenant) = &query.tenant_id {
+            totals.retain_tenant(tenant);
+        }
+        Ok(Resp::Status200_TheUsageMetricsSearchResult(
+            usage_metrics_response(&totals, query.with_tenants.unwrap_or(false)),
+        ))
+    }
+
+    /// This node's usage-ledger totals (its own partitions) — the peer side
+    /// of `QueryUsageMetrics` and the gateway's local share (#3278). Read only
+    /// after every owned partition applied through a leader-confirmed
+    /// position (#3357 review): a lagging follower or an isolated former
+    /// leader still routed as owner answers an error, never stale counts.
+    pub(crate) async fn local_usage_totals(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<nanobpmn_engine_core::UsageTotals, (u16, String)> {
+        // One deadline bounds the fence AND the low-priority actor read
+        // (#3357 review): sustained high-priority traffic must not starve
+        // the read into a hang instead of an unavailable answer.
+        let deadline = tokio::time::Instant::now() + USAGE_METRICS_FENCE_TIMEOUT;
+        // The shared deadline wraps the whole fence too: the fence's own
+        // per-partition timeout restarts for each owned partition, so on its
+        // own it would let N slow partitions add up past the deadline.
+        tokio::time::timeout_at(
+            deadline,
+            self.owned_partitions_raft_fence(USAGE_METRICS_FENCE_TIMEOUT),
+        )
+        .await
+        .map_err(|_| {
+            (
+                503,
+                "usage metrics: the owned partitions' Raft fence did not finish in time"
+                    .to_string(),
+            )
+        })?
+        .map_err(|(status, detail)| (status, format!("usage metrics: {detail}")))?;
+        tokio::time::timeout_at(deadline, self.engine.usage_totals(start, end))
+            .await
+            .map_err(|_| {
+                (
+                    503,
+                    "usage metrics: the usage-ledger read did not finish in time".to_string(),
+                )
+            })?
+            .ok_or_else(|| {
+                (
+                    500,
+                    "usage metrics: an owned partition's engine is unavailable".to_string(),
+                )
+            })
+    }
+
+    /// The peer side of `QueryUsageMetrics` (#3278, #3357 review): one
+    /// transport-bounded [`UsageMetricsPage`] of this node's fenced totals.
+    /// The first page takes a fenced snapshot and returns its id; every
+    /// continuation names that id and is served from that very snapshot, or
+    /// refused with 409 when it is gone (expired or evicted) — never served
+    /// from a different snapshot, which would mix two sets of totals.
+    pub(crate) async fn local_usage_page(
+        &self,
+        start: u64,
+        end: u64,
+        assignee_after: Option<(String, String)>,
+        snapshot: Option<u64>,
+    ) -> Result<UsageMetricsPage, (u16, String)> {
+        let (id, totals) = match &assignee_after {
+            Some(_) => {
+                let mut slots = self
+                    .usage_page_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                slots.retain(|s| s.taken.elapsed() < USAGE_METRICS_SNAPSHOT_TTL);
+                let hit = snapshot.and_then(|id| {
+                    slots
+                        .iter()
+                        .find(|s| s.id == id && s.start == start && s.end == end)
+                        .map(|s| (id, Arc::clone(&s.totals)))
+                });
+                hit.ok_or_else(|| {
+                    (
+                        409,
+                        "usage metrics: the paging snapshot is gone; restart from the first page"
+                            .to_string(),
+                    )
+                })?
+            }
+            None => {
+                let totals = Arc::new(self.local_usage_totals(start, end).await?);
+                let id = next_usage_snapshot_id();
+                let mut slots = self
+                    .usage_page_snapshot
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                slots.retain(|s| s.taken.elapsed() < USAGE_METRICS_SNAPSHOT_TTL);
+                while slots.len() >= USAGE_METRICS_SNAPSHOT_SLOTS {
+                    slots.remove(0);
+                }
+                slots.push(UsagePageSnapshot {
+                    id,
+                    start,
+                    end,
+                    taken: std::time::Instant::now(),
+                    totals: Arc::clone(&totals),
+                });
+                (id, totals)
+            }
+        };
+        let (totals, next) = totals
+            .assignee_page(
+                assignee_after.as_ref(),
+                USAGE_METRICS_PAGE_BYTES,
+                USAGE_METRICS_PAGE_HARD_LIMIT_BYTES,
+            )
+            .map_err(|e| (500, format!("usage metrics: {e}")))?;
+        Ok(UsageMetricsPage {
+            totals,
+            next,
+            snapshot: Some(id),
+        })
+    }
+
+    /// The cluster-wide usage totals (#3278): this node's partitions merged
+    /// with every peer's `QueryUsageMetrics` answer. A peer that is
+    /// unreachable, predates the frame or answers non-200 is an error, never a
+    /// silently smaller count.
+    async fn cluster_usage_totals(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Result<nanobpmn_engine_core::UsageTotals, String> {
+        let mut totals = self
+            .local_usage_totals(start, end)
+            .await
+            .map_err(|(_, detail)| detail)?;
+        for node in self.engine.peer_nodes() {
+            let link = self
+                .peer_link(node)
+                .await
+                .map_err(|(_, m)| format!("peer {node} unreachable: {m}"))?;
+            if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS) {
+                return Err(format!(
+                    "peer {node} cannot report usage metrics yet (rolling upgrade in progress)"
+                ));
+            }
+            // Page through the peer's assignees (#3357 review) so no reply
+            // outgrows the transport. Every page comes from the snapshot the
+            // first page took; when the peer lost it (409) the peer's whole
+            // collection restarts (bounded), so pages of two snapshots never
+            // mix.
+            let mut attempt = 0;
+            let peer_totals = loop {
+                attempt += 1;
+                match collect_peer_usage_pages(node, |after, snapshot| {
+                    let link = &link;
+                    async move { link.query_usage_metrics(start, end, after, snapshot).await }
+                })
+                .await
+                {
+                    Ok(peer_totals) => break peer_totals,
+                    Err(PeerUsageError::SnapshotGone) if attempt < USAGE_METRICS_PEER_ATTEMPTS => {}
+                    Err(e) => return Err(e.describe(node)),
+                }
+            };
+            totals.merge(&peer_totals);
+        }
+        Ok(totals)
+    }
+
     /// `GET /v2/exporting` (#3206): the physical tenant's exporting phase.
     /// Nano does not serve `pauseExporting` / `resumeExporting` (501, #3206
     /// follow-up), so its exporter — the read-model projection — never
@@ -45594,6 +45808,162 @@ fn correlation_definition_attribution(
 #[cfg(test)]
 mod correlation_attribution_tests;
 
+/// Bound on the owned-partition Raft fence before a node reports its usage
+/// ledger (#3357 review).
+const USAGE_METRICS_FENCE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Byte budget of the assignees in one `QueryUsageMetrics` reply page (#3357
+/// review): well under the smallest peer frame limit, so a reply always fits.
+const USAGE_METRICS_PAGE_BYTES: usize = 32 * 1024;
+
+/// Hard bound on one `QueryUsageMetrics` reply page (#3357 review): a page
+/// whose first assignee alone would pass it fails explicitly. Kept well under
+/// the smallest peer frame limit so the envelope around the page still fits.
+const USAGE_METRICS_PAGE_HARD_LIMIT_BYTES: usize = 128 * 1024;
+const _: () = assert!(
+    USAGE_METRICS_PAGE_BYTES <= USAGE_METRICS_PAGE_HARD_LIMIT_BYTES
+        && USAGE_METRICS_PAGE_HARD_LIMIT_BYTES + 64 * 1024
+            <= nano_server_raft::raft_net::MIN_CLUSTER_WS_MESSAGE_BYTES
+);
+
+/// How long a paging session may reuse its first page's fenced snapshot.
+const USAGE_METRICS_SNAPSHOT_TTL: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// The fenced usage totals a `QueryUsageMetrics` first page read, kept for
+/// that window's continuation pages (#3357 review).
+#[derive(Debug)]
+pub(crate) struct UsagePageSnapshot {
+    id: u64,
+    start: u64,
+    end: u64,
+    taken: std::time::Instant,
+    totals: Arc<nanobpmn_engine_core::UsageTotals>,
+}
+
+/// One `QueryUsageMetrics` reply (#3357 review): a page of the peer's usage
+/// totals ([`nanobpmn_engine_core::UsageTotals::assignee_page`]) and the
+/// cursor of the next page (`None` on the last).
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
+pub(crate) struct UsageMetricsPage {
+    totals: nanobpmn_engine_core::UsageTotals,
+    #[serde(default)]
+    next: Option<(String, String)>,
+    /// The id of the snapshot this page came from; continuations name it.
+    #[serde(default)]
+    snapshot: Option<u64>,
+}
+
+/// How many paging snapshots a node holds at once (#3357 review), so
+/// concurrent collections do not evict each other's.
+const USAGE_METRICS_SNAPSHOT_SLOTS: usize = 8;
+
+/// How often a gateway restarts one peer's paging after the peer lost its
+/// snapshot (409) before failing the request.
+const USAGE_METRICS_PEER_ATTEMPTS: u32 = 3;
+
+/// A fresh paging-snapshot id: seeded from the wall clock so ids do not
+/// repeat across a restart, which empties the snapshot cache anyway.
+fn next_usage_snapshot_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: std::sync::OnceLock<AtomicU64> = std::sync::OnceLock::new();
+    NEXT.get_or_init(|| {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(1);
+        AtomicU64::new(nanos)
+    })
+    .fetch_add(1, Ordering::Relaxed)
+}
+
+/// Why collecting one peer's usage pages failed.
+#[derive(Debug)]
+enum PeerUsageError {
+    /// The peer no longer holds the paging snapshot (409): restartable.
+    SnapshotGone,
+    /// Anything else: fails the request.
+    Failed(String),
+}
+
+impl PeerUsageError {
+    fn describe(self, node: u32) -> String {
+        match self {
+            Self::SnapshotGone => {
+                format!("usage metrics from peer {node}: its paging snapshot kept expiring")
+            }
+            Self::Failed(detail) => detail,
+        }
+    }
+}
+
+/// Collects every page of one peer's usage totals (#3357 review) through
+/// `fetch(after, snapshot)`, binding each continuation to the snapshot id
+/// the first page returned. The cursor must strictly advance and every page
+/// must name the first page's snapshot; a 409 is [`PeerUsageError::SnapshotGone`].
+async fn collect_peer_usage_pages<F, Fut, E>(
+    node: u32,
+    mut fetch: F,
+) -> Result<nanobpmn_engine_core::UsageTotals, PeerUsageError>
+where
+    F: FnMut(Option<(String, String)>, Option<u64>) -> Fut,
+    Fut: std::future::Future<Output = Result<nano_server_raft::peer::PeerResult, E>>,
+    E: std::fmt::Display,
+{
+    let mut totals = nanobpmn_engine_core::UsageTotals::default();
+    let mut after: Option<(String, String)> = None;
+    let mut snapshot: Option<u64> = None;
+    loop {
+        let res = fetch(after.clone(), snapshot).await.map_err(|e| {
+            PeerUsageError::Failed(format!("usage metrics from peer {node} failed: {e}"))
+        })?;
+        if res.status == 409 && after.is_some() {
+            return Err(PeerUsageError::SnapshotGone);
+        }
+        let page = usage_metrics_page_from_peer(node, res.status, res.body)
+            .map_err(PeerUsageError::Failed)?;
+        match (snapshot, page.snapshot) {
+            (_, None) => {
+                return Err(PeerUsageError::Failed(format!(
+                    "usage metrics from peer {node} answered without a snapshot id"
+                )));
+            }
+            (Some(want), Some(got)) if want != got => {
+                return Err(PeerUsageError::Failed(format!(
+                    "usage metrics from peer {node} answered from a different snapshot"
+                )));
+            }
+            (_, Some(got)) => snapshot = Some(got),
+        }
+        totals.merge(&page.totals);
+        match page.next {
+            None => return Ok(totals),
+            Some(next) if after.as_ref().is_some_and(|a| &next <= a) => {
+                return Err(PeerUsageError::Failed(format!(
+                    "usage metrics from peer {node} did not advance its page cursor"
+                )));
+            }
+            Some(next) => after = Some(next),
+        }
+    }
+}
+
+/// Decodes a peer's `QueryUsageMetrics` reply: anything but a 200 with a
+/// well-formed page is an error, never a smaller count (#3278).
+fn usage_metrics_page_from_peer(
+    node: u32,
+    status: u16,
+    body: Option<serde_json::Value>,
+) -> Result<UsageMetricsPage, String> {
+    if status != 200 {
+        return Err(format!("usage metrics from peer {node} answered {status}"));
+    }
+    // No payload is not evidence of zero usage: fail closed (500).
+    let body =
+        body.ok_or_else(|| format!("usage metrics from peer {node} answered without a body"))?;
+    serde_json::from_value(body)
+        .map_err(|e| format!("malformed usage metrics from peer {node}: {e}"))
+}
+
 /// Bound on the read-model projection barrier a `deleteHistory` resource
 /// deletion waits on before enumerating the history to delete (#2395).
 /// The default deadline of every actor-backed statistics read (#3626).
@@ -46522,3 +46892,69 @@ fn skip_routed_retry(routed_probe_deleted: bool, is_routed_node: bool) -> bool {
 
 #[cfg(test)]
 mod skip_routed_retry_tests;
+
+/// Maps merged usage totals onto the REST `UsageMetricsResponse` (#3278):
+/// overall counts (assignees distinct across tenants), the number of tenants
+/// with usage, and — only when `with_tenants` — the per-tenant breakdown.
+/// The inclusive `[start, end]` usage window in epoch milliseconds, or `None`
+/// when it lies wholly before the epoch (#3357). A pre-epoch start clamps to 0.
+fn usage_window_ms(
+    start: &chrono::DateTime<chrono::Utc>,
+    end: &chrono::DateTime<chrono::Utc>,
+) -> Option<(u64, u64)> {
+    let end = u64::try_from(end.timestamp_millis()).ok()?;
+    Some((u64::try_from(start.timestamp_millis()).unwrap_or(0), end))
+}
+
+#[cfg(test)]
+mod usage_window_ms_tests;
+
+fn usage_metrics_response(
+    totals: &nanobpmn_engine_core::UsageTotals,
+    with_tenants: bool,
+) -> models::UsageMetricsResponse {
+    let count = |n: u64| i64::try_from(n).unwrap_or(i64::MAX);
+    let item = |b: &nanobpmn_engine_core::UsageBucket| {
+        models::UsageMetricsResponseItem::new(
+            count(b.process_instances),
+            count(b.decision_instances),
+            count(b.assignees.len() as u64),
+        )
+    };
+    let overall = totals.overall();
+    let tenants = if with_tenants {
+        totals
+            .tenants
+            .iter()
+            .map(|(tenant, bucket)| (tenant.clone(), item(bucket)))
+            .collect()
+    } else {
+        std::collections::HashMap::new()
+    };
+    let mut response = models::UsageMetricsResponse::new(
+        count(overall.process_instances),
+        count(overall.decision_instances),
+        count(overall.assignees.len() as u64),
+        count(totals.active_tenants()),
+        tenants,
+    );
+    // A window reaching before some ledger's coverage is answered, but flagged
+    // (#3357 review): never a silently partial count. A complete window keeps
+    // the stock Camunda shape (both fields absent).
+    if totals.incomplete {
+        response.incomplete = Some(true);
+        response.coverage_start_time = usage_coverage_start_time(totals.coverage_starts_at);
+    }
+    response
+}
+
+/// The instant from which every merged usage ledger is complete, or `None`
+/// while some ledger's coverage is unknown (or out of the timestamp range).
+fn usage_coverage_start_time(coverage_starts_at: u64) -> Option<chrono::DateTime<chrono::Utc>> {
+    if coverage_starts_at == nanobpmn_engine_core::COVERAGE_UNKNOWN {
+        return None;
+    }
+    i64::try_from(coverage_starts_at)
+        .ok()
+        .and_then(chrono::DateTime::from_timestamp_millis)
+}

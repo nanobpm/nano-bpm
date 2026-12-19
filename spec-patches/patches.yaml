@@ -567,3 +567,34 @@
         application/problem+json:
           schema:
             $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+
+# --- getUsageMetrics: ledger granularity and coverage (#3278) --------------
+#
+# nano answers getUsageMetrics from a per-partition usage ledger aggregated into
+# 1-minute buckets (bounded memory): a window selects every bucket whose start
+# lies in the inclusive [startTime, endTime], so its edges are effectively
+# rounded to the minute. The ledger also records where its coverage starts:
+# history from before it (written by a pre-#3278 release, carried only by an
+# older snapshot, or an assignment journalled without a timestamp during a
+# rolling upgrade) cannot be counted. A window that reaches into that history
+# is still answered (200, not a failure) but flagged `incomplete`, with
+# `coverageStartTime`. Both are OPTIONAL additions: their absence is stock
+# Camunda.
+- file: system.yaml
+  target: components.schemas.UsageMetricsResponse.properties
+  merge:
+    incomplete:
+      type: boolean
+      description: |
+        nano extension. True when the requested window starts before the
+        usage ledger's coverage (see `coverageStartTime`), so the counts may
+        omit usage from before it. Counts are aggregated per 1-minute bucket:
+        a window selects every minute bucket whose start lies within the
+        inclusive [startTime, endTime].
+    coverageStartTime:
+      type: string
+      format: date-time
+      description: |
+        nano extension. The earliest instant from which every node's usage
+        ledger is known to be complete, when the response is `incomplete`.
+        Absent when the coverage start is unknown on some partition.

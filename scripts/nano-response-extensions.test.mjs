@@ -30,6 +30,7 @@ test('the allowance is exactly the deliberate nano response extensions', () => {
     JobSearchResult: ['fetchedVariables'],
     Partition: ['nanoReplicationLag'],
     TopologyResponse: ['nano'],
+    UsageMetricsResponse: ['coverageStartTime', 'incomplete'],
   });
 });
 

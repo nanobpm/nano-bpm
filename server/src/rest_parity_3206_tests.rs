@@ -186,17 +186,83 @@ async fn list_secrets_returns_camunda_references() {
 
 /// #3206 review: an operation Nano cannot back with Zeebe's semantics stays
 /// an unimplemented 501 rather than reporting success. Exporting pause/resume
-/// (no cluster-wide exporter control) and usage metrics (no persisted usage
-/// ledger) each have a follow-up issue. Global task-listener CRUD is served
-/// since #3277 (replicated registry wired into the listener chain).
+/// (no cluster-wide exporter control) has a follow-up issue. Global
+/// task-listener CRUD is served since #3277 (replicated registry wired into
+/// the listener chain) and usage metrics from the durable usage ledger since
+/// #3278.
 #[test]
 fn operations_without_real_semantics_stay_unimplemented() {
-    for op in ["pauseExporting", "resumeExporting", "getUsageMetrics"] {
+    for op in ["pauseExporting", "resumeExporting"] {
         assert!(
             !response_contract::is_implemented(op),
             "{op} must stay a 501 stub"
         );
     }
+}
+
+/// #3278: the usage-metrics response counts assignees distinctly across
+/// tenants, counts only tenants with usage, and lists tenants only on request.
+#[test]
+fn usage_metrics_response_merges_tenants_and_lists_them_on_request() {
+    use nanobpmn_engine_core::{UsageLedger, UsageRecord};
+    assert!(response_contract::is_implemented("getUsageMetrics"));
+    let mut ledger = UsageLedger::default();
+    ledger.record(Some(1), "a", UsageRecord::ProcessInstance);
+    ledger.record(Some(1), "a", UsageRecord::Assignee("ann".into()));
+    ledger.record(Some(1), "b", UsageRecord::DecisionInstance);
+    ledger.record(Some(1), "b", UsageRecord::Assignee("ann".into()));
+    ledger.record(Some(1), "b", UsageRecord::Assignee("bob".into()));
+    let totals = ledger.totals(0, 0);
+    let r = usage_metrics_response(&totals, false);
+    assert_eq!(
+        (
+            r.process_instances,
+            r.decision_instances,
+            r.assignees,
+            r.active_tenants
+        ),
+        (1, 1, 2, 2)
+    );
+    assert!(r.tenants.is_empty(), "tenants only with withTenants");
+    let r = usage_metrics_response(&totals, true);
+    assert_eq!(r.tenants["a"].assignees, 1);
+    assert_eq!(r.tenants["b"].assignees, 2);
+    assert_eq!(r.tenants["b"].decision_instances, 1);
+}
+
+/// #3357 review: a window before the ledger's coverage is answered but
+/// flagged `incomplete`, with the coverage start; a complete one keeps the
+/// stock Camunda shape (both fields absent).
+#[test]
+fn usage_metrics_response_flags_windows_before_coverage() {
+    use nanobpmn_engine_core::{COVERAGE_UNKNOWN, USAGE_BUCKET_MS, UsageLedger, UsageRecord};
+    let mut ledger = UsageLedger::default();
+    ledger.record(Some(1), "a", UsageRecord::ProcessInstance);
+    let complete = usage_metrics_response(&ledger.totals(0, u64::MAX), false);
+    assert_eq!(
+        (complete.incomplete, complete.coverage_start_time),
+        (None, None)
+    );
+
+    let mut restored = UsageLedger::unknown_coverage();
+    let unknown = usage_metrics_response(&restored.totals(0, u64::MAX - 1), false);
+    assert_eq!(
+        (unknown.incomplete, unknown.coverage_start_time),
+        (Some(true), None)
+    );
+    assert_eq!(restored.coverage_starts_at, COVERAGE_UNKNOWN);
+
+    restored.record(Some(USAGE_BUCKET_MS + 3), "a", UsageRecord::ProcessInstance);
+    let partial = usage_metrics_response(&restored.totals(0, u64::MAX - 1), false);
+    assert_eq!(
+        (partial.incomplete, partial.coverage_start_time),
+        (Some(true), None),
+        "rollback leaves the missing history unbounded (#3357 review)"
+    );
+    assert_eq!(
+        partial.process_instances, 1,
+        "covered usage is still counted"
+    );
 }
 
 #[tokio::test]

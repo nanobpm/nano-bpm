@@ -76,6 +76,7 @@ mod timer_cycle_bounds;
 mod timer_cycle_parity;
 mod timer_due_index;
 mod timers_catch;
+mod usage_ledger;
 mod user_task;
 
 fn linear_with_task() -> ProcessDefinition {

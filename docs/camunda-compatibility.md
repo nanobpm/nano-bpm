@@ -365,6 +365,8 @@ the overlay in sync.
 | `Partition` | `nanoReplicationLag` | `getTopology` | Optional; an observer replica's Raft lag in log entries ([ADR 0072](adr/0072-observer-nodes.md)), reported by the partition leader. |
 | `TopologyResponse` | `nano` | `getTopology` | Optional; its presence tells an SDK it talks to a nanobpmn gateway (Falcon upgrade). |
 | `JobSearchResult` | `fetchedVariables` | `searchJobs` | The worker's declared read-set (#986), engine-native read provenance. |
+| `UsageMetricsResponse` | `incomplete` | `getUsageMetrics` | Optional; `true` when the window starts before the usage ledger's coverage, so counts may omit older usage (https://github.com/nanobpm/nano-bpm/issues/3278). |
+| `UsageMetricsResponse` | `coverageStartTime` | `getUsageMetrics` | Optional; with `incomplete`, the earliest instant from which every node's usage ledger is complete. |
 
 ---
 
