@@ -791,3 +791,84 @@ fn modification_cannot_activate_inside_a_deferred_scope() {
     assert!(activated(&done, "te"), "boundary flow: {done:?}");
     assert!(completed_via(&engine, inst));
 }
+
+/// `s -> sub[ ss -> fork -> (a, inner[ is -> f2 -> (b, svc) ]) ]`, error
+/// boundary `eb` on `inner` (to `ie`), interrupting timer `t` (5s) on `sub`
+/// leading to `te`. Two canceling chains (`a`, `b`) plus an ordinary job.
+fn nested_error_def() -> ProcessDefinition {
+    ProcessBuilder::new("p")
+        .start_event("s")
+        .sub_process("sub", "ss")
+        .start_event("ss")
+        .contained_in("ss", "sub")
+        .parallel_gateway("fork")
+        .contained_in("fork", "sub")
+        .user_task("a")
+        .contained_in("a", "sub")
+        .sub_process("inner", "is")
+        .contained_in("inner", "sub")
+        .start_event("is")
+        .contained_in("is", "inner")
+        .parallel_gateway("f2")
+        .contained_in("f2", "inner")
+        .user_task("b")
+        .contained_in("b", "inner")
+        .service_task("svc", "work")
+        .contained_in("svc", "inner")
+        .error_boundary_event("eb", "inner", "E")
+        .contained_in("eb", "sub")
+        .end_event("ie")
+        .contained_in("ie", "sub")
+        .timer_boundary_event("t", "sub", 5_000)
+        .end_event("e")
+        .end_event("te")
+        .connect("s", "sub")
+        .connect("ss", "fork")
+        .connect("fork", "a")
+        .connect("fork", "inner")
+        .connect("is", "f2")
+        .connect("f2", "b")
+        .connect("f2", "svc")
+        .connect("eb", "ie")
+        .connect("sub", "e")
+        .connect("t", "te")
+        .build()
+        .unwrap()
+}
+
+/// Review of #3464: an ordinary job inside the deferred scope may not settle.
+/// A thrown error caught by a nested boundary would tear down the nested
+/// scope (and `b`'s chain) in the command handler, before any step guard; a
+/// completion would advance frozen work. Both are rejected, and the outer
+/// boundary still resumes once the canceling chains drain.
+#[test]
+fn ordinary_job_outcomes_during_deferral_are_rejected() {
+    for throw in [true, false] {
+        let (mut engine, mut journal) = engine_with(nested_error_def(), true);
+        let inst = start(&mut engine, &mut journal);
+        let work = engine
+            .activate_jobs("work", "test-worker", 1, 60_000, 0)
+            .into_iter()
+            .next()
+            .expect("service job")
+            .key;
+        let fired = engine.trigger_timers(6_000);
+        assert_eq!(listener_jobs(&fired), 2, "{fired:?}");
+        let jobs = listener_jobs_by_element(&mut engine);
+        complete(&mut engine, &jobs, "a");
+        let cmd = if throw {
+            Command::throw_job_error(work, "E", "boom")
+        } else {
+            Command::complete_job(work)
+        };
+        let err = engine.apply_command(cmd).unwrap_err();
+        assert!(
+            matches!(err, EngineError::JobNotActive { .. }),
+            "throw={throw}: {err:?}"
+        );
+        let done = complete(&mut engine, &jobs, "b");
+        assert!(activated(&done, "te"), "throw={throw}: {done:?}");
+        assert!(!activated(&done, "ie"), "throw={throw}: {done:?}");
+        assert!(completed_via(&engine, inst), "throw={throw}");
+    }
+}

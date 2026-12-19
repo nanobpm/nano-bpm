@@ -2218,6 +2218,52 @@ impl Engine {
         Some(events)
     }
 
+    /// Rejects an externally-driven command that would advance ordinary work
+    /// inside a deferred interrupting boundary's scope (#3464). The boundary
+    /// already fired, so only its `canceling` task-listener chains may settle;
+    /// a job outcome (completion or a thrown error caught by a nested boundary)
+    /// or an ad-hoc activation turn (`cancelRemainingInstances`) there runs in
+    /// the command handler, before any step guard, and could tear a chain down
+    /// and discard the boundary's saved continuation. `None` until the latch is
+    /// recorded, so a cluster that never deferred pays nothing.
+    pub(crate) fn deferred_boundary_rejection(
+        &self,
+        command: &crate::Command,
+    ) -> Option<EngineError> {
+        use crate::Command as C;
+        if !self.state.boundary_canceling_listeners_latched {
+            return None;
+        }
+        match command {
+            C::CompleteJob { job_key, .. } | C::ThrowJobError { job_key, .. } => {
+                let job = self.state.jobs.get(job_key)?;
+                let canceling_listener = matches!(
+                    job.kind,
+                    crate::state::JobKind::TaskListener {
+                        event_type: crate::model::TaskListenerEventType::Canceling,
+                        ..
+                    }
+                );
+                (!canceling_listener
+                    && self.in_deferred_boundary_scope(job.instance_key, job.element_instance_key))
+                .then_some(EngineError::JobNotActive { job_key: *job_key })
+            }
+            C::ActivateAdHocActivities {
+                ad_hoc_instance_key,
+                ..
+            } => self
+                .state
+                .instances
+                .iter()
+                .find(|(_, inst)| inst.adhoc_instances.contains_key(ad_hoc_instance_key))
+                .filter(|(ik, _)| self.in_deferred_boundary_scope(**ik, *ad_hoc_instance_key))
+                .map(|_| EngineError::AdHocSubProcessNotFound {
+                    ad_hoc_instance_key: *ad_hoc_instance_key,
+                }),
+            _ => None,
+        }
+    }
+
     /// Whether `scope` (an element instance of `instance_key`) is the element
     /// of a deferred interrupting boundary (#3464), or nested in one. Such a
     /// scope is frozen: the boundary already fired, so nothing but its
