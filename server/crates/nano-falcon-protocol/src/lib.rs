@@ -20,6 +20,7 @@ mod boundary_ledger;
 pub mod cluster_join;
 pub mod collection_page;
 pub mod install_transfer;
+pub mod reply_transfer;
 
 use nanobpmn_engine_core::{Event, InstallStage};
 use serde::{Deserialize, Serialize};
@@ -1480,6 +1481,13 @@ pub enum ClientFrame {
         corr: u64,
         #[schemars(with = "serde_json::Value")]
         command: nanobpmn_engine_core::Command,
+        /// The forwarding gateway's peer-link receive limit in bytes (#3690
+        /// review): the owner slices the committed reply to the smaller of
+        /// this and its own limit, so it fits both ends of the link.
+        /// `#[serde(default)]` keeps older peers' frames decoding (`None`:
+        /// the owner's own limit only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_reply_bytes: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a process-definition suspend (`suspended = true`)
@@ -1877,6 +1885,13 @@ pub enum ClientFrame {
         /// stream create protocol carries no reference and always sends `None`.
         #[serde(default)]
         operation_reference: Option<i64>,
+        /// The forwarding gateway's peer-link receive limit in bytes (#3690
+        /// review): the owner slices the committed reply to the smaller of
+        /// this and its own limit, so it fits both ends of the link.
+        /// `#[serde(default)]` keeps older peers' frames decoding (`None`:
+        /// the owner's own limit only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_reply_bytes: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway forwards a GET-by-key read to the peer
     /// that owns the key's partition. Each node only projects its own partitions
@@ -2454,6 +2469,30 @@ pub enum ServerFrame {
         process_instance_key: String,
         process_completed: bool,
         variables: Value,
+    },
+    /// **Intra-cluster only.** One slice of a [`ServerFrame::CommandResult`]
+    /// too large for one cluster WebSocket message (#3690): a committed
+    /// forwarded write (a decision evaluation's output and audit, a created
+    /// instance's variables) can exceed the peer message limit, and the
+    /// writer already committed it, so it is never re-evaluated. The replying
+    /// node serializes the result's `{status, body}` to JSON once and cuts it
+    /// ([`reply_transfer`]); the requesting node appends slice `seq` for
+    /// `corr` (strictly in order, from `seq` 0) and resolves the request on
+    /// the `last` one exactly as if one `CommandResult` had arrived. Only a
+    /// reply that would not fit one message is sliced, so a peer predating
+    /// #3690 (which ignores the unknown tag) sees no change for any reply it
+    /// could have received before.
+    #[serde(rename_all = "camelCase")]
+    CommandResultSlice {
+        corr: u64,
+        /// The slice's position in its reply, from 0.
+        seq: u64,
+        /// A slice of the reply's serialized `{status, body}` JSON, cut on a
+        /// char boundary.
+        bytes: String,
+        /// Whether this slice completes the reply.
+        #[serde(default)]
+        last: bool,
     },
     /// Grants the client additional submission (create-side) capacity.
     SubmissionCredits {
