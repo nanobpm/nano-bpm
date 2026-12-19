@@ -938,6 +938,16 @@ impl ReadModel {
             .collect()
     }
 
+    /// The call-activity children of `parent` on every shard (#3643): a
+    /// child can be projected on a different shard than its parent, so the
+    /// one-step walk fans out like the other instance-scoped readers.
+    pub fn child_process_instance_keys(&self, parent: Key) -> Vec<Key> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.child_process_instance_keys(parent))
+            .collect()
+    }
+
     /// The OPEN jobs (`Created`/`Activated`) of every shard — or of one
     /// process instance — read through each shard's open-row partial index
     /// (#3634), never the retained terminal history.
@@ -1957,6 +1967,13 @@ mod tests {
         assert_eq!(model.root_process_instance_key(root), root);
         assert_eq!(model.root_process_instance_key(child), root);
         assert_eq!(model.root_process_instance_key(grandchild), root);
+
+        // Child lookups fan out to every shard: each child lives on a shard
+        // other than its parent's, so routing to the parent's shard alone
+        // would return nothing here.
+        assert_eq!(model.child_process_instance_keys(root), vec![child]);
+        assert_eq!(model.child_process_instance_keys(child), vec![grandchild]);
+        assert!(model.child_process_instance_keys(grandchild).is_empty());
     }
 
     /// Best-effort boundaries: an unknown starting key self-roots (no row to

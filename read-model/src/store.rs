@@ -7634,6 +7634,21 @@ impl ReadStore {
             .or_corrupt("query process_instance")
     }
 
+    /// Keys of the live process instances whose parent is `parent` (its
+    /// call-activity children), read through `idx_process_instances_parent`.
+    /// One step of the wait-states search's `rootProcessInstanceKey` tree
+    /// walk (#3643), so a root-scoped search reads only that tree's rows.
+    pub fn child_process_instance_keys(&self, parent: Key) -> Vec<Key> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare_cached(CHILD_PROCESS_INSTANCE_KEYS_SQL)
+            .or_corrupt("prepare child process_instances");
+        let rows = stmt
+            .query_map(params![parent as i64], |r| r.get::<_, i64>(0))
+            .or_corrupt("query child process_instances");
+        rows.map(|r| r.or_corrupt("decode row") as Key).collect()
+    }
+
     /// Keys of every live instance whose derived state is `Suspended`, in one
     /// query (the `isSuspended` user-task filter's bulk index, instead of one
     /// point lookup per owning instance). Rows decode through `map_instance`,
@@ -9088,6 +9103,10 @@ const COUNT_NON_NEGATIVE_KEY_INSTANCES_SQL: &str =
 /// Point lookup of one process instance by key, shared by the live-store and
 /// archive lookups.
 const PROCESS_INSTANCE_BY_KEY_SQL: &str = concat!(process_instances_select!(), " WHERE key = ?1");
+/// The call-activity children of one process instance (#3643), matching
+/// `idx_process_instances_parent`.
+const CHILD_PROCESS_INSTANCE_KEYS_SQL: &str =
+    "SELECT key FROM process_instances WHERE parent_process_instance_key = ?1";
 /// Candidate suspended instances (the timestamp is necessary, `map_instance`
 /// decides with terminal-state precedence).
 const SUSPENDED_PROCESS_INSTANCES_SQL: &str = concat!(
@@ -33841,6 +33860,9 @@ mod history_deletion_tests {
                 parent_element_instance_key: Some(doomed + 1),
             }])
             .unwrap();
+        // #3643: the one-step child walk finds exactly the call-activity child.
+        assert_eq!(store.child_process_instance_keys(doomed), vec![child]);
+        assert!(store.child_process_instance_keys(kept).is_empty());
         assert!(rows(&store, "variables", "instance_key", doomed) > 0);
         assert!(rows(&store, "jobs", "instance_key", doomed) > 0);
         assert!(rows(&store, "element_instances", "instance_key", doomed) > 0);
@@ -36695,6 +36717,17 @@ mod open_wait_rows_tests {
             .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
             .unwrap();
         rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn child_instance_walk_reads_the_parent_index() {
+        let store = fixture();
+        let p = plan(&store, CHILD_PROCESS_INSTANCE_KEYS_SQL, true);
+        assert!(p.contains("idx_process_instances_parent"), "plan: {p}");
+        assert!(
+            !p.split(" | ").any(|r| r == "SCAN process_instances"),
+            "plan: {p}"
+        );
     }
 
     #[test]
