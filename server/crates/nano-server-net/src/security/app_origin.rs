@@ -1206,17 +1206,16 @@ fn app_cache_control(headers: &HeaderMap) -> HeaderValue {
 
 /// Whether a handoff request was started by the console origin itself or by
 /// the user (typed URL, bookmark). Fails closed: any other `Sec-Fetch-Site`
-/// value (`same-site`, `cross-site`, unknown) is refused. A request without
-/// the header (a non-browser client, or a browser too old to send it) is
-/// allowed, as no page of another origin can strip it from a modern browser.
+/// value (`same-site`, `cross-site`, unknown) is refused. Without the header
+/// (a browser too old to send it), only a `Referer` on the console origin
+/// proves provenance: a sibling page can suppress its own referrer, so a
+/// missing one gets the confirmation page. The console's app frame and the
+/// confirmation link send a same-origin referrer for exactly this case.
 fn console_provenance(headers: &HeaderMap, console_origin: &str) -> bool {
     match headers.get("sec-fetch-site") {
-        // Without Fetch Metadata, a `Referer` naming another origin (a
-        // sibling same-site host included) is refused; a missing one is the
-        // user's own navigation (or a no-referrer policy) and is allowed.
         None => headers
             .get(header::REFERER)
-            .is_none_or(|r| r.to_str().is_ok_and(|r| same_origin_url(r, console_origin))),
+            .is_some_and(|r| r.to_str().is_ok_and(|r| same_origin_url(r, console_origin))),
         Some(v) => matches!(v.to_str(), Ok("same-origin" | "none")),
     }
 }
@@ -1280,7 +1279,15 @@ fn confirm_page(to: &str) -> Response {
         ),
     );
     h.insert(header::X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
-    no_store(resp)
+    // The Continue link is same-origin: send its referrer (to the console
+    // origin only), so a browser without Fetch Metadata still proves
+    // provenance on the click instead of looping back to this page.
+    let mut resp = no_store(resp);
+    resp.headers_mut().insert(
+        header::REFERRER_POLICY,
+        HeaderValue::from_static("same-origin"),
+    );
+    resp
 }
 
 /// The handoff's answer without a live console session. It runs inside the
@@ -1436,7 +1443,7 @@ pub fn router(apps: Arc<AppSessions>) -> axum::Router {
 ///   from the request, so no console credential is honoured there;
 /// - on the console origin the app-view proxy is not served to browsers: a
 ///   `GET` is redirected into the handoff, anything else is `421`. Non-browser
-///   clients (no `Sec-Fetch-*` header and no console session cookie) pass.
+///   clients (no `Sec-Fetch-Site`/`-Dest` header and no session cookie) pass.
 pub async fn origin_guard(
     State(guard): State<OriginGuard>,
     mut req: axum::extract::Request,
@@ -1525,10 +1532,13 @@ pub async fn origin_guard(
     }
     // Only browsers are moved: app JavaScript runs in a browser, and only a
     // browser holds the console session. A non-browser API client (no
-    // `Sec-Fetch-*`, no session cookie, e.g. a CLI with a bearer token) keeps
+    // `Sec-Fetch-Site`/`-Dest`, no session cookie, e.g. a CLI with a bearer token) keeps
     // calling the app's API through the console origin unchanged.
-    let browser = req.headers().contains_key("sec-fetch-mode")
-        || req.headers().contains_key("sec-fetch-site")
+    // `Sec-Fetch-Mode` alone is not a browser signal: server-side runtimes
+    // (Node.js `fetch`) send it too, and only browsers send `Sec-Fetch-Site`
+    // and `Sec-Fetch-Dest` together with it.
+    let browser = req.headers().contains_key("sec-fetch-site")
+        || req.headers().contains_key("sec-fetch-dest")
         || cookie_value(req.headers(), SESSION_COOKIE).is_some();
     if let Some(rest) = path.strip_prefix(APP_VIEW_PREFIX)
         && browser

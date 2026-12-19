@@ -364,6 +364,30 @@ async fn an_embedded_app_cannot_reach_gateway_apis_with_the_console_session() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(send(&app, cli).await.status(), StatusCode::UNAUTHORIZED);
+    // Review #3371 (round 11): server-side Node.js `fetch` sends only
+    // `Sec-Fetch-Mode`; that is not a browser, so neither GET nor POST is
+    // moved to the app origin.
+    for method in ["GET", "POST"] {
+        let node = Request::builder()
+            .method(method)
+            .uri("/console/app-view/acme/api/x")
+            .header(header::HOST, CONSOLE_HOST)
+            .header("sec-fetch-mode", "cors")
+            .body(Body::empty())
+            .unwrap();
+        assert_eq!(
+            send(&app, node).await.status(),
+            StatusCode::UNAUTHORIZED,
+            "{method}"
+        );
+    }
+    // `Sec-Fetch-Dest` (sent only by browsers) still marks a browser.
+    let dest = Request::get("/console/app-view/acme/x")
+        .header(header::HOST, CONSOLE_HOST)
+        .header("sec-fetch-dest", "iframe")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(send(&app, dest).await.status(), StatusCode::SEE_OTHER);
 
     let app_cookie = hand_off(&app, &session_cookie, "acme").await;
 
@@ -2064,7 +2088,10 @@ fn app_provenance_admits_null_origin_only_with_same_origin_fetch_metadata() {
 #[test]
 fn console_provenance_without_fetch_metadata_checks_the_referer() {
     let c = "https://console.example.com";
-    assert!(console_provenance(&hdrs(&[]), c));
+    // Review #3371 (round 11): no Fetch Metadata and no Referer proves
+    // nothing (a sibling page can suppress its referrer): confirm first.
+    assert!(!console_provenance(&hdrs(&[]), c));
+    assert!(console_provenance(&hdrs(&[("sec-fetch-site", "none")]), c));
     assert!(console_provenance(
         &hdrs(&[("referer", "https://console.example.com/console/apps/acme")]),
         c
