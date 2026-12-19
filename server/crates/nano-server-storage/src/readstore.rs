@@ -850,14 +850,22 @@ impl ReadModel {
     /// a shard's search connection never runs `read`. A search whose `read`
     /// already started runs to completion. `Ok(None)` means the search was
     /// cancelled; `Err` carries a read failure or a failed blocking task.
-    pub async fn agent_search_cancellable<T, F>(
+    ///
+    /// `finish` runs on the same blocking worker AFTER every shard's read
+    /// snapshot is released, so CPU-only work on the owned rows `read`
+    /// returned (decoding, building the REST result) never keeps a shard's
+    /// WAL snapshot pinned (#3657).
+    pub async fn agent_search_cancellable<T, U, F, G>(
         self: Arc<Self>,
         permits: &'static tokio::sync::Semaphore,
         read: F,
-    ) -> Result<Option<T>, AgentSearchFailure>
+        finish: G,
+    ) -> Result<Option<U>, AgentSearchFailure>
     where
         T: Send + 'static,
+        U: Send + 'static,
         F: FnOnce(&AgentSearchSnapshot<'_, '_>) -> rusqlite::Result<T> + Send + 'static,
+        G: FnOnce(T) -> U + Send + 'static,
     {
         use std::sync::atomic::{AtomicBool, Ordering};
         struct CancelOnDrop(Arc<AtomicBool>);
@@ -880,7 +888,7 @@ impl ReadModel {
                 return Ok(None);
             }
             #[cfg(test)]
-            tests::signal_past_first_cancel_check();
+            tests::signal_past_first_cancel_check(&self);
             self.with_agent_search_snapshot(|snapshot| {
                 // Re-checked once every shard's search connection is held:
                 // the wait for them is where a queued search spends its time.
@@ -889,6 +897,7 @@ impl ReadModel {
                 }
                 read(snapshot).map(Some)
             })
+            .map(|read| read.map(finish))
             .map_err(AgentSearchFailure::Read)
         })
         .await
@@ -1500,20 +1509,66 @@ fn globalise(
 mod tests {
     use super::*;
 
-    /// Test-only readiness hook (#3398): the next blocking search worker to
-    /// pass its first cancellation check signals here, so a test can cancel
-    /// it at the post-lock check deterministically.
-    static PAST_FIRST_CHECK: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
-        std::sync::Mutex::new(None);
+    /// Readiness hooks armed per model: each target's address and the
+    /// sender to signal. One entry per model (#3760 review) so concurrently
+    /// running tests never overwrite each other's hook.
+    type ReadinessHooks = Vec<(usize, std::sync::mpsc::Sender<()>)>;
 
-    pub(super) fn signal_past_first_cancel_check() {
-        let tx = PAST_FIRST_CHECK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(tx) = tx {
+    /// Test-only readiness hook (#3398): the next blocking search worker *on
+    /// the armed model* to pass its first cancellation check signals here, so
+    /// a test can cancel it at the post-lock check deterministically. Keyed
+    /// by model (#3760 review) so a concurrently running test's search on
+    /// another model can never consume the signal.
+    static PAST_FIRST_CHECK: std::sync::Mutex<ReadinessHooks> = std::sync::Mutex::new(Vec::new());
+
+    fn model_id(model: &ReadModel) -> usize {
+        std::ptr::from_ref(model) as usize
+    }
+
+    fn arm_past_first_cancel_check(model: &ReadModel, tx: std::sync::mpsc::Sender<()>) {
+        let id = model_id(model);
+        let mut hooks = PAST_FIRST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.retain(|(armed, _)| *armed != id);
+        hooks.push((id, tx));
+    }
+
+    pub(super) fn signal_past_first_cancel_check(model: &ReadModel) {
+        let id = model_id(model);
+        let mut hooks = PAST_FIRST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = hooks.iter().position(|(armed, _)| *armed == id) {
+            let (_, tx) = hooks.swap_remove(pos);
             let _ = tx.send(());
         }
+    }
+
+    /// #3760 review: a search on a model the hook was not armed for leaves
+    /// the hook in place, so only the intended search can satisfy it.
+    #[test]
+    fn readiness_hook_fires_only_for_its_armed_model() {
+        let armed = ReadModel::single_in_memory();
+        let other = ReadModel::single_in_memory();
+        let (tx, rx) = std::sync::mpsc::channel();
+        arm_past_first_cancel_check(&armed, tx);
+        signal_past_first_cancel_check(&other);
+        assert!(rx.try_recv().is_err(), "another model consumed the hook");
+        signal_past_first_cancel_check(&armed);
+        assert!(rx.try_recv().is_ok(), "the armed model did not signal");
+    }
+
+    /// #3760 review: arming a hook for one model never drops another
+    /// model's armed hook (concurrent tests each keep their own).
+    #[test]
+    fn readiness_hooks_for_distinct_models_coexist() {
+        let a = ReadModel::single_in_memory();
+        let b = ReadModel::single_in_memory();
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        arm_past_first_cancel_check(&a, tx_a);
+        arm_past_first_cancel_check(&b, tx_b);
+        signal_past_first_cancel_check(&a);
+        signal_past_first_cancel_check(&b);
+        assert!(rx_a.try_recv().is_ok(), "model a's hook was overwritten");
+        assert!(rx_b.try_recv().is_ok(), "model b's hook was overwritten");
     }
 
     fn shard() -> Arc<ReadStore> {
@@ -1532,14 +1587,18 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let busy = model.shards[0].agent_search_guard().unwrap();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        *PAST_FIRST_CHECK.lock().unwrap() = Some(ready_tx);
-        let search = tokio::spawn(Arc::clone(&model).agent_search_cancellable(permits, {
-            let ran = Arc::clone(&ran);
-            move |_| {
-                ran.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-        }));
+        arm_past_first_cancel_check(&model, ready_tx);
+        let search = tokio::spawn(Arc::clone(&model).agent_search_cancellable(
+            permits,
+            {
+                let ran = Arc::clone(&ran);
+                move |_| {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            |()| (),
+        ));
         // Wait until the blocking worker has passed its first cancellation
         // check (it is now queued on the shard's search connection), so the
         // abort below can only be observed by the post-lock check.
@@ -1560,10 +1619,43 @@ mod tests {
         );
         drop(permit);
         let out = Arc::clone(&model)
-            .agent_search_cancellable(permits, |_| Ok(7))
+            .agent_search_cancellable(permits, |_| Ok(7), |n| n)
             .await
             .unwrap();
         assert_eq!(out, Some(7));
+    }
+
+    /// #3657: `finish` runs only after every shard's search snapshot is
+    /// released, so the REST projection never pins a WAL snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_search_finish_runs_after_the_snapshot_is_released() {
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let model = Arc::new(ReadModel::single_in_memory());
+        let probe = Arc::clone(&model);
+        let out = Arc::clone(&model)
+            .agent_search_cancellable(
+                permits,
+                |_| Ok(5),
+                move |n: i32| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let free = probe.shards[0].agent_search_guard().is_ok();
+                        let _ = tx.send(free);
+                    });
+                    let free = rx
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap_or(false);
+                    (n, free)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            Some((5, true)),
+            "finish ran while the snapshot was held"
+        );
     }
 
     /// #2634: boot-staged redelivery tails are per partition, accumulate in
