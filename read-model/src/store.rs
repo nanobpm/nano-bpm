@@ -3575,6 +3575,20 @@ const SWEEP_SETTLE_STRIKES: i64 = 60;
 /// is authoritative.
 const SWEEP_SETTLED: i64 = -1;
 
+/// #3707: selects the still-restorable sweep retirements. SQLite does not
+/// infer the partial index's `sweep_retired != 0` predicate from
+/// `sweep_retired > 0`, so the query restates it and names the index; a full
+/// scan of retained terminal rows under the projection write gate would grow
+/// with retention (#3724 review).
+fn sweep_retired_pending_sql() -> String {
+    format!(
+        "SELECT key, sweep_retired FROM process_instances \
+         INDEXED BY idx_process_instances_sweep_retired \
+         WHERE sweep_retired != 0 AND sweep_retired > 0 AND {}",
+        terminal_state_predicate("state")
+    )
+}
+
 /// #3707: counts one more absent observation on every terminal row a previous
 /// orphan sweep retired whose key is still absent from the engine's `live`
 /// set, and settles those that reach [`SWEEP_SETTLE_STRIKES`], making them
@@ -3584,10 +3598,7 @@ fn settle_absent_sweep_retired(
     live: &std::collections::BTreeSet<Key>,
 ) -> rusqlite::Result<()> {
     let retired: Vec<(i64, i64)> = {
-        let mut stmt = tx.prepare(&format!(
-            "SELECT key, sweep_retired FROM process_instances WHERE sweep_retired > 0 AND {}",
-            terminal_state_predicate("state")
-        ))?;
+        let mut stmt = tx.prepare(&sweep_retired_pending_sql())?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
         rows.collect::<rusqlite::Result<Vec<(i64, i64)>>>()?
     };
@@ -24043,6 +24054,24 @@ mod definition_xml_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn sweep_retired_pending_query_uses_the_partial_index() {
+        let store = super::ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", super::sweep_retired_pending_sql());
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let plan = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("idx_process_instances_sweep_retired"),
+            "sweep settle query must use the partial index, got: {plan}"
+        );
     }
 
     #[test]
