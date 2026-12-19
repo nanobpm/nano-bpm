@@ -94,7 +94,8 @@ pub(crate) struct ControlFrame {
         alias = "fanout_control",
         alias = "policy_control",
         alias = "revision_control",
-        alias = "script_tools_control"
+        alias = "script_tools_control",
+        alias = "boundary_listeners_control"
     )]
     control: EngineSnapshot,
     /// The rebase-floor identity this snapshot was stamped with (#1405), see
@@ -110,7 +111,9 @@ pub(crate) struct ControlFrame {
 /// fan-out continuation ever was, `policy_control` once the authorization
 /// enforcement policy was ever applied or staged (#2827), `revision_control`
 /// once the state depends on identity revisions (#2803), `script_tools_control`
-/// once a script-task ad-hoc tool definition ever was (#2906). A reader
+/// once a script-task ad-hoc tool definition ever was (#2906),
+/// `boundary_listeners_control` once the boundary `canceling`-listener latch
+/// is recorded (#3464). A reader
 /// predating a latch requires one of
 /// the keys it knows, so it REFUSES a post-latch snapshot (missing field)
 /// instead of silently dropping the latched state (pending dispatches and
@@ -145,6 +148,10 @@ impl serde::Serialize for KeyedControlFrame<'_> {
 fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     let version = state.snapshot_format_version();
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
+        "boundary_listeners_control"
+    } else if version
+        >= nanobpmn_engine_core::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+    {
         "script_tools_control"
     } else if version >= nanobpmn_engine_core::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION {
         "revision_control"
@@ -1451,13 +1458,28 @@ mod tests {
             )]
             control: EngineSnapshot,
         }
-        for mask in 0u8..32 {
-            let (start_ack, fanout, policy, revision, script) = (
+        /// Byte-for-byte the pre-#3464 (#2906) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreBoundaryListenersControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control"
+            )]
+            control: EngineSnapshot,
+        }
+        for mask in 0u8..64 {
+            let (start_ack, fanout, policy, revision, script, boundary) = (
                 mask & 1 != 0,
                 mask & 2 != 0,
                 mask & 4 != 0,
                 mask & 8 != 0,
                 mask & 16 != 0,
+                mask & 32 != 0,
             );
             let engine = engine_with_instances(3);
             let (control, instances) =
@@ -1466,6 +1488,7 @@ mod tests {
             snap.state.start_dispatch_ack_latched = start_ack;
             snap.state.fanout_continuations_latched = fanout;
             snap.state.adhoc_script_tools_latched = script;
+            snap.state.boundary_canceling_listeners_latched = boundary;
             // #2827: the policy fence, set through the policy itself (the
             // snapshot-only recovery shape: no latch, policy in force).
             if policy {
@@ -1477,7 +1500,7 @@ mod tests {
                 snap.state.identity.revision = 1;
             }
             let path = tmp_path(&format!(
-                "latched-{start_ack}-{fanout}-{policy}-{revision}-{script}"
+                "latched-{start_ack}-{fanout}-{policy}-{revision}-{script}-{boundary}"
             ));
             write_streaming_snapshot(StreamWrite {
                 path: &path,
@@ -1497,37 +1520,48 @@ mod tests {
             let pre_latch = serde_json::from_str::<PreLatchControlFrame>(control_line);
             assert_eq!(
                 pre_latch.is_err(),
-                start_ack || fanout || policy || revision || script,
+                start_ack || fanout || policy || revision || script || boundary,
                 "a pre-#2404 reader must refuse iff any latch is set"
             );
             let pre_fanout = serde_json::from_str::<PreFanoutControlFrame>(control_line);
             assert_eq!(
                 pre_fanout.is_err(),
-                fanout || policy || revision || script,
+                fanout || policy || revision || script || boundary,
                 "a pre-#2578 reader must refuse iff the fan-out, policy, revision or script-tool latch is set"
             );
             let pre_policy = serde_json::from_str::<PrePolicyControlFrame>(control_line);
             assert_eq!(
                 pre_policy.is_err(),
-                policy || revision || script,
+                policy || revision || script || boundary,
                 "a pre-#2827 reader must refuse iff the policy, revisions or script-tool latch is set"
             );
             let pre_revision = serde_json::from_str::<PreRevisionControlFrame>(control_line);
             assert_eq!(
                 pre_revision.is_err(),
-                revision || script,
+                revision || script || boundary,
                 "a pre-#2803 reader must refuse iff revisions are held or the script-tool latch is set"
             );
             let pre_script = serde_json::from_str::<PreScriptToolsControlFrame>(control_line);
             assert_eq!(
                 pre_script.is_err(),
-                script,
-                "a pre-#2906 reader must refuse iff the script-tool latch is set"
+                script || boundary,
+                "a pre-#2906 reader must refuse iff the script-tool or boundary-listener latch is set"
+            );
+            let pre_boundary =
+                serde_json::from_str::<PreBoundaryListenersControlFrame>(control_line);
+            assert_eq!(
+                pre_boundary.is_err(),
+                boundary,
+                "a pre-#3464 reader must refuse iff the boundary-listener latch is set"
             );
             let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
             assert_eq!(restored.state.start_dispatch_ack_latched, start_ack);
             assert_eq!(restored.state.fanout_continuations_latched, fanout);
             assert_eq!(restored.state.adhoc_script_tools_latched, script);
+            assert_eq!(
+                restored.state.boundary_canceling_listeners_latched,
+                boundary
+            );
             assert_eq!(restored.state.enforcement_policy_required(), policy);
             assert_eq!(restored.state.identity_revision_required(), revision);
             assert_eq!(restored.state.instances.len(), 3);

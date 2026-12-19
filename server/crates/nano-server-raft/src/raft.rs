@@ -428,6 +428,7 @@ impl Serialize for ReplicatedCommand {
                 self.fanout_byte_bounds,
                 self.deployment_reused_definition,
                 self.usage_assigned_at,
+                self.boundary_canceling_listeners,
             ),
             entry_version: self.entry_version,
         }
@@ -521,8 +522,10 @@ const REMOTE_BUFFERED_DELIVERY_FIELD_BYTES: u64 = 32;
 
 /// Serialized size of `,"event_gateway_runtime":true` (#2004).
 const EVENT_GATEWAY_RUNTIME_FIELD_BYTES: u64 = 29;
-/// Serialized size of `,"boundary_canceling_listeners":true` (#3464).
-const BOUNDARY_CANCELING_LISTENERS_FIELD_BYTES: u64 = 36;
+/// Serialized size of `,"boundary_canceling_listeners":true,"cluster_version":15`
+/// (#3464): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+const BOUNDARY_CANCELING_LISTENERS_FIELD_BYTES: u64 = 57;
 /// Serialized size of `,"message_correlation_ack_v2":true` (#2037).
 const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
 /// Serialized size of `,"start_dispatch_ack":true,"cluster_version":1`
@@ -586,7 +589,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_USAGE_ASSIGNED_AT;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -651,6 +654,16 @@ pub const CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS: u32 = 12;
 /// fail closed on log reload; the outbound capability gate protects
 /// replication.
 pub const CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION: u32 = 13;
+/// The cluster version of an entry marked for the #3464 boundary
+/// `canceling`-listener deferral (`boundary_canceling_listeners`). A binary
+/// supporting at most [`CLUSTER_VERSION_USAGE_ASSIGNED_AT`]
+/// ignores the unknown flag and would interrupt a timer boundary
+/// synchronously where upgraded replicas defer it behind the resting user
+/// tasks' `canceling` listeners, so its journal would diverge after a
+/// rollback that reloads a locally persisted entry. Stamping it past that
+/// release makes the old decoder fail closed on log reload; the outbound
+/// capability gate protects replication only.
+pub const CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS: u32 = 15;
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
 /// (#3080): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -734,8 +747,11 @@ pub fn cluster_version_for(
     fanout_byte_bounds: bool,
     deployment_reused_definition: bool,
     usage_assigned_at: bool,
+    boundary_canceling_listeners: bool,
 ) -> u32 {
-    if usage_assigned_at {
+    if boundary_canceling_listeners {
+        CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS
+    } else if usage_assigned_at {
         CLUSTER_VERSION_USAGE_ASSIGNED_AT
     } else if deployment_reused_definition {
         CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
@@ -1226,6 +1242,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.fanout_byte_bounds,
             wire.deployment_reused_definition,
             wire.usage_assigned_at,
+            wire.boundary_canceling_listeners,
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -17659,7 +17676,14 @@ mod tests {
             CLUSTER_VERSION_CALLER_ATTRIBUTION,
             CLUSTER_VERSION_FANOUT_BOUNDS + 1
         );
-        assert_eq!(SUPPORTED_CLUSTER_VERSION, CLUSTER_VERSION_USAGE_ASSIGNED_AT);
+        assert_eq!(
+            SUPPORTED_CLUSTER_VERSION,
+            CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS
+        );
+        assert_eq!(
+            CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS,
+            CLUSTER_VERSION_USAGE_ASSIGNED_AT + 1
+        );
         assert_eq!(
             CLUSTER_VERSION_USAGE_ASSIGNED_AT,
             CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION + 1
@@ -18053,6 +18077,77 @@ mod tests {
             assert!(back.deployment_reused_definition);
             let forged = marked.replace(
                 &format!(r#","cluster_version":{CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION}"#),
+                "",
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+
+    /// #3464 previous-release decoder regression: a release supporting at most
+    /// `CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION` ignores the unknown
+    /// `boundary_canceling_listeners` flag (and would interrupt a timer
+    /// boundary synchronously on log reload after a rollback), so a marked
+    /// entry must carry `CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS`
+    /// whatever other latch is set. An unmarked entry keeps its previous
+    /// stamp and shape, the mark's charge covers its bytes, and a stripped
+    /// stamp is refused.
+    #[test]
+    fn boundary_canceling_listeners_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 =
+            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..64 {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            if mask & 4 != 0 {
+                entry.enable_fanout_bounds();
+            }
+            if mask & 8 != 0 {
+                entry.enable_adhoc_tool_boundaries();
+            }
+            if mask & 16 != 0 {
+                entry.enable_adhoc_script_tools();
+            }
+            if mask & 32 != 0 {
+                entry.enable_deployment_reused_definition();
+            }
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                !unmarked.contains("boundary_canceling_listeners"),
+                "{unmarked}"
+            );
+            assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+            assert!(!back.boundary_canceling_listeners);
+            let unmarked_bytes = entry.approx_bytes();
+            entry.enable_boundary_canceling_listeners();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                marked.contains(r#""boundary_canceling_listeners":true"#),
+                "{marked}"
+            );
+            assert_eq!(
+                cluster_version(&marked),
+                CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS,
+                "{marked}"
+            );
+            assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            assert!(
+                entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                "{marked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.boundary_canceling_listeners);
+            let forged = marked.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS}"#),
                 "",
             );
             assert!(

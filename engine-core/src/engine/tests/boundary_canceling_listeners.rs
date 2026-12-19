@@ -255,3 +255,212 @@ fn no_canceling_listener_records_no_latch() {
     assert!(!engine.boundary_canceling_listeners_required());
     assert!(completed_via(&engine, inst));
 }
+
+/// [`sub_process_def`] plus an interrupting timer `ta` (8s) on the nested
+/// task `a`, leading to `tae` inside the sub-process.
+fn nested_timeout_def() -> ProcessDefinition {
+    ProcessBuilder::new("p")
+        .start_event("s")
+        .sub_process("sub", "ss")
+        .start_event("ss")
+        .contained_in("ss", "sub")
+        .parallel_gateway("fork")
+        .contained_in("fork", "sub")
+        .user_task("a")
+        .contained_in("a", "sub")
+        .user_task("b")
+        .contained_in("b", "sub")
+        .parallel_gateway("join")
+        .contained_in("join", "sub")
+        .end_event("se")
+        .contained_in("se", "sub")
+        .timer_boundary_event("ta", "a", 8_000)
+        .contained_in("ta", "sub")
+        .end_event("tae")
+        .contained_in("tae", "sub")
+        .timer_boundary_event("t", "sub", 5_000)
+        .end_event("e")
+        .end_event("te")
+        .connect("s", "sub")
+        .connect("ss", "fork")
+        .connect("fork", "a")
+        .connect("fork", "b")
+        .connect("a", "join")
+        .connect("b", "join")
+        .connect("join", "se")
+        .connect("ta", "tae")
+        .connect("sub", "e")
+        .connect("t", "te")
+        .build()
+        .unwrap()
+}
+
+/// Review of #3464: an outer timeout defers behind the nested tasks'
+/// `canceling` chains; a nested task's own timeout coming due meanwhile
+/// (in a later trigger, or in the same one) must not interrupt that task
+/// synchronously and drop the outer deferral. The outer boundary still
+/// takes its flow once the last chain drains.
+#[test]
+fn nested_timeout_during_deferral_does_not_strand_the_outer_boundary() {
+    for split in [true, false] {
+        let (mut engine, mut journal) = engine_with(nested_timeout_def(), true);
+        let inst = start(&mut engine, &mut journal);
+        let mut fired = if split {
+            let first = engine.trigger_timers(6_000);
+            assert_eq!(listener_jobs(&first), 2, "{first:?}");
+            first
+        } else {
+            Vec::new()
+        };
+        fired.extend(engine.trigger_timers(10_000));
+        assert_eq!(listener_jobs(&fired), 2, "split={split}: {fired:?}");
+        assert!(
+            !fired.iter().any(|e| matches!(
+                e,
+                Event::ElementActivated { element_id, .. } if element_id == "ta"
+            )),
+            "split={split}: the nested timeout must not fire: {fired:?}"
+        );
+        for _ in 0..2 {
+            assert!(!completed_via(&engine, inst), "split={split}");
+            let job = engine
+                .activate_jobs("on-cancel", "test-worker", 1, 60_000, 0)
+                .into_iter()
+                .next()
+                .expect("canceling listener job");
+            engine
+                .apply_command(Command::complete_job(job.key))
+                .unwrap();
+        }
+        assert!(
+            completed_via(&engine, inst),
+            "split={split}: outer flow taken"
+        );
+    }
+}
+
+/// [`user_task_def`] with the task and its boundary renamed (`ut2`, `t2`).
+fn renamed_user_task_def() -> ProcessDefinition {
+    ProcessBuilder::new("p")
+        .start_event("s")
+        .user_task("ut2")
+        .timer_boundary_event("t2", "ut2", 5_000)
+        .end_event("e")
+        .end_event("te")
+        .connect("s", "ut2")
+        .connect("ut2", "e")
+        .connect("t2", "te")
+        .build()
+        .unwrap()
+}
+
+fn deploy_key(engine: &mut Engine, def: ProcessDefinition) -> Key {
+    engine
+        .apply_command(Command::DeployProcess(def))
+        .unwrap()
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessDeployed {
+                process_definition_key,
+                ..
+            } => Some(*process_definition_key),
+            _ => None,
+        })
+        .expect("deployed")
+}
+
+fn deferred_task(engine: &Engine, inst: Key) -> crate::state::BoundaryInterruptDeferral {
+    engine
+        .state()
+        .user_tasks
+        .values()
+        .find(|t| t.instance_key == inst)
+        .and_then(|t| t.pending.as_ref()?.interrupting_boundary.clone())
+        .expect("a deferred boundary")
+}
+
+/// Review of #3464: migrating an instance while its boundary is deferred
+/// re-points the saved boundary and element ids, so the last chain's drain
+/// takes the renamed boundary's flow on the target definition (and the
+/// journal replays to the same state).
+#[test]
+fn migration_during_deferral_remaps_the_saved_boundary() {
+    let (mut engine, mut journal) = engine_with(user_task_def(), true);
+    let inst = start(&mut engine, &mut journal);
+    journal.extend(engine.trigger_timers(10_000));
+    let target = deploy_key(&mut engine, renamed_user_task_def());
+    engine
+        .apply_command(Command::MigrateInstance {
+            instance_key: inst,
+            target_process_definition_key: target,
+            mapping_instructions: vec![
+                ("ut".to_string(), "ut2".to_string()),
+                ("t".to_string(), "t2".to_string()),
+            ],
+        })
+        .unwrap();
+    let deferral = deferred_task(&engine, inst);
+    assert_eq!(deferral.element_id, "ut2");
+    assert_eq!(deferral.boundary_element_id, "t2");
+    let job = engine
+        .activate_jobs("on-cancel", "test-worker", 1, 60_000, 0)
+        .into_iter()
+        .next()
+        .expect("canceling listener job");
+    let done = engine
+        .apply_command(Command::complete_job(job.key))
+        .unwrap();
+    assert!(
+        done.iter().any(|e| matches!(
+            e,
+            Event::ElementActivated { element_id, .. } if element_id == "t2"
+        )),
+        "{done:?}"
+    );
+    assert!(completed_via(&engine, inst), "the renamed boundary's flow");
+}
+
+/// A migration whose mapping leaves the deferred boundary detached from the
+/// interrupted element's target is refused with no state change.
+#[test]
+fn migration_detaching_the_deferred_boundary_is_refused() {
+    let (mut engine, mut journal) = engine_with(user_task_def(), true);
+    let inst = start(&mut engine, &mut journal);
+    journal.extend(engine.trigger_timers(10_000));
+    let target = deploy_key(&mut engine, renamed_user_task_def());
+    let err = engine
+        .apply_command(Command::MigrateInstance {
+            instance_key: inst,
+            target_process_definition_key: target,
+            mapping_instructions: vec![("ut".to_string(), "ut2".to_string())],
+        })
+        .unwrap_err();
+    assert!(
+        matches!(
+            &err,
+            EngineError::MigrationCatchEventDetached { catch_event_id, .. } if catch_event_id == "t"
+        ),
+        "{err:?}"
+    );
+    let deferral = deferred_task(&engine, inst);
+    assert_eq!(deferral.element_id, "ut");
+    assert_eq!(deferral.boundary_element_id, "t");
+}
+
+/// The first deferral records the latch, which fences the snapshot format:
+/// a pre-#3464 reader refuses the snapshot instead of dropping the latch and
+/// the deferred boundary.
+#[test]
+fn latch_selects_the_current_snapshot_format() {
+    let (mut engine, mut journal) = engine_with(user_task_def(), true);
+    start(&mut engine, &mut journal);
+    assert!(
+        engine.state().snapshot_format_version()
+            <= crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+    );
+    engine.trigger_timers(10_000);
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+}

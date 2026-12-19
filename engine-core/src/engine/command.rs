@@ -5126,6 +5126,46 @@ impl Engine {
                     }
                 }
 
+                // 5b. An interrupting timer boundary deferred behind a resting
+                //     user task's `canceling` listeners (#3464) resumes by id
+                //     on the target definition once the last chain drains: its
+                //     mapped boundary must still be an interrupting timer boundary
+                //     attached to the interrupted element's mapped target, or
+                //     the resumption would take a flow the target lacks.
+                for deferral in self
+                    .state
+                    .user_tasks
+                    .values()
+                    .filter(|t| t.instance_key == instance_key)
+                    .filter_map(|t| t.pending.as_ref()?.interrupting_boundary.as_ref())
+                {
+                    let target_element = mapped
+                        .get(&deferral.element_id)
+                        .unwrap_or(&deferral.element_id);
+                    let target_boundary = mapped
+                        .get(&deferral.boundary_element_id)
+                        .unwrap_or(&deferral.boundary_element_id);
+                    let attached = target.definition.element(target_boundary).is_some_and(|e| {
+                        e.kind.attached_to() == Some(target_element.as_str())
+                            && matches!(
+                                e.kind,
+                                ElementKind::TimerBoundaryEvent {
+                                    interrupting: true,
+                                    ..
+                                }
+                            )
+                    });
+                    if !attached {
+                        return Err(EngineError::MigrationCatchEventDetached {
+                            instance_key,
+                            element_id: deferral.element_id.clone(),
+                            target_element_id: target_element.clone(),
+                            catch_event_id: deferral.boundary_element_id.clone(),
+                            target_catch_event_id: target_boundary.clone(),
+                        });
+                    }
+                }
+
                 // 6. All preconditions hold: emit the migration fact. The applier
                 //    rewrites the instance's process id and re-points every active
                 //    element instance and its attached runtime.
