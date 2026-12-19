@@ -38538,7 +38538,10 @@ fn reconcile_lease_token_counted(
 /// call-activity tree, walked down the parent edges with `children_of`. An
 /// instance's resolved root is always reached by walking its parent chain
 /// up, so it is in the tree walked down from that root: the walk is a
-/// superset of the instances whose root matches.
+/// superset of the instances whose root matches. The tree is walked only
+/// when no `processInstanceKey`/`elementInstanceKey` bound is usable; with
+/// one, that bound alone scopes the read and the root filter is applied by
+/// the post-collection predicate.
 fn wait_state_scope(
     filter: Option<&models::ElementInstanceWaitStateFilter>,
     instance_of: impl Fn(u64) -> Option<u64>,
@@ -38566,18 +38569,22 @@ fn wait_state_scope(
             .map(|k| instance_of(k).or_else(|| is_process_instance(k).then_some(k)))
             .collect::<Option<Vec<_>>>()
     });
-    let by_root = query::key_candidates(query::process_instance_key_candidates(
-        &f.root_process_instance_key,
-    ))
-    .map(|roots| instance_trees(&roots, children_of));
-    let mut keys: Option<Vec<u64>> = None;
-    for bound in [by_instance, by_element, by_root].into_iter().flatten() {
-        keys = Some(match keys {
-            None => bound,
-            Some(acc) => acc.into_iter().filter(|k| bound.contains(k)).collect(),
-        });
-    }
-    let mut keys = keys?;
+    let mut keys = match (by_instance, by_element) {
+        (Some(a), Some(b)) => {
+            let b: std::collections::BTreeSet<u64> = b.into_iter().collect();
+            a.into_iter().filter(|k| b.contains(k)).collect()
+        }
+        (Some(a), None) | (None, Some(a)) => a,
+        // Only when neither instance bound is usable is the root tree
+        // expanded: an existing bound already limits the read, and the
+        // post-collection root predicate rejects off-tree instances, so
+        // walking the tree there would only cost a child lookup per
+        // descendant on every shard (#3757 review).
+        (None, None) => query::key_candidates(query::process_instance_key_candidates(
+            &f.root_process_instance_key,
+        ))
+        .map(|roots| instance_trees(&roots, children_of))?,
+    };
     keys.sort_unstable();
     keys.dedup();
     Some(keys)

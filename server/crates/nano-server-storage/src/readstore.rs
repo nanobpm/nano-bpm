@@ -1967,6 +1967,13 @@ mod tests {
         assert_eq!(model.root_process_instance_key(root), root);
         assert_eq!(model.root_process_instance_key(child), root);
         assert_eq!(model.root_process_instance_key(grandchild), root);
+
+        // Child lookups fan out to every shard: each child lives on a shard
+        // other than its parent's, so routing to the parent's shard alone
+        // would return nothing here.
+        assert_eq!(model.child_process_instance_keys(root), vec![child]);
+        assert_eq!(model.child_process_instance_keys(child), vec![grandchild]);
+        assert!(model.child_process_instance_keys(grandchild).is_empty());
     }
 
     /// Best-effort boundaries: an unknown starting key self-roots (no row to
