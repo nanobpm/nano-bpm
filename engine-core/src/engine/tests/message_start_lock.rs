@@ -994,9 +994,8 @@ fn deferred_drain_inherits_operation_reference() {
     }
 }
 
-/// r4985072302: under a byte budget the releasing command starts a live
-/// queue head only if its removal, lock and start fit what is left;
-/// otherwise a fresh chunk starts it.
+/// r4985072302 / #3737: under a byte budget the releasing command never
+/// starts a live queue head inline; a fresh chunk starts it.
 #[cfg(feature = "serde")]
 #[test]
 fn live_head_start_that_does_not_fit_goes_to_a_fresh_chunk() {
@@ -1027,4 +1026,35 @@ fn live_head_start_that_does_not_fit_goes_to_a_fresh_chunk() {
     let next: Vec<Key> = outs.iter().flat_map(|o| started(o)).collect();
     assert_eq!(next.len(), 1);
     assert_eq!(n_of(&engine, next[0]), Some(Value::Int(-1)));
+}
+
+/// #3737: under a byte budget a releasing command never starts its live
+/// successor inline (the start's output is model-dependent and cannot be
+/// estimated), so the releasing command stays within budget across the
+/// near-full range and a fresh chunk starts the successor.
+#[cfg(feature = "serde")]
+#[test]
+fn releasing_command_with_live_successor_stays_within_byte_budget() {
+    // From just above the release alone (~3.8 KiB) up.
+    let mut budget = 4 * 1024u64;
+    while budget <= 8 * 1024 {
+        let mut engine = deployed();
+        engine.set_fanout_teardown_continuations(true);
+        engine
+            .apply_command_at(publish("k", 0, 600_000), 1_000)
+            .unwrap();
+        engine
+            .apply_command_at(publish("k", -1, 600_000), 2_000)
+            .unwrap();
+        engine.set_fanout_byte_budget(budget);
+        let release = complete_one(&mut engine, 6_000);
+        assert!(started(&release).is_empty(), "inline start at {budget}");
+        let bytes = crate::engine::fanout::journal_bytes(&release);
+        assert!(bytes <= budget, "release overshot: {bytes} > {budget}");
+        let outs = drive_continuations(&mut engine, 6_000);
+        let next: Vec<Key> = outs.iter().flat_map(|o| started(o)).collect();
+        assert_eq!(next.len(), 1, "successor not started at {budget}");
+        assert_eq!(n_of(&engine, next[0]), Some(Value::Int(-1)));
+        budget += 64;
+    }
 }
