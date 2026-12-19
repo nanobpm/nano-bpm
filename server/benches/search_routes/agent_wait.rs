@@ -26,10 +26,12 @@ pub const ROUTES: &[SearchRoute] = &[
                     |keys| snap.by_keys(keys),
                 ))
             });
-            let returned = match page {
-                Ok(Ok(page)) => page.rows.len(),
-                _ => 0,
-            };
+            // A failing read must fail the benchmark, never pass as "no rows".
+            let returned = page
+                .expect("agent search snapshot")
+                .expect("agent instance page")
+                .rows
+                .len();
             outcome(scanned, returned)
         },
     },

@@ -227,10 +227,10 @@ pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
                     pi_key,
                     (1_000 + def) as i64,
                     format!("process-{def}"),
-                    turn as i64,
+                    turn as i64 + 1,
                     if turn % 2 == 0 { "USER" } else { "ASSISTANT" },
                     T0_MS + n as i64 * 100,
-                    format!("[{{\"type\":\"text\",\"text\":\"turn {n}\"}}]"),
+                    format!("[{{\"content_type\":\"Text\",\"text\":\"turn {n}\"}}]"),
                 ])?;
             }
         }

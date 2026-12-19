@@ -20,15 +20,16 @@ pub const ROUTES: &[SearchRoute] = &[
                 None,
                 |agent, statuses| s.try_agent_history_of(agent, statuses),
             )
-            .map(|r| r.items.len())
-            .unwrap_or(0);
+            .expect("agent history search over the fixture")
+            .items
+            .len();
             let scanned = s
                 .try_agent_history_of(
                     fixture_keys::AGENT_INSTANCE,
                     &[nanobpmn_engine_core::AgentHistoryCommitStatus::Committed],
                 )
-                .map(|h| h.len())
-                .unwrap_or(0);
+                .expect("agent history read")
+                .len();
             outcome(scanned, rows)
         },
     },
