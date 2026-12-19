@@ -3532,7 +3532,10 @@ fn terminal_state_predicate(column: &str) -> String {
 /// pruned before it is authoritatively settled.
 #[cfg(feature = "native")]
 fn evictable_terminal_predicate(column: &str) -> String {
-    format!("{} AND sweep_retired = 0", terminal_state_predicate(column))
+    format!(
+        "{} AND sweep_retired <= 0",
+        terminal_state_predicate(column)
+    )
 }
 
 /// #3707: reopens the incidents the orphan sweep closed on `instance_key`
@@ -3565,6 +3568,13 @@ fn reopen_sweep_resolved_incidents(
 /// next activation restores it outright.
 const SWEEP_SETTLE_STRIKES: i64 = 60;
 
+/// #3707: the `sweep_retired` marker of a row whose sweep retirement is
+/// settled (evictable, no longer restorable by an activation) but whose
+/// terminal state is still inferred, not engine-confirmed. Positive values
+/// count absent sweeps of a still-restorable retirement; `0` means the state
+/// is authoritative.
+const SWEEP_SETTLED: i64 = -1;
+
 /// #3707: counts one more absent observation on every terminal row a previous
 /// orphan sweep retired whose key is still absent from the engine's `live`
 /// set, and settles those that reach [`SWEEP_SETTLE_STRIKES`], making them
@@ -3575,7 +3585,7 @@ fn settle_absent_sweep_retired(
 ) -> rusqlite::Result<()> {
     let retired: Vec<(i64, i64)> = {
         let mut stmt = tx.prepare(&format!(
-            "SELECT key, sweep_retired FROM process_instances WHERE sweep_retired != 0 AND {}",
+            "SELECT key, sweep_retired FROM process_instances WHERE sweep_retired > 0 AND {}",
             terminal_state_predicate("state")
         ))?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
@@ -3588,14 +3598,17 @@ fn settle_absent_sweep_retired(
         let next = strikes.saturating_add(1);
         if next < SWEEP_SETTLE_STRIKES {
             tx.cexecute(
-                "UPDATE process_instances SET sweep_retired = ?2 WHERE key = ?1 AND sweep_retired != 0",
+                "UPDATE process_instances SET sweep_retired = ?2 WHERE key = ?1 AND sweep_retired > 0",
                 params![k, next],
             )?;
             continue;
         }
+        // Settled, but the terminal state is still only inferred: keep that
+        // provenance (`SWEEP_SETTLED`) so a later authoritative termination
+        // can still correct the inferred `Completed` (#3707 review).
         tx.cexecute(
-            "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired != 0",
-            params![k],
+            "UPDATE process_instances SET sweep_retired = ?2 WHERE key = ?1 AND sweep_retired > 0",
+            params![k, SWEEP_SETTLED],
         )?;
         settle_sweep_resolved_incidents(tx, k)?;
     }
@@ -13351,9 +13364,14 @@ fn project_event(
             // stays in the in-flight gauge, so `delta` is unchanged. The
             // nullable `suspended_date_ms` column is the single source of truth
             // from which the derived `Suspended` state and `suspendedDate` value
-            // are both read (see `map_instance`).
+            // are both read (see `map_instance`). A row the orphan sweep
+            // retired (`sweep_retired != 0`, #3707) also records it: the
+            // engine is still running it, and the derived state reads the
+            // timestamp only once the row is restored to `Active`, so a boot
+            // repair or activation restores it as Suspended, not Active.
             tx.cexecute(
-                "UPDATE process_instances SET suspended_date_ms = ?2 WHERE key = ?1 AND state = 0",
+                "UPDATE process_instances SET suspended_date_ms = ?2 \
+                 WHERE key = ?1 AND (state = 0 OR sweep_retired != 0)",
                 params![*instance_key as i64, *at as i64],
             )?;
         }
@@ -13393,7 +13411,7 @@ fn project_event(
             // instance is never reopened by a replayed old activation.
             if tx.cexecute(
                 "UPDATE process_instances SET state = ?2, sweep_retired = 0 \
-                 WHERE key = ?1 AND state = ?3 AND sweep_retired != 0 AND NOT EXISTS \
+                 WHERE key = ?1 AND state = ?3 AND sweep_retired > 0 AND NOT EXISTS \
                  (SELECT 1 FROM element_instances WHERE element_instance_key = ?4)",
                 params![
                     *instance_key as i64,
@@ -21638,6 +21656,91 @@ mod definition_xml_tests {
             Some(ProcessInstanceState::Terminated)
         );
         assert_eq!(store.active_instance_count(), gauge);
+    }
+
+    /// #3707 review: a termination arriving after the sweep retirement was
+    /// settled (sweep -> settlement -> termination) still corrects the
+    /// inferred `Completed` to `Terminated`, without moving the gauge, and
+    /// the settled row stays evictable.
+    #[test]
+    fn terminated_after_settled_sweep_retirement_reports_terminated() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(41)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        for _ in 0..=super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        }
+        let gauge = store.active_instance_count();
+        store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 41 }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(41).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), gauge);
+    }
+
+    /// #3707 review: a settled sweep retirement is not restorable by an
+    /// activation, but is still evictable.
+    #[test]
+    fn settled_sweep_retirement_is_not_restored_by_activation() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(42)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        for _ in 0..=super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        }
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 42,
+                element_instance_key: 902,
+                element_id: "late".to_string(),
+                scope: 42,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(42).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        ); // Evictable: a newer authoritative completion is kept, 42 is pruned.
+        store
+            .export(&[
+                &created_event(44),
+                &Event::ProcessInstanceCompleted { instance_key: 44 },
+            ])
+            .unwrap();
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+        assert!(store.process_instance(42).is_none());
+    }
+
+    /// #3707 review: a suspension projected after a sweep retirement is kept,
+    /// so the boot repair restores the row as Suspended (sweep -> suspend ->
+    /// boot repair), not Active.
+    #[test]
+    fn suspend_after_sweep_retirement_survives_boot_repair() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(43)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        store
+            .export(&[&Event::ProcessInstanceSuspended {
+                instance_key: 43,
+                at: 1_700_000_000_000,
+            }])
+            .unwrap();
+        // Still reads as the inferred terminal until restored.
+        assert_eq!(
+            store.process_instance(43).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.restore_live_completed(&[43]), 1);
+        let row = store.process_instance(43).unwrap();
+        assert_eq!(row.state, ProcessInstanceState::Suspended);
+        assert_eq!(row.suspended_date_ms, Some(1_700_000_000_000));
     }
 
     /// #3707 review: a still-running instance whose wait outlasts several
