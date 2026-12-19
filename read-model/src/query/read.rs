@@ -181,6 +181,7 @@ pub fn select_page<T>(
 /// shards were one table: the gateway's sharded read model runs the search on
 /// every shard (each bounded by the same page size) and merges here.
 pub fn merge_key_pages(
+    resource: &ResourceDecl,
     spec: &QuerySpec,
     pages: Vec<(Page<i64>, QueryStats)>,
 ) -> (Page<i64>, QueryStats) {
@@ -197,7 +198,14 @@ pub fn merge_key_pages(
         has_more |= page.has_more;
         rows.extend(page.rows);
     }
-    rows.sort_by(|a, b| row_order(spec, (&a.sort_value, a.key), (&b.sort_value, b.key)));
+    rows.sort_by(|a, b| {
+        row_order(
+            resource,
+            spec,
+            (&a.sort_value, a.key),
+            (&b.sort_value, b.key),
+        )
+    });
     // Replicated resources (definitions, resources) live on several shards:
     // one key is one row, so keep its first occurrence before paging.
     let mut seen = std::collections::HashSet::new();

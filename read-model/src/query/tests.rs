@@ -50,6 +50,23 @@ const FIELDS: &[FieldDecl] = &[
         ops: ALL,
         sortable: false,
     },
+    // The row key as an API field: engine keys order unsigned.
+    FieldDecl {
+        name: "keyf",
+        column: "key",
+        ty: ColumnType::Key,
+        ops: &[
+            Op::Eq,
+            Op::Neq,
+            Op::Gt,
+            Op::Gte,
+            Op::Lt,
+            Op::Lte,
+            Op::In,
+            Op::NotIn,
+        ],
+        sortable: true,
+    },
     // Same column, nothing pushed down: every predicate is residual.
     FieldDecl {
         name: "n_res",
@@ -75,7 +92,9 @@ const QT_N: IndexDecl = IndexDecl {
 };
 
 fn rows() -> Vec<Row> {
-    let names = ["a", "ab", "a*b", "a?c", "[x]", "B", "abc", "", "ä", "a\\b"];
+    let names = [
+        "a", "ab", "a*b", "a?c", "[x]", "B", "abc", "", "ä", "a\\b", "a\u{0}b",
+    ];
     let mut seed: u64 = 0x9E37_79B9_7F4A_7C15;
     let mut next = || {
         seed = seed.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
@@ -99,6 +118,7 @@ fn value_of(r: &Row, field: &str) -> Value {
     match field {
         "name" => Value::Text(r.name.clone()),
         "n" | "n_res" => Value::Int(r.n),
+        "keyf" => Value::Int(r.key),
         "tag" => r.tag.clone().map_or(Value::Null, Value::Text),
         other => panic!("unknown field {other}"),
     }
@@ -129,6 +149,7 @@ fn sample_values(field: &str) -> Vec<Vec<Value>> {
         "name" | "tag" => vec![
             vec![t("a")],
             vec![t("ab")],
+            vec![t("a?b")],
             vec![t("a*")],
             vec![t("a\\*b")],
             vec![t("?")],
@@ -164,11 +185,11 @@ fn check(store: &ReadStore, rows: &[Row], spec: &QuerySpec) {
                 rows,
                 |r| r.key,
                 |r| value_of(r, sort_field.as_deref().unwrap_or("n")),
-                |r| spec_matches(r, &spec.predicates, value_of),
+                |r| spec_matches(&QT, r, &spec.predicates, value_of),
                 |_: &Connection, k, preds| {
                     Ok(by_key
                         .get(&k)
-                        .is_some_and(|r| spec_matches(r, preds, value_of)))
+                        .is_some_and(|r| spec_matches(&QT, r, preds, value_of)))
                 },
             )
             .unwrap_or_else(|e| panic!("{spec:?}: {e}"));
@@ -437,9 +458,6 @@ fn compiled_keyset_sql_has_the_documented_shape() {
 
 #[test]
 fn like_translation_and_reference_agree_on_escapes() {
-    assert_eq!(like_to_glob("a*b?"), "a*b?");
-    assert_eq!(like_to_glob("a\\*b"), "a[*]b");
-    assert_eq!(like_to_glob("[x]"), "[[]x]");
     assert!(like_matches("a\\*b", "a*b"));
     assert!(!like_matches("a\\*b", "axb"));
     assert!(like_matches("a*", "a"));
@@ -498,7 +516,7 @@ fn merged_shard_pages_equal_the_single_store_page() {
                     .iter()
                     .map(|s| s.select_keys(&QT, &spec, opts, &mut { none }).unwrap())
                     .collect();
-                let (got, stats) = merge_key_pages(&spec, pages);
+                let (got, stats) = merge_key_pages(&QT, &spec, pages);
                 assert_eq!(got, want, "{spec:?}");
                 assert_eq!(stats.rows_returned, want.items.len() as u64);
                 if !want.has_more {
@@ -575,7 +593,7 @@ fn negative_predicates_exclude_absent_values() {
             vec![3]
         };
         assert_eq!(walk_keys(&store, &spec), want, "{p:?}");
-        assert!(!eval_predicate(&Value::Null, &p), "{p:?}");
+        assert!(!eval_predicate(ColumnType::Text, &Value::Null, &p), "{p:?}");
     }
 }
 
@@ -663,7 +681,82 @@ fn merged_shard_pages_deduplicate_replicated_rows() {
             .unwrap()
         })
         .collect();
-    let (got, _) = merge_key_pages(&spec, pages);
+    let (got, _) = merge_key_pages(&QT, &spec, pages);
     assert_eq!(got.items, vec![1, 2]);
     assert!(got.has_more);
+}
+
+/// SQLite `GLOB` stops at an embedded NUL, so `$like` is never pushed down:
+/// `a\0b` must not match `a`, and must match `a?b`.
+#[test]
+fn like_is_nul_safe() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = vec![row(1, "a\u{0}b", None), row(2, "a", None)];
+    setup(&store, &rows);
+    for (pat, want) in [("a", vec![2]), ("a?b", vec![1]), ("a*", vec![1, 2])] {
+        let spec = QuerySpec {
+            predicates: vec![Predicate::new(
+                "name",
+                Op::Like,
+                vec![Value::Text(pat.into())],
+            )],
+            limit: 1,
+            ..QuerySpec::default()
+        };
+        let reference: Vec<i64> = rows
+            .iter()
+            .filter(|r| like_matches(pat, &r.name))
+            .map(|r| r.key)
+            .collect();
+        assert_eq!(reference, want, "{pat}");
+        check(&store, &rows, &spec);
+        let q = compile(&QT, &spec, None, 2).unwrap();
+        assert_eq!(q.residual.len(), 1, "like must stay residual");
+    }
+}
+
+/// A key-typed field sorts and compares in unsigned order, like the implicit
+/// key sort: explicit sorts, cursors and range predicates alike.
+#[test]
+fn key_fields_sort_and_compare_unsigned() {
+    let high = ((1u64 << 63) | 42) as i64;
+    let store = ReadStore::open(None).unwrap();
+    let rows = vec![
+        row(high, "a", None),
+        row(1, "a", None),
+        row(-1, "a", None),
+        row(5, "a", None),
+    ];
+    setup(&store, &rows);
+    for descending in [false, true] {
+        let spec = QuerySpec {
+            sort: Some(Sort {
+                field: "keyf".into(),
+                descending,
+            }),
+            limit: 1,
+            ..QuerySpec::default()
+        };
+        let mut want = vec![1, 5, high, -1];
+        if descending {
+            want.reverse();
+        }
+        assert_eq!(walk_keys(&store, &spec), want, "{spec:?}");
+        check(&store, &rows, &spec);
+        for op in [Op::Gt, Op::Gte, Op::Lt, Op::Lte, Op::Eq, Op::Neq] {
+            for v in [1, 5, high, -1] {
+                let spec = QuerySpec {
+                    predicates: vec![Predicate::new("keyf", op, vec![Value::Int(v)])],
+                    ..spec.clone()
+                };
+                check(&store, &rows, &spec);
+            }
+        }
+    }
+    let gt = QuerySpec {
+        predicates: vec![Predicate::new("keyf", Op::Gt, vec![Value::Int(5)])],
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    assert_eq!(walk_keys(&store, &gt), vec![high, -1]);
 }

@@ -36,10 +36,12 @@ Each searchable resource is **declared**, not hand-coded (`read-model/src/query/
 One compiler (`query::compile`) turns a `QuerySpec` (a conjunction of `Predicate`s, a `Sort`, a
 cursor, a direction and a page size) into:
 
-- `WHERE` — `=`, `IS NOT`, `<`/`<=`/`>`/`>=`, `IN`, null-safe `NOT IN`, `GLOB` (Camunda `$like`
-  wildcards, case-sensitive like the in-memory matcher; `LIKE` is case-insensitive and is not used),
-  `IS NULL`/`IS NOT NULL`. Values are type-checked against the field; NULL is only expressible as
-  `IsNull`.
+- `WHERE` — `=`, `IS NOT`, `<`/`<=`/`>`/`>=`, `IN`, null-safe `NOT IN`, `IS NULL`/`IS NOT NULL`.
+  Values are type-checked against the field; NULL is only expressible as `IsNull`. Camunda `$like`
+  is never pushed down: SQLite `GLOB` stops at an embedded NUL and `LIKE` is case-insensitive, so
+  both disagree with the in-memory matcher; `$like` is always a residual predicate. Fields of type
+  `ColumnType::Key` (engine keys, `u64` stored as `i64`) compare and sort in unsigned order in SQL,
+  in cursors and in the in-memory order (`value_cmp`), like the implicit key tie-breaker.
 - `ORDER BY sort dir, key dir` — the key is always the tie-breaker.
 - keyset pagination — `(sort, key) > (?, ?) LIMIT n + 1` (`<` for descending, flipped and reversed
   for `searchBefore`), never `OFFSET`. The extra row answers "has more" without a `COUNT`.

@@ -1299,7 +1299,9 @@ impl ReadModel {
         for shard in &self.shards {
             pages.push(shard.select_keys(resource, spec, opts, residual)?);
         }
-        Ok(nanobpmn_read_model::query::merge_key_pages(spec, pages))
+        Ok(nanobpmn_read_model::query::merge_key_pages(
+            resource, spec, pages,
+        ))
     }
 
     // --- counts: sum across shards ---
