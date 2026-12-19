@@ -2662,6 +2662,11 @@ pub struct ServerImpl {
     promotion_adoption_pending: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
     /// Monotonic source of adoption generations for `promotion_adoption_pending`.
     promotion_adoption_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The highest promotion epoch at which THIS node formed a fresh Raft log
+    /// for each partition (#3479 review). A fresh log restarts terms and
+    /// indices, so it must never reuse an epoch an earlier fresh log already
+    /// carried: see [`self_promotion_epoch`].
+    promotion_formed_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
     /// Opt-in (`NANOBPMN_RECLAIM_HANDOFF=1`): on rejoin, reclaim a statically-owned
     /// partition led by a reachable failover incumbent by REQUESTING an openraft
     /// leadership hand-off (the incumbent adds us as a learner, catches us up, then
@@ -3498,6 +3503,9 @@ impl ServerImpl {
                 std::collections::HashMap::new(),
             )),
             promotion_adoption_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            promotion_formed_epoch: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
                 .ok()
                 .as_deref()
@@ -12660,6 +12668,53 @@ impl ServerImpl {
         if pending.get(&p).is_some_and(|g| *g == observed) {
             pending.remove(&p);
         }
+    }
+
+    /// Re-validates and reserves a self-promotion of `p` claimed at `claimed`
+    /// (#3479 review), atomically under the `promotion_epoch` lock: `None`
+    /// when a peer's promotion now holds the register, else the epoch the
+    /// fresh log carries (recorded as the register and as formed).
+    fn reserve_self_promotion_epoch(&self, p: u64, claimed: u64, me: u64) -> Option<u64> {
+        let mut map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let register = map.get(&p).copied().unwrap_or((0, crate::fence::NO_LEADER));
+        let mut formed = self
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch = self_promotion_epoch(register, claimed, me, formed.get(&p).copied())?;
+        map.insert(p, (epoch, me));
+        formed.insert(p, epoch);
+        Some(epoch)
+    }
+
+    /// Registers a self-promoted group for `p` (#3479 review) only if the
+    /// register still names this node at `epoch`, checked atomically with
+    /// the install under the `promotion_epoch` lock. The group then IS the
+    /// partition's lineage, so any older adoption mark is cleared (an
+    /// adoption after the reservation would have replaced the register).
+    fn install_promoted_raft_group(
+        &self,
+        p: u64,
+        part: Arc<crate::raft::RaftPartition>,
+        epoch: u64,
+        me: u64,
+    ) -> bool {
+        let map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.get(&p).copied() != Some((epoch, me)) {
+            return false;
+        }
+        self.raft.insert(part);
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+        true
     }
 
     /// The adoption generation pending for `p` (0 when none). Read it AFTER
@@ -28127,11 +28182,21 @@ impl ServerImpl {
         // then the new core is built and registered — never two live cores for one
         // partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
-        let adoption_token = self.promotion_adoption_token(p);
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
+        // #3479 review: re-validate the claim now that the rebuild lock is
+        // held. A peer promotion adopted while this one queued supersedes it
+        // (abort), and a fresh log never reuses an epoch an earlier fresh log
+        // of ours carried (the epoch is bumped past it).
+        let Some(epoch) = self.reserve_self_promotion_epoch(p, epoch, me) else {
+            tracing::warn!(
+                "leader-durable: promote partition {p} (epoch {epoch}) aborted: a peer's \
+                 promotion superseded it before the rebuild started"
+            );
+            return;
+        };
 
         // Tear down the stale group (a learner of the dead leader) before
         // replacing it, so its openraft task and sockets are released. This also
@@ -28181,7 +28246,14 @@ impl ServerImpl {
             tracing::error!("leader-durable: promote partition {p} failed to initialize: {e}");
             return;
         }
-        self.install_raft_group(p, part.clone(), adoption_token);
+        if !self.install_promoted_raft_group(p, part.clone(), epoch, me) {
+            tracing::warn!(
+                "leader-durable: promote partition {p} (epoch {epoch}) aborted: a peer's \
+                 promotion superseded it during the rebuild"
+            );
+            part.raft.shutdown().await.ok();
+            return;
+        }
         metrics::record_promote(p);
         // Block until this fresh single-voter group has actually elected itself
         // (its `current_leader` metric reads `me`) before returning. A sole voter
@@ -39424,6 +39496,38 @@ pub(crate) struct ReadLineage {
 /// generation) and leaves any pending adoption marked.
 fn recovery_install_adoption_token(rebuilt_fresh: bool, observed: u64) -> u64 {
     if rebuilt_fresh { observed } else { 0 }
+}
+
+/// Pure decision (#3479 review): the epoch a self-promotion of a partition
+/// may form its fresh log at, given the promotion register `(epoch, leader)`
+/// read under its lock, the `claimed` epoch, this node `me`, and the highest
+/// epoch this node already formed a fresh log at (`formed`). `None` when a
+/// peer's promotion holds the register and beats the claim (the promotion was
+/// superseded while it queued). A fresh log restarts terms and indices, so it
+/// never reuses a formed epoch: it moves strictly past it (`None` on the
+/// unreachable u64 exhaustion, failing closed).
+fn self_promotion_epoch(
+    register: (u64, u64),
+    claimed: u64,
+    me: u64,
+    formed: Option<u64>,
+) -> Option<u64> {
+    let (cur_epoch, cur_leader) = register;
+    let base = if cur_leader == me {
+        if cur_epoch > claimed {
+            cur_epoch
+        } else {
+            claimed
+        }
+    } else if crate::fence::wins(cur_epoch, cur_leader, claimed, me) {
+        claimed
+    } else {
+        return None;
+    };
+    match formed {
+        Some(f) if f >= base => f.checked_add(1),
+        _ => Some(base),
+    }
 }
 
 fn follower_fence_lineage_holds(
