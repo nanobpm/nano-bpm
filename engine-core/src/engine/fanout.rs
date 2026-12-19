@@ -688,6 +688,9 @@ impl Engine {
                         // partially torn-down scope meanwhile. Recorded
                         // before the called instances' cancels start, so
                         // its containers' TERMINATING precede theirs.
+                        // Its records share this chunk's byte budget with
+                        // the registrations below (#3589).
+                        let scope_from = log.len();
                         if let Some(scope) = scope {
                             if !roots.is_empty()
                                 || !self.chunkable_scope_members(scope.0, &scope.2).is_empty()
@@ -700,10 +703,13 @@ impl Engine {
                                 );
                             }
                         }
+                        let spent = pending.spent.saturating_add(journal_bytes(
+                            log.get(scope_from..).unwrap_or_default(),
+                        ));
                         self.start_call_teardown_continuations(
                             log,
                             &roots,
-                            pending.spent,
+                            spent,
                             pending.delivered,
                         );
                     }
