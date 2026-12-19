@@ -6885,8 +6885,20 @@ impl Engine {
             } => (*instance_key, None, Some(*body_key), None),
             // A cross-instance `CompleteCallActivity` targets the still-live
             // parent, and its handler already tolerates a vanished call-activity
-            // token — only the instance-terminal check applies.
-            Step::CompleteCallActivity { instance_key, .. } => (*instance_key, None, None, None),
+            // token — only the instance-terminal check applies, plus the
+            // deferral freeze (#3464): a child finishing while its call
+            // activity sits in a deferred boundary's scope must not record the
+            // completion or propagate child variables into the frozen subtree.
+            Step::CompleteCallActivity {
+                instance_key,
+                element_instance_key,
+                ..
+            } => {
+                if self.in_deferred_boundary_scope(*instance_key, *element_instance_key) {
+                    return true;
+                }
+                (*instance_key, None, None, None)
+            }
             // Task-keyed: resolve the owning instance through the user task, and
             // reject the step unless the task is still `Created`. `UserTaskCanceled`
             // deliberately *retains* the record (state → `Canceled`, `pending`
