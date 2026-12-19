@@ -3031,6 +3031,15 @@ impl ServerImpl {
                  (stranded creates whose terminal event was never projected)"
             );
         }
+        // #3707: heal rows an earlier sweep retired as `Completed` while the
+        // engine still ran them (including pre-upgrade ones with no marker).
+        let restored = store.restore_live_completed(&live_keys);
+        if restored > 0 {
+            tracing::info!(
+                restored,
+                "read-model reconcile: restored engine-live instances wrongly retired as Completed"
+            );
+        }
         let inflight_seed = store.active_instance_count();
         let inflight = Arc::new(AtomicUsize::new(inflight_seed));
         // Request-processing concurrency starts at zero: nothing is mid-apply at

@@ -1396,6 +1396,23 @@ impl ReadModel {
             .sum()
     }
 
+    /// #3707 boot repair: routes each engine-live key to its owning shard and
+    /// restores a `Completed` row the orphan sweep retired while the instance
+    /// was still running. See [`ReadStore::restore_live_completed`].
+    pub fn restore_live_completed(&self, live: &std::collections::BTreeSet<Key>) -> usize {
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); self.shards.len()];
+        for &k in live {
+            if let Some(&i) = self.slot_by_partition.get(&partition_of(k)) {
+                per_shard[i].push(k);
+            }
+        }
+        self.shards
+            .iter()
+            .zip(per_shard.iter())
+            .map(|(s, keys)| s.restore_live_completed(keys))
+            .sum()
+    }
+
     /// Every shard's `Active` row keys, grouped by owning shard — the retire
     /// candidates for [`Self::reconcile_orphaned_active`]; capture BEFORE the
     /// live set (#3106).
@@ -1814,6 +1831,35 @@ mod tests {
         assert_eq!(candidates.len(), 3);
         let live = std::collections::BTreeSet::from([11]);
         assert_eq!(model.reconcile_orphaned_active(&candidates, &live), 2);
+        assert_eq!(model.active_instance_count(), 1);
+    }
+
+    #[test]
+    fn restore_live_completed_routes_live_keys_to_owning_shards() {
+        let created = |k: u64| Event::ProcessInstanceCreated {
+            instance_key: k,
+            process_id: "p".into(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let (s0, s1) = (shard(), shard());
+        s0.export(&[&created(10)]).unwrap();
+        s1.export(&[&created(20)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, s0), (1, s1)]);
+        let candidates = model.active_instance_candidates();
+        // A sweep with an empty live set retires both.
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(model.reconcile_orphaned_active(&candidates, &none), 2);
+        assert_eq!(model.active_instance_count(), 0);
+        // The engine still holds 10: only it is restored.
+        let live = std::collections::BTreeSet::from([10]);
+        assert_eq!(model.restore_live_completed(&live), 1);
         assert_eq!(model.active_instance_count(), 1);
     }
 

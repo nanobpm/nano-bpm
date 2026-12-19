@@ -7380,6 +7380,45 @@ impl ReadStore {
         reconciled
     }
 
+    /// #3707 upgrade repair: restores every `Completed` row whose key the
+    /// engine still holds live (`live` = hot ∪ cold keys, authoritative at
+    /// boot) back to `Active`. The engine evicts an instance the instant it
+    /// reaches a terminal state, so a live key's `Completed` row can only be
+    /// one the orphan sweep retired while it was still running, including
+    /// rows retired before `sweep_retired` existed (the additive migration
+    /// leaves those at 0). Historical completions are never touched: they
+    /// are absent from `live`. Returns the number of rows restored.
+    pub fn restore_live_completed(&self, live: &[Key]) -> usize {
+        if live.is_empty() {
+            return 0;
+        }
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = match conn.transaction() {
+            Ok(t) => t,
+            Err(_) => return 0,
+        };
+        let active = instance_state_code(ProcessInstanceState::Active);
+        let completed = instance_state_code(ProcessInstanceState::Completed);
+        let mut restored = 0usize;
+        for k in live {
+            if let Ok(1) = tx.cexecute(
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0 \
+                 WHERE key = ?1 AND state = ?3",
+                params![*k as i64, active, completed],
+            ) {
+                restored += 1;
+            }
+        }
+        if tx.commit().is_err() {
+            return 0;
+        }
+        if restored > 0 {
+            self.count_active_on(&conn);
+        }
+        restored
+    }
+
     /// One page of process instances, newest first (`key DESC` — keys are
     /// monotonic), skipping `offset` rows and returning at most `limit`. Rides
     /// the integer PRIMARY KEY index, so it is `O(offset + limit)` in SQLite —
@@ -10488,8 +10527,13 @@ fn reconcile_retained_instances(
     let completed_job = job_state_code(JobState::Completed);
     for inst in state.instances.values() {
         let code = instance_state_code(inst.state);
+        // #3707 review: the adopted state is authoritative, so it also clears
+        // the sweep's retirement marker, even when the state already matches.
+        // Otherwise a swept row the snapshot confirms completed stays
+        // restorable, and replaying an old activation would reopen it.
         tx.cexecute(
-            "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state != ?2",
+            "UPDATE process_instances SET state = ?2, sweep_retired = 0 \
+             WHERE key = ?1 AND (state != ?2 OR sweep_retired != 0)",
             params![inst.key as i64, code],
         )?;
         // A terminal instance carries its end instant; a running one none.
@@ -21289,6 +21333,114 @@ mod definition_xml_tests {
             Some(ProcessInstanceState::Completed)
         );
         assert_eq!(store.active_instance_count(), 0);
+    }
+
+    /// #3707 review: an adopted snapshot that confirms a swept instance
+    /// completed is authoritative. It clears the retirement marker, so a
+    /// replayed old activation (whose element row is absent) never reopens it.
+    #[test]
+    fn snapshot_confirming_completion_clears_the_sweep_marker() {
+        use nanobpmn_engine_core::{Command, Engine, Event, ProcessInstanceState};
+
+        let mut engine = Engine::new();
+        let def: ProcessDefinition = ProcessBuilder::new("p")
+            .start_event("s")
+            .service_task("t", "w")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let mut events: Vec<Event> = Vec::new();
+        events.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        events.extend(engine.apply_command(Command::create_instance("p")).unwrap());
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let job = *engine.state().jobs.keys().next().unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        // The sweep misses the instance and retires it.
+        let live = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            1
+        );
+
+        // The leader completes it; the follower sees that only in a snapshot.
+        engine
+            .apply_command(Command::activate_jobs("w", "worker", 1, 60_000, 1))
+            .unwrap();
+        engine.apply_command(Command::complete_job(job)).unwrap();
+        assert_eq!(
+            engine.state().instances.get(&inst).map(|i| i.state),
+            Some(ProcessInstanceState::Completed),
+            "precondition: the snapshot retains the completed instance"
+        );
+        store.reconcile_from_engine_state(engine.state()).unwrap();
+
+        // A replayed old activation, element row absent, must not reopen it.
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: inst,
+                element_instance_key: 9_999_999,
+                element_id: "t".to_string(),
+                scope: inst,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(inst).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 0);
+    }
+
+    /// #3707 review: a running instance retired as `Completed` before the
+    /// `sweep_retired` marker existed (the migration leaves it at 0) is healed
+    /// at boot from the engine's authoritative live set; a historical
+    /// completion absent from the live set is never reopened.
+    #[test]
+    fn boot_repair_restores_pre_upgrade_swept_running_instances() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &created_event(11),
+                &Event::ProcessInstanceCompleted { instance_key: 11 },
+            ])
+            .unwrap();
+        // The pre-upgrade sweep's footprint: Completed, marker unset.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0 WHERE key = ?1",
+                rusqlite::params![
+                    10i64,
+                    super::instance_state_code(ProcessInstanceState::Completed)
+                ],
+            )
+            .unwrap();
+        store.count_active_on(&store.conn.lock().unwrap());
+        assert_eq!(store.active_instance_count(), 0);
+
+        // The engine still holds 10 live; 11 is a genuine completion.
+        assert_eq!(store.restore_live_completed(&[10, 99]), 1);
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+        assert_eq!(
+            store.process_instance(11).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 1);
+        // Idempotent.
+        assert_eq!(store.restore_live_completed(&[10]), 0);
+        assert_eq!(store.active_instance_count(), 1);
     }
 
     #[test]
