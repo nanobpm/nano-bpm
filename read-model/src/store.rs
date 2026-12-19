@@ -10341,13 +10341,13 @@ fn instance_version(tx: &rusqlite::Transaction, instance_key: Key) -> i32 {
 /// tasks / message subscriptions.
 /// Buffers a marker-published staged batch's records (#2423) until their
 /// unit's [`Event::DeploymentInstallCommitted`]. Idempotent on replay.
-fn stage_install_records(
+fn stage_install_records<'a>(
     tx: &rusqlite::Transaction,
     unit: u64,
     seq: u64,
-    records: &[Event],
+    records: impl IntoIterator<Item = &'a Event>,
 ) -> rusqlite::Result<()> {
-    for (idx, record) in records.iter().enumerate() {
+    for (idx, record) in records.into_iter().enumerate() {
         // Identity state has no read-model projection, and its records carry
         // password hashes: never write them to SQLite, not even transiently.
         if matches!(record, Event::IdentityChanged { .. }) {

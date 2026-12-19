@@ -2386,6 +2386,8 @@ async fn handle_client_frame_body(
             corr,
             command,
             max_reply_bytes,
+            forward_id,
+            recover_only,
         } => {
             // A gateway leading no partition (#3680) forwards a decision or
             // conditional evaluation here; apply it on a partition this node
@@ -2400,10 +2402,23 @@ async fn handle_client_frame_body(
             // The reply is a committed result: delivered through a slot
             // reserved before the apply and sliced to the peer's message cap
             // (#3690), against the smaller of both ends' receive limits.
+            //
+            // The forward id is claimed HERE, before the spawn (#3692), so a
+            // gateway's recovery frame that races this one on a new
+            // connection waits for it instead of reporting an unknown outcome.
+            // A recovery without an id is never applied (#3692 review).
+            let claim = server.forwarded_evaluations.claim_frame(
+                forward_id.as_deref(),
+                recover_only,
+                std::time::Instant::now(),
+            );
             let cap = reply_slice_cap(server.cluster_ws_cap(), max_reply_bytes);
             let server = server.clone();
             spawn_committed_reply(conn, corr, Some(cap), async move {
-                match server.apply_forwarded_instance_less_create(command).await {
+                match server
+                    .apply_forwarded_instance_less_create_deduped(command, claim)
+                    .await
+                {
                     Ok(reply) => match serde_json::to_value(&reply) {
                         Ok(body) => (200, Some(body)),
                         Err(e) => (
@@ -7063,7 +7078,8 @@ mod asyncapi_spec_guard {
             }),
             "forwardInstanceLessCreate" => json!({
                 "type": tag, "corr": 1,
-                "command": {"EvaluateConditionalStartEvents": {"variables": {}}}
+                "command": {"EvaluateConditionalStartEvents": {"variables": {}}},
+                "forwardId": "f", "recoverOnly": true
             }),
             "installDeployment" => json!({"type": tag, "corr": 1, "events": []}),
             "installDeploymentIntoPartition" => json!({

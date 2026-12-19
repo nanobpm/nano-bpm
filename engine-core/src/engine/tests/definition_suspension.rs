@@ -528,7 +528,12 @@ fn seed(engine: &Engine) -> Vec<Event> {
 }
 
 /// Projects a replica's suspension state for comparison.
-fn suspension_state(engine: &Engine) -> (std::collections::BTreeSet<Key>, BTreeMap<Key, u64>) {
+fn suspension_state(
+    engine: &Engine,
+) -> (
+    crate::shared_map::SharedSet<Key>,
+    crate::shared_map::SharedMap<Key, u64>,
+) {
     (
         engine.state().suspended_process_definitions.clone(),
         engine

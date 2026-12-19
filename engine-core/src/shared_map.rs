@@ -1284,6 +1284,13 @@ impl<K: Clone, V: Clone> DoubleEndedIterator for IntoIter<K, V> {
 
 impl<K: Clone, V: Clone> ExactSizeIterator for IntoIter<K, V> {}
 
+impl<K: Clone, V: Clone> SharedMap<K, V> {
+    /// Consumes the map, yielding its values in key order (`BTreeMap::into_values`).
+    pub fn into_values(self) -> impl Iterator<Item = V> {
+        self.into_iter().map(|(_, v)| v)
+    }
+}
+
 impl<K: Clone, V: Clone> IntoIterator for SharedMap<K, V> {
     type Item = (K, V);
     type IntoIter = IntoIter<K, V>;
@@ -1823,6 +1830,141 @@ where
     }
 }
 
+/// A FIFO queue (a `VecDeque` stand-in) backed by a [`SharedMap`] keyed by a
+/// monotonic sequence number, so cloning it is O(1) and a push/pop after a
+/// snapshot copies only one root-to-leaf path. Serializes, compares and
+/// debug-prints exactly as the `VecDeque` of its elements, oldest first.
+pub struct SharedQueue<T> {
+    items: SharedMap<u64, T>,
+    next: u64,
+}
+
+impl<T> Clone for SharedQueue<T> {
+    fn clone(&self) -> Self {
+        Self {
+            items: self.items.clone(),
+            next: self.next,
+        }
+    }
+}
+
+impl<T> Default for SharedQueue<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> SharedQueue<T> {
+    /// An empty queue.
+    pub const fn new() -> Self {
+        Self {
+            items: SharedMap::new(),
+            next: 0,
+        }
+    }
+
+    /// Number of queued elements.
+    pub fn len(&self) -> usize {
+        self.items.len()
+    }
+
+    /// Whether the queue is empty.
+    pub fn is_empty(&self) -> bool {
+        self.items.is_empty()
+    }
+
+    /// Removes every element.
+    pub fn clear(&mut self) {
+        self.items.clear();
+        self.next = 0;
+    }
+
+    /// The elements, oldest first.
+    pub fn iter(&self) -> Values<'_, u64, T> {
+        self.items.values()
+    }
+}
+
+impl<T: Clone> SharedQueue<T> {
+    /// Appends `value` at the back.
+    pub fn push_back(&mut self, value: T) {
+        self.items.insert(self.next, value);
+        self.next = self.next.wrapping_add(1);
+    }
+
+    /// Removes and returns the front (oldest) element.
+    pub fn pop_front(&mut self) -> Option<T> {
+        self.items.pop_first().map(|(_, v)| v)
+    }
+}
+
+impl<'a, T> IntoIterator for &'a SharedQueue<T> {
+    type Item = &'a T;
+    type IntoIter = Values<'a, u64, T>;
+    fn into_iter(self) -> Values<'a, u64, T> {
+        self.iter()
+    }
+}
+
+impl<T: Clone> IntoIterator for SharedQueue<T> {
+    type Item = T;
+    type IntoIter = std::iter::Map<IntoIter<u64, T>, fn((u64, T)) -> T>;
+    /// Oldest first; lazy like [`SharedMap`]'s owning iterator.
+    fn into_iter(self) -> Self::IntoIter {
+        let value: fn((u64, T)) -> T = |(_, v)| v;
+        self.items.into_iter().map(value)
+    }
+}
+
+impl<T: PartialEq> SharedQueue<T> {
+    /// Whether `value` is queued (linear scan, like `VecDeque::contains`).
+    pub fn contains(&self, value: &T) -> bool {
+        self.iter().any(|v| v == value)
+    }
+}
+
+impl<T: Clone> FromIterator<T> for SharedQueue<T> {
+    fn from_iter<I: IntoIterator<Item = T>>(iter: I) -> Self {
+        let mut q = Self::new();
+        for v in iter {
+            q.push_back(v);
+        }
+        q
+    }
+}
+
+impl<T: PartialEq> PartialEq for SharedQueue<T> {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().eq(other.iter())
+    }
+}
+
+impl<T: Eq> Eq for SharedQueue<T> {}
+
+impl<T: fmt::Debug> fmt::Debug for SharedQueue<T> {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_list().entries(self.iter()).finish()
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<T: serde::Serialize> serde::Serialize for SharedQueue<T> {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.collect_seq(self.iter())
+    }
+}
+
+#[cfg(feature = "serde")]
+impl<'de, T> serde::Deserialize<'de> for SharedQueue<T>
+where
+    T: serde::Deserialize<'de> + Clone,
+{
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        let v: Vec<T> = serde::Deserialize::deserialize(d)?;
+        Ok(v.into_iter().collect())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::collections::BTreeMap;
@@ -1964,5 +2106,52 @@ mod tests {
         assert_eq!(s.len(), b.len());
         assert_eq!(snap.len(), 5000);
         assert!(snap.iter().copied().eq(0..5000));
+    }
+
+    #[test]
+    fn queue_matches_vecdeque_and_preserves_clone() {
+        use std::collections::VecDeque;
+        let mut q: SharedQueue<u64> = SharedQueue::new();
+        let mut v: VecDeque<u64> = VecDeque::new();
+        let mut snap = q.clone();
+        for i in 0..10_000u64 {
+            if v.len() >= 64 {
+                assert_eq!(q.pop_front(), v.pop_front());
+            }
+            q.push_back(i);
+            v.push_back(i);
+            if i == 5_000 {
+                snap = q.clone();
+            }
+            assert_eq!(q.len(), v.len());
+        }
+        assert!(q.iter().eq(v.iter()));
+        assert!(q.contains(&9_999) && !q.contains(&0));
+        assert!(snap.contains(&5_000) && !snap.contains(&5_001));
+        assert_eq!(snap.len(), 64);
+        let rebuilt: SharedQueue<u64> = v.iter().copied().collect();
+        assert_eq!(rebuilt, q);
+        q.clear();
+        assert!(q.is_empty());
+    }
+
+    #[cfg(feature = "serde")]
+    #[test]
+    fn queue_serde_is_byte_identical_to_vecdeque() {
+        use std::collections::VecDeque;
+        let mut q: SharedQueue<u64> = SharedQueue::new();
+        let mut v: VecDeque<u64> = VecDeque::new();
+        for i in 0..300u64 {
+            if i % 3 == 0 {
+                q.pop_front();
+                v.pop_front();
+            }
+            q.push_back(i * 7);
+            v.push_back(i * 7);
+        }
+        let a = serde_json::to_string(&q).unwrap();
+        assert_eq!(a, serde_json::to_string(&v).unwrap());
+        let back: SharedQueue<u64> = serde_json::from_str(&a).unwrap();
+        assert_eq!(back, q);
     }
 }

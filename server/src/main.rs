@@ -28,6 +28,7 @@ macro_rules! page_or_400 {
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
+mod forwarded_evaluation_dedupe;
 mod identity_api;
 mod identity_forward;
 mod identity_init;
@@ -2162,6 +2163,12 @@ type BroadcastRoutingGate = Arc<
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
+    /// Leader-side outcomes of forwarded evaluations by forward id (#3692).
+    pub(crate) forwarded_evaluations: Arc<
+        forwarded_evaluation_dedupe::ForwardedEvaluationDedupe<
+            Result<ForwardedEvaluationReply, (u16, String)>,
+        >,
+    >,
     /// The read model — a per-partition sharded aggregate. All `search*`/`get*`
     /// queries are answered from here (eventually consistent), never from hot
     /// engine state.
@@ -3342,6 +3349,7 @@ impl ServerImpl {
         );
         let server = Self {
             engine,
+            forwarded_evaluations: Arc::default(),
             store,
             jobs_available: Arc::new(tokio::sync::Notify::new()),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
@@ -3634,8 +3642,8 @@ fn pending_subscription_opens_from_journals(
 /// definitions through the index fallback, so the seed must include them too
 /// (otherwise a freshly-seeded peer cannot resolve what the owner can).
 fn seed_versions<'a, T>(
-    versions: &'a std::collections::BTreeMap<Key, T>,
-    latest: &'a std::collections::BTreeMap<String, T>,
+    versions: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
+    latest: &'a nanobpmn_engine_core::shared_map::SharedMap<String, T>,
     key: impl Fn(&T) -> Key,
 ) -> std::collections::BTreeMap<Key, &'a T> {
     let mut all: std::collections::BTreeMap<Key, &'a T> =
@@ -3656,9 +3664,9 @@ fn seed_versions<'a, T>(
 /// deletion copy removes it afterwards, and a replica already holding the
 /// tombstone ignores it. Seed-only: live resolution never sees the archive.
 fn seed_versions_with_archived<'a, T>(
-    versions: &'a std::collections::BTreeMap<Key, T>,
-    latest: &'a std::collections::BTreeMap<String, T>,
-    archived: &'a std::collections::BTreeMap<Key, T>,
+    versions: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
+    latest: &'a nanobpmn_engine_core::shared_map::SharedMap<String, T>,
+    archived: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
     key: impl Fn(&T) -> Key,
 ) -> std::collections::BTreeMap<Key, &'a T> {
     let mut all = seed_versions(versions, latest, key);
@@ -19320,6 +19328,44 @@ impl ServerImpl {
         })
     }
 
+    /// [`apply_forwarded_instance_less_create`] under the forward id's dedupe
+    /// claim (#3692): the first frame for an id applies the command and
+    /// records the outcome; a duplicate or a recovery answers that outcome
+    /// and never applies; a recovery for an unknown id is a 500 unknown
+    /// outcome. No claim (an older gateway): apply, as before.
+    ///
+    /// [`apply_forwarded_instance_less_create`]: Self::apply_forwarded_instance_less_create
+    pub(crate) async fn apply_forwarded_instance_less_create_deduped(
+        &self,
+        command: Command,
+        claim: Option<
+            forwarded_evaluation_dedupe::Claim<Result<ForwardedEvaluationReply, (u16, String)>>,
+        >,
+    ) -> Result<ForwardedEvaluationReply, (u16, String)> {
+        use forwarded_evaluation_dedupe::{Claim, await_outcome};
+        match claim {
+            None => self.apply_forwarded_instance_less_create(command).await,
+            Some(Claim::Run(run)) => {
+                let outcome = self.apply_forwarded_instance_less_create(command).await;
+                self.forwarded_evaluations.publish(
+                    run,
+                    outcome.clone(),
+                    forwarded_evaluation_outcome_bytes(&outcome),
+                );
+                outcome
+            }
+            Some(Claim::Wait(rx)) => await_outcome(rx)
+                .await
+                .unwrap_or_else(|| Err(forwarded_evaluation_unknown_on_leader())),
+            Some(Claim::Unknown) => Err(forwarded_evaluation_unknown_on_leader()),
+            Some(Claim::Busy) => Err((
+                503,
+                "too many forwarded evaluations in flight on the partition leader; retry"
+                    .to_string(),
+            )),
+        }
+    }
+
     /// Forwards an instance-less create to a peer partition leader (#3680).
     /// Sheds a retryable 503 when no partition has a reachable leader, or the
     /// leader does not advertise `FEATURE_INSTANCE_LESS_CREATE_FORWARD`
@@ -19348,19 +19394,42 @@ impl ServerImpl {
             ));
         }
         let deadline = forwarded_evaluation_deadline(&command);
-        match link.forward_instance_less_create(command, deadline).await {
-            Ok(r) if r.status == 200 => {
-                let body = r.body.unwrap_or(serde_json::Value::Null);
-                serde_json::from_value::<ForwardedEvaluationReply>(body)
-                    .map(|reply| InstanceLessOutcome {
-                        events: Arc::new(reply.events),
-                        decision_meta: reply.decision,
-                    })
-                    .map_err(|e| (500, format!("peer answered undecodable events: {e}")))
+        // #3692: tag the evaluation so a post-send transport failure can
+        // recover the committed outcome from a leader that dedupes.
+        let dedupe =
+            link.supports(nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_DEDUPE);
+        let forward_id = dedupe.then(|| uuid::Uuid::new_v4().to_string());
+        let used = link.clone();
+        let first =
+            link.forward_instance_less_create(command.clone(), forward_id.clone(), false, deadline);
+        let result = forward_evaluation_with_recovery(first, forward_id, |id, e| async move {
+            tracing::warn!(
+                node,
+                error = %e,
+                "forwarded evaluation outcome unknown; recovering it from the leader"
+            );
+            // A timed-out link stays cached as connected: retire exactly it
+            // so the recovery redials instead of reusing the stalled socket.
+            self.peers.drop_link_if_same(node, &used).await;
+            // Only a link that (still) advertises dedupe may carry the
+            // recovery: a node restarted on an older binary would ignore
+            // `recoverOnly` and apply the evaluation again.
+            match self.peer_link(node).await {
+                Ok(link)
+                    if link.supports(
+                        nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
+                    ) =>
+                {
+                    Some(
+                        link.forward_instance_less_create(command, Some(id), true, deadline)
+                            .await,
+                    )
+                }
+                _ => None,
             }
-            Ok(r) => Err(forwarded_evaluation_rejection(r.status, peer_detail(&r))),
-            Err(e) => Err(forwarded_evaluation_transport_error(&e)),
-        }
+        })
+        .await;
+        forwarded_evaluation_result(result)
     }
 
     /// Applies `command` on the partition owning `key` and returns its events +
@@ -35999,7 +36068,7 @@ struct InstanceLessOutcome {
 }
 
 /// The body of a `ForwardInstanceLessCreate` reply (#3680).
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ForwardedEvaluationReply {
     events: Vec<Event>,
     #[serde(default)]
@@ -36071,6 +36140,95 @@ fn forwarded_evaluation_rejection(status: u16, detail: String) -> (u16, String) 
         400 | 403 | 404 | 503 => (status, detail),
         _ => (500, detail),
     }
+}
+
+/// The gateway's outcome of a forwarded evaluation's (possibly recovered)
+/// peer exchange (#3680, #3692).
+fn forwarded_evaluation_result(
+    result: Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+) -> Result<InstanceLessOutcome, (u16, String)> {
+    match result {
+        Ok(r) if r.status == 200 => {
+            let body = r.body.unwrap_or(serde_json::Value::Null);
+            serde_json::from_value::<ForwardedEvaluationReply>(body)
+                .map(|reply| InstanceLessOutcome {
+                    events: Arc::new(reply.events),
+                    decision_meta: reply.decision,
+                })
+                .map_err(|e| (500, format!("peer answered undecodable events: {e}")))
+        }
+        Ok(r) => Err(forwarded_evaluation_rejection(r.status, peer_detail(&r))),
+        Err(e) => Err(forwarded_evaluation_transport_error(&e)),
+    }
+}
+
+/// Combines an unknown-outcome forward failure with its recovery attempt
+/// (#3692). Only a leader's answer replaces the original error: a skipped
+/// recovery (`None`: no link, or the link lacks dedupe) or ANY recovery
+/// transport failure — even a pre-send `NotSent` — keeps the original
+/// unknown-outcome error, since the first attempt may have committed and a
+/// retryable 503 would invite a duplicate evaluation.
+/// Sends a forwarded evaluation and, when its outcome is unknown after the
+/// send and it carries a forward id, recovers that outcome under the SAME id
+/// (#3692). `recover` gets the id and the first error's text and returns the
+/// recovery reply, or `None` when it could not send one.
+async fn forward_evaluation_with_recovery<F, R, RF>(
+    first: F,
+    forward_id: Option<String>,
+    recover: R,
+) -> Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>
+where
+    F: std::future::Future<
+            Output = Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+        >,
+    R: FnOnce(String, String) -> RF,
+    RF: std::future::Future<
+            Output = Option<
+                Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+            >,
+        >,
+{
+    match (first.await, forward_id) {
+        (Err(e), Some(id)) if e.outcome_unknown() => {
+            let recovery = recover(id, e.to_string()).await;
+            recovered_evaluation_result(e, recovery)
+        }
+        (first, _) => first,
+    }
+}
+
+/// The retained size of a leader-side forwarded evaluation outcome (#3692
+/// review): its encoded reply, or its error message.
+fn forwarded_evaluation_outcome_bytes(
+    outcome: &Result<ForwardedEvaluationReply, (u16, String)>,
+) -> usize {
+    match outcome {
+        Ok(reply) => serde_json::to_vec(reply).map_or(usize::MAX, |v| v.len()),
+        Err((_, message)) => message.len(),
+    }
+}
+
+fn recovered_evaluation_result(
+    first: nano_server_raft::peer::PeerError,
+    recovery: Option<Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>>,
+) -> Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError> {
+    match recovery {
+        Some(Ok(reply)) => Ok(reply),
+        Some(Err(_)) | None => Err(first),
+    }
+}
+
+/// A leader's answer to a recovery it cannot serve (#3692): it has no
+/// record of the forward id (never arrived, expired, or the leader
+/// restarted), or the apply vanished. Never a retryable 503: the evaluation
+/// may have been applied.
+fn forwarded_evaluation_unknown_on_leader() -> (u16, String) {
+    (
+        500,
+        "the partition leader has no record of this forwarded evaluation; the evaluation \
+         outcome is unknown (it may have been applied)"
+            .to_string(),
+    )
 }
 
 /// Maps a transport failure of a forwarded evaluation (#3680 review). An
