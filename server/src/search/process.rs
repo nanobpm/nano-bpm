@@ -1,4 +1,4 @@
-//! `process` search family handlers (ADR 0072, epic #3641).
+//! `process` search family handlers (ADR 0073, epic #3641).
 //!
 //! Moved verbatim out of `main.rs`; `main.rs` (and the generated API trait
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
@@ -17,9 +17,12 @@ impl ServerImpl {
     ) -> Result<apis::process_instance::SearchProcessInstancesResponse, ()> {
         use apis::process_instance::SearchProcessInstancesResponse as Resp;
         Ok(Resp::Status200_TheProcessInstanceSearchResult(
-            nanobpmn_search::process_instance::search_process_instances(
-                &self.read_source(),
-                body.as_ref(),
+            page_or_400!(
+                nanobpmn_search::process_instance::search_process_instances(
+                    &self.read_source(),
+                    body.as_ref(),
+                ),
+                Resp
             ),
         ))
     }
@@ -108,7 +111,10 @@ impl ServerImpl {
 
         let sorted: Vec<(u64, &readstore::ProcessDefinitionRow)> =
             matched.into_iter().map(|d| (d.key, d)).collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
         let items: Vec<models::ProcessDefinitionResult> = page
             .items
             .into_iter()

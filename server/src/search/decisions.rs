@@ -1,4 +1,4 @@
-//! `decisions` search family handlers (ADR 0072, epic #3641).
+//! `decisions` search family handlers (ADR 0073, epic #3641).
 //!
 //! Moved verbatim out of `main.rs`; `main.rs` (and the generated API trait
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
@@ -75,7 +75,10 @@ impl ServerImpl {
             .into_iter()
             .map(|row| (entity_key(row), row))
             .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
         let items: Vec<models::DecisionInstanceResult> = page
             .items
             .into_iter()
@@ -162,7 +165,10 @@ impl ServerImpl {
             .into_iter()
             .map(|row| (row.decision_key, row))
             .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
         let items: Vec<models::DecisionDefinitionResult> = page
             .items
             .into_iter()
@@ -227,7 +233,10 @@ impl ServerImpl {
 
         let sorted: Vec<(u64, &readstore::DecisionRequirementsRow)> =
             matched.into_iter().map(|row| (row.drg_key, row)).collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
         let items: Vec<models::DecisionRequirementsResult> = page
             .items
             .into_iter()

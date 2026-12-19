@@ -11,7 +11,7 @@ pub fn search_variables<S: ReadSource + ?Sized>(
     store: &S,
     truncate: bool,
     body: Option<&models::VariableSearchQuery>,
-) -> models::VariableSearchQueryResult {
+) -> Result<models::VariableSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     // Push the indexed equality / `$in` predicates down into the read store
     // (#1886) so a selective search reads only candidate rows instead of
@@ -52,13 +52,13 @@ pub fn search_variables<S: ReadSource + ?Sized>(
 
     let sorted: Vec<(u64, &readstore::VariableRow)> =
         matched.into_iter().map(|v| (v.key, v)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
     let items: Vec<models::VariableSearchResult> = page
         .items
         .into_iter()
         .map(|v| variable_search_result(v, truncate))
         .collect();
-    models::VariableSearchQueryResult::new(page.response, items)
+    Ok(models::VariableSearchQueryResult::new(page.response, items))
 }
 
 /// The `searchVariables` sort projection.

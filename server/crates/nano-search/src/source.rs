@@ -37,7 +37,7 @@ pub trait ReadSource {
     fn incidents_matching(&self, pushdown: &RowPushdown) -> Vec<IncidentRow>;
     fn form_by_key(&self, key: Key) -> Option<FormRow>;
     fn resource_by_key_meta(&self, key: Key) -> Option<ResourceMetaRow>;
-    /// Phase 1 of a declarative search (ADR 0072): the page's keys in sort
+    /// Phase 1 of a declarative search (ADR 0073): the page's keys in sort
     /// order under an explicit row budget, pushed down to SQL on every store
     /// (sharded gateway read model and engine-wasm's in-memory store alike).
     fn select_keys(
@@ -191,7 +191,7 @@ mod tests {
         }],
     };
 
-    /// The ADR 0072 phase-1 read is reachable through the shared source
+    /// The ADR 0073 phase-1 read is reachable through the shared source
     /// abstraction (the seam engine-wasm and the gateway both implement).
     fn keys_via_source(src: &dyn ReadSource) -> Vec<i64> {
         let spec = QuerySpec {

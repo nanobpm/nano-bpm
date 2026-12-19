@@ -1502,9 +1502,9 @@ impl CursorKey for (u64, u64) {
 pub fn paginate_key_ordered<T, K: CursorKey + Ord>(
     sorted: Vec<(K, T)>,
     page: Option<&models::SearchQueryPageRequest>,
-) -> Page<T> {
+) -> Result<Page<T>, InvalidCursor> {
     if let Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) = page
-        && let Some(after) = p.after.as_deref().and_then(K::decode)
+        && let Some(after) = decode_page_cursor("after", p.after.as_deref(), K::decode)?
     {
         let total = sorted.len() as i64;
         let skip = sorted.partition_point(|(k, _)| *k <= after);
@@ -1518,11 +1518,53 @@ pub fn paginate_key_ordered<T, K: CursorKey + Ord>(
             Some(&models::SearchQueryPageRequest::CursorForwardPagination(
                 fresh,
             )),
-        );
+        )?;
         out.response.total_items = total;
-        return out;
+        return Ok(out);
     }
     paginate(sorted, page)
+}
+
+/// A page request whose `after` / `before` cursor is not a cursor this search
+/// issued: undecodable, or of another search's cursor shape. Always a client
+/// error (HTTP 400): a search never treats an invalid cursor as the first page
+/// or as an empty page.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct InvalidCursor {
+    /// The page-request field holding the cursor (`after` or `before`).
+    pub field: &'static str,
+}
+
+impl InvalidCursor {
+    /// The client-facing validation message.
+    pub fn detail(&self) -> String {
+        format!(
+            "page.{} is not a valid cursor for this search; pass a startCursor or endCursor \
+             returned by the same search",
+            self.field
+        )
+    }
+}
+
+impl std::fmt::Display for InvalidCursor {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.detail())
+    }
+}
+
+impl std::error::Error for InvalidCursor {}
+
+/// The single cursor-decoding gate of every pagination helper: an absent
+/// cursor is `None`; a present one decodes or fails closed.
+pub fn decode_page_cursor<C>(
+    field: &'static str,
+    raw: Option<&str>,
+    decode: impl Fn(&str) -> Option<C>,
+) -> Result<Option<C>, InvalidCursor> {
+    match raw {
+        None => Ok(None),
+        Some(c) => decode(c).map(Some).ok_or(InvalidCursor { field }),
+    }
 }
 
 /// Applies pagination (limit + offset/forward-cursor/backward-cursor) to an
@@ -1534,18 +1576,25 @@ pub fn paginate_key_ordered<T, K: CursorKey + Ord>(
 pub fn paginate<T, K: CursorKey>(
     sorted: Vec<(K, T)>,
     page: Option<&models::SearchQueryPageRequest>,
-) -> Page<T> {
+) -> Result<Page<T>, InvalidCursor> {
     let total = sorted.len() as i64;
     let (start, limit, backward_before) = match page {
         Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
-            let after = p.after.as_deref().and_then(K::decode);
-            let start = after
-                .and_then(|k| sorted.iter().position(|(key, _)| *key == k).map(|i| i + 1))
-                .unwrap_or(0);
+            let after = decode_page_cursor("after", p.after.as_deref(), K::decode)?;
+            // A well-formed cursor whose row is gone cannot be resumed from in
+            // an arbitrary sort order; it is rejected, never restarted at the
+            // first page.
+            let start = match after {
+                None => 0,
+                Some(k) => match sorted.iter().position(|(key, _)| *key == k) {
+                    Some(i) => i + 1,
+                    None => return Err(InvalidCursor { field: "after" }),
+                },
+            };
             (start, clamp_page_limit(p.limit), None)
         }
         Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
-            let before = p.before.as_deref().and_then(K::decode);
+            let before = decode_page_cursor("before", p.before.as_deref(), K::decode)?;
             (0usize, clamp_page_limit(p.limit), before)
         }
         // Limit / offset / absent: the shared positional window.
@@ -1558,10 +1607,9 @@ pub fn paginate<T, K: CursorKey>(
     let window: Vec<(K, T)> = if let Some(before_key) = backward_before {
         // Backward paging: take the `limit` items immediately preceding the
         // cursor (keeping ascending order within the page).
-        let end = sorted
-            .iter()
-            .position(|(key, _)| *key == before_key)
-            .unwrap_or(0);
+        let Some(end) = sorted.iter().position(|(key, _)| *key == before_key) else {
+            return Err(InvalidCursor { field: "before" });
+        };
         let begin = end.saturating_sub(limit);
         sorted.into_iter().take(end).skip(begin).collect()
     } else {
@@ -1573,10 +1621,10 @@ pub fn paginate<T, K: CursorKey>(
         window.first().map(|(k, _)| *k),
         window.last().map(|(k, _)| *k),
     );
-    Page {
+    Ok(Page {
         items: window.into_iter().map(|(_, item)| item).collect(),
         response,
-    }
+    })
 }
 
 /// A seek cursor over a list sorted by `(sort values…, string id)` — the order
@@ -1704,7 +1752,7 @@ pub fn paginate_seek<T>(
     keys: &[SortKey],
     project: impl Fn(&T, &str) -> SortVal,
     id: impl Fn(&T) -> String,
-) -> Page<T> {
+) -> Result<Page<T>, InvalidCursor> {
     let total = sorted.len() as i64;
     let cursor_of = |t: &T| SeekCursor {
         vals: keys.iter().map(|k| project(t, &k.field)).collect(),
@@ -1713,7 +1761,7 @@ pub fn paginate_seek<T>(
     let (begin, end) = match page {
         Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
             let limit = clamp_page_limit(p.limit);
-            let start = match p.after.as_deref().and_then(SeekCursor::decode) {
+            let start = match decode_page_cursor("after", p.after.as_deref(), SeekCursor::decode)? {
                 Some(after) => sorted.partition_point(|t| {
                     cursor_of(t).cmp_in(&after, keys) != std::cmp::Ordering::Greater
                 }),
@@ -1723,7 +1771,7 @@ pub fn paginate_seek<T>(
         }
         Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
             let limit = clamp_page_limit(p.limit);
-            let end = match p.before.as_deref().and_then(SeekCursor::decode) {
+            let end = match decode_page_cursor("before", p.before.as_deref(), SeekCursor::decode)? {
                 Some(before) => sorted.partition_point(|t| {
                     cursor_of(t).cmp_in(&before, keys) == std::cmp::Ordering::Less
                 }),
@@ -1748,10 +1796,10 @@ pub fn paginate_seek<T>(
         start_cursor: cursor(window.first()),
         end_cursor: cursor(window.last()),
     };
-    Page {
+    Ok(Page {
         items: window,
         response,
-    }
+    })
 }
 /// Per the search spec every `limit` defaults to 100 when absent.
 const DEFAULT_PAGE_LIMIT: usize = 100;
@@ -2186,7 +2234,7 @@ mod tests {
         let rows: Vec<(u64, u64)> = (0..500).map(|k| (k, k)).collect();
 
         // No page request -> spec default of 100, full total reported.
-        let p = paginate(rows.clone(), None);
+        let p = paginate(rows.clone(), None).unwrap();
         assert_eq!(p.items.len(), 100);
         assert_eq!(p.response.total_items, 500);
 
@@ -2194,7 +2242,7 @@ mod tests {
         let req = models::SearchQueryPageRequest::LimitPagination(models::LimitPagination {
             limit: Some(10),
         });
-        let p = paginate(rows.clone(), Some(&req));
+        let p = paginate(rows.clone(), Some(&req)).unwrap();
         assert_eq!(p.items.len(), 10);
         assert_eq!(p.response.total_items, 500);
 
@@ -2203,7 +2251,7 @@ mod tests {
         let req = models::SearchQueryPageRequest::LimitPagination(models::LimitPagination {
             limit: Some(u16::MAX),
         });
-        let p = paginate(big, Some(&req));
+        let p = paginate(big, Some(&req)).unwrap();
         assert_eq!(p.items.len(), 10_000);
         assert_eq!(p.response.total_items, 20_000);
     }
@@ -2236,7 +2284,7 @@ mod tests {
             ),
         ];
         for req in &variants {
-            let p = paginate(rows.clone(), Some(req));
+            let p = paginate(rows.clone(), Some(req)).unwrap();
             assert!(p.items.is_empty(), "limit 0 yields no items: {req:?}");
             assert_eq!(p.response.total_items, 5, "total retained: {req:?}");
             assert_eq!(p.response.start_cursor, types::Nullable::Null);
@@ -2304,7 +2352,8 @@ mod tests {
             &keys,
             project,
             id,
-        );
+        )
+        .unwrap();
         let end = match p1.response.end_cursor {
             types::Nullable::Present(c) => c,
             types::Nullable::Null => panic!("end cursor"),
@@ -2316,7 +2365,8 @@ mod tests {
             &keys,
             project,
             id,
-        );
+        )
+        .unwrap();
         assert_eq!(
             p2.items.iter().map(|r| r.0.as_str()).collect::<Vec<_>>(),
             vec!["c", "d"]
@@ -2361,7 +2411,7 @@ mod tests {
                 limit: Some(10),
             },
         );
-        let p = paginate(rows, Some(&req));
+        let p = paginate(rows, Some(&req)).unwrap();
         assert_eq!(p.items, vec![30, 40], "resume must not skip or duplicate");
     }
 
@@ -2447,14 +2497,16 @@ mod paginate_key_ordered_tests {
         let page1 = paginate_key_ordered(
             vec![(10u64, 10), (20, 20), (30, 30)],
             Some(&forward(None, 2)),
-        );
+        )
+        .unwrap();
         assert_eq!(page1.items, vec![10, 20]);
         let types::Nullable::Present(cursor) = page1.response.end_cursor else {
             panic!("end cursor");
         };
         // Definition 20 disappears before the next page.
         let page2 =
-            paginate_key_ordered(vec![(10u64, 10), (30, 30)], Some(&forward(Some(cursor), 2)));
+            paginate_key_ordered(vec![(10u64, 10), (30, 30)], Some(&forward(Some(cursor), 2)))
+                .unwrap();
         assert_eq!(page2.items, vec![30]);
         assert_eq!(page2.response.total_items, 2);
     }
@@ -2464,9 +2516,97 @@ mod paginate_key_ordered_tests {
         let rows = || vec![(1u64, 1), (2, 2), (3, 3)];
         let c = Some(encode_cursor(1));
         assert_eq!(
-            paginate_key_ordered(rows(), Some(&forward(c.clone(), 5))).items,
-            paginate(rows(), Some(&forward(c, 5))).items
+            paginate_key_ordered(rows(), Some(&forward(c.clone(), 5)))
+                .unwrap()
+                .items,
+            paginate(rows(), Some(&forward(c, 5))).unwrap().items
         );
-        assert_eq!(paginate_key_ordered(rows(), None).items, vec![1, 2, 3]);
+        assert_eq!(
+            paginate_key_ordered(rows(), None).unwrap().items,
+            vec![1, 2, 3]
+        );
+    }
+
+    /// An `after` / `before` cursor this search did not issue is a 400, never
+    /// the first page or an empty page — for every paginator (offset/key,
+    /// key-ordered and seek) and both directions.
+    #[test]
+    fn every_paginator_rejects_an_invalid_cursor() {
+        let fwd = |c: &str| {
+            models::SearchQueryPageRequest::CursorForwardPagination(
+                models::CursorForwardPagination {
+                    after: Some(c.to_string()),
+                    limit: Some(2),
+                },
+            )
+        };
+        let back = |c: &str| {
+            models::SearchQueryPageRequest::CursorBackwardPagination(
+                models::CursorBackwardPagination {
+                    before: Some(c.to_string()),
+                    limit: Some(2),
+                },
+            )
+        };
+        let rows = || -> Vec<(u64, u64)> { (1..=5).map(|k| (k, k)).collect() };
+        let keys = [SortKey {
+            field: "n".into(),
+            descending: false,
+        }];
+        let project = |r: &(u64, u64), _: &str| SortVal::Num(i128::from(r.1));
+        let id = |r: &(u64, u64)| r.0.to_string();
+        // Undecodable text, and another paginator's (well-formed) cursor shape.
+        let seek_cursor = SeekCursor {
+            id: "1".into(),
+            vals: vec![SortVal::Num(1)],
+        }
+        .encode();
+        for bad in ["not base64!!", "", "AAAA"] {
+            for (req, field) in [(fwd(bad), "after"), (back(bad), "before")] {
+                let want = Err(InvalidCursor { field });
+                assert_eq!(paginate(rows(), Some(&req)).map(|p| p.items), want, "{bad}");
+                assert_eq!(
+                    paginate_key_ordered(rows(), Some(&req)).map(|p| p.items),
+                    want,
+                    "{bad}"
+                );
+                assert_eq!(
+                    paginate_seek(rows(), Some(&req), &keys, project, id).map(|p| p
+                        .items
+                        .into_iter()
+                        .map(|r| r.1)
+                        .collect::<Vec<_>>()),
+                    want,
+                    "{bad}"
+                );
+            }
+        }
+        for (req, field) in [(fwd(&seek_cursor), "after"), (back(&seek_cursor), "before")] {
+            assert_eq!(
+                paginate(rows(), Some(&req)).map(|p| p.items),
+                Err(InvalidCursor { field })
+            );
+        }
+        let key_cursor = encode_cursor(2);
+        for (req, field) in [(fwd(&key_cursor), "after"), (back(&key_cursor), "before")] {
+            assert_eq!(
+                paginate_seek(rows(), Some(&req), &keys, project, id).map(|p| p.items.len()),
+                Err(InvalidCursor { field })
+            );
+        }
+        // A well-formed key cursor whose row is gone is rejected too, never a
+        // restart at the first page or an empty page.
+        let gone = encode_cursor(99);
+        for (req, field) in [(fwd(&gone), "after"), (back(&gone), "before")] {
+            assert_eq!(
+                paginate(rows(), Some(&req)).map(|p| p.items),
+                Err(InvalidCursor { field })
+            );
+        }
+        // A valid cursor still pages.
+        assert_eq!(
+            paginate(rows(), Some(&fwd(&key_cursor))).unwrap().items,
+            vec![3, 4]
+        );
     }
 }

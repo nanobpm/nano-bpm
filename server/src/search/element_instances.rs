@@ -1,4 +1,4 @@
-//! `element_instances` search family handlers (ADR 0072, epic #3641).
+//! `element_instances` search family handlers (ADR 0073, epic #3641).
 //!
 //! Moved verbatim out of `main.rs`; `main.rs` (and the generated API trait
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
@@ -85,10 +85,13 @@ impl ServerImpl {
         }
 
         Ok(Resp::Status200_TheElementInstanceIncidentSearchResult(
-            nanobpmn_search::incident::search_incident_rows(
-                &self.store.incidents(),
-                Some(body),
-                |inc| contained.contains(&inc.element_instance_key),
+            page_or_400!(
+                nanobpmn_search::incident::search_incident_rows(
+                    &self.store.incidents(),
+                    Some(body),
+                    |inc| contained.contains(&inc.element_instance_key),
+                ),
+                Resp
             ),
         ))
     }
@@ -149,7 +152,10 @@ impl ServerImpl {
             .into_iter()
             .map(|ei| (ei.element_instance_key, ei))
             .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
         // One memoised root resolver spans the page so every element of the same
         // process instance resolves that instance's root once, not per element.
         let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));

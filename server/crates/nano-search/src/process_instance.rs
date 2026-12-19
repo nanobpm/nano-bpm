@@ -12,10 +12,10 @@ use crate::{convert::epoch, models, query, source::ReadSource, types};
 pub fn search_process_instances<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::ProcessInstanceSearchQuery>,
-) -> models::ProcessInstanceSearchQueryResult {
+) -> Result<models::ProcessInstanceSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     if let Some(result) = unfiltered_store_page(store, body) {
-        return result;
+        return Ok(result);
     }
     let instances = process_instance_candidates(store, filter);
     let mut matched = matched_process_instances(store, &instances, filter);
@@ -33,7 +33,7 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
 
     let sorted: Vec<(u64, &readstore::ProcessInstanceRow)> =
         matched.into_iter().map(|inst| (inst.key, inst)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
     // Build result models only for the returned page, never the whole
     // (potentially very large) matched set. One memoised root resolver spans
     // the page so instances sharing a parent chain walk it once.
@@ -43,7 +43,10 @@ pub fn search_process_instances<S: ReadSource + ?Sized>(
         .into_iter()
         .map(|inst| process_instance_result(inst, &roots))
         .collect();
-    models::ProcessInstanceSearchQueryResult::new(page.response, items)
+    Ok(models::ProcessInstanceSearchQueryResult::new(
+        page.response,
+        items,
+    ))
 }
 
 /// The unfiltered key-ordered fast path (#3103): with no filter predicate,
@@ -1494,7 +1497,7 @@ mod scan_guard_tests {
             rows: Cell::new(0),
         };
         let q = query(body);
-        let result = search_process_instances(&counting, Some(&q));
+        let result = search_process_instances(&counting, Some(&q)).unwrap();
         (counting.rows.get(), result)
     }
 

@@ -216,7 +216,7 @@ pub struct ReadModel {
 
 impl ReadModel {
     /// Builds a read model from `(global_partition_id, shard)` pairs. Empty
-    /// only on an observer node (ADR 0072), which owns no partition: every
+    /// only on an observer node (ADR 0073), which owns no partition: every
     /// lookup then routes to no shard (`None` / empty), and reads are served by
     /// the partitions' owners.
     pub fn from_shards(shards: Vec<(u64, Arc<ReadStore>)>) -> Self {
@@ -1279,7 +1279,7 @@ impl ReadModel {
             .collect()
     }
 
-    /// Phase 1 of a declarative search (ADR 0072) over every shard: each
+    /// Phase 1 of a declarative search (ADR 0073) over every shard: each
     /// shard yields at most one page of keys under the same row budget, and
     /// the pages merge as if the shards were one table.
     pub fn select_keys(

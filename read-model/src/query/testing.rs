@@ -29,11 +29,21 @@ pub fn explain_spec(
 }
 
 /// Whether the plan reads through `index` (covering or not).
+///
+/// The name must match as a whole token: `qx_a` does not match a plan line
+/// that reads through `qx_ab`, for either the plain or the covering form,
+/// whether the name is followed by its constraint list or ends the line.
 pub fn plan_uses_index(plan: &[String], index: &str) -> bool {
     plan.iter().any(|l| {
-        l.contains(&format!("USING INDEX {index} "))
-            || l.ends_with(&format!("USING INDEX {index}"))
-            || l.contains(&format!("USING COVERING INDEX {index}"))
+        ["USING INDEX ", "USING COVERING INDEX "]
+            .iter()
+            .any(|lead| {
+                l.match_indices(lead).any(|(at, m)| {
+                    let rest = &l[at + m.len()..];
+                    rest.strip_prefix(index)
+                        .is_some_and(|after| after.is_empty() || after.starts_with(' '))
+                })
+            })
     })
 }
 
@@ -186,4 +196,22 @@ pub fn differential_walk<R>(
         end = start;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod plan_match_tests {
+    use super::plan_uses_index;
+
+    #[test]
+    fn index_name_matches_as_a_whole_token_only() {
+        for lead in ["USING INDEX", "USING COVERING INDEX"] {
+            let mid = vec![format!("SEARCH t {lead} qx_ab (x>?)")];
+            let end = vec![format!("SCAN t {lead} qx_ab")];
+            for plan in [&mid, &end] {
+                assert!(!plan_uses_index(plan, "qx_a"), "{plan:?}");
+                assert!(plan_uses_index(plan, "qx_ab"), "{plan:?}");
+            }
+        }
+        assert!(!plan_uses_index(&["SCAN t".into()], "qx_a"));
+    }
 }

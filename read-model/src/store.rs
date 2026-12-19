@@ -5251,7 +5251,7 @@ impl ReadStore {
         if path.is_some() {
             store.check_writable()?;
         }
-        // ADR 0072: each search family's declared indexes, applied idempotently
+        // ADR 0073: each search family's declared indexes, applied idempotently
         // (outside SCHEMA and the migration list, so families never edit them).
         {
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());

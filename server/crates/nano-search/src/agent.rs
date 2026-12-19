@@ -91,7 +91,8 @@ pub fn search_agent_instance_page<E>(
     let mut attempt = 1;
     loop {
         let summaries = fetch(&pushdown).map_err(SearchError::Store)?;
-        let (response, page_keys) = agent_instance_page(body, &summaries);
+        let (response, page_keys) =
+            agent_instance_page(body, &summaries).map_err(SearchError::InvalidCursor)?;
         let mut full: HashMap<Key, readstore::AgentInstanceRow> = if page_keys.is_empty() {
             HashMap::new()
         } else {
@@ -138,7 +139,7 @@ pub const AGENT_SEARCH_ATTEMPTS: usize = 4;
 pub fn agent_instance_page(
     body: Option<&models::AgentInstanceSearchQuery>,
     rows: &[readstore::AgentInstanceRow],
-) -> (models::SearchQueryPageResponse, Vec<Key>) {
+) -> Result<(models::SearchQueryPageResponse, Vec<Key>), query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     let mut matched: Vec<&readstore::AgentInstanceRow> = rows
         .iter()
@@ -160,8 +161,8 @@ pub fn agent_instance_page(
         .into_iter()
         .map(|row| (row.agent_instance_key, row.agent_instance_key))
         .collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
-    (page.response, page.items)
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
+    Ok((page.response, page.items))
 }
 
 /// The commit statuses an agent's history search selects: the request's
@@ -220,7 +221,8 @@ pub fn search_agent_instance_history<E>(
         .into_iter()
         .map(|row| (row.agent_history_key, row))
         .collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))
+        .map_err(SearchError::InvalidCursor)?;
     let items: Vec<models::AgentInstanceHistoryItemResult> = page
         .items
         .into_iter()
@@ -744,7 +746,7 @@ mod search_pushdown_tests {
         body: Option<&models::AgentInstanceSearchQuery>,
     ) -> models::AgentInstanceSearchQueryResult {
         let rows = store.try_agent_instances().unwrap();
-        let (response, keys) = agent_instance_page(body, &rows);
+        let (response, keys) = agent_instance_page(body, &rows).unwrap();
         let items = keys
             .iter()
             .map(|k| {

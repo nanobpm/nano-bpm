@@ -9,6 +9,22 @@
 //! (see scripts/gen-stub-server.py). This file owns only the stable pieces: the
 //! `ServerImpl` type, authentication/error glue, and the server bootstrap.
 
+/// Unwraps a search page, or returns the handler's
+/// `Status400_TheProvidedDataIsNotValid` for a page cursor the search did not
+/// issue (ADR 0073): an invalid cursor is never the first page or an empty one.
+macro_rules! page_or_400 {
+    ($page:expr, $resp:ident) => {
+        match $page {
+            Ok(page) => page,
+            Err(e) => {
+                return Ok($resp::Status400_TheProvidedDataIsNotValid(
+                    crate::invalid_cursor_problem(&e),
+                ));
+            }
+        }
+    };
+}
+
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
@@ -6608,6 +6624,11 @@ async fn settle_job_proposal(
 
 #[cfg(test)]
 mod await_job_command_durable_tests;
+
+/// The 400 body for a page cursor the search did not issue.
+pub(crate) fn invalid_cursor_problem(e: &query::InvalidCursor) -> models::ProblemDetail {
+    rejection(ProblemKind::InvalidArgument, e.detail())
+}
 
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
     problem(kind.title(), kind.status(), detail)
@@ -18447,7 +18468,10 @@ impl ServerImpl {
             .as_ref()
             .and_then(|q| q.page.clone())
             .map(models::SearchQueryPageRequest::CursorForwardPagination);
-        let page = query::paginate_key_ordered(sorted, page_request.as_ref());
+        let page = page_or_400!(
+            query::paginate_key_ordered(sorted, page_request.as_ref()),
+            Resp
+        );
         Ok(
             Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(
                 models::ProcessDefinitionMessageSubscriptionStatisticsQueryResult::new(
@@ -44813,11 +44837,17 @@ fn offset_page<T>(
         .enumerate()
         .map(|(i, t)| (i as u64, t))
         .collect();
-    let page = query::paginate(keyed, request.as_ref());
-    let mut response = page.response;
-    response.start_cursor = types::Nullable::Null;
-    response.end_cursor = types::Nullable::Null;
-    (response, page.items)
+    let total = i64::try_from(keyed.len()).unwrap_or(i64::MAX);
+    // An offset page carries no cursor, so the positional window always applies.
+    let (start, limit) = query::positional_window(request.as_ref()).unwrap_or((0, 100));
+    let items: Vec<T> = keyed
+        .into_iter()
+        .skip(start)
+        .take(limit)
+        .map(|(_, t)| t)
+        .collect();
+    let response = query::page_response::<u64>(total, None, None);
+    (response, items)
 }
 
 /// Group `(errorMessage, processInstanceKey)` pairs by the message's
@@ -45412,6 +45442,6 @@ fn usage_coverage_start_time(coverage_starts_at: u64) -> Option<chrono::DateTime
         .and_then(chrono::DateTime::from_timestamp_millis)
 }
 
-// Per-family search handlers (ADR 0072). Declared last so every
+// Per-family search handlers (ADR 0073). Declared last so every
 // `macro_rules!` above is in textual scope for the moved handlers.
 mod search;

@@ -1,4 +1,4 @@
-//! `message_subscriptions` search family handlers (ADR 0072, epic #3641).
+//! `message_subscriptions` search family handlers (ADR 0073, epic #3641).
 //!
 //! Moved verbatim out of `main.rs`; `main.rs` (and the generated API trait
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
@@ -242,7 +242,10 @@ impl ServerImpl {
             .into_iter()
             .map(|e| (e.subscription_key, e))
             .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
         let items: Vec<models::MessageSubscriptionResult> = page
             .items
             .into_iter()
@@ -487,7 +490,10 @@ impl ServerImpl {
             .into_iter()
             .map(|e| ((e.message_key, e.subscription_key), e))
             .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
         let items: Vec<models::CorrelatedMessageSubscriptionResult> = page
             .items
             .into_iter()

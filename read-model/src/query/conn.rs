@@ -1,4 +1,4 @@
-//! The connection seam of the query layer (ADR 0072, seam (a)).
+//! The connection seam of the query layer (ADR 0073, seam (a)).
 //!
 //! The query layer executes ONLY through [`ReadStore::with_read_conn`]. Nothing
 //! in `query/` takes the store's writer lock or touches its connection field
@@ -32,7 +32,7 @@ pub type ResidualFn<'a> =
     dyn FnMut(&Connection, i64, &[super::Predicate]) -> Result<bool, ReadModelError> + 'a;
 
 impl ReadStore {
-    /// Phase 1 of a search (ADR 0072) on this store: the page's keys, in sort
+    /// Phase 1 of a search (ADR 0073) on this store: the page's keys, in sort
     /// order, under `opts`' row budget. The shared search pipelines reach it
     /// through `nanobpmn_search::source::ReadSource::select_keys`, so the
     /// gateway's sharded read model and engine-wasm's in-memory store run one
