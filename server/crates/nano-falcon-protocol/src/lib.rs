@@ -1460,6 +1460,13 @@ pub enum ClientFrame {
         corr: u64,
         #[schemars(with = "serde_json::Value")]
         command: nanobpmn_engine_core::Command,
+        /// The forwarding gateway's peer-link receive limit in bytes (#3690
+        /// review): the owner slices the committed reply to the smaller of
+        /// this and its own limit, so it fits both ends of the link.
+        /// `#[serde(default)]` keeps older peers' frames decoding (`None`:
+        /// the owner's own limit only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_reply_bytes: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a process-definition suspend (`suspended = true`)
@@ -1841,6 +1848,13 @@ pub enum ClientFrame {
         /// stream create protocol carries no reference and always sends `None`.
         #[serde(default)]
         operation_reference: Option<i64>,
+        /// The forwarding gateway's peer-link receive limit in bytes (#3690
+        /// review): the owner slices the committed reply to the smaller of
+        /// this and its own limit, so it fits both ends of the link.
+        /// `#[serde(default)]` keeps older peers' frames decoding (`None`:
+        /// the owner's own limit only).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        max_reply_bytes: Option<u64>,
     },
     /// **Intra-cluster only.** A gateway forwards a GET-by-key read to the peer
     /// that owns the key's partition. Each node only projects its own partitions

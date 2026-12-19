@@ -1582,6 +1582,7 @@ impl PeerLink {
         self.request_within(deadline, |corr| ClientFrame::ForwardInstanceLessCreate {
             corr,
             command,
+            max_reply_bytes: Some(own_reply_limit()),
         })
         .await
     }
@@ -1925,6 +1926,7 @@ impl PeerLink {
             request_timeout,
             origin_protocol: Some(origin_protocol.to_string()),
             operation_reference,
+            max_reply_bytes: Some(own_reply_limit()),
         })
         .await
     }
@@ -1962,9 +1964,16 @@ impl PeerLink {
             request_timeout,
             origin_protocol: Some(origin_protocol.to_string()),
             operation_reference,
+            max_reply_bytes: Some(own_reply_limit()),
         })
         .await
     }
+}
+
+/// This node's peer-link receive limit, advertised on a forwarded create so
+/// the owner slices the committed reply to fit it (#3690 review).
+fn own_reply_limit() -> u64 {
+    u64::try_from(crate::raft_net::max_cluster_ws_message_bytes()).unwrap_or(u64::MAX)
 }
 
 /// A link's reassembly of sliced committed replies (#3690), bounded per reply

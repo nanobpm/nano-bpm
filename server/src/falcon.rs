@@ -2380,7 +2380,11 @@ async fn handle_client_frame_body(
                 .await;
             conn.send(key_listing_reply(corr, page, keys));
         }
-        ClientFrame::ForwardInstanceLessCreate { corr, command } => {
+        ClientFrame::ForwardInstanceLessCreate {
+            corr,
+            command,
+            max_reply_bytes,
+        } => {
             // A gateway leading no partition (#3680) forwards a decision or
             // conditional evaluation here; apply it on a partition this node
             // leads (never forwarded on) and answer with its events.
@@ -2393,8 +2397,8 @@ async fn handle_client_frame_body(
             //
             // The reply is a committed result: delivered through a slot
             // reserved before the apply and sliced to the peer's message cap
-            // (#3690).
-            let cap = server.cluster_ws_cap();
+            // (#3690), against the smaller of both ends' receive limits.
+            let cap = reply_slice_cap(server.cluster_ws_cap(), max_reply_bytes);
             let server = server.clone();
             spawn_committed_reply(conn, corr, Some(cap), async move {
                 match server.apply_forwarded_instance_less_create(command).await {
@@ -3123,6 +3127,7 @@ async fn handle_client_frame_body(
             request_timeout,
             origin_protocol,
             operation_reference,
+            max_reply_bytes,
         } => {
             // Local-only: create on one of THIS peer's own partitions and answer
             // with the full result JSON. The peer never re-forwards, so there is
@@ -3139,9 +3144,9 @@ async fn handle_client_frame_body(
             //
             // The reply is a committed result: delivered through a slot
             // reserved before the create and sliced to the peer's message cap
-            // (#3690).
+            // (#3690), against the smaller of both ends' receive limits.
             let vars = to_engine_vars(variables);
-            let cap = server.cluster_ws_cap();
+            let cap = reply_slice_cap(server.cluster_ws_cap(), max_reply_bytes);
             let server = server.clone();
             spawn_committed_reply(conn, corr, Some(cap), async move {
                 match server
@@ -3700,6 +3705,15 @@ where
 /// message goes out as [`ServerFrame::CommandResultSlice`]s of the
 /// already-committed result, never re-evaluated. If the connection is
 /// already gone, `fut` never runs.
+/// The slice cap for a committed reply: the smaller of this node's own
+/// peer-link limit and the requesting gateway's advertised receive limit
+/// (`None` from a peer predating the field), so every slice fits both ends.
+fn reply_slice_cap(own_ws_message_bytes: usize, gateway_max_reply_bytes: Option<u64>) -> usize {
+    let gateway =
+        gateway_max_reply_bytes.map_or(usize::MAX, |b| usize::try_from(b).unwrap_or(usize::MAX));
+    own_ws_message_bytes.min(gateway)
+}
+
 fn spawn_committed_reply<F>(conn: &Arc<Connection>, corr: u64, slice_cap: Option<usize>, fut: F)
 where
     F: std::future::Future<Output = (u16, Option<Value>)> + Send + 'static,
@@ -9010,6 +9024,59 @@ mod collection_paging_tests {
         };
         assert_eq!(got.unwrap(), keys);
         assert!(pages > 1, "the walk paged");
+    }
+
+    /// #3690 review: a committed forwarded-create reply from an owner on the
+    /// default RPC cap to a gateway on the smallest is sliced against the
+    /// gateway's advertised limit, so every frame fits the gateway; a frame
+    /// from an older gateway (no advertised limit) falls back to the owner's.
+    #[test]
+    fn committed_replies_fit_a_gateway_with_a_smaller_cap_than_the_owner() {
+        let owner_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(None));
+        let gateway_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(Some(1)));
+        assert!(gateway_cap < owner_cap, "the fixture needs unequal caps");
+        let cap = reply_slice_cap(owner_cap, Some(gateway_cap as u64));
+        assert_eq!(cap, gateway_cap);
+        assert_eq!(reply_slice_cap(owner_cap, None), owner_cap);
+        assert_eq!(
+            reply_slice_cap(gateway_cap, Some(owner_cap as u64)),
+            gateway_cap
+        );
+        // A reply between the two limits: unsliced under the owner's cap alone.
+        let body = Value::String("x".repeat(gateway_cap + (owner_cap - gateway_cap) / 2));
+        let frames =
+            nano_falcon_protocol::reply_transfer::slice_reply(7, 200, Some(body), cap).unwrap();
+        assert!(frames.len() > 1, "the reply was sliced");
+        for frame in &frames {
+            let wire = serde_json::to_string(frame).unwrap();
+            assert!(
+                wire.len() <= gateway_cap,
+                "frame {} > gateway limit {gateway_cap}",
+                wire.len()
+            );
+        }
+    }
+
+    /// Both forwarded-create frames carry the gateway's receive limit, and
+    /// decode without it from an older peer.
+    #[test]
+    fn forwarded_creates_carry_the_gateway_reply_limit_wire_compatibly() {
+        let with = serde_json::json!({"type":"forwardCreate","corr":1,"maxReplyBytes":4096});
+        let without = serde_json::json!({"type":"forwardCreate","corr":1});
+        match serde_json::from_value::<ClientFrame>(with).unwrap() {
+            ClientFrame::ForwardCreate {
+                max_reply_bytes, ..
+            } => {
+                assert_eq!(max_reply_bytes, Some(4096))
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match serde_json::from_value::<ClientFrame>(without).unwrap() {
+            ClientFrame::ForwardCreate {
+                max_reply_bytes, ..
+            } => assert_eq!(max_reply_bytes, None),
+            other => panic!("unexpected {other:?}"),
+        }
     }
 
     /// A gateway with a SMALLER receive cap than the owner (owner on the
