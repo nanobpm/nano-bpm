@@ -37,7 +37,9 @@ The load-bearing facts that make a stream cheap here already existed before Falc
 already leases on the one engine thread while encoding variable payloads off it;
 job leases carry `worker` + `deadline` and **completion is by key alone**, so a
 lease can safely expire and be reclaimed by `expire_jobs` with no special dropped-socket
-handling. A streaming endpoint is the existing long-poll loop with `return` replaced
+handling. The engine advertises this to clients as the `falconLease` entry of
+`nano.capabilities` in `GET /v2/topology` (#3714), only where it offers a
+`falconPath`; SDKs gate leased Falcon activation on it. A streaming endpoint is the existing long-poll loop with `return` replaced
 by a `yield` into a socket — the same wait/wake/lease cycle, never torn down between
 jobs.
 

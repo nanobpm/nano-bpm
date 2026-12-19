@@ -14690,6 +14690,15 @@ async fn topology_reports_every_node_and_its_partitions() {
         .expect("nanobpmn topology must advertise the `nano` object");
     assert_eq!(nano.engine, "nanobpmn");
     assert_eq!(nano.falcon_path, "/falcon");
+    // #3714: the typed SDK enables leased Falcon activation only when the
+    // engine advertises `falconLease`.
+    assert!(
+        nano.capabilities
+            .as_deref()
+            .is_some_and(|c| c.iter().any(|x| x == "falconLease")),
+        "nano advertises the falconLease capability: {:?}",
+        nano.capabilities
+    );
     assert!(
         nano.version.is_some(),
         "nano advertises the gateway version"

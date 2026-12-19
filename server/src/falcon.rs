@@ -53,6 +53,27 @@ use tokio::sync::mpsc;
 use crate::ServerImpl;
 use crate::journal::{Commit, DurableWait};
 
+/// Path of the Falcon WebSocket advertised as `nano.falconPath` in `GET /v2/topology`.
+pub(crate) const FALCON_PATH: &str = "/falcon";
+
+/// Capability advertised in `nano.capabilities` when the Falcon endpoint supports
+/// leased activation (worker + deadline leases, completion by key,
+/// `reconcile_falcon_lease`; ADR 0016). The typed SDK enables leased Falcon
+/// activation only when this is present (#3714).
+pub(crate) const FALCON_LEASE_CAPABILITY: &str = "falconLease";
+
+/// The single source of truth for the `nano.capabilities` list. `falconLease` is
+/// advertised only where a Falcon path is offered (ADR 0005: in-process modes
+/// offer none, so they must not advertise it). The list is open for later
+/// capabilities.
+pub(crate) fn nano_capabilities(falcon_path: Option<&str>) -> Vec<String> {
+    let mut caps = Vec::new();
+    if falcon_path.is_some_and(|p| !p.is_empty()) {
+        caps.push(FALCON_LEASE_CAPABILITY.to_string());
+    }
+    caps
+}
+
 /// Per-connection submission-credit window (creates the client may have in flight
 /// before it must wait for the server to replenish). Overridable via
 /// `NANOBPMN_STREAM_SUBMISSION_WINDOW`.
@@ -719,7 +740,7 @@ pub fn router(server: ServerImpl, registry: Arc<Registry>) -> Router {
         cluster_secret: None,
     };
     Router::new()
-        .route("/falcon", get(ws_handler))
+        .route(FALCON_PATH, get(ws_handler))
         .with_state(state)
 }
 
@@ -8896,5 +8917,21 @@ mod collection_paging_tests {
             };
             assert_eq!((status, body), (503, Some(serde_json::json!("lagging"))));
         }
+    }
+}
+
+#[cfg(test)]
+mod nano_capabilities_tests {
+    use super::*;
+
+    #[test]
+    fn falcon_lease_advertised_only_with_a_falcon_path() {
+        assert_eq!(
+            nano_capabilities(Some(FALCON_PATH)),
+            vec![FALCON_LEASE_CAPABILITY.to_string()]
+        );
+        assert!(nano_capabilities(None).is_empty());
+        assert!(nano_capabilities(Some("")).is_empty());
+        assert_eq!(FALCON_LEASE_CAPABILITY, "falconLease");
     }
 }

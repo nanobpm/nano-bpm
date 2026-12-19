@@ -113,6 +113,18 @@
             single connection instead of REST long-poll.
           type: string
           example: /falcon
+        capabilities:
+          description: |
+            Open-ended list of optional engine capabilities clients may rely on
+            (#3714). `falconLease` means the Falcon endpoint at `falconPath`
+            supports leased job activation (worker + deadline leases, completion
+            by key, lease reconciliation). It is advertised only where a
+            `falconPath` is offered. Clients must ignore unknown entries.
+          type: array
+          items:
+            type: string
+          example:
+            - falconLease
 
 - file: cluster.yaml
   target: components.schemas.TopologyResponse.properties

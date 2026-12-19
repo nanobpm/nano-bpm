@@ -12739,7 +12739,8 @@ impl ServerImpl {
                 // the same `v*` tag, so this names the exact wasm build of the
                 // engine this server runs.
                 engine_wasm_version: Some(env!("CARGO_PKG_VERSION").to_string()),
-                falcon_path: "/falcon".to_string(),
+                falcon_path: falcon::FALCON_PATH.to_string(),
+                capabilities: Some(falcon::nano_capabilities(Some(falcon::FALCON_PATH))),
             }),
         };
 

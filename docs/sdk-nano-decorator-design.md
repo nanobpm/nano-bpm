@@ -42,8 +42,17 @@ The server now returns (commit `8484633`):
 ```jsonc
 // GET /v2/topology
 { "...": "standard Camunda fields",
-  "nano": { "engine": "nanobpmn", "version": "0.1.0", "falconPath": "/falcon" } }
+  "nano": { "engine": "nanobpmn", "version": "0.1.0", "falconPath": "/falcon",
+            "capabilities": ["falconLease"] } }
 ```
+
+- `nano.capabilities` (#3714) is an open-ended list of optional engine features;
+  clients ignore entries they do not know. `falconLease` means the Falcon endpoint
+  supports leased activation (worker + deadline leases, completion by key,
+  `reconcile_falcon_lease`). The typed SDK enables `withLease` on `openJobStream`
+  (`stream.leaseSupported`) only when it is present. It is advertised only where a
+  `falconPath` is offered, so an in-process (ADR 0005) engine without one never
+  advertises it.
 
 - `getTopology` already exists on every generated client (JS:
   `gen/CamundaClient.ts:9772`, `/v2/topology`). It is **not** auto-called on connect today
