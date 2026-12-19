@@ -48,15 +48,23 @@ pub fn plan_scans(plan: &[String], table: &str) -> bool {
 
 /// The reference semantics of a conjunction of predicates over one row,
 /// given how to read a field's value from it.
-pub fn spec_matches<R>(row: &R, preds: &[Predicate], value_of: impl Fn(&R, &str) -> Value) -> bool {
-    preds
-        .iter()
-        .all(|p| eval_predicate(&value_of(row, &p.field), p))
+pub fn spec_matches<R>(
+    resource: &ResourceDecl,
+    row: &R,
+    preds: &[Predicate],
+    value_of: impl Fn(&R, &str) -> Value,
+) -> bool {
+    preds.iter().all(|p| {
+        resource
+            .field(&p.field)
+            .is_some_and(|f| eval_predicate(f.ty, &value_of(row, &p.field), p))
+    })
 }
 
 /// In-memory reference order: rows the `matcher` admits, sorted by
 /// `(sort_of, key_of)` in `spec`'s direction. Ignores the cursor.
 pub fn reference_order<R>(
+    resource: &ResourceDecl,
     rows: &[R],
     spec: &QuerySpec,
     key_of: impl Fn(&R) -> i64,
@@ -76,7 +84,7 @@ pub fn reference_order<R>(
             (s, k)
         })
         .collect();
-    out.sort_by(|a, b| super::compiler::row_order(spec, (&a.0, a.1), (&b.0, b.1)));
+    out.sort_by(|a, b| super::compiler::row_order(resource, spec, (&a.0, a.1), (&b.0, b.1)));
     out
 }
 
@@ -96,7 +104,7 @@ pub fn differential_walk<R>(
     if spec.limit == 0 {
         return Err("differential_walk needs a page size > 0".into());
     }
-    let reference = reference_order(rows, spec, key_of, sort_of, matcher);
+    let reference = reference_order(resource, rows, spec, key_of, sort_of, matcher);
     let opts = ReadOptions {
         budget: RowBudget(rows.len().saturating_add(spec.limit).saturating_add(2)),
         explain: false,

@@ -13,6 +13,9 @@ use super::ReadModelError;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ColumnType {
     Integer,
+    /// An engine key: a `u64` stored as `i64`, ordered unsigned (so
+    /// high-partition keys sort after the non-negative half).
+    Key,
     Text,
 }
 

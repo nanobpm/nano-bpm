@@ -98,7 +98,8 @@ fn check_values(f: &FieldDecl, p: &Predicate) -> Result<(), ReadModelError> {
     }
     for v in &p.values {
         match (v, f.ty) {
-            (Value::Int(_), ColumnType::Integer) | (Value::Text(_), ColumnType::Text) => {}
+            (Value::Int(_), ColumnType::Integer | ColumnType::Key)
+            | (Value::Text(_), ColumnType::Text) => {}
             (Value::Null, _) => return Err(bad("NULL is only expressible with IsNull")),
             _ => return Err(bad("value type does not match the field")),
         }
@@ -107,34 +108,6 @@ fn check_values(f: &FieldDecl, p: &Predicate) -> Result<(), ReadModelError> {
         return Err(bad("like applies to text fields only"));
     }
     Ok(())
-}
-
-/// Translates a Camunda wildcard pattern into a SQLite `GLOB` pattern
-/// (case-sensitive, like the in-memory matcher; `LIKE` is not).
-pub fn like_to_glob(pattern: &str) -> String {
-    let mut out = String::with_capacity(pattern.len());
-    let mut chars = pattern.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '\\' => match chars.next() {
-                Some(e) => push_literal(&mut out, e),
-                None => push_literal(&mut out, '\\'),
-            },
-            '*' => out.push('*'),
-            '?' => out.push('?'),
-            other => push_literal(&mut out, other),
-        }
-    }
-    out
-}
-
-fn push_literal(out: &mut String, c: char) {
-    match c {
-        '*' => out.push_str("[*]"),
-        '?' => out.push_str("[?]"),
-        '[' => out.push_str("[[]"),
-        other => out.push(other),
-    }
 }
 
 fn placeholders(n: usize) -> String {
@@ -169,26 +142,40 @@ pub fn compile(
         }
         let c = f.column;
         let n = p.values.len();
+        let range = |op: &str| match f.ty {
+            ColumnType::Key => unsigned_cmp_sql(c, op),
+            _ => format!("{c} {op} ?"),
+        };
         let clause = match p.op {
             Op::Eq => format!("{c} = ?"),
             // Value operators never match an absent value (like the
             // `nano-search` matchers): `$neq`/`$notIn` exclude NULL.
             Op::Neq => format!("({c} IS NOT NULL AND {c} <> ?)"),
-            Op::Gt => format!("{c} > ?"),
-            Op::Gte => format!("{c} >= ?"),
-            Op::Lt => format!("{c} < ?"),
-            Op::Lte => format!("{c} <= ?"),
+            Op::Gt => range(">"),
+            Op::Gte => range(">="),
+            Op::Lt => range("<"),
+            Op::Lte => range("<="),
             Op::In if n == 0 => "0".to_owned(),
             Op::In => format!("{c} IN ({})", placeholders(n)),
             Op::NotIn if n == 0 => format!("{c} IS NOT NULL"),
             Op::NotIn => format!("({c} IS NOT NULL AND {c} NOT IN ({}))", placeholders(n)),
-            Op::Like => format!("{c} GLOB ?"),
+            // SQLite `GLOB` stops at an embedded NUL, so it disagrees with
+            // the reference matcher on valid text: `$like` is always
+            // residual (the in-memory matcher decides it).
+            Op::Like => {
+                residual.push(p.clone());
+                continue;
+            }
             Op::IsNull => format!("{c} IS NULL"),
             Op::IsNotNull => format!("{c} IS NOT NULL"),
         };
         clauses.push(clause);
-        match (p.op, p.values.first()) {
-            (Op::Like, Some(Value::Text(pat))) => params.push(Value::Text(like_to_glob(pat))),
+        match (p.op, f.ty) {
+            (Op::Gt | Op::Gte | Op::Lt | Op::Lte, ColumnType::Key) => {
+                for _ in 0..3 {
+                    params.extend(p.values.iter().cloned());
+                }
+            }
             _ => params.extend(p.values.iter().cloned()),
         }
     }
@@ -226,9 +213,15 @@ pub fn compile(
         match sort_field {
             Some(f) => {
                 let s = f.column;
-                clauses.push(format!("({s} {cmp} ? OR ({s} = ? AND {key_after}))"));
-                params.push(cur.sort_value.clone());
-                params.push(cur.sort_value.clone());
+                let beyond = match f.ty {
+                    ColumnType::Key => unsigned_cmp_sql(s, cmp),
+                    _ => format!("{s} {cmp} ?"),
+                };
+                let n = if f.ty == ColumnType::Key { 3 } else { 1 };
+                clauses.push(format!("({beyond} OR ({s} = ? AND {key_after}))"));
+                for _ in 0..=n {
+                    params.push(cur.sort_value.clone());
+                }
             }
             None => clauses.push(key_after),
         }
@@ -247,6 +240,12 @@ pub fn compile(
     // non-negative half first, then the (high-partition) negative half.
     let key_order = format!("({key} < 0) {key_dir}, {key} {key_dir}");
     match sort_field {
+        Some(f) if f.ty == ColumnType::Key => {
+            let s = f.column;
+            sql.push_str(&format!(
+                " ORDER BY ({s} < 0) {dir}, {s} {dir}, {key_order}"
+            ));
+        }
         Some(f) => sql.push_str(&format!(" ORDER BY {} {dir}, {key_order}", f.column)),
         None => sql.push_str(&format!(" ORDER BY {key_order}")),
     }
@@ -271,6 +270,13 @@ fn key_after_clause(key: &str, cursor: i64, backwards: bool) -> String {
     }
 }
 
+/// SQL for "`col` `op` `?`" in unsigned order, for engine keys stored as
+/// `i64` (`op` is one of `<`, `<=`, `>`, `>=`). Binds the value three times.
+fn unsigned_cmp_sql(col: &str, op: &str) -> String {
+    let strict = op.trim_end_matches('=');
+    format!("((({col} < 0) {strict} (? < 0)) OR (({col} < 0) = (? < 0) AND {col} {op} ?))")
+}
+
 /// Unsigned order of engine keys stored as `i64`.
 pub fn key_cmp(a: i64, b: i64) -> std::cmp::Ordering {
     (a as u64).cmp(&(b as u64))
@@ -280,16 +286,35 @@ pub fn key_cmp(a: i64, b: i64) -> std::cmp::Ordering {
 /// (ignoring the page direction): sort value in the sort's direction, ties by
 /// ascending unsigned key. The SQL `ORDER BY`, the shard merge and the
 /// reference harness all follow this one definition.
-pub fn row_order(spec: &QuerySpec, a: (&Value, i64), b: (&Value, i64)) -> std::cmp::Ordering {
+pub fn row_order(
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    a: (&Value, i64),
+    b: (&Value, i64),
+) -> std::cmp::Ordering {
     let by_sort = match &spec.sort {
         None => std::cmp::Ordering::Equal,
-        Some(s) if s.descending => b.0.cmp(a.0),
-        Some(_) => a.0.cmp(b.0),
+        Some(s) => {
+            let ty = resource
+                .field(&s.field)
+                .map_or(ColumnType::Integer, |f| f.ty);
+            let o = value_cmp(ty, a.0, b.0);
+            if s.descending { o.reverse() } else { o }
+        }
     };
     by_sort.then_with(|| key_cmp(a.1, b.1))
 }
 
-/// Camunda wildcard match (the semantics [`like_to_glob`] compiles).
+/// The one ordering of two values of a field of type `ty`: unsigned for
+/// engine keys, SQLite BINARY order otherwise.
+pub fn value_cmp(ty: ColumnType, a: &Value, b: &Value) -> std::cmp::Ordering {
+    match (ty, a, b) {
+        (ColumnType::Key, Value::Int(x), Value::Int(y)) => key_cmp(*x, *y),
+        _ => a.cmp(b),
+    }
+}
+
+/// Camunda wildcard match (`*` any run, `?` one character, `\` escapes).
 pub fn like_matches(pattern: &str, text: &str) -> bool {
     #[derive(Clone, Copy, PartialEq)]
     enum Tok {
@@ -328,11 +353,11 @@ pub fn like_matches(pattern: &str, text: &str) -> bool {
 /// The reference (in-memory) semantics of one predicate over a field value:
 /// exactly what the compiled SQL computes. Used for residual evaluation and by
 /// the differential harness.
-pub fn eval_predicate(value: &Value, p: &Predicate) -> bool {
+pub fn eval_predicate(ty: ColumnType, value: &Value, p: &Predicate) -> bool {
     let first = p.values.first();
     let cmp = |want: fn(std::cmp::Ordering) -> bool| match (value, first) {
         (Value::Null, _) | (_, None) => false,
-        (v, Some(x)) => want(v.cmp(x)),
+        (v, Some(x)) => want(value_cmp(ty, v, x)),
     };
     match p.op {
         Op::Eq => cmp(|o| o.is_eq()),

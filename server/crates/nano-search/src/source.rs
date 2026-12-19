@@ -185,7 +185,7 @@ mod tests {
         fields: &[FieldDecl {
             name: "jobKey",
             column: "key",
-            ty: ColumnType::Integer,
+            ty: ColumnType::Key,
             ops: &[Op::Eq],
             sortable: true,
         }],
