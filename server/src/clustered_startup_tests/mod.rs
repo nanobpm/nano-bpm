@@ -27156,6 +27156,13 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
         serde_json::json!({"elementInstanceKey": eis[0], "processInstanceKey": {"$in": pis}}),
         serde_json::json!({"processInstanceKey": {"$in": pis}, "waitStateType": "JOB"}),
         serde_json::json!({"processInstanceKey": pis[2], "waitStateType": "TIMER"}),
+        // #3643: the root-tree scope (top-level instances are their own root).
+        serde_json::json!({"rootProcessInstanceKey": pis[1]}),
+        serde_json::json!({"rootProcessInstanceKey": {"$in": [pis[0], pis[2], "999"]}}),
+        serde_json::json!({"rootProcessInstanceKey": {"$neq": pis[0]}}),
+        serde_json::json!({"rootProcessInstanceKey": "12345"}),
+        serde_json::json!({"rootProcessInstanceKey": pis[0], "processInstanceKey": pis[1]}),
+        serde_json::json!({"rootProcessInstanceKey": pis[2], "elementInstanceKey": eis[0]}),
     ];
     for f in filters {
         let fm: models::ElementInstanceWaitStateFilter =
@@ -27170,6 +27177,10 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
                     &fm.element_instance_key,
                     &w.element_instance_key.0,
                 ) && query::match_wait_state_type(&fm.wait_state_type, &ws_type(w).to_string())
+                    && query::match_process_instance_key(
+                        &fm.root_process_instance_key,
+                        &w.process_instance_key.0,
+                    )
             })
             .map(id)
             .collect();
