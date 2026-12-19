@@ -1628,4 +1628,29 @@ mod end_date_tests {
             running.end_date_ms.map(|v| v as i64)
         ));
     }
+
+    /// #3708: the process-instance matcher itself honours `endDate`, so a
+    /// regression that stops wiring the field (e.g. matching against `None`)
+    /// is caught, not just the generic date helper.
+    #[test]
+    fn matcher_honours_end_date_filter() {
+        let store = readstore::ReadStore::open(None).unwrap();
+        let f = models::ProcessInstanceFilter {
+            end_date: Some(models::DateTimeFilterProperty::DateTimeUtc(
+                chrono::DateTime::<chrono::Utc>::from_timestamp_millis(5_000).unwrap(),
+            )),
+            ..models::ProcessInstanceFilter::new()
+        };
+        let m = ProcessInstanceMatcher::new(&f, &store);
+        let hit = |r: &readstore::ProcessInstanceRow| {
+            m.matches(
+                r,
+                ProcessInstanceStatePolicy::HonourFilter,
+                BatchHierarchyPolicy::HonourFilters,
+            )
+        };
+        assert!(hit(&row(1, Some(5_000))), "matching terminal instance");
+        assert!(!hit(&row(2, Some(6_000))), "non-matching terminal instance");
+        assert!(!hit(&row(3, None)), "running instance has no endDate");
+    }
 }
