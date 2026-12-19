@@ -20646,9 +20646,13 @@ impl ServerImpl {
         use forwarded_evaluation_dedupe::{Claim, await_outcome};
         match claim {
             None => self.apply_forwarded_instance_less_create(command).await,
-            Some(Claim::Run(tx)) => {
+            Some(Claim::Run(run)) => {
                 let outcome = self.apply_forwarded_instance_less_create(command).await;
-                tx.send_replace(Some(outcome.clone()));
+                self.forwarded_evaluations.publish(
+                    run,
+                    outcome.clone(),
+                    forwarded_evaluation_outcome_bytes(&outcome),
+                );
                 outcome
             }
             Some(Claim::Wait(rx)) => await_outcome(rx)
@@ -20691,37 +20695,36 @@ impl ServerImpl {
         let dedupe =
             link.supports(nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_DEDUPE);
         let forward_id = dedupe.then(|| uuid::Uuid::new_v4().to_string());
-        let first = link
-            .forward_instance_less_create(command.clone(), forward_id.clone(), false, deadline)
-            .await;
-        drop(link);
-        let result = match (first, forward_id) {
-            (Err(e), Some(id)) if e.outcome_unknown() => {
-                tracing::warn!(
-                    node,
-                    error = %e,
-                    "forwarded evaluation outcome unknown; recovering it from the leader"
-                );
-                // Only a link that (still) advertises dedupe may carry the
-                // recovery: a node restarted on an older binary would ignore
-                // `recoverOnly` and apply the evaluation again.
-                let recovery = match self.peer_link(node).await {
-                    Ok(link)
-                        if link.supports(
-                            nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
-                        ) =>
-                    {
-                        Some(
-                            link.forward_instance_less_create(command, Some(id), true, deadline)
-                                .await,
-                        )
-                    }
-                    _ => None,
-                };
-                recovered_evaluation_result(e, recovery)
+        let used = link.clone();
+        let first =
+            link.forward_instance_less_create(command.clone(), forward_id.clone(), false, deadline);
+        let result = forward_evaluation_with_recovery(first, forward_id, |id, e| async move {
+            tracing::warn!(
+                node,
+                error = %e,
+                "forwarded evaluation outcome unknown; recovering it from the leader"
+            );
+            // A timed-out link stays cached as connected: retire exactly it
+            // so the recovery redials instead of reusing the stalled socket.
+            self.peers.drop_link_if_same(node, &used).await;
+            // Only a link that (still) advertises dedupe may carry the
+            // recovery: a node restarted on an older binary would ignore
+            // `recoverOnly` and apply the evaluation again.
+            match self.peer_link(node).await {
+                Ok(link)
+                    if link.supports(
+                        nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
+                    ) =>
+                {
+                    Some(
+                        link.forward_instance_less_create(command, Some(id), true, deadline)
+                            .await,
+                    )
+                }
+                _ => None,
             }
-            (first, _) => first,
-        };
+        })
+        .await;
         forwarded_evaluation_result(result)
     }
 
@@ -37927,6 +37930,46 @@ fn forwarded_evaluation_result(
 /// transport failure — even a pre-send `NotSent` — keeps the original
 /// unknown-outcome error, since the first attempt may have committed and a
 /// retryable 503 would invite a duplicate evaluation.
+/// Sends a forwarded evaluation and, when its outcome is unknown after the
+/// send and it carries a forward id, recovers that outcome under the SAME id
+/// (#3692). `recover` gets the id and the first error's text and returns the
+/// recovery reply, or `None` when it could not send one.
+async fn forward_evaluation_with_recovery<F, R, RF>(
+    first: F,
+    forward_id: Option<String>,
+    recover: R,
+) -> Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>
+where
+    F: std::future::Future<
+            Output = Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+        >,
+    R: FnOnce(String, String) -> RF,
+    RF: std::future::Future<
+            Output = Option<
+                Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+            >,
+        >,
+{
+    match (first.await, forward_id) {
+        (Err(e), Some(id)) if e.outcome_unknown() => {
+            let recovery = recover(id, e.to_string()).await;
+            recovered_evaluation_result(e, recovery)
+        }
+        (first, _) => first,
+    }
+}
+
+/// The retained size of a leader-side forwarded evaluation outcome (#3692
+/// review): its encoded reply, or its error message.
+fn forwarded_evaluation_outcome_bytes(
+    outcome: &Result<ForwardedEvaluationReply, (u16, String)>,
+) -> usize {
+    match outcome {
+        Ok(reply) => serde_json::to_vec(reply).map_or(usize::MAX, |v| v.len()),
+        Err((_, message)) => message.len(),
+    }
+}
+
 fn recovered_evaluation_result(
     first: nano_server_raft::peer::PeerError,
     recovery: Option<Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>>,
