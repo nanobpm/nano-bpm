@@ -3417,7 +3417,7 @@ fn element_instance_state_from(code: i64) -> ElementInstanceState {
 /// milliseconds) are identical, so the projection code above is unchanged.
 #[cfg(not(target_arch = "wasm32"))]
 fn now_ms() -> u64 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     if let Some(fixed) = test_clock::fixed() {
         return fixed;
     }
@@ -3430,7 +3430,7 @@ fn now_ms() -> u64 {
 /// Test-only observation-time override for [`now_ms`] (#2960 review): pins
 /// the batch clock per thread so fallback-instant tests assert exact values
 /// instead of wall-clock windows (which a backwards clock step breaks).
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(any(test, feature = "test-clock"), not(target_arch = "wasm32")))]
 mod test_clock {
     use std::cell::Cell;
 
@@ -3443,9 +3443,20 @@ mod test_clock {
     }
 
     /// Sets (or clears, with `None`) this thread's projection clock.
-    pub(super) fn set(at: Option<u64>) {
+    pub(crate) fn set(at: Option<u64>) {
         FIXED.with(|c| c.set(at));
     }
+}
+
+/// Pins (or, with `None`, releases) the calling thread's projection clock.
+///
+/// Only with the off-by-default `test-clock` feature, for cross-crate tests
+/// that compare two independently projected stores (engine-wasm's search
+/// parity suite): end dates are stamped at projection time, so two stores
+/// built a few milliseconds apart would otherwise disagree (#3708).
+#[cfg(all(feature = "test-clock", not(target_arch = "wasm32")))]
+pub fn set_test_projection_clock(at: Option<u64>) {
+    test_clock::set(at);
 }
 
 /// `wasm32-unknown-unknown` has no platform clock — `std::time::SystemTime::now()`
