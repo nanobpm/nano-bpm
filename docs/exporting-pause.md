@@ -4,8 +4,12 @@ Nano serves the Camunda exporting control API (#3276):
 
 - `POST /v2/exporting/pause` hard-pauses exporting on every partition.
 - `POST /v2/exporting/resume` resumes it.
-- `GET /v2/exporting` reports the aggregated phase (`MIXED` unless every
-  replica agrees).
+- `GET /v2/exporting` reports the aggregated phase across partitions
+  (`MIXED` unless every partition agrees). The status is **leader-confirmed**:
+  each partition's phase is read from its leader after a read barrier, not
+  from every replica (#3740). A lagging follower may briefly still be
+  exporting while the endpoint returns `PAUSED`, so do not treat the response
+  as confirmation from every replica.
 
 With authorizations enabled, all three endpoints require `EXPORTER:PAUSE`
 (Zeebe's permission). A caller without it gets `403 FORBIDDEN` and no phase,
