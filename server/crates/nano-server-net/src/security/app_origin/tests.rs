@@ -2155,6 +2155,38 @@ fn app_origin_without_console_login_is_refused() {
     );
 }
 
+/// Review #3371 (round 12): with app isolation, a password sign-in revokes
+/// the browser's existing session, so it applies the session provenance
+/// rule: a cross-origin `Referer` alone (or no provenance at all) cannot
+/// sign in, and the existing session is kept.
+#[tokio::test]
+async fn isolated_sign_in_requires_session_provenance() {
+    let login = login(Some("https://apps.example.com"));
+    let app = console_login::router(login.clone());
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    for referer in [
+        Some("https://apps.example.com/console/app-view/acme/"),
+        None,
+    ] {
+        let mut b = Request::post(console_login::LOGIN_PATH)
+            .header(header::HOST, CONSOLE_HOST)
+            .header(header::COOKIE, cookie.as_str())
+            .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded");
+        if let Some(r) = referer {
+            b = b.header(header::REFERER, r);
+        }
+        let r = send(
+            &app,
+            b.body(Body::from("username=alice&password=pw-pw-pw-pw"))
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(r.status(), StatusCode::FORBIDDEN, "{referer:?}");
+        assert!(login.sessions().lookup(&n.id).is_some(), "session kept");
+    }
+}
+
 /// Review #3371 (round 7): without app isolation, signing in again leaves
 /// the previous session live (its open streams are not disconnected).
 #[tokio::test]

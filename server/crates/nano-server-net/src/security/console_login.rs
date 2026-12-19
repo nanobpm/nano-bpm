@@ -650,14 +650,8 @@ fn request_parts<'a>(headers: &'a HeaderMap, uri: &'a Uri) -> RequestParts<'a> {
     )
 }
 
-/// Same-origin (or operator-allowed) browser provenance, as for Basic.
-fn provenance_ok(login: &ConsoleLogin, headers: &HeaderMap, uri: &Uri) -> bool {
-    let parts = request_parts(headers, uri);
-    super::basic::browser_origin_permitted(&parts, &login.allowed_origins)
-}
-
 /// Provenance for the gate-exempt handlers that act on the session cookie
-/// (`/console/auth/session`, `/console/auth/logout`): the same rule as
+/// (sign-in, `/console/auth/session`, `/console/auth/logout`): the same rule as
 /// [`super::session::SessionProvider`], so app UI isolation applies (#2854).
 fn session_provenance_ok(login: &ConsoleLogin, headers: &HeaderMap, uri: &Uri) -> bool {
     let parts = request_parts(headers, uri);
@@ -732,7 +726,7 @@ async fn login_form(
             login_page_html(&login, &return_to, Some("Password sign-in is not enabled.")),
         );
     };
-    if !provenance_ok(&login, &headers, &uri) {
+    if !session_provenance_ok(&login, &headers, &uri) {
         return html(
             StatusCode::FORBIDDEN,
             login_page_html(
