@@ -639,7 +639,7 @@ async fn fence_using_collections_do_not_block_the_peer_reader() {
             let link = link.clone();
             tokio::spawn(async move {
                 let _ = link
-                    .collect_instance_facts(serde_json::json!({ "kind": "activeInstances" }))
+                    .collect_instance_facts(serde_json::json!({ "kind": "activeInstances" }), None)
                     .await;
             })
         },

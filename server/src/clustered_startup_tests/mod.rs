@@ -27558,6 +27558,7 @@ fn observer_definition_mirror_token_tracks_every_mirror_input() {
         let t = crate::observer_definition_mirror_token(&s);
         assert!(!seen.contains(&t), "mutation did not move the token");
         seen.push(t);
+    }
 }
 
 /// #3479 review: a self-promotion re-validates its claim under the rebuild
