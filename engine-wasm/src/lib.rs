@@ -2766,10 +2766,23 @@ mod tests {
         );
         assert!(std::rc::Rc::ptr_eq(&a.defs, &b.defs));
         assert_eq!(a.process_ids(), r#"["p3827"]"#);
+        let mut plain = TestEngine::new();
+        let expected = parse(&plain.deploy(xml).unwrap());
+        let expected_events = parse(&plain.events().unwrap());
+        assert_eq!(expected["processIds"], serde_json::json!(["p3827"]));
         for _ in 0..3 {
             let mut engine = TestEngine::new();
             let out = parse(&engine.deploy_parsed(&a).unwrap());
-            assert_eq!(out["processIds"], serde_json::json!(["p3827"]));
+            assert_eq!(out, expected, "response must match a plain deploy");
+            assert_eq!(
+                parse(&engine.events().unwrap()),
+                expected_events,
+                "emitted events must match a plain deploy"
+            );
+            // The definition is registered: an instance can start from it.
+            assert!(engine
+                .create_instance("p3827", "{}", None, None, None)
+                .is_ok());
         }
         assert!(ParsedDefinitions::parse_inner("<nope/>").is_err());
     }
