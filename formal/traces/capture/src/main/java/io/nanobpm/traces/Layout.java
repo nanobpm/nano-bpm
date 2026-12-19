@@ -146,7 +146,45 @@ final class Layout {
     if (end < 0) {
       throw new IOException("no closing definitions tag");
     }
-    return stripped.substring(0, end) + di + stripped.substring(end);
+    return stripped.substring(0, end)
+        + uniqueIds(di, modelIds(stripped))
+        + stripped.substring(end);
+  }
+
+  private static final Pattern ID_ATTR = Pattern.compile("(\\sid=\")([^\"]*)(\")");
+
+  /** Every {@code id} attribute value in the model that keeps its place (diagrams stripped). */
+  private static Set<String> modelIds(final String stripped) throws IOException {
+    final Set<String> ids = new HashSet<>();
+    final org.w3c.dom.NodeList all = parse(stripped).getElementsByTagName("*");
+    for (int i = 0; i < all.getLength(); i++) {
+      final String id = ((Element) all.item(i)).getAttribute("id");
+      if (!id.isEmpty()) {
+        ids.add(id);
+      }
+    }
+    return ids;
+  }
+
+  /**
+   * Gives every generated DI element (diagram, plane, shape, edge) a document-unique id: an id
+   * already taken by the model or by an earlier generated element gets the first free
+   * {@code _N} suffix (N from 2), so an element drawn in several planes, or a model id that happens
+   * to look like a generated one, never yields duplicate XML ids.
+   */
+  static String uniqueIds(final CharSequence di, final Set<String> reserved) {
+    final Set<String> used = new HashSet<>(reserved);
+    final Matcher m = ID_ATTR.matcher(di);
+    final StringBuilder out = new StringBuilder();
+    while (m.find()) {
+      String id = m.group(2);
+      for (int n = 2; !used.add(id); n++) {
+        id = m.group(2) + "_" + n;
+      }
+      m.appendReplacement(out, Matcher.quoteReplacement(m.group(1) + id + m.group(3)));
+    }
+    m.appendTail(out);
+    return out.toString();
   }
 
   private static String suffix(final int n) {
@@ -294,14 +332,6 @@ final class Layout {
     return opaque;
   }
 
-  /**
-   * Suffixes every DI element id in one plane's content with the plane's suffix, so an element
-   * drawn in several planes (a process two collaborations share) keeps document-unique DI ids.
-   */
-  private static String uniqueDiIds(final CharSequence content, final String suffix) {
-    return content.toString().replace("_di\" bpmnElement=\"", "_di" + suffix + "\" bpmnElement=\"");
-  }
-
   private static void diagram(
       final StringBuilder di,
       final String suffix,
@@ -318,8 +348,8 @@ final class Layout {
         .append("\" bpmnElement=\"")
         .append(owner)
         .append("\">\n")
-        .append(uniqueDiIds(shapes, suffix))
-        .append(uniqueDiIds(edges, suffix))
+        .append(shapes)
+        .append(edges)
         .append("    </bpmndi:BPMNPlane>\n  </bpmndi:BPMNDiagram>\n");
   }
 

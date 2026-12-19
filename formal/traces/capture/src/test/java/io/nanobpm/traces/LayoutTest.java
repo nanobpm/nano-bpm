@@ -316,6 +316,32 @@ public class LayoutTest {
   }
 
   @Test
+  public void generatedDiIdsNeverCollideWithModelIds() throws IOException {
+    final String collabs =
+        """
+          <bpmn:collaboration id="c1">
+            <bpmn:participant id="poolP1" processRef="p" />
+          </bpmn:collaboration>
+          <bpmn:collaboration id="c2">
+            <bpmn:participant id="poolP2" processRef="p" />
+          </bpmn:collaboration>
+        """;
+    final String laid =
+        Layout.addDi(
+            model("")
+                .replace("<bpmn:process id=\"p\"", collabs + "<bpmn:process id=\"p\"")
+                .replace("\"inner\"", "\"start_di_2\"")
+                .replace("\"loop\"", "\"a_di\"")
+                .replace("\"f1\"", "\"nano_harvest_plane_2\""));
+    Scenarios.requireDi(laid, DIR);
+    final Matcher ids = Pattern.compile(" id=\"([^\"]+)\"").matcher(laid);
+    final Set<String> seen = new HashSet<>();
+    while (ids.find()) {
+      assertTrue("duplicate id " + ids.group(1), seen.add(ids.group(1)));
+    }
+  }
+
+  @Test
   public void givesAProcessOutsideTheCollaborationItsOwnDiagram() throws IOException {
     final String collab =
         """
