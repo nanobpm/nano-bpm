@@ -17552,7 +17552,8 @@ mod tests {
     /// keeps the previous release's shape.
     #[test]
     fn usage_assigned_at_marked_entry_is_rejected_by_previous_release_decoder() {
-        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION;
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 =
+            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION;
         let cluster_version = |json: &str| -> u32 {
             serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
                 .as_u64()
@@ -17636,7 +17637,7 @@ mod tests {
         assert_eq!(
             cluster_version_for(
                 false, false, false, false, true, false, false, false, false, false, false, false,
-                false
+                false, false
             ),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
