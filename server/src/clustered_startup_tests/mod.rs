@@ -19326,6 +19326,44 @@ async fn owned_partitions_raft_fence_fails_closed_while_follower_owner_apply_is_
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3479 review: a promotion adopted while the follower owner's read-index
+/// request is in flight changes the partition's lineage (a fresh log restarts
+/// indices), so the fence fails closed instead of comparing the old log's
+/// applied index with the rebuilt leader's read index. Without the lineage
+/// check the fence returns Ok and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_fails_closed_on_a_rebuild_during_the_probe() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+    n0.owned_partitions_raft_fence_promote_during_probe
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let rebuilt = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("a lineage change during the probe must fail closed");
+    assert_eq!(rebuilt.0, 503, "{rebuilt:?}");
+    assert!(rebuilt.1.contains("lineage"), "{rebuilt:?}");
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479 review: the pure lineage decision rejects a replaced or retired
+/// local group and any term or epoch mismatch, before or after the wait.
+#[test]
+fn follower_fence_lineage_holds_only_on_one_live_lineage() {
+    let l = ReadLineage { term: 3, epoch: 1 };
+    assert!(follower_fence_lineage_holds(l, l, true));
+    assert!(!follower_fence_lineage_holds(l, l, false));
+    let other_term = ReadLineage { term: 4, epoch: 1 };
+    let other_epoch = ReadLineage { term: 3, epoch: 2 };
+    for x in [other_term, other_epoch] {
+        assert!(!follower_fence_lineage_holds(l, x, true));
+        assert!(!follower_fence_lineage_holds(x, l, true));
+    }
+}
+
 /// Whether every replica of partitions 1 and 2 lacks `process_id`.
 async fn rf3_missing_outside_partition0(nodes: [&ServerImpl; 3], process_id: &str) -> bool {
     for p in [1u64, 2] {

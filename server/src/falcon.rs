@@ -2377,10 +2377,16 @@ async fn handle_client_frame_body(
             // A gateway collecting a DRD `deleteHistory` batch (#2478
             // review): this node's evaluations, live and archived, behind its
             // own Raft fence — or a non-200, never a partial list.
-            let keys = server
-                .local_decision_requirements_history_keys(decision_requirements_key)
-                .await;
-            conn.send(key_listing_reply(corr, page, keys));
+            // Spawned (#3479 review): its fence may probe a peer's Raft
+            // leader whose reader awaits a reciprocal collection on this link.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server
+                    .local_decision_requirements_history_keys(decision_requirements_key)
+                    .await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
         ClientFrame::ForwardInstanceLessCreate {
             corr,
@@ -2434,16 +2440,28 @@ async fn handle_client_frame_body(
             // A gateway collecting a filtered decision-deletion batch (#3206
             // review): this node's matching evaluations, live and archived,
             // behind its own Raft fence — or a non-200, never a partial list.
-            let keys = server.local_decision_evaluation_keys_json(filter).await;
-            conn.send(key_listing_reply(corr, page, keys));
+            // Spawned (#3479 review), like the listing above.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server.local_decision_evaluation_keys_json(filter).await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
         ClientFrame::CollectInstanceFacts { corr, query, page } => {
             // A gateway collecting statistics or a batch selection across
             // every owner (#3282): this node's facts, behind its own Raft
             // fence — or a non-200, never a partial list.
             // With a `page` request (#3411), one byte-bounded fact page.
-            let facts = server.local_instance_facts_json(query).await;
-            conn.send(fact_listing_reply(corr, page, facts));
+            // Spawned (#3479 review): reciprocal collections after leadership
+            // transfers would otherwise park both readers behind each other's
+            // leader probe.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let facts = server.local_instance_facts_json(query).await;
+                conn.send(fact_listing_reply(corr, page, facts));
+            });
         }
         ClientFrame::QueryUsageMetrics {
             corr,
