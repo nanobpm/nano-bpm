@@ -440,10 +440,8 @@ impl Engine {
         // estimated up front, so a releasing command that already spent
         // part of its budget never starts it inline (r4979434019,
         // r4985072302). The fresh chunk always starts it (forced progress).
-        let start_fits = match budget {
-            Some((_, Some(_), _)) => emitted == 0 && fresh,
-            _ => true,
-        };
+        let byte_bounded = matches!(budget, Some((_, Some(_), _)));
+        let start_fits = message_start_lock::admit_live_start(byte_bounded, emitted, fresh);
         if emitted < total || more || (selected.is_some() && !start_fits) {
             self.record_deferred_start_drain(log, process_id, correlation_key);
             return;
