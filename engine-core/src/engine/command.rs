@@ -3110,7 +3110,9 @@ impl Engine {
                         // subscription stays `Open` for a future message but this
                         // one does not re-correlate on resume. Drop-on-suspend is
                         // the documented suspension semantics for messages.
-                        if self.instance_is_halted(instance_key) {
+                        if self.instance_is_halted(instance_key)
+                            || self.subscription_frozen(instance_key, element_instance_key)
+                        {
                             continue;
                         }
                         // The instance lives on this partition: correlate and
@@ -3535,7 +3537,8 @@ impl Engine {
                         s.state == state::MessageSubscriptionState::Opening
                             && !s.correlated_message_keys.contains(&message_key)
                     })
-                    && !self.instance_is_halted(instance_key);
+                    && !self.instance_is_halted(instance_key)
+                    && !self.subscription_frozen(instance_key, element_instance_key);
                 if advance {
                     // The continuation metadata the canonical (message-partition)
                     // record forwards can be stale: a migration re-points the

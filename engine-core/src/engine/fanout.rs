@@ -388,6 +388,9 @@ impl Engine {
         let element_instance_key = subscription.element_instance_key;
         let element_id: ElementId = subscription.element_id.clone();
         let kind = subscription.kind.clone();
+        if self.subscription_frozen(instance_key, element_instance_key) {
+            return;
+        }
         if self
             .event_gateway_trigger_target(instance_key, element_instance_key, &element_id)
             .is_some()
