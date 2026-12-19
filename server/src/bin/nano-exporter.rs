@@ -656,11 +656,11 @@ struct ArchiveDir {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum CrashPoint {
     /// The watermark is durable, the content is not written.
-    AfterWatermark,
+    Watermark,
     /// Watermark and content are durable, the ack is not sent.
-    AfterContent,
+    Content,
     /// A reservation's proof marker is durable, its fence is not (#3621).
-    AfterProof,
+    Proof,
 }
 
 /// One partition's writer (opened lazily), durable generation watermark and
@@ -981,10 +981,10 @@ impl ArchiveDir {
         persist_newest(&self.dir, partition, generation)?;
         slot.newest = Some(generation);
         slot.committed = None;
-        self.maybe_crash(CrashPoint::AfterWatermark)?;
+        self.maybe_crash(CrashPoint::Watermark)?;
         Self::writer(slot)?.append(lines, at)?;
         // A crashed process forgets what it committed.
-        self.maybe_crash(CrashPoint::AfterContent)?;
+        self.maybe_crash(CrashPoint::Content)?;
         slot.committed = Some((generation, digest));
         Self::remember(
             slot,
@@ -1028,6 +1028,13 @@ impl ArchiveDir {
         };
         let slot = &mut *slot;
         self.open_slot(slot, partition)?;
+        // The proof requirement is sticky: once a proving writer reserved
+        // the current epoch, a later non-proving reservation (an older node)
+        // must not lift it, or a delayed legacy request of the new epoch
+        // could land past a recorded coverage boundary (#3621). The older
+        // node's unproved appends are then fenced until a proving writer
+        // takes over again.
+        let proving = proving || slot.proof;
         let epoch = next_reserved_epoch(
             slot.fence,
             slot.newest.map(|g| g.epoch),
@@ -1050,7 +1057,7 @@ impl ArchiveDir {
             proved.push(epoch);
         }
         persist_text(&self.dir, &proof_path, &proof_text(&proved))?;
-        self.maybe_crash(CrashPoint::AfterProof)?;
+        self.maybe_crash(CrashPoint::Proof)?;
         persist_text(
             &self.dir,
             &fence_path(&self.dir, partition),
@@ -2625,7 +2632,7 @@ mod tests {
     /// instance never lands after (and so shadows) a newer one.
     #[test]
     fn a_crash_at_any_ack_step_loses_nothing_and_never_lets_an_older_snapshot_win() {
-        for point in [CrashPoint::AfterWatermark, CrashPoint::AfterContent] {
+        for point in [CrashPoint::Watermark, CrashPoint::Content] {
             let dir = tempfile::tempdir().unwrap();
             let snap = |v: &str| {
                 vec![serde_json::json!({"format": 1, "instanceKey": 1, "v": v, "tables": {"process_instances": [{"key": 1, "state": 1}]}}).to_string()]
@@ -2704,7 +2711,7 @@ mod tests {
     /// never acknowledged on a copy that may not be durable.
     #[test]
     fn a_failed_write_is_not_acknowledged_by_an_exact_retry() {
-        for point in [CrashPoint::AfterWatermark, CrashPoint::AfterContent] {
+        for point in [CrashPoint::Watermark, CrashPoint::Content] {
             let dir = tempfile::tempdir().unwrap();
             let ad = ArchiveDir::new(dir.path().to_path_buf());
             let a = vec![serde_json::json!({"instanceKey": 1}).to_string()];
@@ -2868,7 +2875,7 @@ mod tests {
     /// remembered copy of its instances first, so A → failed B → A writes A.
     #[test]
     fn a_failed_write_forgets_overlapping_remembered_copies() {
-        for point in [CrashPoint::AfterWatermark, CrashPoint::AfterContent] {
+        for point in [CrashPoint::Watermark, CrashPoint::Content] {
             let dir = tempfile::tempdir().unwrap();
             let ad = ArchiveDir::new(dir.path().to_path_buf());
             ad.append(3, &rec(1, "a"), Some(NODE_MS), g(1, 1)).unwrap();
@@ -3050,10 +3057,27 @@ mod tests {
         ad.append_proved(3, &rec(2, "new"), Some(NODE_MS + 2), g(11, 1), Some(11))
             .unwrap();
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS + 2]);
-        // A non-proving reservation lifts the requirement.
+        // A later non-proving reservation (an older node) does not lift the
+        // requirement, across a restart too: a delayed legacy request of the
+        // new epoch stays fenced.
         let (e2, _) = ad.reserve_epoch(3, None).unwrap();
-        ad.append(3, &rec(3, "plain"), Some(NODE_MS + 3), g(e2, 1))
+        assert_eq!(e2, 12);
+        assert!(matches!(
+            ad.append(3, &rec(3, "legacy"), Some(NODE_MS + 3), g(e2, 9)),
+            Err(AppendError::Superseded { .. })
+        ));
+        drop(ad);
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        assert!(matches!(
+            ad.append(3, &rec(3, "legacy"), Some(NODE_MS + 3), g(e2, 9)),
+            Err(AppendError::Superseded { .. })
+        ));
+        ad.append_proved(3, &rec(3, "new"), Some(NODE_MS + 3), g(e2, 1), Some(e2))
             .unwrap();
+        assert_eq!(
+            manifest_times(dir.path()),
+            vec![NODE_MS, NODE_MS + 2, NODE_MS + 3]
+        );
     }
 
     /// #3621: a crash after the new proof marker is durable but before the
@@ -3065,7 +3089,7 @@ mod tests {
             let dir = tempfile::tempdir().unwrap();
             let ad = ArchiveDir::new(dir.path().to_path_buf());
             let (epoch, _) = ad.reserve_epoch_proving(3, None, true).unwrap();
-            ad.crash_at(Some(CrashPoint::AfterProof));
+            ad.crash_at(Some(CrashPoint::Proof));
             assert!(ad.reserve_epoch_proving(3, None, proving).is_err());
             drop(ad);
             let ad = ArchiveDir::new(dir.path().to_path_buf());
