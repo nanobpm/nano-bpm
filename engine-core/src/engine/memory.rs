@@ -1613,16 +1613,36 @@ impl Engine {
 /// `FormatMismatch` (and fall back to replay, which rejects the definition,
 /// fail closed) rather than fail mid-decode. Before any script tool the
 /// snapshot keeps the version the earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 10;
+///
+/// Version `11` is written once the partition has applied or staged the
+/// enforcement policy (`State::enforcement_policy_required`, #3455), whatever
+/// other latch is set. v0.21 through v0.24.1 read up to version `10`, and
+/// those before v0.24.1 decode the policy but run no per-command check: a node
+/// downgraded onto such a snapshot would apply attributed commands unchecked.
+/// Writing v11 makes every one of them refuse the snapshot as
+/// `FormatMismatch`. That rejection alone does not refuse the downgrade: the
+/// fallback is journal replay, and the engine events it replays carry no Raft
+/// cluster-version stamp. The downgrade is refused separately by the retained
+/// Raft log, whose policy-bearing entries carry a cluster version those
+/// releases refuse on log reload (fail closed). Version `8` is therefore no
+/// longer written; this build still reads it.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 11;
+
+/// The snapshot format version written once a script-task ad-hoc tool was
+/// deployed or staged but the enforcement policy never was (#3455): the
+/// newest format a release before #3455 reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION: u32 = 10;
 
 /// The snapshot format version written once identity revisions were
 /// depended on but no script-task ad-hoc tool ever was (#2906): the newest
 /// format a pre-#2906 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION: u32 = 9;
 
-/// The snapshot format version written once the enforcement policy was
-/// applied or staged but identity revisions never were (#2803): the newest
-/// format a pre-#2803 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+/// The snapshot format version written by #2827 through #2906 once the
+/// enforcement policy was applied or staged but identity revisions never
+/// were: the newest format a pre-#2803 build reads. No longer written (the
+/// policy now writes [`SNAPSHOT_FORMAT_VERSION`], #3455) but still read. See
+/// [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION: u32 = 8;
 
 /// The snapshot format version written once a fan-out continuation was
@@ -1641,12 +1661,12 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a script-task
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the enforcement
+/// policy was ever applied or staged (#3455), else
+/// [`PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION`] once a script-task
 /// ad-hoc tool was ever deployed or staged (#2906), else
 /// [`PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION`] once the state depends
 /// on identity revisions (#2803), else
-/// [`PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION`] once the enforcement
-/// policy was ever applied or staged (#2827), else
 /// [`PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION`] once a fan-out
 /// continuation was ever recorded (#2660), else
 /// [`PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION`] once
@@ -1663,12 +1683,12 @@ pub const fn snapshot_format_version(
     identity_revision_latched: bool,
     adhoc_script_tools_latched: bool,
 ) -> u32 {
-    if adhoc_script_tools_latched {
+    if enforcement_policy_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if adhoc_script_tools_latched {
+        PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
     } else if identity_revision_latched {
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
-    } else if enforcement_policy_latched {
-        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
     } else if fanout_continuations_latched {
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     } else if start_dispatch_ack_latched {

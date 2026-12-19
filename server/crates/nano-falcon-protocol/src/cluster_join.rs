@@ -441,14 +441,34 @@ pub const FEATURE_IDENTITY: &str = "identity-v1";
 /// unauthorized command its upgraded peers refuse, diverging their journals.
 /// Every gate keyed on this constant (the policy command's readiness, the
 /// outbound entry/install gate, peer admission once the policy is latched)
-/// therefore excludes them. The previous token is still advertised
-/// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE`]) so an older leader that
-/// requires it keeps admitting this binary during a rolling upgrade.
-pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v2";
+/// therefore excludes them.
+///
+/// `-v3` (#3455): this binary also reads policy-bearing entries stamped
+/// `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` and snapshots written at
+/// snapshot format 11. v0.24.1 advertises `-v2` but refuses both, so the
+/// gates exclude it too.
+///
+/// This binary advertises ONLY `-v3`, never the older tokens
+/// ([`RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE`],
+/// [`RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE`]) (#3455 review). An older
+/// leader gates the policy command on every peer advertising ITS token; were
+/// this binary to advertise it, a v0.24.1 (or earlier) leader in a rolling
+/// upgrade would accept the policy before every peer advertises `-v3`. Not
+/// advertising them makes such a leader refuse the policy until the whole
+/// cluster runs this build. The cost: a cluster that already applied the
+/// policy on an older release no longer admits this binary mid-roll, so it
+/// upgrades by a coordinated full-cluster restart (docs/upgrading.md).
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v3";
+
+/// The #2828 enforcement-policy token (enforces, but reads only the previous
+/// policy stamp and snapshot format): what a v0.24.1 peer advertises and its
+/// leader's gates require. Neither advertised nor required by this build.
+pub const RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE: &str = "authz-enforcement-policy-v2";
 
 /// The pre-#2828 enforcement-policy token (decode only, no per-command
-/// checks): advertised for older peers' gates, never required by this build.
-pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE: &str = "authz-enforcement-policy-v1";
+/// checks): what v0.21–v0.24.0 peers advertise and their leaders' gates
+/// require. Neither advertised nor required by this build.
+pub const RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE: &str = "authz-enforcement-policy-v1";
 
 /// Identity revisions (#2803): this binary decodes and folds partition 0's
 /// identity revision on `Event::IdentityChanged`, `Command::Identity`'s
@@ -540,7 +560,6 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_START_ADMISSION_SHED,
     FEATURE_IDENTITY,
     FEATURE_CALLER_ATTRIBUTION,
-    FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
@@ -896,15 +915,44 @@ mod tests {
     #[test]
     fn enforcement_gate_excludes_decode_only_releases() {
         assert_ne!(
-            FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY, RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
             "a pre-#2828 peer would pass the enforcement gate"
         );
         assert_eq!(
-            FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+            RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
             "authz-enforcement-policy-v1"
         );
         assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY));
-        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE));
+    }
+
+    /// #3455: v0.24.1 advertises `-v2` but cannot read the policy stamp and
+    /// snapshot format this build writes, so every policy gate requires a
+    /// newer token. #3455 review: this binary must NOT advertise `-v2` (or
+    /// `-v1`): an older leader gates the policy command on every peer
+    /// advertising its own token, so advertising it would let a v0.24.1
+    /// leader accept the policy mid-roll before every peer has `-v3`.
+    #[test]
+    fn enforcement_gate_excludes_releases_without_the_policy_stamp() {
+        assert_eq!(
+            RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+            "authz-enforcement-policy-v2"
+        );
+        for previous in [
+            RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+            RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        ] {
+            assert_ne!(FEATURE_AUTHZ_ENFORCEMENT_POLICY, previous);
+            assert!(
+                !LOCAL_CLUSTER_FEATURES.contains(&previous),
+                "{previous} would satisfy an older leader's policy gate"
+            );
+            assert!(
+                !local_features_header()
+                    .split(',')
+                    .any(|f| f.trim() == previous)
+            );
+        }
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY));
     }
 
     /// #2471: a withholding header is the local one minus exactly the named

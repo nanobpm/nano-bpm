@@ -1719,7 +1719,7 @@ async fn identity_gates_on_peer_capability() {
                 node,
                 &[
                     F,
-                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                    nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
                 ],
             )
             .await;
@@ -1728,6 +1728,27 @@ async fn identity_gates_on_peer_capability() {
         .identity_cluster_ready(&policy)
         .await
         .expect_err("decode-only (pre-enforcement) peers must refuse the policy");
+    assert_eq!(err.0, 503, "{err:?}");
+    // #3455: a v0.24.1 peer enforces (`-v2`) but cannot read the policy
+    // stamp or snapshot format this build writes, so it must refuse too.
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                    nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+                ],
+            )
+            .await;
+    }
+    let err = server
+        .identity_cluster_ready(&policy)
+        .await
+        .expect_err("v0.24.1 peers must refuse the policy");
     assert_eq!(err.0, 503, "{err:?}");
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
@@ -1743,6 +1764,89 @@ async fn identity_gates_on_peer_capability() {
             .await;
     }
     assert!(server.identity_cluster_ready(&policy).await.is_ok());
+    // #3455 review: a MIXED roll — one peer upgraded (`-v3`), one still on
+    // v0.24.1 (`-v2` only) — must refuse until every peer advertises `-v3`.
+    // Three members (this node plus nodes 1 and 2), so both kinds of peer
+    // are in the topology.
+    let three = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+            "http://127.0.0.1:3".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 3,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], three);
+    assert_eq!(server.engine.topology().num_nodes(), 3, "precondition");
+    server
+        .peers
+        .seed_link_with_features(
+            1,
+            &[
+                F,
+                nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            ],
+        )
+        .await;
+    server
+        .peers
+        .seed_link_with_features(
+            2,
+            &[
+                F,
+                nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+            ],
+        )
+        .await;
+    let err = server
+        .identity_cluster_ready(&policy)
+        .await
+        .expect_err("a mixed cluster with one v0.24.1 peer must refuse the policy");
+    assert_eq!(err.0, 503, "{err:?}");
+    // The lagging peer finishes its upgrade: every peer now advertises
+    // `-v3`, so the same leader accepts the policy.
+    server
+        .peers
+        .seed_link_with_features(
+            2,
+            &[
+                F,
+                nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            ],
+        )
+        .await;
+    assert!(
+        server.identity_cluster_ready(&policy).await.is_ok(),
+        "a fully upgraded cluster must accept the policy"
+    );
+}
+
+/// #3455 review: the reverse direction of a mixed roll. A v0.24.1 (or
+/// earlier) LEADER accepts the policy once every peer advertises its own
+/// token (`-v2`, or `-v1` before v0.24.1). This build advertises neither, so
+/// such a leader, seeing an upgraded peer, refuses the policy until the
+/// whole cluster runs this build — it cannot accept it before every peer
+/// advertises `-v3`.
+#[test]
+fn an_older_leaders_policy_gate_refuses_while_an_upgraded_peer_is_present() {
+    use nano_falcon_protocol::cluster_join::{
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE, local_features_header, parse_features,
+    };
+    let upgraded = parse_features(Some(&local_features_header()));
+    for older_leader_requires in [
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+    ] {
+        assert!(
+            !upgraded.iter().any(|f| f == older_leader_requires),
+            "an older leader requiring {older_leader_requires} would accept the policy mid-roll"
+        );
+    }
 }
 
 /// #2805: without Raft, an identity change a peer missed (its link failed
@@ -2923,7 +3027,7 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
 
 /// #2827 review: a node restarted from a snapshot whose policy-bearing
 /// entries were compacted away re-establishes the sticky
-/// `authz-enforcement-policy-v1` requirement (from the policy in the
+/// `authz-enforcement-policy` requirement (from the policy in the
 /// recovered state) before Raft start / peer admission, so an older
 /// identity-capable peer is never admitted and handed a snapshot whose
 /// enforcement policy it would silently drop.
@@ -2968,6 +3072,76 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
     let _transport = server.raft_transport_for_start().await;
     assert!(server.peers.requires_feature(EP));
     assert_eq!(server.required_cluster_features().await, Some(vec![ID, EP]));
+}
+
+/// #3455 review: a cluster that already enforces the policy under v0.24.1
+/// upgrades by a coordinated full-cluster restart (docs/upgrading.md). Each
+/// restarted node recovers the policy from its pre-upgrade log and requires
+/// `authz-enforcement-policy-v3` before Raft start, so a mixed roll cannot
+/// keep quorum; once every node runs this build, every peer advertises the
+/// requirement and the restarted members admit one another again, while a
+/// v0.24.1-shaped member stays refused.
+#[tokio::test]
+async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, JoinRejection, check_join, features_header_without,
+        local_features_header,
+    };
+    // A partition whose v0.24.1 log already applied the policy.
+    let journal = Journal::in_memory_from_events(
+        0,
+        vec![Event::IdentityChanged {
+            revision: 0,
+            record: nanobpmn_engine_core::identity::IdentityRecord::EnforcementPolicySet(
+                nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                    authorizations_enabled: true,
+                    multi_tenancy_checks_enabled: false,
+                },
+            ),
+        }],
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![journal], topology);
+    let _transport = server.raft_transport_for_start().await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("requirements known");
+    assert!(required.contains(&EP), "{required:?}");
+    let version = nano_falcon_protocol::cluster_join::local_version_header();
+    // Every member restarted on this build is admitted.
+    let upgraded = local_features_header();
+    check_join(
+        1,
+        Some("1"),
+        Some(&upgraded),
+        &required,
+        &version,
+        Some(&version),
+    )
+    .expect("an upgraded peer rejoins after the coordinated restart");
+    // A member still on v0.24.1 (no `-v3`) is not.
+    let previous = features_header_without(&[EP]);
+    assert_eq!(
+        check_join(
+            1,
+            Some("1"),
+            Some(&previous),
+            &required,
+            &version,
+            Some(&version),
+        ),
+        Err(JoinRejection::MissingFeature(EP))
+    );
 }
 
 /// #1661 review finding: the requirement probe runs on the partition-recovery
