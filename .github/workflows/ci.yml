@@ -638,6 +638,10 @@ jobs:
         # docs/releases/v<version>.md plus the ledger's UPGRADE BOUNDARY lines;
         # its tests pin the render, the boundary-line wording and the guard.
         run: node --test scripts/release-notes.test.mjs
+      - name: Release build cap + cancelled-leg gate (#3742)
+        # A timed-out/cancelled build leg must fail the tag release loudly and
+        # the build cap must keep headroom over the slowest (darwin) leg.
+        run: node --test scripts/release-build-gate.test.mjs
       - name: Release pre-flight derives every credential (#2522)
         # scripts/release-preflight.mjs derives the variables/secrets the
         # release workflows need from the workflow files and checks they exist
