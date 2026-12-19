@@ -2666,7 +2666,7 @@ mod tests {
             5,
             "a warm upgrade keeps its cursor"
         );
-        let store = Arc::new(ReadModel::from_shards(vec![(pid, shard)]));
+        let store = Arc::new(ReadModel::from_shards(vec![(pid, shard.clone())]));
         let mut srv =
             crate::build_server(vec![journal], store, crate::cluster::Topology::single(1));
         let record = |key: u64| {
@@ -2690,6 +2690,15 @@ mod tests {
         let mut archive = DirArchive::open(&dir, pid, 1 << 20).unwrap();
         archive.append(&[record(old)], 1_700_000_100_000).unwrap();
         srv.history_cold = ColdSource::Dir(dir.clone());
+        // #3051: startup binds every shard to the archive cold reads serve;
+        // an unbound shard leaves its boundary pending (fail closed).
+        assert!(
+            shard
+                .bind_instance_history_deletion_coverage_archive(crate::history_archive_identity(
+                    Some(&crate::ArchiveTarget::Dir(dir.clone()))
+                ))
+                .unwrap()
+        );
 
         let host = Host::from(http::uri::Authority::from_static("localhost"));
         let jar = CookieJar::new();
