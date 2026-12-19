@@ -994,9 +994,8 @@ fn deferred_drain_inherits_operation_reference() {
     }
 }
 
-/// r4985072302: under a byte budget the releasing command starts a live
-/// queue head only if its removal, lock and start fit what is left;
-/// otherwise a fresh chunk starts it.
+/// r4985072302 / #3737: under a byte budget the releasing command never
+/// starts a live queue head inline; a fresh chunk starts it.
 #[cfg(feature = "serde")]
 #[test]
 fn live_head_start_that_does_not_fit_goes_to_a_fresh_chunk() {
