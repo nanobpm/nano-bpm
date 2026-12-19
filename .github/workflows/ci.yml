@@ -110,6 +110,9 @@ jobs:
               # The CI cache-budget guard and what it checks (#3087).
               - 'scripts/ci-cache-budget.test.mjs'
               - 'scripts/cache-usage.mjs'
+              # The zeebe-traces bootstrap guard and what it checks (#3749).
+              - 'scripts/zeebe-traces-bootstrap.test.mjs'
+              - 'formal/traces/capture.sh'
               - 'formal/feel-scala/fetch-feel-scala.sh'
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'
@@ -604,6 +607,8 @@ jobs:
       - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
           node-version: '24'
+      - name: Install scripts/ dependencies (release pre-flight parses workflows with `yaml`, #2559)
+        run: npm ci --prefix scripts --no-audit --no-fund --ignore-scripts
       - name: Release-tagging script (one tag per push, derived tags, workflow drift)
         # scripts/release-tags.mjs is the canonical way to cut release tags
         # (RELEASE.md, #1289). Its tests pin the one-tag-per-push rule (GitHub
@@ -617,6 +622,10 @@ jobs:
         # docs/releases/v<version>.md plus the ledger's UPGRADE BOUNDARY lines;
         # its tests pin the render, the boundary-line wording and the guard.
         run: node --test scripts/release-notes.test.mjs
+      - name: Release build cap + cancelled-leg gate (#3742)
+        # A timed-out/cancelled build leg must fail the tag release loudly and
+        # the build cap must keep headroom over the slowest (darwin) leg.
+        run: node --test scripts/release-build-gate.test.mjs
       - name: Release pre-flight derives every credential (#2522)
         # scripts/release-preflight.mjs derives the variables/secrets the
         # release workflows need from the workflow files and checks they exist
@@ -690,6 +699,8 @@ jobs:
         run: node --test scripts/rust-toolchain-pin.test.mjs
       - name: CI cache budget (main-only big caches, dependency keepalive, #3087)
         run: node --test scripts/ci-cache-budget.test.mjs
+      - name: Zeebe traces warm survives Maven Central bootstrap hiccups (#3749)
+        run: node --test scripts/zeebe-traces-bootstrap.test.mjs
       - name: Cargo build-dir layout (no pre-1.100-only globs, #2540)
         run: node --test scripts/cargo-build-dir-layout.test.mjs
       - name: Codegen postprocess fails closed on infallible FromStr

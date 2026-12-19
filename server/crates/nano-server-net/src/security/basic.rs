@@ -395,6 +395,16 @@ pub(crate) fn browser_origin_permitted(req: &RequestParts<'_>, allowed_origins: 
     let Ok(origin) = origin.to_str() else {
         return false;
     };
+    same_origin_as_request(req, origin)
+}
+
+/// Whether the serialized `origin` (`scheme://authority`) is the request's
+/// own origin: an `http`/`https` scheme agreeing with `X-Forwarded-Proto`
+/// when a proxy set it, and an authority equal to `Host` (or the URI
+/// authority). The one comparison shared by the `Origin` check above and the
+/// session provider's `Referer` fallback (#2854).
+pub(crate) fn same_origin_as_request(req: &RequestParts<'_>, origin: &str) -> bool {
+    use axum::http::header;
     let origin = origin.trim().trim_end_matches('/');
     let Some((scheme, origin_authority)) = origin.split_once("://") else {
         return false; // `null` or any non-URL origin: never same-origin.
@@ -416,7 +426,22 @@ pub(crate) fn browser_origin_permitted(req: &RequestParts<'_>, allowed_origins: 
         .get(header::HOST)
         .and_then(|h| h.to_str().ok())
         .or(req.uri_authority);
-    host.is_some_and(|h| h.trim().eq_ignore_ascii_case(origin_authority))
+    host.is_some_and(|h| {
+        without_default_port(h.trim(), scheme)
+            .eq_ignore_ascii_case(without_default_port(origin_authority, scheme))
+    })
+}
+
+/// `authority` without `scheme`'s own default port (`:443` for https, `:80`
+/// for http): browsers omit it from `Origin` and `Referer`, while a proxy may
+/// spell it in `Host`. Any other port is kept, so it still has to match.
+fn without_default_port<'a>(authority: &'a str, scheme: &str) -> &'a str {
+    let default = if scheme.eq_ignore_ascii_case("https") {
+        ":443"
+    } else {
+        ":80"
+    };
+    authority.strip_suffix(default).unwrap_or(authority)
 }
 
 /// THE PLUG-IN SEAM for `basic`. No `file` = `Ok(None)`; a file is loaded

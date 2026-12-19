@@ -1719,6 +1719,7 @@ dependencies = [
  "tokio-rustls",
  "toml",
  "tower",
+ "tower-http 0.7.0",
  "tracing",
  "tracing-subscriber",
  "tracing-test",
@@ -1861,7 +1862,7 @@ dependencies = [
 
 [[package]]
 name = "nanobpm-gateway-rest-server"
-version = "0.25.0"
+version = "0.26.0"
 dependencies = [
  "anyhow",
  "async-trait",

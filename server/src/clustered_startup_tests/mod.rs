@@ -27075,3 +27075,139 @@ async fn an_incomplete_seed_merge_is_not_acknowledged_until_refreshed() {
         assert!(has_bob, "the refreshed seed delivered the missed user");
     }
 }
+
+/// #3634 differential: pushing `processInstanceKey` / `elementInstanceKey`
+/// into the read (scoped collection) returns exactly what the full-scan path
+/// returned — the unscoped result filtered by the same key matchers — in the
+/// same order, for equality, `$in`, `$neq`/`$notIn` (unbounded: full scan),
+/// contradictory and unknown-key filters, with and without a type filter,
+/// and paged one row at a time.
+#[tokio::test]
+async fn scoped_wait_state_search_matches_the_full_scan() {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+    let server = ServerImpl::default();
+    let proc = ProcessBuilder::new("guarded")
+        .start_event("s")
+        .service_task("work", "w")
+        .timer_boundary_event("deadline", "work", 3_600_000)
+        .end_event("e")
+        .end_event("late")
+        .connect("s", "work")
+        .connect("work", "e")
+        .connect("deadline", "late")
+        .build()
+        .expect("valid boundary-timer process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("guarded".to_string(), "guarded.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let mut pis = Vec::new();
+    for _ in 0..3 {
+        let (k, _) = server
+            .create_for_stream(Some("guarded".into()), None, Default::default())
+            .await
+            .expect("create instance");
+        pis.push(k.to_string());
+    }
+    let all = loop_until_wait_states(&server, None, 6).await;
+    assert_eq!(all.len(), 6, "a JOB and a TIMER per instance: {all:?}");
+    let eis: Vec<String> = all
+        .iter()
+        .map(|w| w.element_instance_key.0.clone())
+        .collect();
+
+    let search = |q: serde_json::Value| {
+        let q: models::ElementInstanceWaitStateQuery =
+            serde_json::from_value(q).expect("valid query");
+        let server = &server;
+        async move {
+            let Resp::Status200_TheElementInstanceWaitStateSearchResult(r) = server
+                .search_element_instance_wait_states_impl(&Some(q))
+                .await
+                .expect("wait-state search returns")
+            else {
+                panic!("expected 200");
+            };
+            r
+        }
+    };
+    let id = |w: &models::ElementInstanceWaitStateResult| {
+        (w.element_instance_key.0.clone(), ws_type(w).to_string())
+    };
+
+    let filters = vec![
+        serde_json::json!({"processInstanceKey": pis[1]}),
+        serde_json::json!({"processInstanceKey": {"$eq": pis[0]}}),
+        serde_json::json!({"processInstanceKey": {"$in": [pis[0], pis[2], "999", "x"]}}),
+        serde_json::json!({"processInstanceKey": {"$neq": pis[0]}}),
+        serde_json::json!({"processInstanceKey": {"$notIn": [pis[1]]}}),
+        serde_json::json!({"processInstanceKey": "12345"}),
+        serde_json::json!({"elementInstanceKey": eis[0]}),
+        serde_json::json!({"elementInstanceKey": "777"}),
+        serde_json::json!({"elementInstanceKey": eis[0], "processInstanceKey": pis[2]}),
+        serde_json::json!({"elementInstanceKey": eis[0], "processInstanceKey": {"$in": pis}}),
+        serde_json::json!({"processInstanceKey": {"$in": pis}, "waitStateType": "JOB"}),
+        serde_json::json!({"processInstanceKey": pis[2], "waitStateType": "TIMER"}),
+    ];
+    for f in filters {
+        let fm: models::ElementInstanceWaitStateFilter =
+            serde_json::from_value(f.clone()).expect("valid filter");
+        let want: Vec<_> = all
+            .iter()
+            .filter(|w| {
+                query::match_process_instance_key(
+                    &fm.process_instance_key,
+                    &w.process_instance_key.0,
+                ) && query::match_element_instance_key(
+                    &fm.element_instance_key,
+                    &w.element_instance_key.0,
+                ) && query::match_wait_state_type(&fm.wait_state_type, &ws_type(w).to_string())
+            })
+            .map(id)
+            .collect();
+        for sort in [
+            serde_json::json!([]),
+            serde_json::json!([{"field": "processInstanceKey", "order": "DESC"}]),
+        ] {
+            let mut want = want.clone();
+            if !sort.as_array().expect("array").is_empty() {
+                let full = search(serde_json::json!({"sort": sort})).await;
+                let order: Vec<_> = full.items.iter().map(id).collect();
+                want.sort_by_key(|x| order.iter().position(|o| o == x));
+            }
+            let got = search(serde_json::json!({"filter": f, "sort": sort})).await;
+            assert_eq!(
+                got.items.iter().map(id).collect::<Vec<_>>(),
+                want,
+                "filter {f}"
+            );
+            // Paged one at a time, the same rows in the same order.
+            let mut paged = Vec::new();
+            let mut after: Option<String> = None;
+            for _ in 0..10 {
+                let mut page = serde_json::json!({"limit": 1});
+                if let Some(a) = &after {
+                    page["after"] = serde_json::json!(a);
+                }
+                let r = search(serde_json::json!({"filter": f, "sort": sort, "page": page})).await;
+                if r.items.is_empty() {
+                    break;
+                }
+                paged.extend(r.items.iter().map(id));
+                after = match r.page.end_cursor {
+                    types::Nullable::Present(c) => Some(c),
+                    types::Nullable::Null => break,
+                };
+            }
+            assert_eq!(paged, want, "paged filter {f}");
+        }
+    }
+}

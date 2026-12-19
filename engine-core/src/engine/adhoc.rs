@@ -324,10 +324,17 @@ impl Engine {
         // flow is guarded by what the emitting tool produced. A condition that
         // fails to evaluate (or is non-boolean) is treated as not taken,
         // mirroring the conservative "don't route on a broken guard" stance.
-        let vars = self.variables_for_element(instance_key, child_eik);
+        //
+        // Each condition reads only the variables it names (#3562): building
+        // the full view would deep-copy the container's growing
+        // `outputCollection` on every tool completion, even with no flow.
         let taken = |cond: &Option<crate::model::Condition>| match cond {
             None => true,
-            Some(cond) => matches!(cond.eval(&vars), Ok(true)),
+            Some(cond) => {
+                let names = crate::feel::referenced_variables(&cond.expression);
+                let vars = self.variables_for_element_named(instance_key, child_eik, &names);
+                matches!(cond.eval(&vars), Ok(true))
+            }
         };
         if !self.adhoc_tool_boundaries
             || def.inner_flows.iter().any(|fl| fl.from == tool_element_id)
@@ -2285,7 +2292,11 @@ impl Engine {
                 // `outputElement` is evaluated on the `#innerInstance` AFTER the
                 // tool's output mappings merged into it (Zeebe), so it reads the
                 // single-pass projection, not the pre-mapping tool scope (#2906).
-                let mut vars = (*self.variables_for_element(instance_key, child_eik)).clone();
+                // Only the variables the expression names (#3562): the full view
+                // would deep-copy the container's growing `outputCollection`
+                // on every completion, making a turn's drain quadratic.
+                let names = crate::feel::referenced_variables(expr);
+                let mut vars = self.variables_for_element_named(instance_key, child_eik, &names);
                 if let (Some(updates), Some(_)) = (&early_updates, &precomputed_ref) {
                     // A call-activity bridge already projected the child's
                     // result into this view (#1159): apply ONLY the mapped
@@ -2385,12 +2396,14 @@ impl Engine {
                     .get(&instance_key)
                     .and_then(|i| i.scope_variables.get(&container_key))
                     .and_then(|m| m.get(name))
-                    .cloned();
-                let unappendable = match &current {
+                    // Only the binding's shape is needed: never clone the
+                    // growing list itself, which made each append O(list) (#3562).
+                    .map(|v| matches!(v, Value::List(_)));
+                let unappendable = match current {
                     // Absent binding (e.g. a renamed collection not yet repaired).
                     None => true,
                     // Present but not an array.
-                    Some(v) => !matches!(v, Value::List(_)),
+                    Some(is_list) => !is_list,
                 };
                 if unappendable {
                     let incident_key = self.mint_key();

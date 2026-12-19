@@ -461,6 +461,8 @@ impl Engine {
         }
         self.buffer_scan_from = 0;
         self.pending_lock_releases.clear();
+        self.deferred_drain_memo = (0, 0);
+        self.deferred_drain_drops = 0;
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
@@ -1298,6 +1300,7 @@ impl Engine {
                             user_task_key,
                             instance_key,
                             assignee: Some(assignee),
+                            assigned_at: self.assignment_instant(),
                         },
                     );
                 }
@@ -1353,6 +1356,7 @@ impl Engine {
                             user_task_key,
                             instance_key,
                             assignee: None,
+                            assigned_at: self.assignment_instant(),
                         },
                     );
                 }
@@ -3194,7 +3198,22 @@ impl Engine {
                         .state
                         .message_start_locks
                         .get(&process_id)
-                        .is_some_and(|m| m.contains_key(&correlation_key));
+                        .is_some_and(|m| m.contains_key(&correlation_key))
+                        // #3645 (r4979433946): a pending drain reserves the
+                        // queue, so a publication never overtakes the older
+                        // deferred starts still behind its dead prefix.
+                        // r4980592719: only while the queue still holds
+                        // entries — expiry may empty it between chunks,
+                        // leaving a stale drain that reserves nothing.
+                        || (self
+                            .state
+                            .deferred_start_drain_pending(&process_id, &correlation_key)
+                            && self
+                                .state
+                                .message_start_deferred
+                                .get(&process_id)
+                                .and_then(|m| m.get(&correlation_key))
+                                .is_some_and(|q| !q.is_empty()));
                     let decision = message_start_lock::publish_decision(
                         correlation_key.is_empty(),
                         lock_held,
@@ -6186,6 +6205,7 @@ impl Engine {
                 continue;
             }
             self.debug_assert_join_bookkeeping_coherent(log);
+            self.drain_watch.settle();
             return None;
         }
     }
@@ -7694,6 +7714,7 @@ impl Engine {
             }
         }
         let ended = event.terminal_instance_key();
+        self.note_drain_candidate(&event, resolution.as_ref().map(|r| r.1));
         let verify_spill_index = self.spill_index_test_baseline();
         let scope_watch = self.scope_watch_before(&event);
         self.stranded_before_apply(&event);
@@ -7713,6 +7734,43 @@ impl Engine {
         }
         if let Some((instance_key, job_key, lease, commit)) = resolution {
             self.settle_job_history(log, instance_key, job_key, &lease, commit);
+        }
+    }
+
+    /// Marks the element instance an incident resolution or a job settlement
+    /// acts on as a drain candidate (#3562). The drain sweep skips a
+    /// sub-process parked on an incident or hosting a job, so lifting either
+    /// can make it newly drained without any scope change the watch observes.
+    fn note_drain_candidate(&mut self, event: &Event, settled_job: Option<Key>) {
+        // A resumed instance was skipped by every sweep while suspended, so
+        // anything drained meanwhile was never swept: fall back to the full
+        // scan for it in this window.
+        if let Event::ProcessInstanceResumed { instance_key } = event {
+            self.drain_watch.untrack(*instance_key);
+            return;
+        }
+        let target = match (event, settled_job) {
+            (
+                Event::IncidentResolved {
+                    incident_key,
+                    instance_key,
+                    ..
+                },
+                _,
+            ) => self
+                .state
+                .incidents
+                .get(incident_key)
+                .map(|i| (*instance_key, i.element_instance_key)),
+            (_, Some(job_key)) => self
+                .state
+                .jobs
+                .get(&job_key)
+                .map(|j| (j.instance_key, j.element_instance_key)),
+            _ => None,
+        };
+        if let Some((instance_key, element_instance_key)) = target {
+            self.drain_watch.note(instance_key, element_instance_key);
         }
     }
 

@@ -216,6 +216,17 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
         // from the journal, not copied from the replayed state. The same
         // change adds the replicated `terminal_epoch` counter (one increment
         // per terminal event), normalized the same way.
+        // #3278 adds the usage ledger. Archived snapshots predate it, so they
+        // restore it EMPTY with unknown coverage (the "incomplete" marker:
+        // their history was never recorded) — assert exactly that, then
+        // normalize to what a from-genesis replay folds, which is complete.
+        assert_eq!(
+            expected_state.usage,
+            nanobpmn_engine_core::UsageLedger::unknown_coverage(),
+            "archived format {version}: a pre-ledger snapshot restores with unknown coverage"
+        );
+        assert_eq!(replayed_state.usage.coverage_starts_at, 0);
+        expected_state.usage = replayed_state.usage.clone();
         expected_state.terminal_epoch = terminal_keys.len() as u64;
         expected_state.recently_terminated = terminal_keys;
         // #1193 adds `DeployedProcess::deployment_key`, derived purely from the

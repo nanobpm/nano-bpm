@@ -9,6 +9,7 @@ use crate::ActivateElementInstruction;
 // Per-concern test submodules (slice 7 of #1201): each test moved verbatim
 // into the file matching its concern; shared helpers stay here.
 mod adhoc;
+mod adhoc_drain_scaling;
 mod agent_scan_guard;
 mod boundary;
 mod bounds_fuzz;
@@ -75,6 +76,7 @@ mod timer_cycle_bounds;
 mod timer_cycle_parity;
 mod timer_due_index;
 mod timers_catch;
+mod usage_ledger;
 mod user_task;
 
 fn linear_with_task() -> ProcessDefinition {

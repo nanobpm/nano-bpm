@@ -95,6 +95,17 @@
       "why": "default `native` backend (the server's). Clippy never lints path deps, so read-model needs its own runs."
     },
     {
+      "id": "read-model-native-test-clock",
+      "job": "engine-wasm-ffi-dist",
+      "dir": "read-model",
+      "target": "host",
+      "scope": "all-targets",
+      "features": [
+        "test-clock"
+      ],
+      "why": "all(feature = \"test-clock\", not(target_arch = \"wasm32\")) — the opt-in per-thread projection clock override engine-wasm's search parity tests pin (#3708)."
+    },
+    {
       "id": "read-model-wasm",
       "job": "engine-wasm-ffi-dist",
       "dir": "read-model",

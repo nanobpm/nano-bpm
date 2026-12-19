@@ -858,8 +858,27 @@ fn core_fixture() -> (TestEngine, Vec<std::ops::Range<usize>>) {
     (eng, spans)
 }
 
+/// Pins this thread's read-model projection clock for the guard's lifetime.
+struct PinnedProjectionClock;
+
+impl PinnedProjectionClock {
+    fn new() -> Self {
+        nanobpmn_read_model::set_test_projection_clock(Some(1_800_000_000_000));
+        Self
+    }
+}
+
+impl Drop for PinnedProjectionClock {
+    fn drop(&mut self) {
+        nanobpmn_read_model::set_test_projection_clock(None);
+    }
+}
+
 #[test]
 fn core_searches_match_the_server_for_every_spec_operator_sort_and_page() {
+    // End dates are stamped at projection time; both stores must observe the
+    // same instant or every ended row differs by the few ms between them.
+    let _clock = PinnedProjectionClock::new();
     let (eng, spans) = core_fixture();
     let rm = server_read_model(&eng, &spans);
     let src = ServerSource(&rm);

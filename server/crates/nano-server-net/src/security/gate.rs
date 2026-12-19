@@ -259,6 +259,12 @@ async fn gate_layer(
         .extensions()
         .get::<crate::ClientCertificate>()
         .map(|c| std::sync::Arc::clone(&c.0));
+    // The revocation handle the login layer captured: session-derived
+    // providers admit only under this session (see `RequestParts::pinned_session`).
+    let pinned = req
+        .extensions()
+        .get::<super::session::SessionHandle>()
+        .map(super::session::SessionHandle::key);
     let instance = req.uri().path().to_owned();
     let expensive = {
         let parts = RequestParts::new(
@@ -267,7 +273,8 @@ async fn gate_layer(
             req.uri().path(),
             req.uri().authority().map(|a| a.as_str()),
         )
-        .with_method(req.method());
+        .with_method(req.method())
+        .with_pinned_session(pinned);
         let parts = with_cert(parts, client_cert.as_deref());
         gate.is_expensive(&parts)
     };
@@ -288,8 +295,9 @@ async fn gate_layer(
         // while the verification still runs.
         let joined = tokio::task::spawn_blocking(move || {
             let _permit = permit;
-            let parts =
-                RequestParts::new(&headers, peer, &path, authority.as_deref()).with_method(&method);
+            let parts = RequestParts::new(&headers, peer, &path, authority.as_deref())
+                .with_method(&method)
+                .with_pinned_session(pinned);
             let parts = with_cert(parts, client_cert.as_deref());
             g.check(&method, &parts)
         })
@@ -306,7 +314,8 @@ async fn gate_layer(
             req.uri().path(),
             req.uri().authority().map(|a| a.as_str()),
         )
-        .with_method(req.method());
+        .with_method(req.method())
+        .with_pinned_session(pinned);
         let parts = with_cert(parts, client_cert.as_deref());
         gate.check(req.method(), &parts)
     };

@@ -1575,6 +1575,7 @@ async fn handle_client_frame_body(
         }
         ClientFrame::ListDecisionEvaluations { .. } => "list_decision_evaluations",
         ClientFrame::CollectInstanceFacts { .. } => "collect_instance_facts",
+        ClientFrame::QueryUsageMetrics { .. } => "query_usage_metrics",
         ClientFrame::DeleteResource { .. } => "delete_resource",
         ClientFrame::MigrateInstance { .. } => "migrate_instance",
         ClientFrame::ModifyInstance { .. } => "modify_instance",
@@ -2424,6 +2425,35 @@ async fn handle_client_frame_body(
                     corr,
                     status,
                     body: Some(Value::String(message)),
+                },
+            };
+            conn.send(frame);
+        }
+        ClientFrame::QueryUsageMetrics {
+            corr,
+            start_time,
+            end_time,
+            assignee_after,
+            snapshot,
+        } => {
+            // A gateway serving `getUsageMetrics` (#3278): one page of the
+            // usage ledger of this node's own partitions, after its Raft fence
+            // (#3357 review), never fanned out again.
+            let page = server
+                .local_usage_page(start_time, end_time, assignee_after, snapshot)
+                .await;
+            let frame = match page
+                .and_then(|p| serde_json::to_value(&p).map_err(|e| (500, e.to_string())))
+            {
+                Ok(body) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(body),
+                },
+                Err((status, e)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(e)),
                 },
             };
             conn.send(frame);

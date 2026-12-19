@@ -649,8 +649,25 @@ impl Engine {
         if is_root || instance.scope_variables.is_empty() {
             return self.overlay_cluster_variables(Arc::clone(&instance.variables));
         }
-        // Collect the scope chain leaf -> ... -> root, then merge root-first so
-        // nearer scopes overwrite (shadow) farther ones.
+        // Merge root-first so nearer scopes overwrite (shadow) farther ones.
+        let chain = Self::scope_chain(instance, scope_key);
+        let mut merged = (*instance.variables).clone();
+        for scope in chain.iter().rev() {
+            if let Some(local) = instance.scope_variables.get(scope) {
+                #[cfg(test)]
+                note_view_list_clones(local);
+                for (k, v) in local {
+                    merged.insert(k.clone(), v.clone());
+                }
+            }
+        }
+        self.overlay_cluster_variables(Arc::new(merged))
+    }
+
+    /// The scope chain of `scope_key`, leaf -> ... -> root: the shadowing
+    /// order shared by [`Self::visible_variables`] and
+    /// [`Self::visible_variables_named`].
+    fn scope_chain(instance: &crate::state::ProcessInstance, scope_key: Key) -> Vec<Key> {
         let mut chain: Vec<Key> = Vec::new();
         let mut cur = scope_key;
         loop {
@@ -660,15 +677,54 @@ impl Engine {
                 _ => break,
             }
         }
-        let mut merged = (*instance.variables).clone();
-        for scope in chain.iter().rev() {
-            if let Some(local) = instance.scope_variables.get(scope) {
-                for (k, v) in local {
-                    merged.insert(k.clone(), v.clone());
-                }
+        chain
+    }
+
+    /// [`Self::variables_for_element`] restricted to `names`: exactly the
+    /// entries of the full view whose key is in `names`, without merging (and
+    /// deep-cloning) every visible variable (#3562). An expression evaluated
+    /// against it reads the same values as against the full view as long as
+    /// `names` covers every variable it references
+    /// ([`crate::feel::referenced_variables`]), so a large scope variable the
+    /// expression never names (an ad-hoc container's growing
+    /// `outputCollection`) is never copied.
+    pub(crate) fn variables_for_element_named(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+        names: &std::collections::BTreeSet<String>,
+    ) -> BTreeMap<String, Value> {
+        let mut out = BTreeMap::new();
+        let Some(instance) = self.state.instances.get(&instance_key) else {
+            return out;
+        };
+        let scope_key = self.variable_scope_of(instance, element_instance_key);
+        let is_root = scope_key == 0 || scope_key == instance.key;
+        let chain = if is_root || instance.scope_variables.is_empty() {
+            Vec::new()
+        } else {
+            Self::scope_chain(instance, scope_key)
+        };
+        let cluster = &self.state.cluster_variables;
+        for name in names {
+            let local = chain
+                .iter()
+                .find_map(|scope| instance.scope_variables.get(scope)?.get(name));
+            let value = match local.or_else(|| instance.variables.get(name)) {
+                Some(v) => Some(v.clone()),
+                None if cluster.is_empty() => None,
+                // Keyed lookups in `resolved_for`'s shadowing order: the
+                // tenant binding wins over a same-named global.
+                None => cluster
+                    .get(Some(crate::cluster_vars::DEFAULT_TENANT), name)
+                    .or_else(|| cluster.get(None, name))
+                    .map(|v| v.value.clone()),
+            };
+            if let Some(v) = value {
+                out.insert(name.clone(), v);
             }
         }
-        self.overlay_cluster_variables(Arc::new(merged))
+        out
     }
 
     /// Layers the replicated [cluster variables](crate::cluster_vars) *beneath*
@@ -881,17 +937,7 @@ impl Engine {
     /// provenance, every write is kept so that revocation stays a replayable
     /// effect — fail closed.
     pub(crate) fn may_suppress_equal_writes(&self, instance_key: Key) -> bool {
-        self.state
-            .jobs_by_instance
-            .get(&instance_key)
-            .is_none_or(|keys| {
-                keys.iter().all(|k| {
-                    self.state
-                        .jobs
-                        .get(k)
-                        .is_none_or(|job| job.secret_provenance.is_empty())
-                })
-            })
+        self.state.provenance_jobs_of(instance_key).next().is_none()
     }
 
     /// The value `name` holds directly in `scope` (the root scope reads the
@@ -1815,4 +1861,36 @@ pub(crate) fn rearm_repetitions(remaining: Option<u32>) -> Option<Option<u32>> {
         Some(n) if n > 1 => Some(Some(n - 1)),
         Some(_) => None,
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Test probe (#3562): list elements deep-copied into full scoped
+    /// variable views. A per-completion full view of an ad-hoc container's
+    /// growing `outputCollection` makes a turn's drain quadratic.
+    static VIEW_LIST_CLONES: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+#[cfg(test)]
+fn note_view_list_clones(local: &BTreeMap<String, Value>) {
+    let n: usize = local
+        .values()
+        .map(|v| match v {
+            Value::List(l) => l.len(),
+            _ => 0,
+        })
+        .sum();
+    VIEW_LIST_CLONES.with(|c| c.set(c.get().saturating_add(n as u64)));
+}
+
+/// Zeroes the [`VIEW_LIST_CLONES`] probe before the measured commands.
+#[cfg(all(test, feature = "serde"))]
+pub(crate) fn reset_view_list_clones() {
+    VIEW_LIST_CLONES.with(|c| c.set(0));
+}
+
+/// The [`VIEW_LIST_CLONES`] probe's count since the last reset.
+#[cfg(all(test, feature = "serde"))]
+pub(crate) fn view_list_clones() -> u64 {
+    VIEW_LIST_CLONES.with(std::cell::Cell::get)
 }

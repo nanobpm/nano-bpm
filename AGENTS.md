@@ -718,6 +718,7 @@ merges it:
     { "workflow": "publish-c8ctl-binaries.yml", "name": "Build darwin (PR dry run)", "reason": "Release-pipeline PR dry run on scarce macOS runners; conditional on the darwin gate." },
     { "workflow": "publish-c8ctl-binaries.yml", "name": "Prune expired determinism allowlist entries", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
     { "workflow": "publish-c8ctl-binaries.yml", "name": "security-gate", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
+    { "workflow": "publish-c8ctl-binaries.yml", "name": "Release build legs all succeeded", "reason": "Tag-only release job (if: always() && ref_type == tag); never runs on a PR." },
     { "workflow": "publish-c8ctl-binaries.yml", "name": "Upload binaries + trigger plugin release", "reason": "Tag-only release job (if: ref_type == tag); never runs on a PR." },
     { "workflow": "security-gate-check.yml", "name": "resolve", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },
     { "workflow": "security-gate-check.yml", "name": "security-gate", "reason": "Path-gated self-test of the release security gate; runs only when the gate itself changes." },

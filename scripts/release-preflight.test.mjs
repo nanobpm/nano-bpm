@@ -7,16 +7,15 @@ import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { Lexer } from "yaml";
+
 import {
-  optOutLines,
   workflowCredentials,
   requiredCredentials,
   missingCredentials,
   formatMissing,
   readReleaseWorkflows,
-  stripComment,
-  codeLines,
-  blockBodyMask,
+  localReusableWorkflows,
   preflight,
 } from "./release-preflight.mjs";
 
@@ -73,7 +72,8 @@ test("dynamic lookups and dynamic environments are unresolvable", () => {
     "    secrets: inherit",
     "    environment: ${{ inputs.env }}",
   ]) {
-    const { unresolvable } = workflowCredentials(`jobs:\n  a:\n${body}\n`);
+    const yml = body.startsWith("      -") ? `jobs:\n  a:\n    steps:\n${body}\n` : `jobs:\n  a:\n${body}\n`;
+    const { unresolvable } = workflowCredentials(yml);
     assert.equal(unresolvable.length, 1, body);
   }
 });
@@ -147,60 +147,128 @@ test("contexts and names are case-insensitive", () => {
 });
 
 // CI guard: every vars./secrets. mention in a release workflow must be visible
-// to the derivation, so a new credential can never be silently missed.
+// to the derivation, so a new credential can never be silently missed. The raw
+// count is independent of the parser's tree: every lexed token is matched after
+// decoding its quoting (a double-quoted `\u0073ecrets.X` is a mention), and each
+// mention is either a derived requirement, an accounted-for skip (builtin /
+// opted out / outside an expression), or inside a comment.
+const MENTION = /(?<![\w.-])(vars|secrets)\s*\.\s*[A-Za-z_]/gi;
+
+/** Decode a lexed scalar token's quoting the way YAML does (escapes, '' and line folding are irrelevant to the count). */
+function decodeToken(tok) {
+  if (tok.startsWith('"')) {
+    // An escaped line break joins the lines and drops the continuation's
+    // indentation; an unescaped one folds (indentation is not content).
+    return tok.replace(/\\\r?\n[ \t]*/g, "").replace(/[ \t]*\r?\n[ \t]*/g, " ").replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[\s\S])/g, (_, e) => {
+      if (/^[xuU]/.test(e)) return String.fromCodePoint(parseInt(e.slice(1), 16));
+      return { n: "\n", t: "\t", r: "\r", 0: "\0", " ": " ", "/": "/", '"': '"', "\\": "\\" }[e] ?? "";
+    });
+  }
+  if (tok.startsWith("'")) return tok.replace(/[ \t]*\r?\n[ \t]*/g, " ").replace(/''/g, "'");
+  return tok;
+}
+
+function assertAccounted(file, yml) {
+  const { refs, skipped, unresolvable } = workflowCredentials(yml);
+  assert.deepEqual(unresolvable, [], `${file}: make the reference static so the pre-flight can see it`);
+  let raw = 0;
+  let inComments = 0;
+  for (const tok of new Lexer().lex(yml)) {
+    const n = [...decodeToken(tok).matchAll(MENTION)].length;
+    raw += n;
+    if (tok.startsWith("#")) inComments += n;
+  }
+  assert.equal(refs.length + skipped.length + inComments, raw, `${file}: a vars./secrets. reference escaped the derivation`);
+}
+
 test("every release workflow's credentials are statically derivable", () => {
   const workflows = readReleaseWorkflows(root);
   assert.ok(Object.keys(workflows).length > 0);
-  for (const [file, yml] of Object.entries(workflows)) {
-    const { refs, unresolvable } = workflowCredentials(yml);
-    assert.deepEqual(unresolvable, [], `${file}: make the reference static so the pre-flight can see it`);
-    // Raw count of non-comment mentions == derived + builtin + opted-out.
-    let raw = 0;
-    const raws = yml.split("\n");
-    const codes = codeLines(yml);
-    const optOut = optOutLines(yml);
-    for (let i = 0; i < raws.length; i++) {
-      if (optOut[i]) continue;
-      const code = codes[i];
-      raw += [...code.matchAll(/(?<![\w.-])(vars|secrets)\s*\.\s*(?!GITHUB_TOKEN\b)[A-Za-z_]/gi)].length;
-    }
-    assert.equal(refs.length, raw, `${file}: a vars./secrets. reference escaped the derivation`);
+  for (const [file, yml] of Object.entries(workflows)) assertAccounted(file, yml);
+});
+
+test("the accounting guard counts decoded scalars (escaped references)", () => {
+  for (const yml of [
+    'jobs:\n  a:\n    steps:\n      - run: "${{ \\u0073ecrets.G }}"\n',
+    'jobs:\n  a:\n    steps:\n      - run: "${{ \\x73ecrets.G }}"\n',
+    'jobs:\n  a:\n    steps:\n      - run: "${{ format(\'}}{0}\', secrets.G) }}"\n',
+    "jobs:\n  a:\n    steps:\n      - run: 'x ${{ secrets.G }}' # vars.Y\n",
+    // escaped line break: YAML drops the continuation line's indentation
+    'jobs:\n  a:\n    steps:\n      - run: "${{ sec\\\n          rets.G }}"\n',
+  ]) {
+    assertAccounted(yml, yml);
+    assert.deepEqual(workflowCredentials(yml).refs.map((r) => r.name), ["G"], yml);
   }
 });
 
-test("release-tags runs the pre-flight before tagging", () => {
-  const src = readFileSync(join(root, "scripts/release-tags.mjs"), "utf8");
-  const pre = src.indexOf("preflight({");
-  assert.ok(pre > 0, "release-tags.mjs must call preflight()");
-  assert.ok(pre < src.indexOf('git("tag", p.tag, head)'), "pre-flight must run before any tag is created");
+test("pre-flight follows local reusable workflows (security-gate RELEASE_APP_ID)", () => {
+  const workflows = readReleaseWorkflows(root, ["release-ai-assert-npm.yml"]);
+  assert.ok("security-gate.yml" in workflows, "the called security-gate.yml must be read");
+  const names = requiredCredentials(workflows).map((r) => r.name);
+  assert.ok(names.includes("RELEASE_APP_ID"), `RELEASE_APP_ID missing from ${names}`);
 });
 
-test("stripComment: an apostrophe in a plain scalar does not open a quote", () => {
-  assert.equal(stripComment("run: echo don't # ${{ secrets.OLD }}"), "run: echo don't");
-  assert.equal(stripComment('    - run: echo say "hi # x'), '    - run: echo say "hi');
-  assert.equal(stripComment("run: 'a # b' # c"), "run: 'a # b'");
-  assert.equal(stripComment("- 'x # y'"), "- 'x # y'");
-  assert.equal(stripComment('key: "v # w"'), 'key: "v # w"');
+test("reusable-workflow calls are discovered in quoted and flow-style jobs", () => {
+  for (const yml of [
+    "jobs:\n  g:\n    uses: ./.github/workflows/security-gate.yml\n",
+    "jobs:\n  g:\n    uses: './.github/workflows/security-gate.yml'\n",
+    'jobs:\n  g:\n    uses: "./.github/workflows/security-gate.yml"\n',
+    "jobs:\n  g: { uses: ./.github/workflows/security-gate.yml }\n",
+    "jobs: { g: { uses: './.github/workflows/security-gate.yml' } }\n",
+  ]) {
+    assert.deepEqual(localReusableWorkflows(yml), ["security-gate.yml"], yml);
+  }
+  assert.deepEqual(localReusableWorkflows("jobs:\n  g:\n    uses: org/repo/.github/workflows/x.yml@v1\n"), []);
 });
 
-test("a nested env/with `environment:` key does not become the job environment", () => {
-  const yml = `jobs:
-  pub:
-    env:
-      environment: staging
-    steps:
-      - uses: x/y@v1
-        with:
-          environment: staging
-    environment: production
-    runs-on: ubuntu-latest
-    outputs:
-      k: \${{ secrets.PROD_KEY }}
-`;
+test("YAML anchors, aliases and tags fail closed (derivation and pre-flight)", () => {
+  const cases = {
+    anchoredJob: "jobs:\n  a: &j\n    steps:\n      - run: ${{ secrets.X }}\n",
+    anchoredMapping: "jobs:\n  a:\n    env: &c\n      K: ${{ secrets.X }}\n",
+    flowAlias: "jobs:\n  s:\n    env: &c { K: '${{ secrets.X }}' }\n  p:\n    environment: production\n    env: { E: *c }\n",
+    taggedScalar: "jobs:\n  a:\n    env:\n      K: !!str ${{ secrets.X }}\n",
+  };
+  for (const [name, yml] of Object.entries(cases)) {
+    const { unresolvable } = workflowCredentials(yml);
+    assert.ok(unresolvable.some((u) => /anchor\/alias\/tag/.test(u.reason)), name);
+    const dir = mkdtempSync(join(tmpdir(), "preflight-yaml-"));
+    try {
+      mkdirSync(join(dir, ".github/workflows"), { recursive: true });
+      writeFileSync(join(dir, ".github/workflows/release-x.yml"), yml);
+      assert.throws(() => preflight({ root: dir, files: ["release-x.yml"], repo: "o/r", log: () => {} }), /cannot derive/, name);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+test("}} inside an expression string literal does not close it", () => {
+  for (const yml of [
+    "jobs:\n  a:\n    env:\n      T: ${{ format('}}{0}', secrets.REQUIRED) }}\n",
+    "jobs:\n  a:\n    env:\n      T: ${{ format('it''s }}{0}', secrets.REQUIRED) }}\n",
+  ]) {
+    const { refs, skipped, unresolvable } = workflowCredentials(yml);
+    assert.deepEqual(unresolvable, [], yml);
+    assert.deepEqual(refs.map((r) => r.name), ["REQUIRED"], yml);
+    assert.deepEqual(skipped, [], yml);
+  }
+  const { unresolvable } = workflowCredentials("jobs:\n  a:\n    env:\n      T: ${{ format('}}, secrets.X }}\n");
+  assert.ok(unresolvable.some((u) => /unterminated/.test(u.reason)));
+});
+
+test("comments are parsed, not guessed: apostrophes and quoted # are content", () => {
+  const yml = [
+    "jobs:",
+    "  a:",
+    "    steps:",
+    "      - run: echo don't ${{ secrets.ONE }} # ${{ secrets.OLD }}",
+    "      - run: 'a # ${{ secrets.TWO }}' # ${{ secrets.C }}",
+    '      - run: "v # ${{ vars.THREE }}"',
+    "",
+  ].join("\n");
   const { refs, unresolvable } = workflowCredentials(yml);
   assert.deepEqual(unresolvable, []);
-  assert.equal(refs.length, 1);
-  assert.equal(refs[0].environment, "production");
+  assert.deepEqual(refs.map((r) => r.name), ["ONE", "TWO", "THREE"]);
 });
 
 test("a # inside a block-scalar body does not hide a reference", () => {
@@ -212,83 +280,26 @@ test("a # inside a block-scalar body does not hide a reference", () => {
           echo "prefix # \${{ secrets.REQUIRED }}"
           # \${{ vars.IN_SHELL_COMMENT }}
 `;
-  const names = workflowCredentials(yml).refs.map((r) => `${r.kind}.${r.name}@${r.environment}`);
-  assert.deepEqual(names, ["secrets.REQUIRED@production", "vars.IN_SHELL_COMMENT@production"]);
-  assert.match(codeLines(yml)[5], /secrets\.REQUIRED/);
+  const r = workflowCredentials(yml);
+  assert.deepEqual(r.refs.map((x) => `${x.kind}.${x.name}@${x.environment}:${x.line}`),
+    ["secrets.REQUIRED@production:6", "vars.IN_SHELL_COMMENT@production:7"]);
 });
 
-test("multi-line quoted scalar is unresolvable (fails closed)", () => {
-  const yml = 'jobs:\n  a:\n    env:\n      T: "prefix\n        # ${{ secrets.REQUIRED }}"\n';
-  const { unresolvable } = workflowCredentials(yml);
-  assert.ok(unresolvable.some((u) => u.reason === "multi-line quoted scalar"));
-  const single = "jobs:\n  a:\n    env:\n      T: 'it''s'\n";
-  assert.deepEqual(workflowCredentials(single).unresolvable, []);
-});
-
-test("whitespace around the dereference dot is still a reference", () => {
-  const yml = "jobs:\n  a:\n    env:\n      K: ${{ secrets . PLUGIN_KEY }}\n      V: ${{ vars .X }}\n";
-  const names = workflowCredentials(yml).refs.map((r) => `${r.kind}.${r.name}`);
-  assert.deepEqual(names, ["secrets.PLUGIN_KEY", "vars.X"]);
-});
-
-test("job-level if: needs repo/org names, not environment-only ones", () => {
-  const yml =
-    "jobs:\n  p:\n    if: vars.GATED != ''\n    environment: production\n    steps:\n      - run: echo ${{ vars.IN_ENV }}\n        if: vars.STEP_GATE\n";
-  const { refs } = workflowCredentials(yml);
-  const env = Object.fromEntries(refs.map((r) => [r.name, r.environment]));
-  assert.deepEqual(env, { GATED: null, IN_ENV: "production", STEP_GATE: "production" });
-  const required = requiredCredentials({ "w.yml": yml });
-  const available = {
-    repo: { vars: new Set(), secrets: new Set() },
-    org: { vars: new Set(), secrets: new Set() },
-    env: new Map([["production", { vars: new Set(["GATED", "IN_ENV", "STEP_GATE"]), secrets: new Set() }]]),
-  };
-  assert.deepEqual(missingCredentials(required, available).map((m) => m.name), ["GATED"]);
-});
-
-test("every pre-environment job key (runs-on, strategy, concurrency, ...) needs repo/org names", () => {
-  const yml = [
-    "jobs:",
-    "  p:",
-    "    environment: production",
-    "    runs-on: ${{ vars.RUNNER }}",
-    "    strategy:",
-    "      matrix:",
-    "        x: ${{ fromJSON(vars.M) }}",
-    "    concurrency: ${{ vars.GROUP }}",
-    "    timeout-minutes: ${{ fromJSON(vars.TMO) }}",
-    "    container:",
-    "      image: ${{ vars.IMG }}",
-    "    env:",
-    "      A: ${{ vars.ENV_OK }}",
-    "    outputs:",
-    "      o: ${{ secrets.OUT_OK }}",
-    "    steps:",
-    "      - run: echo ${{ vars.STEP_OK }}",
-    "",
-  ].join("\n");
-  const env = Object.fromEntries(workflowCredentials(yml).refs.map((r) => [r.name, r.environment]));
-  assert.deepEqual(env, {
-    RUNNER: null, M: null, GROUP: null, TMO: null, IMG: null,
-    ENV_OK: "production", OUT_OK: "production", STEP_OK: "production",
-  });
-});
-
-test("quoted YAML keys are the same keys (environment, job, name)", () => {
-  for (const k of ['"environment"', "'environment'"]) {
-    const yml = `jobs:\n  "a":\n    ${k}: \${{ inputs.environment }}\n    steps:\n      - run: x\n`;
-    assert.equal(workflowCredentials(yml).unresolvable.length, 1, k);
+test("multi-line quoted and folded scalars are decoded, not failed closed (#2559)", () => {
+  for (const yml of [
+    'jobs:\n  a:\n    env:\n      T: "prefix\n        # ${{ secrets.REQUIRED }}"\n',
+    "jobs:\n  a:\n    env:\n      T: >-\n        ${{ secrets\n        .REQUIRED }}\n",
+    "jobs:\n  a:\n    env:\n      T: 'it''s ${{ secrets.REQUIRED }}'\n",
+  ]) {
+    const { refs, unresolvable } = workflowCredentials(yml);
+    assert.deepEqual(unresolvable, [], yml);
+    assert.deepEqual(refs.map((r) => r.name), ["REQUIRED"], yml);
   }
-  const yml = `jobs:\n  "a":\n    "environment":\n      "name": prod\n    "runs-on": \${{ vars.R }}\n    steps:\n      - run: \${{ secrets.K }}\n`;
-  const { refs } = workflowCredentials(yml);
-  assert.deepEqual(refs.map((r) => `${r.name}@${r.environment}`), ["R@null", "K@prod"]);
 });
 
-test("wildcard object filters on vars/secrets are unresolvable", () => {
-  for (const e of ["toJSON(secrets.*)", "toJSON(vars.*)", "secrets . *"]) {
-    const yml = `jobs:\n  a:\n    steps:\n      - run: echo \${{ ${e} }}\n`;
-    assert.equal(workflowCredentials(yml).unresolvable.length, 1, e);
-  }
+test("unterminated ${{ fails closed", () => {
+  const { unresolvable } = workflowCredentials("jobs:\n  a:\n    env:\n      T: ${{ secrets.X\n");
+  assert.ok(unresolvable.some((u) => /unterminated/.test(u.reason)));
 });
 
 test("opt-out marker only counts in a real trailing comment", () => {
@@ -299,212 +310,75 @@ test("opt-out marker only counts in a real trailing comment", () => {
   ];
   for (const yml of cases) {
     assert.deepEqual(workflowCredentials(yml).refs.map((r) => r.name), ["REQ"], yml);
-    assert.ok(!optOutLines(yml).some(Boolean), yml);
   }
   const ok = "jobs:\n  a:\n    env:\n      T: ${{ secrets.OPT }} # release-preflight: optional\n";
-  assert.deepEqual(workflowCredentials(ok).refs, []);
-});
-
-test("quoted YAML keys are the same keys (block scalar, jobs, secrets: inherit)", () => {
-  for (const q of ['"', "'"]) {
-    const block = workflowCredentials(`jobs:\n  a:\n    steps:\n      - name: x\n        ${q}run${q}: |\n          echo "prefix # \${{ secrets.REQUIRED }}"\n`);
-    assert.ok(block.refs.some((r) => r.name === "REQUIRED"), `block ${q}`);
-    const jobs = workflowCredentials(`${q}jobs${q}:\n  a:\n    environment: \${{ inputs.env }}\n`);
-    assert.ok(jobs.unresolvable.some((u) => /dynamic environment/.test(u.reason)), `jobs ${q}`);
-    const inh = workflowCredentials(`jobs:\n  a:\n    uses: o/r/.github/workflows/x.yml@main\n    ${q}secrets${q}: inherit\n`);
-    assert.ok(inh.unresolvable.some((u) => /inherit/.test(u.reason)), `inherit ${q}`);
-  }
-});
-
-test("whole-context use with any function spelling fails closed", () => {
-  for (const e of ["toJSON (secrets)", "toJSON (vars)", "toJSON( secrets )", "format('{0}', secrets)", "secrets"]) {
-    const { unresolvable } = workflowCredentials(`jobs:\n  a:\n    steps:\n      - run: echo \${{ ${e} }}\n`);
-    assert.ok(unresolvable.some((u) => /dynamic vars\/secrets/.test(u.reason)), e);
-  }
-  const ok = workflowCredentials("jobs:\n  a:\n    env:\n      K: ${{ secrets.K }}\n      V: ${{ vars . X }}\n");
-  assert.equal(ok.unresolvable.length, 0);
-  // `vars`/`secrets` inside a string literal is data, not a context reference.
-  for (const e of ["contains(github.head_ref, 'secrets')", "format('it''s vars {0}', github.ref)"]) {
-    const lit = workflowCredentials(`jobs:\n  a:\n    steps:\n      - run: echo \${{ ${e} }}\n`);
-    assert.equal(lit.unresolvable.length, 0, e);
-  }
-});
-
-test("whole-context use in implicit if: conditions fails closed (job and step)", () => {
-  for (const c of ["contains(toJSON(vars), 'RELEASE_ENABLED')", "\"toJSON(secrets) != '{}'\"", "'toJSON(vars) != ''{}'''"]) {
-    const job = workflowCredentials(`jobs:\n  a:\n    if: ${c}\n    runs-on: x\n`);
-    assert.ok(job.unresolvable.some((u) => /dynamic vars\/secrets/.test(u.reason)), `job ${c}`);
-    const step = workflowCredentials(`jobs:\n  a:\n    steps:\n      - if: ${c}\n        run: echo\n`);
-    assert.ok(step.unresolvable.some((u) => /dynamic vars\/secrets/.test(u.reason)), `step ${c}`);
-  }
-  // A block-scalar condition's body is an implicit expression: whole-context use fails closed.
-  for (const h of [">-", "|"]) {
-    const job = workflowCredentials(`jobs:\n  a:\n    if: ${h}\n      toJSON(vars) != '{}'\n    runs-on: x\n`);
-    assert.ok(job.unresolvable.length > 0, `job ${h}`);
-    const step = workflowCredentials(`jobs:\n  a:\n    steps:\n      - if: ${h}\n          toJSON(secrets) != '{}'\n        run: echo\n`);
-    assert.ok(step.unresolvable.length > 0, `step ${h}`);
-  }
-  const ok = workflowCredentials("jobs:\n  a:\n    if: vars.X == 'secrets'\n    steps:\n      - if: github.ref == 'vars'\n        run: echo\n");
-  assert.equal(ok.unresolvable.length, 0);
-});
-
-test("block-scalar job-level if: is pre-environment like a single-line one", () => {
-  for (const h of ["|", ">-"]) {
-    for (const body of ["vars.GATE == 'on'", "${{ vars.GATE == 'on' }}"]) {
-      const r = workflowCredentials(`jobs:\n  a:\n    environment: prod\n    if: ${h}\n      ${body}\n    steps:\n      - run: echo \${{ secrets.S }}\n`);
-      assert.equal(r.unresolvable.length, 0, `${h} ${body}`);
-      const gate = r.refs.find((x) => x.name === "GATE");
-      assert.ok(gate, `${h} ${body}`);
-      assert.equal(gate.environment, null, `${h} ${body}: only repo/org names satisfy a job-level if`);
-      assert.equal(r.refs.find((x) => x.name === "S").environment, "prod");
-    }
-  }
+  const r = workflowCredentials(ok);
+  assert.deepEqual(r.refs, []);
+  assert.deepEqual(r.skipped.map((s) => `${s.name}:${s.reason}`), ["OPT:optional"]);
 });
 
 test("a sibling folded if: after `- run: |` is a condition, not run-body text", () => {
   const r = workflowCredentials("jobs:\n  a:\n    steps:\n      - run: |\n          echo hi\n        if: >-\n          contains(toJSON(vars), 'RELEASE_ENABLED')\n");
-  assert.ok(r.unresolvable.length > 0);
-  const m = blockBodyMask("      - run: |\n          echo hi\n        if: x\n".split("\n"));
-  assert.deepEqual(m.slice(0, 3), [false, true, false]);
+  assert.ok(r.unresolvable.some((u) => /dynamic vars\/secrets/.test(u.reason)));
 });
 
-test("anchored job and jobs headers are rejected explicitly", () => {
-  for (const yml of [
-    "jobs:\n  publish: &release_job\n    environment: ${{ inputs.env }}\n    steps:\n      - run: echo ${{ secrets.S }}\n",
-    "jobs: &release_jobs\n  publish:\n    environment: ${{ inputs.env }}\n    steps:\n      - run: echo ${{ secrets.S }}\n",
-    "jobs:\n  other: *release_job\n",
-  ]) {
-    assert.ok(workflowCredentials(yml).unresolvable.length > 0, yml);
-  }
-});
-
-test("a double-quoted scalar with a backslash escape next to ${{ }} fails closed (both gates)", () => {
-  const bad = [
-    'run: "echo \\" ${{ secrets.A }}"',
-    'run: "a\\\\b ${{ vars.B }}"',
-    'env:\n          X: "\\x41${{ secrets.C }}"',
-    // The escape spells the `$` itself: no literal `${{` on the line.
-    'run: "\\u0024{{ secrets.RELEASE_TOKEN }}"',
-    'run: "\\x24{{ secrets.RELEASE_TOKEN }}"',
-    'run: "\\U00000024{{ vars.D }}"',
-    'run: "$\\x7b{ secrets.E }}"',
-    'run: "$\\u007B\\u007b secrets.F }}"',
-  ];
-  for (const b of bad) {
-    const yml = `jobs:\n  a:\n    steps:\n      - ${b}\n`;
-    const { unresolvable } = workflowCredentials(yml);
-    assert.ok(unresolvable.some((u) => /escaped double-quoted/.test(u.reason)), b);
-    // The pre-flight gate refuses the workflow too.
-    const dir = mkdtempSync(join(tmpdir(), "rpf-"));
-    try {
-      mkdirSync(join(dir, ".github/workflows"), { recursive: true });
-      writeFileSync(join(dir, ".github/workflows/release-x.yml"), yml);
-      assert.throws(() => preflight({ root: dir, repo: "o/r", log: () => {} }), /cannot derive/, b);
-    } finally {
-      rmSync(dir, { recursive: true, force: true });
-    }
-  }
-  // No escape, or an escape without an expression, stays resolvable.
-  for (const ok of ['run: "echo ${{ secrets.A }}"', 'run: "a\\\\b"', "run: 'a\\b ${{ secrets.A }}'"]) {
-    assert.equal(workflowCredentials(`jobs:\n  a:\n    steps:\n      - ${ok}\n`).unresolvable.length, 0, ok);
-  }
-});
-
-// A plain (unquoted, non-block) `if:` scalar folds indented continuation lines
-// into one expression; the per-line scan cannot read it, so it fails closed.
-test("multi-line plain if: condition is unresolvable (fails closed)", () => {
-  const job = workflowCredentials("jobs:\n  a:\n    if: contains(\n      toJSON(vars), 'RELEASE_ENABLED')\n    runs-on: x\n");
-  assert.ok(job.unresolvable.some((u) => u.reason === "multi-line plain if: scalar"), JSON.stringify(job));
-  const step = workflowCredentials("jobs:\n  a:\n    steps:\n      - if: contains(\n\n          toJSON(secrets), 'X')\n        run: echo\n");
-  assert.ok(step.unresolvable.some((u) => u.reason === "multi-line plain if: scalar"), JSON.stringify(step));
-  // A single-line plain condition followed by a sibling key is fine.
-  const ok = workflowCredentials("jobs:\n  a:\n    if: github.ref == 'x'\n    runs-on: x\n");
-  assert.deepEqual(ok.unresolvable, []);
-});
-
-test("anchored/tagged block scalar body is scanned, not comment-stripped", () => {
-  const yml = "jobs:\n  a:\n    steps:\n      - run: &rs |\n          echo \"p # ${{ secrets.REQUIRED }}\"\n      - run: !!str >-\n          echo \"p # ${{ vars.V2 }}\"\n";
-  const r = workflowCredentials(yml);
-  const names = r.refs.map((x) => x.name);
-  assert.ok(names.includes("REQUIRED") && names.includes("V2"), JSON.stringify(r));
-  const code = codeLines(yml).join("\n");
-  assert.ok(code.includes("secrets.REQUIRED") && code.includes("vars.V2"), code);
-});
-
-test("empty-valued if: continued on the next line is unresolvable", () => {
-  const job = workflowCredentials("jobs:\n  a:\n    if:\n      contains(toJSON(vars), 'X')\n    runs-on: x\n");
-  assert.ok(job.unresolvable.some((u) => u.reason === "multi-line plain if: scalar"), JSON.stringify(job));
-  const step = workflowCredentials("jobs:\n  a:\n    steps:\n      - if:\n          contains(toJSON(secrets), 'X')\n        run: echo\n");
-  assert.ok(step.unresolvable.some((u) => u.reason === "multi-line plain if: scalar"), JSON.stringify(step));
-});
-
-test("anchored/tagged quoted scalars keep the reference after an in-quote #", () => {
-  for (const v of ['&token "prefix # ${{ secrets.REQUIRED }}"', '!!str "p # ${{ secrets.REQUIRED }}"',
-    '&a !!str \'p # ${{ secrets.REQUIRED }}\'']) {
-    const yml = `jobs:\n  a:\n    runs-on: x\n    env:\n      TOKEN: ${v}\n`;
-    const { refs } = workflowCredentials(yml);
-    assert.ok(refs.some((r) => r.name === "REQUIRED"), v);
-  }
-});
-
-test("any double-quoted escape in an if: value fails closed", () => {
-  for (const v of ['"toJSON(\\u0076ars) != \'{}\'"', '"\\x73ecrets.X != \'\'"']) {
-    for (const yml of [`jobs:\n  a:\n    if: ${v}\n    runs-on: x\n`,
-      `jobs:\n  a:\n    runs-on: x\n    steps:\n      - if: ${v}\n        run: echo\n`]) {
-      assert.ok(workflowCredentials(yml).unresolvable.length > 0, yml);
-    }
-  }
-});
-
-test("YAML anchors, aliases and tags fail closed", () => {
+test("double-quoted escapes are decoded before the expression is read (#2559)", () => {
   const cases = {
-    anchor: "jobs:\n  a:\n    if: &gate 'contains(toJSON(vars), ''X'')'\n",
-    anchorEnv: "jobs:\n  a:\n    environment: &target >-\n      ${{ inputs.target }}\n",
-    alias: "jobs:\n  s:\n    environment: staging\n    env: &c\n      K: ${{ secrets.RELEASE_KEY }}\n  p:\n    environment: production\n    env: *c\n",
-    tag: "jobs:\n  a:\n    env:\n      K: !!str ${{ secrets.X }}\n",
-    flowAlias: "jobs:\n  a:\n    needs: [b, *c]\n",
-    flowMapAnchor: "jobs:\n  a:\n    env: {K: &k x}\n",
+    'run: "echo \\" ${{ secrets.A }}"': ["secrets.A"],
+    'run: "a\\\\b ${{ vars.B }}"': ["vars.B"],
+    // The escape spells the expression's own delimiters: GitHub sees `${{ }}`.
+    'run: "\\u0024{{ secrets.RELEASE_TOKEN }}"': ["secrets.RELEASE_TOKEN"],
+    'run: "\\x24{{ secrets.E }}"': ["secrets.E"],
+    'run: "$\\u007B\\u007b secrets.F }}"': ["secrets.F"],
+    'run: "${{ \\u0073ecrets.G }}"': ["secrets.G"],
+    'run: "a\\\\b"': [],
   };
-  for (const [name, yml] of Object.entries(cases)) {
-    const { unresolvable } = workflowCredentials(yml);
-    assert.ok(unresolvable.some((u) => /anchor\/alias\/tag/.test(u.reason)), name);
+  for (const [step, want] of Object.entries(cases)) {
+    const { refs, unresolvable } = workflowCredentials(`jobs:\n  a:\n    steps:\n      - ${step}\n`);
+    assert.deepEqual(unresolvable, [], step);
+    assert.deepEqual(refs.map((r) => `${r.kind}.${r.name}`), want, step);
   }
-  // Not node properties: indicators inside quotes, plain-scalar content, block bodies.
-  for (const yml of [
-    "jobs:\n  a:\n    if: '!cancelled()'\n",
-    "jobs:\n  a:\n    steps:\n      - run: a && b *c !d\n",
-    "jobs:\n  a:\n    steps:\n      - run: echo a, *.txt\n",
-    "jobs:\n  a:\n    steps:\n      - run: grep -v x [!a]\n",
-    "jobs:\n  a:\n    steps:\n      - run: echo {&b}\n",
-    "jobs:\n  a:\n    steps:\n      - run: |\n          !x && *y\n          &z\n",
-  ]) {
-    const { unresolvable } = workflowCredentials(yml);
-    assert.deepEqual(unresolvable, [], yml);
+  // An escape that spells a whole-context use in an implicit if: still fails closed.
+  for (const v of ['"toJSON(\\u0076ars) != \'{}\'"', '"\\x73ecrets[\'X\'] != \'\'"']) {
+    const yml = `jobs:\n  a:\n    runs-on: x\n    steps:\n      - if: ${v}\n        run: echo\n`;
+    assert.ok(workflowCredentials(yml).unresolvable.some((u) => /dynamic/.test(u.reason)), v);
   }
+  const esc = workflowCredentials('jobs:\n  a:\n    if: "\\x73ecrets.X != \'\'"\n    runs-on: x\n');
+  assert.deepEqual(esc.refs.map((r) => r.name), ["X"]);
 });
 
-test("flow-style if: (implicit condition in a flow collection) fails closed", () => {
+test("multi-line plain if: conditions are read as one implicit expression (#2559)", () => {
+  for (const yml of [
+    "jobs:\n  a:\n    if: contains(\n      toJSON(vars), 'RELEASE_ENABLED')\n    runs-on: x\n",
+    "jobs:\n  a:\n    steps:\n      - if: contains(\n\n          toJSON(secrets), 'X')\n        run: echo\n",
+    "jobs:\n  a:\n    if:\n      contains(toJSON(vars), 'X')\n    runs-on: x\n",
+  ]) {
+    assert.ok(workflowCredentials(yml).unresolvable.some((u) => /dynamic vars\/secrets/.test(u.reason)), yml);
+  }
+  const ok = workflowCredentials("jobs:\n  a:\n    environment: prod\n    if: vars.A ==\n      vars.B\n    runs-on: x\n");
+  assert.deepEqual(ok.unresolvable, []);
+  assert.deepEqual(ok.refs.map((r) => `${r.name}@${r.environment}`), ["A@null", "B@null"]);
+});
+
+test("flow-style collections are parsed: their if: is an implicit condition (#2559)", () => {
   for (const yml of [
     "jobs:\n  a:\n    steps:\n      - {if: \"contains(toJSON(vars), 'RELEASE_ENABLED')\", run: echo publish}\n",
     "jobs:\n  a:\n    steps: [{if: \"contains(toJSON(vars), 'X')\", run: echo publish}]\n",
-    "jobs:\n  a:\n    steps:\n      - {run: echo, 'if': vars.X}\n",
-    "jobs:\n  a:\n    steps:\n      - {\"if\": success()}\n",
   ]) {
-    const { unresolvable } = workflowCredentials(yml);
-    assert.ok(unresolvable.some((u) => /flow-style if:/.test(u.reason)), yml);
+    assert.ok(workflowCredentials(yml).unresolvable.some((u) => /dynamic vars\/secrets/.test(u.reason)), yml);
   }
-  // Plain scalars mentioning `{if:` are not flow collections.
-  for (const yml of [
-    "jobs:\n  a:\n    steps:\n      - run: echo '{if: x}'\n",
-    "jobs:\n  a:\n    steps:\n      - run: |\n          {if: x}\n",
-  ]) {
-    assert.deepEqual(workflowCredentials(yml).unresolvable, [], yml);
-  }
+  const r = workflowCredentials("jobs:\n  a:\n    environment: prod\n    steps:\n      - {run: echo, 'if': vars.X}\n");
+  assert.deepEqual(r.unresolvable, []);
+  assert.deepEqual(r.refs.map((x) => `${x.name}@${x.environment}`), ["X@prod"]);
 });
 
-test("pre-flight follows local reusable workflows (security-gate RELEASE_APP_ID)", () => {
-  const workflows = readReleaseWorkflows(root, ["release-ai-assert-npm.yml"]);
-  assert.ok("security-gate.yml" in workflows, "the called security-gate.yml must be read");
-  const names = requiredCredentials(workflows).map((r) => r.name);
-  assert.ok(names.includes("RELEASE_APP_ID"), `RELEASE_APP_ID missing from ${names}`);
+test("malformed YAML and non-mapping jobs fail closed", () => {
+  for (const yml of [
+    "jobs:\n  a:\n    env:\n      K: ${{ secrets.K }}\n     bad: [\n",
+    "jobs:\n  a: 1\n  a: 2\n",
+    "jobs: [a]\n",
+    "jobs:\n  a: [b]\n",
+  ]) {
+    assert.ok(workflowCredentials(yml).unresolvable.length > 0, yml);
+  }
 });

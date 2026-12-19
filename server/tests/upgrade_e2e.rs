@@ -1480,9 +1480,20 @@ fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
     }
 
     // ---- Phase 4: rollback refusal. Latches are one-way: the OLD binary
-    // started on node 2's post-latch data must refuse it (fail closed on the
-    // journal record it cannot replay) instead of silently applying the
-    // post-latch log with legacy semantics.
+    // started on node 2's post-latch data must refuse it instead of silently
+    // applying the post-latch log with legacy semantics. Two refusals are
+    // correct downgrade protection:
+    // - a journal carrying a record the old binary cannot decode fails closed
+    //   on replay, and the process exits non-zero;
+    // - a journal it CAN still read (this scenario deploys only `demo`, so
+    //   e.g. the `adhoc-script-tools-v1` cell leaves no undecodable record)
+    //   is refused per partition by the committed-cluster-version check
+    //   (#2404). Released binaries log that refusal for every partition and
+    //   keep the process up with NO partition hosted, so whether the process
+    //   also exits depends on whether the version-carrying entry sits in the
+    //   journal tail (fatal replay) or only in the Raft log (per-partition
+    //   refusal) — a race on snapshot timing, not a property of the latch.
+    //   Waiting only for an exit made this cell fail intermittently.
     c.kill(2);
     c.start(2, Bin::Old);
     await_rollback_refusal(&mut c, 2, "post-latch data");
