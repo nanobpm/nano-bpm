@@ -6234,8 +6234,9 @@ fn bind_deletion_coverage_archive(
         ),
         Err(e) => tracing::warn!(
             partition,
-            "cannot bind the history-deletion coverage archive ({e}); archived history \
-             is reported unavailable (#3051)"
+            "cannot bind the history-deletion coverage archive ({e}); the shard stays \
+             unbound, so it reclaims no tombstones and archived history is reported \
+             unavailable (#3051)"
         ),
     }
 }

@@ -7917,13 +7917,23 @@ impl ReadStore {
         &self,
         archive_id: u64,
     ) -> rusqlite::Result<bool> {
-        *self
+        // #3051 review: the binding takes effect only once its provenance
+        // claim is durable. Unbind first and rebind only after the claim
+        // commits, so a failed claim (e.g. SQLITE_BUSY) leaves the store
+        // unbound: it reclaims no tombstones and leaves its boundary pending,
+        // instead of running bound to an archive the store never recorded.
+        let mut slot = self
             .coverage_archive
             .lock()
-            .unwrap_or_else(|e| e.into_inner()) = Some(archive_id);
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        claim_instance_history_tombstone_archive(&conn, archive_id)?;
-        Ok(instance_history_deletion_archive(&conn)?.is_none_or(|m| m == archive_id))
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        claim_instance_history_tombstone_archive(&tx, archive_id)?;
+        let matches = instance_history_deletion_archive(&tx)?.is_none_or(|m| m == archive_id);
+        tx.commit()?;
+        *slot = Some(archive_id);
+        Ok(matches)
     }
 
     /// Whether this store may reclaim instance-history tombstones (#3051
@@ -17734,6 +17744,59 @@ mod definition_xml_tests {
     /// process is bound to another (a restart pointed at a different
     /// directory or endpoint), and covers again when bound back. The archive
     /// identity survives every schema rebuild with the boundary.
+    /// #3051 review: a binding whose provenance claim fails to persist must
+    /// leave the store unbound (reclaiming nothing), never bound in memory
+    /// to an archive the store did not record, and must not half-apply.
+    #[test]
+    fn a_failed_archive_binding_leaves_the_store_unbound() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+            .unwrap();
+        assert!(store.instance_history_tombstones_reclaimable().unwrap());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_meta_insert BEFORE INSERT ON meta \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END; \
+                 CREATE TEMP TRIGGER fail_meta_update BEFORE UPDATE ON meta \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(22)
+                .is_err()
+        );
+        assert!(
+            !store.instance_history_tombstones_reclaimable().unwrap(),
+            "a failed binding leaves the store unbound"
+        );
+        assert!(
+            store.coverage_archive.lock().unwrap().is_none(),
+            "no in-memory binding survives a failed claim"
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("DROP TRIGGER fail_meta_insert; DROP TRIGGER fail_meta_update;")
+                .unwrap();
+        }
+        // Recovery: a successful rebinding to the original archive works.
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        assert!(store.instance_history_tombstones_reclaimable().unwrap());
+    }
+
     #[test]
     fn a_boundary_counted_in_another_archive_covers_nothing() {
         let store = ReadStore::open(None).unwrap();
