@@ -1147,17 +1147,22 @@ fn voters_without_observers_demotes_only_observers() {
     assert_eq!(crate::voters_without_observers(&[], &[3]), None);
 }
 
-/// #3620 review: the quorum-mode reconciliation (whose first step demotes
-/// observer voters) must also run on an observer, so a stale-voting observer
-/// that wins an election demotes itself. Red before the fix: local observers
-/// were excluded.
+/// #3620 review: the observer reconciliation (whose first step demotes
+/// observer voters) must also run on an observer, and in BOTH replication
+/// modes, so a stale-voting observer that wins an election demotes itself.
+/// Red before the fix: leader-durable mode was excluded, and its recovery
+/// tick iterates `replica_partitions()` (empty on an observer), so an
+/// observer leader was never validated. Leader-durable stays demote-only:
+/// learner adds, promotion and reclaim remain the voting-only recovery tick's.
 #[test]
-fn observer_learner_reconcile_runs_on_any_node_with_observers() {
-    use crate::{ReplicationMode as M, observer_learner_reconcile_runs as runs};
-    assert!(runs(true, true, M::Quorum));
-    assert!(!runs(false, true, M::Quorum));
-    assert!(!runs(true, false, M::Quorum));
-    assert!(!runs(true, true, M::LeaderDurable));
+fn observer_reconcile_runs_on_any_node_with_observers_in_both_modes() {
+    use crate::{ObserverReconcile as A, ReplicationMode as M, observer_reconcile_action as act};
+    assert_eq!(act(true, true, M::Quorum), Some(A::Full));
+    assert_eq!(act(true, true, M::LeaderDurable), Some(A::DemoteOnly));
+    assert_eq!(act(false, true, M::Quorum), None);
+    assert_eq!(act(true, false, M::Quorum), None);
+    assert_eq!(act(false, true, M::LeaderDurable), None);
+    assert_eq!(act(true, false, M::LeaderDurable), None);
 }
 
 /// #3620 review: the reconciliation must scan partitions an OBSERVER leads.

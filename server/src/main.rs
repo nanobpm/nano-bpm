@@ -27510,13 +27510,13 @@ impl ServerImpl {
     /// it leads.
     fn spawn_observer_learner_reconcile(&self) {
         let topology = self.engine.topology().clone();
-        if !observer_learner_reconcile_runs(
+        let Some(action) = observer_reconcile_action(
             raft_enabled(),
             !topology.observers.is_empty(),
             self.replication_mode,
-        ) {
+        ) else {
             return;
-        }
+        };
         let server = self.clone();
         tokio::spawn(async move {
             let me = u64::from(topology.node_id);
@@ -27526,8 +27526,16 @@ impl ServerImpl {
                     let leads = server.raft.get(p).is_some_and(|part| {
                         part.raft.metrics().borrow().current_leader == Some(me)
                     });
-                    if leads {
-                        server.reconcile_leader_durable_learners(p, &topology).await;
+                    if !leads {
+                        continue;
+                    }
+                    match action {
+                        ObserverReconcile::Full => {
+                            server.reconcile_leader_durable_learners(p, &topology).await;
+                        }
+                        ObserverReconcile::DemoteOnly => {
+                            server.demote_observer_voters(p, &topology).await;
+                        }
                     }
                 }
             }
@@ -27734,22 +27742,12 @@ impl ServerImpl {
         out
     }
 
-    /// Best-effort reconciliation of the learner set for a leader-durable partition
-    /// this node currently leads: any co-replica that is neither a voter nor a
-    /// learner of the group is (re)added as a learner. Idempotent and cheap — it
-    /// reads the membership from the metrics watch and only issues a membership
-    /// write when a replica is genuinely missing. This is the recovery path for a
-    /// bootstrap `add_learner` that could not land (unlike the failover
-    /// self-promote, the initial bootstrap has no re-announce), so a starved boot
-    /// cannot permanently strand a replica off the log.
-    ///
-    /// ADR 0072 (#3620): it first demotes any configured OBSERVER still in the
-    /// voter set (a former voter reconfigured as an observer whose wiped data
-    /// was re-replicated a membership naming it a voter — `add_learner` never
-    /// demotes), so an observer can never vote or back the write quorum.
-    async fn reconcile_leader_durable_learners(&self, p: u64, topology: &cluster::Topology) {
+    /// ADR 0072 (#3620): if this node leads partition `p` and a configured
+    /// OBSERVER is in its voter set, change the voters to exclude every
+    /// observer. Returns whether a demotion was attempted.
+    async fn demote_observer_voters(&self, p: u64, topology: &cluster::Topology) -> bool {
         let Some(part) = self.raft.get(p) else {
-            return;
+            return false;
         };
         let voters: Vec<u64> = part
             .raft
@@ -27770,8 +27768,31 @@ impl ServerImpl {
                     "raft: demoting observer voters of partition {p} ({voters:?}) failed: {e}"
                 ),
             }
+            return true;
+        }
+        false
+    }
+
+    /// Best-effort reconciliation of the learner set for a leader-durable partition
+    /// this node currently leads: any co-replica that is neither a voter nor a
+    /// learner of the group is (re)added as a learner. Idempotent and cheap — it
+    /// reads the membership from the metrics watch and only issues a membership
+    /// write when a replica is genuinely missing. This is the recovery path for a
+    /// bootstrap `add_learner` that could not land (unlike the failover
+    /// self-promote, the initial bootstrap has no re-announce), so a starved boot
+    /// cannot permanently strand a replica off the log.
+    ///
+    /// ADR 0072 (#3620): it first demotes any configured OBSERVER still in the
+    /// voter set (a former voter reconfigured as an observer whose wiped data
+    /// was re-replicated a membership naming it a voter — `add_learner` never
+    /// demotes), so an observer can never vote or back the write quorum.
+    async fn reconcile_leader_durable_learners(&self, p: u64, topology: &cluster::Topology) {
+        if self.demote_observer_voters(p, topology).await {
             return;
         }
+        let Some(part) = self.raft.get(p) else {
+            return;
+        };
         let present: std::collections::BTreeSet<u64> = {
             let metrics = part.raft.metrics();
             let m = metrics.borrow();
@@ -41199,17 +41220,38 @@ fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String
     })
 }
 
-/// ADR 0072 membership validation (#3620): the voter set partition leaders
-/// must converge to when a configured `observers` node is among `voters` —
-/// the voters minus every observer — or `None` when no observer votes (or
-/// demoting would leave no voter, which a valid topology never produces).
-/// Pure, so the decision is unit-tested.
-/// Whether the quorum-mode observer learner reconciliation loop runs on this
-/// node (ADR 0072, #3620). Deliberately independent of whether the LOCAL node
-/// is an observer: a stale-voting observer that becomes leader is the only node
-/// able to reconcile (demote itself), so excluding observers would strand it.
-fn observer_learner_reconcile_runs(raft: bool, has_observers: bool, mode: ReplicationMode) -> bool {
-    raft && has_observers && mode != ReplicationMode::LeaderDurable
+/// What the observer reconciliation loop does on each partition this node
+/// leads (ADR 0072, #3620).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObserverReconcile {
+    /// Quorum mode: demote observer voters, then (re)add missing learners.
+    Full,
+    /// Leader-durable mode: only demote observer voters. Learner (re)adds,
+    /// promotion and reclaim stay with the leader-durable recovery tick,
+    /// which runs on voting nodes only.
+    DemoteOnly,
+}
+
+/// The observer reconciliation loop's action on this node, or `None` when it
+/// does not run (ADR 0072, #3620). Deliberately independent of whether the
+/// LOCAL node is an observer, and runs in BOTH replication modes: a
+/// stale-voting observer that becomes leader is the only node able to
+/// reconcile (demote itself), and in leader-durable mode the recovery tick
+/// iterates `replica_partitions()` (empty on an observer), so excluding
+/// either would strand it as a voter/leader.
+fn observer_reconcile_action(
+    raft: bool,
+    has_observers: bool,
+    mode: ReplicationMode,
+) -> Option<ObserverReconcile> {
+    if !(raft && has_observers) {
+        return None;
+    }
+    Some(if mode == ReplicationMode::LeaderDurable {
+        ObserverReconcile::DemoteOnly
+    } else {
+        ObserverReconcile::Full
+    })
 }
 
 /// The partitions the observer learner reconciliation scans for ones this
@@ -41220,6 +41262,11 @@ fn observer_learner_reconcile_partitions(topology: &cluster::Topology) -> Vec<u6
     topology.hosted_partitions()
 }
 
+/// ADR 0072 membership validation (#3620): the voter set partition leaders
+/// must converge to when a configured `observers` node is among `voters` —
+/// the voters minus every observer — or `None` when no observer votes (or
+/// demoting would leave no voter, which a valid topology never produces).
+/// Pure, so the decision is unit-tested.
 fn voters_without_observers(voters: &[u64], observers: &[u32]) -> Option<Vec<u64>> {
     let is_observer = |v: &u64| observers.iter().any(|o| u64::from(*o) == *v);
     if !voters.iter().any(is_observer) {
