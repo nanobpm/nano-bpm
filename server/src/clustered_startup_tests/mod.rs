@@ -1776,6 +1776,7 @@ async fn identity_gates_on_peer_capability() {
         ],
         num_partitions: 1,
         replication_factor: 3,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![Journal::in_memory()], three);
     assert_eq!(server.engine.topology().num_nodes(), 3, "precondition");
@@ -3106,6 +3107,7 @@ async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![journal], topology);
     let _transport = server.raft_transport_for_start().await;
