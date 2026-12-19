@@ -43,11 +43,6 @@
     }
   },
   {
-    "ExportingPhaseSet": {
-      "phase": "SoftPaused"
-    }
-  },
-  {
     "CallReleaseOutputsRetained": {
       "call_element_instance_key": 61,
       "child_instance_key": 62,
