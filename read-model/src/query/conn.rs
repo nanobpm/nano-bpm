@@ -262,7 +262,11 @@ mod tests {
     #[test]
     fn a_long_read_blocks_neither_a_concurrent_read_nor_the_writer() {
         let path = scratch();
-        let store = ReadStore::open(Some(&path)).unwrap();
+        let mut store = ReadStore::open(Some(&path)).unwrap();
+        // Pin two readers: the test needs a second concurrent read, so it
+        // must not inherit `NANOBPMN_READ_POOL_SIZE` (which may be 1).
+        let file = path.to_string_lossy().into_owned();
+        store.read_pool = Some(ReadPool::new(file, 2));
         store.export(&[&created(1)]).unwrap();
 
         let (started_tx, started_rx) = mpsc::channel::<i64>();
