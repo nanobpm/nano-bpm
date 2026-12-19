@@ -1072,6 +1072,7 @@ async fn recovered_forced_teardown_requires_the_capability_before_raft_starts() 
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let recorded = |forced: bool| {
         vec![
