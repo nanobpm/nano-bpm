@@ -105,9 +105,21 @@ pub const INDEX_PREFIX: &str = "qx_";
 impl IndexDecl {
     /// `CREATE INDEX IF NOT EXISTS` DDL for this index.
     pub fn ddl(&self) -> String {
+        self.create_sql("IF NOT EXISTS main.")
+    }
+
+    /// The `CREATE INDEX` text SQLite persists in `sqlite_master.sql` for
+    /// [`Self::ddl`]: SQLite drops the `IF NOT EXISTS` clause and the schema
+    /// qualifier and keeps the rest verbatim. Comparing against it detects a
+    /// changed declaration (columns, expressions, order, predicate) exactly.
+    pub fn stored_sql(&self) -> String {
+        self.create_sql("")
+    }
+
+    fn create_sql(&self, qualifier: &str) -> String {
         let cols = self.columns.join(", ");
         let mut sql = format!(
-            "CREATE INDEX IF NOT EXISTS main.\"{}\" ON \"{}\" ({cols})",
+            "CREATE INDEX {qualifier}\"{}\" ON \"{}\" ({cols})",
             self.name, self.table
         );
         if let Some(w) = self.where_clause {
