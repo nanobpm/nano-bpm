@@ -2404,4 +2404,18 @@ test("suspectClassifier: an unknown Cargo closure is resolved once per crate and
   }
   assert.equal(v[0].c.reason, v[1].c.reason, "the memoised failure is rethrown unchanged");
   assert.equal(reads.get("app/Cargo.toml"), 1);
+  // The closure itself is resolved once: the classifier rethrows the very same
+  // error object for every suspect of the crate, rather than re-parsing the
+  // cached manifest and building a fresh (equal-looking) error per suspect.
+  const classifyOne = suspectClassifier({ changed: ["docs/unrelated.md"], ctxFor: () => ({}), repoFiles: () => repoFiles, fileAt });
+  const caught = failures.map((t) => {
+    try {
+      classifyOne(t);
+    } catch (e) {
+      return e;
+    }
+    return assert.fail("an unknown closure must throw");
+  });
+  assert.ok(caught[0] instanceof Error);
+  assert.strictEqual(caught[1], caught[0], "the memoised closure failure is the same error object");
 });
