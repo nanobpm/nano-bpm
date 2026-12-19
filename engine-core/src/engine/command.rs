@@ -6941,10 +6941,20 @@ impl Engine {
         // An element (an execution-listener advance, a re-drive) inside a
         // deferred boundary's scope is frozen too (#3464): only `canceling`
         // task-listener chains (`AdvanceTaskListener`, unchecked here) run.
+        // A `canceling` listener job re-mint (an incident on its `type` /
+        // `retries` expression, resolved) IS the deferral's chain advancing, so
+        // it is exempt from the freeze; the element must still be active.
+        let canceling_remint = matches!(
+            step,
+            Step::MintTaskListenerJob {
+                event_type: crate::model::TaskListenerEventType::Canceling,
+                ..
+            }
+        );
         let element_instance = match eik {
             Some(eik) => target(
                 !instance.active.contains_key(&eik)
-                    || self.in_deferred_boundary_scope(instance_key, eik),
+                    || (!canceling_remint && self.in_deferred_boundary_scope(instance_key, eik)),
             ),
             None => Target::Unchecked,
         };

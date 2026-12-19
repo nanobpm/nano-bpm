@@ -2237,13 +2237,17 @@ impl Engine {
         match command {
             C::CompleteJob { job_key, .. } | C::ThrowJobError { job_key, .. } => {
                 let job = self.state.jobs.get(job_key)?;
-                let canceling_listener = matches!(
-                    job.kind,
-                    crate::state::JobKind::TaskListener {
-                        event_type: crate::model::TaskListenerEventType::Canceling,
-                        ..
-                    }
-                );
+                // Only a `canceling` listener's *completion* advances its
+                // chain; a thrown error from it could tear down a nested
+                // error-boundary scope without advancing the chain.
+                let canceling_listener = matches!(command, C::CompleteJob { .. })
+                    && matches!(
+                        job.kind,
+                        crate::state::JobKind::TaskListener {
+                            event_type: crate::model::TaskListenerEventType::Canceling,
+                            ..
+                        }
+                    );
                 (!canceling_listener
                     && self.in_deferred_boundary_scope(job.instance_key, job.element_instance_key))
                 .then_some(EngineError::JobNotActive { job_key: *job_key })

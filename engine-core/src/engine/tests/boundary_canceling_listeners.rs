@@ -872,3 +872,80 @@ fn ordinary_job_outcomes_during_deferral_are_rejected() {
         assert!(completed_via(&engine, inst), "throw={throw}");
     }
 }
+
+/// Review of #3464: a canceling listener job may only *complete* during the
+/// deferral. Throwing an error from it could be caught by a nested error
+/// boundary and tear the scope down without advancing the chain, losing the
+/// outer boundary's continuation, so it is rejected.
+#[test]
+fn canceling_listener_job_error_during_deferral_is_rejected() {
+    let (mut engine, mut journal) = engine_with(nested_error_def(), true);
+    let inst = start(&mut engine, &mut journal);
+    let fired = engine.trigger_timers(6_000);
+    assert_eq!(listener_jobs(&fired), 2, "{fired:?}");
+    let jobs = listener_jobs_by_element(&mut engine);
+    complete(&mut engine, &jobs, "a");
+    let err = engine
+        .apply_command(Command::throw_job_error(jobs["b"], "E", "boom"))
+        .unwrap_err();
+    assert!(matches!(err, EngineError::JobNotActive { .. }), "{err:?}");
+    let done = complete(&mut engine, &jobs, "b");
+    assert!(activated(&done, "te"), "{done:?}");
+    assert!(!activated(&done, "ie"), "{done:?}");
+    assert!(completed_via(&engine, inst));
+}
+
+/// Review of #3464: a canceling listener whose job-type expression fails
+/// raises an incident; once the variable is fixed, resolving it must re-mint
+/// the listener job despite the deferral freeze, and completing it resumes
+/// the boundary.
+#[test]
+fn canceling_listener_expression_incident_recovers_during_deferral() {
+    let def = ProcessBuilder::new("p")
+        .start_event("s")
+        .user_task("ut")
+        .with_task_listeners(
+            "ut",
+            vec![crate::model::TaskListener {
+                event_type: crate::model::TaskListenerEventType::Canceling,
+                job_type: "=cancelType".to_string(),
+                retries: None,
+            }],
+        )
+        .timer_boundary_event("t", "ut", 5_000)
+        .end_event("e")
+        .end_event("te")
+        .connect("s", "ut")
+        .connect("ut", "e")
+        .connect("t", "te")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_boundary_canceling_listeners(true);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let created = engine
+        .apply_command_at(Command::create_instance("p"), 0)
+        .unwrap();
+    let inst = created.iter().find_map(|e| e.instance_key()).unwrap();
+    let fired = engine.trigger_timers(6_000);
+    assert!(!activated(&fired, "te"), "{fired:?}");
+    let incidents = engine.active_incidents();
+    assert_eq!(incidents.len(), 1, "{incidents:?}");
+    let incident_key = incidents[0].key;
+    engine
+        .apply_command(Command::set_variables(
+            inst,
+            BTreeMap::from([("cancelType".to_string(), Value::Str("ct".into()))]),
+        ))
+        .unwrap();
+    engine
+        .apply_command(Command::resolve_incident(incident_key))
+        .unwrap();
+    let jobs = engine.activate_jobs("ct", "test-worker", 10, 60_000, 0);
+    assert_eq!(jobs.len(), 1, "the canceling listener job is re-minted");
+    let done = engine
+        .apply_command(Command::complete_job(jobs[0].key))
+        .unwrap();
+    assert!(activated(&done, "te"), "{done:?}");
+    assert!(completed_via(&engine, inst));
+}
