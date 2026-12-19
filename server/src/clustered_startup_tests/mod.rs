@@ -19403,19 +19403,33 @@ async fn owned_partitions_raft_fence_fails_closed_between_epoch_adoption_and_ret
         let mut map = n.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
         map.insert(0, (7, 1));
     }
+    // An in-flight recovery read its adoption token under the rebuild lock
+    // BEFORE this adoption landed.
+    let stale_token = n0.promotion_adoption_token(0);
     n0.promotion_adoption_pending
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .insert(0);
+        .insert(0, 42);
     let window = n0
         .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
         .await
         .expect_err("a fence on an adopted but not yet installed epoch must fail closed");
     assert_eq!(window.0, 503, "{window:?}");
     assert!(window.1.contains("lineage"), "{window:?}");
-    // Installing the rebuilt group binds the epoch and clears the mark.
+    // The overlapping recovery installs its (older-lineage) group: it did not
+    // observe this adoption, so it must not clear the mark.
     let part = n0.raft_registry().get(0).expect("partition 0");
-    n0.install_raft_group(0, part);
+    n0.install_raft_group(0, part.clone(), stale_token);
+    let overlap = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("a recovery that predates the adoption must not clear its mark");
+    assert_eq!(overlap.0, 503, "{overlap:?}");
+    // The promotion's own rebuild observed the adoption: its install binds the
+    // epoch and clears the mark.
+    let token = n0.promotion_adoption_token(0);
+    assert_eq!(token, 42);
+    n0.install_raft_group(0, part, token);
     assert_eq!(
         n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
             .await,
