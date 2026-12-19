@@ -6334,6 +6334,22 @@ impl ReadStore {
                 ),
                 [],
             )?;
+            // #3708: a terminal instance retained in the snapshot was seeded
+            // with the recovery time as its end date, so the IGNORE above kept
+            // that fallback over the archive's recorded end date. The archived
+            // end date is the observed one: prefer it for rows that are terminal
+            // in both copies.
+            if pi_cols.split(',').any(|c| c.trim() == "\"end_date_ms\"") {
+                conn.execute(
+                    "UPDATE main.process_instances SET end_date_ms = a.end_date_ms \
+                     FROM terminal_archive.process_instances a \
+                     WHERE main.process_instances.key = a.key \
+                       AND a.end_date_ms IS NOT NULL \
+                       AND main.process_instances.state IN (1, 2) \
+                       AND a.state IN (1, 2)",
+                    [],
+                )?;
+            }
             for table in TERMINAL_ARCHIVE_DEP_TABLES {
                 let cols = shared_column_list(&conn, "terminal_archive", "main", table)?;
                 conn.execute(
@@ -12735,6 +12751,20 @@ fn project_event(
             if transitioned {
                 delta = -1;
             }
+            // #3708: a row seeded from a snapshot taken while canceling
+            // listeners drained is `Terminating` (3) with no end date; finish it
+            // too. It was never counted as Active, so the gauge stays put.
+            tx.cexecute(
+                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                 end_date_ms = COALESCE(end_date_ms, MAX(?3, start_date_ms)) \
+                 WHERE key = ?1 AND state = ?4",
+                params![
+                    *instance_key as i64,
+                    instance_state_code(ProcessInstanceState::Terminated),
+                    now_ms as i64,
+                    instance_state_code(ProcessInstanceState::Terminating)
+                ],
+            )?;
             // Close any incident still active on the terminated instance, so it
             // no longer surfaces as open in incident search.
             tx.cexecute(
@@ -20480,6 +20510,85 @@ mod definition_xml_tests {
         let live = std::collections::BTreeSet::new();
         store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
         assert!(end(3).is_some());
+    }
+
+    /// #3708 (review): an instance seeded as `Terminating` from a snapshot
+    /// gets its end date when the final termination lands, without moving
+    /// the in-flight gauge.
+    #[test]
+    fn terminating_row_from_snapshot_ends_on_termination() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(5)]).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE process_instances SET state = 3, end_date_ms = NULL WHERE key = 5",
+                [],
+            )
+            .unwrap();
+        let gauge = store.active_instance_count();
+        store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .unwrap();
+        let row = store.process_instance(5).unwrap();
+        assert_eq!(
+            row.state,
+            nanobpmn_engine_core::ProcessInstanceState::Terminated
+        );
+        assert!(row.end_date_ms.is_some(), "terminated row has endDate");
+        assert_eq!(store.active_instance_count(), gauge, "gauge unchanged");
+    }
+
+    /// #3708 (review): below-floor recovery keeps the archived end date of a
+    /// terminal instance the snapshot also seeded with a fallback end date.
+    #[test]
+    fn archive_replay_preserves_recorded_end_date() {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-enddate-{}-{}.sqlite",
+            std::process::id(),
+            n
+        ));
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .export(&[
+                &created_event(42),
+                &Event::ProcessInstanceCompleted { instance_key: 42 },
+            ])
+            .unwrap();
+        let recorded = store.process_instance(42).unwrap().end_date_ms;
+        assert!(recorded.is_some());
+        store.reset().unwrap();
+        store.export(&[&created_event(42)]).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE process_instances SET state = 1, end_date_ms = 9999999999999 \
+                 WHERE key = 42",
+                [],
+            )
+            .unwrap();
+        store.replay_terminal_archive().unwrap();
+        assert_eq!(store.process_instance(42).unwrap().end_date_ms, recorded);
+        drop(store);
+        for p in [
+            path.clone(),
+            path.with_extension("sqlite-wal"),
+            path.with_extension("sqlite-shm"),
+            path.with_file_name(format!(
+                "{}.terminal-archive.sqlite",
+                path.file_stem().unwrap().to_string_lossy()
+            )),
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
     }
 
     /// #3708: migrating a pre-v43 store backfills terminal instances' end from
