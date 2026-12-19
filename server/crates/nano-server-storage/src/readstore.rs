@@ -1850,17 +1850,25 @@ mod tests {
         };
         let (s0, s1) = (shard(), shard());
         s0.export(&[&created(10)]).unwrap();
-        s1.export(&[&created(20)]).unwrap();
+        // Key 20 carries partition 1, so routing must pick shard 1 (a
+        // hard-wired shard 0 would restore nothing).
+        let p1 = nanobpmn_engine_core::compose_key(1, 20);
+        s1.export(&[&created(p1)]).unwrap();
         let model = ReadModel::from_shards(vec![(0, s0), (1, s1)]);
         let candidates = model.active_instance_candidates();
         // A sweep with an empty live set retires both.
         let none = std::collections::BTreeSet::new();
         assert_eq!(model.reconcile_orphaned_active(&candidates, &none), 2);
         assert_eq!(model.active_instance_count(), 0);
-        // The engine still holds 10: only it is restored.
-        let live = std::collections::BTreeSet::from([10]);
+        // The engine still holds the partition-1 key: only it is restored,
+        // on its owning shard; the partition-0 row stays Completed.
+        let live = std::collections::BTreeSet::from([p1]);
         assert_eq!(model.restore_live_completed(&live), 1);
         assert_eq!(model.active_instance_count(), 1);
+        assert_eq!(
+            model.active_instance_candidates().per_shard,
+            vec![Vec::<Key>::new(), vec![p1]]
+        );
     }
 
     #[test]
