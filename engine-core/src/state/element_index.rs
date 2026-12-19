@@ -22,13 +22,12 @@
 //! written by the same [`ResourceIndex`] operation, so they cannot drift
 //! apart.
 
-use std::collections::BTreeSet;
-
 use super::types::{
     ConditionalSubscription, Incident, IncidentState, Job, JobState, Key, MessageSubscription,
     MessageSubscriptionState, SignalSubscription, State, Timer, TimerState, UserTask,
     UserTaskState,
 };
+use crate::shared_map::SharedSet;
 
 /// One resource map's index: `(element_instance_key, instance_key, record
 /// key)` triples plus the `(instance_key, record key)` projection of the same
@@ -36,8 +35,8 @@ use super::types::{
 /// [`Self::remove`], so they always hold the same records.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ResourceIndex {
-    pub by_element: BTreeSet<(Key, Key, Key)>,
-    pub by_instance: BTreeSet<(Key, Key)>,
+    pub by_element: SharedSet<(Key, Key, Key)>,
+    pub by_instance: SharedSet<(Key, Key)>,
 }
 
 impl ResourceIndex {
@@ -67,13 +66,13 @@ impl ResourceIndex {
 /// narrowed to one instance instead of reading a partition-wide bucket.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElementResourceIndex {
-    pub jobs: BTreeSet<(Key, Key, Key)>,
+    pub jobs: SharedSet<(Key, Key, Key)>,
     pub timers: ResourceIndex,
     pub message_subscriptions: ResourceIndex,
     pub signal_subscriptions: ResourceIndex,
     pub conditional_subscriptions: ResourceIndex,
     /// `(instance_key, user-task key)` for every user-task record (#3010).
-    pub user_tasks: BTreeSet<(Key, Key)>,
+    pub user_tasks: SharedSet<(Key, Key)>,
     /// The per-instance live index (#2821), derived alongside so the
     /// rebuild and the drift assertion cover it too.
     pub live: LiveResourceIndex,
@@ -95,42 +94,42 @@ pub struct ElementResourceIndex {
 pub struct LiveResourceIndex {
     /// Live jobs a cancel cancels outright: every live job except the
     /// [`Self::retained_jobs`] (disjoint from them).
-    pub jobs: BTreeSet<(Key, Key)>,
+    pub jobs: SharedSet<(Key, Key)>,
     /// Live `canceling` task-listener jobs of a user task running its
     /// `canceling` chain ([`retains_job`]): a chunked cancel keeps them for
     /// the chain's drain. Kept apart from [`Self::jobs`] so a cancel chunk's
     /// job walk never re-visits them (#3583).
-    pub retained_jobs: BTreeSet<(Key, Key)>,
-    pub timers: BTreeSet<(Key, Key)>,
-    pub message_subscriptions: BTreeSet<(Key, Key)>,
-    pub signal_subscriptions: BTreeSet<(Key, Key)>,
-    pub conditional_subscriptions: BTreeSet<(Key, Key)>,
-    pub user_tasks: BTreeSet<(Key, Key)>,
+    pub retained_jobs: SharedSet<(Key, Key)>,
+    pub timers: SharedSet<(Key, Key)>,
+    pub message_subscriptions: SharedSet<(Key, Key)>,
+    pub signal_subscriptions: SharedSet<(Key, Key)>,
+    pub conditional_subscriptions: SharedSet<(Key, Key)>,
+    pub user_tasks: SharedSet<(Key, Key)>,
     /// The live user tasks NOT running a `canceling` chain (the subset of
     /// [`Self::user_tasks`] outside [`Self::canceling_user_tasks`]), split by
     /// [`CancelSlot`] (#3583): a cancel walks only the slots it acts on, so
     /// its phase-5 walk never visits the chains still to start, and its
     /// chain-start walk never visits the tasks phase 5 cancels or the
     /// chains already running. Indexed by `CancelSlot as usize`.
-    pub cancel_slots: [BTreeSet<(Key, Key)>; 3],
+    pub cancel_slots: [SharedSet<(Key, Key)>; 3],
     /// `(user task key, job key)` of every live `canceling` task-listener
     /// job, so a task entering or leaving its `canceling` chain re-reads the
     /// retention of its listener jobs in `O(log n)` without scanning the
     /// element's completed job history (#3583 review).
-    pub canceling_listener_jobs: BTreeSet<(Key, Key)>,
-    pub incidents: BTreeSet<(Key, Key)>,
+    pub canceling_listener_jobs: SharedSet<(Key, Key)>,
+    pub incidents: SharedSet<(Key, Key)>,
     /// `(instance_key, element_instance_key, user task key)` of every live
     /// user task running a `canceling` listener chain
     /// ([`defers_canceling`]): the chains a chunked cancel retains. Lets a
     /// cancel chunk answer "does this element carry a retained chain?" and
     /// "is any chain still running?" in `O(log n)` instead of scanning the
     /// instance's live tasks once per incident (#2821 review).
-    pub canceling_user_tasks: BTreeSet<(Key, Key, Key)>,
+    pub canceling_user_tasks: SharedSet<(Key, Key, Key)>,
     /// `(instance_key, user task key)` of the same tasks as
     /// [`Self::canceling_user_tasks`], ordered by task key, so an at-once
     /// cancel streams the running chains lazily in key order instead of
     /// collecting and sorting them (#3583 review).
-    pub canceling_user_task_keys: BTreeSet<(Key, Key)>,
+    pub canceling_user_task_keys: SharedSet<(Key, Key)>,
 }
 
 /// Whether `t` is a live user task running a `canceling` listener chain:
@@ -278,7 +277,7 @@ pub(crate) fn reset_live_visits() {
 /// The live records of `map` owned by instance `ik`, ascending by key.
 pub fn live_of<'a, V>(
     map: &'a crate::shared_map::SharedMap<Key, V>,
-    index: &'a BTreeSet<(Key, Key)>,
+    index: &'a SharedSet<(Key, Key)>,
     ik: Key,
 ) -> impl Iterator<Item = &'a V> + 'a {
     index
@@ -293,7 +292,7 @@ pub fn live_of<'a, V>(
 /// The records of `map` owned by process instance `ik`, ascending by key.
 pub fn records_of<'a, V>(
     map: &'a crate::shared_map::SharedMap<Key, V>,
-    index: &'a BTreeSet<(Key, Key)>,
+    index: &'a SharedSet<(Key, Key)>,
     ik: Key,
 ) -> impl Iterator<Item = &'a V> + 'a {
     index
@@ -310,7 +309,7 @@ pub trait TripleIndex {
     fn remove_triple(&mut self, t: &(Key, Key, Key));
 }
 
-impl TripleIndex for BTreeSet<(Key, Key, Key)> {
+impl TripleIndex for SharedSet<(Key, Key, Key)> {
     fn insert_triple(&mut self, t: (Key, Key, Key)) {
         self.insert(t);
     }
@@ -330,7 +329,7 @@ impl TripleIndex for ResourceIndex {
 
 fn resync_live<V: LiveOwned + Clone>(
     map: &crate::shared_map::SharedMap<Key, V>,
-    index: &mut BTreeSet<(Key, Key)>,
+    index: &mut SharedSet<(Key, Key)>,
     key: Key,
 ) {
     if let Some(v) = map.get(&key) {
@@ -344,7 +343,7 @@ fn resync_live<V: LiveOwned + Clone>(
 
 fn put_live<V: LiveOwned + Clone>(
     map: &mut crate::shared_map::SharedMap<Key, V>,
-    index: &mut BTreeSet<(Key, Key)>,
+    index: &mut SharedSet<(Key, Key)>,
     key: Key,
     v: V,
 ) {
@@ -356,14 +355,14 @@ fn put_live<V: LiveOwned + Clone>(
 
 fn derive_live<V: LiveOwned + Clone>(
     map: &crate::shared_map::SharedMap<Key, V>,
-) -> BTreeSet<(Key, Key)> {
+) -> SharedSet<(Key, Key)> {
     map.values()
         .filter(|v| v.is_live())
         .map(LiveOwned::live_pair)
         .collect()
 }
 
-fn forget_live<V: LiveOwned>(index: &mut BTreeSet<(Key, Key)>, removed: &[V]) {
+fn forget_live<V: LiveOwned>(index: &mut SharedSet<(Key, Key)>, removed: &[V]) {
     for v in removed {
         index.remove(&v.live_pair());
     }
@@ -422,7 +421,7 @@ fn pair<V: ElementOwned>(v: &V) -> (Key, Key, Key) {
 /// `(instance_key, record key)`.
 pub fn records_on<'a, V>(
     map: &'a crate::shared_map::SharedMap<Key, V>,
-    index: &'a BTreeSet<(Key, Key, Key)>,
+    index: &'a SharedSet<(Key, Key, Key)>,
     eik: Key,
 ) -> impl Iterator<Item = &'a V> + 'a {
     index
@@ -435,7 +434,7 @@ pub fn records_on<'a, V>(
 /// across instances (the root scope key `0`).
 pub fn records_on_in<'a, V>(
     map: &'a crate::shared_map::SharedMap<Key, V>,
-    index: &'a BTreeSet<(Key, Key, Key)>,
+    index: &'a SharedSet<(Key, Key, Key)>,
     ik: Key,
     eik: Key,
 ) -> impl Iterator<Item = &'a V> + 'a {
@@ -447,7 +446,7 @@ pub fn records_on_in<'a, V>(
 fn put<V: ElementOwned + LiveOwned + Clone>(
     map: &mut crate::shared_map::SharedMap<Key, V>,
     index: &mut impl TripleIndex,
-    live: &mut BTreeSet<(Key, Key)>,
+    live: &mut SharedSet<(Key, Key)>,
     v: V,
 ) {
     let new = pair(&v);

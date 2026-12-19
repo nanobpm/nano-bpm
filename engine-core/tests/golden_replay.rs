@@ -217,7 +217,7 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
         // change adds the replicated `terminal_epoch` counter (one increment
         // per terminal event), normalized the same way.
         expected_state.terminal_epoch = terminal_keys.len() as u64;
-        expected_state.recently_terminated = terminal_keys;
+        expected_state.recently_terminated = terminal_keys.into_iter().collect();
         // #1193 adds `DeployedProcess::deployment_key`, derived purely from the
         // journal's `ProcessDeployed` frames. Archived snapshots predate the
         // field and load it `0` via `serde(default)`, so normalize them to the
