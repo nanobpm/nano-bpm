@@ -244,6 +244,46 @@ fn relative_archive_dir_resolves_against_the_startup_working_directory() {
     );
 }
 
+/// #3051 review: a symlinked archive directory is pinned to its target, so
+/// retargeting the symlink to another archive between restarts changes the
+/// archive identity instead of reusing a boundary counted in the first one.
+#[cfg(unix)]
+#[test]
+fn symlinked_archive_dir_identity_follows_the_symlink_target() {
+    let root = tempfile::tempdir().expect("tempdir");
+    let a = root.path().join("a");
+    let b = root.path().join("b");
+    std::fs::create_dir(&a).expect("a");
+    std::fs::create_dir(&b).expect("b");
+    let link = root.path().join("archive");
+    let link_str = link.to_str().expect("utf-8");
+    std::os::unix::fs::symlink(&a, &link).expect("symlink a");
+    let first = resolve_archive_target(Some(link_str), None).expect("target");
+    assert_eq!(
+        first,
+        ArchiveTarget::Dir(std::fs::canonicalize(&a).expect("canon a"))
+    );
+    std::fs::remove_file(&link).expect("unlink");
+    std::os::unix::fs::symlink(&b, &link).expect("symlink b");
+    let second = resolve_archive_target(Some(link_str), None).expect("target");
+    assert_eq!(
+        second,
+        ArchiveTarget::Dir(std::fs::canonicalize(&b).expect("canon b"))
+    );
+    assert_ne!(
+        history_archive_identity(Some(&first)),
+        history_archive_identity(Some(&second))
+    );
+    // A not-yet-created directory under the symlink resolves through it.
+    let nested = resolve_archive_target(Some(&format!("{link_str}/x/y")), None);
+    assert_eq!(
+        nested,
+        Some(ArchiveTarget::Dir(
+            std::fs::canonicalize(&b).expect("canon b").join("x/y")
+        ))
+    );
+}
+
 /// #3051: the archive identity stored with the coverage boundary tells
 /// archives apart by kind and location, and is stable for one archive.
 #[test]

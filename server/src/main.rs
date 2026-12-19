@@ -8549,8 +8549,36 @@ fn resolve_archive_target(
         // deletion-coverage boundary names one archive whatever directory a
         // later restart runs from. If it cannot be resolved there is no
         // archive target: no archiving and no cold reads, never a guess.
-        Some(d) => std::path::absolute(d).ok().map(ArchiveTarget::Dir),
+        // #3051 review: symlinks are resolved too, so retargeting a
+        // configured symlink to another archive between restarts changes
+        // the identity, and archive I/O uses the same pinned directory.
+        Some(d) => resolve_archive_dir(Path::new(d)).map(ArchiveTarget::Dir),
         None => non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())),
+    }
+}
+
+/// Resolves an archive directory to the physical path it names now
+/// (#3051): absolute, with every symlink in its existing prefix resolved.
+/// A not-yet-created tail has no symlinks to resolve and is appended as
+/// is. `None` when no prefix can be resolved (fail closed: no archive).
+fn resolve_archive_dir(dir: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(dir).ok()?;
+    let mut existing = abs.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(mut real) => {
+                for part in tail.iter().rev() {
+                    real.push(part);
+                }
+                return Some(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tail.push(existing.file_name()?);
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
     }
 }
 
