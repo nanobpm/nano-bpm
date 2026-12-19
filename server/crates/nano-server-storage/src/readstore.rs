@@ -1279,6 +1279,35 @@ impl ReadModel {
             .collect()
     }
 
+    /// Phase 1 of a declarative search (ADR 0073) over every shard: each
+    /// shard yields at most one page of keys under the same row budget, and
+    /// the pages merge as if the shards were one table.
+    pub fn select_keys(
+        &self,
+        resource: &nanobpmn_read_model::query::ResourceDecl,
+        spec: &nanobpmn_read_model::query::QuerySpec,
+        opts: nanobpmn_read_model::query::ReadOptions,
+        residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+    ) -> Result<
+        (
+            nanobpmn_read_model::query::Page<i64>,
+            nanobpmn_read_model::query::QueryStats,
+        ),
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        // Validate up front, independent of the shard count: an observer
+        // (no shards) must reject an invalid spec exactly like a ReadStore,
+        // never answer it with an empty page.
+        nanobpmn_read_model::query::validate(resource, spec)?;
+        let mut pages = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            pages.push(shard.select_keys(resource, spec, opts, residual)?);
+        }
+        Ok(nanobpmn_read_model::query::merge_key_pages(
+            resource, spec, pages,
+        ))
+    }
+
     // --- counts: sum across shards ---
 
     /// Total process instances across every shard (`COUNT(*)` per shard).
@@ -1508,6 +1537,94 @@ fn globalise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An observer's empty read model must reject an invalid search spec
+    /// exactly like a `ReadStore` does, never answer it with an empty page:
+    /// undeclared fields (filter and sort), unsortable sort fields, and
+    /// mistyped / NULL cursors all fail with the same error.
+    #[test]
+    fn empty_read_model_validates_search_specs_like_a_read_store() {
+        use nanobpmn_read_model::query::{
+            ColumnType, Cursor, FieldDecl, Op, Predicate, QuerySpec, ReadOptions, ResourceDecl,
+            RowBudget, Sort, Value,
+        };
+        const RES: ResourceDecl = ResourceDecl {
+            name: "jobs",
+            table: "jobs",
+            key_column: "key",
+            fields: &[
+                FieldDecl {
+                    name: "jobKey",
+                    column: "key",
+                    ty: ColumnType::Key,
+                    ops: &[Op::Eq],
+                    sortable: true,
+                },
+                FieldDecl {
+                    name: "type",
+                    column: "job_type",
+                    ty: ColumnType::Text,
+                    ops: &[Op::Eq],
+                    sortable: false,
+                },
+            ],
+        };
+        let base = QuerySpec {
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        let sort = |f: &str| {
+            Some(Sort {
+                field: f.into(),
+                descending: false,
+            })
+        };
+        let cursor = |v: Value| {
+            Some(Cursor {
+                sort_value: v,
+                key: 1,
+            })
+        };
+        let cases = [
+            QuerySpec {
+                predicates: vec![Predicate::new("nope", Op::Eq, vec![Value::Int(1)])],
+                ..base.clone()
+            },
+            QuerySpec {
+                sort: sort("nope"),
+                ..base.clone()
+            },
+            QuerySpec {
+                sort: sort("type"),
+                ..base.clone()
+            },
+            QuerySpec {
+                sort: sort("jobKey"),
+                cursor: cursor(Value::Text("x".into())),
+                ..base.clone()
+            },
+            QuerySpec {
+                sort: sort("jobKey"),
+                cursor: cursor(Value::Null),
+                ..base.clone()
+            },
+        ];
+        let opts = ReadOptions {
+            budget: RowBudget(100),
+            explain: false,
+        };
+        let observer = ReadModel::from_shards(Vec::new());
+        let store = ReadStore::open(None).unwrap();
+        for spec in &cases {
+            let want = store
+                .select_keys(&RES, spec, opts, &mut |_, _, _| Ok(true))
+                .expect_err("ReadStore rejects the spec");
+            let got = observer
+                .select_keys(&RES, spec, opts, &mut |_, _, _| Ok(true))
+                .expect_err("an observer must reject the spec too");
+            assert_eq!(got.to_string(), want.to_string(), "{spec:?}");
+        }
+    }
 
     /// Readiness hooks armed per model: each target's address and the
     /// sender to signal. One entry per model (#3760 review) so concurrently
