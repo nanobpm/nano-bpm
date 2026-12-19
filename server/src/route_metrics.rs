@@ -8,6 +8,12 @@
 //! (`nanobpm_http_requests_total`) and histogram
 //! (`nanobpm_http_request_duration_seconds`). Requests no route matched are
 //! folded into one `route="unmatched"` series.
+//!
+//! The same middleware logs every request slower than the slow-request
+//! threshold (#3664) as one `WARN` line with its route template, method,
+//! status, duration and caller (peer address and `User-Agent`), so a hot path
+//! is attributable to a route and a client without a profiler. The threshold
+//! is `NANOBPM_SLOW_REQUEST_MS` (default 1000 ms; `0` disables the log).
 
 use std::{
     collections::BTreeMap,
@@ -178,22 +184,77 @@ pub fn render() -> String {
     global().render()
 }
 
-/// The `Router::layer` middleware: times the request and records it under its
-/// route template.
+/// Default slow-request threshold in milliseconds.
+const DEFAULT_SLOW_REQUEST_MS: u64 = 1000;
+
+/// Parses `NANOBPM_SLOW_REQUEST_MS`: `None` (or an unparsable value) is the
+/// default; `0` disables slow-request logging (returns `None`).
+fn parse_slow_request_threshold(raw: Option<&str>) -> Option<std::time::Duration> {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SLOW_REQUEST_MS);
+    (ms > 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+/// The process-wide slow-request threshold, read once from the environment.
+fn slow_request_threshold() -> Option<std::time::Duration> {
+    static T: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *T.get_or_init(|| {
+        parse_slow_request_threshold(std::env::var("NANOBPM_SLOW_REQUEST_MS").ok().as_deref())
+    })
+}
+
+/// Whether a request that took `elapsed` is logged as slow.
+fn is_slow(elapsed: std::time::Duration, threshold: Option<std::time::Duration>) -> bool {
+    threshold.is_some_and(|t| elapsed >= t)
+}
+
+/// The caller of a request: the peer address (when the listener registered
+/// `ConnectInfo`) and the `User-Agent` (truncated, so a client cannot write an
+/// unbounded log line).
+fn caller_of(req: &Request) -> (String, String) {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<crate::PeerAddr>>()
+        .map_or_else(|| "unknown".to_string(), |c| c.0.0.to_string());
+    let agent: String = req
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .chars()
+        .take(128)
+        .collect();
+    (peer, agent)
+}
+
+/// The `Router::layer` middleware: times the request, records it under its
+/// route template and logs it when it is slower than the slow-request
+/// threshold.
 pub async fn layer(req: Request, next: Next) -> Response {
     let method = method_label(req.method()).to_string();
     let route = req
         .extensions()
         .get::<MatchedPath>()
         .map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
+    let (peer, user_agent) = caller_of(&req);
     let started = Instant::now();
     let resp = next.run(req).await;
-    global().observe(
-        &method,
-        &route,
-        resp.status().as_u16(),
-        started.elapsed().as_secs_f64(),
-    );
+    let elapsed = started.elapsed();
+    let status = resp.status().as_u16();
+    global().observe(&method, &route, status, elapsed.as_secs_f64());
+    if is_slow(elapsed, slow_request_threshold()) {
+        tracing::warn!(
+            target: "nanobpm::slow_request",
+            method = %method,
+            route = %route,
+            status,
+            duration_ms = elapsed.as_millis() as u64,
+            peer = %peer,
+            user_agent = %user_agent,
+            "slow request"
+        );
+    }
     resp
 }
 
@@ -212,6 +273,42 @@ mod tests {
             let m = Method::from_bytes(raw.as_bytes()).unwrap();
             assert_eq!(method_label(&m), "OTHER");
         }
+    }
+
+    #[test]
+    fn slow_request_threshold_parses_default_override_and_off() {
+        use std::time::Duration;
+        assert_eq!(
+            parse_slow_request_threshold(None),
+            Some(Duration::from_millis(DEFAULT_SLOW_REQUEST_MS))
+        );
+        assert_eq!(
+            parse_slow_request_threshold(Some(" 250 ")),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(parse_slow_request_threshold(Some("0")), None);
+        assert_eq!(
+            parse_slow_request_threshold(Some("bogus")),
+            Some(Duration::from_millis(DEFAULT_SLOW_REQUEST_MS))
+        );
+        let t = Some(Duration::from_millis(100));
+        assert!(is_slow(Duration::from_millis(100), t));
+        assert!(!is_slow(Duration::from_millis(99), t));
+        assert!(!is_slow(Duration::from_secs(3600), None));
+    }
+
+    #[test]
+    fn caller_reads_peer_and_truncates_user_agent() {
+        let mut req = axum::http::Request::get("/x")
+            .header("user-agent", "a".repeat(500))
+            .body(Body::empty())
+            .unwrap_or_default();
+        assert_eq!(caller_of(&req).0, "unknown");
+        assert_eq!(caller_of(&req).1.len(), 128);
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(crate::PeerAddr(addr)));
+        assert_eq!(caller_of(&req).0, "127.0.0.1:9");
     }
 
     #[test]
