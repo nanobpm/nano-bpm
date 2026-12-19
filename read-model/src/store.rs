@@ -12755,6 +12755,28 @@ fn project_event(
             scope,
             ..
         } => {
+            // #3707: a brand-new element activation proves the engine is still
+            // running this instance. If its row was retired as `Completed`
+            // without the engine ever completing it (the orphan sweep inferred
+            // termination from the instance's absence in the live set), restore
+            // it to `Active`, otherwise it reads `COMPLETED` while timers keep
+            // firing and tasks keep completing. Only a genuinely new element
+            // row counts: a re-delivered activation of an already-projected
+            // element never resurrects a finished instance.
+            if tx.cexecute(
+                "UPDATE process_instances SET state = ?2 \
+                 WHERE key = ?1 AND state = ?3 AND NOT EXISTS \
+                 (SELECT 1 FROM element_instances WHERE element_instance_key = ?4)",
+                params![
+                    *instance_key as i64,
+                    instance_state_code(ProcessInstanceState::Active),
+                    instance_state_code(ProcessInstanceState::Completed),
+                    *element_instance_key as i64,
+                ],
+            )? == 1
+            {
+                delta = 1;
+            }
             // A token parked in `ACTIVATING` on an activation-time incident
             // never emits `ElementActivated`, so stamp its scope here. `0` is
             // ambiguous (root scope, or a legacy record predating the field)
@@ -20356,6 +20378,57 @@ mod definition_xml_tests {
             Some(ProcessInstanceState::Completed)
         );
         assert_eq!(store.active_instance_count(), 1);
+    }
+
+    /// #3707: a running instance wrongly retired as `Completed` by the orphan
+    /// sweep (the engine kept running it) is restored to `Active` by its next
+    /// new element activation, and the active gauge follows. A re-delivered
+    /// activation of an already-projected element never resurrects a finished
+    /// instance.
+    #[test]
+    fn new_element_activation_restores_an_instance_retired_while_running() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let activating = |ei: u64| Event::ElementActivating {
+            instance_key: 10,
+            element_instance_key: ei,
+            element_id: "waitPoll".to_string(),
+            scope: 10,
+            race: None,
+        };
+        let state = |store: &ReadStore| store.process_instance(10).map(|r| r.state);
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(10), &activating(100)])
+            .unwrap();
+        // The sweep misses the instance in the live set and retires it.
+        let live = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            1
+        );
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+        assert_eq!(store.active_instance_count(), 0);
+
+        // A re-delivery of the already-projected element is not evidence.
+        store.export(&[&activating(100)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+
+        // The engine fires the next poll timer: a new element activation.
+        store.export(&[&activating(101)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Active));
+        assert_eq!(store.active_instance_count(), 1);
+        // A further activation does not double-count.
+        store.export(&[&activating(102)]).unwrap();
+        assert_eq!(store.active_instance_count(), 1);
+
+        // A genuinely completed or terminated instance is never resurrected by a
+        // re-delivered activation.
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 10 }])
+            .unwrap();
+        store.export(&[&activating(102)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+        assert_eq!(store.active_instance_count(), 0);
     }
 
     #[test]
@@ -36448,6 +36521,146 @@ mod open_wait_rows_tests {
                 ),
                 keys(want)
             );
+        }
+    }
+}
+
+/// #3707: an end event inside an embedded sub-process (one parallel branch)
+/// must not mark the process instance COMPLETED while a sibling branch's
+/// sub-process still runs.
+#[cfg(test)]
+mod embedded_subprocess_end_keeps_instance_active {
+    use std::collections::BTreeMap;
+
+    use nanobpmn_engine_core::{Command, Engine, Event, JobState, ProcessInstanceState, Value};
+
+    use super::ReadStore;
+
+    const XML: &str = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="p" isExecutable="true">
+        <bpmn:startEvent id="s" />
+        <bpmn:parallelGateway id="fork" />
+        <bpmn:subProcess id="n0">
+          <bpmn:startEvent id="n0_s" />
+          <bpmn:subProcess id="n0_w">
+            <bpmn:startEvent id="n0_ws" />
+            <bpmn:parallelGateway id="n0_wfork" />
+            <bpmn:serviceTask id="n0_task">
+              <bpmn:extensionElements><zeebe:taskDefinition type="work" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:endEvent id="n0_wend"><bpmn:terminateEventDefinition /></bpmn:endEvent>
+            <bpmn:intermediateCatchEvent id="n0_be">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:endEvent id="n0_beend" />
+            <bpmn:sequenceFlow id="n0_wf" sourceRef="n0_ws" targetRef="n0_wfork" />
+            <bpmn:sequenceFlow id="n0_w0" sourceRef="n0_wfork" targetRef="n0_task" />
+            <bpmn:sequenceFlow id="n0_wl" sourceRef="n0_wfork" targetRef="n0_be" />
+            <bpmn:sequenceFlow id="n0_w1" sourceRef="n0_task" targetRef="n0_wend" />
+            <bpmn:sequenceFlow id="n0_w2" sourceRef="n0_be" targetRef="n0_beend" />
+          </bpmn:subProcess>
+          <bpmn:endEvent id="n0_end" />
+          <bpmn:sequenceFlow id="n0_f1" sourceRef="n0_s" targetRef="n0_w" />
+          <bpmn:sequenceFlow id="n0_f2" sourceRef="n0_w" targetRef="n0_end" />
+        </bpmn:subProcess>
+        <bpmn:subProcess id="n9">
+          <bpmn:startEvent id="n9_s" />
+          <bpmn:subProcess id="n9_probeLoop">
+            <bpmn:startEvent id="n9_ls" />
+            <bpmn:exclusiveGateway id="n9_merge" />
+            <bpmn:serviceTask id="n9_probe">
+              <bpmn:extensionElements><zeebe:taskDefinition type="probe" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:exclusiveGateway id="n9_done" default="n9_again" />
+            <bpmn:intermediateCatchEvent id="n9_waitPoll">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT5M</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:endEvent id="n9_lend" />
+            <bpmn:sequenceFlow id="n9_l1" sourceRef="n9_ls" targetRef="n9_merge" />
+            <bpmn:sequenceFlow id="n9_l2" sourceRef="n9_merge" targetRef="n9_probe" />
+            <bpmn:sequenceFlow id="n9_l3" sourceRef="n9_probe" targetRef="n9_done" />
+            <bpmn:sequenceFlow id="n9_yes" sourceRef="n9_done" targetRef="n9_lend">
+              <bpmn:conditionExpression>=ready = true</bpmn:conditionExpression>
+            </bpmn:sequenceFlow>
+            <bpmn:sequenceFlow id="n9_again" sourceRef="n9_done" targetRef="n9_waitPoll" />
+            <bpmn:sequenceFlow id="n9_l4" sourceRef="n9_waitPoll" targetRef="n9_merge" />
+          </bpmn:subProcess>
+          <bpmn:endEvent id="n9_end" />
+          <bpmn:sequenceFlow id="n9_f1" sourceRef="n9_s" targetRef="n9_probeLoop" />
+          <bpmn:sequenceFlow id="n9_f2" sourceRef="n9_probeLoop" targetRef="n9_end" />
+        </bpmn:subProcess>
+        <bpmn:parallelGateway id="join" />
+        <bpmn:endEvent id="e" />
+        <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="fork" />
+        <bpmn:sequenceFlow id="f2" sourceRef="fork" targetRef="n0" />
+        <bpmn:sequenceFlow id="f3" sourceRef="fork" targetRef="n9" />
+        <bpmn:sequenceFlow id="f4" sourceRef="n0" targetRef="join" />
+        <bpmn:sequenceFlow id="f5" sourceRef="n9" targetRef="join" />
+        <bpmn:sequenceFlow id="f6" sourceRef="join" targetRef="e" />
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+    fn state_of(store: &ReadStore, inst: u64) -> ProcessInstanceState {
+        store
+            .process_instances()
+            .into_iter()
+            .find(|p| p.key == inst)
+            .unwrap()
+            .state
+    }
+
+    #[test]
+    fn instance_stays_active_after_one_branch_subprocess_ends() {
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(XML)
+            .unwrap()
+            .remove(0);
+        let mut engine = Engine::new();
+        let store = ReadStore::open(None).unwrap();
+        let export = |evs: Vec<Event>| {
+            let refs: Vec<&Event> = evs.iter().collect();
+            store.export(&refs).unwrap();
+        };
+        export(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        export(engine.apply_command(Command::create_instance("p")).unwrap());
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let mut now = 0u64;
+        for round in 0..4 {
+            for ty in ["work", "probe"] {
+                let evs = engine
+                    .apply_command(Command::activate_jobs(ty, "w", 10, 600_000, 1))
+                    .unwrap();
+                let keys: Vec<u64> = engine
+                    .state()
+                    .jobs
+                    .values()
+                    .filter(|j| j.job_type == ty && j.state == JobState::Activated)
+                    .map(|j| j.key)
+                    .collect();
+                export(evs);
+                for k in keys {
+                    let mut vars = BTreeMap::new();
+                    vars.insert("ready".to_string(), Value::Bool(false));
+                    export(
+                        engine
+                            .apply_command(Command::complete_job_with(k, vars))
+                            .unwrap(),
+                    );
+                    assert_eq!(
+                        engine.state().instances[&inst].state,
+                        ProcessInstanceState::Active,
+                        "engine, round {round} after {ty}"
+                    );
+                    assert_eq!(
+                        state_of(&store, inst),
+                        ProcessInstanceState::Active,
+                        "read model, round {round} after {ty}"
+                    );
+                }
+            }
+            now += 301_000;
+            export(engine.trigger_timers(now));
+            assert_eq!(state_of(&store, inst), ProcessInstanceState::Active);
         }
     }
 }
