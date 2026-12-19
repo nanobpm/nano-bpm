@@ -2650,6 +2650,13 @@ pub struct ServerImpl {
     /// a single leader. Empty (epoch 0 implied) unless leader-durable recovery has
     /// fired. Soft state, never journaled.
     promotion_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    /// Partitions whose newly adopted promotion epoch (#3479 review) is not
+    /// yet bound to an installed group: `handle_promotion` marks `p` under the
+    /// `promotion_epoch` lock when it adopts another leader's epoch, and only
+    /// a successful install of a rebuilt group for `p` clears it. While marked,
+    /// the registered group is still the OLD lineage labelled with the NEW
+    /// epoch, so every read-index fence on `p` fails closed.
+    promotion_adoption_pending: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
     /// Opt-in (`NANOBPMN_RECLAIM_HANDOFF=1`): on rejoin, reclaim a statically-owned
     /// partition led by a reachable failover incumbent by REQUESTING an openraft
     /// leadership hand-off (the incumbent adds us as a learner, catches us up, then
@@ -3482,6 +3489,9 @@ impl ServerImpl {
             history_cold: nano_server_storage::history_cold::ColdSource::Off,
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            promotion_adoption_pending: Arc::new(std::sync::Mutex::new(
+                std::collections::HashSet::new(),
+            )),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
                 .ok()
                 .as_deref()
@@ -12627,6 +12637,31 @@ impl ServerImpl {
             link.confirm_leader_quorum(partition, budget).await,
             Ok(r) if r.status == 200
         )
+    }
+
+    /// Registers a rebuilt group for partition `p` and binds the adopted
+    /// promotion epoch to it (#3479 review): from here the epoch labels the
+    /// group it was adopted for, so the adoption mark is cleared.
+    fn install_raft_group(&self, p: u64, part: Arc<crate::raft::RaftPartition>) {
+        self.raft.insert(part);
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+    }
+
+    /// Whether partition `p` adopted a promotion epoch whose rebuilt group is
+    /// not installed yet (#3479 review). Read under the `promotion_epoch`
+    /// lock so it is consistent with the epoch `local_read_lineage` reports.
+    fn promotion_adoption_pending(&self, p: u64) -> bool {
+        let _epochs = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(&p)
     }
 
     /// This node's view of partition `p`'s read lineage (#3479 review): its
@@ -22635,6 +22670,7 @@ impl ServerImpl {
             // moving leadership back.
             let deadline = tokio::time::Instant::now() + timeout;
             let before = self.local_read_lineage(&part, p);
+            let adopting_before = self.promotion_adoption_pending(p);
             let read_index = match leader {
                 None => Err("it has no live leader".to_string()),
                 // Boxed: polled inline, the peer round-trip's debug-build poll
@@ -22695,6 +22731,10 @@ impl ServerImpl {
             let same_live_group = self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
                 && live_current_leader(&part.raft.metrics().borrow()) == leader;
             let after = self.local_read_lineage(&part, p);
+            // A promotion adopted but not yet installed labels the OLD group
+            // with the NEW epoch, so the lineages alone could still match.
+            let same_live_group =
+                same_live_group && !adopting_before && !self.promotion_adoption_pending(p);
             if !follower_fence_lineage_holds(before, leader_lineage, after, same_live_group) {
                 return Err((
                     503,
@@ -22792,6 +22832,12 @@ impl ServerImpl {
                 // asking follower compares it with its own, so an index from
                 // a rebuilt log is never matched against an old applied one.
                 let lineage = self.local_read_lineage(&part, partition);
+                if self.promotion_adoption_pending(partition) {
+                    return Err(format!(
+                        "partition {partition}'s Raft lineage is being rebuilt (a promotion \
+                         is adopted but not yet installed)"
+                    ));
+                }
                 if live_current_leader(&part.raft.metrics().borrow()) != Some(me)
                     || !self
                         .raft
@@ -28085,7 +28131,7 @@ impl ServerImpl {
             tracing::error!("leader-durable: promote partition {p} failed to initialize: {e}");
             return;
         }
-        self.raft.insert(part.clone());
+        self.install_raft_group(p, part.clone());
         metrics::record_promote(p);
         // Block until this fresh single-voter group has actually elected itself
         // (its `current_leader` metric reads `me`) before returning. A sole voter
@@ -28890,6 +28936,14 @@ impl ServerImpl {
             let wins = crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node);
             if wins {
                 map.insert(p, (epoch, leader_node));
+                if leader_node != me {
+                    // Marked under the epoch lock, so no fence can read the
+                    // new epoch on the old group without seeing the mark.
+                    self.promotion_adoption_pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(p);
+                }
                 (true, false)
             } else {
                 (false, cur_epoch == epoch && cur_leader == me)
@@ -29434,7 +29488,7 @@ impl ServerImpl {
             .await
         {
             Ok(part) => {
-                self.raft.insert(Arc::new(part));
+                self.install_raft_group(p, Arc::new(part));
                 let _ = leader_node;
                 true
             }
@@ -29644,7 +29698,7 @@ impl ServerImpl {
         };
         match rebuilt {
             Ok(part) => {
-                self.raft.insert(Arc::new(part));
+                self.install_raft_group(p, Arc::new(part));
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {

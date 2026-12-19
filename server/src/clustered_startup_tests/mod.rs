@@ -19315,6 +19315,46 @@ async fn owned_partitions_raft_fence_fails_closed_on_a_remote_rebuild_not_yet_ad
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3479 review: `handle_promotion` adopts a new epoch BEFORE
+/// `rebuild_as_receiver` retires the old group. A fence that starts in that
+/// window sees the old group labelled with the new epoch; when the rebuilt
+/// leader keeps the same term the lineages still match, so only the
+/// adoption mark makes it fail closed. Models the window by adopting on the
+/// owner exactly as `handle_promotion` does (epoch + mark) and giving the
+/// leader the same epoch; without the mark check the fence returns Ok.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_fails_closed_between_epoch_adoption_and_retirement() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+    for n in [&n0, &n1] {
+        let mut map = n.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(0, (7, 1));
+    }
+    n0.promotion_adoption_pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0);
+    let window = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("a fence on an adopted but not yet installed epoch must fail closed");
+    assert_eq!(window.0, 503, "{window:?}");
+    assert!(window.1.contains("lineage"), "{window:?}");
+    // Installing the rebuilt group binds the epoch and clears the mark.
+    let part = n0.raft_registry().get(0).expect("partition 0");
+    n0.install_raft_group(0, part);
+    assert_eq!(
+        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await,
+        Ok(()),
+        "once the group is installed the fence passes"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
 /// #3479 review: the pure lineage decision rejects a replaced or retired
 /// local group and any term or epoch mismatch, before or after the wait.
 #[test]
