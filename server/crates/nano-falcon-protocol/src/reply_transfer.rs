@@ -38,17 +38,20 @@ pub fn slice_reply(
     body: Option<Value>,
     cap: usize,
 ) -> Result<Vec<ServerFrame>, String> {
+    // One `CommandResult` whenever its actual serialized frame fits: an older
+    // peer that ignores slices still gets every reply it could receive before.
+    let single = ServerFrame::CommandResult { corr, status, body };
+    let single_len = serde_json::to_string(&single)
+        .map_err(|e| format!("reply not encodable: {e}"))?
+        .len();
+    if single_len <= cap {
+        return Ok(vec![single]);
+    }
+    let ServerFrame::CommandResult { status, body, .. } = single else {
+        return Err("reply frame changed shape".to_string());
+    };
     let payload = ReplyPayload { status, body };
     let json = serde_json::to_string(&payload).map_err(|e| format!("reply not encodable: {e}"))?;
-    // The `CommandResult` frame is the payload plus `type` and `corr`, well
-    // inside the envelope allowance.
-    if json.len().saturating_add(SLICE_ENVELOPE_BYTES) <= cap {
-        return Ok(vec![ServerFrame::CommandResult {
-            corr,
-            status: payload.status,
-            body: payload.body,
-        }]);
-    }
     let budget = cap.saturating_sub(SLICE_ENVELOPE_BYTES);
     let slices = slice_json(&json, budget)
         .filter(|_| budget > 0)
@@ -193,6 +196,32 @@ mod tests {
 
     use super::*;
 
+    /// #3690: a reply whose actual `CommandResult` frame fits the cap is
+    /// never sliced (older peers ignore slices), even within the slice
+    /// envelope allowance of the cap; one byte over, it is.
+    #[test]
+    fn near_cap_reply_fitting_one_frame_is_not_sliced() {
+        let body = Value::String("a".repeat(3500));
+        let frame = ServerFrame::CommandResult {
+            corr: 7,
+            status: 200,
+            body: Some(body.clone()),
+        };
+        let len = serde_json::to_string(&frame).unwrap().len();
+        let exact = slice_reply(7, 200, Some(body.clone()), len).unwrap();
+        assert_eq!(exact.len(), 1);
+        assert_eq!(
+            serde_json::to_string(&exact[0]).unwrap(),
+            serde_json::to_string(&frame).unwrap()
+        );
+        let over = slice_reply(7, 200, Some(body), len - 1).unwrap();
+        assert!(over.len() > 1);
+        assert!(
+            over.iter()
+                .all(|f| matches!(f, ServerFrame::CommandResultSlice { .. }))
+        );
+    }
+
     fn big_body(n: usize) -> Value {
         json!({
             "output": "x\"\\é\n".repeat(n),
@@ -260,7 +289,7 @@ mod tests {
 
     #[test]
     fn a_cap_below_the_envelope_is_refused() {
-        assert!(slice_reply(1, 200, Some(big_body(10)), SLICE_ENVELOPE_BYTES).is_err());
+        assert!(slice_reply(1, 200, Some(big_body(400)), SLICE_ENVELOPE_BYTES).is_err());
     }
 
     #[test]

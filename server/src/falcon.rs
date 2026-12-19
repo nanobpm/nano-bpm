@@ -311,17 +311,17 @@ impl Connection {
         self.tx.try_send(frame).is_ok()
     }
 
-    /// Reserves one outbound slot for the reply to a committing frame
-    /// (#3690), waiting (backpressure) while the writer queue is full rather
-    /// than letting [`send`](Self::send) drop the reply after the commit.
-    /// Taken BEFORE the write is applied, so a committed result always has a
-    /// slot to go out through. `None` when the connection is gone: the write
-    /// is then not applied at all.
-    async fn reserve_reply(&self) -> Option<mpsc::OwnedPermit<ServerFrame>> {
+    /// Delivers the reply to an already-committed write (#3690): waits for
+    /// writer capacity instead of dropping the frame like
+    /// [`send`](Self::send), so a committed result is lost only when the
+    /// connection itself is gone. No capacity is reserved while the write is
+    /// in flight, so a long awaited write (an awaited create) never holds
+    /// writer slots that activation or control replies on the same link need.
+    async fn send_committed(&self, frame: ServerFrame) -> bool {
         if self.closed.load(Ordering::Relaxed) {
-            return None;
+            return false;
         }
-        self.tx.clone().reserve_owned().await.ok()
+        self.tx.send(frame).await.is_ok()
     }
 
     /// Grants `n` submission credits, accounting them in `submission_outstanding`
@@ -3535,7 +3535,9 @@ fn pipeline_job_command(conn: &Arc<Connection>, corr: u64, outcome: crate::JobSt
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
                 let (status, body) = job_command_reply(commit).await;
-                conn.send(ServerFrame::CommandResult { corr, status, body });
+                // Committed: wait for writer room, never drop (#3690).
+                conn.send_committed(ServerFrame::CommandResult { corr, status, body })
+                    .await;
             });
         }
         Err((status, message)) => {
@@ -3691,31 +3693,32 @@ where
 }
 
 /// Spawns `fut` (a write that commits) and delivers its `{status, body}` as
-/// the reply to `corr` with guaranteed delivery (#3690): an outbound slot is
-/// reserved BEFORE `fut` runs, so the committed result is never dropped by a
-/// full writer queue, and with `slice_cap` (the requesting peer's message
-/// cap, on the cluster channel) a result too large for one message goes out
-/// as [`ServerFrame::CommandResultSlice`]s of the already-committed result,
-/// never re-evaluated. If the connection is already gone, `fut` never runs.
+/// the reply to `corr` with guaranteed delivery (#3690): once committed, the
+/// reply waits for writer capacity rather than being dropped by a full queue
+/// (see [`Connection::send_committed`]), and with `slice_cap` (the requesting
+/// peer's message cap, on the cluster channel) a result too large for one
+/// message goes out as [`ServerFrame::CommandResultSlice`]s of the
+/// already-committed result, never re-evaluated. If the connection is
+/// already gone, `fut` never runs.
 fn spawn_committed_reply<F>(conn: &Arc<Connection>, corr: u64, slice_cap: Option<usize>, fut: F)
 where
     F: std::future::Future<Output = (u16, Option<Value>)> + Send + 'static,
 {
     let conn = conn.clone();
     nano_server_raft::caller::spawn(async move {
-        let Some(permit) = conn.reserve_reply().await else {
+        if conn.closed.load(Ordering::Relaxed) || conn.tx.is_closed() {
             return;
-        };
+        }
         let (status, body) = fut.await;
-        deliver_committed_reply(permit, corr, status, body, slice_cap).await;
+        deliver_committed_reply(&conn, corr, status, body, slice_cap).await;
     });
 }
 
-/// Sends a committed reply through its reserved slot `permit` (see
-/// [`spawn_committed_reply`]). Further slices of a sliced reply wait for
-/// writer capacity (never dropped); only a closed connection loses them.
+/// Sends a committed reply (see [`spawn_committed_reply`]); every frame,
+/// including each slice of a sliced reply, waits for writer capacity (never
+/// dropped). Only a closed connection loses them.
 async fn deliver_committed_reply(
-    permit: mpsc::OwnedPermit<ServerFrame>,
+    conn: &Connection,
     corr: u64,
     status: u16,
     body: Option<Value>,
@@ -3732,13 +3735,8 @@ async fn deliver_committed_reply(
                 }]
             }),
     };
-    let mut frames = frames.into_iter();
-    let Some(first) = frames.next() else {
-        return;
-    };
-    let tx = permit.send(first);
     for frame in frames {
-        if tx.send(frame).await.is_err() {
+        if !conn.send_committed(frame).await {
             return;
         }
     }
@@ -3768,14 +3766,14 @@ where
     };
     // A committed reply (#3690): reserve its outbound slot before applying,
     // so a full writer queue delays the apply instead of dropping the result.
-    let Some(permit) = conn.reserve_reply().await else {
+    if conn.closed.load(Ordering::Relaxed) || conn.tx.is_closed() {
         return;
-    };
+    }
     let (status, body) = match apply(key).await {
         Ok(()) => (204, None),
         Err((status, message)) => (status, Some(Value::String(message))),
     };
-    deliver_committed_reply(permit, corr, status, body, None).await;
+    deliver_committed_reply(conn, corr, status, body, None).await;
 }
 
 pub(crate) fn to_engine_vars(
@@ -4745,30 +4743,21 @@ mod registry_tests {
         (conn, rx)
     }
 
-    /// #3690: a committed reply must not be dropped by a full writer queue.
-    /// The slot is reserved BEFORE the write applies, so a full queue delays
-    /// the apply (backpressure) instead of losing its committed result.
+    /// #3690: a committed reply must not be dropped by a full writer queue;
+    /// it waits for writer room and is delivered once the queue drains.
     #[tokio::test]
     async fn committed_reply_waits_for_a_full_writer_queue() {
         let (conn, mut rx) = reply_test_connection(1);
         assert!(conn.send(ServerFrame::Heartbeat), "fill the queue");
         assert!(!conn.send(ServerFrame::Heartbeat), "the queue is full");
-        let applied = Arc::new(AtomicBool::new(false));
-        let flag = applied.clone();
         spawn_committed_reply(&conn, 5, Some(64 * 1024), async move {
-            flag.store(true, Ordering::SeqCst);
             (200, Some(serde_json::json!({"ok": true})))
         });
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
-        assert!(
-            !applied.load(Ordering::SeqCst),
-            "a write must not apply without a reserved reply slot"
-        );
         assert!(matches!(rx.recv().await, Some(ServerFrame::Heartbeat)));
         let reply = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
             .await
             .unwrap();
-        assert!(applied.load(Ordering::SeqCst));
         assert!(matches!(
             reply,
             Some(ServerFrame::CommandResult {
@@ -4777,6 +4766,44 @@ mod registry_tests {
                 body: Some(_)
             })
         ));
+    }
+
+    /// #3690: the owning peer's pipelined job completion (complete / fail /
+    /// throwError) is committed too, so a full writer queue must delay its
+    /// reply, never drop it.
+    #[tokio::test]
+    async fn owner_side_job_reply_waits_for_a_full_writer_queue() {
+        let (conn, mut rx) = reply_test_connection(1);
+        assert!(conn.send(ServerFrame::Heartbeat), "fill the queue");
+        pipeline_job_command(&conn, 11, Ok((Arc::new(Vec::new()), Commit::ready())));
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(matches!(rx.recv().await, Some(ServerFrame::Heartbeat)));
+        let reply = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .unwrap();
+        assert!(matches!(
+            reply,
+            Some(ServerFrame::CommandResult {
+                corr: 11,
+                status: 200,
+                ..
+            })
+        ));
+    }
+
+    /// #3690: in-flight committing writes (e.g. awaited creates waiting for
+    /// process completion) must not hold writer capacity, so activation and
+    /// control replies on the same link still go out meanwhile.
+    #[tokio::test]
+    async fn pending_committed_writes_hold_no_writer_capacity() {
+        let (conn, mut rx) = reply_test_connection(2);
+        for corr in 0..8 {
+            spawn_committed_reply(&conn, corr, None, std::future::pending());
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(conn.send(ServerFrame::Heartbeat));
+        assert!(conn.send(ServerFrame::Heartbeat));
+        assert!(matches!(rx.recv().await, Some(ServerFrame::Heartbeat)));
     }
 
     /// #3690: a write on a connection that is already gone never applies, so

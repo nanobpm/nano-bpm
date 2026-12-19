@@ -1985,6 +1985,13 @@ async fn route_server_frame(
     pending: &Pending,
     slices: &mut nano_falcon_protocol::reply_transfer::ReplyReassembly,
 ) {
+    // Forget sliced replies whose request is gone (timed out, cancelled) on
+    // EVERY frame the link reads (heartbeats included), not only on further
+    // slices, so an abandoned transfer never outlives its waiter.
+    if slices.pending() > 0 {
+        let map = pending.lock().await;
+        slices.retain(|c| map.contains_key(&c));
+    }
     match frame {
         ServerFrame::CommandResult { corr, status, body } => {
             if let Some(tx) = pending.lock().await.remove(&corr) {
@@ -1998,9 +2005,6 @@ async fn route_server_frame(
             last,
         } => {
             let mut map = pending.lock().await;
-            // Forget replies whose request is gone (timed out, cancelled), so
-            // an abandoned transfer never outlives its waiter.
-            slices.retain(|c| map.contains_key(&c));
             if !map.contains_key(&corr) {
                 return;
             }
@@ -2824,6 +2828,23 @@ mod tests {
             last: false,
         };
         route_server_frame(f, &pending, &mut slices).await;
+        assert_eq!(slices.pending(), 0);
+
+        // A transfer abandoned mid-way (its waiter timed out) is released by
+        // the next frame of any kind, e.g. a heartbeat.
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(14, tx);
+        let f = ServerFrame::CommandResultSlice {
+            corr: 14,
+            seq: 0,
+            bytes: "{".into(),
+            last: false,
+        };
+        route_server_frame(f, &pending, &mut slices).await;
+        assert_eq!(slices.pending(), 1);
+        pending.lock().await.remove(&14);
+        drop(rx);
+        route_server_frame(ServerFrame::Heartbeat, &pending, &mut slices).await;
         assert_eq!(slices.pending(), 0);
     }
 
