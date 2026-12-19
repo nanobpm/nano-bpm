@@ -1572,6 +1572,50 @@ mod tests {
         assert_eq!(out, Some(7));
     }
 
+    /// #3276: `record_store_exporting_phase` persists the phase and hold
+    /// durably — a pause at N survives a reopen and keeps capping the
+    /// compaction watermark after the cursor advances; a resume, reopened,
+    /// is `Exporting` with the hold removed.
+    #[test]
+    fn record_store_exporting_phase_is_durable_across_reopen() {
+        use nanobpmn_engine_core::{ExportingPhase, exporting_compaction_watermark};
+        let path = std::env::temp_dir().join(format!(
+            "nano-sink-phase-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        {
+            let s = ReadStore::open(Some(&path)).expect("open");
+            s.advance_exported(4).expect("advance");
+            record_store_exporting_phase(&s, ExportingPhase::Paused).expect("pause");
+        }
+        {
+            let s = ReadStore::open(Some(&path)).expect("reopen");
+            assert_eq!(s.exporting_state(), (ExportingPhase::Paused, Some(4)));
+            s.advance_exported(6).expect("advance");
+            assert_eq!(
+                exporting_compaction_watermark(s.exported_position() as u64, s.exporting_state().1),
+                4
+            );
+            record_store_exporting_phase(&s, ExportingPhase::Exporting).expect("resume");
+        }
+        let s = ReadStore::open(Some(&path)).expect("reopen");
+        assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+        assert_eq!(
+            exporting_compaction_watermark(s.exported_position() as u64, s.exporting_state().1),
+            10
+        );
+        drop(s);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
     /// #2634: boot-staged redelivery tails are per partition, accumulate in
     /// order, and are handed out exactly once.
     #[test]
