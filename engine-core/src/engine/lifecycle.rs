@@ -282,18 +282,10 @@ impl Engine {
     ) -> bool {
         let from = log.len();
         let released = std::mem::take(&mut self.pending_lock_releases);
-        // r4980592865: one byte memo across every release, so the command's
-        // output is measured incrementally, not re-serialized per release.
-        let mut memo = (0usize, 0u64);
+        // r4980592865/r4982436137: the byte memo is per-command scratch, so
+        // every release of every quiescent pass measures only the suffix.
         for (process_id, correlation_key) in released {
-            self.drain_deferred_message_starts(
-                log,
-                queue,
-                process_id,
-                correlation_key,
-                false,
-                &mut memo,
-            );
+            self.drain_deferred_message_starts(log, queue, process_id, correlation_key, false);
         }
         log.len() > from
     }
@@ -309,18 +301,10 @@ impl Engine {
         process_id: String,
         correlation_key: String,
     ) {
-        self.drain_deferred_message_starts(
-            log,
-            queue,
-            process_id,
-            correlation_key,
-            false,
-            &mut (0, 0),
-        );
+        self.drain_deferred_message_starts(log, queue, process_id, correlation_key, false);
     }
 
-    /// The body of [`Self::start_next_deferred_message_start`]. `memo` caches
-    /// the measured byte size of `log`'s prefix (see the release loop). `fresh` is
+    /// The body of [`Self::start_next_deferred_message_start`]. `fresh` is
     /// true in a `DeferredStartDrain` continuation chunk (#3645): only a
     /// fresh chunk may force its first drop past the byte budget, since the
     /// releasing command's earlier output already counts against it.
@@ -331,7 +315,6 @@ impl Engine {
         process_id: String,
         correlation_key: String,
         fresh: bool,
-        memo: &mut (usize, u64),
     ) {
         let lock_held = self
             .state
@@ -370,7 +353,10 @@ impl Engine {
         // #3645 (r4979433881): with continuations on, a chunk drops at most
         // `records` entries, so scan and collect only that slice plus one
         // lookahead entry, never the whole dead prefix.
-        let records = super::fanout_budget::truncate(usize::MAX, self.fanout_cap);
+        // r4982436183: the record cap is shared by every release of the
+        // command, so only what earlier releases left is available here.
+        let records = super::fanout_budget::truncate(usize::MAX, self.fanout_cap)
+            .saturating_sub(self.deferred_drain_drops);
         let window = if self.fanout_teardown_continuations {
             records.saturating_add(1)
         } else {
@@ -395,7 +381,9 @@ impl Engine {
             .take(drop_until)
             .map(|d| d.message_key)
             .collect();
-        let selected = next.and_then(|i| deferred.get(i)).cloned();
+        // r4982436284: only the successor's position is kept; its entry (and
+        // variables) is cloned once, by the chunk that actually starts it.
+        let selected = next.filter(|&i| i < deferred.len());
         // #3645: the dropped prefix is unbounded, so once continuations are
         // enabled it is dropped a byte-/record-budgeted slice per command and
         // the rest resumes through a durable `DeferredStartDrain`
@@ -409,28 +397,20 @@ impl Engine {
                 continuation: crate::state::FanoutContinuation::DeferredStartDrain {
                     process_id: process_id.clone(),
                     correlation_key: correlation_key.clone(),
+                    operation_reference: self.operation_reference,
                 },
             }]);
-            let bytes = (self.fanout_byte_budget != super::fanout::LEGACY_FANOUT_BYTE_BUDGET)
+            // r4982436228: the unbounded sentinel of a tickless driver is no
+            // byte bound, so it never forces a continuation it cannot drive.
+            let bytes = self
+                .deferred_drain_byte_bounded()
                 .then(|| self.fanout_byte_budget.saturating_sub(reserve));
-            (
-                records,
-                bytes,
-                bytes.map_or(0, |_| {
-                    // `memo` = (log length, its bytes) measured so far; the
-                    // log is append-only within a command, so only the
-                    // suffix since then is serialized.
-                    let (len, measured) = match log.get(memo.0..) {
-                        Some(suffix) => (
-                            log.len(),
-                            memo.1.saturating_add(super::fanout::journal_bytes(suffix)),
-                        ),
-                        None => (log.len(), super::fanout::journal_bytes(log)),
-                    };
-                    *memo = (len, measured);
-                    measured
-                }),
-            )
+            let spent = if bytes.is_some() {
+                self.measure_command_log(log)
+            } else {
+                0
+            };
+            (records, bytes, spent)
         });
         let mut emitted = 0usize;
         let total = removed.len();
@@ -453,15 +433,36 @@ impl Engine {
             self.emit(log, event);
             emitted = emitted.saturating_add(1);
         }
-        // A live successor is started only by a chunk that dropped nothing
-        // under a byte budget (r4979434019): its removal, lock and start are
-        // unbudgeted, so after any drop it goes to a fresh chunk.
-        let defer_start = emitted > 0 && budget.is_some_and(|(_, bytes, _)| bytes.is_some());
-        if emitted < total || more || (defer_start && selected.is_some()) {
+        self.deferred_drain_drops = self.deferred_drain_drops.saturating_add(emitted);
+        // A live successor is started under a byte budget only by a chunk
+        // that dropped nothing and has room for its removal, lock and start
+        // (r4979434019, r4985072302); otherwise it goes to a fresh chunk,
+        // which always starts it (forced progress).
+        let start_fits = match budget {
+            Some((_, Some(limit), spent)) => {
+                emitted == 0
+                    && (fresh
+                        || selected.is_some_and(|i| {
+                            self.deferred_start_fits(&process_id, &correlation_key, i, spent, limit)
+                        }))
+            }
+            _ => true,
+        };
+        if emitted < total || more || (selected.is_some() && !start_fits) {
             self.record_deferred_start_drain(log, process_id, correlation_key);
             return;
         }
-        let Some(d) = selected else {
+        // The dropped prefix is gone from the queue now: the successor moved
+        // up by exactly the entries removed ahead of it.
+        let Some(d) = selected.and_then(|i| {
+            let i = i.saturating_sub(total);
+            self.state
+                .message_start_deferred
+                .get(&process_id)
+                .and_then(|m| m.get(&correlation_key))
+                .and_then(|q| q.get(i))
+                .cloned()
+        }) else {
             return;
         };
         self.emit(
@@ -499,6 +500,71 @@ impl Engine {
             }),
             d.process_definition_key,
         );
+    }
+
+    /// Whether deferred-start drains run under a real byte budget: neither
+    /// the legacy nor the tickless unbounded sentinel (r4982436228).
+    fn deferred_drain_byte_bounded(&self) -> bool {
+        self.fanout_byte_budget != super::fanout::LEGACY_FANOUT_BYTE_BUDGET
+            && self.fanout_byte_budget != super::fanout::UNBOUNDED_FANOUT_BYTE_BUDGET
+    }
+
+    /// The serialized size of the command log so far, measuring only the
+    /// suffix appended since the last call (the log is append-only within a
+    /// command; the memo is per-command scratch, r4982436137).
+    fn measure_command_log(&mut self, log: &[Event]) -> u64 {
+        let (len, measured) = self.deferred_drain_memo;
+        let bytes = match log.get(len..) {
+            Some(suffix) => measured.saturating_add(super::fanout::journal_bytes(suffix)),
+            None => super::fanout::journal_bytes(log),
+        };
+        self.deferred_drain_memo = (log.len(), bytes);
+        bytes
+    }
+
+    /// Whether starting the deferred entry at `index` fits the remaining
+    /// byte budget of a releasing command (r4985072302): its removal, lock
+    /// acquisition and an estimate of the start, at least its variables
+    /// once more than the removal record already carries.
+    fn deferred_start_fits(
+        &self,
+        process_id: &str,
+        correlation_key: &str,
+        index: usize,
+        spent: u64,
+        limit: u64,
+    ) -> bool {
+        let Some(d) = self
+            .state
+            .message_start_deferred
+            .get(process_id)
+            .and_then(|m| m.get(correlation_key))
+            .and_then(|q| q.get(index))
+        else {
+            return false;
+        };
+        let removal = Event::MessageStartDeferredRemoved {
+            partition: self.partition_id,
+            process_id: process_id.to_string(),
+            correlation_key: correlation_key.to_string(),
+            message_key: d.message_key,
+        };
+        let acquired = Event::MessageStartLockAcquired {
+            partition: self.partition_id,
+            process_id: process_id.to_string(),
+            correlation_key: correlation_key.to_string(),
+            message_key: d.message_key,
+        };
+        // The start carries the payload at least once more.
+        let start = Event::VariablesUpdated {
+            instance_key: Key::MAX,
+            variables: d.variables.clone(),
+        };
+        let cost = self
+            .emission_bytes(&removal)
+            .saturating_add(self.emission_bytes(&acquired))
+            .saturating_add(self.emission_bytes(&start));
+        spent.saturating_add(cost) <= limit
     }
 
     pub(super) fn activate(

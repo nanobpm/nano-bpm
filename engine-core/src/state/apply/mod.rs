@@ -67,6 +67,7 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
                 process_id,
                 correlation_key,
+                ..
             }) = state.pending_fanouts.insert(*key, continuation.clone())
             {
                 state
@@ -76,6 +77,7 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             if let crate::state::FanoutContinuation::DeferredStartDrain {
                 process_id,
                 correlation_key,
+                ..
             } = continuation
             {
                 state
@@ -88,6 +90,7 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
                 process_id,
                 correlation_key,
+                ..
             }) = state.pending_fanouts.remove(key)
             {
                 state

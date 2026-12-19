@@ -2600,6 +2600,13 @@ pub enum FanoutContinuation {
     DeferredStartDrain {
         process_id: String,
         correlation_key: String,
+        /// As [`FanoutContinuation::SignalBroadcast::operation_reference`]:
+        /// the releasing command's, inherited by every chunk (r4985072274).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        operation_reference: Option<i64>,
     },
 }
 
@@ -5138,6 +5145,7 @@ impl State {
             if let FanoutContinuation::DeferredStartDrain {
                 process_id,
                 correlation_key,
+                ..
             } = continuation
             {
                 out.insert((process_id.clone(), correlation_key.clone()), *key);

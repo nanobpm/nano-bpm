@@ -1040,6 +1040,7 @@ impl Engine {
                         continuation: state::FanoutContinuation::DeferredStartDrain {
                             process_id: holder.process_id.clone(),
                             correlation_key: holder.correlation_key.clone(),
+                            operation_reference: self.operation_reference,
                         },
                     }));
             }
@@ -1244,18 +1245,12 @@ impl Engine {
             Some(state::FanoutContinuation::DeferredStartDrain {
                 process_id,
                 correlation_key,
+                ..
             }) => {
                 // Cleared first: the chunk records a fresh continuation if
                 // dead entries are still left after its slice.
                 self.clear_fanout(log, key);
-                self.drain_deferred_message_starts(
-                    log,
-                    queue,
-                    process_id,
-                    correlation_key,
-                    true,
-                    &mut (0, 0),
-                );
+                self.drain_deferred_message_starts(log, queue, process_id, correlation_key, true);
             }
         }
     }
@@ -1284,6 +1279,7 @@ impl Engine {
                 continuation: state::FanoutContinuation::DeferredStartDrain {
                     process_id,
                     correlation_key,
+                    operation_reference: self.operation_reference,
                 },
             },
         );
@@ -1312,8 +1308,11 @@ impl Engine {
             | state::FanoutContinuation::CancelInstance {
                 operation_reference,
                 ..
+            }
+            | state::FanoutContinuation::DeferredStartDrain {
+                operation_reference,
+                ..
             } => *operation_reference,
-            state::FanoutContinuation::DeferredStartDrain { .. } => None,
         }
     }
 

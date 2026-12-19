@@ -461,6 +461,8 @@ impl Engine {
         }
         self.buffer_scan_from = 0;
         self.pending_lock_releases.clear();
+        self.deferred_drain_memo = (0, 0);
+        self.deferred_drain_drops = 0;
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
