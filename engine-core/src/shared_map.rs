@@ -1898,6 +1898,24 @@ impl<T: Clone> SharedQueue<T> {
     }
 }
 
+impl<'a, T> IntoIterator for &'a SharedQueue<T> {
+    type Item = &'a T;
+    type IntoIter = Values<'a, u64, T>;
+    fn into_iter(self) -> Values<'a, u64, T> {
+        self.iter()
+    }
+}
+
+impl<T: Clone> IntoIterator for SharedQueue<T> {
+    type Item = T;
+    type IntoIter = std::iter::Map<IntoIter<u64, T>, fn((u64, T)) -> T>;
+    /// Oldest first; lazy like [`SharedMap`]'s owning iterator.
+    fn into_iter(self) -> Self::IntoIter {
+        let value: fn((u64, T)) -> T = |(_, v)| v;
+        self.items.into_iter().map(value)
+    }
+}
+
 impl<T: PartialEq> SharedQueue<T> {
     /// Whether `value` is queued (linear scan, like `VecDeque::contains`).
     pub fn contains(&self, value: &T) -> bool {
