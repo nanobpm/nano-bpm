@@ -367,4 +367,27 @@ public class LayoutTest {
       Integer.parseInt(m.group(4))
     };
   }
+
+  @Test
+  public void keepsBpmnDiagramElementsOfOtherNamespaces() throws IOException {
+    final String vendor =
+        "<vendor:BPMNDiagram xmlns:vendor=\"http://example.com/vendor\" id=\"v\"/>";
+    final String prefixed =
+        "<bpmn:extensionElements>" + vendor + "</bpmn:extensionElements>";
+    final String defaulted =
+        "<bpmn:extensionElements><BPMNDiagram xmlns=\"http://example.com/vendor\" id=\"w\">"
+            + "<x/></BPMNDiagram></bpmn:extensionElements>";
+    final String xml =
+        model("").replace("<bpmn:startEvent id=\"start\" />",
+            "<bpmn:startEvent id=\"start\">" + prefixed + defaulted + "</bpmn:startEvent>");
+    final String laid = Layout.addDi(xml);
+    assertTrue(laid.contains(prefixed));
+    assertTrue(laid.contains(defaulted));
+    Scenarios.requireDi(laid, DIR);
+    // A real DI diagram declared on definitions is still replaced.
+    final String again = Layout.addDi(laid);
+    assertEquals(1, again.split("<bpmndi:BPMNDiagram", -1).length - 1);
+    assertTrue(again.contains(prefixed));
+    assertTrue(again.contains(defaulted));
+  }
 }

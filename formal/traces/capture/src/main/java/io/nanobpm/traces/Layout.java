@@ -41,6 +41,10 @@ import org.xml.sax.SAXException;
 final class Layout {
 
   private static final String BPMN = "http://www.omg.org/spec/BPMN/20100524/MODEL";
+  private static final String BPMN_DI = "http://www.omg.org/spec/BPMN/20100524/DI";
+  /** A namespace declaration in a start tag: group 1 is the prefix (null for the default). */
+  private static final Pattern XMLNS =
+      Pattern.compile("\\sxmlns(?::([\\w.-]+))?\\s*=\\s*(?:\"([^\"]*)\"|'([^']*)')");
   private static final Pattern DIAGRAM_START = Pattern.compile("<([\\w.-]+:)?BPMNDiagram\\b");
   private static final Pattern DIAGRAM_END = Pattern.compile("</([\\w.-]+:)?BPMNDiagram\\s*>");
   /** CDATA sections, comments and processing instructions: their text is never markup. */
@@ -384,6 +388,15 @@ final class Layout {
       if (tagEnd < 0) {
         break;
       }
+      // Only BPMN DI diagrams: an element named BPMNDiagram in another namespace (a vendor
+      // extension) is model content and is kept verbatim.
+      final String qualifier = m.group(1);
+      final String prefix =
+          qualifier == null ? "" : qualifier.substring(0, qualifier.length() - 1);
+      if (!BPMN_DI.equals(namespaceAt(xml, opaque, m.start(), prefix))) {
+        search = tagEnd + 1;
+        continue;
+      }
       int end = -1;
       if (xml.charAt(tagEnd - 1) == '/') {
         end = tagEnd + 1;
@@ -411,6 +424,59 @@ final class Layout {
       search = end;
     }
     return out.append(xml, from, xml.length()).toString();
+  }
+
+  /**
+   * The namespace {@code prefix} ("" for the default namespace) resolves to in the start tag at
+   * {@code pos}: the declarations of that tag and of every enclosing start tag, innermost first.
+   * Returns null when the prefix is undeclared.
+   */
+  private static String namespaceAt(
+      final String xml, final List<int[]> opaque, final int pos, final String prefix) {
+    final Deque<Map<String, String>> scopes = new ArrayDeque<>();
+    int i = 0;
+    while (true) {
+      final int lt = xml.indexOf('<', i);
+      if (lt < 0 || lt > pos) {
+        return null;
+      }
+      final int[] in = enclosing(opaque, lt);
+      if (in != null) {
+        i = in[1];
+        continue;
+      }
+      final int end = Scenarios.tagEnd(xml, lt + 1);
+      if (end < 0) {
+        return null;
+      }
+      i = end + 1;
+      final char c = lt + 1 < xml.length() ? xml.charAt(lt + 1) : 0;
+      if (c == '!' || c == '?') {
+        continue;
+      }
+      if (c == '/') {
+        scopes.poll();
+        continue;
+      }
+      final Map<String, String> decls = new HashMap<>();
+      final Matcher d = XMLNS.matcher(xml.substring(lt, end));
+      while (d.find()) {
+        final String uri = d.group(2) != null ? d.group(2) : d.group(3);
+        decls.put(d.group(1) == null ? "" : d.group(1), uri);
+      }
+      if (lt == pos) {
+        scopes.push(decls);
+        for (final Map<String, String> scope : scopes) {
+          if (scope.containsKey(prefix)) {
+            return scope.get(prefix);
+          }
+        }
+        return null;
+      }
+      if (xml.charAt(end - 1) != '/') {
+        scopes.push(decls);
+      }
+    }
   }
 
   private static int[] enclosing(final List<int[]> ranges, final int pos) {
