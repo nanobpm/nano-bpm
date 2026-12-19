@@ -23713,6 +23713,15 @@ async fn leader_durable_split_brain_reconverges_to_one_leader_via_epoch_tiebreak
         !node1.handle_promotion(0, 1, 2).await,
         "tie-loser announcement: node 1 keeps lead and reports the refusal"
     );
+    // #3590: model a broadcast `Promote` whose fence update landed but whose
+    // receiver rebuild FAILED — the register names node 1 at epoch 1 while
+    // node 2 still leads its old core. The synchronous retry of the same
+    // promotion must not count as already followed: it retries the rebuild.
+    node2.promotion_epoch.lock().unwrap().insert(0, (1, 1));
+    assert!(
+        leads(&node2, 2),
+        "the failed rebuild left node 2's old core leading"
+    );
     assert!(
         node2.handle_promotion(0, 1, 1).await,
         "winning announcement: node 2 yields and reports adoption"

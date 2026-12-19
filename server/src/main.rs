@@ -2611,6 +2611,12 @@ pub struct ServerImpl {
     /// completed promotion's report, so a repeated request returns it instead
     /// of rebuilding live lineages at a reused epoch.
     observer_promotion: Arc<tokio::sync::Mutex<Option<Vec<ObserverPromotion>>>>,
+    /// Per partition, the `(epoch, leader)` whose receiver rebuild this node
+    /// COMPLETED (#3590). Distinct from `promotion_epoch`, which the fence
+    /// updates before the rebuild runs: a duplicate announcement counts as
+    /// followed only when it matches this record, so a failed rebuild is
+    /// retried instead of being reported as a step-down.
+    receiver_adopted: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
     /// Replica partitions rebuilt EMPTY after their engine died or was fenced
     /// and not yet reseeded by a leader (#3590): a manual observer promotion
     /// refuses them, since leading one would discard its applied state.
@@ -3440,6 +3446,7 @@ impl ServerImpl {
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observer_promotion: Arc::new(tokio::sync::Mutex::new(None)),
+            receiver_adopted: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             unseeded_replicas: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
                 .ok()
@@ -28663,7 +28670,9 @@ impl ServerImpl {
                     .ok();
             }
             // Stale / tie-loser: refused. A duplicate of the register we
-            // already hold for that leader still counts as followed.
+            // already hold for that leader counts as followed only once its
+            // receiver rebuild COMPLETED; after a failed rebuild the register
+            // is ahead of the installed core, so fall through and retry it.
             let (cur_epoch, cur_leader) = self
                 .promotion_epoch
                 .lock()
@@ -28671,7 +28680,12 @@ impl ServerImpl {
                 .get(&p)
                 .copied()
                 .unwrap_or((0, crate::fence::NO_LEADER));
-            return cur_epoch == epoch && cur_leader == leader_node;
+            if cur_epoch != epoch || cur_leader != leader_node {
+                return false;
+            }
+            if leader_node == me || self.receiver_adopted_for(p) == Some((epoch, leader_node)) {
+                return true;
+            }
         }
 
         if leader_node == me {
@@ -28681,6 +28695,10 @@ impl ServerImpl {
         // replicate to us (a learner of the OLD group would reject the new leader's
         // lower-term, fresh log). No initialize: we only receive.
         if self.rebuild_as_receiver(p, leader_node).await {
+            self.receiver_adopted
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .insert(p, (epoch, leader_node));
             tracing::info!(
                 "leader-durable: node {me} rejoined partition {p} as a learner of node {leader_node} (epoch {epoch})"
             );
@@ -28691,6 +28709,15 @@ impl ServerImpl {
             );
             false
         }
+    }
+
+    /// The `(epoch, leader)` whose receiver rebuild this node completed for `p`.
+    fn receiver_adopted_for(&self, p: u64) -> Option<(u64, u64)> {
+        self.receiver_adopted
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied()
     }
 
     /// The per-partition rebuild lock for `p`, creating it on first use. Held for the
