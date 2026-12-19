@@ -3370,6 +3370,34 @@ fn reopen_sweep_resolved_incidents(
     Ok(())
 }
 
+/// #3707: clears the sweep markers of terminal rows a previous orphan sweep
+/// retired whose keys are still absent from the engine's `live` set, making
+/// them authoritatively settled (and so evictable) like an engine terminal.
+fn settle_absent_sweep_retired(
+    tx: &rusqlite::Transaction,
+    live: &std::collections::BTreeSet<Key>,
+) -> rusqlite::Result<()> {
+    let retired: Vec<i64> = {
+        let mut stmt = tx.prepare(&format!(
+            "SELECT key FROM process_instances WHERE sweep_retired = 1 AND {}",
+            terminal_state_predicate("state")
+        ))?;
+        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
+        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+    };
+    for k in retired {
+        if live.contains(&(k as Key)) {
+            continue;
+        }
+        tx.cexecute(
+            "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired = 1",
+            params![k],
+        )?;
+        settle_sweep_resolved_incidents(tx, k)?;
+    }
+    Ok(())
+}
+
 /// #3707: an authoritative terminal state settles the sweep's inferred
 /// incident closures, so they are never reopened by a replayed activation.
 fn settle_sweep_resolved_incidents(
@@ -7190,9 +7218,6 @@ impl ReadStore {
             .filter(|k| !live.contains(k))
             .map(|k| *k as i64)
             .collect();
-        if orphans.is_empty() {
-            return 0;
-        }
         // Lock order write lock → `conn` (#2921 review): never write on the
         // main connection outside the shared write gate.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -7201,6 +7226,17 @@ impl ReadStore {
             Ok(t) => t,
             Err(_) => return 0,
         };
+        // #3707: settle rows an EARLIER sweep retired that this sweep again
+        // finds absent from the engine's live set. A genuine orphan's terminal
+        // event never reaches this projection, so without this second-strike
+        // confirmation its `sweep_retired` marker would never clear and
+        // retention could never reclaim it. Runs before this pass retires new
+        // orphans, so a fresh retirement always gets one sweep interval to be
+        // restored. A row reactivated after `live` was captured is Active with
+        // the marker cleared, so the `state`/marker guard leaves it alone.
+        if settle_absent_sweep_retired(&tx, live).is_err() {
+            return 0;
+        }
         let completed = instance_state_code(ProcessInstanceState::Completed);
         let resolved = incident_state_code(IncidentState::Resolved);
         let active_inc = incident_state_code(IncidentState::Active);
@@ -20866,6 +20902,39 @@ mod definition_xml_tests {
     /// #3707 review: a sweep-retired row must survive terminal pruning until
     /// it is authoritatively settled, or the next activation finds no row to
     /// restore. Covers sweep -> prune -> activation.
+    /// #3707 review: a genuine orphan (its terminal never reaches this
+    /// projection) must not stay sweep-retired forever, or retention can never
+    /// reclaim it. A later sweep that again finds it absent from the engine's
+    /// live set settles it, making it evictable; a key that is live is not.
+    #[test]
+    fn repeat_sweep_settles_still_absent_sweep_retired_rows() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(20), &created_event(21)])
+            .unwrap();
+        // 22: an authoritative completion, the newest evictable row, which
+        // `max_keep = 1` retains, so any other evictable row is pruned.
+        store
+            .export(&[
+                &created_event(22),
+                &Event::ProcessInstanceCompleted { instance_key: 22 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none),
+            2
+        );
+        // Both are recoverable after the first sweep: nothing is evictable.
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        // Second sweep: 20 still absent (genuine orphan); 21 shows up live.
+        let live: std::collections::BTreeSet<u64> = [21].into_iter().collect();
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+        assert!(store.process_instance(20).is_none());
+        assert!(store.process_instance(21).is_some());
+    }
+
     #[test]
     fn terminal_pruning_spares_sweep_retired_rows_until_settled() {
         use nanobpmn_engine_core::ProcessInstanceState;
