@@ -2478,6 +2478,9 @@ test("#3659: run-level breakage by count and by file spread", () => {
   assert.equal(runBreakage(many.slice(0, RUN_BREAKAGE_MAX_TESTS)).breakage, false);
   assert.equal(runBreakage([T1, { name: "b", file: "tests/b.test.mjs" }]).breakage, true);
   assert.equal(runBreakage([T1]).breakage, false);
+  // A log-only (file-less) suspect is not evidence of a second file.
+  assert.equal(runBreakage([T1, { name: "logonly" }]).breakage, false);
+  assert.equal(runBreakage([{ name: "x" }, { name: "y", file: null }]).breakage, false);
 });
 
 test("#3659: recurrence needs two branches or the default branch", () => {
@@ -2566,6 +2569,12 @@ test("#3659: the ledger is bounded by serialized size and per-candidate run coun
   const one = pruneLedger(many, "2026-12-17");
   assert.equal(one[0].runs.length, 10);
   assert.equal(one[0].runs.at(-1).url, many[0].runs.at(-1).url);
+  // Out-of-order drain/backfill: a recent run appended before older ones survives the cap.
+  const recent = { ...ref3659(99, "feat/y"), date: "2026-12-17" };
+  const older = Array.from({ length: 12 }, (_, i) => ({ ...ref3659(i, "feat/x"), date: "2026-12-01" }));
+  const drained = pruneLedger([{ name: "t", file: null, runs: [recent, ...older] }], "2026-12-17");
+  assert.equal(drained[0].runs.length, 10);
+  assert.ok(drained[0].runs.some((r) => r.url === recent.url));
 });
 
 test("#3659: grouped issues adopt per-test files, and same-run updates merge", () => {

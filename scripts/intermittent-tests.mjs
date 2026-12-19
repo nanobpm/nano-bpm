@@ -1768,7 +1768,8 @@ const FILE_MARKER_RE = /^<!-- intermittent-test-file: (.+) -->$/;
 
 /** Whether one run's suspected failures are a run-level breakage, not flakes. */
 export function runBreakage(suspects) {
-  const files = new Set(suspects.map((t) => t.file ?? null));
+  // An unknown file (a log-only sighting) is no evidence of a second file.
+  const files = new Set(suspects.map((t) => t.file ?? null).filter((f) => f !== null));
   if (suspects.length > RUN_BREAKAGE_MAX_TESTS)
     return { breakage: true, reason: `${suspects.length} tests failed in one run (more than ${RUN_BREAKAGE_MAX_TESTS})` };
   if (files.size > 1) return { breakage: true, reason: `tests failed in ${files.size} files in one run` };
@@ -1862,7 +1863,12 @@ export function pruneLedger(
   const last = (e) => e.runs.reduce((m, r) => (String(r.date ?? "") > m ? String(r.date ?? "") : m), "");
   const kept = entries
     .filter((e) => last(e) >= cutoff)
-    .map((e) => (e.runs.length > maxRuns ? { ...e, runs: e.runs.slice(e.runs.length - maxRuns) } : e))
+    .map((e) => {
+      // Chronological (stable for equal dates), so out-of-order drains and
+      // backfills never evict a newer run.
+      const runs = [...e.runs].sort((a, b) => (String(a.date ?? "") < String(b.date ?? "") ? -1 : String(a.date ?? "") > String(b.date ?? "") ? 1 : 0));
+      return runs.length > maxRuns ? { ...e, runs: runs.slice(runs.length - maxRuns) } : { ...e, runs };
+    })
     .sort((x, y) => (last(y) > last(x) ? 1 : last(y) < last(x) ? -1 : 0))
     .slice(0, maxEntries);
   while (kept.length > 0 && ledgerBody(kept).length > maxBodyChars) kept.pop();
