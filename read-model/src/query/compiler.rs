@@ -141,6 +141,9 @@ fn operand(column: &str) -> String {
     }
 }
 
+/// Result-column alias of the selected sort value (see [`compile`]).
+const SORT_ALIAS: &str = "nano_sort_v";
+
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
@@ -272,7 +275,15 @@ pub fn compile(
         Some(f) => f.column,
         None => key,
     };
-    let mut sql = format!("SELECT {key}, {select_sort} FROM {}", resource.table);
+    // The sort value is selected under an alias and ordered by that alias:
+    // SQLite reads a bare integer-literal `ORDER BY` term as a result-column
+    // position, so ordering by a constant-expression column (`"0"`, `"1"`)
+    // directly would fail or silently sort by the wrong column.
+    let mut sql = format!(
+        "SELECT {key}, {} AS {SORT_ALIAS} FROM {}",
+        operand(select_sort),
+        resource.table
+    );
     if !clauses.is_empty() {
         sql.push_str(" WHERE ");
         sql.push_str(&clauses.join(" AND "));
@@ -281,16 +292,10 @@ pub fn compile(
     // non-negative half first, then the (high-partition) negative half.
     let key_order = format!("({key} < 0) {key_dir}, {key} {key_dir}");
     match sort_field {
-        Some(f) if f.ty == ColumnType::Key => {
-            let s = &operand(f.column);
-            sql.push_str(&format!(
-                " ORDER BY ({s} < 0) {dir}, {s} {dir}, {key_order}"
-            ));
-        }
-        Some(f) => sql.push_str(&format!(
-            " ORDER BY {} {dir}, {key_order}",
-            operand(f.column)
+        Some(f) if f.ty == ColumnType::Key => sql.push_str(&format!(
+            " ORDER BY ({SORT_ALIAS} < 0) {dir}, {SORT_ALIAS} {dir}, {key_order}"
         )),
+        Some(_) => sql.push_str(&format!(" ORDER BY {SORT_ALIAS} {dir}, {key_order}")),
         None => sql.push_str(&format!(" ORDER BY {key_order}")),
     }
     sql.push_str(" LIMIT ?");

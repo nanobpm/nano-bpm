@@ -83,6 +83,29 @@ const FIELDS: &[FieldDecl] = &[
         ops: &[Op::Eq, Op::Neq, Op::Gt, Op::Lt],
         sortable: true,
     },
+    // Constant expressions: SQLite reads a bare integer `ORDER BY` term as a
+    // result-column position, so these must still sort as values.
+    FieldDecl {
+        name: "zero",
+        column: "0",
+        ty: ColumnType::Integer,
+        ops: &[],
+        sortable: true,
+    },
+    FieldDecl {
+        name: "one",
+        column: "1",
+        ty: ColumnType::Integer,
+        ops: &[],
+        sortable: true,
+    },
+    FieldDecl {
+        name: "kone",
+        column: "1",
+        ty: ColumnType::Key,
+        ops: &[],
+        sortable: true,
+    },
 ];
 
 const QT: ResourceDecl = ResourceDecl {
@@ -128,6 +151,8 @@ fn value_of(r: &Row, field: &str) -> Value {
         "n" | "n_res" => Value::Int(r.n),
         "keyf" => Value::Int(r.key),
         "nexpr" => Value::Int(i64::from(r.n == 1 || r.n == 2)),
+        "zero" => Value::Int(0),
+        "one" | "kone" => Value::Int(1),
         "tag" => r.tag.clone().map_or(Value::Null, Value::Text),
         other => panic!("unknown field {other}"),
     }
@@ -505,8 +530,8 @@ fn compiled_keyset_sql_has_the_documented_shape() {
     let q = compile(&QT, &spec, None, 11).unwrap();
     assert_eq!(
         q.sql,
-        "SELECT key, name FROM qt WHERE n > ? AND (name < ? OR (name = ? AND (key < 0 OR key > 7))) \
-         ORDER BY name DESC, (key < 0) ASC, key ASC LIMIT ?"
+        "SELECT key, name AS nano_sort_v FROM qt WHERE n > ? AND (name < ? OR (name = ? AND (key < 0 OR key > 7))) \
+         ORDER BY nano_sort_v DESC, (key < 0) ASC, key ASC LIMIT ?"
     );
     assert_eq!(
         q.params,
@@ -923,6 +948,31 @@ fn expression_fields_keep_their_meaning_under_filters_cursors_and_sorts() {
                     ..QuerySpec::default()
                 },
             );
+        }
+    }
+}
+
+#[test]
+fn constant_expression_sorts_page_both_ways() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = rows();
+    setup(&store, &rows);
+    for field in ["zero", "one", "kone"] {
+        for descending in [false, true] {
+            for limit in [1, 3, 100] {
+                check(
+                    &store,
+                    &rows,
+                    &QuerySpec {
+                        sort: Some(Sort {
+                            field: field.into(),
+                            descending,
+                        }),
+                        limit,
+                        ..QuerySpec::default()
+                    },
+                );
+            }
         }
     }
 }
