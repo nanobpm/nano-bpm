@@ -934,6 +934,30 @@ async fn observer_gateway_forwards_decision_and_conditional_evaluations_to_a_vot
         observer_catches_up(&nodes, leader, p).await;
     }
 
+    // Readiness is read-only: wait until every partition leader's engine
+    // holds both deployed definitions, so each evaluation below is invoked
+    // exactly once and must answer 200 on its first call.
+    for p in 0..3u64 {
+        let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
+        let handle = leader.engine_handle_for(p).expect("leader engine");
+        let mut deployed = false;
+        for _ in 0..250 {
+            if handle
+                .with(|j| {
+                    let state = j.engine().state();
+                    state.latest_active_process("cond-start").is_some()
+                        && state.drg_version("greet-drg", 1).is_some()
+                })
+                .await
+            {
+                deployed = true;
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(deployed, "p{p}'s leader holds the deployed definitions");
+    }
+
     // Decision evaluation through the observer's gateway.
     let mut variables = std::collections::HashMap::new();
     variables.insert(
@@ -942,24 +966,18 @@ async fn observer_gateway_forwards_decision_and_conditional_evaluations_to_a_vot
     );
     let mut by_id = models::DecisionEvaluationById::new("root".to_string());
     by_id.variables = Some(variables);
-    let mut decision_key = None;
-    for _ in 0..250 {
-        match observer
-            .evaluate_decision_impl(
-                &models::DecisionEvaluationInstruction::DecisionEvaluationById(by_id.clone()),
-            )
-            .await
-            .expect("evaluate returns a response")
-        {
-            DecResp::Status200_TheDecisionWasEvaluated(r) => {
-                decision_key = Some(r.decision_evaluation_key.0.parse::<u64>().expect("key"));
-                break;
-            }
-            // The deployment reaches a peer leader's partition asynchronously.
-            _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+    let decision_key = match observer
+        .evaluate_decision_impl(
+            &models::DecisionEvaluationInstruction::DecisionEvaluationById(by_id),
+        )
+        .await
+        .expect("evaluate returns a response")
+    {
+        DecResp::Status200_TheDecisionWasEvaluated(r) => {
+            r.decision_evaluation_key.0.parse::<u64>().expect("key")
         }
-    }
-    let decision_key = decision_key.expect("the observer's decision evaluation forwards and 200s");
+        other => panic!("the observer's decision evaluation forwards and 200s, got {other:?}"),
+    };
     let p = nanobpmn_engine_core::partition_of(decision_key);
     let voter = leader_view(&nodes[0], p).expect("leader");
     assert_ne!(
@@ -987,29 +1005,21 @@ async fn observer_gateway_forwards_decision_and_conditional_evaluations_to_a_vot
         .into_iter()
         .collect(),
     };
-    let mut instance_key = None;
-    for _ in 0..250 {
-        match observer
-            .evaluate_conditionals_impl(&body)
-            .await
-            .expect("evaluate returns a response")
-        {
-            CondResp::Status200_SuccessfullyEvaluatedRoot(r) if !r.process_instances.is_empty() => {
-                assert_eq!(r.process_instances.len(), 1, "exactly one instance starts");
-                instance_key = Some(
-                    r.process_instances[0]
-                        .process_instance_key
-                        .0
-                        .parse::<u64>()
-                        .expect("key"),
-                );
-                break;
-            }
-            _ => tokio::time::sleep(std::time::Duration::from_millis(20)).await,
+    let instance_key = match observer
+        .evaluate_conditionals_impl(&body)
+        .await
+        .expect("evaluate returns a response")
+    {
+        CondResp::Status200_SuccessfullyEvaluatedRoot(r) => {
+            assert_eq!(r.process_instances.len(), 1, "exactly one instance starts");
+            r.process_instances[0]
+                .process_instance_key
+                .0
+                .parse::<u64>()
+                .expect("key")
         }
-    }
-    let instance_key =
-        instance_key.expect("the observer's conditional evaluation forwards and 200s");
+        other => panic!("the observer's conditional evaluation forwards and 200s, got {other:?}"),
+    };
     let p = nanobpmn_engine_core::partition_of(instance_key);
     let leader = &nodes[leader_view(&nodes[0], p).expect("leader") as usize];
     assert!(
