@@ -5218,7 +5218,17 @@ mod tests {
             "precondition: the cold row is definitively absent"
         );
 
-        // The streaming rotation must quarantine the absent row (journaled
+        // The capture does not peek rows on the engine actor (#3579): the
+        // off-actor writer hits the lost row, fails closed and signals its key.
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("first capture");
+        assert!(
+            write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).is_err(),
+            "the writer must not seal a snapshot missing a referenced row"
+        );
+
+        // The next rotation must quarantine the absent row (journaled
         // incident) and EXCLUDE its key, so the write succeeds and seals.
         let (capture, cold_keys, stores, covered) = journal
             .streaming_snapshot_and_rotate()
@@ -5239,11 +5249,13 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// #3579 cost ratchet: snapshot-capture validation on the engine actor must
-    /// read only the off-heap rows that are new since the last capture, never
-    /// every unchanged spilled row of the backlog.
+    /// #3579 cost ratchet: snapshot capture must make NO off-heap store reads
+    /// on the engine actor while no streaming write has failed, however large
+    /// the backlog and however many rows are new since the last capture (the
+    /// 0.25.0 drain re-spilled ~341k rows between captures). The off-actor
+    /// writer reads every row anyway and fails closed on a bad one.
     #[test]
-    fn streaming_capture_validation_reads_scale_with_new_rows_not_backlog() {
+    fn streaming_capture_makes_no_actor_reads_without_a_writer_failure() {
         use nanobpmn_engine_core::Value;
 
         let dir = temp_dir("streaming-incremental-validate");
@@ -5278,29 +5290,31 @@ mod tests {
         };
         assert_eq!(
             capture(&mut journal),
-            BACKLOG as u64,
-            "first capture validates all"
+            0,
+            "a fresh backlog costs no actor reads"
         );
         assert_eq!(
             capture(&mut journal),
             0,
-            "an unchanged backlog costs no validation reads"
+            "an unchanged backlog costs no actor reads"
         );
         create(&mut journal, 3);
         assert_eq!(journal.force_cold_spill_all(), 3);
+        journal.rehydrate_all_cold();
+        assert_eq!(journal.force_cold_spill_all(), BACKLOG + 3);
         assert_eq!(
             capture(&mut journal),
-            3,
-            "only the rows new since the last capture are read"
+            0,
+            "rows new or re-spilled since the last capture cost no actor reads"
         );
 
         let _ = fs::remove_dir_all(&dir);
     }
 
-    /// #3579: a cold row that goes missing AFTER a capture validated it is not
-    /// re-peeked by the incremental validation, so the streaming writer fails
-    /// closed on it, and that failure makes the next capture revalidate every
-    /// row: the lost row is quarantined and excluded, and the write succeeds.
+    /// #3579: a cold row that goes missing after a successful snapshot is not
+    /// peeked on the engine actor, so the streaming writer fails closed on it,
+    /// and that failure makes the next capture re-peek the key: the lost row
+    /// is quarantined and excluded, and the write succeeds.
     #[test]
     fn streaming_capture_revalidates_a_row_lost_after_validation() {
         use nanobpmn_engine_core::Value;
@@ -5332,7 +5346,7 @@ mod tests {
         // Lose a validated row out from under the journal.
         store.forget(&[keys[0]]).expect("delete the cold row");
 
-        // The incremental capture trusts its cache; the writer fails closed.
+        // The capture peeks nothing on the actor; the writer fails closed.
         let (capture, cold_keys, stores, covered) = journal
             .streaming_snapshot_and_rotate()
             .expect("second capture");
@@ -5341,7 +5355,8 @@ mod tests {
             "the writer must not seal a snapshot missing a referenced row"
         );
 
-        // The writer's failure forces a full revalidation: quarantined, excluded.
+        // The writer's signal makes the next capture re-peek the key and sweep:
+        // quarantined, excluded.
         let (capture, cold_keys, stores, covered) = journal
             .streaming_snapshot_and_rotate()
             .expect("third capture must quarantine, not abort");
@@ -5350,113 +5365,6 @@ mod tests {
         write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered)
             .expect("the write succeeds without the lost row");
         assert!(journal.quarantined_orphans().contains(&keys[0]));
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// #3579 review: a row rehydrated and re-spilled between captures is a NEW
-    /// row; the capture must re-peek it rather than inherit the old row's
-    /// validation, so a missing replacement is caught during capture.
-    #[test]
-    fn streaming_capture_repeeks_a_row_respilled_between_captures() {
-        use nanobpmn_engine_core::Value;
-
-        let dir = temp_dir("streaming-respill-repeek");
-        let (mut journal, _recovery) =
-            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
-        let _ = journal
-            .apply_synced(Command::DeployProcess(demo()))
-            .unwrap();
-        let mut vars = std::collections::BTreeMap::new();
-        vars.insert("data".to_string(), Value::Str("p".to_string()));
-        let events = journal
-            .apply_synced(Command::create_instance_with("demo", vars))
-            .unwrap();
-        let key = events.iter().find_map(|e| e.instance_key()).unwrap();
-        let store = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
-        journal.set_cold_spill(Arc::clone(&store), 0, 0);
-        assert_eq!(journal.force_cold_spill_all(), 1);
-        let (capture, cold_keys, stores, covered) = journal
-            .streaming_snapshot_and_rotate()
-            .expect("first capture");
-        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).expect("first write");
-
-        // Restore and re-spill with no capture in between, then lose the new row.
-        journal.rehydrate_all_cold();
-        assert_eq!(journal.force_cold_spill_all(), 1);
-        store.forget(&[key]).expect("delete the replacement row");
-
-        let before = journal.offheap_validation_reads();
-        let (capture, cold_keys, stores, covered) = journal
-            .streaming_snapshot_and_rotate()
-            .expect("capture must quarantine, not abort");
-        assert_eq!(
-            journal.offheap_validation_reads() - before,
-            1,
-            "re-spilled row re-peeked"
-        );
-        assert!(
-            !cold_keys.contains(&key),
-            "lost replacement row excluded during capture"
-        );
-        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered)
-            .expect("the write succeeds without the lost row");
-
-        let _ = fs::remove_dir_all(&dir);
-    }
-
-    /// #3579 review: a writer-failure signal overlapping a store rewiring costs
-    /// ONE full revalidation, not two (both flags are consumed together).
-    #[test]
-    fn overlapping_invalidation_signals_revalidate_once() {
-        use nanobpmn_engine_core::Value;
-
-        let dir = temp_dir("streaming-overlap-signals");
-        let (mut journal, _recovery) =
-            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
-        let _ = journal
-            .apply_synced(Command::DeployProcess(demo()))
-            .unwrap();
-        let mut keys = Vec::new();
-        for i in 0..2 {
-            let mut vars = std::collections::BTreeMap::new();
-            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
-            let events = journal
-                .apply_synced(Command::create_instance_with("demo", vars))
-                .unwrap();
-            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
-        }
-        let store = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
-        journal.set_cold_spill(Arc::clone(&store), 0, 0);
-        assert_eq!(journal.force_cold_spill_all(), 2);
-        let (capture, cold_keys, stores, covered) = journal
-            .streaming_snapshot_and_rotate()
-            .expect("first capture");
-        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).expect("first write");
-
-        // Raise the writer-failure signal...
-        store.forget(&[keys[0]]).expect("delete a validated row");
-        let (capture, cold_keys, stores, covered) = journal
-            .streaming_snapshot_and_rotate()
-            .expect("second capture");
-        assert!(write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).is_err());
-        // ...and mark the cache stale by wiring a variable spill store.
-        journal.set_spill(Arc::clone(&store), usize::MAX);
-
-        let (capture, cold_keys, stores, covered) = journal
-            .streaming_snapshot_and_rotate()
-            .expect("full revalidation");
-        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).expect("write");
-        let before = journal.offheap_validation_reads();
-        let (capture, cold_keys, stores, covered) = journal
-            .streaming_snapshot_and_rotate()
-            .expect("unchanged capture");
-        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).expect("write");
-        assert_eq!(
-            journal.offheap_validation_reads() - before,
-            0,
-            "the stale flag was consumed by the first full revalidation"
-        );
 
         let _ = fs::remove_dir_all(&dir);
     }
