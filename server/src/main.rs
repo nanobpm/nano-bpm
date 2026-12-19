@@ -18141,15 +18141,17 @@ impl ServerImpl {
             filter.is_none_or(|f| query::match_wait_state_type(&f.wait_state_type, &t.to_string()))
         };
 
-        // Push the key scope into the read (#3634): a `processInstanceKey` /
-        // `elementInstanceKey` equality (or `$in`) filter reads only the named
-        // instances' rows through the `instance_key` indexes instead of every
+        // Push the key scope into the read (#3634, #3643): a
+        // `processInstanceKey` / `elementInstanceKey` / `rootProcessInstanceKey`
+        // equality (or `$in`) filter reads only the named instances' (or root
+        // trees') rows through the `instance_key` indexes instead of every
         // open wait state. The post-collection filter below still applies the
         // full predicate, so this only narrows what is read, never the result.
         let states = match wait_state_scope(
             filter,
             |eik| self.store.element_instance(eik).map(|ei| ei.instance_key),
             |pik| self.store.process_instance(pik).is_some(),
+            |pik| self.store.child_process_instance_keys(pik),
         ) {
             Some(instances) => instances
                 .into_iter()
@@ -38531,10 +38533,20 @@ fn reconcile_lease_token_counted(
 /// The result is a SUPERSET of the instances of every matching wait state
 /// (each candidate set is a superset of what its matcher accepts), sorted and
 /// deduplicated so each instance is read once.
+///
+/// `rootProcessInstanceKey` candidates (#3643) name every instance of their
+/// call-activity tree, walked down the parent edges with `children_of`. An
+/// instance's resolved root is always reached by walking its parent chain
+/// up, so it is in the tree walked down from that root: the walk is a
+/// superset of the instances whose root matches. The tree is walked only
+/// when no `processInstanceKey`/`elementInstanceKey` bound is usable; with
+/// one, that bound alone scopes the read and the root filter is applied by
+/// the post-collection predicate.
 fn wait_state_scope(
     filter: Option<&models::ElementInstanceWaitStateFilter>,
     instance_of: impl Fn(u64) -> Option<u64>,
     is_process_instance: impl Fn(u64) -> bool,
+    children_of: impl Fn(u64) -> Vec<u64>,
 ) -> Option<Vec<u64>> {
     let f = filter?;
     let by_instance = query::key_candidates(query::process_instance_key_candidates(
@@ -38558,13 +38570,39 @@ fn wait_state_scope(
             .collect::<Option<Vec<_>>>()
     });
     let mut keys = match (by_instance, by_element) {
-        (None, None) => return None,
-        (Some(k), None) | (None, Some(k)) => k,
-        (Some(a), Some(b)) => a.into_iter().filter(|k| b.contains(k)).collect(),
+        (Some(a), Some(b)) => {
+            let b: std::collections::BTreeSet<u64> = b.into_iter().collect();
+            a.into_iter().filter(|k| b.contains(k)).collect()
+        }
+        (Some(a), None) | (None, Some(a)) => a,
+        // Only when neither instance bound is usable is the root tree
+        // expanded: an existing bound already limits the read, and the
+        // post-collection root predicate rejects off-tree instances, so
+        // walking the tree there would only cost a child lookup per
+        // descendant on every shard (#3757 review).
+        (None, None) => query::key_candidates(query::process_instance_key_candidates(
+            &f.root_process_instance_key,
+        ))
+        .map(|roots| instance_trees(&roots, children_of))?,
     };
     keys.sort_unstable();
     keys.dedup();
     Some(keys)
+}
+
+/// Every instance of the call-activity trees rooted at `roots`: the roots
+/// themselves and all their descendants, walked breadth-first down
+/// `children_of`. The visited set makes a (corrupt) cyclic parent edge
+/// terminate instead of looping.
+fn instance_trees(roots: &[u64], children_of: impl Fn(u64) -> Vec<u64>) -> Vec<u64> {
+    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut frontier: Vec<u64> = roots.to_vec();
+    while let Some(k) = frontier.pop() {
+        if seen.insert(k) {
+            frontier.extend(children_of(k));
+        }
+    }
+    seen.into_iter().collect()
 }
 
 fn wait_state_type_of(details: &models::WaitStateDetails) -> &str {
