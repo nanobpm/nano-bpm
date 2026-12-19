@@ -14,11 +14,7 @@ import java.util.regex.Pattern;
 /** Scenario-format checks shared in intent with the Rust loader (both reject a model without DI). */
 final class Scenarios {
 
-  private static final Pattern TAG_START = Pattern.compile("<([\\w.-]+:)?(\\w+)[\\s/>]");
-  private static final Pattern COMMENT = Pattern.compile("<!--.*?-->", Pattern.DOTALL);
-  private static final Pattern CDATA = Pattern.compile("<!\\[CDATA\\[.*?\\]\\]>", Pattern.DOTALL);
-  /** Processing instructions (including the XML declaration): never elements. */
-  private static final Pattern PI = Pattern.compile("<\\?.*?\\?>", Pattern.DOTALL);
+  private static final Pattern TAG_START = Pattern.compile("<([\\w.-]+:)?([\\w.-]+)[\\s/>]");
   private static final Pattern REF = Pattern.compile("&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);");
   private static final Pattern ATTR =
       Pattern.compile("([\\w:.-]+)\\s*=\\s*(\"([^\"]*)\"|'([^']*)')");
@@ -44,9 +40,15 @@ final class Scenarios {
     // Strip comments and CDATA sections first: a commented-out tag is not DI coverage, and a
     // tag mentioned inside CDATA (e.g. documentation showing example XML) is character data,
     // not a real element — the Rust loader's tokenizer treats both as text.
-    final String doc =
-        PI.matcher(CDATA.matcher(COMMENT.matcher(xml).replaceAll("")).replaceAll(""))
-            .replaceAll("");
+    // One lexical pass (the earliest marker wins), so a `<!--` inside a processing instruction
+    // or CDATA section cannot swallow real elements up to a later comment's end.
+    final StringBuilder text = new StringBuilder();
+    int from = 0;
+    for (final int[] r : Layout.opaqueRanges(xml)) {
+      text.append(xml, from, r[0]);
+      from = r[1];
+    }
+    final String doc = text.append(xml, from, xml.length()).toString();
     boolean plane = false;
     final Set<String> shapes = new TreeSet<>();
     final Set<String> edges = new TreeSet<>();
@@ -173,7 +175,7 @@ final class Scenarios {
   }
 
   /** Index of the {@code >} closing the tag that starts before {@code from}, or -1 if unclosed. */
-  private static int tagEnd(final String xml, final int from) {
+  static int tagEnd(final String xml, final int from) {
     char quote = 0;
     for (int i = from; i < xml.length(); i++) {
       final char c = xml.charAt(i);

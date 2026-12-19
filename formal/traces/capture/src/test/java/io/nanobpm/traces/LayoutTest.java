@@ -286,6 +286,55 @@ public class LayoutTest {
   }
 
   @Test
+  public void drawsASharedProcessInEveryCollaborationThatReferencesIt() throws IOException {
+    final String collabs =
+        """
+          <bpmn:collaboration id="c">
+            <bpmn:participant id="poolA" processRef="p" />
+          </bpmn:collaboration>
+          <bpmn:collaboration id="c2">
+            <bpmn:participant id="poolB" processRef="p" />
+          </bpmn:collaboration>
+        """;
+    final String xml =
+        model("").replace("<bpmn:process id=\"p\"", collabs + "<bpmn:process id=\"p\"");
+    final String laid = Layout.addDi(xml);
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    final String second = laid.substring(laid.indexOf("bpmnElement=\"c2\">"));
+    assertTrue("process shapes in the second plane", second.contains("bpmnElement=\"start\""));
+    assertTrue("flow edges in the second plane", second.contains("bpmnElement=\"f1\""));
+    assertEquals(2, count(laid, "bpmnElement=\"start\""));
+    assertEquals(2, count(laid, "bpmnElement=\"f1\""));
+    // poolB wraps the process, not a black-box pool below it.
+    assertEquals(bounds(laid, "poolA")[1], bounds(second, "poolB")[1]);
+  }
+
+  @Test
+  public void replacesPartialDiWithClosingTagTextInsideOpaqueContent() throws IOException {
+    for (final String opaque :
+        new String[] {
+          "<!-- example </bpmndi:BPMNDiagram> -->",
+          "<![CDATA[ </bpmndi:BPMNDiagram> ]]>",
+          "<?nano </bpmndi:BPMNDiagram> ?>"
+        }) {
+      final String partial =
+          "  <bpmndi:BPMNDiagram xmlns:bpmndi=\"http://www.omg.org/spec/BPMN/20100524/DI\""
+              + " id=\"old\">\n"
+              + "    "
+              + opaque
+              + "\n    <bpmndi:BPMNPlane id=\"oldPlane\" bpmnElement=\"p\">\n"
+              + "      <bpmndi:BPMNShape id=\"start_old\" bpmnElement=\"start\" />\n"
+              + "    </bpmndi:BPMNPlane>\n  </bpmndi:BPMNDiagram>\n";
+      final String laid = Layout.addDi(model(partial));
+      Scenarios.requireDi(laid, DIR);
+      assertFalse(opaque, laid.contains("start_old"));
+      assertFalse(opaque, laid.contains(opaque));
+      assertEquals(opaque, 1, count(laid, "<bpmndi:BPMNDiagram"));
+    }
+  }
+
+  @Test
   public void refusesAModelWithoutAProcess() {
     assertThrows(
         IOException.class,

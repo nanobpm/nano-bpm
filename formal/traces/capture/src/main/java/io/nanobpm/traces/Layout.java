@@ -41,9 +41,8 @@ import org.xml.sax.SAXException;
 final class Layout {
 
   private static final String BPMN = "http://www.omg.org/spec/BPMN/20100524/MODEL";
-  private static final Pattern DIAGRAM =
-      Pattern.compile(
-          "<([\\w.-]+:)?BPMNDiagram\\b(?:[^>]*/>|[\\s\\S]*?</\\1?BPMNDiagram\\s*>)\\s*");
+  private static final Pattern DIAGRAM_START = Pattern.compile("<([\\w.-]+:)?BPMNDiagram\\b");
+  private static final Pattern DIAGRAM_END = Pattern.compile("</([\\w.-]+:)?BPMNDiagram\\s*>");
   /** CDATA sections, comments and processing instructions: their text is never markup. */
   private static final Pattern OPAQUE =
       Pattern.compile(
@@ -148,87 +147,53 @@ final class Layout {
     final String stripped = stripDiagrams(xml);
     // Reserve the ids the output keeps (the old diagrams are dropped, so theirs are free).
     final Ids ids = new Ids(parse(stripped));
-    final Map<String, Box> boxes = new HashMap<>();
     final List<Element> processes = children(doc.getDocumentElement(), Set.of("process"));
     if (processes.isEmpty()) {
       throw new IOException("no bpmn:process to lay out");
     }
     final List<Element> collaborations =
         children(doc.getDocumentElement(), Set.of("collaboration"));
-    // The collaboration each pooled process is drawn in; any other process gets its own diagram.
-    final Map<String, Integer> pooled = new HashMap<>();
-    for (int ci = 0; ci < collaborations.size(); ci++) {
-      for (final Element p : children(collaborations.get(ci), Set.of("participant"))) {
-        if (p.hasAttribute("processRef")) {
-          pooled.putIfAbsent(p.getAttribute("processRef"), ci);
-        }
-      }
-    }
-    // Each collaboration has its own plane, so its pools stack from that plane's origin.
-    final int[] planeYs = new int[collaborations.size()];
-    final List<StringBuilder> shapes = new ArrayList<>();
-    final List<List<Element>> flows = new ArrayList<>();
-    final List<Box> roots = new ArrayList<>();
-    for (final Element process : processes) {
-      final List<Element> own = new ArrayList<>();
-      final Box root = layoutContainer(process, boxes, own);
-      final Integer owner = pooled.get(process.getAttribute("id"));
-      if (owner != null) {
-        // Pools stack in their collaboration's plane.
-        root.offset(PAD, PAD + planeYs[owner]);
-        planeYs[owner] += root.h + GAP_Y;
-      } else {
-        // An unpooled process has a plane of its own.
-        root.offset(PAD, PAD);
-      }
-      roots.add(root);
-      final StringBuilder sb = new StringBuilder();
-      for (final Box c : root.children) {
-        emitShapes(c, sb, ids);
-      }
-      shapes.add(sb);
-      flows.add(own);
-    }
-    final List<StringBuilder> edges = new ArrayList<>();
-    for (final List<Element> own : flows) {
-      final StringBuilder sb = new StringBuilder();
-      for (final Element f : own) {
-        final Box s = boxes.get(f.getAttribute("sourceRef"));
-        final Box t = boxes.get(f.getAttribute("targetRef"));
-        if (s == null || t == null) {
-          throw new IOException(
-              "sequence flow " + f.getAttribute("id") + " joins an element that is not laid out");
-        }
-        sb.append(edge(f.getAttribute("id"), s, t, ids));
-      }
-      edges.add(sb);
-    }
+    // Every collaboration referencing a process draws it in its own plane: a process shared by
+    // two collaborations is laid out once per plane. Any other process gets its own diagram.
+    final Set<String> pooled = new HashSet<>();
     final StringBuilder di = new StringBuilder();
-    for (int ci = 0; ci < collaborations.size(); ci++) {
-      final StringBuilder allShapes = new StringBuilder();
-      final StringBuilder allEdges = new StringBuilder();
+    for (final Element collaboration : collaborations) {
+      final Set<String> refs = new HashSet<>();
+      for (final Element p : children(collaboration, Set.of("participant"))) {
+        if (p.hasAttribute("processRef")) {
+          refs.add(p.getAttribute("processRef"));
+        }
+      }
+      pooled.addAll(refs);
+      final Map<String, Box> boxes = new HashMap<>();
+      final StringBuilder shapes = new StringBuilder();
+      final StringBuilder edges = new StringBuilder();
       final List<Element> poolProcesses = new ArrayList<>();
       final List<Box> poolRoots = new ArrayList<>();
-      for (int i = 0; i < processes.size(); i++) {
-        if (Integer.valueOf(ci).equals(pooled.get(processes.get(i).getAttribute("id")))) {
-          poolProcesses.add(processes.get(i));
-          poolRoots.add(roots.get(i));
+      // Pools stack from this plane's origin, in document order of their processes.
+      int planeY = 0;
+      for (final Element process : processes) {
+        if (refs.contains(process.getAttribute("id"))) {
+          final Box root = layoutProcess(process, boxes, PAD + planeY, shapes, edges, ids);
+          planeY += root.h + GAP_Y;
+          poolProcesses.add(process);
+          poolRoots.add(root);
         }
       }
+      final StringBuilder pools = new StringBuilder();
+      final StringBuilder messages = new StringBuilder();
       collaboration(
-          collaborations.get(ci), poolProcesses, poolRoots, boxes, planeYs[ci], allShapes,
-          allEdges, ids);
-      for (int i = 0; i < processes.size(); i++) {
-        if (Integer.valueOf(ci).equals(pooled.get(processes.get(i).getAttribute("id")))) {
-          allShapes.append(shapes.get(i));
-          allEdges.append(edges.get(i));
-        }
-      }
-      diagram(di, ids, collaborations.get(ci).getAttribute("id"), allShapes, allEdges);
+          collaboration, poolProcesses, poolRoots, boxes, planeY, pools, messages, ids);
+      diagram(
+          di, ids, collaboration.getAttribute("id"), pools.append(shapes), messages.append(edges));
     }
-    for (int i = 0; i < processes.size(); i++) {
-      if (!pooled.containsKey(processes.get(i).getAttribute("id"))) {
-        diagram(di, ids, processes.get(i).getAttribute("id"), shapes.get(i), edges.get(i));
+    for (final Element process : processes) {
+      if (!pooled.contains(process.getAttribute("id"))) {
+        // An unpooled process has a plane of its own.
+        final StringBuilder shapes = new StringBuilder();
+        final StringBuilder edges = new StringBuilder();
+        layoutProcess(process, new HashMap<>(), PAD, shapes, edges, ids);
+        diagram(di, ids, process.getAttribute("id"), shapes, edges);
       }
     }
     final int end = closingDefinitions(stripped);
@@ -236,6 +201,36 @@ final class Layout {
       throw new IOException("no closing definitions tag");
     }
     return stripped.substring(0, end) + di + stripped.substring(end);
+  }
+
+  /**
+   * Lays out one process at {@code (PAD, y)} into a plane's {@code boxes}, appending its shapes
+   * and sequence-flow edges; returns its root box.
+   */
+  private static Box layoutProcess(
+      final Element process,
+      final Map<String, Box> boxes,
+      final int y,
+      final StringBuilder shapes,
+      final StringBuilder edges,
+      final Ids ids)
+      throws IOException {
+    final List<Element> own = new ArrayList<>();
+    final Box root = layoutContainer(process, boxes, own);
+    root.offset(PAD, y);
+    for (final Box c : root.children) {
+      emitShapes(c, shapes, ids);
+    }
+    for (final Element f : own) {
+      final Box s = boxes.get(f.getAttribute("sourceRef"));
+      final Box t = boxes.get(f.getAttribute("targetRef"));
+      if (s == null || t == null) {
+        throw new IOException(
+            "sequence flow " + f.getAttribute("id") + " joins an element that is not laid out");
+      }
+      edges.append(edge(f.getAttribute("id"), s, t, ids));
+    }
+    return root;
   }
 
   /**
@@ -338,7 +333,7 @@ final class Layout {
     return last;
   }
 
-  private static List<int[]> opaqueRanges(final String xml) {
+  static List<int[]> opaqueRanges(final String xml) {
     final List<int[]> opaque = new ArrayList<>();
     final Matcher o = OPAQUE.matcher(xml);
     while (o.find()) {
@@ -375,7 +370,8 @@ final class Layout {
   static String stripDiagrams(final String xml) {
     final List<int[]> opaque = opaqueRanges(xml);
     final StringBuilder out = new StringBuilder();
-    final Matcher m = DIAGRAM.matcher(xml);
+    final Matcher m = DIAGRAM_START.matcher(xml);
+    final Matcher close = DIAGRAM_END.matcher(xml);
     int from = 0;
     int search = 0;
     while (search < xml.length() && m.find(search)) {
@@ -384,9 +380,35 @@ final class Layout {
         search = inside[1];
         continue;
       }
+      final int tagEnd = Scenarios.tagEnd(xml, m.end());
+      if (tagEnd < 0) {
+        break;
+      }
+      int end = -1;
+      if (xml.charAt(tagEnd - 1) == '/') {
+        end = tagEnd + 1;
+      } else {
+        // The diagram's own closing tag: the first one in real markup, never look-alike text
+        // inside a comment, CDATA section or processing instruction within the diagram.
+        int at = tagEnd;
+        while (at < xml.length() && close.find(at)) {
+          final int[] in = enclosing(opaque, close.start());
+          if (in == null) {
+            end = close.end();
+            break;
+          }
+          at = in[1];
+        }
+      }
+      if (end < 0) {
+        break;
+      }
+      while (end < xml.length() && Character.isWhitespace(xml.charAt(end))) {
+        end++;
+      }
       out.append(xml, from, m.start());
-      from = m.end();
-      search = m.end();
+      from = end;
+      search = end;
     }
     return out.append(xml, from, xml.length()).toString();
   }

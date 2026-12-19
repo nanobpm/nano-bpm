@@ -136,6 +136,27 @@ public class ScenariosTest {
   }
 
   @Test
+  public void rejectsDuplicateIdsOnExtensionTagsWithAnyQualifiedName() {
+    for (final String tag : new String[] {"x:meta-data", "x:meta.data", "meta-data"}) {
+      final String dup =
+          MODEL.replace("<bpmn:endEvent id=\"end\" />",
+              "<bpmn:endEvent id=\"end\" /><" + tag + " id=\"start_di\"/>");
+      assertThrows(tag, IllegalArgumentException.class, () -> Scenarios.requireDi(dup, DIR));
+    }
+  }
+
+  @Test
+  public void rejectsDuplicateIdsBetweenOverlappingOpaqueMarkers() {
+    // A `<!--` inside a PI or CDATA section opens nothing: the elements after it are real.
+    for (final String open : new String[] {"<?nano <!--?>", "<![CDATA[ <!-- ]]>"}) {
+      final String dup =
+          MODEL.replace("<bpmn:endEvent id=\"end\" />",
+              "<bpmn:endEvent id=\"end\" />" + open + "<bpmn:task id=\"start_di\"/><!-- c -->");
+      assertThrows(open, IllegalArgumentException.class, () -> Scenarios.requireDi(dup, DIR));
+    }
+  }
+
+  @Test
   public void decodesPredefinedEntitiesAndKeepsUnknownOnes() {
     assertEquals("a<b>&\"'", Scenarios.decode("a&lt;b&gt;&amp;&quot;&apos;"));
     assertEquals("x&foo;", Scenarios.decode("x&foo;"));
