@@ -49,31 +49,56 @@ export async function fetchLoginConfig(
   }
 }
 
+/** How long one read of `/console/auth/config` (headers and body) may take. */
+export const LOGIN_CONFIG_DEADLINE_MS = 10_000;
+
 /**
  * The login configuration, or `null` when the gateway has no console login
- * (a `404`, the SPA's HTML fallback, or `loginEnabled: false`). Rejects on a
- * transient failure (network error, `429` or another non-404 error status,
- * unreadable body), so a caller never mistakes an outage for
- * "no login, no app origin".
+ * (a `404` — the gateway answers `/console/auth/*` with one when no login is
+ * mounted — or `loginEnabled: false`). Rejects on a transient failure
+ * (network error, `429` or another non-404 error status, an HTML or other
+ * non-JSON page such as a proxy's maintenance page, a body without a boolean
+ * `loginEnabled`, or a read that outlasts `deadlineMs`), so a caller never
+ * mistakes an outage for "no login, no app origin" and can retry.
  */
 export async function loadLoginConfig(
   fetcher: FetchLike = fetch,
+  deadlineMs: number = LOGIN_CONFIG_DEADLINE_MS,
+): Promise<LoginConfig | null> {
+  const ctl = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      ctl.abort();
+      reject(new Error("login config: timed out"));
+    }, deadlineMs);
+  });
+  try {
+    return await Promise.race([readLoginConfig(fetcher, ctl.signal), deadline]);
+  } finally {
+    clearTimeout(timer);
+  }
+}
+
+async function readLoginConfig(
+  fetcher: FetchLike,
+  signal: AbortSignal,
 ): Promise<LoginConfig | null> {
   const r = await fetcher("/console/auth/config", {
     credentials: "same-origin",
     headers: { Accept: "application/json" },
+    signal,
   });
-  // Definitive "no login": the route is absent (404), or the console's SPA
-  // catch-all answered it with HTML (no login routes mounted). Anything else
-  // that is not a JSON success (429, 408, 5xx, …) is transient.
   if (r.status === 404) return null;
   if (!r.ok) throw new Error(`login config: HTTP ${r.status}`);
   const type = r.headers.get("content-type") ?? "";
   if (!type.includes("json")) {
-    if (type.includes("text/html")) return null;
     throw new Error(`login config: unexpected ${type || "body"}`);
   }
-  const body = (await r.json()) as Partial<LoginConfig>;
+  const body = (await r.json()) as Partial<LoginConfig> | null;
+  if (typeof body?.loginEnabled !== "boolean") {
+    throw new Error("login config: missing loginEnabled");
+  }
   return body.loginEnabled ? (body as LoginConfig) : null;
 }
 

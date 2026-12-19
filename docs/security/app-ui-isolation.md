@@ -15,10 +15,12 @@ trust between the console and app UIs, serve app UIs from a **separate app
 origin**.
 
 This setting does **not** isolate apps from each other. All app UIs share the
-one app origin, and a cookie's `Path` only limits which request URLs carry it,
-not which same-origin page can start those requests. App A's JavaScript can
-therefore make requests under app B's path that carry the
-`__Host-nano_app` cookie, which also holds app B's credential. Do not rely on `app-origin` to separate mutually untrusted apps.
+one app origin. The browser holds one host-only credential there (the
+`__Host-nano_app` cookie, `Path=/`), and the gateway keeps that credential's
+grant for each app the browser has opened. Any app's JavaScript runs on that
+origin, so it can make requests under another app's path, and those requests
+use whatever grants the browser already holds. Do not rely on `app-origin` to
+separate mutually untrusted apps.
 
 ## How it works
 
@@ -67,18 +69,22 @@ Set `[security.console] app-origin`. The gateway then:
   starts a handoff only when `Sec-Fetch-Site` is `same-origin` or `none`, or the
   header is absent. For `same-site`, `cross-site` or any unknown value it mints
   nothing and returns a non-frameable confirmation page with a link the user
-  must follow. Accepted gap: a request with no `Sec-Fetch-Site` header (a
-  non-browser client or an old browser) is still allowed, since such a client
-  can only mint with a console session it already holds.
-- **Accepts each credential only for its app.** The `app-session` provider
-  admits a credential in the `__Host-nano_app` cookie only on the app origin
-  and only under `/console/app-view/<name>/` for the app it was minted for (the
-  cookie holds one credential per app the browser has opened). Everywhere else,
-  including `/v2` on either origin and other apps' paths, it is not a
-  credential (`401`). It is valid only while the console session it came from
-  is live: signing out of the console revokes it, and a proxied app WebSocket
-  ends with the session. The proxy never forwards `__Host-nano_app` or
-  `nano_app` to the app.
+  must follow. When the header is absent (a non-browser client or an old
+  browser), a `Referer` naming any origin other than the console's gets the
+  confirmation page too; a request with neither header is allowed, since such
+  a client can only mint with a console session it already holds.
+- **Accepts each grant only for its app.** The `__Host-nano_app` cookie holds
+  one opaque browser credential, not one per app; the gateway records, per
+  app, which credential it granted. The `app-session` provider admits the
+  credential only on the app origin and only under `/console/app-view/<name>/`
+  for an app it holds a grant for. On other apps' paths it is not a credential
+  (`401`). `/v2` and the other gateway routes are not routed on the app origin
+  at all (`404`), and on the console origin the credential is not read. A
+  grant is valid only while the console session it came from is live: signing
+  out of the console revokes it, and a proxied app WebSocket ends with the
+  session. `/begin` reuses the browser's credential only when the gateway
+  issued it to the same console session; any other value is replaced by a new
+  one. The proxy never forwards `__Host-nano_app` or `nano_app` to the app.
 - **Moves browsers off the console origin.** A browser request (one with a
   `Sec-Fetch-*` header or the console session cookie) to
   `/console/app-view/…` on the console origin is redirected (`GET`, `303`) into
@@ -98,8 +104,8 @@ dropped.
 When `app-origin` is not set, nothing changes: app UIs stay on the console
 origin with `allow-same-origin`, and the gateway logs a startup warning that app
 UI isolation is off. Isolation needs a console login (`basic`, or an `oidc`
-issuer with `console-login`); without one there is no console session to
-isolate, the setting is ignored and the gateway logs a warning.
+issuer with `console-login`): without one the origin guard cannot be
+installed, so the gateway refuses to start with `app-origin` set.
 
 ## Why a same-site app origin cannot use the console session
 
@@ -127,8 +133,10 @@ gateway does:
   including its `Domain` attribute, so an app can set an ordinary cookie for a
   parent domain that also covers the console host. The separate origin does
   not protect such cookies: keep any other cookie that must stay away from
-  apps (for example a reverse proxy's session cookie) host-only or
-  `__Host-`-prefixed.
+  apps (for example a reverse proxy's session cookie) `__Host-`-prefixed. An
+  ordinary host-only cookie is not sent to the app host, but a same-name
+  cookie an app sets for the parent domain can shadow it on the console host;
+  only the `__Host-` prefix prevents that.
 
 ## Operator setup
 
@@ -185,9 +193,20 @@ gateway does:
    console origin's site data (cookies and storage, including service workers)
    before signing back in.
 
+   Enabling isolation also does not invalidate app responses a CDN or reverse
+   proxy cached before it: those were cached under the app's own cache
+   headers, and a shared cache can keep serving them on the console origin
+   without contacting the gateway. Purge every cached
+   `/console/app-view/` response for the console origin before users sign
+   back in. From then on the gateway marks app responses `private, no-cache`
+   or `no-store` and strips the cache headers a shared cache would prefer
+   (`CDN-Cache-Control`, `Surrogate-Control`, `X-Accel-Expires`, …).
+
 ## Request logging
 
-With `DEBUG_REST` enabled the gateway logs every request. For the auth routes
-(`/console/auth/…`, which includes the handoff) it logs the path only, never
-the query string or the request and response bodies, since those carry
-handoff handles and tokens, OIDC codes and passwords.
+With `DEBUG_REST` enabled the gateway logs REST requests. The auth routes
+(`/console/auth/…`, which includes the handoff) are mounted outside that
+logger, so they are not logged at all: their query strings and bodies carry
+handoff handles and tokens, OIDC codes and passwords. (Should they ever be
+routed through it, the logger records their path only, never the query
+string or the request and response bodies.)

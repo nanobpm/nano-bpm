@@ -278,10 +278,16 @@ impl ConsoleLogin {
         };
         if basic.is_none() && oidc.is_none() {
             if cfg.console.app_origin.is_some() {
-                tracing::warn!(
-                    "security.console.app-origin is set but console login is not configured; \
-                     there is no console session to isolate, so app UIs stay on the console origin"
-                );
+                // Without a console login the origin guard is never
+                // installed, so the app host would serve app JavaScript and
+                // the authenticated gateway APIs (client certificates, …)
+                // side by side: refuse rather than run unisolated.
+                return Err(ConfigError::Invalid(
+                    "security.console.app-origin requires a console login (basic, or an oidc \
+                     issuer with console-login); without one the app-origin boundary cannot \
+                     be enforced"
+                        .into(),
+                ));
             }
             return Ok(None);
         }
@@ -762,10 +768,12 @@ async fn login_form(
     })
 }
 
-/// Creates the session and answers with `respond(Set-Cookie value)`. The
-/// session the browser held before (its incoming cookie) is revoked: the new
-/// cookie replaces it, and left live it would keep authenticating the app
-/// sessions minted from it (#2854) as the previous account.
+/// Creates the session and answers with `respond(Set-Cookie value)`. With
+/// app isolation on, the session the browser held before (its incoming
+/// cookie) is revoked: the new cookie replaces it, and left live it would
+/// keep authenticating the app sessions minted from it (#2854) as the
+/// previous account. Without isolation the previous session is left to
+/// expire, so its open streams are not disconnected.
 fn start_session(
     login: &ConsoleLogin,
     headers: &HeaderMap,
@@ -777,7 +785,11 @@ fn start_session(
     let now = now_secs();
     match login.sessions.create_at(principal, token_exp, now) {
         Some(s) => {
-            if let Some(prev) = cookie_value(headers, SESSION_COOKIE)
+            // Only with app isolation: there, the previous session would keep
+            // authenticating the app sessions minted from it. Without it,
+            // revoking would only disconnect its open streams.
+            if login.apps.is_some()
+                && let Some(prev) = cookie_value(headers, SESSION_COOKIE)
                 && login.sessions.remove(prev)
             {
                 tracing::info!("console session ended (replaced by a new sign-in)");

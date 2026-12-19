@@ -6,6 +6,7 @@ import {
   fetchLoginConfig,
   initConsoleSession,
   loadConsoleSession,
+  loadLoginConfig,
   loginUrl,
   logout,
   redirectToLoginOn401,
@@ -123,18 +124,65 @@ describe("console session (#2706)", () => {
     assert.equal(cfg?.appOrigin, "https://apps.example.com");
   });
 
-  it("treats the SPA's HTML fallback as definitively no login", async () => {
-    const fetcher = mock.fn(() =>
-      Promise.resolve(
-        new Response("<!doctype html><html></html>", {
-          status: 200,
-          headers: { "content-type": "text/html; charset=utf-8" },
-        }),
-      ),
+  it("retries an HTML page (a proxy's maintenance page) instead of caching login-off", async () => {
+    let n = 0;
+    const fetcher = mock.fn(() => {
+      n += 1;
+      return n === 1
+        ? Promise.resolve(
+            new Response("<!doctype html><html></html>", {
+              status: 200,
+              headers: { "content-type": "text/html; charset=utf-8" },
+            }),
+          )
+        : json(200, {
+            loginEnabled: true,
+            basic: true,
+            oidc: null,
+            appOrigin: "https://apps.example.com",
+          });
+    });
+    await assert.rejects(loadConsoleSession(fetcher));
+    const cfg = await loadConsoleSession(fetcher);
+    assert.equal(cfg?.appOrigin, "https://apps.example.com");
+  });
+
+  it("retries a JSON body without a boolean loginEnabled", async () => {
+    for (const bad of [{}, { loginEnabled: "yes" }, null]) {
+      resetConsoleSessionForTests();
+      let n = 0;
+      const fetcher = mock.fn(() => {
+        n += 1;
+        return n === 1
+          ? json(200, bad)
+          : json(200, {
+              loginEnabled: true,
+              basic: true,
+              oidc: null,
+              appOrigin: "https://apps.example.com",
+            });
+      });
+      await assert.rejects(loadConsoleSession(fetcher), JSON.stringify(bad));
+      const cfg = await loadConsoleSession(fetcher);
+      assert.equal(cfg?.appOrigin, "https://apps.example.com");
+    }
+    assert.equal(
+      await loadLoginConfig(() => json(200, { loginEnabled: false })),
+      null,
     );
-    assert.equal(await loadConsoleSession(fetcher), null);
-    assert.equal(await loadConsoleSession(fetcher), null);
-    assert.equal(fetcher.mock.callCount(), 1, "memoized as definitive");
+  });
+
+  it("a config read that stalls (headers sent, body never ends) times out", async () => {
+    const stalled = () =>
+      Promise.resolve(
+        new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    await assert.rejects(loadLoginConfig(stalled, 20), /timed out/);
+    const hung = () => new Promise<Response>(() => {});
+    await assert.rejects(loadLoginConfig(hung, 20), /timed out/);
   });
 
   it("init resolves null on a network error", async () => {

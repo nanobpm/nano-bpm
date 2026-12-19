@@ -598,10 +598,10 @@ impl AppSessions {
         }
     }
 
-    /// Step 2 (app origin): binds the handoff of `begin` handle `handle` to
-    /// browser credential `browser`. Returns the console return handle and
-    /// the console origin to return to.
-    pub fn bind_at(
+    /// Step 2 with a caller-chosen credential (tests only: production binds
+    /// through [`Self::bind_begin_at`], which never trusts an unissued one).
+    #[cfg(test)]
+    pub(crate) fn bind_at(
         &self,
         handle: &str,
         app: &str,
@@ -615,19 +615,39 @@ impl AppSessions {
         })
     }
 
-    /// Step 2 for a browser holding no credential: binds the handoff of
-    /// `begin` handle `handle` to the credential already minted for a
-    /// first-time `begin` of its console session (see [`Handoffs::fresh`]),
-    /// or to a newly minted one. Returns the console return handle, the
-    /// console origin and the credential to set. One lock covers the lookup,
-    /// the choice and the bind, so overlapping first-time `begin`s of one
-    /// console session always get the same credential.
-    pub fn bind_new_at(
+    /// [`Self::bind_begin_at`] for a browser holding no credential (tests).
+    #[cfg(test)]
+    pub(crate) fn bind_new_at(
         &self,
         handle: &str,
         app: &str,
         now: u64,
     ) -> Option<(String, String, String)> {
+        self.bind_begin_at(handle, app, None, now)
+            .map(|(back, origin, cred, _)| (back, origin, cred))
+    }
+
+    /// Step 2 (app origin): binds the handoff of `begin` handle `handle` to a
+    /// browser credential, and returns the console return handle, the console
+    /// origin, the credential and whether the browser must be sent it.
+    ///
+    /// The browser's `existing` credential is reused only when the gateway
+    /// issued it to the console session that started this handoff: it is that
+    /// session's live first-time credential (see [`Handoffs::fresh`]) or holds
+    /// a grant of that session. Any other value — one the gateway never
+    /// issued (planted by app code on the app origin), or one issued to an
+    /// earlier, revoked console session — is replaced by a gateway-minted
+    /// credential, so a grant is never recorded under a credential a third
+    /// party may know or one revocation already ended. One lock covers the
+    /// lookup, the choice and the bind, so overlapping first-time `begin`s of
+    /// one console session always get the same credential.
+    pub fn bind_begin_at(
+        &self,
+        handle: &str,
+        app: &str,
+        existing: Option<&str>,
+        now: u64,
+    ) -> Option<(String, String, String, bool)> {
         let next = random_token(32)?;
         let candidate = random_token(32)?;
         let old = digest(handle);
@@ -645,12 +665,31 @@ impl AppSessions {
             t.remove_handle(&old);
             return None;
         };
-        let cred = t.fresh_credential(key, candidate, now);
+        let owned = existing.filter(|b| {
+            t.fresh
+                .get(&key)
+                .is_some_and(|(cred, at)| *at > now && cred == b)
+                || self.holds_grant_of(b, &key)
+        });
+        let (cred, set) = match owned {
+            Some(b) => (b.to_string(), false),
+            None => (t.fresh_credential(key, candidate, now), true),
+        };
         let h = t.rekey(&old, digest(&next))?;
         h.browser = Some(digest(&cred));
         h.stage = Stage::Bound;
         let origin = h.console_origin.clone();
-        Some((next, origin, cred))
+        Some((next, origin, cred, set))
+    }
+
+    /// Whether browser credential `browser` holds a grant of console session
+    /// `key` (bounded by [`MAX_APP_SESSIONS_PER_SESSION`]). Lock order:
+    /// handoffs, then sessions.
+    fn holds_grant_of(&self, browser: &str, key: &SessionKey) -> bool {
+        let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        s.by_session
+            .get(key)
+            .is_some_and(|q| q.iter().any(|(d, a)| *d == grant_key(browser, a)))
     }
 
     /// Step 3 (console origin): mints the redemption token for return handle
@@ -867,8 +906,10 @@ pub fn sanitize_next(name: &str, next: Option<&str>) -> String {
 /// preference to `Cache-Control`. The gateway owns the cache policy of every
 /// session-gated or console-origin app response, so these are always
 /// stripped wherever it sets `Cache-Control` (see [`set_cache_policy`]).
-const TARGETED_CACHE_HEADERS: [&str; 5] = [
+const TARGETED_CACHE_HEADERS: [&str; 6] = [
     "cdn-cache-control",
+    // NGINX's proxy cache honours it in preference to `Cache-Control`.
+    "x-accel-expires",
     "surrogate-control",
     "edge-control",
     "cloudflare-cdn-cache-control",
@@ -950,7 +991,10 @@ async fn handoff_start(
         };
         return redeem_form(&apps.origin.origin, &name, &token, &next);
     }
-    if !console_provenance(&headers) {
+    let Some(console_origin) = host.and_then(super::console_login::origin_of_host) else {
+        return refused(StatusCode::BAD_REQUEST, "invalid host");
+    };
+    if !console_provenance(&headers, &console_origin) {
         // Started from another site (a sibling same-site host included): mint
         // nothing, ask the user to continue from a console-origin page.
         return confirm_page(&format!(
@@ -958,9 +1002,6 @@ async fn handoff_start(
             super::console_login::query_encode(&next)
         ));
     }
-    let Some(console_origin) = host.and_then(super::console_login::origin_of_host) else {
-        return refused(StatusCode::BAD_REQUEST, "invalid host");
-    };
     let Some(handle) = sid.and_then(|sid| apps.mint_at(sid, &name, &console_origin, now_secs()))
     else {
         return sign_in_page(&name);
@@ -997,13 +1038,13 @@ async fn handoff_begin(
     // A browser with none gets the credential already minted for its
     // console session's first-time handoffs (see `Handoffs::fresh`), so
     // overlapping first-time handoffs never change its cookie mid-flight.
-    let existing = single_app_cookie(&headers).map(str::to_string);
-    let Some((back, console, browser)) = q.h.as_deref().and_then(|h| match &existing {
-        Some(b) => apps
-            .bind_at(h, &name, b, now_secs())
-            .map(|(back, console)| (back, console, b.clone())),
-        None => apps.bind_new_at(h, &name, now_secs()),
-    }) else {
+    // A credential the gateway did not issue to this console session is
+    // replaced (see `AppSessions::bind_begin_at`).
+    let existing = single_app_cookie(&headers);
+    let Some((back, console, browser, set)) =
+        q.h.as_deref()
+            .and_then(|h| apps.bind_begin_at(h, &name, existing, now_secs()))
+    else {
         return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff");
     };
     let next = sanitize_next(&name, q.next.as_deref());
@@ -1012,9 +1053,7 @@ async fn handoff_begin(
         super::console_login::query_encode(&back),
         super::console_login::query_encode(&next)
     ));
-    if existing.is_none()
-        && let Ok(v) = HeaderValue::from_str(&app_cookie(&browser))
-    {
+    if set && let Ok(v) = HeaderValue::from_str(&app_cookie(&browser)) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
@@ -1054,7 +1093,12 @@ async fn handoff_redeem(
 }
 
 /// The script of [`redeem_form`], allowed by its CSP hash.
-const REDEEM_SCRIPT: &str = "document.forms[0].submit()";
+///
+/// The browser keeps a bookmarked deep link's fragment (`#/route`) across the
+/// handoff redirects, but a form `POST` drops it, so it is appended to `next`
+/// when `next` carries none (the landing page keeps it).
+const REDEEM_SCRIPT: &str = "var f=document.forms[0];\
+if(location.hash&&f.next.value.indexOf('#')<0)f.next.value+=location.hash;f.submit()";
 
 /// The console-origin page (step 3) that `POST`s the token to the app
 /// origin's `redeem`, so it never appears in a URL. Submits itself (the
@@ -1102,27 +1146,28 @@ fn redeem_form(app_origin: &str, name: &str, token: &str, next: &str) -> Respons
 /// required: the cookie alone is no provenance. Fails closed on any
 /// unreadable header.
 fn app_provenance(headers: &HeaderMap, app_origin: &str) -> bool {
+    let site = headers
+        .get("sec-fetch-site")
+        .map(|v| v.to_str().map(str::trim));
     if let Some(o) = headers.get(header::ORIGIN) {
+        // A same-origin form POST under `Referrer-Policy: no-referrer` sends
+        // `Origin: null`; only Fetch Metadata saying `same-origin` admits it.
+        if o.to_str().is_ok_and(|o| o.trim() == "null") {
+            return matches!(site, Some(Ok("same-origin")));
+        }
         return o.to_str().is_ok_and(|o| {
             o.trim()
                 .trim_end_matches('/')
                 .eq_ignore_ascii_case(app_origin)
         });
     }
-    if let Some(site) = headers.get("sec-fetch-site") {
-        return matches!(site.to_str().map(str::trim), Ok("same-origin" | "none"));
+    if let Some(site) = site {
+        return matches!(site, Ok("same-origin" | "none"));
     }
-    let Some(referer) = headers.get(header::REFERER).and_then(|r| r.to_str().ok()) else {
-        return false;
-    };
-    let Some(prefix) = referer.get(..app_origin.len()) else {
-        return false;
-    };
-    prefix.eq_ignore_ascii_case(app_origin)
-        && matches!(
-            referer.as_bytes().get(app_origin.len()),
-            None | Some(b'/' | b'?' | b'#')
-        )
+    headers
+        .get(header::REFERER)
+        .and_then(|r| r.to_str().ok())
+        .is_some_and(|r| same_origin_url(r, app_origin))
 }
 
 /// The response's `Cache-Control` replaced by the gateway's own policy for
@@ -1152,11 +1197,26 @@ fn app_cache_control(headers: &HeaderMap) -> HeaderValue {
 /// value (`same-site`, `cross-site`, unknown) is refused. A request without
 /// the header (a non-browser client, or a browser too old to send it) is
 /// allowed, as no page of another origin can strip it from a modern browser.
-fn console_provenance(headers: &HeaderMap) -> bool {
+fn console_provenance(headers: &HeaderMap, console_origin: &str) -> bool {
     match headers.get("sec-fetch-site") {
-        None => true,
+        // Without Fetch Metadata, a `Referer` naming another origin (a
+        // sibling same-site host included) is refused; a missing one is the
+        // user's own navigation (or a no-referrer policy) and is allowed.
+        None => headers
+            .get(header::REFERER)
+            .is_none_or(|r| r.to_str().is_ok_and(|r| same_origin_url(r, console_origin))),
         Some(v) => matches!(v.to_str(), Ok("same-origin" | "none")),
     }
+}
+
+/// Whether URL `url` is on origin `origin` (`scheme://host[:port]`).
+fn same_origin_url(url: &str, origin: &str) -> bool {
+    url.get(..origin.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(origin))
+        && matches!(
+            url.as_bytes().get(origin.len()),
+            None | Some(b'/' | b'?' | b'#')
+        )
 }
 
 /// A non-frameable console-origin page with a link that restarts the handoff

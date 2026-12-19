@@ -43,7 +43,7 @@ A successful login creates a server-side session. The browser holds only its ran
 - `POST /console/auth/logout` deletes the session on the server and clears the cookie.
 - Sessions live in memory: a gateway restart signs everyone out.
 - A Falcon WebSocket opened with the session cookie ends when the session is logged out or expires (re-checked on every frame and every 5 s).
-- The app-view proxy never forwards the gateway's own cookies (`__Host-nano_session`, `__Host-nano_login`, `nano_app`) to an app; the app's own cookies pass through.
+- The app-view proxy never forwards the gateway's own cookies (`__Host-nano_session`, `__Host-nano_login`, `__Host-nano_app`, and the legacy `nano_app`) to an app; the app's own cookies pass through.
 - By default embedded app UIs run on the console origin, where their JavaScript can use this session. Set `app-origin` to serve them from a separate origin instead: see [app-ui-isolation.md](app-ui-isolation.md).
 
 The console reads the user from `GET /v2/authentication/me` (the standalone console, which has no `/v2`, from `GET /console/auth/session`) and shows a "Sign out" button when `canLogout` is true. When a request comes back `401` (the session ended), it returns to the login page and then to where the user was.
@@ -60,8 +60,8 @@ The console reads the user from `GET /v2/authentication/me` (the standalone cons
 | `GET /console/auth/session` | The session's user (`username`, `canLogout`); `401` without a live session. |
 | `GET /console/auth/config` | What the console needs to know (which login methods exist, and the `appOrigin`). |
 | `GET /console/auth/app-handoff/<name>` | Console origin, with `app-origin` set: records a pending handoff and sends the browser to the app origin's `/begin`; called again with the one-time handle `/begin` returns, mints the single-use token and returns a page that `POST`s it to `/redeem` ([app-ui-isolation.md](app-ui-isolation.md)). |
-| `GET /console/auth/app-handoff/<name>/begin` | App origin: sets the app-origin browser credential (`__Host-` cookie) when absent, binds it to the pending handoff and returns the browser to the console, which mints the token and auto-`POST`s it to `/redeem`. |
-| `POST /console/auth/app-handoff/<name>/redeem` | App origin: redeems the token, sets the app-scoped `nano_app` cookie and lands on the app. `GET` answers `405`. |
+| `GET /console/auth/app-handoff/<name>/begin` | App origin: the only handoff response that can carry `Set-Cookie`. Sets the app-origin browser credential (`__Host-nano_app`) when the browser has none the gateway issued to this console session, binds it to the pending handoff and returns the browser to the console, which mints the token and auto-`POST`s it to `/redeem`. |
+| `POST /console/auth/app-handoff/<name>/redeem` | App origin: redeems the token, records the server-side grant of the browser's credential for the app (no `Set-Cookie`) and returns a page that navigates to the app. `GET` answers `405`. |
 
 These routes are exempt from authentication. A browser navigation to a console page without a session is redirected (`303`) to the login page.
 

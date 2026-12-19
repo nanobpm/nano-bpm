@@ -382,10 +382,21 @@ async fn spa_asset(
     let enc = accepted_encodings(&headers);
     if Assets::get(path).is_some() {
         serve_embedded(path, enc)
+    } else if is_auth_route(path) {
+        // `/console/auth/*` is the login router's namespace. When no login is
+        // mounted it answers a definitive 404 (never the SPA shell), so the
+        // console can tell "no console login" from an HTML error page served
+        // by a proxy in front of the gateway (#2854).
+        StatusCode::NOT_FOUND.into_response()
     } else {
         // SPA fallback: let the client router resolve the route.
         serve_embedded("index.html", enc)
     }
+}
+
+/// Whether `path` (below `/console/`) is in the login router's namespace.
+fn is_auth_route(path: &str) -> bool {
+    path == "auth" || path.starts_with("auth/")
 }
 
 /// Looks an asset up in the embedded bundle and returns it with a guessed
@@ -560,6 +571,24 @@ async fn stack() -> Response {
         STACK_PAGE.as_str(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod spa_auth_namespace_tests {
+    use super::*;
+
+    /// #2854: with no login router mounted, `/console/auth/*` is a definitive
+    /// 404 rather than the SPA shell, so the console can tell "no login" from
+    /// a proxy's HTML error page.
+    #[tokio::test]
+    async fn auth_paths_never_fall_back_to_the_spa_shell() {
+        for p in ["auth", "auth/config", "auth/login"] {
+            let r = spa_asset(axum::extract::Path(p.to_string()), HeaderMap::new()).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{p}");
+        }
+        assert!(!is_auth_route("authors"));
+        assert!(!is_auth_route("apps/auth"));
+    }
 }
 
 #[cfg(test)]

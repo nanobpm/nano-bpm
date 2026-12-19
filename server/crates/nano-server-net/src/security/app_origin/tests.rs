@@ -1976,3 +1976,178 @@ fn app_admission_is_pinned_to_the_captured_session() {
     assert!(admit(Some(k2)).is_none(), "grant of another session");
     assert!(admit(None).is_none(), "no captured revocation handle");
 }
+
+/// Review #3371 (round 7): `begin` reuses the browser's app cookie only when
+/// the gateway issued it to the console session starting the handoff. A
+/// value planted by app code (never issued) or one issued to an earlier,
+/// revoked console session is replaced by a fresh gateway-minted credential,
+/// and never receives a grant.
+#[tokio::test]
+async fn begin_never_binds_an_unissued_or_revoked_credential() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    // Planted: a value the gateway never issued.
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let planted = format!("{APP_COOKIE}=attacker-known-value");
+    let (_, path) = begin_url(&app, &cookie, "acme").await;
+    let r = send(&app, get(APP_HOST, &path, Some(&planted))).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    let set = set_cookie(&r, APP_COOKIE).expect("a fresh credential replaces it");
+    let fresh = set.split(';').next().unwrap().to_string();
+    assert_ne!(fresh, planted);
+    let s = finish_handoff(&app, &cookie, "acme", location(&r), fresh.clone()).await;
+    let redeem = |jar: String| {
+        let body = redeem_body(&s);
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                post_form(APP_HOST, &redeem_path("acme"), &body, Some(&jar)),
+            )
+            .await
+            .status()
+        }
+    };
+    assert_eq!(redeem(planted.clone()).await, StatusCode::UNAUTHORIZED);
+    // (the token was consumed by the refused attempt; hand off again)
+    let jar = hand_off(&app, &cookie, "acme").await;
+    assert_ne!(jar, planted);
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/app-view/acme/x", Some(&planted)),
+    )
+    .await;
+    assert_ne!(r.status(), StatusCode::OK, "the planted value has no grant");
+
+    // Revoked: a credential issued to an ended console session is not
+    // revived by the next session's handoff.
+    assert!(login.sessions().remove(&n.id));
+    let m = login.sessions().create(alice(), None).unwrap();
+    let cookie2 = format!("{}={}", session::SESSION_COOKIE, m.id);
+    let (_, path) = begin_url(&app, &cookie2, "acme").await;
+    let r = send(&app, get(APP_HOST, &path, Some(&jar))).await;
+    let set = set_cookie(&r, APP_COOKIE).expect("a revoked credential is replaced");
+    let renewed = set.split(';').next().unwrap().to_string();
+    assert_ne!(renewed, jar);
+    let r = send(&app, get(APP_HOST, "/console/app-view/acme/x", Some(&jar))).await;
+    assert_ne!(
+        r.status(),
+        StatusCode::OK,
+        "the old credential stays invalid"
+    );
+}
+
+/// Review #3371 (round 7): a same-origin form POST under `no-referrer` sends
+/// `Origin: null`; Fetch Metadata `same-origin` admits it, nothing else does.
+#[test]
+fn app_provenance_admits_null_origin_only_with_same_origin_fetch_metadata() {
+    let o = "https://apps.example.com";
+    assert!(app_provenance(
+        &hdrs(&[("origin", "null"), ("sec-fetch-site", "same-origin")]),
+        o
+    ));
+    for site in ["none", "same-site", "cross-site"] {
+        assert!(
+            !app_provenance(&hdrs(&[("origin", "null"), ("sec-fetch-site", site)]), o),
+            "{site}"
+        );
+    }
+    assert!(!app_provenance(
+        &hdrs(&[("origin", "null"), ("referer", "https://apps.example.com/")]),
+        o
+    ));
+}
+
+/// Review #3371 (round 7): without `Sec-Fetch-Site`, a handoff whose
+/// `Referer` names another origin gets the confirmation page, not a handoff.
+#[test]
+fn console_provenance_without_fetch_metadata_checks_the_referer() {
+    let c = "https://console.example.com";
+    assert!(console_provenance(&hdrs(&[]), c));
+    assert!(console_provenance(
+        &hdrs(&[("referer", "https://console.example.com/console/apps/acme")]),
+        c
+    ));
+    for r in [
+        "https://apps.example.com/",
+        "https://console.example.com.evil.test/",
+        "http://console.example.com/",
+    ] {
+        assert!(!console_provenance(&hdrs(&[("referer", r)]), c), "{r}");
+    }
+    assert!(!console_provenance(
+        &hdrs(&[("sec-fetch-site", "same-site"), ("referer", c)]),
+        c
+    ));
+}
+
+/// Review #3371 (round 7): NGINX's `X-Accel-Expires` overrides
+/// `Cache-Control` in its proxy cache, so the gateway strips it.
+#[test]
+fn x_accel_expires_is_stripped_with_the_cache_policy() {
+    assert!(TARGETED_CACHE_HEADERS.contains(&"x-accel-expires"));
+    let mut h = HeaderMap::new();
+    h.insert("x-accel-expires", HeaderValue::from_static("600"));
+    set_cache_policy(&mut h, HeaderValue::from_static("no-store"));
+    assert!(!h.contains_key("x-accel-expires"));
+}
+
+/// Review #3371 (round 7): the redemption form keeps a bookmarked deep
+/// link's fragment, which a form POST would otherwise drop.
+#[test]
+fn redeem_form_carries_the_fragment_into_next() {
+    use base64::Engine as _;
+    assert!(REDEEM_SCRIPT.contains("location.hash"));
+    let r = redeem_form(
+        "https://apps.example.com",
+        "acme",
+        "t",
+        "/console/app-view/acme/",
+    );
+    let hash =
+        base64::engine::general_purpose::STANDARD.encode(Sha256::digest(REDEEM_SCRIPT.as_bytes()));
+    let csp = r.headers()[header::CONTENT_SECURITY_POLICY]
+        .to_str()
+        .unwrap();
+    assert!(csp.contains(&format!("'sha256-{hash}'")), "{csp}");
+}
+
+/// Review #3371 (round 7): an app origin without a console login cannot be
+/// enforced (no origin guard), so the configuration is refused at startup.
+#[test]
+fn app_origin_without_console_login_is_refused() {
+    let mut cfg = SecurityConfig::default();
+    cfg.console.app_origin = Some("https://apps.example.com".into());
+    assert!(ConsoleLogin::from_config(&cfg, None, None, &[]).is_err());
+    cfg.console.app_origin = None;
+    assert!(
+        ConsoleLogin::from_config(&cfg, None, None, &[])
+            .unwrap()
+            .is_none()
+    );
+}
+
+/// Review #3371 (round 7): without app isolation, signing in again leaves
+/// the previous session live (its open streams are not disconnected).
+#[tokio::test]
+async fn signing_in_again_without_isolation_keeps_the_previous_session() {
+    let login = login(None);
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let console_cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let form = Request::post(console_login::LOGIN_PATH)
+        .header(header::HOST, CONSOLE_HOST)
+        .header(header::ORIGIN, format!("https://{CONSOLE_HOST}"))
+        .header("sec-fetch-site", "same-origin")
+        .header(header::COOKIE, console_cookie.as_str())
+        .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
+        .body(Body::from("username=alice&password=pw-pw-pw-pw"))
+        .unwrap();
+    let r = send(&app, form).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert!(
+        login.sessions().lookup(&n.id).is_some(),
+        "previous session kept"
+    );
+}
