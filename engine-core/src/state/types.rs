@@ -3956,11 +3956,11 @@ pub struct State {
     /// the replicated authorization enforcement policy (#2827). Never
     /// cleared, so a staged-but-uncommitted policy record is covered too. A
     /// snapshot of a latched state is written at
-    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 8 (under the `policy_control`
-    /// streaming key), which a pre-#2827 reader refuses instead of silently
-    /// dropping the policy; the host also re-derives the
-    /// `authz-enforcement-policy-v1` peer requirement from it after a
-    /// restart. Read through [`Self::enforcement_policy_required`]. Additive.
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 11 (under the `enforcement_control`
+    /// streaming key, #3455), which every pre-enforcement reader refuses
+    /// instead of silently dropping the policy or applying commands
+    /// unchecked; the host also re-derives the `authz-enforcement-policy`
+    /// peer requirement from it after a restart. Read through [`Self::enforcement_policy_required`]. Additive.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "std::ops::Not::not")
