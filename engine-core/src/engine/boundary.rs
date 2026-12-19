@@ -2087,7 +2087,7 @@ impl Engine {
     /// sub-process or multi-instance body; not across a call activity), and
     /// whose `canceling` listeners apply, starts that chain with the
     /// boundary recorded on its pending transition; the element's other
-    /// boundaries are disarmed. The LAST chain's drain cancels its task and
+    /// boundaries, and every boundary nested under it, are disarmed. The LAST chain's drain cancels its task and
     /// queues [`Step::InterruptViaBoundary`]. `None` when no chain must run,
     /// or the `boundary-canceling-listeners-v1` capability is neither latched
     /// nor enabled by the replicated envelope: the boundary interrupts
@@ -2146,7 +2146,14 @@ impl Engine {
                 partition: self.partition_id,
             });
         }
+        // Disarm the element's boundaries AND every boundary nested under it
+        // (a sub-process / multi-instance body): a descendant trigger firing
+        // while a canceling listener runs would interrupt a deferred task
+        // synchronously and lose the outer boundary's resumption.
         events.extend(self.disarm_boundaries_on(element_instance_key));
+        for descendant in self.scope_descendants(instance_key, element_instance_key) {
+            events.extend(self.disarm_boundaries_on(descendant));
+        }
         let deferral = state::BoundaryInterruptDeferral {
             boundary_element_id: boundary_element_id.to_string(),
             element_instance_key,

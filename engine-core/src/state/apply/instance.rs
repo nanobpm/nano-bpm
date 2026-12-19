@@ -827,6 +827,16 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                 |_, user_task| user_task.instance_key == *instance_key,
                 |_, user_task| {
                     remap_id(&mut user_task.element_id);
+                    // #3464: a deferred interrupting timer boundary resumes
+                    // by id on the target definition.
+                    if let Some(deferral) = user_task
+                        .pending
+                        .as_mut()
+                        .and_then(|p| p.interrupting_boundary.as_mut())
+                    {
+                        remap_id(&mut deferral.element_id);
+                        remap_id(&mut deferral.boundary_element_id);
+                    }
                 },
             );
             // The tasks now rest on the target definition's elements: re-read

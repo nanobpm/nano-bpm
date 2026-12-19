@@ -1614,7 +1614,24 @@ impl Engine {
 /// `FormatMismatch` (and fall back to replay, which rejects the definition,
 /// fail closed) rather than fail mid-decode. Before any script tool the
 /// snapshot keeps the version the earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 10;
+///
+/// Version `11` is written once the partition has recorded the
+/// `boundary-canceling-listeners-v1` latch
+/// (`State::boundary_canceling_listeners_latched`, #3464). The payload then
+/// may carry a user task's `PendingUserTaskTransition::interrupting_boundary`,
+/// which a pre-#3464 build would silently drop (with the latch), so
+/// completing a restored canceling listener would cancel the task without
+/// ever taking the boundary's flow. Writing v11 makes such a build refuse the
+/// snapshot as `FormatMismatch` and fall back to replay, which rejects the
+/// unknown `BoundaryCancelingListenersActivated` variant (fail closed). Before
+/// the latch the snapshot keeps the version the earlier latches pick.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 11;
+
+/// The snapshot format version written once a script-task ad-hoc tool was
+/// deployed or staged but the boundary `canceling`-listener latch was never
+/// recorded (#3464): the newest format a pre-#3464 build reads. See
+/// [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION: u32 = 10;
 
 /// The snapshot format version written once identity revisions were
 /// depended on but no script-task ad-hoc tool ever was (#2906): the newest
@@ -1642,8 +1659,10 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a script-task
-/// ad-hoc tool was ever deployed or staged (#2906), else
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the
+/// `boundary-canceling-listeners-v1` latch is recorded (#3464), else
+/// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`] once a
+/// script-task ad-hoc tool was ever deployed or staged (#2906), else
 /// [`PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION`] once the state depends
 /// on identity revisions (#2803), else
 /// [`PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION`] once the enforcement
@@ -1663,9 +1682,12 @@ pub const fn snapshot_format_version(
     enforcement_policy_latched: bool,
     identity_revision_latched: bool,
     adhoc_script_tools_latched: bool,
+    boundary_canceling_listeners_latched: bool,
 ) -> u32 {
-    if adhoc_script_tools_latched {
+    if boundary_canceling_listeners_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if adhoc_script_tools_latched {
+        PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
     } else if identity_revision_latched {
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
     } else if enforcement_policy_latched {
@@ -1690,6 +1712,7 @@ impl State {
             self.enforcement_policy_required(),
             self.identity_revision_required(),
             self.adhoc_script_tools_latched,
+            self.boundary_canceling_listeners_latched,
         )
     }
 
