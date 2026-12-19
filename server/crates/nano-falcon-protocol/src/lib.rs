@@ -18,6 +18,7 @@
 #[cfg(test)]
 mod boundary_ledger;
 pub mod cluster_join;
+pub mod collection_page;
 pub mod install_transfer;
 
 use nanobpmn_engine_core::{Event, InstallStage};
@@ -220,6 +221,27 @@ mod lease_contract_tests {
             (*corr, name.as_str(), correlation_key.as_str(), *deadline_ms),
             (9, "m", "k", 250)
         );
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
+    /// #3529: the follower read-index request round-trips on the wire in its
+    /// camelCase spelling.
+    #[test]
+    fn raft_read_index_round_trips_on_the_wire() {
+        let wire = serde_json::json!({
+            "type": "raftReadIndex", "corr": 7, "partition": 1, "deadlineMs": 500
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        let ClientFrame::RaftReadIndex {
+            corr,
+            partition,
+            deadline_ms,
+        } = &frame
+        else {
+            panic!("decodes as a read-index request");
+        };
+        assert_eq!((*corr, *partition, *deadline_ms), (7, 1, 500));
+        assert_eq!(frame.corr(), 7);
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
     }
 
@@ -447,11 +469,13 @@ mod lease_contract_tests {
             suspended,
             terminating,
             ended,
+            page,
         } = &frame
         else {
             panic!("decodes as a definition-instance listing");
         };
         assert!(!*ended, "absent `ended` decodes as false");
+        assert!(page.is_none(), "absent `page` decodes as None");
         assert_eq!(
             (*corr, process_definition_keys.as_slice(), *suspended),
             (5, &[7u64, 9][..], true)
@@ -489,6 +513,45 @@ mod lease_contract_tests {
         assert_eq!(serde_json::to_value(&frame_e).unwrap(), wire_e);
     }
 
+    /// #3374: the additive `page` cursor round-trips on every collection
+    /// frame, and a frame without it keeps its pre-#3374 shape.
+    #[test]
+    fn collection_frames_carry_an_additive_page_cursor() {
+        for wire in [
+            serde_json::json!({
+                "type": "listDefinitionInstances", "corr": 1,
+                "processDefinitionKeys": [7], "suspended": false, "page": {"after": 42}
+            }),
+            serde_json::json!({
+                "type": "listDecisionRequirementsEvaluations", "corr": 2,
+                "decisionRequirementsKey": 11, "page": {"after": 42}
+            }),
+            serde_json::json!({
+                "type": "listDecisionEvaluations", "corr": 3,
+                "filter": {}, "page": {"after": 42}
+            }),
+        ] {
+            let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+            let page = match &frame {
+                ClientFrame::ListDefinitionInstances { page, .. }
+                | ClientFrame::ListDecisionRequirementsEvaluations { page, .. }
+                | ClientFrame::ListDecisionEvaluations { page, .. } => *page,
+                other => panic!("unexpected frame {other:?}"),
+            };
+            assert_eq!(page.and_then(|p| p.after), Some(42));
+            assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        }
+        let first = serde_json::json!({
+            "type": "listDecisionEvaluations", "corr": 3, "filter": {}, "page": {}
+        });
+        let frame: ClientFrame = serde_json::from_value(first.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ListDecisionEvaluations { page: Some(p), .. } if p.after.is_none()
+        ));
+        assert_eq!(serde_json::to_value(&frame).unwrap(), first);
+    }
+
     /// #2478 review: the cluster-wide DRD evaluation listing round-trips its
     /// exact wire shape and stays intra-cluster.
     #[test]
@@ -502,7 +565,8 @@ mod lease_contract_tests {
             frame,
             ClientFrame::ListDecisionRequirementsEvaluations {
                 corr: 4,
-                decision_requirements_key: 11
+                decision_requirements_key: 11,
+                page: None
             }
         ));
         assert_eq!(frame.corr(), 4);
@@ -541,7 +605,7 @@ mod lease_contract_tests {
         let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
         assert!(matches!(
             &frame,
-            ClientFrame::ListDecisionEvaluations { corr: 5, filter }
+            ClientFrame::ListDecisionEvaluations { corr: 5, filter, page: None }
                 if filter["decisionDefinitionId"] == "d"
         ));
         assert_eq!(frame.corr(), 5);
@@ -1400,6 +1464,23 @@ pub enum ClientFrame {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         no_fan_out: bool,
     },
+    /// **Intra-cluster only.** A gateway that leads no Raft partition (a
+    /// non-voting observer, ADR 0072, or a voter that currently leads
+    /// nothing) forwards an instance-less create command — a standalone
+    /// decision evaluation (`Command::EvaluateDecision`) or a conditional
+    /// start evaluation (`Command::EvaluateConditionalStartEvents`) — to a
+    /// partition leader (#3680), which proposes it on a partition it leads,
+    /// routes its follow-ups and answers. Answered by a `CommandResult`: 200
+    /// with the JSON array of the journaled `Event`s, or 400/404/503/5xx
+    /// with the detail string. Any other command is refused with 400. Only
+    /// sent to a leader advertising `FEATURE_INSTANCE_LESS_CREATE_FORWARD`,
+    /// so an older peer never receives a variant it cannot decode (ADR 0066).
+    #[serde(rename_all = "camelCase")]
+    ForwardInstanceLessCreate {
+        corr: u64,
+        #[schemars(with = "serde_json::Value")]
+        command: nanobpmn_engine_core::Command,
+    },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a process-definition suspend (`suspended = true`)
     /// or resume (#2177, #2179) to its owner, which applies it like a
@@ -1443,6 +1524,12 @@ pub enum ClientFrame {
         /// `FEATURE_DEFINITION_HISTORY_LISTING`.
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         ended: bool,
+        /// Additive (#3374): ask for one byte-bounded page after this cursor
+        /// instead of the whole key set; answered with a
+        /// [`collection_page::CollectionPage`]. Only sent to a peer
+        /// advertising `FEATURE_PAGED_COLLECTION`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<collection_page::CollectionPageRequest>,
     },
     /// **Intra-cluster only.** A gateway collecting the `DELETE_DECISION_INSTANCE`
     /// batch of a `deleteHistory` deletion of a decision requirements
@@ -1458,6 +1545,12 @@ pub enum ClientFrame {
     ListDecisionRequirementsEvaluations {
         corr: u64,
         decision_requirements_key: u64,
+        /// Additive (#3374): ask for one byte-bounded page after this cursor
+        /// instead of the whole key set; answered with a
+        /// [`collection_page::CollectionPage`]. Only sent to a peer
+        /// advertising `FEATURE_PAGED_COLLECTION`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<collection_page::CollectionPageRequest>,
     },
     /// **Intra-cluster only.** A gateway collecting a filtered
     /// `DELETE_DECISION_INSTANCE` batch (#3206 review) asks each peer for the
@@ -1473,6 +1566,12 @@ pub enum ClientFrame {
         corr: u64,
         #[schemars(with = "serde_json::Map<String, Value>")]
         filter: Value,
+        /// Additive (#3374): ask for one byte-bounded page after this cursor
+        /// instead of the whole key set; answered with a
+        /// [`collection_page::CollectionPage`]. Only sent to a peer
+        /// advertising `FEATURE_PAGED_COLLECTION`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<collection_page::CollectionPageRequest>,
     },
     /// **Intra-cluster only.** A gateway answering a process-instance
     /// statistics endpoint or minting a filter-based process-instance batch
@@ -1592,6 +1691,22 @@ pub enum ClientFrame {
         name: String,
         #[serde(default)]
         correlation_key: String,
+        deadline_ms: u64,
+    },
+    /// **Intra-cluster only.** Follower read index (#3529): asks the peer for
+    /// a linearizable read index of Raft partition `partition`, which it
+    /// answers only while it leads the partition AND a quorum round-trip
+    /// confirms a live majority, bounded by `deadlineMs`. Local-only: the peer
+    /// never re-forwards. Answered by a `CommandResult`: 200 with body
+    /// `{"readIndex": <u64 or null>}` (`null` while nothing is committed) when confirmed, 503
+    /// otherwise. The asker (a follower) then waits until it has applied
+    /// through `readIndex`, which proves its state machine holds every entry
+    /// committed before the request. Sent only to peers advertising
+    /// [`cluster_join::FEATURE_RAFT_READ_INDEX`].
+    #[serde(rename_all = "camelCase")]
+    RaftReadIndex {
+        corr: u64,
+        partition: u64,
         deadline_ms: u64,
     },
     /// **Intra-cluster only.** Leader-quorum probe (#2863, #2925 review): asks
@@ -2121,6 +2236,7 @@ impl ClientFrame {
             Self::SuspendInstance { corr, .. } => *corr,
             Self::DeleteInstanceHistory { corr, .. } => *corr,
             Self::DeleteDecisionInstance { corr, .. } => *corr,
+            Self::ForwardInstanceLessCreate { corr, .. } => *corr,
             Self::SetProcessDefinitionSuspension { corr, .. } => *corr,
             Self::ListDefinitionInstances { corr, .. } => *corr,
             Self::ListDecisionRequirementsEvaluations { corr, .. } => *corr,
@@ -2133,6 +2249,7 @@ impl ClientFrame {
             Self::RouteSubscription { corr, .. } => *corr,
             Self::AwaitPendingOpens { corr, .. } => *corr,
             Self::ConfirmLeaderQuorum { corr, .. } => *corr,
+            Self::RaftReadIndex { corr, .. } => *corr,
             Self::UpdateJobRetries { corr, .. } => *corr,
             Self::UpdateJobTimeout { corr, .. } => *corr,
             Self::UpdateJob { corr, .. } => *corr,

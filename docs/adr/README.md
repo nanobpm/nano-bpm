@@ -80,6 +80,7 @@ New ADRs take the next free number and follow the house shape: a `# ADR NNNN —
 | [0068](0068-cluster-mtls-auto-ca.md) | Cluster mTLS by default: a CA derived from the cluster secret | Accepted | 2026-12-07 |
 | [0069](0069-security-gate-fork.md) | Release security gate: fork camunda/sdk-infra's gate, fail closed on our own misconfiguration | Accepted | 2026-12-08 |
 | [0071](0071-engine-identity-authorization-parity.md) | Engine-level identity and authorization with Camunda 8.8/8.9 parity | Proposed | 2026-12-08 |
+| [0072](0072-observer-nodes.md) | Non-voting observer nodes | Accepted | 2026-12-18 |
 
 ## Reading paths
 

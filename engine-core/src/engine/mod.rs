@@ -239,6 +239,18 @@ pub struct Engine {
     /// child. Never snapshotted; always 0 in production builds.
     #[cfg(test)]
     pub(crate) resource_scan_count: std::cell::Cell<usize>,
+    /// Test-only probe (#3010): the number of map / index entries every
+    /// probed read examined (fed by every scan probe). Unlike the scan
+    /// counters, a whole-map scan adds the map's size here, so a cost ratchet
+    /// over it turns red on any `O(backlog)` read. Never snapshotted; always 0
+    /// in production builds.
+    #[cfg(test)]
+    pub(crate) entries_examined: std::cell::Cell<usize>,
+    /// Test-only fault injection (#3010): when set, instance completion and
+    /// every [`Engine::instance_resources`] read also scan the whole job map,
+    /// so the cost ratchets can prove they turn red on a full-backlog scan.
+    #[cfg(test)]
+    pub(crate) inject_backlog_scan: std::cell::Cell<bool>,
     /// Test-only count of process instances `cascade_cancel_children` examined
     /// as candidate call-activity children (#1827). The cascade runs on every
     /// command that ends an instance, so it must look up the ended parents'
@@ -482,6 +494,13 @@ pub struct Engine {
     /// `true` unless a Raft entry says otherwise; host-set per command, never
     /// persisted.
     adhoc_script_tools: bool,
+    /// Whether an all-duplicate deployment names the definition it reused
+    /// on its `DeploymentCreated` (#3080, `CLUSTER_VERSION` 13). `false`
+    /// emits the previous release's record bit-for-bit, so a replicated
+    /// entry written before every member supports it journals identically on
+    /// every replica. `true` unless a Raft entry says otherwise; host-set per
+    /// command, never persisted.
+    deployment_reused_definition: bool,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.

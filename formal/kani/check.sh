@@ -73,6 +73,7 @@ ALL_HARNESSES=(
   fanout_chunk_is_bounded_and_progresses
   fanout_byte_cap_fits_the_budget
   recipient_teardown_never_exceeds_the_budget
+  teardown_admission_is_bounded_and_progresses
   fanout_capped_charge_matches_full_count
   tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
@@ -87,6 +88,7 @@ ALL_HARNESSES=(
   dead_tool_release_is_consistent
   script_result_route_follows_scope_captures
   seeded_result_scope_follows_scope_captures
+  handoff_has_outputs_is_exact
   message_start_publish_decision_total_and_sound
   start_message_guard_exact
   publication_decision_kernel_is_safe
@@ -110,6 +112,7 @@ ALL_HARNESSES=(
   cluster_tls_leaf_decision_bounds_signatures
   cluster_tls_handshake_bucket_is_bounded
   cluster_tls_pq_node_trusts_no_classical_ca_by_default
+  offheap_rows_to_check_covers_unvalidated
 )
 # Harnesses outside engine-core, mapped to their crate dir (relative to the
 # repo root). Every other harness runs in engine-core. A `server/` workspace
@@ -124,6 +127,7 @@ harness_crate() {
       cluster_tls_leaf_decision_bounds_signatures | \
       cluster_tls_handshake_bucket_is_bounded | \
       cluster_tls_pq_node_trusts_no_classical_ca_by_default | cluster_channel_never_public) echo server/crates/nano-server-net ;;
+    offheap_rows_to_check_covers_unvalidated) echo server/crates/nano-server-storage ;;
     *) echo engine-core ;;
   esac
 }

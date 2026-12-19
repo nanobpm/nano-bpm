@@ -1,0 +1,96 @@
+# ADR 0072 — Non-voting observer nodes
+
+Status: **Accepted**
+Date: 2026-12-18
+Relates to: issue https://github.com/nanobpm/nano-bpm/issues/3577 (this decision); amends
+ADR 0003 (`0003-write-path-durability-tiers.md`) and ADR 0066 (`0066-replication-model.md`);
+ADR 0002 (lease digest); ADR 0019 (handoff / reclaim). Follow-ups:
+https://github.com/nanobpm/nano-bpm/issues/3590 (manual promotion),
+https://github.com/nanobpm/nano-bpm/issues/3591 (lag metrics and topology).
+
+## Context
+
+Every node owns partitions. Placement is `owner_of(p) = p % num_nodes`, the owner is the initial
+leader (`quorum`) or the sole voter (`leader-durable`, ADR 0003). A replica kept in a distant region
+for disaster recovery therefore owns about 1/n of the partitions, votes, and triggers failover when
+the inter-region link drops. Every write to its partitions crosses regions.
+
+## Decision
+
+A node can be an **observer**: a non-voting replica of every partition.
+
+- **Config.** `NANOBPMN_OBSERVERS=<node ids>` (comma-separated indices into `NANOBPMN_NODES`). Every
+  node must use the same value. It is parsed by one function (`cluster::parse_observers`), which
+  refuses an unparsable or out-of-range id and a set with no voter. A server refuses to start on an
+  invalid value, or on observers without Raft (`NANOBPMN_RAFT=1`).
+- **Placement.** Placement round-robins over the voting nodes only:
+  `owner_of(p) = voters[p % num_voters]`, the replica set is `RF` consecutive voters, and RF is
+  clamped to `[1, num_voters]`. `owner_of`, `leader_of` and `replicas_of` never return an observer.
+  With no observers this is exactly the old formula (an equivalence test pins it).
+- **Raft membership.** `learners_of(p)` is every observer, for every partition. The leader that forms
+  a group adds them as openraft learners after it is established, in both modes (in
+  `leader-durable` the other replicas are learners too). The learner set is reconciled
+  periodically: by the `leader-durable` recovery tick, and by a small quorum-mode loop that runs only
+  when observers are configured. A `leader-durable` failover promotion re-adds observers to the
+  fresh lineage through the same step-down barrier as the surviving replicas. One function
+  (`bootstrap_learners`) decides the learner set for all three paths.
+- **Hosting.** An observer owns no partition and has no local journal. It hosts a learner member of
+  every partition (`hosted_partitions`) on a replica engine, like a follower. Its read model has no
+  shards: reads are served by the partitions' owners. Writes are forwarded to the partition leader,
+  as from any gateway.
+- **Join validation.** The cluster join handshake carries `x-nano-cluster-observers` (canonical,
+  ascending ids). Both the acceptor and the dialer refuse a peer whose set differs
+  (`JoinRejection::ObserverMismatch`). A peer that sends no header (an older binary, or one with no
+  observers) is read as the empty set: it joins an observer-less cluster, so rolling upgrades work,
+  and is refused by a cluster with observers, because it would place partitions on the observers.
+
+### Open questions settled
+
+- **Lease digest (ADR 0002).** Observers receive the lease digest, and the retirement and
+  watermark digests, like any follower: the leader sends them to `members_of(p)` (replica set plus
+  observers). A promoted observer therefore already holds redelivery state, and its replica engines
+  retire terminal instances instead of growing without bound.
+- **Determinism (ADR 0066).** An observer re-runs the engine on committed commands, exactly like a
+  follower. It adds no new determinism surface, so observer support does not wait for the open
+  defects (node-local cluster variables, deployments installed outside the log). Those defects affect
+  followers and observers the same way and are fixed there once.
+- **Handoff and reclaim (ADR 0019).** Failover, reclaim and hand-off iterate the replica set
+  (`replica_partitions`, `replicas_of`), which never contains an observer. The settle barrier waits
+  only on replica-set peers, so a down observer never delays group formation. An observer never
+  self-promotes.
+- **Snapshots over a slow link.** An observer is a disposable learner in both modes: on restart it
+  re-joins fresh and installs the leader's snapshot (see *Recovery keys on the voting role*). A
+  far-behind observer catches up by InstallSnapshot.
+  It never gates commits, so a slow link costs only its own lag.
+
+### Recovery keys on the voting role
+
+Whether a replica is disposable (rebuilt as a fresh receiver after a Raft core shutdown or a
+divergence fail-stop, and hosted fresh on boot) depends on the node's **voting role**, not on the
+replication mode: an observer is a non-voting learner in both modes, so it always resyncs from the
+leader, like a `leader-durable` follower. Only a `quorum` voter must resume its durable log.
+
+### Not in this decision's first slice
+
+- **Manual promotion** for disaster recovery, and its documented data-loss bound (entries committed
+  by the voters but not yet applied on the observer):
+  https://github.com/nanobpm/nano-bpm/issues/3590. Promotion is never automatic.
+- **Lag per observer and partition** in metrics and the console topology:
+  https://github.com/nanobpm/nano-bpm/issues/3591.
+
+## Consequences
+
+- A remote observer adds no cross-region round trip to any write, and losing it changes nothing
+  about availability or which majorities can form.
+- Every node must agree on `NANOBPMN_OBSERVERS`, like `NANOBPMN_PARTITIONS`. Changing it is a
+  re-placement and needs a full-cluster restart. A restart alone is not enough to turn an existing
+  voter into an observer: its durable Raft log restores its voting membership, so a node configured
+  as an observer whose recovered log names it a voter refuses to start. Demote it with a membership
+  change first, or wipe its Raft data so it rejoins as a fresh learner.
+- With `RF=1`, observers are still remote replicas: retirement digests and watermarks are sent
+  whenever observers are configured, not only at `RF > 1`.
+- Tests: placement and parsing (`nano-server-runtime` `cluster` tests), join validation
+  (`cluster_join::tests::observer_sets_must_agree`), and an in-process 3 voters + 1 observer cluster
+  (`clustered_startup_tests::observer_rf3`): no partition is owned or led by the observer, it is a
+  learner (never a voter) of every group, every committed entry reaches its replica engine, and
+  writes keep committing while it is cut off.

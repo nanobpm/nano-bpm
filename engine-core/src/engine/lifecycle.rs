@@ -1728,6 +1728,7 @@ impl Engine {
         if let Some(instance) = self.state.instances.get(&instance_key) {
             #[cfg(test)]
             self.scope_scan_count.set(self.scope_scan_count.get() + 1);
+            self.count_entries_examined(instance.scopes.len());
             for (child, parent) in &instance.scopes {
                 children.entry(*parent).or_default().push(*child);
             }
@@ -3709,6 +3710,7 @@ impl Engine {
         // Captured before `ProcessInstanceCompleted` drops the child's
         // variables so the call activity's output mappings still see them.
         let step = self.call_activity_completion_step(instance_key);
+        self.injected_backlog_scan();
         // #2118: retain the child's output durably until the parent consumes
         // it, so a release lost after the completion is replayed with it.
         let retained = self.call_release_retained_event(instance_key);
@@ -3770,6 +3772,7 @@ impl Engine {
                     #[cfg(test)]
                     self.cascade_scan_count
                         .set(self.cascade_scan_count.get() + 1);
+                    self.count_entries_examined(1);
                     // The index is a superset of the live links; the instance
                     // itself is authoritative. A cascade cancel is not
                     // interruptible, so it must also sweep children already

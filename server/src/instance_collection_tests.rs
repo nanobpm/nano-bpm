@@ -268,6 +268,7 @@ async fn collection_fails_closed() {
         ],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -506,4 +507,86 @@ async fn statistics_metadata_is_cluster_wide() {
         assert_eq!(r.items[0].process_definition_name, "Await payment");
         assert_eq!(r.items[0].active_instances_with_error_count, 1);
     }
+}
+
+/// #3626: a live partition actor stalled on journal I/O must not hang the
+/// statistics endpoints. Every actor-backed read is bounded by the statistics
+/// deadline, whose expiry answers the structured statistics-unavailable 500.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statistics_fail_closed_when_a_partition_actor_stalls() {
+    use apis::incident::GetProcessInstanceStatisticsByDefinitionResponse as ByDefinition;
+    use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    server
+        .statistics_read_timeout_ms
+        .store(200, Ordering::Relaxed);
+    // Park one live partition actor (alive, but never answers) until released.
+    let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+    server.engine.all()[0].spawn_job(move |_journal| {
+        let _ = release_rx.recv();
+    });
+    let started = std::time::Instant::now();
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server.get_process_definition_instance_statistics_impl(&None),
+    )
+    .await
+    .expect("the statistics request must not hang on a stalled actor")
+    .unwrap();
+    let Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem) = answered else {
+        panic!("expected the structured statistics-unavailable 500");
+    };
+    assert_eq!(problem.title, "Statistics unavailable");
+    assert!(
+        problem.detail.contains("did not answer within"),
+        "{problem:?}"
+    );
+    let by_definition = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        server.get_process_instance_statistics_by_definition_impl(
+            &models::IncidentProcessInstanceStatisticsByDefinitionQuery::new(
+                models::IncidentProcessInstanceStatisticsByDefinitionFilter::new(0),
+            ),
+        ),
+    )
+    .await
+    .expect("the incident statistics request must not hang on a stalled actor")
+    .unwrap();
+    assert!(matches!(
+        by_definition,
+        ByDefinition::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+    ));
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
+    release_tx.send(()).expect("release the parked actor");
+}
+
+/// #3626 review: in a cluster the statistics endpoints wait on the
+/// fact collection (the owned-partition Raft fence, then every peer), not only
+/// on the definition catalogue. A stalled wait there must also answer the
+/// structured statistics-unavailable 500 within the deadline; this fails (by
+/// hanging) if the fact-collection deadline wrapper is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn statistics_fail_closed_when_clustered_fact_collection_stalls() {
+    use apis::process_definition::GetProcessDefinitionInstanceStatisticsResponse as Resp;
+    let (n0, _n1) = two_node_cluster().await;
+    n0.statistics_read_timeout_ms.store(200, Ordering::Relaxed);
+    n0.owned_partitions_raft_fence_stall
+        .store(true, Ordering::SeqCst);
+    let answered = tokio::time::timeout(
+        std::time::Duration::from_secs(5),
+        n0.get_process_definition_instance_statistics_impl(&None),
+    )
+    .await
+    .expect("the statistics request must not hang on a stalled fact collection")
+    .unwrap();
+    let Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem) = answered else {
+        panic!("expected the structured statistics-unavailable 500");
+    };
+    assert_eq!(problem.title, "Statistics unavailable");
+    assert!(
+        problem
+            .detail
+            .contains("instance fact collection did not complete within"),
+        "{problem:?}"
+    );
 }

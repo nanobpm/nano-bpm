@@ -967,6 +967,21 @@ async fn cluster_ws_handler(
         tracing::warn!("refusing /cluster join: {rejection}");
         return (axum::http::StatusCode::CONFLICT, rejection.to_string()).into_response();
     }
+    // ADR 0072: every member must agree on the observer set, since placement
+    // round-robins over the voting nodes only. Checked only for a topology-aware
+    // dialer (one that sent its partition count), like the partition check.
+    let local_observers =
+        crate::cluster::observers_header(&state.server.engine.topology().observers);
+    if header(cluster_join::CLUSTER_PARTITIONS_HEADER).is_some()
+        && let Err(rejection) = cluster_join::check_observers(
+            &local_observers,
+            header(cluster_join::CLUSTER_OBSERVERS_HEADER),
+        )
+    {
+        use axum::response::IntoResponse as _;
+        tracing::warn!("refusing /cluster join: {rejection}");
+        return (axum::http::StatusCode::CONFLICT, rejection.to_string()).into_response();
+    }
     let advertise_features = state
         .server
         .advertise_cluster_features
@@ -1005,6 +1020,9 @@ async fn cluster_ws_handler(
         cluster_join::CLUSTER_PARTITIONS_HEADER,
         axum::http::HeaderValue::from(local_partitions),
     );
+    if let Ok(value) = axum::http::HeaderValue::from_str(&local_observers) {
+        response_headers.insert(cluster_join::CLUSTER_OBSERVERS_HEADER, value);
+    }
     response
 }
 
@@ -1549,6 +1567,7 @@ async fn handle_client_frame_body(
         ClientFrame::ResumeInstance { .. } => "resume_instance",
         ClientFrame::DeleteInstanceHistory { .. } => "delete_instance_history",
         ClientFrame::DeleteDecisionInstance { .. } => "delete_decision_instance",
+        ClientFrame::ForwardInstanceLessCreate { .. } => "forward_instance_less_create",
         ClientFrame::SetProcessDefinitionSuspension { .. } => "set_process_definition_suspension",
         ClientFrame::ListDefinitionInstances { .. } => "list_definition_instances",
         ClientFrame::ListDecisionRequirementsEvaluations { .. } => {
@@ -1562,6 +1581,7 @@ async fn handle_client_frame_body(
         ClientFrame::RouteSubscription { .. } => "route_subscription",
         ClientFrame::AwaitPendingOpens { .. } => "await_pending_opens",
         ClientFrame::ConfirmLeaderQuorum { .. } => "confirm_leader_quorum",
+        ClientFrame::RaftReadIndex { .. } => "raft_read_index",
         ClientFrame::UpdateJobRetries { .. } => "update_job_retries",
         ClientFrame::UpdateJobTimeout { .. } => "update_job_timeout",
         ClientFrame::UpdateJob { .. } => "update_job",
@@ -2338,44 +2358,57 @@ async fn handle_client_frame_body(
         ClientFrame::ListDecisionRequirementsEvaluations {
             corr,
             decision_requirements_key,
+            page,
         } => {
             // A gateway collecting a DRD `deleteHistory` batch (#2478
             // review): this node's evaluations, live and archived, behind its
             // own Raft fence — or a non-200, never a partial list.
-            let frame = match server
+            let keys = server
                 .local_decision_requirements_history_keys(decision_requirements_key)
-                .await
-            {
-                Ok(keys) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(Value::from(keys)),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+                .await;
+            conn.send(key_listing_reply(corr, page, keys));
         }
-        ClientFrame::ListDecisionEvaluations { corr, filter } => {
+        ClientFrame::ForwardInstanceLessCreate { corr, command } => {
+            // A gateway leading no partition (#3680) forwards a decision or
+            // conditional evaluation here; apply it on a partition this node
+            // leads (never forwarded on) and answer with its events.
+            //
+            // Spawned, like `ForwardCreate` (#3680 review): the apply drives a
+            // Raft commit and, for a conditional start, the subscription
+            // routing, so awaiting it inline would stall every other frame on
+            // this peer connection (job completions included). The reply is
+            // tagged with `corr`, so its relaxed ordering is safe.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let frame = match server.apply_forwarded_instance_less_create(command).await {
+                    Ok(reply) => match serde_json::to_value(&reply) {
+                        Ok(body) => ServerFrame::CommandResult {
+                            corr,
+                            status: 200,
+                            body: Some(body),
+                        },
+                        Err(e) => ServerFrame::CommandResult {
+                            corr,
+                            status: 500,
+                            body: Some(Value::String(format!("events not encodable: {e}"))),
+                        },
+                    },
+                    Err((status, message)) => ServerFrame::CommandResult {
+                        corr,
+                        status,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
+            });
+        }
+        ClientFrame::ListDecisionEvaluations { corr, filter, page } => {
             // A gateway collecting a filtered decision-deletion batch (#3206
             // review): this node's matching evaluations, live and archived,
             // behind its own Raft fence — or a non-200, never a partial list.
-            let frame = match server.local_decision_evaluation_keys_json(filter).await {
-                Ok(keys) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(Value::from(keys)),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+            let keys = server.local_decision_evaluation_keys_json(filter).await;
+            conn.send(key_listing_reply(corr, page, keys));
         }
         ClientFrame::CollectInstanceFacts { corr, query } => {
             // A gateway collecting statistics or a batch selection across
@@ -2401,27 +2434,16 @@ async fn handle_client_frame_body(
             suspended,
             terminating,
             ended,
+            page,
         } => {
             if ended {
                 // A gateway collecting a `deleteHistory` batch (#2281): this
                 // node's ended instances, live and archived, after its own
                 // projection barrier — or a non-200, never a partial list.
-                let frame = match server
+                let keys = server
                     .local_definition_history_keys(&process_definition_keys)
-                    .await
-                {
-                    Ok(keys) => ServerFrame::CommandResult {
-                        corr,
-                        status: 200,
-                        body: Some(Value::from(keys)),
-                    },
-                    Err((status, message)) => ServerFrame::CommandResult {
-                        corr,
-                        status,
-                        body: Some(Value::String(message)),
-                    },
-                };
-                conn.send(frame);
+                    .await;
+                conn.send(key_listing_reply(corr, page, keys));
                 return;
             }
             // A gateway collecting a definition suspend/resume batch (#2205)
@@ -2435,11 +2457,7 @@ async fn handle_client_frame_body(
                 nanobpmn_engine_core::ProcessInstanceState::Active
             };
             let keys = server.local_definition_instance_keys(&process_definition_keys, from);
-            conn.send(ServerFrame::CommandResult {
-                corr,
-                status: 200,
-                body: Some(Value::from(keys)),
-            });
+            conn.send(key_listing_reply(corr, page, Ok(keys)));
         }
         ClientFrame::DeleteResource {
             corr,
@@ -2884,6 +2902,36 @@ async fn handle_client_frame_body(
                     status: if confirmed { 200 } else { 503 },
                     body: None,
                 });
+            });
+        }
+        ClientFrame::RaftReadIndex {
+            corr,
+            partition,
+            deadline_ms,
+        } => {
+            // Follower read index (#3529): answered from THIS node's Raft
+            // group only (never re-forwarded), and only while it leads with
+            // a live majority. Spawned so the bounded quorum round-trip never
+            // stalls the reader loop; the deadline is capped by this node's
+            // own forward budget.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let deadline = std::time::Duration::from_millis(deadline_ms)
+                    .min(crate::write_forward_timeout());
+                let frame = match server.local_leader_read_index(partition, deadline).await {
+                    Ok(read_index) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: Some(serde_json::json!({ "readIndex": read_index })),
+                    },
+                    Err(message) => ServerFrame::CommandResult {
+                        corr,
+                        status: 503,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
             });
         }
         ClientFrame::UpdateJobRetries {
@@ -6766,6 +6814,10 @@ mod asyncapi_spec_guard {
             "applyResourceDeletion" => json!({
                 "type": tag, "corr": 1, "partition": 1, "resourceKey": 1, "kind": "Process"
             }),
+            "forwardInstanceLessCreate" => json!({
+                "type": tag, "corr": 1,
+                "command": {"EvaluateConditionalStartEvents": {"variables": {}}}
+            }),
             "installDeployment" => json!({"type": tag, "corr": 1, "events": []}),
             "installDeploymentIntoPartition" => json!({
                 "type": tag, "corr": 1, "partition": 1, "version": 1, "events": []
@@ -6957,8 +7009,15 @@ mod asyncapi_spec_guard {
             .expect("x-nano-limits is a map");
         let mut out = Vec::new();
         let envs: BTreeSet<&str> = limits.values().filter_map(|l| l["env"].as_str()).collect();
-        let text = spec.to_string();
-        for word in text.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')) {
+        // Scan the decoded strings, not `spec.to_string()`: serialized JSON
+        // escapes a newline as `\\n`, gluing an `n` onto the next word
+        // (`nNANOBPMN_...`) so a misspelled env var there escaped the check.
+        let mut strings = Vec::new();
+        collect_strings(spec, &mut strings);
+        for word in strings
+            .iter()
+            .flat_map(|t| t.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_')))
+        {
             if (word.starts_with("NANOBPMN_") || word.starts_with("NANOBPM_"))
                 && !envs.contains(word)
             {
@@ -7007,6 +7066,39 @@ mod asyncapi_spec_guard {
             }
         }
         out
+    }
+
+    /// Every string in the spec, keys and values, decoded (no JSON escapes).
+    fn collect_strings<'a>(node: &'a Value, out: &mut Vec<&'a str>) {
+        match node {
+            Value::Object(map) => {
+                for (k, v) in map {
+                    out.push(k);
+                    collect_strings(v, out);
+                }
+            }
+            Value::Array(items) => items.iter().for_each(|v| collect_strings(v, out)),
+            Value::String(s) => out.push(s),
+            _ => {}
+        }
+    }
+
+    /// #3599: an env var right after a newline must still be checked, and
+    /// so must one after any other character JSON escapes.
+    #[test]
+    fn misspelled_env_after_escaped_char_is_caught() {
+        let base = spec_json();
+        for sep in ["\n", "\t", "\"", "\\"] {
+            let mut spec = base.clone();
+            let desc = spec["info"]["description"].as_str().unwrap().to_string();
+            spec["info"]["description"] = json!(format!("{desc}{sep}NANOBPMN_FALCON_MAX_AWAIT"));
+            assert!(
+                stale_limit_prose(&spec)
+                    .iter()
+                    .any(|e| e.starts_with("NANOBPMN_FALCON_MAX_AWAIT:")),
+                "misspelling after {sep:?} passed"
+            );
+        }
     }
 
     #[test]
@@ -8615,5 +8707,194 @@ mod job_command_reply_tests {
             super::parse_job_ack_timeout(Some("10")),
             Duration::from_secs(1)
         );
+    }
+}
+
+/// The `CommandResult` answering a collection frame (#3374): with a `page`
+/// request, one byte-bounded [`nano_falcon_protocol::collection_page::CollectionPage`]
+/// sized to the peer WebSocket message limit; without one (an older gateway),
+/// the legacy whole key array. A listing error answers its non-200 — never a
+/// partial list.
+fn key_listing_reply(
+    corr: u64,
+    page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    keys: Result<Vec<u64>, (u16, String)>,
+) -> ServerFrame {
+    let own = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
+    let budget = page.as_ref().map_or_else(
+        || nano_falcon_protocol::collection_page::collection_page_budget(own),
+        |req| nano_falcon_protocol::collection_page::request_page_budget(own, req),
+    );
+    key_listing_reply_within(corr, page, keys, budget)
+}
+
+/// [`key_listing_reply`] with an explicit page byte budget.
+fn key_listing_reply_within(
+    corr: u64,
+    page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    keys: Result<Vec<u64>, (u16, String)>,
+    budget_bytes: usize,
+) -> ServerFrame {
+    match (keys, page) {
+        (Ok(keys), None) => ServerFrame::CommandResult {
+            corr,
+            status: 200,
+            body: Some(Value::from(keys)),
+        },
+        (Ok(keys), Some(req)) => {
+            let page =
+                nano_falcon_protocol::collection_page::page_keys(keys, req.after, budget_bytes);
+            match serde_json::to_value(page) {
+                Ok(body) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(body),
+                },
+                Err(e) => ServerFrame::CommandResult {
+                    corr,
+                    status: 500,
+                    body: Some(Value::String(format!("collection page encode failed: {e}"))),
+                },
+            }
+        }
+        (Err((status, message)), _) => ServerFrame::CommandResult {
+            corr,
+            status,
+            body: Some(Value::String(message)),
+        },
+    }
+}
+
+#[cfg(test)]
+mod collection_paging_tests {
+    use nano_falcon_protocol::collection_page::{
+        CollectionPage, CollectionPageRequest, collect_paged, collection_page_budget,
+        request_page_budget,
+    };
+    use nano_server_raft::raft_net::{rpc_cap_from_config, ws_message_bytes_for_rpc_cap};
+
+    use super::*;
+
+    /// #3374: under the smallest `NANOBPMN_RAFT_MAX_RPC_BYTES`, an owner's
+    /// whole answer overflows the peer WebSocket message limit, but every
+    /// paged reply frame fits it and the gateway's walk collects every key
+    /// exactly once.
+    #[test]
+    fn paged_replies_fit_the_peer_message_limit_under_a_small_rpc_cap() {
+        let ws_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(Some(1)));
+        let keys: Vec<u64> = (0..60_000u64)
+            .map(|i| 2_251_799_813_685_248 + i * 3)
+            .collect();
+        let whole = serde_json::to_string(&key_listing_reply_within(
+            1,
+            None,
+            Ok(keys.clone()),
+            collection_page_budget(ws_cap),
+        ))
+        .unwrap();
+        assert!(whole.len() > ws_cap, "the fixture must overflow the limit");
+
+        let mut pages = 0usize;
+        let got = {
+            let mut walk = std::pin::pin!(collect_paged(ws_cap, |req: CollectionPageRequest| {
+                pages += 1;
+                let frame = key_listing_reply_within(
+                    7,
+                    Some(req),
+                    Ok(keys.clone()),
+                    collection_page_budget(ws_cap),
+                );
+                let wire = serde_json::to_string(&frame).unwrap();
+                assert!(
+                    wire.len() <= ws_cap,
+                    "page frame {} > limit {ws_cap}",
+                    wire.len()
+                );
+                let ServerFrame::CommandResult {
+                    status: 200,
+                    body: Some(body),
+                    ..
+                } = frame
+                else {
+                    panic!("a 200 page");
+                };
+                std::future::ready(serde_json::from_value::<CollectionPage>(body).map_err(|_| ()))
+            }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(got) = walk.as_mut().poll(&mut cx) else {
+                panic!("ready fetches complete in one poll");
+            };
+            got
+        };
+        assert_eq!(got.unwrap(), keys);
+        assert!(pages > 1, "the walk paged");
+    }
+
+    /// A gateway with a SMALLER receive cap than the owner (owner on the
+    /// default RPC cap, gateway on the smallest): every page frame the owner
+    /// builds for the gateway's advertised limit fits the gateway's limit.
+    #[test]
+    fn pages_fit_a_gateway_with_a_smaller_cap_than_the_owner() {
+        let owner_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(None));
+        let gateway_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(Some(1)));
+        assert!(gateway_cap < owner_cap, "the fixture needs unequal caps");
+        let keys: Vec<u64> = (0..60_000u64)
+            .map(|i| 2_251_799_813_685_248 + i * 3)
+            .collect();
+        let mut pages = 0usize;
+        let got = {
+            let mut walk =
+                std::pin::pin!(collect_paged(gateway_cap, |req: CollectionPageRequest| {
+                    pages += 1;
+                    let frame = key_listing_reply_within(
+                        7,
+                        Some(req),
+                        Ok(keys.clone()),
+                        request_page_budget(owner_cap, &req),
+                    );
+                    let wire = serde_json::to_string(&frame).unwrap();
+                    assert!(
+                        wire.len() <= gateway_cap,
+                        "page frame {} > gateway limit {gateway_cap}",
+                        wire.len()
+                    );
+                    let ServerFrame::CommandResult {
+                        body: Some(body), ..
+                    } = frame
+                    else {
+                        panic!("a page");
+                    };
+                    std::future::ready(
+                        serde_json::from_value::<CollectionPage>(body).map_err(|_| ()),
+                    )
+                }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(got) = walk.as_mut().poll(&mut cx) else {
+                panic!("ready fetches complete in one poll");
+            };
+            got
+        };
+        assert_eq!(got.unwrap(), keys);
+        assert!(pages > 1);
+    }
+
+    /// Without a page request (an older gateway) the reply keeps the legacy
+    /// bare-array shape; a listing error answers its non-200 either way.
+    #[test]
+    fn legacy_and_error_replies_are_unchanged() {
+        let ServerFrame::CommandResult { body, .. } =
+            key_listing_reply_within(1, None, Ok(vec![3, 1]), 64)
+        else {
+            panic!("a command result");
+        };
+        assert_eq!(body, Some(serde_json::json!([3, 1])));
+        for page in [None, Some(CollectionPageRequest::default())] {
+            let ServerFrame::CommandResult { status, body, .. } =
+                key_listing_reply_within(1, page, Err((503, "lagging".into())), 64)
+            else {
+                panic!("a command result");
+            };
+            assert_eq!((status, body), (503, Some(serde_json::json!("lagging"))));
+        }
     }
 }

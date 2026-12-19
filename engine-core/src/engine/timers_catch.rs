@@ -614,6 +614,7 @@ impl Engine {
         for &entry in set.range((lower, Bound::Unbounded)) {
             #[cfg(test)]
             self.buffer_scan_count.set(self.buffer_scan_count.get() + 1);
+            self.count_entries_examined(1);
             if self.state.buffered_messages.get(&entry.1).is_some_and(|m| {
                 m.is_live_at(now)
                     && !m.correlated_instances.contains(&instance_key)

@@ -141,6 +141,10 @@ impl Engine {
             #[cfg(test)]
             resource_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
+            entries_examined: std::cell::Cell::new(0),
+            #[cfg(test)]
+            inject_backlog_scan: std::cell::Cell::new(false),
+            #[cfg(test)]
             cascade_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
@@ -177,6 +181,7 @@ impl Engine {
             fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
+            deployment_reused_definition: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,

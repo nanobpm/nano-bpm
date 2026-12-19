@@ -141,18 +141,16 @@ impl Engine {
         element_id: &str,
         event_type: crate::model::TaskListenerEventType,
     ) -> Vec<crate::model::TaskListener> {
-        let Some(element) = self
-            .process_of_instance(instance_key)
-            .and_then(|p| p.element(element_id))
+        // Global listeners fire on user tasks only (Zeebe parity), ad-hoc
+        // user-task tools included (#3383). The same lookup classifies a
+        // task's cancel slot (#3583).
+        let Some(model_listeners) = self
+            .state
+            .user_task_model_listeners(instance_key, element_id)
         else {
             return Vec::new();
         };
-        // Global listeners fire on user tasks only (Zeebe parity).
-        if !matches!(element.kind, crate::model::ElementKind::UserTask(_)) {
-            return Vec::new();
-        }
-        let model: Vec<&crate::model::TaskListener> = element
-            .task_listeners
+        let model: Vec<&crate::model::TaskListener> = model_listeners
             .iter()
             .filter(|l| l.event_type == event_type)
             .collect();

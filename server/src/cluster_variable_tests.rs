@@ -1881,6 +1881,7 @@ async fn engine_handle_for_reaches_a_promoted_partitions_replica_actor() {
         ],
         num_partitions: 2,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let server = build_server_in_memory(vec![owned], topology);
     // As raft_bootstrap would: host the follower replica engine for p1.

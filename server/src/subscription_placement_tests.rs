@@ -4,12 +4,13 @@ use super::*;
 /// is local and the host pump can route subscription open/correlate across
 /// them without a peer hop. This exercises the cross-partition placement
 /// machinery end-to-end inside one process.
-fn single_node_multi_partition() -> ServerImpl {
+pub(super) fn single_node_multi_partition() -> ServerImpl {
     let topology = cluster::Topology {
         node_id: 0,
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -1189,6 +1190,7 @@ async fn cross_shard_correlation_is_searchable_after_a_message_shard_reseed() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -1512,6 +1514,7 @@ async fn rest_create_stamps_operation_reference_on_every_record() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -1626,6 +1629,7 @@ async fn batch_operations_execute_and_stamp_operation_reference() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -2086,6 +2090,7 @@ async fn rest_instance_mutations_stamp_operation_reference_on_every_record() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -2407,6 +2412,7 @@ async fn cross_partition_publish_stamps_operation_reference_on_every_partition()
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
@@ -3272,6 +3278,7 @@ async fn multi_node_create_routes_before_answering() {
         peers: vec!["http://n0".into(), "http://n1".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let local = topology.local_partitions();
     assert!(
@@ -3794,6 +3801,7 @@ async fn in_flight_scan_exposes_nothing_before_its_journal_write_is_durable() {
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -4556,6 +4564,7 @@ async fn restart_after_create_before_subscription_open_recovers_and_gates_publis
         peers: vec!["http://n0".into()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
 
@@ -5876,6 +5885,7 @@ pub(super) async fn n_node_cluster(count: u32) -> Vec<ServerImpl> {
             peers: urls.clone(),
             num_partitions: 4,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -6049,6 +6059,7 @@ async fn delete_history_collection_fails_closed_on_an_unreachable_peer() {
         ],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()
@@ -7282,6 +7293,7 @@ async fn decision_requirements_history_collection_fails_closed() {
         ],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = topology
         .local_partitions()

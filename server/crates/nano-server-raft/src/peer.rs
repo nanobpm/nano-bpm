@@ -379,10 +379,23 @@ impl PeerLink {
         num_partitions: Option<u64>,
         required_features: &[&'static str],
     ) -> Result<Self, PeerError> {
+        Self::connect_member(base_url, num_partitions, None, required_features).await
+    }
+
+    /// [`connect_requiring`](Self::connect_requiring), additionally presenting
+    /// this node's canonical observer set (ADR 0072) so both sides refuse a
+    /// link whose `NANOBPMN_OBSERVERS` differs. `None` skips the check.
+    pub async fn connect_member(
+        base_url: &str,
+        num_partitions: Option<u64>,
+        observers: Option<&str>,
+        required_features: &[&'static str],
+    ) -> Result<Self, PeerError> {
         let transport = nano_server_net::cluster_tls::ClusterTls::effective();
         // The internal listener is TLS exactly when cluster TLS is enabled.
         let tls = transport.is_enabled();
-        let linked = Self::connect_over(base_url, tls, num_partitions, required_features).await;
+        let linked =
+            Self::connect_over(base_url, tls, num_partitions, observers, required_features).await;
         match linked {
             // Enabled but not enforced (#3045): TLS first, then plaintext for
             // a peer that has not enabled cluster TLS yet (rolling rollout).
@@ -391,7 +404,14 @@ impl PeerLink {
                     peer = %nano_server_runtime::secret_env::redact_value(base_url),
                     "cluster TLS not enforced: TLS link failed ({e}); falling back to a PLAINTEXT peer link"
                 );
-                Self::connect_over(base_url, false, num_partitions, required_features).await
+                Self::connect_over(
+                    base_url,
+                    false,
+                    num_partitions,
+                    observers,
+                    required_features,
+                )
+                .await
             }
             other => other,
         }
@@ -402,6 +422,7 @@ impl PeerLink {
         base_url: &str,
         tls: bool,
         num_partitions: Option<u64>,
+        observers: Option<&str>,
         required_features: &[&'static str],
     ) -> Result<Self, PeerError> {
         let app_connected = Arc::new(AtomicBool::new(true));
@@ -420,6 +441,7 @@ impl PeerLink {
             app_connected.clone(),
             secret.as_deref(),
             num_partitions,
+            observers,
             required_features,
         )
         .await?;
@@ -436,6 +458,7 @@ impl PeerLink {
             raft_connected.clone(),
             secret.as_deref(),
             num_partitions,
+            observers,
             required_features,
         )
         .await?;
@@ -470,6 +493,7 @@ impl PeerLink {
         connected: Arc<AtomicBool>,
         secret: Option<&str>,
         num_partitions: Option<u64>,
+        observers: Option<&str>,
         required_features: &[&'static str],
     ) -> Result<
         (
@@ -528,6 +552,14 @@ impl PeerLink {
                     HeaderValue::from(n),
                 );
             }
+            if let Some(o) = observers
+                && let Ok(value) = HeaderValue::from_str(o)
+            {
+                headers.insert(
+                    HeaderName::from_static(cluster_join::CLUSTER_OBSERVERS_HEADER),
+                    value,
+                );
+            }
         }
         let (ws, resp) = match tokio::time::timeout(
             connect_timeout(),
@@ -567,6 +599,17 @@ impl PeerLink {
             header(cluster_join::CLUSTER_VERSION_HEADER).as_deref(),
         )
         .map_err(|e| PeerError::Connect(e.to_string()))?;
+        // ADR 0072: refuse a peer whose observer set differs (only when it is
+        // topology-aware, i.e. answered with its partition count).
+        if let Some(local) = observers
+            && header(cluster_join::CLUSTER_PARTITIONS_HEADER).is_some()
+        {
+            cluster_join::check_observers(
+                local,
+                header(cluster_join::CLUSTER_OBSERVERS_HEADER).as_deref(),
+            )
+            .map_err(|e| PeerError::Connect(e.to_string()))?;
+        }
         // Disable Nagle on the peer socket: the Falcon protocol carries small,
         // latency-sensitive request/response frames (notably Raft AppendEntries),
         // and Nagle + delayed-ACK adds ~40ms per round-trip, collapsing Raft
@@ -1166,6 +1209,7 @@ impl PeerLink {
         suspended: bool,
         terminating: bool,
         ended: bool,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDefinitionInstances {
             corr,
@@ -1173,6 +1217,7 @@ impl PeerLink {
             suspended,
             terminating,
             ended,
+            page,
         })
         .await
     }
@@ -1184,10 +1229,12 @@ impl PeerLink {
     pub async fn list_decision_requirements_evaluations(
         &self,
         decision_requirements_key: u64,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
         self.request(|corr| ClientFrame::ListDecisionRequirementsEvaluations {
             corr,
             decision_requirements_key,
+            page,
         })
         .await
     }
@@ -1199,8 +1246,9 @@ impl PeerLink {
     pub async fn list_decision_evaluations(
         &self,
         filter: serde_json::Value,
+        page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     ) -> Result<PeerResult, PeerError> {
-        self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter })
+        self.request(|corr| ClientFrame::ListDecisionEvaluations { corr, filter, page })
             .await
     }
 
@@ -1519,6 +1567,23 @@ impl PeerLink {
         .await
     }
 
+    /// Forwards an instance-less create command (a decision evaluation or a
+    /// conditional start evaluation, #3680) to a partition leader; the reply
+    /// carries the journaled events. `deadline` bounds the whole exchange: the
+    /// caller derives it from the command (a conditional start also waits for
+    /// its subscription routing on the leader).
+    pub async fn forward_instance_less_create(
+        &self,
+        command: nanobpmn_engine_core::Command,
+        deadline: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(deadline, |corr| ClientFrame::ForwardInstanceLessCreate {
+            corr,
+            command,
+        })
+        .await
+    }
+
     /// Forwards a `resumeProcessInstance` to the peer that owns the instance.
     pub async fn resume_instance(
         &self,
@@ -1631,6 +1696,38 @@ impl PeerLink {
                 deadline_ms,
             }
         })
+        .await
+    }
+
+    /// Follower read index (#3529): asks this peer, the leader of Raft
+    /// `partition`, for a leader-confirmed read index within `deadline`. The
+    /// request is bounded by `deadline` plus the fast write-forward margin.
+    /// Answered 200 with `{"readIndex": n}`, or 503 when the peer does not
+    /// lead with a live majority.
+    ///
+    /// Sent on the dedicated RAFT lane, never the app lane: the probe is
+    /// issued while serving a forwarded request (a `deleteHistory` cleanup
+    /// enumerating history), and the leader may be the very node whose app
+    /// socket reader is awaiting that forwarded request inline. On the app
+    /// lane the probe would queue behind its own caller and time out; the
+    /// Raft lane's reader spawns every request, so it is always served.
+    pub async fn raft_read_index(
+        &self,
+        partition: u64,
+        deadline: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        let deadline_ms = u64::try_from(deadline.as_millis()).unwrap_or(u64::MAX);
+        self.request_on(
+            &self.out_raft,
+            &self.pending_raft,
+            &self.raft_connected,
+            await_pending_opens_budget(deadline),
+            |corr| ClientFrame::RaftReadIndex {
+                corr,
+                partition,
+                deadline_ms,
+            },
+        )
         .await
     }
 
@@ -2268,8 +2365,13 @@ impl PeerSet {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .clone();
-        let dial =
-            PeerLink::connect_requiring(addr, Some(self.topology.num_partitions), &required).await;
+        let dial = PeerLink::connect_member(
+            addr,
+            Some(self.topology.num_partitions),
+            Some(&crate::cluster::observers_header(&self.topology.observers)),
+            &required,
+        )
+        .await;
         crate::metrics::record_peer_connect_attempt(node_id, dial.is_ok());
         match dial {
             Ok(link) => {
@@ -3039,6 +3141,36 @@ mod tests {
         assert!(matches!(err, Err(PeerError::Connect(_))));
     }
 
+    /// #3529 review: the follower read-index probe rides the RAFT lane, so
+    /// it is served even while the leader's app socket reader is awaiting
+    /// the forwarded `deleteHistory` that issued it (a self-deadlock on the
+    /// app lane). It must work with the app lane down and never touch it.
+    #[tokio::test]
+    async fn raft_read_index_rides_the_raft_lane() {
+        let (out_app, mut rx_app) = mpsc::channel::<Message>(4);
+        let (out_raft, mut rx_raft) = mpsc::channel::<Message>(4);
+        let mut link = stalled_link();
+        link.out_app = out_app;
+        link.out_raft = out_raft;
+        link.app_connected.store(false, Ordering::Relaxed);
+
+        let probe =
+            tokio::spawn(async move { link.raft_read_index(3, Duration::from_millis(20)).await });
+        let queued = tokio::time::timeout(Duration::from_secs(5), rx_raft.recv())
+            .await
+            .expect("the probe must be queued on the raft lane promptly");
+        probe.abort();
+        let Some(Message::Text(txt)) = queued else {
+            panic!("the probe must be a text frame on the raft lane");
+        };
+        let frame: ClientFrame = serde_json::from_str(&txt).expect("decodes");
+        assert!(matches!(
+            frame,
+            ClientFrame::RaftReadIndex { partition: 3, .. }
+        ));
+        assert!(rx_app.try_recv().is_err(), "the app lane is never used");
+    }
+
     fn stalled_link() -> PeerLink {
         let (out_app, _rx) = mpsc::channel::<Message>(1);
         let (out_raft, _rx2) = mpsc::channel::<Message>(1);
@@ -3316,6 +3448,7 @@ mod tests {
             ],
             num_partitions: 4,
             replication_factor: 1,
+            observers: Vec::new(),
         })
     }
 
