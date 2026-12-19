@@ -207,6 +207,11 @@ pub struct ReadModel {
     /// `remote` exporter mode (#2634), shipped through the configured
     /// projection sink before its exporter thread starts.
     boot_redelivery: std::sync::Mutex<BTreeMap<u64, Vec<Event>>>,
+    /// ADR 0072 (#3620): the definition projection of a shard-less OBSERVER,
+    /// rebuilt from its replica engines' deployments
+    /// ([`Self::replace_definition_mirror`]). Definition reads fall back to it
+    /// when this model owns no shard; `None` on every owning node.
+    definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
 }
 
 impl ReadModel {
@@ -229,6 +234,7 @@ impl ReadModel {
             shards: list,
             slot_by_partition,
             boot_redelivery: std::sync::Mutex::new(BTreeMap::new()),
+            definition_mirror: std::sync::RwLock::new(None),
         }
     }
 
@@ -572,8 +578,44 @@ impl ReadModel {
     // first non-empty shard misses a definition a lagging shard has not
     // applied yet.
 
+    /// Replaces the observer definition mirror (ADR 0072, #3620) with a
+    /// store holding exactly `events` (deployment events). Rebuilt whole, so a
+    /// deleted definition disappears with the next rebuild. A no-op on a node
+    /// that owns shards: its shards already project every definition.
+    pub fn replace_definition_mirror(&self, events: &[Event]) -> rusqlite::Result<()> {
+        if !self.shards.is_empty() {
+            return Ok(());
+        }
+        let store = ReadStore::open(None)?;
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs)?;
+        *self
+            .definition_mirror
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(store));
+        Ok(())
+    }
+
+    /// The stores definition reads consult: every owned shard, or — on a
+    /// shard-less observer — its definition mirror.
+    fn definition_shards(&self) -> Vec<Arc<ReadStore>> {
+        if !self.shards.is_empty() {
+            return self.shards.clone();
+        }
+        self.definition_mirror
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     pub fn process_definitions(&self) -> Vec<ProcessDefinitionRow> {
-        let mut rows = union_by_key(&self.shards, |s| s.process_definitions(), |r| r.key);
+        let mut rows = union_by_key(
+            &self.definition_shards(),
+            |s| s.process_definitions(),
+            |r| r.key,
+        );
         recompute_process_latest(&mut rows);
         rows
     }
@@ -581,7 +623,7 @@ impl ReadModel {
     /// Fetches a single process definition by key across shards (every shard
     /// holds every definition, so the first shard that knows the key answers).
     pub fn process_definition_by_key(&self, key: Key) -> Option<ProcessDefinitionRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.process_definition_by_key(key) {
                 return Some(row);
             }
@@ -590,7 +632,7 @@ impl ReadModel {
     }
 
     pub fn process_definition_xml(&self, key: Key) -> Option<String> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(xml) = s.process_definition_xml(key) {
                 return Some(xml);
             }
@@ -602,13 +644,13 @@ impl ReadModel {
     /// live, else retained at its deletion (#3206 review). Fans out like
     /// [`Self::process_definition_xml`].
     pub fn history_definition_xml(&self, key: Key) -> Option<String> {
-        self.shards
+        self.definition_shards()
             .iter()
             .find_map(|s| s.history_definition_xml(key))
     }
 
     pub fn process_definition_start_form_id(&self, key: Key) -> Option<Option<String>> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.process_definition_start_form_id(key) {
                 return Some(row);
             }
@@ -618,7 +660,7 @@ impl ReadModel {
 
     pub fn decision_requirements(&self) -> Vec<DecisionRequirementsRow> {
         latest_per_id(
-            &self.shards,
+            &self.definition_shards(),
             |s| s.decision_requirements(),
             |r| r.drg_id.clone(),
             |r| r.version,
@@ -626,7 +668,7 @@ impl ReadModel {
     }
 
     pub fn decision_requirements_by_key(&self, key: Key) -> Option<DecisionRequirementsRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.decision_requirements_by_key(key) {
                 return Some(row);
             }
@@ -635,7 +677,7 @@ impl ReadModel {
     }
 
     pub fn decision_requirements_xml(&self, key: Key) -> Option<String> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(xml) = s.decision_requirements_xml(key) {
                 return Some(xml);
             }
@@ -645,7 +687,7 @@ impl ReadModel {
 
     pub fn decision_definitions(&self) -> Vec<DecisionDefinitionRow> {
         latest_per_id(
-            &self.shards,
+            &self.definition_shards(),
             |s| s.decision_definitions(),
             |r| r.decision_id.clone(),
             |r| r.version,
@@ -653,7 +695,7 @@ impl ReadModel {
     }
 
     pub fn decision_definition_by_key(&self, key: Key) -> Option<DecisionDefinitionRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.decision_definition_by_key(key) {
                 return Some(row);
             }
@@ -662,7 +704,7 @@ impl ReadModel {
     }
 
     pub fn decision_definition_xml(&self, key: Key) -> Option<String> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(xml) = s.decision_definition_xml(key) {
                 return Some(xml);
             }
@@ -671,7 +713,7 @@ impl ReadModel {
     }
 
     pub fn form_by_key(&self, key: Key) -> Option<FormRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.form_by_key(key) {
                 return Some(row);
             }
@@ -680,7 +722,7 @@ impl ReadModel {
     }
 
     pub fn form_by_id(&self, form_id: &str) -> Option<FormRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.form_by_id(form_id) {
                 return Some(row);
             }
@@ -689,7 +731,7 @@ impl ReadModel {
     }
 
     pub fn resource_by_key(&self, key: Key) -> Option<ResourceRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.resource_by_key(key) {
                 return Some(row);
             }
@@ -698,7 +740,7 @@ impl ReadModel {
     }
 
     pub fn resource_by_key_meta(&self, key: Key) -> Option<ResourceMetaRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.resource_by_key_meta(key) {
                 return Some(row);
             }
@@ -707,7 +749,11 @@ impl ReadModel {
     }
 
     pub fn resources_meta(&self) -> Vec<ResourceMetaRow> {
-        union_by_key(&self.shards, |s| s.resources_meta(), |r| r.resource_key)
+        union_by_key(
+            &self.definition_shards(),
+            |s| s.resources_meta(),
+            |r| r.resource_key,
+        )
     }
 
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
