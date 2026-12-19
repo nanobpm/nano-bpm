@@ -4578,18 +4578,33 @@ fn decode_archive_record_v1(
         .get("instanceKey")
         .and_then(serde_json::Value::as_u64)
         .ok_or(ArchiveDecodeError::Invalid("instanceKey"))?;
-    let tables = match obj.remove("tables") {
+    let mut tables = match obj.remove("tables") {
         Some(serde_json::Value::Object(t)) => t,
         _ => return Err(ArchiveDecodeError::Invalid("tables")),
     };
     if !tables.values().all(serde_json::Value::is_array) {
         return Err(ArchiveDecodeError::Invalid("tables"));
     }
+    normalize_pre_v43_instance_rows(&mut tables);
     Ok(ArchivedInstance {
         format: 1,
         instance_key,
         tables,
     })
+}
+
+/// Records archived before v43 (#3708) have `process_instances` rows without
+/// `end_date_ms`. That column alone is backfilled as `null`; every other
+/// required column stays strictly validated by `decode_rows`.
+fn normalize_pre_v43_instance_rows(tables: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(serde_json::Value::Array(rows)) = tables.get_mut("process_instances") else {
+        return;
+    };
+    for row in rows {
+        if let serde_json::Value::Object(obj) = row {
+            obj.entry("end_date_ms").or_insert(serde_json::Value::Null);
+        }
+    }
 }
 
 /// Column list for `variables` selects, in the order `map_variable` reads.
@@ -5985,15 +6000,16 @@ impl ReadStore {
                 let pairs: Vec<(Key, Key)> = keys.into_iter().map(|k| (*instance_key, k)).collect();
                 enqueue_archive_decision_retractions(&tx, &pairs)?;
             }
+            // Collect only GENUINE terminal transitions for archive capture and
+            // hot-state eviction; a re-delivered terminal (row already terminal)
+            // was already evicted. Probed from the row state, not the gauge
+            // delta: a snapshot-seeded `Terminating` row ends without moving the
+            // gauge (#3708).
+            let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
             inflight_delta += d;
-            // Collect only GENUINE terminal transitions (d < 0) for hot-state
-            // eviction; a re-delivered terminal (d == 0) was already evicted.
-            if d < 0
-                && let Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } = event
-            {
-                terminal_keys.push(*instance_key);
+            if let Some(k) = terminal {
+                terminal_keys.push(k);
             }
         }
         tx.cexecute(
@@ -12525,6 +12541,38 @@ fn set_user_task_terminal(
         ],
     )?;
     Ok(())
+}
+
+/// The instance key when `event` is a terminal event whose row is still in a
+/// state `project_event` finishes: Active for a completion, Active or
+/// Terminating for a termination (#3708). `None` for a re-delivered terminal.
+fn terminal_transition_key(
+    tx: &rusqlite::Transaction,
+    event: &Event,
+) -> rusqlite::Result<Option<Key>> {
+    let (instance_key, states): (Key, &[ProcessInstanceState]) = match event {
+        Event::ProcessInstanceCompleted { instance_key } => {
+            (*instance_key, &[ProcessInstanceState::Active])
+        }
+        Event::ProcessInstanceTerminated { instance_key } => (
+            *instance_key,
+            &[
+                ProcessInstanceState::Active,
+                ProcessInstanceState::Terminating,
+            ],
+        ),
+        _ => return Ok(None),
+    };
+    let state: Option<i64> = tx
+        .query_row(
+            "SELECT state FROM process_instances WHERE key = ?1",
+            params![instance_key as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(state
+        .filter(|s| states.iter().any(|t| instance_state_code(*t) == *s))
+        .map(|_| instance_key))
 }
 
 fn project_event(
@@ -20529,9 +20577,15 @@ mod definition_xml_tests {
             )
             .unwrap();
         let gauge = store.active_instance_count();
-        store
+        let out = store
             .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
             .unwrap();
+        assert_eq!(out.terminal_keys, vec![5], "reported as terminal");
+        assert_eq!(out.inflight_delta, 0);
+        let again = store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .unwrap();
+        assert!(again.terminal_keys.is_empty(), "re-delivery not terminal");
         let row = store.process_instance(5).unwrap();
         assert_eq!(
             row.state,
@@ -22087,6 +22141,42 @@ mod definition_xml_tests {
             assert_eq!((c.key, &c.name, &c.value), (l.key, &l.name, &l.value));
         }
         assert!(rec.incident_rows().unwrap().is_empty());
+    }
+
+    /// #3708 (review): a complete record archived before v43 has no
+    /// `end_date_ms`; it still decodes (end date `None`), while a record
+    /// missing any other required column still does not.
+    #[test]
+    fn a_pre_v43_archived_instance_row_without_end_date_decodes() {
+        let store = ReadStore::open(None).unwrap();
+        let key = (1u64 << 63) | 9;
+        seed_terminal_with_children(&store, key);
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        let mut v: serde_json::Value = serde_json::from_str(&archived[0]).unwrap();
+        let row = v["tables"]["process_instances"][0].as_object_mut().unwrap();
+        assert!(row.remove("end_date_ms").is_some());
+        let rec = super::decode_archive_record(&v.to_string()).unwrap();
+        let cold = rec.process_instance_row().expect("pre-v43 row decodes");
+        assert_eq!(cold.end_date_ms, None);
+        let row = v["tables"]["process_instances"][0].as_object_mut().unwrap();
+        assert!(row.remove("start_date_ms").is_some());
+        let rec = super::decode_archive_record(&v.to_string()).unwrap();
+        assert!(rec.process_instance_row().is_none(), "strict otherwise");
     }
 
     #[test]
