@@ -946,6 +946,11 @@ function lexShell(text, start = 0, inSubst = false) {
   // so `foo\<newline>#bar` is one word; an escaped blank is not a break.
   let escapedAt = -1;
   const atWordStart = () => out.length === 0 || (out.length !== escapedAt && /[\s;|&()]/.test(out[out.length - 1]));
+  // Command position: only there is `case`/`esac` a reserved word, not an argument.
+  const atCommandStart = () => {
+    const m = /(?:^|[\n;|&()])[ \t]*((?:[a-z]+|[{!])[ \t]+)?$/.exec(out);
+    return !!m && (!m[1] || /^(then|do|else|elif|if|while|until|[{!])[ \t]/.test(m[1]));
+  };
   const blank = (s) => s.replace(/[\s\S]/g, '_');
   // The option prefix a quoted word contributes, given the (already emitted)
   // unquoted start of its word: `-` + word chars (+ `=`), the rest masked.
@@ -976,6 +981,7 @@ function lexShell(text, start = 0, inSubst = false) {
       if (close < 0) { out += text.slice(i); i = n; break; }
       out += quoted(text.slice(i + 1, close));
       i = close + 1;
+      escapedAt = out.length; // even an empty quote starts a word
     } else if (c === '"') {
       // `\0` stands for an expansion: not a word character, so it ends an option prefix.
       let content = '';
@@ -991,6 +997,7 @@ function lexShell(text, start = 0, inSubst = false) {
       }
       if (i < n) i++;
       out += quoted(content);
+      escapedAt = out.length;
     } else if (c === '$' && text[i + 1] === '(') { substitution(); out += EXPANSION; }
     else if (c === '`') { backtick(); out += EXPANSION; }
     else if (c === '#' && atWordStart()) {
@@ -1022,9 +1029,9 @@ function lexShell(text, start = 0, inSubst = false) {
     } else if (/[a-z]/.test(c) && atWordStart() && CASE_WORD.test(text.slice(i, i + 5))) {
       const w = CASE_WORD.exec(text.slice(i, i + 5))[1];
       const top = cases.length - 1;
-      if (w === 'case') cases.push('word');
+      if (w === 'case' && cases[top] !== 'pattern' && cases[top] !== 'word' && atCommandStart()) cases.push('word');
       else if (w === 'in' && cases[top] === 'word') cases[top] = 'pattern';
-      else if (w === 'esac' && cases[top] !== 'word') cases.pop();
+      else if (w === 'esac' && (cases[top] === 'pattern' || (cases[top] === 'body' && atCommandStart()))) cases.pop();
       out += w; i += w.length;
     } else if (cases.at(-1) === 'pattern' && (c === ')' || c === '(')) {
       if (c === ')') cases[cases.length - 1] = 'body';
@@ -1113,7 +1120,12 @@ test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', 
     // backslash-newline inside an option word, unquoted and double-quoted
     'grep "-\\\nP" x f', "grep -\\\n'P' x f",
     // a multiline substitution is one word of its enclosing command
-    'grep "$(\n printf foo\n)" -P file']) {
+    'grep "$(\n printf foo\n)" -P file',
+    // empty quotes start a word, so a following `#` is not a comment
+    "printf '%s\\n' ''#marker; sed -i s/a/b/ f", "printf '%s\\n' \"\"#marker; sed -i s/a/b/ f",
+    // reserved words as arguments or patterns do not open or close a case
+    'x="$(echo case in)"\nsed -i s/a/b/ f', "x=\"$(echo esac)\"\nsed -i s/a/b/ f",
+    "x=\"$(case foo in\n case) echo;;\n bar) sed -i s/a/b/ f;;\nesac)\""]) {
     assert.equal(gnuOnlyViolations(l).length, 1, l);
   }
   for (const l of [
