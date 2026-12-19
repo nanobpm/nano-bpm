@@ -3692,8 +3692,8 @@ fn pending_subscription_opens_from_journals(
 /// definitions through the index fallback, so the seed must include them too
 /// (otherwise a freshly-seeded peer cannot resolve what the owner can).
 fn seed_versions<'a, T>(
-    versions: &'a std::collections::BTreeMap<Key, T>,
-    latest: &'a std::collections::BTreeMap<String, T>,
+    versions: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
+    latest: &'a nanobpmn_engine_core::shared_map::SharedMap<String, T>,
     key: impl Fn(&T) -> Key,
 ) -> std::collections::BTreeMap<Key, &'a T> {
     let mut all: std::collections::BTreeMap<Key, &'a T> =
@@ -3714,9 +3714,9 @@ fn seed_versions<'a, T>(
 /// deletion copy removes it afterwards, and a replica already holding the
 /// tombstone ignores it. Seed-only: live resolution never sees the archive.
 fn seed_versions_with_archived<'a, T>(
-    versions: &'a std::collections::BTreeMap<Key, T>,
-    latest: &'a std::collections::BTreeMap<String, T>,
-    archived: &'a std::collections::BTreeMap<Key, T>,
+    versions: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
+    latest: &'a nanobpmn_engine_core::shared_map::SharedMap<String, T>,
+    archived: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
     key: impl Fn(&T) -> Key,
 ) -> std::collections::BTreeMap<Key, &'a T> {
     let mut all = seed_versions(versions, latest, key);
