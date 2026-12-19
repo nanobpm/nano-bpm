@@ -141,26 +141,19 @@ impl Engine {
         element_id: &str,
         event_type: crate::model::TaskListenerEventType,
     ) -> Vec<crate::model::TaskListener> {
-        let Some(process) = self.process_of_instance(instance_key) else {
+        // Global listeners fire on user tasks only (Zeebe parity), ad-hoc
+        // user-task tools included (#3383). The same lookup classifies a
+        // task's cancel slot (#3583).
+        let Some(model_listeners) = self
+            .state
+            .user_task_model_listeners(instance_key, element_id)
+        else {
             return Vec::new();
         };
-        let model: Vec<&crate::model::TaskListener> = match process.element(element_id) {
-            // Global listeners fire on user tasks only (Zeebe parity).
-            Some(element) if matches!(element.kind, crate::model::ElementKind::UserTask(_)) => {
-                element
-                    .task_listeners
-                    .iter()
-                    .filter(|l| l.event_type == event_type)
-                    .collect()
-            }
-            Some(_) => return Vec::new(),
-            // A user-task ad-hoc TOOL is pruned from the executable graph and
-            // lives only in its container's catalog (#3383): it is still a
-            // user task, so global listeners fire on it. Its own declared
-            // listeners are pruned with it, so its model chain is empty.
-            None if Self::is_adhoc_user_task_tool(process, element_id) => Vec::new(),
-            None => return Vec::new(),
-        };
+        let model: Vec<&crate::model::TaskListener> = model_listeners
+            .iter()
+            .filter(|l| l.event_type == event_type)
+            .collect();
         let globals: Vec<&crate::global_listeners::GlobalTaskListener> = self
             .state
             .global_task_listeners
@@ -181,23 +174,6 @@ impl Engine {
                 super::listener_order::Slot::Model(i) => model.get(i).map(|l| (*l).clone()),
             })
             .collect()
-    }
-
-    /// Whether `element_id` is a user-task tool in one of `process`'s ad-hoc
-    /// catalogs (and not itself a nested ad-hoc container).
-    fn is_adhoc_user_task_tool(
-        process: &crate::model::ProcessDefinition,
-        element_id: &str,
-    ) -> bool {
-        if process.adhoc.iter().any(|d| d.container_id == element_id) {
-            return false;
-        }
-        process.adhoc.iter().any(|d| {
-            d.tools.iter().any(|t| {
-                t.element_id == element_id
-                    && matches!(t.kind, crate::model::AdHocToolKind::UserTask(_))
-            })
-        })
     }
 
     /// Whether any global task listener fires on `event_type` (#3277): the
