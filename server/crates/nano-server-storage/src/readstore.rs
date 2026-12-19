@@ -207,6 +207,11 @@ pub struct ReadModel {
     /// `remote` exporter mode (#2634), shipped through the configured
     /// projection sink before its exporter thread starts.
     boot_redelivery: std::sync::Mutex<BTreeMap<u64, Vec<Event>>>,
+    /// ADR 0072 (#3620): the definition projection of a shard-less OBSERVER,
+    /// rebuilt from its replica engines' deployments
+    /// ([`Self::replace_definition_mirror`]). Definition reads fall back to it
+    /// when this model owns no shard; `None` on every owning node.
+    definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
 }
 
 impl ReadModel {
@@ -229,6 +234,7 @@ impl ReadModel {
             shards: list,
             slot_by_partition,
             boot_redelivery: std::sync::Mutex::new(BTreeMap::new()),
+            definition_mirror: std::sync::RwLock::new(None),
         }
     }
 
@@ -572,8 +578,44 @@ impl ReadModel {
     // first non-empty shard misses a definition a lagging shard has not
     // applied yet.
 
+    /// Replaces the observer definition mirror (ADR 0072, #3620) with a
+    /// store holding exactly `events` (deployment events). Rebuilt whole, so a
+    /// deleted definition disappears with the next rebuild. A no-op on a node
+    /// that owns shards: its shards already project every definition.
+    pub fn replace_definition_mirror(&self, events: &[Event]) -> rusqlite::Result<()> {
+        if !self.shards.is_empty() {
+            return Ok(());
+        }
+        let store = ReadStore::open(None)?;
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs)?;
+        *self
+            .definition_mirror
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(Arc::new(store));
+        Ok(())
+    }
+
+    /// The stores definition reads consult: every owned shard, or — on a
+    /// shard-less observer — its definition mirror.
+    fn definition_shards(&self) -> Vec<Arc<ReadStore>> {
+        if !self.shards.is_empty() {
+            return self.shards.clone();
+        }
+        self.definition_mirror
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .cloned()
+            .collect()
+    }
+
     pub fn process_definitions(&self) -> Vec<ProcessDefinitionRow> {
-        let mut rows = union_by_key(&self.shards, |s| s.process_definitions(), |r| r.key);
+        let mut rows = union_by_key(
+            &self.definition_shards(),
+            |s| s.process_definitions(),
+            |r| r.key,
+        );
         recompute_process_latest(&mut rows);
         rows
     }
@@ -581,7 +623,7 @@ impl ReadModel {
     /// Fetches a single process definition by key across shards (every shard
     /// holds every definition, so the first shard that knows the key answers).
     pub fn process_definition_by_key(&self, key: Key) -> Option<ProcessDefinitionRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.process_definition_by_key(key) {
                 return Some(row);
             }
@@ -590,7 +632,7 @@ impl ReadModel {
     }
 
     pub fn process_definition_xml(&self, key: Key) -> Option<String> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(xml) = s.process_definition_xml(key) {
                 return Some(xml);
             }
@@ -602,13 +644,13 @@ impl ReadModel {
     /// live, else retained at its deletion (#3206 review). Fans out like
     /// [`Self::process_definition_xml`].
     pub fn history_definition_xml(&self, key: Key) -> Option<String> {
-        self.shards
+        self.definition_shards()
             .iter()
             .find_map(|s| s.history_definition_xml(key))
     }
 
     pub fn process_definition_start_form_id(&self, key: Key) -> Option<Option<String>> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.process_definition_start_form_id(key) {
                 return Some(row);
             }
@@ -618,7 +660,7 @@ impl ReadModel {
 
     pub fn decision_requirements(&self) -> Vec<DecisionRequirementsRow> {
         latest_per_id(
-            &self.shards,
+            &self.definition_shards(),
             |s| s.decision_requirements(),
             |r| r.drg_id.clone(),
             |r| r.version,
@@ -626,7 +668,7 @@ impl ReadModel {
     }
 
     pub fn decision_requirements_by_key(&self, key: Key) -> Option<DecisionRequirementsRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.decision_requirements_by_key(key) {
                 return Some(row);
             }
@@ -635,7 +677,7 @@ impl ReadModel {
     }
 
     pub fn decision_requirements_xml(&self, key: Key) -> Option<String> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(xml) = s.decision_requirements_xml(key) {
                 return Some(xml);
             }
@@ -645,7 +687,7 @@ impl ReadModel {
 
     pub fn decision_definitions(&self) -> Vec<DecisionDefinitionRow> {
         latest_per_id(
-            &self.shards,
+            &self.definition_shards(),
             |s| s.decision_definitions(),
             |r| r.decision_id.clone(),
             |r| r.version,
@@ -653,7 +695,7 @@ impl ReadModel {
     }
 
     pub fn decision_definition_by_key(&self, key: Key) -> Option<DecisionDefinitionRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.decision_definition_by_key(key) {
                 return Some(row);
             }
@@ -662,7 +704,7 @@ impl ReadModel {
     }
 
     pub fn decision_definition_xml(&self, key: Key) -> Option<String> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(xml) = s.decision_definition_xml(key) {
                 return Some(xml);
             }
@@ -671,7 +713,7 @@ impl ReadModel {
     }
 
     pub fn form_by_key(&self, key: Key) -> Option<FormRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.form_by_key(key) {
                 return Some(row);
             }
@@ -680,7 +722,7 @@ impl ReadModel {
     }
 
     pub fn form_by_id(&self, form_id: &str) -> Option<FormRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.form_by_id(form_id) {
                 return Some(row);
             }
@@ -689,7 +731,7 @@ impl ReadModel {
     }
 
     pub fn resource_by_key(&self, key: Key) -> Option<ResourceRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.resource_by_key(key) {
                 return Some(row);
             }
@@ -698,7 +740,7 @@ impl ReadModel {
     }
 
     pub fn resource_by_key_meta(&self, key: Key) -> Option<ResourceMetaRow> {
-        for s in &self.shards {
+        for s in &self.definition_shards() {
             if let Some(row) = s.resource_by_key_meta(key) {
                 return Some(row);
             }
@@ -707,7 +749,11 @@ impl ReadModel {
     }
 
     pub fn resources_meta(&self) -> Vec<ResourceMetaRow> {
-        union_by_key(&self.shards, |s| s.resources_meta(), |r| r.resource_key)
+        union_by_key(
+            &self.definition_shards(),
+            |s| s.resources_meta(),
+            |r| r.resource_key,
+        )
     }
 
     pub fn process_instances(&self) -> Vec<ProcessInstanceRow> {
@@ -804,14 +850,22 @@ impl ReadModel {
     /// a shard's search connection never runs `read`. A search whose `read`
     /// already started runs to completion. `Ok(None)` means the search was
     /// cancelled; `Err` carries a read failure or a failed blocking task.
-    pub async fn agent_search_cancellable<T, F>(
+    ///
+    /// `finish` runs on the same blocking worker AFTER every shard's read
+    /// snapshot is released, so CPU-only work on the owned rows `read`
+    /// returned (decoding, building the REST result) never keeps a shard's
+    /// WAL snapshot pinned (#3657).
+    pub async fn agent_search_cancellable<T, U, F, G>(
         self: Arc<Self>,
         permits: &'static tokio::sync::Semaphore,
         read: F,
-    ) -> Result<Option<T>, AgentSearchFailure>
+        finish: G,
+    ) -> Result<Option<U>, AgentSearchFailure>
     where
         T: Send + 'static,
+        U: Send + 'static,
         F: FnOnce(&AgentSearchSnapshot<'_, '_>) -> rusqlite::Result<T> + Send + 'static,
+        G: FnOnce(T) -> U + Send + 'static,
     {
         use std::sync::atomic::{AtomicBool, Ordering};
         struct CancelOnDrop(Arc<AtomicBool>);
@@ -834,7 +888,7 @@ impl ReadModel {
                 return Ok(None);
             }
             #[cfg(test)]
-            tests::signal_past_first_cancel_check();
+            tests::signal_past_first_cancel_check(&self);
             self.with_agent_search_snapshot(|snapshot| {
                 // Re-checked once every shard's search connection is held:
                 // the wait for them is where a queued search spends its time.
@@ -843,6 +897,7 @@ impl ReadModel {
                 }
                 read(snapshot).map(Some)
             })
+            .map(|read| read.map(finish))
             .map_err(AgentSearchFailure::Read)
         })
         .await
@@ -935,6 +990,16 @@ impl ReadModel {
         self.shards
             .iter()
             .flat_map(|s| s.jobs_of_instance(key))
+            .collect()
+    }
+
+    /// The call-activity children of `parent` on every shard (#3643): a
+    /// child can be projected on a different shard than its parent, so the
+    /// one-step walk fans out like the other instance-scoped readers.
+    pub fn child_process_instance_keys(&self, parent: Key) -> Vec<Key> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.child_process_instance_keys(parent))
             .collect()
     }
 
@@ -1444,20 +1509,66 @@ fn globalise(
 mod tests {
     use super::*;
 
-    /// Test-only readiness hook (#3398): the next blocking search worker to
-    /// pass its first cancellation check signals here, so a test can cancel
-    /// it at the post-lock check deterministically.
-    static PAST_FIRST_CHECK: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
-        std::sync::Mutex::new(None);
+    /// Readiness hooks armed per model: each target's address and the
+    /// sender to signal. One entry per model (#3760 review) so concurrently
+    /// running tests never overwrite each other's hook.
+    type ReadinessHooks = Vec<(usize, std::sync::mpsc::Sender<()>)>;
 
-    pub(super) fn signal_past_first_cancel_check() {
-        let tx = PAST_FIRST_CHECK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(tx) = tx {
+    /// Test-only readiness hook (#3398): the next blocking search worker *on
+    /// the armed model* to pass its first cancellation check signals here, so
+    /// a test can cancel it at the post-lock check deterministically. Keyed
+    /// by model (#3760 review) so a concurrently running test's search on
+    /// another model can never consume the signal.
+    static PAST_FIRST_CHECK: std::sync::Mutex<ReadinessHooks> = std::sync::Mutex::new(Vec::new());
+
+    fn model_id(model: &ReadModel) -> usize {
+        std::ptr::from_ref(model) as usize
+    }
+
+    fn arm_past_first_cancel_check(model: &ReadModel, tx: std::sync::mpsc::Sender<()>) {
+        let id = model_id(model);
+        let mut hooks = PAST_FIRST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        hooks.retain(|(armed, _)| *armed != id);
+        hooks.push((id, tx));
+    }
+
+    pub(super) fn signal_past_first_cancel_check(model: &ReadModel) {
+        let id = model_id(model);
+        let mut hooks = PAST_FIRST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(pos) = hooks.iter().position(|(armed, _)| *armed == id) {
+            let (_, tx) = hooks.swap_remove(pos);
             let _ = tx.send(());
         }
+    }
+
+    /// #3760 review: a search on a model the hook was not armed for leaves
+    /// the hook in place, so only the intended search can satisfy it.
+    #[test]
+    fn readiness_hook_fires_only_for_its_armed_model() {
+        let armed = ReadModel::single_in_memory();
+        let other = ReadModel::single_in_memory();
+        let (tx, rx) = std::sync::mpsc::channel();
+        arm_past_first_cancel_check(&armed, tx);
+        signal_past_first_cancel_check(&other);
+        assert!(rx.try_recv().is_err(), "another model consumed the hook");
+        signal_past_first_cancel_check(&armed);
+        assert!(rx.try_recv().is_ok(), "the armed model did not signal");
+    }
+
+    /// #3760 review: arming a hook for one model never drops another
+    /// model's armed hook (concurrent tests each keep their own).
+    #[test]
+    fn readiness_hooks_for_distinct_models_coexist() {
+        let a = ReadModel::single_in_memory();
+        let b = ReadModel::single_in_memory();
+        let (tx_a, rx_a) = std::sync::mpsc::channel();
+        let (tx_b, rx_b) = std::sync::mpsc::channel();
+        arm_past_first_cancel_check(&a, tx_a);
+        arm_past_first_cancel_check(&b, tx_b);
+        signal_past_first_cancel_check(&a);
+        signal_past_first_cancel_check(&b);
+        assert!(rx_a.try_recv().is_ok(), "model a's hook was overwritten");
+        assert!(rx_b.try_recv().is_ok(), "model b's hook was overwritten");
     }
 
     fn shard() -> Arc<ReadStore> {
@@ -1476,14 +1587,18 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let busy = model.shards[0].agent_search_guard().unwrap();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        *PAST_FIRST_CHECK.lock().unwrap() = Some(ready_tx);
-        let search = tokio::spawn(Arc::clone(&model).agent_search_cancellable(permits, {
-            let ran = Arc::clone(&ran);
-            move |_| {
-                ran.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-        }));
+        arm_past_first_cancel_check(&model, ready_tx);
+        let search = tokio::spawn(Arc::clone(&model).agent_search_cancellable(
+            permits,
+            {
+                let ran = Arc::clone(&ran);
+                move |_| {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            |()| (),
+        ));
         // Wait until the blocking worker has passed its first cancellation
         // check (it is now queued on the shard's search connection), so the
         // abort below can only be observed by the post-lock check.
@@ -1504,10 +1619,43 @@ mod tests {
         );
         drop(permit);
         let out = Arc::clone(&model)
-            .agent_search_cancellable(permits, |_| Ok(7))
+            .agent_search_cancellable(permits, |_| Ok(7), |n| n)
             .await
             .unwrap();
         assert_eq!(out, Some(7));
+    }
+
+    /// #3657: `finish` runs only after every shard's search snapshot is
+    /// released, so the REST projection never pins a WAL snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_search_finish_runs_after_the_snapshot_is_released() {
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let model = Arc::new(ReadModel::single_in_memory());
+        let probe = Arc::clone(&model);
+        let out = Arc::clone(&model)
+            .agent_search_cancellable(
+                permits,
+                |_| Ok(5),
+                move |n: i32| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let free = probe.shards[0].agent_search_guard().is_ok();
+                        let _ = tx.send(free);
+                    });
+                    let free = rx
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap_or(false);
+                    (n, free)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            Some((5, true)),
+            "finish ran while the snapshot was held"
+        );
     }
 
     /// #2634: boot-staged redelivery tails are per partition, accumulate in
@@ -1957,6 +2105,13 @@ mod tests {
         assert_eq!(model.root_process_instance_key(root), root);
         assert_eq!(model.root_process_instance_key(child), root);
         assert_eq!(model.root_process_instance_key(grandchild), root);
+
+        // Child lookups fan out to every shard: each child lives on a shard
+        // other than its parent's, so routing to the parent's shard alone
+        // would return nothing here.
+        assert_eq!(model.child_process_instance_keys(root), vec![child]);
+        assert_eq!(model.child_process_instance_keys(child), vec![grandchild]);
+        assert!(model.child_process_instance_keys(grandchild).is_empty());
     }
 
     /// Best-effort boundaries: an unknown starting key self-roots (no row to

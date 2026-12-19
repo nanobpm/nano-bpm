@@ -552,8 +552,10 @@ fn wait_state_scope_bounds_only_by_key_equalities() {
     // Process instances 0..10; a process-level event sub-process wait uses
     // the process-instance key itself as its `elementInstanceKey`.
     let pi = |k: u64| k < 10;
-    let scope = |v: serde_json::Value| wait_state_scope(Some(&f(v)), of, pi);
-    assert_eq!(wait_state_scope(None, of, pi), None);
+    // No call-activity children in this fixture.
+    let kids = |_: u64| Vec::new();
+    let scope = |v: serde_json::Value| wait_state_scope(Some(&f(v)), of, pi, kids);
+    assert_eq!(wait_state_scope(None, of, pi, kids), None);
     assert_eq!(
         scope(serde_json::json!({"elementInstanceKey": "7"})),
         Some(vec![7])
@@ -597,5 +599,69 @@ fn wait_state_scope_bounds_only_by_key_equalities() {
     assert_eq!(
         scope(serde_json::json!({"elementInstanceKey": "14", "processInstanceKey": "3"})),
         Some(vec![])
+    );
+}
+
+/// #3643: a `rootProcessInstanceKey` filter scopes the read to the root's
+/// whole call-activity tree (root and every descendant), intersected with
+/// the other key bounds; unbounded operators still read everything.
+#[test]
+fn wait_state_scope_walks_the_root_tree() {
+    let f = |v: serde_json::Value| -> models::ElementInstanceWaitStateFilter {
+        serde_json::from_value(v).expect("valid filter")
+    };
+    // Tree: 1 -> {2, 3}, 3 -> {4}; 5 is an unrelated root. 4 -> 1 is a
+    // corrupt cycle the walk must survive (so walking from 3 reaches 1, 2).
+    let kids = |k: u64| match k {
+        1 => vec![2, 3],
+        3 => vec![4],
+        4 => vec![1],
+        _ => Vec::new(),
+    };
+    let of = |_: u64| None;
+    let pi = |k: u64| k <= 5;
+    let scope = |v: serde_json::Value| wait_state_scope(Some(&f(v)), of, pi, kids);
+    assert_eq!(
+        scope(serde_json::json!({"rootProcessInstanceKey": "1"})),
+        Some(vec![1, 2, 3, 4])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"rootProcessInstanceKey": "3"})),
+        Some(vec![1, 2, 3, 4])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"rootProcessInstanceKey": {"$in": ["5", "1"]}})),
+        Some(vec![1, 2, 3, 4, 5])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"rootProcessInstanceKey": "1", "processInstanceKey": "4"})),
+        Some(vec![4])
+    );
+    assert_eq!(
+        scope(serde_json::json!({"rootProcessInstanceKey": "1", "processInstanceKey": "5"})),
+        Some(vec![5])
+    );
+    // An instance bound scopes the read alone: the root tree is never walked
+    // (the post-collection predicate enforces the root filter).
+    let walked = std::cell::Cell::new(0u32);
+    let counting = |k: u64| {
+        walked.set(walked.get() + 1);
+        kids(k)
+    };
+    assert_eq!(
+        wait_state_scope(
+            Some(&f(
+                serde_json::json!({"rootProcessInstanceKey": "1", "processInstanceKey": {"$in": ["4", "2"]}})
+            )),
+            of,
+            pi,
+            counting,
+        ),
+        Some(vec![2, 4])
+    );
+    assert_eq!(walked.get(), 0);
+    assert_eq!(
+        scope(serde_json::json!({"rootProcessInstanceKey": {"$neq": "1"}})),
+        None
     );
 }

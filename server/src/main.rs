@@ -3879,6 +3879,84 @@ fn check_replication_event_sizes(
     Ok(())
 }
 
+/// The events an observer projects into its definition mirror (ADR 0072,
+/// #3620): the deployment seed PLUS every deletion tombstone. The seed keeps
+/// deleted definitions (archived, for historical-key resolution), so without
+/// their `ResourceDeleted` the mirror would keep serving them.
+/// A cheap change token over everything [`observer_definition_mirror_events`]
+/// derives from (#3620): the key sets of every retained/latest/archived
+/// definition map, the deletion tombstones and the suspension state. A
+/// definition version is immutable under its key, so equal tokens mean an
+/// unchanged mirror. Hashing keys only lets the one-second observer pass skip
+/// the deep catalog clone on the single-writer engine actor when nothing
+/// changed (deployment, suspension, deletion or snapshot replacement all move
+/// a key).
+fn observer_definition_mirror_token(state: &nanobpmn_engine_core::State) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let section = |h: &mut std::collections::hash_map::DefaultHasher,
+                   tag: u8,
+                   keys: &mut dyn Iterator<Item = Key>| {
+        tag.hash(h);
+        let mut n = 0u64;
+        for k in keys {
+            k.hash(h);
+            n = n.wrapping_add(1);
+        }
+        n.hash(h);
+    };
+    let a = &state.deleted_resource_archive;
+    section(&mut h, 1, &mut state.process_versions.keys().copied());
+    section(&mut h, 2, &mut state.processes.values().map(|d| d.key));
+    section(&mut h, 3, &mut a.processes.keys().copied());
+    section(&mut h, 4, &mut state.decision_versions.keys().copied());
+    section(&mut h, 5, &mut state.decisions.values().map(|d| d.key));
+    section(&mut h, 6, &mut a.decisions.keys().copied());
+    section(
+        &mut h,
+        7,
+        &mut state.decision_requirements_versions.keys().copied(),
+    );
+    section(
+        &mut h,
+        8,
+        &mut state.decision_requirements.values().map(|d| d.key),
+    );
+    section(&mut h, 9, &mut a.drgs.keys().copied());
+    section(&mut h, 10, &mut state.form_versions.keys().copied());
+    section(&mut h, 11, &mut state.forms.values().map(|f| f.key));
+    section(&mut h, 12, &mut a.forms.keys().copied());
+    section(&mut h, 13, &mut state.resource_versions.keys().copied());
+    section(&mut h, 14, &mut state.resources.values().map(|r| r.key));
+    section(&mut h, 15, &mut a.resources.keys().copied());
+    section(
+        &mut h,
+        16,
+        &mut state.suspended_process_definitions.iter().copied(),
+    );
+    section(
+        &mut h,
+        17,
+        &mut state.history_cleanup_intents.iter().copied(),
+    );
+    for (k, kind) in &state.deleted_resources {
+        k.hash(&mut h);
+        (*kind as u8).hash(&mut h);
+    }
+    18u8.hash(&mut h);
+    for (k, rev) in &state.process_definition_suspension_revisions {
+        k.hash(&mut h);
+        rev.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn observer_definition_mirror_events(state: &nanobpmn_engine_core::State) -> Vec<Event> {
+    let mut events = deployment_replication_events_from_state(state);
+    events.extend(state.resource_deletion_seed());
+    events
+}
+
 /// The pure state → seed-events derivation behind
 /// [`deployment_replication_events`].
 fn deployment_replication_events_from_state(state: &nanobpmn_engine_core::State) -> Vec<Event> {
@@ -18144,15 +18222,17 @@ impl ServerImpl {
             filter.is_none_or(|f| query::match_wait_state_type(&f.wait_state_type, &t.to_string()))
         };
 
-        // Push the key scope into the read (#3634): a `processInstanceKey` /
-        // `elementInstanceKey` equality (or `$in`) filter reads only the named
-        // instances' rows through the `instance_key` indexes instead of every
+        // Push the key scope into the read (#3634, #3643): a
+        // `processInstanceKey` / `elementInstanceKey` / `rootProcessInstanceKey`
+        // equality (or `$in`) filter reads only the named instances' (or root
+        // trees') rows through the `instance_key` indexes instead of every
         // open wait state. The post-collection filter below still applies the
         // full predicate, so this only narrows what is read, never the result.
         let states = match wait_state_scope(
             filter,
             |eik| self.store.element_instance(eik).map(|ei| ei.instance_key),
             |pik| self.store.process_instance(pik).is_some(),
+            |pik| self.store.child_process_instance_keys(pik),
         ) {
             Some(instances) => instances
                 .into_iter()
@@ -20859,13 +20939,25 @@ impl ServerImpl {
             tokio::sync::Semaphore::const_new(AGENT_SEARCH_CONCURRENCY);
         let body = body.clone();
         let result = Arc::clone(&self.store)
-            .agent_search_cancellable(&AGENT_SEARCH_PERMITS, move |snapshot| {
-                Ok(nanobpmn_search::agent::search_agent_instances(
-                    body.as_ref(),
-                    |pushdown| snapshot.summaries(pushdown),
-                    |keys| snapshot.by_keys(keys),
-                ))
-            })
+            .agent_search_cancellable(
+                &AGENT_SEARCH_PERMITS,
+                move |snapshot| {
+                    // Only the SQL-bound page runs inside the shard snapshots.
+                    Ok(nanobpmn_search::agent::search_agent_instance_page(
+                        body.as_ref(),
+                        |pushdown| snapshot.summaries(pushdown),
+                        |keys| snapshot.by_keys(keys),
+                    ))
+                },
+                // The REST projection runs after they are released (#3657),
+                // still on the blocking worker.
+                |page| {
+                    page.and_then(|page| {
+                        page.into_result()
+                            .map_err(nanobpmn_search::SearchError::Projection)
+                    })
+                },
+            )
             .await
             .map_err(|_| ())?
             .ok_or(())?
@@ -27428,30 +27520,95 @@ impl ServerImpl {
     /// not yet a learner of the group (a bootstrap `add_learner` that could not
     /// land). In `leader-durable` mode the recovery tick already does this
     /// (`reconcile_leader_durable_learners`). No-op without observers.
+    ///
+    /// It runs on OBSERVERS too: an observer that received a stale voting
+    /// membership after startup and then won an election must demote itself
+    /// (the reconciliation's first step), since no other node reconciles while
+    /// it leads.
     fn spawn_observer_learner_reconcile(&self) {
         let topology = self.engine.topology().clone();
-        if !raft_enabled()
-            || topology.observers.is_empty()
-            || topology.is_local_observer()
-            || self.replication_mode == ReplicationMode::LeaderDurable
-        {
+        let Some(action) = observer_reconcile_action(
+            raft_enabled(),
+            !topology.observers.is_empty(),
+            self.replication_mode,
+        ) else {
             return;
-        }
+        };
         let server = self.clone();
         tokio::spawn(async move {
             let me = u64::from(topology.node_id);
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
-                for p in topology.replica_partitions() {
+                for p in observer_learner_reconcile_partitions(&topology) {
                     let leads = server.raft.get(p).is_some_and(|part| {
                         part.raft.metrics().borrow().current_leader == Some(me)
                     });
-                    if leads {
-                        server.reconcile_leader_durable_learners(p, &topology).await;
+                    if !leads {
+                        continue;
+                    }
+                    match action {
+                        ObserverReconcile::Full => {
+                            server.reconcile_leader_durable_learners(p, &topology).await;
+                        }
+                        ObserverReconcile::DemoteOnly => {
+                            server.demote_observer_voters(p, &topology).await;
+                        }
                     }
                 }
             }
         });
+    }
+
+    /// ADR 0072 (#3620): an observer owns no read-model shard, so definition
+    /// reads (process/decision definition search, get-by-key, XML) would see
+    /// nothing. Every second, project the deployments its partition-0 replica
+    /// engine holds (delivered through the Raft log like on every member) into
+    /// the read model's definition mirror. No-op on a voting node.
+    fn spawn_observer_definition_mirror(&self) {
+        if !self.engine.topology().is_local_observer() {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            let mut last = None;
+            loop {
+                server.sync_observer_definition_mirror(&mut last).await;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+
+    /// One pass of [`Self::spawn_observer_definition_mirror`]: rebuilds the
+    /// mirror when the replica's deployment set differs from `last`.
+    async fn sync_observer_definition_mirror(&self, last: &mut Option<u64>) {
+        let Some(handle) = self.engine_handle_for(0) else {
+            return;
+        };
+        // Only the cheap token is computed on the engine actor unless it moved,
+        // so an unchanged catalog never deep-clones the retained deployments.
+        let prev = *last;
+        let Some((token, events)) = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(move |journal| {
+                let state = journal.engine().state();
+                let token = observer_definition_mirror_token(state);
+                let events =
+                    (prev != Some(token)).then(|| observer_definition_mirror_events(state));
+                (token, events)
+            }),
+        )
+        .await
+        .ok()
+        .flatten() else {
+            return;
+        };
+        let Some(events) = events else {
+            return;
+        };
+        match self.store.replace_definition_mirror(&events) {
+            Ok(()) => *last = Some(token),
+            Err(e) => tracing::warn!("observer definition mirror rebuild failed: {e}"),
+        }
     }
 
     fn spawn_leader_durable_recovery(&self) {
@@ -27602,6 +27759,85 @@ impl ServerImpl {
         out
     }
 
+    /// ADR 0072 (#3620): if this node leads partition `p` and a configured
+    /// OBSERVER is in its voter set, change the voters to exclude every
+    /// observer. Returns whether a demotion was attempted.
+    async fn demote_observer_voters(&self, p: u64, topology: &cluster::Topology) -> bool {
+        let Some(part) = self.raft.get(p) else {
+            return false;
+        };
+        let voters: Vec<u64> = part
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        // Non-voting learners with their matched log index (leader-only), so a
+        // group whose every voter is an observer can hand voting to the most
+        // caught-up eligible learner instead of keeping the observer voting.
+        let (last_log, learners): (u64, Vec<(u64, u64)>) = {
+            let metrics = part.raft.metrics();
+            let m = metrics.borrow();
+            let last_log = m.last_log_index.unwrap_or(0);
+            let repl = m.replication.as_ref();
+            let learners = m
+                .membership_config
+                .membership()
+                .learner_ids()
+                .map(|n| {
+                    let matched = repl
+                        .and_then(|r| r.get(&n))
+                        .and_then(|l| l.as_ref().map(|id| id.index))
+                        .unwrap_or(0);
+                    (n, matched)
+                })
+                .collect();
+            (last_log, learners)
+        };
+        let observer_votes = voters
+            .iter()
+            .any(|v| topology.observers.iter().any(|o| u64::from(*o) == *v));
+        if observer_votes
+            && voters_without_observers(&voters, &learners, last_log, &topology.observers).is_none()
+        {
+            tracing::error!(
+                "raft: partition {p}'s voters {voters:?} are all configured observers and no \
+                 eligible non-observer learner exists to take over voting; the group stays \
+                 fenced (an observer never serves its led partitions) until a voting replica \
+                 rejoins and catches up (ADR 0072)"
+            );
+            return true;
+        }
+        if let Some(keep) =
+            voters_without_observers(&voters, &learners, last_log, &topology.observers)
+        {
+            // Bounded: a transfer target that went offline, or a lost quorum,
+            // must not wedge the sequential reconciliation of other partitions.
+            // An unfinished (joint) change is re-driven on the next tick, which
+            // reads the joint voter set and re-issues the same target.
+            match tokio::time::timeout(OBSERVER_DEMOTE_TIMEOUT, part.change_voters_to(keep.clone()))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "timed out after {OBSERVER_DEMOTE_TIMEOUT:?}; retried next tick"
+                    ))
+                }) {
+                Ok(()) => tracing::warn!(
+                    "raft: node {} demoted configured observer(s) from partition {p}'s voters \
+                     {voters:?} -> {keep:?} (ADR 0072)",
+                    topology.node_id,
+                ),
+                Err(e) => tracing::warn!(
+                    "raft: demoting observer voters of partition {p} ({voters:?}) failed: {e}"
+                ),
+            }
+            return true;
+        }
+        false
+    }
+
     /// Best-effort reconciliation of the learner set for a leader-durable partition
     /// this node currently leads: any co-replica that is neither a voter nor a
     /// learner of the group is (re)added as a learner. Idempotent and cheap — it
@@ -27610,7 +27846,15 @@ impl ServerImpl {
     /// bootstrap `add_learner` that could not land (unlike the failover
     /// self-promote, the initial bootstrap has no re-announce), so a starved boot
     /// cannot permanently strand a replica off the log.
+    ///
+    /// ADR 0072 (#3620): it first demotes any configured OBSERVER still in the
+    /// voter set (a former voter reconfigured as an observer whose wiped data
+    /// was re-replicated a membership naming it a voter — `add_learner` never
+    /// demotes), so an observer can never vote or back the write quorum.
     async fn reconcile_leader_durable_learners(&self, p: u64, topology: &cluster::Topology) {
+        if self.demote_observer_voters(p, topology).await {
+            return;
+        }
         let Some(part) = self.raft.get(p) else {
             return;
         };
@@ -30141,9 +30385,17 @@ impl ServerImpl {
     /// paths (activation, clock tick) fan out over THIS set so serving follows
     /// leadership, not static ownership — the new leader of a failed partition
     /// drives its jobs and timers.
+    ///
+    /// ADR 0072 (#3620): a configured OBSERVER never serves, even when a stale
+    /// membership left it voting and it won (or kept) leadership — this is the
+    /// fence for a group whose voting cannot yet be transferred off it.
     fn led_partitions(&self) -> Vec<u64> {
-        let node_id = self.engine.topology().node_id as u64;
-        (0..self.engine.topology().num_partitions)
+        let topology = self.engine.topology();
+        if !node_may_serve_led_partitions(topology) {
+            return Vec::new();
+        }
+        let node_id = topology.node_id as u64;
+        (0..topology.num_partitions)
             .filter(|&p| {
                 self.raft.get(p).is_some_and(|part| {
                     part.raft.metrics().borrow().current_leader == Some(node_id)
@@ -38753,10 +39005,20 @@ fn reconcile_lease_token_counted(
 /// The result is a SUPERSET of the instances of every matching wait state
 /// (each candidate set is a superset of what its matcher accepts), sorted and
 /// deduplicated so each instance is read once.
+///
+/// `rootProcessInstanceKey` candidates (#3643) name every instance of their
+/// call-activity tree, walked down the parent edges with `children_of`. An
+/// instance's resolved root is always reached by walking its parent chain
+/// up, so it is in the tree walked down from that root: the walk is a
+/// superset of the instances whose root matches. The tree is walked only
+/// when no `processInstanceKey`/`elementInstanceKey` bound is usable; with
+/// one, that bound alone scopes the read and the root filter is applied by
+/// the post-collection predicate.
 fn wait_state_scope(
     filter: Option<&models::ElementInstanceWaitStateFilter>,
     instance_of: impl Fn(u64) -> Option<u64>,
     is_process_instance: impl Fn(u64) -> bool,
+    children_of: impl Fn(u64) -> Vec<u64>,
 ) -> Option<Vec<u64>> {
     let f = filter?;
     let by_instance = query::key_candidates(query::process_instance_key_candidates(
@@ -38780,13 +39042,39 @@ fn wait_state_scope(
             .collect::<Option<Vec<_>>>()
     });
     let mut keys = match (by_instance, by_element) {
-        (None, None) => return None,
-        (Some(k), None) | (None, Some(k)) => k,
-        (Some(a), Some(b)) => a.into_iter().filter(|k| b.contains(k)).collect(),
+        (Some(a), Some(b)) => {
+            let b: std::collections::BTreeSet<u64> = b.into_iter().collect();
+            a.into_iter().filter(|k| b.contains(k)).collect()
+        }
+        (Some(a), None) | (None, Some(a)) => a,
+        // Only when neither instance bound is usable is the root tree
+        // expanded: an existing bound already limits the read, and the
+        // post-collection root predicate rejects off-tree instances, so
+        // walking the tree there would only cost a child lookup per
+        // descendant on every shard (#3757 review).
+        (None, None) => query::key_candidates(query::process_instance_key_candidates(
+            &f.root_process_instance_key,
+        ))
+        .map(|roots| instance_trees(&roots, children_of))?,
     };
     keys.sort_unstable();
     keys.dedup();
     Some(keys)
+}
+
+/// Every instance of the call-activity trees rooted at `roots`: the roots
+/// themselves and all their descendants, walked breadth-first down
+/// `children_of`. The visited set makes a (corrupt) cyclic parent edge
+/// terminate instead of looping.
+fn instance_trees(roots: &[u64], children_of: impl Fn(u64) -> Vec<u64>) -> Vec<u64> {
+    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut frontier: Vec<u64> = roots.to_vec();
+    while let Some(k) = frontier.pop() {
+        if seen.insert(k) {
+            frontier.extend(children_of(k));
+        }
+    }
+    seen.into_iter().collect()
 }
 
 fn wait_state_type_of(details: &models::WaitStateDetails) -> &str {
@@ -41260,6 +41548,99 @@ fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String
     })
 }
 
+/// What the observer reconciliation loop does on each partition this node
+/// leads (ADR 0072, #3620).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObserverReconcile {
+    /// Quorum mode: demote observer voters, then (re)add missing learners.
+    Full,
+    /// Leader-durable mode: only demote observer voters. Learner (re)adds,
+    /// promotion and reclaim stay with the leader-durable recovery tick,
+    /// which runs on voting nodes only.
+    DemoteOnly,
+}
+
+/// The observer reconciliation loop's action on this node, or `None` when it
+/// does not run (ADR 0072, #3620). Deliberately independent of whether the
+/// LOCAL node is an observer, and runs in BOTH replication modes: a
+/// stale-voting observer that becomes leader is the only node able to
+/// reconcile (demote itself), and in leader-durable mode the recovery tick
+/// iterates `replica_partitions()` (empty on an observer), so excluding
+/// either would strand it as a voter/leader.
+fn observer_reconcile_action(
+    raft: bool,
+    has_observers: bool,
+    mode: ReplicationMode,
+) -> Option<ObserverReconcile> {
+    if !(raft && has_observers) {
+        return None;
+    }
+    Some(if mode == ReplicationMode::LeaderDurable {
+        ObserverReconcile::DemoteOnly
+    } else {
+        ObserverReconcile::Full
+    })
+}
+
+/// The partitions the observer learner reconciliation scans for ones this
+/// node leads (#3620): every partition it HOSTS a Raft member for. Not
+/// `replica_partitions()`, which is empty on an observer, so a stale-voting
+/// observer that won an election would never reconcile (demote) itself.
+fn observer_learner_reconcile_partitions(topology: &cluster::Topology) -> Vec<u64> {
+    topology.hosted_partitions()
+}
+
+/// Upper bound on one partition's observer-demotion membership change (#3620).
+const OBSERVER_DEMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// ADR 0072 serving fence (#3620): whether this node may serve (activate jobs,
+/// tick timers) the partitions it leads. A configured observer never may, so a
+/// stale membership that still has it voting cannot let it propose mutations.
+fn node_may_serve_led_partitions(topology: &cluster::Topology) -> bool {
+    !topology.is_observer(topology.node_id)
+}
+
+/// ADR 0072 membership validation (#3620): the voter set partition leaders
+/// must converge to when a configured `observers` node is among `voters` —
+/// the voters minus every observer — or `None` when no observer votes.
+///
+/// When every voter is an observer (a leader-durable group whose sole former
+/// owner is now an observer and was re-replicated its old membership), voting
+/// is TRANSFERRED to the most caught-up non-observer learner (`learners` is
+/// `(node, matched log index)`; ties go to the lowest id) rather than leaving
+/// the observer voting. Only a learner that has acknowledged the leader's
+/// whole log (`matched >= last_log`, and a non-empty log) is eligible: a
+/// lagging or never-replicated learner is likely unreachable and would leave
+/// the change waiting on a quorum it cannot form. `None` there only when no eligible learner exists, in
+/// which case the caller must fence (log) instead of emptying the voter set.
+/// Pure, so the decision is unit-tested.
+fn voters_without_observers(
+    voters: &[u64],
+    learners: &[(u64, u64)],
+    last_log: u64,
+    observers: &[u32],
+) -> Option<Vec<u64>> {
+    let is_observer = |v: &u64| observers.iter().any(|o| u64::from(*o) == *v);
+    if !voters.iter().any(is_observer) {
+        return None;
+    }
+    let keep: Vec<u64> = voters.iter().copied().filter(|v| !is_observer(v)).collect();
+    if !keep.is_empty() {
+        return Some(keep);
+    }
+    let mut best: Option<(u64, u64)> = None;
+    for &(n, matched) in learners {
+        if is_observer(&n) || voters.contains(&n) || matched == 0 || matched < last_log {
+            continue;
+        }
+        best = match best {
+            Some((bn, bm)) if bm > matched || (bm == matched && bn < n) => Some((bn, bm)),
+            _ => Some((n, matched)),
+        };
+    }
+    best.map(|(n, _)| vec![n])
+}
+
 /// The cluster topology from env, refusing to start on an invalid
 /// `NANOBPMN_OBSERVERS` (ADR 0072), or on observers without Raft: an observer
 /// is a Raft learner, so without Raft it would receive nothing.
@@ -43026,6 +43407,7 @@ async fn main() {
     // in every other configuration (single node / RF=1 / quorum mode).
     server.spawn_leader_durable_recovery();
     server.spawn_observer_learner_reconcile();
+    server.spawn_observer_definition_mirror();
     server.spawn_deployment_log_reconciler();
     if security_config.file.security.initialization.enabled {
         match identity_init::from_loaded(&security_config) {

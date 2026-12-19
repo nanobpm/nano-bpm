@@ -27226,6 +27226,13 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
         serde_json::json!({"elementInstanceKey": eis[0], "processInstanceKey": {"$in": pis}}),
         serde_json::json!({"processInstanceKey": {"$in": pis}, "waitStateType": "JOB"}),
         serde_json::json!({"processInstanceKey": pis[2], "waitStateType": "TIMER"}),
+        // #3643: the root-tree scope (top-level instances are their own root).
+        serde_json::json!({"rootProcessInstanceKey": pis[1]}),
+        serde_json::json!({"rootProcessInstanceKey": {"$in": [pis[0], pis[2], "999"]}}),
+        serde_json::json!({"rootProcessInstanceKey": {"$neq": pis[0]}}),
+        serde_json::json!({"rootProcessInstanceKey": "12345"}),
+        serde_json::json!({"rootProcessInstanceKey": pis[0], "processInstanceKey": pis[1]}),
+        serde_json::json!({"rootProcessInstanceKey": pis[2], "elementInstanceKey": eis[0]}),
     ];
     for f in filters {
         let fm: models::ElementInstanceWaitStateFilter =
@@ -27240,6 +27247,10 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
                     &fm.element_instance_key,
                     &w.element_instance_key.0,
                 ) && query::match_wait_state_type(&fm.wait_state_type, &ws_type(w).to_string())
+                    && query::match_process_instance_key(
+                        &fm.root_process_instance_key,
+                        &w.process_instance_key.0,
+                    )
             })
             .map(id)
             .collect();
@@ -27279,5 +27290,71 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
             }
             assert_eq!(paged, want, "paged filter {f}");
         }
+    }
+}
+
+/// #3620 review: the observer definition mirror carries every deletion
+/// tombstone, so a deleted definition (still in the seed's archive) is not
+/// served by an observer. Red before the fix: the mirror was built from the
+/// deployment seed alone.
+#[test]
+fn observer_definition_mirror_carries_deletion_tombstones() {
+    use nanobpmn_engine_core::DeletedResourceKind;
+    let mut state = nanobpmn_engine_core::State::default();
+    let kinds = [
+        DeletedResourceKind::Process,
+        DeletedResourceKind::DecisionRequirements,
+        DeletedResourceKind::Form,
+        DeletedResourceKind::Resource,
+    ];
+    for (i, kind) in kinds.iter().enumerate() {
+        state.deleted_resources.insert(100 + i as Key, *kind);
+    }
+    let events = crate::observer_definition_mirror_events(&state);
+    for i in 0..kinds.len() {
+        let key = 100 + i as Key;
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::ResourceDeleted { resource_key, .. } if *resource_key == key
+            )),
+            "tombstone for {key} missing from the observer mirror"
+        );
+    }
+}
+
+/// #3620 review: the observer mirror pass only deep-clones the catalog when
+/// its cheap change token moved. Every mirror input must move the token, and
+/// an unchanged state must keep it, so a skipped rebuild is never stale.
+#[test]
+fn observer_definition_mirror_token_tracks_every_mirror_input() {
+    use nanobpmn_engine_core::DeletedResourceKind;
+    let base = nanobpmn_engine_core::State::default();
+    let t0 = crate::observer_definition_mirror_token(&base);
+    assert_eq!(t0, crate::observer_definition_mirror_token(&base));
+    let mutations: [fn(&mut nanobpmn_engine_core::State); 5] = [
+        |s| {
+            s.deleted_resources.insert(7, DeletedResourceKind::Process);
+        },
+        |s| {
+            s.deleted_resources.insert(7, DeletedResourceKind::Form);
+        },
+        |s| {
+            s.suspended_process_definitions.insert(7);
+        },
+        |s| {
+            s.process_definition_suspension_revisions.insert(7, 2);
+        },
+        |s| {
+            s.history_cleanup_intents.insert(7);
+        },
+    ];
+    let mut seen = vec![t0];
+    for m in mutations {
+        let mut s = nanobpmn_engine_core::State::default();
+        m(&mut s);
+        let t = crate::observer_definition_mirror_token(&s);
+        assert!(!seen.contains(&t), "mutation did not move the token");
+        seen.push(t);
     }
 }
