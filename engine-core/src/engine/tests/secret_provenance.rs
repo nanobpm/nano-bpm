@@ -316,6 +316,15 @@ fn a_post_creation_variable_write_revokes_provenance() {
         );
         assert_eq!(prov, vec![site("payload.auth")]);
         let job = engine.state.jobs.values().next().unwrap().clone();
+        // #3562: the provenance index lists the job while it holds provenance.
+        assert_eq!(
+            engine
+                .state
+                .provenance_jobs_of(job.instance_key)
+                .collect::<Vec<_>>(),
+            vec![job.key]
+        );
+        engine.state.assert_element_resource_index_consistent();
         let scope = if local {
             job.element_instance_key
         } else {
@@ -332,6 +341,12 @@ fn a_post_creation_variable_write_revokes_provenance() {
             .unwrap();
         let job = engine.state.jobs.values().next().unwrap();
         assert!(job.secret_provenance.is_empty(), "local={local}");
+        assert_eq!(
+            engine.state.provenance_jobs_of(job.instance_key).count(),
+            0,
+            "revocation drops the job from the provenance index"
+        );
+        engine.state.assert_element_resource_index_consistent();
     }
 }
 

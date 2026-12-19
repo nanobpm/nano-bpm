@@ -148,6 +148,15 @@ pub(super) struct DrainWatch {
     /// [`Self::observe`]; dropped whenever an instance's scopes change
     /// untracked, and when a command leaves them unread.
     children: BTreeMap<Key, ScopeChildren>,
+    /// Whether the last command drained to a fixpoint and nothing has
+    /// changed state outside `Engine::emit` since (#3562). The next command
+    /// then starts with a bounded window: only what it touches can newly
+    /// drain, so its first sweep visits its candidates instead of every
+    /// active element of each touched instance (which made draining `n`
+    /// concurrent ad-hoc tools `O(n²)`). `false` on a fresh engine, after a
+    /// replay or a direct state mutation, and after a command that did not
+    /// reach its fixpoint (rejected midway, paused by the debugger).
+    settled: bool,
 }
 
 impl DrainWatch {
@@ -158,7 +167,7 @@ impl DrainWatch {
     pub(super) fn reset(&mut self) {
         self.candidates.clear();
         self.untracked.clear();
-        self.bounded = false;
+        self.bounded = std::mem::take(&mut self.settled);
         self.children.retain(|_, c| std::mem::take(&mut c.used));
     }
 
@@ -166,6 +175,7 @@ impl DrainWatch {
     /// (replay, a test's direct `state_mut`).
     pub(super) fn forget_counts(&mut self) {
         self.children.clear();
+        self.settled = false;
     }
 
     /// A new sweep window starts (everything before it is at a fixpoint).
@@ -174,6 +184,12 @@ impl DrainWatch {
         self.candidates.clear();
         self.untracked.clear();
         self.bounded = true;
+    }
+
+    /// The current command drained to its fixpoint: the next one may start
+    /// with a bounded window (see [`Self::settled`]).
+    pub(super) fn settle(&mut self) {
+        self.settled = true;
     }
 
     /// Whether the current window starts at a fixpoint boundary.
@@ -214,6 +230,20 @@ impl DrainWatch {
                 }
             }
         }
+    }
+
+    /// Marks `element_instance_key` of `instance_key` as a drain candidate
+    /// of the current window: a change the scope observation cannot see
+    /// (an incident resolved, a job settled on it) may have drained it.
+    pub(super) fn note(&mut self, instance_key: Key, element_instance_key: Key) {
+        self.candidates.insert((instance_key, element_instance_key));
+    }
+
+    /// Forces the full-scan fallback for `instance_key` in the current
+    /// window: a change drained scopes the watch never saw (a resume after
+    /// sweeps skipped the suspended instance).
+    pub(super) fn untrack(&mut self, instance_key: Key) {
+        self.untracked.insert(instance_key);
     }
 
     fn lose_track(&mut self, instance_key: Key) {

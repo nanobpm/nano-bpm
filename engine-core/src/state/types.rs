@@ -5237,6 +5237,9 @@ impl State {
                             .live
                             .retained_jobs
                             .remove(&(job.instance_key, job_key));
+                        self.element_resources
+                            .provenance_jobs
+                            .remove(&(job.instance_key, job_key));
                         if let JobKind::TaskListener { user_task_key, .. } = &job.kind {
                             self.element_resources
                                 .live
