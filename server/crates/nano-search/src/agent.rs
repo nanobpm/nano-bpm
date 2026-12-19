@@ -785,7 +785,7 @@ mod search_pushdown_tests {
         )
         .unwrap();
         let all = store.try_agent_instances().unwrap();
-        let (_, keys) = agent_instance_page(Some(&body), &all);
+        let (_, keys) = agent_instance_page(Some(&body), &all).unwrap();
         let got: Vec<Key> = page.rows.iter().map(|r| r.agent_instance_key).collect();
         assert_eq!(got, keys);
         assert!(!got.is_empty());
