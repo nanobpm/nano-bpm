@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 44;
+const SCHEMA_VERSION: i64 = 45;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -144,6 +144,11 @@ const SEQUENCE_FLOWS_BACKFILL_KEY: &str = "sequence_flows_backfill_pending";
 /// enriches every `FAIL` entry from the live rows once, and flags
 /// [`AUDIT_FAIL_ARCHIVE_BACKFILL_KEY`] for the archived owners.
 const AUDIT_FAIL_ENRICH_SCHEMA_VERSION: i64 = 42;
+/// v45 added `process_instances.end_date_ms` (#3708). A store migrated across
+/// it holds terminal instances with no end instant; the migration backfills
+/// them from their latest element-instance end (else their start), so a
+/// terminal instance never reports a null `endDate`.
+const PROCESS_INSTANCE_END_DATE_SCHEMA_VERSION: i64 = 45;
 /// `meta` key flagging that `FAIL` audit entries still await enrichment from
 /// the terminal archive's owner and instance rows (#3080), done at open once
 /// the archive can be attached.
@@ -216,7 +221,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -2864516101754344756;
+const SCHEMA_FINGERPRINT: i64 = 2853679495333759399;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -323,7 +328,8 @@ CREATE TABLE process_instances (
     business_id            TEXT,
     parent_process_instance_key INTEGER,
     parent_element_instance_key INTEGER,
-    suspended_date_ms INTEGER
+    suspended_date_ms INTEGER,
+    end_date_ms INTEGER
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
@@ -3411,7 +3417,7 @@ fn element_instance_state_from(code: i64) -> ElementInstanceState {
 /// milliseconds) are identical, so the projection code above is unchanged.
 #[cfg(not(target_arch = "wasm32"))]
 fn now_ms() -> u64 {
-    #[cfg(test)]
+    #[cfg(any(test, feature = "test-clock"))]
     if let Some(fixed) = test_clock::fixed() {
         return fixed;
     }
@@ -3424,7 +3430,7 @@ fn now_ms() -> u64 {
 /// Test-only observation-time override for [`now_ms`] (#2960 review): pins
 /// the batch clock per thread so fallback-instant tests assert exact values
 /// instead of wall-clock windows (which a backwards clock step breaks).
-#[cfg(all(test, not(target_arch = "wasm32")))]
+#[cfg(all(any(test, feature = "test-clock"), not(target_arch = "wasm32")))]
 mod test_clock {
     use std::cell::Cell;
 
@@ -3437,9 +3443,20 @@ mod test_clock {
     }
 
     /// Sets (or clears, with `None`) this thread's projection clock.
-    pub(super) fn set(at: Option<u64>) {
+    pub(crate) fn set(at: Option<u64>) {
         FIXED.with(|c| c.set(at));
     }
+}
+
+/// Pins (or, with `None`, releases) the calling thread's projection clock.
+///
+/// Only with the off-by-default `test-clock` feature, for cross-crate tests
+/// that compare two independently projected stores (engine-wasm's search
+/// parity suite): end dates are stamped at projection time, so two stores
+/// built a few milliseconds apart would otherwise disagree (#3708).
+#[cfg(all(feature = "test-clock", not(target_arch = "wasm32")))]
+pub fn set_test_projection_clock(at: Option<u64>) {
+    test_clock::set(at);
 }
 
 /// `wasm32-unknown-unknown` has no platform clock — `std::time::SystemTime::now()`
@@ -3465,6 +3482,14 @@ fn now_ms() -> u64 {
 /// so the live projection and a snapshot reseed (`Job::terminal_end`,
 /// `UserTask::terminal_at`) derive `endTime` / `completionDate` identically,
 /// and every projection of the same log agrees (never its own wall clock).
+/// Whether a process instance has ended, so its row carries `end_date_ms`.
+fn is_terminal_instance(state: ProcessInstanceState) -> bool {
+    matches!(
+        state,
+        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+    )
+}
+
 fn terminal_instant(event_at: u64, now_ms: u64) -> u64 {
     if event_at != 0 { event_at } else { now_ms }
 }
@@ -3623,6 +3648,10 @@ pub struct ProcessInstanceRow {
     /// `Suspended` state from its presence, and the gateway's `suspendedDate`
     /// result field is read straight from it.
     pub suspended_date_ms: Option<u64>,
+    /// Epoch-milliseconds instant at which this instance reached a terminal
+    /// state (`Completed` / `Terminated`), or `None` while it is running. The
+    /// gateway's `endDate` result field, filter and sort read it (#3708).
+    pub end_date_ms: Option<u64>,
 }
 
 /// Resolves the `rootProcessInstanceKey` for `key` (C8 parity, issue #977) by
@@ -4560,18 +4589,33 @@ fn decode_archive_record_v1(
         .get("instanceKey")
         .and_then(serde_json::Value::as_u64)
         .ok_or(ArchiveDecodeError::Invalid("instanceKey"))?;
-    let tables = match obj.remove("tables") {
+    let mut tables = match obj.remove("tables") {
         Some(serde_json::Value::Object(t)) => t,
         _ => return Err(ArchiveDecodeError::Invalid("tables")),
     };
     if !tables.values().all(serde_json::Value::is_array) {
         return Err(ArchiveDecodeError::Invalid("tables"));
     }
+    normalize_pre_v45_instance_rows(&mut tables);
     Ok(ArchivedInstance {
         format: 1,
         instance_key,
         tables,
     })
+}
+
+/// Records archived before v45 (#3708) have `process_instances` rows without
+/// `end_date_ms`. That column alone is backfilled as `null`; every other
+/// required column stays strictly validated by `decode_rows`.
+fn normalize_pre_v45_instance_rows(tables: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(serde_json::Value::Array(rows)) = tables.get_mut("process_instances") else {
+        return;
+    };
+    for row in rows {
+        if let serde_json::Value::Object(obj) = row {
+            obj.entry("end_date_ms").or_insert(serde_json::Value::Null);
+        }
+    }
 }
 
 /// Column list for `variables` selects, in the order `map_variable` reads.
@@ -5632,6 +5676,19 @@ impl ReadStore {
         }
         // #3080: enrich FAIL entries whose owner was exported before this
         // version; its creation event is below the warm cursor.
+        if stored_version.is_none_or(|v| v < PROCESS_INSTANCE_END_DATE_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE process_instances SET end_date_ms = MAX(start_date_ms, COALESCE( \
+                 (SELECT MAX(end_date_ms) FROM element_instances e \
+                  WHERE e.instance_key = process_instances.key), \
+                 start_date_ms)) \
+                 WHERE state IN (?1, ?2) AND end_date_ms IS NULL",
+                params![
+                    instance_state_code(ProcessInstanceState::Completed),
+                    instance_state_code(ProcessInstanceState::Terminated)
+                ],
+            )?;
+        }
         if stored_version.is_none_or(|v| v < AUDIT_FAIL_ENRICH_SCHEMA_VERSION) {
             audit::backfill_all_fail_entries(conn)?;
             conn.execute(
@@ -5954,15 +6011,16 @@ impl ReadStore {
                 let pairs: Vec<(Key, Key)> = keys.into_iter().map(|k| (*instance_key, k)).collect();
                 enqueue_archive_decision_retractions(&tx, &pairs)?;
             }
+            // Collect only GENUINE terminal transitions for archive capture and
+            // hot-state eviction; a re-delivered terminal (row already terminal)
+            // was already evicted. Probed from the row state, not the gauge
+            // delta: a snapshot-seeded `Terminating` row ends without moving the
+            // gauge (#3708).
+            let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
             inflight_delta += d;
-            // Collect only GENUINE terminal transitions (d < 0) for hot-state
-            // eviction; a re-delivered terminal (d == 0) was already evicted.
-            if d < 0
-                && let Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } = event
-            {
-                terminal_keys.push(*instance_key);
+            if let Some(k) = terminal {
+                terminal_keys.push(k);
             }
         }
         tx.cexecute(
@@ -6303,6 +6361,25 @@ impl ReadStore {
                 ),
                 [],
             )?;
+            // #3708: a terminal instance retained in the snapshot was seeded
+            // with the recovery time as its end date, so the IGNORE above kept
+            // that fallback over the archive's recorded end date. The archived
+            // end date is the observed one: prefer it for rows that are terminal
+            // in both copies.
+            if pi_cols.split(',').any(|c| c.trim() == "\"end_date_ms\"") {
+                conn.execute(
+                    "UPDATE main.process_instances SET end_date_ms = a.end_date_ms \
+                     FROM terminal_archive.process_instances a \
+                     WHERE main.process_instances.key = a.key \
+                       AND a.end_date_ms IS NOT NULL \
+                       AND main.process_instances.state IN (?1, ?2) \
+                       AND a.state IN (?1, ?2)",
+                    rusqlite::params![
+                        instance_state_code(ProcessInstanceState::Completed),
+                        instance_state_code(ProcessInstanceState::Terminated),
+                    ],
+                )?;
+            }
             for table in TERMINAL_ARCHIVE_DEP_TABLES {
                 let cols = shared_column_list(&conn, "terminal_archive", "main", table)?;
                 conn.execute(
@@ -7079,9 +7156,9 @@ impl ReadStore {
         let mut reconciled = 0usize;
         for k in &orphans {
             if let Ok(1) = tx.cexecute(
-                "UPDATE process_instances SET state = ?2, has_incident = 0 \
-                 WHERE key = ?1 AND state = 0",
-                params![*k, completed],
+                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                 end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND state = 0",
+                params![*k, completed, now_ms() as i64],
             ) {
                 reconciled += 1;
             }
@@ -8935,7 +9012,8 @@ macro_rules! process_instance_cols {
     () => {
         "key, process_id, process_definition_id, process_definition_key, \
          version, state, start_date_ms, has_incident, tags, business_id, \
-         parent_process_instance_key, parent_element_instance_key, suspended_date_ms"
+         parent_process_instance_key, parent_element_instance_key, suspended_date_ms, \
+         end_date_ms"
     };
 }
 macro_rules! process_instances_select {
@@ -9038,6 +9116,7 @@ fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
         parent_process_instance_key: r.get::<_, Option<i64>>(10)?.map(|k| k as Key),
         parent_element_instance_key: r.get::<_, Option<i64>>(11)?.map(|k| k as Key),
         suspended_date_ms: r.get::<_, Option<i64>>(12)?.map(|k| k as u64),
+        end_date_ms: r.get::<_, Option<i64>>(13)?.map(|k| k.max(0) as u64),
     };
     // Single source of truth: an in-flight instance carrying a suspension
     // timestamp is `Suspended`. A terminal base state (Completed/Terminated/
@@ -10110,6 +10189,16 @@ fn reconcile_retained_instances(
             "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state != ?2",
             params![inst.key as i64, code],
         )?;
+        // A terminal instance carries its end instant; a running one none.
+        tx.cexecute(
+            "UPDATE process_instances SET end_date_ms = CASE WHEN ?2 \
+             THEN COALESCE(end_date_ms, MAX(?3, start_date_ms)) ELSE NULL END WHERE key = ?1",
+            params![
+                inst.key as i64,
+                is_terminal_instance(inst.state),
+                now_ms as i64
+            ],
+        )?;
         reconcile_instance_fields(tx, state, prov, inst, known)?;
         // An element the snapshot no longer holds open ended on the leader:
         // a completed instance's elements completed, otherwise they were
@@ -11102,8 +11191,9 @@ fn project_engine_state_rows(
         tx.cexecute(
             "INSERT INTO process_instances (key, process_id, process_definition_id, \
              process_definition_key, version, state, start_date_ms, has_incident, tags, business_id, \
-             parent_process_instance_key, parent_element_instance_key, suspended_date_ms) \
-             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11) \
+             parent_process_instance_key, parent_element_instance_key, suspended_date_ms, \
+             end_date_ms) \
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12) \
              ON CONFLICT(key) DO NOTHING",
             params![
                 inst.key as i64,
@@ -11117,6 +11207,7 @@ fn project_engine_state_rows(
                 inst.parent_process_instance_key.map(|k| k as i64),
                 inst.parent_element_instance_key.map(|k| k as i64),
                 inst.suspended_at.map(|t| t as i64),
+                is_terminal_instance(inst.state).then(|| now_ms.max(inst.created_at) as i64),
             ],
         )?;
         // Process-level variables (scope == instance key), then each nested scope.
@@ -12466,6 +12557,38 @@ fn set_user_task_terminal(
     Ok(())
 }
 
+/// The instance key when `event` is a terminal event whose row is still in a
+/// state `project_event` finishes: Active for a completion, Active or
+/// Terminating for a termination (#3708). `None` for a re-delivered terminal.
+fn terminal_transition_key(
+    tx: &rusqlite::Transaction,
+    event: &Event,
+) -> rusqlite::Result<Option<Key>> {
+    let (instance_key, states): (Key, &[ProcessInstanceState]) = match event {
+        Event::ProcessInstanceCompleted { instance_key } => {
+            (*instance_key, &[ProcessInstanceState::Active])
+        }
+        Event::ProcessInstanceTerminated { instance_key } => (
+            *instance_key,
+            &[
+                ProcessInstanceState::Active,
+                ProcessInstanceState::Terminating,
+            ],
+        ),
+        _ => return Ok(None),
+    };
+    let state: Option<i64> = tx
+        .query_row(
+            "SELECT state FROM process_instances WHERE key = ?1",
+            params![instance_key as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(state
+        .filter(|s| states.iter().any(|t| instance_state_code(*t) == *s))
+        .map(|_| instance_key))
+}
+
 fn project_event(
     tx: &rusqlite::Transaction,
     event: &Event,
@@ -12652,10 +12775,12 @@ fn project_event(
             // finds the row already terminal (0 changes) and must not move the
             // gauge.
             let transitioned = tx.cexecute(
-                "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state = 0",
+                "UPDATE process_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
+                 WHERE key = ?1 AND state = 0",
                 params![
                     *instance_key as i64,
-                    instance_state_code(ProcessInstanceState::Completed)
+                    instance_state_code(ProcessInstanceState::Completed),
+                    now_ms as i64
                 ],
             )? == 1;
             if transitioned {
@@ -12677,15 +12802,31 @@ fn project_event(
             // `AND state = 0`: count a genuine Active->Terminated transition only
             // (see ProcessInstanceCompleted).
             let transitioned = tx.cexecute(
-                "UPDATE process_instances SET state = ?2, has_incident = 0 WHERE key = ?1 AND state = 0",
+                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                 end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND state = 0",
                 params![
                     *instance_key as i64,
-                    instance_state_code(ProcessInstanceState::Terminated)
+                    instance_state_code(ProcessInstanceState::Terminated),
+                    now_ms as i64
                 ],
             )? == 1;
             if transitioned {
                 delta = -1;
             }
+            // #3708: a row seeded from a snapshot taken while canceling
+            // listeners drained is `Terminating` (3) with no end date; finish it
+            // too. It was never counted as Active, so the gauge stays put.
+            tx.cexecute(
+                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                 end_date_ms = COALESCE(end_date_ms, MAX(?3, start_date_ms)) \
+                 WHERE key = ?1 AND state = ?4",
+                params![
+                    *instance_key as i64,
+                    instance_state_code(ProcessInstanceState::Terminated),
+                    now_ms as i64,
+                    instance_state_code(ProcessInstanceState::Terminating)
+                ],
+            )?;
             // Close any incident still active on the terminated instance, so it
             // no longer surfaces as open in incident search.
             tx.cexecute(
@@ -20402,6 +20543,171 @@ mod definition_xml_tests {
         assert_eq!(store.active_instance_count(), 1);
     }
 
+    /// #3708: a completed or terminated instance carries its end instant; a
+    /// running one carries none, so `endDate` is never null on a terminal row.
+    #[test]
+    fn terminal_process_instances_carry_end_date() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(1), &created_event(2), &created_event(3)])
+            .unwrap();
+        assert_eq!(store.process_instance(1).unwrap().end_date_ms, None);
+        store
+            .export(&[
+                &Event::ProcessInstanceCompleted { instance_key: 1 },
+                &Event::ProcessInstanceTerminated { instance_key: 2 },
+            ])
+            .unwrap();
+        let end = |k| store.process_instance(k).unwrap().end_date_ms;
+        assert!(end(1).is_some_and(|ms| ms > 0), "completed has endDate");
+        assert!(end(2).is_some_and(|ms| ms > 0), "terminated has endDate");
+        assert_eq!(end(3), None, "running instance has no endDate");
+        // A re-delivered completion does not move the recorded end.
+        let before = end(1);
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 1 }])
+            .unwrap();
+        assert_eq!(end(1), before);
+        // An orphan retired by reconciliation ends too.
+        let live = std::collections::BTreeSet::new();
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        assert!(end(3).is_some());
+    }
+
+    /// #3708 (review): an instance seeded as `Terminating` from a snapshot
+    /// gets its end date when the final termination lands, without moving
+    /// the in-flight gauge.
+    #[test]
+    fn terminating_row_from_snapshot_ends_on_termination() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(5)]).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE process_instances SET state = 3, end_date_ms = NULL WHERE key = 5",
+                [],
+            )
+            .unwrap();
+        let gauge = store.active_instance_count();
+        let out = store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .unwrap();
+        assert_eq!(out.terminal_keys, vec![5], "reported as terminal");
+        assert_eq!(out.inflight_delta, 0);
+        let again = store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .unwrap();
+        assert!(again.terminal_keys.is_empty(), "re-delivery not terminal");
+        let row = store.process_instance(5).unwrap();
+        assert_eq!(
+            row.state,
+            nanobpmn_engine_core::ProcessInstanceState::Terminated
+        );
+        assert!(row.end_date_ms.is_some(), "terminated row has endDate");
+        assert_eq!(store.active_instance_count(), gauge, "gauge unchanged");
+    }
+
+    /// #3708 (review): below-floor recovery keeps the archived end date of a
+    /// terminal instance the snapshot also seeded with a fallback end date.
+    #[test]
+    fn archive_replay_preserves_recorded_end_date() {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-enddate-{}-{}.sqlite",
+            std::process::id(),
+            n
+        ));
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .export(&[
+                &created_event(42),
+                &Event::ProcessInstanceCompleted { instance_key: 42 },
+                &created_event(43),
+                &Event::ProcessInstanceTerminated { instance_key: 43 },
+            ])
+            .unwrap();
+        let recorded42 = store.process_instance(42).unwrap().end_date_ms;
+        let recorded43 = store.process_instance(43).unwrap().end_date_ms;
+        assert!(recorded42.is_some());
+        assert!(recorded43.is_some());
+        store.reset().unwrap();
+        store
+            .export(&[&created_event(42), &created_event(43)])
+            .unwrap();
+        for (key, state) in [
+            (42_i64, super::ProcessInstanceState::Completed),
+            (43_i64, super::ProcessInstanceState::Terminated),
+        ] {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE process_instances SET state = ?1, end_date_ms = 9999999999999 \
+                     WHERE key = ?2",
+                    rusqlite::params![super::instance_state_code(state), key],
+                )
+                .unwrap();
+        }
+        store.replay_terminal_archive().unwrap();
+        assert_eq!(store.process_instance(42).unwrap().end_date_ms, recorded42);
+        assert_eq!(store.process_instance(43).unwrap().end_date_ms, recorded43);
+        drop(store);
+        for p in [
+            path.clone(),
+            path.with_extension("sqlite-wal"),
+            path.with_extension("sqlite-shm"),
+            path.with_file_name(format!(
+                "{}.terminal-archive.sqlite",
+                path.file_stem().unwrap().to_string_lossy()
+            )),
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// #3708: migrating a pre-v45 store backfills terminal instances' end from
+    /// their latest element-instance end, else their start.
+    #[test]
+    fn migration_backfills_process_instance_end_date() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(1), &created_event(2), &created_event(3)])
+            .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "ALTER TABLE process_instances DROP COLUMN end_date_ms; \
+                 UPDATE process_instances SET start_date_ms = 100; \
+                 UPDATE process_instances SET state = 1 WHERE key IN (1, 2);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO element_instances (element_instance_key, \
+                 instance_key, process_definition_id, process_definition_key, \
+                 element_id, element_type, state, start_date_ms, end_date_ms) \
+                 VALUES (50, 1, 'p', '1', 't', 'task', 1, 100, 7000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::PROCESS_INSTANCE_END_DATE_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        let end = |k| store.process_instance(k).unwrap().end_date_ms;
+        assert_eq!(end(1), Some(7000));
+        assert_eq!(end(2), Some(100), "no element end: falls back to start");
+        assert_eq!(end(3), None, "running stays NULL");
+    }
+
     #[test]
     fn suspend_and_resume_drive_suspended_state_and_suspended_date() {
         use nanobpmn_engine_core::ProcessInstanceState;
@@ -21861,6 +22167,42 @@ mod definition_xml_tests {
             assert_eq!((c.key, &c.name, &c.value), (l.key, &l.name, &l.value));
         }
         assert!(rec.incident_rows().unwrap().is_empty());
+    }
+
+    /// #3708 (review): a complete record archived before v45 has no
+    /// `end_date_ms`; it still decodes (end date `None`), while a record
+    /// missing any other required column still does not.
+    #[test]
+    fn a_pre_v45_archived_instance_row_without_end_date_decodes() {
+        let store = ReadStore::open(None).unwrap();
+        let key = (1u64 << 63) | 9;
+        seed_terminal_with_children(&store, key);
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        let mut v: serde_json::Value = serde_json::from_str(&archived[0]).unwrap();
+        let row = v["tables"]["process_instances"][0].as_object_mut().unwrap();
+        assert!(row.remove("end_date_ms").is_some());
+        let rec = super::decode_archive_record(&v.to_string()).unwrap();
+        let cold = rec.process_instance_row().expect("pre-v45 row decodes");
+        assert_eq!(cold.end_date_ms, None);
+        let row = v["tables"]["process_instances"][0].as_object_mut().unwrap();
+        assert!(row.remove("start_date_ms").is_some());
+        let rec = super::decode_archive_record(&v.to_string()).unwrap();
+        assert!(rec.process_instance_row().is_none(), "strict otherwise");
     }
 
     #[test]

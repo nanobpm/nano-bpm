@@ -84,6 +84,9 @@ serde_yaml = "0.9"
 [target.'cfg(not(target_arch = "wasm32"))'.dev-dependencies]
 nano-server-storage = { path = "../server/crates/nano-server-storage" }
 validator = "0.20"
+# The parity guard pins the projection clock (`test-clock`) so instance end
+# dates, stamped at projection time, match across the two stores (#3708).
+nanobpmn-read-model = { path = "../read-model", default-features = false, features = ["native", "test-clock"] }
 
 [features]
 # Off-by-default. When enabled, `TestEngine` holds an in-memory `ReadStore` fed
