@@ -615,6 +615,42 @@ impl Engine {
             ));
         }
 
+        // An interrupting timer boundary deferred behind `canceling` task
+        // listeners (#3464) resumes from the chain of the LAST deferred task to
+        // drain. Terminating a deferred task without terminating the boundary's
+        // element would drop that chain — possibly the last — and strand the
+        // element with its boundaries disarmed. Terminating the element (or an
+        // ancestor) supersedes the boundary, so only the partial cut is refused.
+        let covers =
+            |t: Key, x: Key| t == x || self.is_ancestor_element_instance(instance_key, t, x);
+        for task in self.state.user_tasks.values() {
+            if task.instance_key != instance_key {
+                continue;
+            }
+            let Some(deferral) = task
+                .pending
+                .as_ref()
+                .and_then(|p| p.interrupting_boundary.as_ref())
+            else {
+                continue;
+            };
+            if let Some(&eik) = terminations.iter().find(|&&t| {
+                covers(t, task.element_instance_key) && !covers(t, deferral.element_instance_key)
+            }) {
+                return Err(invalid(
+                    instance_key,
+                    &process_id,
+                    format!(
+                        "a terminate instruction for element instance '{eik}', which is (or \
+                         contains) a user task whose canceling listeners an interrupting \
+                         boundary of element instance '{}' is waiting on: terminating it \
+                         would discard the boundary's resumption",
+                        deferral.element_instance_key
+                    ),
+                ));
+            }
+        }
+
         // An activation may not land in a flow-scope instance this command
         // terminates (Zeebe `ERROR_MESSAGE_ACTIVATION_FLOW_SCOPE_TERMINATED`).
         for planned in &activations {
