@@ -3000,10 +3000,10 @@ async fn handle_client_frame_body(
                 let deadline = std::time::Duration::from_millis(deadline_ms)
                     .min(crate::write_forward_timeout());
                 let frame = match server.local_leader_read_index(partition, deadline).await {
-                    Ok(read_index) => ServerFrame::CommandResult {
+                    Ok((read_index, lineage)) => ServerFrame::CommandResult {
                         corr,
                         status: 200,
-                        body: Some(serde_json::json!({ "readIndex": read_index })),
+                        body: Some(crate::read_index_body(read_index, lineage)),
                     },
                     Err(message) => ServerFrame::CommandResult {
                         corr,

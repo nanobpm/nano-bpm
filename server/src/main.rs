@@ -21398,7 +21398,7 @@ impl ServerImpl {
                 // tokio-worker stack (stack overflow in CI, #3533).
                 Some(l) => Box::pin(self.remote_leader_read_index(p, l, deadline)).await,
             };
-            let read_index = read_index.map_err(|why| {
+            let (read_index, leader_lineage) = read_index.map_err(|why| {
                 (
                     503,
                     format!(
@@ -21450,7 +21450,7 @@ impl ServerImpl {
             let same_live_group = self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
                 && live_current_leader(&part.raft.metrics().borrow()) == leader;
             let after = self.local_read_lineage(&part, p);
-            if !follower_fence_lineage_holds(before, after, same_live_group) {
+            if !follower_fence_lineage_holds(before, leader_lineage, after, same_live_group) {
                 return Err((
                     503,
                     format!(
@@ -21474,7 +21474,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<(Option<u64>, ReadLineage), String> {
         // The WHOLE remote call (connect, admission, response) is bounded by
         // `deadline`: neither a stalled dial nor the transport margin may hold
         // history enumeration past the fence's timeout.
@@ -21496,7 +21496,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<(Option<u64>, ReadLineage), String> {
         let node = u32::try_from(leader).map_err(|_| format!("leader {leader} is out of range"))?;
         // The Raft lane (#3529 review): see `PeerLink::raft_read_index`.
         let link = self
@@ -21533,7 +21533,7 @@ impl ServerImpl {
         &self,
         partition: u64,
         budget: std::time::Duration,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<(Option<u64>, ReadLineage), String> {
         let Some(part) = self.raft.get(partition) else {
             return Err(format!("this node does not host partition {partition}"));
         };
@@ -21542,7 +21542,21 @@ impl ServerImpl {
             return Err(format!("this node does not lead partition {partition}"));
         }
         match tokio::time::timeout(budget, part.raft.get_read_log_id()).await {
-            Ok(Ok((read_log_id, _applied))) => Ok(read_log_id.map(|l| l.index)),
+            Ok(Ok((read_log_id, _applied))) => {
+                // The lineage the index belongs to (#3479 review): the
+                // asking follower compares it with its own, so an index from
+                // a rebuilt log is never matched against an old applied one.
+                let lineage = self.local_read_lineage(&part, partition);
+                if live_current_leader(&part.raft.metrics().borrow()) != Some(me)
+                    || !self
+                        .raft
+                        .get(partition)
+                        .is_some_and(|now| Arc::ptr_eq(&now, &part))
+                {
+                    return Err(format!("this node no longer leads partition {partition}"));
+                }
+                Ok((read_log_id.map(|l| l.index), lineage))
+            }
             Ok(Err(e)) => Err(format!(
                 "partition {partition} leadership not confirmed: {e}"
             )),
@@ -38193,10 +38207,11 @@ pub(crate) struct ReadLineage {
 /// retirement or promotion in between fails closed.
 fn follower_fence_lineage_holds(
     local_before: ReadLineage,
+    leader: ReadLineage,
     local_after: ReadLineage,
     same_live_group: bool,
 ) -> bool {
-    same_live_group && local_before == local_after
+    same_live_group && local_before == local_after && leader == local_before
 }
 
 /// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
@@ -38204,15 +38219,22 @@ fn follower_fence_lineage_holds(
 /// its last `current_leader` (openraft's shutdown path updates only `state` and
 /// `running_state`), so reading `current_leader` alone would report a dead
 /// group as led (#2925 review).
-/// The read index of a `RaftReadIndex` answer body (#3529):
-/// `{"readIndex": n}` or `{"readIndex": null}` (nothing committed yet).
-/// `None` for any other shape, so a malformed answer fails closed.
-fn parse_read_index_body(body: Option<&serde_json::Value>) -> Option<Option<u64>> {
-    let v = body?.get("readIndex")?;
-    if v.is_null() {
-        return Some(None);
-    }
-    v.as_u64().map(Some)
+/// The read index and the answering leader's lineage of a `RaftReadIndex`
+/// answer body (#3529, #3479 review): `{"readIndex": n | null, "term": t,
+/// "epoch": e}`. `None` for any other shape (including a missing lineage),
+/// so a malformed answer fails closed.
+fn parse_read_index_body(body: Option<&serde_json::Value>) -> Option<(Option<u64>, ReadLineage)> {
+    let body = body?;
+    let v = body.get("readIndex")?;
+    let index = if v.is_null() { None } else { Some(v.as_u64()?) };
+    let term = body.get("term")?.as_u64()?;
+    let epoch = body.get("epoch")?.as_u64()?;
+    Some((index, ReadLineage { term, epoch }))
+}
+
+/// The `RaftReadIndex` answer body [`parse_read_index_body`] decodes.
+pub(crate) fn read_index_body(index: Option<u64>, lineage: ReadLineage) -> serde_json::Value {
+    serde_json::json!({ "readIndex": index, "term": lineage.term, "epoch": lineage.epoch })
 }
 
 fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> Option<u64> {
