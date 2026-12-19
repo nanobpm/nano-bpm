@@ -27,10 +27,15 @@ test('bootstrap extension cache is restored before the cold build, keyed indepen
   assert.ok(restoreIdx >= 0 && buildIdx > restoreIdx);
   const r = steps[restoreIdx];
   assert.match(r.uses, /^actions\/cache\/restore@/);
-  assert.match(r.with.path, /\.m2\/repository\/com\/soebes/);
+  // The whole extension closure, not just the plugin's own group: its Maven
+  // SCM, Plexus and commons deps and parent POMs live outside com/soebes.
+  for (const g of ['com/soebes', 'org/apache/maven', 'org/apache/apache', 'org/apache/commons', 'commons-lang', 'org/codehaus/plexus']) {
+    assert.ok(r.with.path.split('\n').some((l) => l.trim() === `~/.m2/repository/${g}`), `bootstrap cache misses ${g}`);
+  }
   assert.doesNotMatch(r.with.key, /zeebe-pin|hashFiles/);
   const save = steps.find((s) => /actions\/cache\/save@/.test(s.uses ?? '') && s.with?.key === r.with.key);
   assert.ok(save, 'bootstrap cache must be saved under the same key');
+  assert.equal(save.with.path, r.with.path, 'save and restore must cover the same closure');
   assert.match(save.if, /refs\/heads\/main/);
   // Seeded on a full-cache hit too: neither step may be gated on the pin cache.
   assert.doesNotMatch(r.if ?? '', /steps\.restore\./);

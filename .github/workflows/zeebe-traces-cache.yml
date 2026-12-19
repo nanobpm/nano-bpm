@@ -78,8 +78,18 @@ jobs:
       - id: bootstrap
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2/repository/com/soebes
-          key: zeebe-maven-bootstrap-v1
+          # The extension's full resolution closure: the plugin itself plus the
+          # Maven SCM, Plexus and commons artifacts it depends on, and their
+          # parent POMs. Must match the save step below verbatim (guarded).
+          path: |
+            ~/.m2/repository/com/soebes
+            ~/.m2/repository/org/apache/maven
+            ~/.m2/repository/org/apache/apache
+            ~/.m2/repository/org/apache/commons
+            ~/.m2/repository/commons-lang
+            ~/.m2/repository/org/codehaus/plexus
+            ~/.m2/repository/org/sonatype
+          key: zeebe-maven-bootstrap-v2
       - name: Build the pinned Zeebe engine (cold path, network allowed)
         if: steps.restore.outputs.cache-hit != 'true'
         env:
@@ -93,8 +103,18 @@ jobs:
       - if: steps.bootstrap.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: ~/.m2/repository/com/soebes
-          key: zeebe-maven-bootstrap-v1
+          # The extension's full resolution closure: the plugin itself plus the
+          # Maven SCM, Plexus and commons artifacts it depends on, and their
+          # parent POMs. Must match the save step below verbatim (guarded).
+          path: |
+            ~/.m2/repository/com/soebes
+            ~/.m2/repository/org/apache/maven
+            ~/.m2/repository/org/apache/apache
+            ~/.m2/repository/org/apache/commons
+            ~/.m2/repository/commons-lang
+            ~/.m2/repository/org/codehaus/plexus
+            ~/.m2/repository/org/sonatype
+          key: zeebe-maven-bootstrap-v2
       - name: The warmed cache satisfies an offline capture
         if: steps.restore.outputs.cache-hit != 'true'
         env:
