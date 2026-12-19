@@ -585,12 +585,23 @@ mod lease_contract_tests {
         let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
         assert!(matches!(
             &frame,
-            ClientFrame::CollectInstanceFacts { corr: 6, query }
+            ClientFrame::CollectInstanceFacts { corr: 6, query, page: None }
                 if query["kind"] == "activeInstances"
         ));
         assert_eq!(frame.corr(), 6);
         assert!(!frame.is_public());
         assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+        // #3411: the additive paged form.
+        let paged = serde_json::json!({
+            "type": "collectInstanceFacts", "corr": 6,
+            "query": {"kind": "activeInstances"}, "page": {"after": 9, "maxBytes": 100}
+        });
+        let frame: ClientFrame = serde_json::from_value(paged.clone()).unwrap();
+        assert!(matches!(
+            &frame,
+            ClientFrame::CollectInstanceFacts { page: Some(p), .. } if p.after == Some(9)
+        ));
+        assert_eq!(serde_json::to_value(&frame).unwrap(), paged);
     }
 
     /// #3206 review: the filtered decision evaluation listing round-trips its
@@ -1612,6 +1623,12 @@ pub enum ClientFrame {
         corr: u64,
         #[schemars(with = "serde_json::Map<String, Value>")]
         query: Value,
+        /// Additive (#3411): ask for one byte-bounded page of facts after this
+        /// fact-key cursor instead of the whole array; answered with a
+        /// [`collection_page::FactPage`]. Only sent to a peer advertising
+        /// `FEATURE_PAGED_INSTANCE_FACTS`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        page: Option<collection_page::CollectionPageRequest>,
     },
     /// **Intra-cluster only.** A gateway serving `getUsageMetrics` (#3278)
     /// asks each peer for the usage-ledger totals of the partitions it owns
