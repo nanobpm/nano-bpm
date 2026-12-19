@@ -128,3 +128,62 @@ fn a_forwarded_conditional_start_outlasts_a_routing_retry() {
     assert!(deadline > one_retry, "{deadline:?} <= {one_retry:?}");
     assert!(deadline >= write_forward_timeout() + publication_gate_deadline());
 }
+
+#[test]
+fn a_recovery_the_leader_cannot_serve_is_an_unknown_outcome_not_a_retry() {
+    let (status, msg) = forwarded_evaluation_unknown_on_leader();
+    assert_eq!(status, 500);
+    assert!(msg.contains("outcome is unknown"), "{msg}");
+    // Relayed by the gateway unchanged: never turned into a retryable 503.
+    let relayed = forwarded_evaluation_result(Ok(nano_server_raft::peer::PeerResult {
+        status,
+        body: Some(serde_json::Value::String(msg)),
+    }))
+    .err()
+    .unwrap();
+    assert_eq!(relayed.0, 500);
+    assert!(relayed.1.contains("outcome is unknown"));
+}
+
+#[tokio::test]
+async fn a_deduped_forward_applies_once_and_answers_duplicates_and_recoveries() {
+    use crate::forwarded_evaluation_dedupe::Claim;
+    let server = ServerImpl::default();
+    let now = std::time::Instant::now();
+    let reply = || ForwardedEvaluationReply {
+        events: vec![decision_evaluated(0)],
+        decision: None,
+    };
+    let Claim::Run(tx) = server.forwarded_evaluations.claim("id", false, now) else {
+        panic!("first frame runs");
+    };
+    tx.send_replace(Some(Ok(reply())));
+    // A duplicate and a recovery both read the recorded outcome, never
+    // re-applying the command.
+    for recover_only in [false, true] {
+        let claim = server.forwarded_evaluations.claim("id", recover_only, now);
+        let got = server
+            .apply_forwarded_instance_less_create_deduped(
+                Command::EvaluateConditionalStartEvents {
+                    variables: Default::default(),
+                    process_definition_key: None,
+                },
+                Some(claim),
+            )
+            .await
+            .unwrap();
+        assert_eq!(got.events.len(), 1);
+    }
+    let unknown = server.forwarded_evaluations.claim("other", true, now);
+    let err = server
+        .apply_forwarded_instance_less_create_deduped(
+            Command::EvaluateConditionalStartEvents {
+                variables: Default::default(),
+                process_definition_key: None,
+            },
+            Some(unknown),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(err.0, 500);
+}
