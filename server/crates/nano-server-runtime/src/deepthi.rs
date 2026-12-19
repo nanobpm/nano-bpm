@@ -563,6 +563,28 @@ impl DeepthiHandle {
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
     {
+        self.try_with_priority(Priority::High, f).await
+    }
+
+    /// Fallible [`with_low`](DeepthiHandle::with_low): like
+    /// [`try_with`](DeepthiHandle::try_with) but at [`Priority::Low`], for
+    /// off-hot-path reads that must answer an error rather than panic when the
+    /// actor is dead (#3357 review: the usage-metrics ledger read).
+    pub async fn try_with_low<R, F>(&self, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        self.try_with_priority(Priority::Low, f).await
+    }
+
+    /// Fallible [`with_priority`](DeepthiHandle::with_priority): `None` when
+    /// the actor is dead (already, or unwinding with the job still queued).
+    pub async fn try_with_priority<R, F>(&self, priority: Priority, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
         if !self.is_alive() {
             return None;
         }
@@ -580,7 +602,7 @@ impl DeepthiHandle {
                 crate::journal::Commit::detaching(move || drop(undelivered));
             }
         });
-        self.mb.push(Priority::High, job);
+        self.mb.push(priority, job);
         // `Err` means the sender was dropped without answering: the actor is
         // dead and its `AliveGuard` drained the queue (the panic hook already
         // captured the cause).

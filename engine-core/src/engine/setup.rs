@@ -121,6 +121,7 @@ impl Engine {
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -439,6 +440,29 @@ impl Engine {
     /// [`Self::set_deployment_reused_definition`]).
     pub fn deployment_reused_definition(&self) -> bool {
         self.deployment_reused_definition
+    }
+
+    /// Sets whether the NEXT commands stamp `UserTaskAssigned::assigned_at`
+    /// (#3278). The Raft apply loop sets it from each replicated entry's
+    /// `usage_assigned_at` mark, which the leader sets only once every member
+    /// advertises the capability, so a mixed-version group journals the
+    /// legacy (timestamp-free) assignment bytes on every replica. Defaults to
+    /// `true`.
+    pub fn set_usage_assigned_at(&mut self, enabled: bool) {
+        self.usage_assigned_at = enabled;
+    }
+
+    /// The `assigned_at` a `UserTaskAssigned` emitted now carries (#3278):
+    /// the command's clock reading, or `0` ("unknown", the legacy encoding)
+    /// while [`Self::set_usage_assigned_at`] is off. A gated stamp is never
+    /// `0`: at engine clock 0 it reads `1`, so it cannot collide with the
+    /// legacy "untimed" sentinel. 1 ms stays in the same usage bucket as 0.
+    pub(crate) fn assignment_instant(&self) -> u64 {
+        if self.usage_assigned_at {
+            self.now.max(1)
+        } else {
+            0
+        }
     }
 
     /// Whether this partition's retained log/snapshot depends on
@@ -938,6 +962,7 @@ impl Engine {
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,

@@ -680,6 +680,44 @@ impl Partitions {
         totals
     }
 
+    /// Usage-metrics totals (#3278) over the inclusive `[start, end]` window,
+    /// merged across every partition this node owns. Each partition's usage
+    /// ledger lives in its engine state, so the counts include instances whose
+    /// history was since deleted. A gateway merges these with every peer's
+    /// answer for the cluster-wide figure. Runs at `Low` priority, off the hot
+    /// path.
+    ///
+    /// Returns `None` when any owned partition's engine actor is dead (#3357
+    /// review): the read is fallible so the caller answers an unavailable
+    /// error instead of the request panicking on the dead-actor `expect` (or
+    /// when the blocking aggregation task panics).
+    pub async fn usage_totals(
+        &self,
+        start: u64,
+        end: u64,
+    ) -> Option<nanobpmn_engine_core::UsageTotals> {
+        // #3357 review: the actor only takes an O(1) clone of each ledger
+        // (its buckets are a persistent `SharedMap`); the historical scan and
+        // the merge run on a blocking worker, so a wide window never holds
+        // the exclusive engine actor and blocks command processing.
+        let mut ledgers = Vec::new();
+        for h in self.all() {
+            ledgers.push(
+                h.try_with_low(|j: &mut crate::journal::Journal| j.state().usage.clone())
+                    .await?,
+            );
+        }
+        tokio::task::spawn_blocking(move || {
+            let mut totals = nanobpmn_engine_core::UsageTotals::default();
+            for ledger in &ledgers {
+                totals.merge(&ledger.totals(start, end));
+            }
+            totals
+        })
+        .await
+        .ok()
+    }
+
     /// Total runnable (task-job) backlog: the count of *live* jobs — both
     /// `Created` (waiting for a worker) and `Activated` (leased, in-flight at a
     /// worker) — summed across every owned partition. This is the parked-excluded
@@ -739,6 +777,26 @@ mod tests {
         assert!(parts.try_for_create().is_none());
         let parts = spawn_partitions(2);
         assert!(parts.try_for_create().is_some());
+    }
+
+    /// #3357 review: a dead partition actor must make `usage_totals` answer
+    /// `None` (the caller maps it to an unavailable error), never panic on the
+    /// infallible `with_low` dead-actor `expect`.
+    #[test]
+    fn usage_totals_is_none_not_a_panic_when_an_actor_is_dead() {
+        let parts = spawn_partitions(2);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        assert!(rt.block_on(parts.usage_totals(0, u64::MAX)).is_some());
+        parts.all()[1].spawn_job(|_journal| panic!("boom"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while parts.all()[1].is_alive() {
+            assert!(std::time::Instant::now() < deadline, "actor never died");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rt.block_on(parts.usage_totals(0, u64::MAX)).is_none());
     }
 
     #[test]
