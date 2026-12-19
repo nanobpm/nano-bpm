@@ -665,34 +665,20 @@ struct SnapshotBlockers {
     suppressed: AtomicU64,
 }
 
-/// The engine plus its durable event log.
-/// The incremental off-heap validation cache behind
-/// [`Journal::streaming_snapshot_and_rotate`] (#3579). A row the journal wrote
-/// stays present until the journal removes it, which takes its key out of the
-/// off-heap set (and so out of this cache at the next capture's prune). A row
-/// that vanishes externally is caught by the streaming writer, which raises
-/// `signal` so the next capture revalidates every row.
+/// Off-actor off-heap validation state behind
+/// [`Journal::streaming_snapshot_and_rotate`] (#3579). The capture does not peek
+/// rows on the engine actor; the off-actor streaming writer reads every row and
+/// records any key it cannot resolve in `signal`, which the next capture
+/// re-peeks (see [`crate::offheap_validation`]).
 #[derive(Default)]
 struct OffheapValidated {
-    spilled: std::collections::BTreeSet<Key>,
-    cold: std::collections::BTreeSet<Key>,
-    /// Set when the store wiring changes: trust nothing cached.
-    stale: bool,
     signal: crate::offheap_validation::RevalidateSignal,
-    /// Store reads made by capture validation (cost-ratchet observability).
+    /// Store reads made on the engine actor by capture validation
+    /// (cost-ratchet observability).
     reads: u64,
 }
 
-impl OffheapValidated {
-    /// Drops `key`'s cached proof: called whenever its off-heap row is
-    /// (re)written or removed, so a replacement row is re-peeked by the next
-    /// capture instead of inheriting the old row's validation (#3579 review).
-    fn forget(&mut self, key: Key) {
-        self.spilled.remove(&key);
-        self.cold.remove(&key);
-    }
-}
-
+/// The engine plus its durable event log.
 pub struct Journal {
     engine: Engine,
     /// Global partition id this journal's engine owns (0 for single-partition).
@@ -2097,8 +2083,6 @@ impl Journal {
         // pre-cutover legacy host flag is config to re-apply.
         let legacy = self.legacy_lenient_completion;
         self.engine = Engine::from_snapshot(snapshot);
-        // A new engine: no cached off-heap validation describes it (#3579).
-        self.offheap_validated.stale = true;
         self.engine.set_legacy_lenient_completion(legacy);
         self.reset_spill_window();
         // A fresh engine starts with its default envelopes; on a replicated
@@ -2352,8 +2336,6 @@ impl Journal {
         // The REPLICATED lenient flag (#1661) is rebuilt with the durable
         // replay; only the pre-cutover legacy host flag is re-applied.
         self.engine = engine;
-        // A new engine: no cached off-heap validation describes it (#3579).
-        self.offheap_validated.stale = true;
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
         self.reset_spill_window();
@@ -2782,8 +2764,6 @@ impl Journal {
     /// resident); leaving the spill unset keeps the original all-resident
     /// behaviour.
     pub fn set_spill(&mut self, store: Arc<VarSpillStore>, budget: usize) {
-        // New store wiring: nothing a capture validated before holds (#3579).
-        self.offheap_validated.stale = true;
         self.spill = Some(VarSpill {
             store,
             trigger: VarSpillTrigger::Budget(budget),
@@ -3158,8 +3138,6 @@ impl Journal {
     }
 
     pub fn set_varstore(&mut self, store: Arc<VarStore>) {
-        // New store wiring: nothing a capture validated before holds (#3579).
-        self.offheap_validated.stale = true;
         self.engine.set_track_dirty_vars(true);
         // Seed the dirty set with every currently-resident instance so the FIRST
         // lean checkpoint writes the full current variable state into the store.
@@ -3198,8 +3176,6 @@ impl Journal {
         reserve: u64,
         hard_cap: usize,
     ) {
-        // New store wiring: nothing a capture validated before holds (#3579).
-        self.offheap_validated.stale = true;
         self.spill = Some(VarSpill {
             store,
             trigger: VarSpillTrigger::Adaptive {
@@ -3220,8 +3196,6 @@ impl Journal {
     /// instance is rehydrated on demand the moment an event targets it. Set
     /// before serving; leaving it unset keeps every instance resident.
     pub fn set_cold_spill(&mut self, store: Arc<VarSpillStore>, high_water: u64, low_water: u64) {
-        // New store wiring: nothing a capture validated before holds (#3579).
-        self.offheap_validated.stale = true;
         self.cold = Some(ColdSpill {
             store,
             index: ColdIndex::default(),
@@ -4417,7 +4391,6 @@ impl Journal {
                 let Some(snapshot) = self.engine.snapshot_instance(key) else {
                     continue;
                 };
-                self.offheap_validated.forget(key);
                 if store.put_cold(key, &snapshot).is_ok() {
                     // Total: `self.cold` is `Some` for the whole sweep (bound
                     // above and never cleared here).
@@ -4516,7 +4489,6 @@ impl Journal {
                 let Some(snapshot) = self.engine.snapshot_instance(key) else {
                     continue;
                 };
-                self.offheap_validated.forget(key);
                 if store.put_cold(key, &snapshot).is_ok() {
                     // Total: `self.cold` is `Some` for the whole sweep (bound
                     // above and never cleared here).
@@ -4546,7 +4518,6 @@ impl Journal {
         let Some(snapshot) = self.engine.snapshot_instance_unpinned(key) else {
             return false;
         };
-        self.offheap_validated.forget(key);
         if store.put_cold(key, &snapshot).is_err() {
             self.engine.rehydrate_instance(snapshot);
             return false;
@@ -5742,7 +5713,6 @@ impl Journal {
     /// (see `spill_charge`). Every rehydrate outside the shed loop's own
     /// failed-write rollback goes through here.
     fn rehydrate_variables(&mut self, key: Key, variables: Arc<BTreeMap<String, Value>>) {
-        self.offheap_validated.forget(key);
         self.engine.rehydrate_variables(key, variables);
         self.spill_charge = self.spill_charge.saturating_add(1);
     }
@@ -5779,10 +5749,6 @@ impl Journal {
         for key in self.engine.spill_candidates_from(from, over) {
             next_from = key.saturating_add(1);
             if let Some(vars) = self.engine.spill_variables(key) {
-                // Every (re)written off-heap row drops its cached proof, on
-                // BOTH tiers (#3579 review): a lean re-spill after a restore
-                // or engine replacement writes a new row too.
-                self.offheap_validated.forget(key);
                 let ok = if let Some(vstore) = varstore.as_ref() {
                     vstore.put_current(self.partition_id, key, &vars).is_ok()
                 } else if let Some(spill) = spill_store.as_ref() {
@@ -7629,15 +7595,17 @@ impl Journal {
     /// so the whole cold/spilled set is never resident at once on the local
     /// (non-Raft) snapshot path either.
     ///
-    /// Fail-closed exactly like [`snapshot_and_rotate`](Journal::snapshot_and_rotate):
-    /// every off-heap row is validated **before** the seal, but row-at-a-time and
-    /// dropped immediately (never folded into one in-memory snapshot — that would
-    /// recreate the whole-cold-set peak this path exists to avoid, #1463 review).
-    /// A definitively-absent row is quarantined with its journaled
-    /// `VariablesLost` incident before the seal (#1384), and a proven-absent COLD
-    /// key is excluded from the returned `cold_keys` so the streaming writer does
-    /// not reject the lost row on every tick (which would block snapshots and
-    /// compaction forever).
+    /// Fail-closed like [`snapshot_and_rotate`](Journal::snapshot_and_rotate),
+    /// but without peeking every off-heap row on the engine actor (#3579): the
+    /// off-actor writer reads every row and aborts the write on a missing or
+    /// unreadable one (an incomplete snapshot is never sealed), recording the
+    /// key. The NEXT capture re-peeks that key; a definitively-absent row is
+    /// then quarantined with its journaled `VariablesLost` incident before the
+    /// seal (#1384), together with every other lost row (a full sweep), and a
+    /// proven-absent COLD key is excluded from the returned `cold_keys` so the
+    /// streaming writer does not reject the lost row on every tick (which would
+    /// block snapshots and compaction forever). Rows are peeked one at a time
+    /// and dropped (never folded into one in-memory snapshot, #1463 review).
     ///
     /// **Capture→write races (#1463 review):** the returned store handles are
     /// shared `Arc`s, so a command resuming between the capture and the off-thread
@@ -7676,10 +7644,10 @@ impl Journal {
         crate::snapstream::SpillStores,
         u64,
     )> {
-        // Validate + quarantine row-at-a-time (journaling any `VariablesLost`
-        // incident BEFORE the seal), collecting the cold keys proven ABSENT so
-        // they are excluded from the streaming write. No whole-set fold happens
-        // here — each peeked row is dropped before the next is read.
+        // Re-peek only the rows the last streaming write could not resolve
+        // (#3579), quarantining any lost row (journaling its `VariablesLost`
+        // incident BEFORE the seal) and collecting the cold keys proven ABSENT
+        // so they are excluded from the streaming write.
         // Every phase runs ON the engine actor, so its duration is time no
         // command is served. Log each phase so a stalled drain names the phase
         // it is stuck in (#3270), and warn when the whole capture is slow.
@@ -7730,41 +7698,115 @@ impl Journal {
         Some((capture, cold_keys, stores, covered))
     }
 
-    /// The fail-closed, row-at-a-time off-heap validation behind
+    /// The fail-closed off-heap validation behind
     /// [`streaming_snapshot_and_rotate`](Journal::streaming_snapshot_and_rotate)
-    /// (#1463 review): the streaming counterpart of
-    /// [`try_engine_snapshot_quarantining_with_incidents`](Journal::try_engine_snapshot_quarantining_with_incidents)
-    /// that never materializes the whole cold/spilled set.
-    ///
-    /// Every resident spilled instance and every indexed cold row is peeked
-    /// (read + dropped, never folded into one snapshot). An UNREADABLE row fails
-    /// closed (`None` — abort before the seal, retry next tick). A DEFINITIVELY
-    /// ABSENT row is quarantined and its `VariablesLost` incident journaled
-    /// before the seal (local policy; under replicated apply the capture is
-    /// STRICT — an orphan aborts the rotation, #1384 — but is first handed to
-    /// the leader-propose channel so the loss is reported by a replicated
-    /// incident, #1447). Returns the cold keys proven absent (to be excluded
-    /// from the streaming write).
+    /// (#1463 review, #3579). No row is peeked on the engine actor unless the
+    /// last streaming write failed on one: the writer reads every row off the
+    /// actor and records the failing key. Those keys are re-peeked here and the
+    /// pure kernel [`recheck_decision`](crate::offheap_validation::recheck_decision)
+    /// decides: an UNREADABLE row aborts (`None`, retry next tick); a
+    /// DEFINITIVELY ABSENT row runs the full
+    /// [`sweep`](Journal::sweep_offheap_for_streaming), which quarantines every
+    /// lost row before the seal; otherwise the capture proceeds. Returns the cold
+    /// keys proven absent (to be excluded from the streaming write).
     fn validate_offheap_for_streaming(&mut self) -> Option<Vec<Key>> {
+        use crate::offheap_validation::{Recheck, recheck_decision};
+
+        // Off-actor validation (#3579): the streaming writer reads every row
+        // and records any key it could not resolve. Only those keys are peeked
+        // here; a capture with no writer failure makes no store reads at all.
+        let signalled = self.offheap_validated.signal.take();
+        if signalled.is_empty() {
+            self.fold_succeeded();
+            return Some(Vec::new());
+        }
+        let started = std::time::Instant::now();
+        let mut probes = Vec::with_capacity(signalled.len());
+        let mut unreadable: Option<(Key, String)> = None;
+        for &key in &signalled {
+            let (probe, err) = self.probe_offheap(key);
+            if let (Some(err), None) = (err, unreadable.as_ref()) {
+                unreadable = Some((key, err));
+            }
+            probes.push(probe);
+        }
+        let decision = recheck_decision(&probes);
+        tracing::info!(
+            signalled = signalled.len(),
+            decision = ?decision,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "snapshot capture: re-peeked the off-heap rows the last streaming write \
+             could not resolve"
+        );
+        match decision {
+            Recheck::Proceed => {
+                self.fold_succeeded();
+                Some(Vec::new())
+            }
+            Recheck::Abort => {
+                // Keep the keys pending so the retry re-peeks them even if no
+                // writer runs in between.
+                for &key in &signalled {
+                    self.offheap_validated.signal.raise(key);
+                }
+                self.begin_fold();
+                if let Some((key, err)) = unreadable {
+                    self.note_blocker(
+                        key,
+                        Some(&err),
+                        "snapshot: an off-heap row could not be read; aborting this \
+                         snapshot (will retry)",
+                    );
+                }
+                None
+            }
+            Recheck::FullSweep => self.sweep_offheap_for_streaming(),
+        }
+    }
+
+    /// One signalled key's re-peek: whether it is still off-heap, and if so
+    /// whether its row is present, definitively absent, or unreadable (with
+    /// the error).
+    fn probe_offheap(&mut self, key: Key) -> (crate::offheap_validation::Probe, Option<String>) {
+        use crate::offheap_validation::Probe;
+        let spilled = self
+            .engine
+            .instance(key)
+            .is_some_and(|i| i.variables_spilled);
+        let cold = !spilled && self.cold.as_ref().is_some_and(|c| c.index.contains(key));
+        if !spilled && !cold {
+            return (Probe::NotOffheap, None);
+        }
+        self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
+        let peeked = if spilled {
+            self.peek_spilled_variables(key).map(|row| row.is_some())
+        } else {
+            self.peek_cold_instance(key).map(|row| row.is_some())
+        };
+        match peeked {
+            Ok(true) => (Probe::Present, None),
+            Ok(false) => (Probe::Absent, None),
+            Err(err) => (Probe::Unreadable, Some(err)),
+        }
+    }
+
+    /// The full off-heap sweep, run only after a signalled row proved
+    /// definitively absent (a real loss): every resident spilled instance and
+    /// every indexed cold row is peeked (read + dropped), so EVERY lost row is
+    /// quarantined in this one capture. An UNREADABLE row fails closed (`None`
+    /// — abort before the seal, retry next tick). A DEFINITIVELY ABSENT row is
+    /// quarantined and its `VariablesLost` incident journaled before the seal
+    /// (local policy; under replicated apply the capture is STRICT — an orphan
+    /// aborts the rotation, #1384 — but is first handed to the leader-propose
+    /// channel so the loss is reported by a replicated incident, #1447).
+    /// Returns the cold keys proven absent (excluded from the streaming write).
+    fn sweep_offheap_for_streaming(&mut self) -> Option<Vec<Key>> {
         use std::collections::BTreeSet;
         let strict = self.replicated_apply;
         let mut absent_cold: Vec<Key> = Vec::new();
         let mut orphans: BTreeSet<Key> = BTreeSet::new();
 
         self.begin_fold();
-
-        // Incremental (#3579): only rows not proven present by an earlier capture
-        // are peeked; a pending writer failure or new store wiring revalidates
-        // every row. The decision is the pure kernel `rows_to_check`.
-        // Consume BOTH flags unconditionally: a short-circuit would leave
-        // `stale` set and buy a second full revalidation next capture.
-        let signalled = self.offheap_validated.signal.take();
-        let stale = std::mem::take(&mut self.offheap_validated.stale);
-        let revalidate_all = signalled || stale;
-        if revalidate_all {
-            self.offheap_validated.spilled.clear();
-            self.offheap_validated.cold.clear();
-        }
 
         // Resident spilled instances: peek each new payload (dropped immediately).
         let spilled_keys: Vec<Key> = self
@@ -7775,35 +7817,13 @@ impl Journal {
             .filter(|i| i.variables_spilled)
             .map(|i| i.key)
             .collect();
-        // Prune BEFORE validating (#3579 review): an early return on an
-        // unreadable row must not leave keys of instances that left the
-        // off-heap set cached, or the cache grows with completed work
-        // throughout a snapshot outage.
-        {
-            let spilled_now: std::collections::BTreeSet<Key> =
-                spilled_keys.iter().copied().collect();
-            self.offheap_validated
-                .spilled
-                .retain(|k| spilled_now.contains(k));
-        }
-        let spilled_known: Vec<bool> = spilled_keys
-            .iter()
-            .map(|k| self.offheap_validated.spilled.contains(k))
-            .collect();
-        let spilled_check =
-            crate::offheap_validation::rows_to_check(&spilled_known, revalidate_all);
         let validate_started = std::time::Instant::now();
-        let spilled_total = spilled_check.len();
-        for (i, &idx) in spilled_check.iter().enumerate() {
-            let Some(&key) = spilled_keys.get(idx) else {
-                continue;
-            };
+        let spilled_total = spilled_keys.len();
+        for (i, &key) in spilled_keys.iter().enumerate() {
             log_validate_progress("spilled", i, spilled_total, validate_started);
             self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
             match self.peek_spilled_variables(key) {
-                Ok(Some(_)) => {
-                    self.offheap_validated.spilled.insert(key);
-                }
+                Ok(Some(_)) => {}
                 Ok(None) if !strict => {
                     self.note_orphan(
                         key,
@@ -7844,26 +7864,12 @@ impl Journal {
             .as_ref()
             .map(|c| c.index.keys().collect())
             .unwrap_or_default();
-        {
-            let cold_now: std::collections::BTreeSet<Key> = cold_keys.iter().copied().collect();
-            self.offheap_validated.cold.retain(|k| cold_now.contains(k));
-        }
-        let cold_known: Vec<bool> = cold_keys
-            .iter()
-            .map(|k| self.offheap_validated.cold.contains(k))
-            .collect();
-        let cold_check = crate::offheap_validation::rows_to_check(&cold_known, revalidate_all);
-        let cold_total = cold_check.len();
-        for (i, &idx) in cold_check.iter().enumerate() {
-            let Some(&key) = cold_keys.get(idx) else {
-                continue;
-            };
+        let cold_total = cold_keys.len();
+        for (i, &key) in cold_keys.iter().enumerate() {
             log_validate_progress("cold", i, cold_total, validate_started);
             self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
             match self.peek_cold_instance(key) {
-                Ok(Some(())) => {
-                    self.offheap_validated.cold.insert(key);
-                }
+                Ok(Some(())) => {}
                 Ok(None) if !strict => {
                     self.note_orphan(
                         key,
@@ -7894,11 +7900,16 @@ impl Journal {
             }
         }
         self.fold_succeeded();
-
-        // Orphans are never cached as validated (#3579).
-        for key in &orphans {
-            self.offheap_validated.forget(*key);
-        }
+        let swept = validate_started.elapsed();
+        let peeks = spilled_total.saturating_add(cold_total);
+        tracing::warn!(
+            spilled_rows = spilled_total,
+            cold_rows = cold_total,
+            lost_rows = orphans.len(),
+            elapsed_ms = swept.as_millis() as u64,
+            per_peek_us = (swept.as_micros() / (peeks.max(1) as u128)) as u64,
+            "snapshot capture: full off-heap sweep on the engine actor after a lost row"
+        );
 
         // Journal the VariablesLost incident for each orphan BEFORE the seal
         // (#1384), mirroring `try_engine_snapshot_quarantining_with_incidents`.
@@ -7919,8 +7930,9 @@ impl Journal {
     }
 
     /// How many off-heap store reads streaming-capture validation has made
-    /// (#3579): the cost-ratchet observable — it must scale with the rows new
-    /// since the last capture, not with the backlog.
+    /// on the engine actor (#3579): the cost-ratchet observable — zero while no
+    /// streaming write has failed, never proportional to the backlog except in
+    /// the full sweep after a lost row.
     pub fn offheap_validation_reads(&self) -> u64 {
         self.offheap_validated.reads
     }
@@ -14659,11 +14671,11 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// #3579 review: after a snapshot restore, a lean (`VarStore::put_current`)
-    /// re-spill of a key an earlier capture validated writes a NEW row; capture
-    /// validation must re-peek it, so a missing replacement is caught at capture.
+    /// #3579: capture validation reads nothing on the engine actor until a
+    /// streaming write signals a key; then it re-peeks only that key. A
+    /// signalled row that is present costs one read and quarantines nothing.
     #[test]
-    fn lean_respill_after_restore_is_revalidated_at_capture() {
+    fn capture_repeeks_only_signalled_keys() {
         use nanobpmn_engine_core::Value;
 
         let mut journal = Journal::in_memory();
@@ -14674,48 +14686,45 @@ mod tests {
         let _ = journal
             .apply_synced(Command::DeployProcess(demo()))
             .unwrap();
-        let mut vars = std::collections::BTreeMap::new();
-        vars.insert("data".to_string(), Value::Str("p".to_string()));
-        let events = journal
-            .apply_synced(Command::create_instance_with("demo", vars))
-            .unwrap();
-        let key = events.iter().find_map(|e| e.instance_key()).unwrap();
-        let resident = journal.engine.snapshot();
-
+        let mut keys = Vec::new();
+        for i in 0..3 {
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+            let events = journal
+                .apply_synced(Command::create_instance_with("demo", vars))
+                .unwrap();
+            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
+        }
         journal.force_spill_scan();
-        assert!(journal.instance(key).unwrap().variables_spilled);
-        assert!(journal.validate_offheap_for_streaming().is_some());
-        assert!(journal.offheap_validated.spilled.contains(&key));
-
-        // Restore (key resident again), re-spill through the lean path, then
-        // lose the replacement row.
-        journal
-            .restore_engine_from_snapshot(resident)
-            .expect("restore");
-        journal.force_spill_scan();
-        assert!(journal.instance(key).unwrap().variables_spilled);
-        varstore.discard_pending(&[0]).unwrap();
+        assert!(journal.instance(keys[0]).unwrap().variables_spilled);
 
         let before = journal.offheap_validation_reads();
-        let _ = journal.validate_offheap_for_streaming();
-        assert!(
-            journal.offheap_validation_reads() > before,
-            "re-spilled row re-peeked"
+        assert_eq!(journal.validate_offheap_for_streaming(), Some(Vec::new()));
+        assert_eq!(
+            journal.offheap_validation_reads(),
+            before,
+            "no signal, no reads"
         );
-        assert!(
-            !journal.offheap_validated.spilled.contains(&key),
-            "missing replacement row not cached as validated"
+
+        journal.offheap_validated.signal.raise(keys[1]);
+        assert_eq!(journal.validate_offheap_for_streaming(), Some(Vec::new()));
+        assert_eq!(
+            journal.offheap_validation_reads() - before,
+            1,
+            "only the signalled key is re-peeked"
         );
+        assert!(journal.quarantined_orphans().is_empty());
         assert!(
-            !journal.instance(key).unwrap().variables_spilled,
-            "missing replacement row detected (quarantined) at capture"
+            journal.offheap_validated.signal.take().is_empty(),
+            "the signal is consumed"
         );
     }
 
-    /// #3579 review: the same lean re-spill, without any restore, must also drop
-    /// the cached proof (the write path, not the restore, owns invalidation).
+    /// #3579: a signalled key whose row is definitively absent triggers the
+    /// full sweep in the same capture, quarantining EVERY lost row (not one
+    /// row per tick), including lost rows the writer never reached.
     #[test]
-    fn lean_respill_drops_cached_validation() {
+    fn signalled_absent_row_sweeps_and_quarantines_every_lost_row() {
         use nanobpmn_engine_core::Value;
 
         let mut journal = Journal::in_memory();
@@ -14726,26 +14735,37 @@ mod tests {
         let _ = journal
             .apply_synced(Command::DeployProcess(demo()))
             .unwrap();
-        let mut vars = std::collections::BTreeMap::new();
-        vars.insert("data".to_string(), Value::Str("p".to_string()));
-        let events = journal
-            .apply_synced(Command::create_instance_with("demo", vars))
-            .unwrap();
-        let key = events.iter().find_map(|e| e.instance_key()).unwrap();
+        let mut keys = Vec::new();
+        for i in 0..3 {
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+            let events = journal
+                .apply_synced(Command::create_instance_with("demo", vars))
+                .unwrap();
+            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
+        }
         journal.force_spill_scan();
-        assert!(journal.validate_offheap_for_streaming().is_some());
-        assert!(journal.offheap_validated.spilled.contains(&key));
-        // Simulate a re-spill of the same key through the shed path.
-        // Rehydrate directly on the engine (bypassing the journal's own
-        // invalidation) so only the shed path can drop the proof.
-        let payload = varstore.try_get(key).unwrap().expect("spilled row");
-        journal.engine.rehydrate_variables(key, Arc::new(payload));
-        journal.offheap_validated.spilled.insert(key);
-        journal.force_spill_scan();
+        // Lose every pending spill row (none were made durable).
+        varstore.discard_pending(&[0]).unwrap();
+
+        // The writer failed on the first key only (it stops at the first).
+        journal.offheap_validated.signal.raise(keys[0]);
+        let before = journal.offheap_validation_reads();
         assert!(
-            !journal.offheap_validated.spilled.contains(&key),
-            "lean re-spill drops the cached proof"
+            journal.validate_offheap_for_streaming().is_some(),
+            "a local capture quarantines, it does not abort"
         );
+        assert!(
+            journal.offheap_validation_reads() - before > 1,
+            "the absence escalated to the full sweep"
+        );
+        for key in &keys {
+            assert!(
+                journal.quarantined_orphans().contains(key),
+                "lost row {key} quarantined in this capture"
+            );
+            assert!(!journal.instance(*key).unwrap().variables_spilled);
+        }
     }
 
     // #1331 (lean path): a cold-spilled (wholly off-heap) instance must survive a
