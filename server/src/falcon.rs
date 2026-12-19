@@ -2422,23 +2422,13 @@ async fn handle_client_frame_body(
             let keys = server.local_decision_evaluation_keys_json(filter).await;
             conn.send(key_listing_reply(corr, page, keys));
         }
-        ClientFrame::CollectInstanceFacts { corr, query } => {
+        ClientFrame::CollectInstanceFacts { corr, query, page } => {
             // A gateway collecting statistics or a batch selection across
             // every owner (#3282): this node's facts, behind its own Raft
             // fence — or a non-200, never a partial list.
-            let frame = match server.local_instance_facts_json(query).await {
-                Ok(facts) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(facts),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+            // With a `page` request (#3411), one byte-bounded fact page.
+            let facts = server.local_instance_facts_json(query).await;
+            conn.send(fact_listing_reply(corr, page, facts));
         }
         ClientFrame::QueryUsageMetrics {
             corr,
@@ -8977,12 +8967,31 @@ fn key_listing_reply(
     page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
     keys: Result<Vec<u64>, (u16, String)>,
 ) -> ServerFrame {
+    key_listing_reply_within(corr, page, keys, own_page_budget(page.as_ref()))
+}
+
+/// The `CommandResult` answering `CollectInstanceFacts` (#3411): with a `page`
+/// request, one byte-bounded [`nano_falcon_protocol::collection_page::FactPage`];
+/// without one (an older gateway), the legacy whole fact array. An error
+/// answers its non-200 — never a partial list.
+fn fact_listing_reply(
+    corr: u64,
+    page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    facts: Result<Vec<nano_falcon_protocol::collection_page::KeyedFact>, (u16, String)>,
+) -> ServerFrame {
+    fact_listing_reply_within(corr, page, facts, own_page_budget(page.as_ref()))
+}
+
+/// The page byte budget for a reply from this node: its own peer WebSocket
+/// limit, clamped to the requesting gateway's.
+fn own_page_budget(
+    page: Option<&nano_falcon_protocol::collection_page::CollectionPageRequest>,
+) -> usize {
     let own = nano_server_raft::raft_net::max_cluster_ws_message_bytes();
-    let budget = page.as_ref().map_or_else(
+    page.map_or_else(
         || nano_falcon_protocol::collection_page::collection_page_budget(own),
         |req| nano_falcon_protocol::collection_page::request_page_budget(own, req),
-    );
-    key_listing_reply_within(corr, page, keys, budget)
+    )
 }
 
 /// [`key_listing_reply`] with an explicit page byte budget.
@@ -8992,29 +9001,62 @@ fn key_listing_reply_within(
     keys: Result<Vec<u64>, (u16, String)>,
     budget_bytes: usize,
 ) -> ServerFrame {
-    match (keys, page) {
-        (Ok(keys), None) => ServerFrame::CommandResult {
+    listing_reply(corr, page, keys, |keys, req| match req {
+        None => Ok(Value::from(keys)),
+        Some(req) => serde_json::to_value(nano_falcon_protocol::collection_page::page_keys(
+            keys,
+            req.after,
+            budget_bytes,
+        ))
+        .map_err(encode_failed),
+    })
+}
+
+/// [`fact_listing_reply`] with an explicit page byte budget.
+fn fact_listing_reply_within(
+    corr: u64,
+    page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    facts: Result<Vec<nano_falcon_protocol::collection_page::KeyedFact>, (u16, String)>,
+    budget_bytes: usize,
+) -> ServerFrame {
+    listing_reply(corr, page, facts, |facts, req| match req {
+        None => Ok(Value::Array(facts.into_iter().map(|f| f.fact).collect())),
+        Some(req) => {
+            // A single fact over the page budget cannot be sent within the
+            // peer message limit: answer a bounded 413, never an oversized
+            // frame that disconnects the peer (#3411 review).
+            let page =
+                nano_falcon_protocol::collection_page::page_facts(facts, req.after, budget_bytes)
+                    .map_err(|e| (413, e.to_string()))?;
+            serde_json::to_value(page).map_err(encode_failed)
+        }
+    })
+}
+
+/// A page that failed to encode answers 500.
+fn encode_failed(e: serde_json::Error) -> (u16, String) {
+    (500, format!("collection page encode failed: {e}"))
+}
+
+/// The ONE reply shape behind every collection frame: a listing error answers
+/// its non-200, else `encode` (given the page request, if any) is the 200 body;
+/// an encode failure answers 500 — never a partial list.
+fn listing_reply<T>(
+    corr: u64,
+    page: Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    listing: Result<T, (u16, String)>,
+    encode: impl FnOnce(
+        T,
+        Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
+    ) -> Result<Value, (u16, String)>,
+) -> ServerFrame {
+    match listing.and_then(|items| encode(items, page)) {
+        Ok(body) => ServerFrame::CommandResult {
             corr,
             status: 200,
-            body: Some(Value::from(keys)),
+            body: Some(body),
         },
-        (Ok(keys), Some(req)) => {
-            let page =
-                nano_falcon_protocol::collection_page::page_keys(keys, req.after, budget_bytes);
-            match serde_json::to_value(page) {
-                Ok(body) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(body),
-                },
-                Err(e) => ServerFrame::CommandResult {
-                    corr,
-                    status: 500,
-                    body: Some(Value::String(format!("collection page encode failed: {e}"))),
-                },
-            }
-        }
-        (Err((status, message)), _) => ServerFrame::CommandResult {
+        Err((status, message)) => ServerFrame::CommandResult {
             corr,
             status,
             body: Some(Value::String(message)),
@@ -9206,5 +9248,110 @@ mod collection_paging_tests {
             };
             assert_eq!((status, body), (503, Some(serde_json::json!("lagging"))));
         }
+    }
+
+    /// #3411: an owner's whole `CollectInstanceFacts` answer overflows the
+    /// peer WebSocket message limit under the smallest RPC cap, but every
+    /// paged fact frame fits it and the walk collects every fact exactly once.
+    /// Without a page request the reply keeps the legacy bare fact array.
+    #[test]
+    fn paged_fact_replies_fit_the_peer_message_limit() {
+        use nano_falcon_protocol::collection_page::{FactPage, KeyedFact, collect_paged_facts};
+        let ws_cap = ws_message_bytes_for_rpc_cap(rpc_cap_from_config(Some(1)));
+        let facts: Vec<KeyedFact> = (0..20_000u64)
+            .map(|i| {
+                let key = 2_251_799_813_685_248 + i * 3;
+                KeyedFact {
+                    key,
+                    fact: serde_json::json!({"key": key, "ancestorKeys": [], "activeIncidentKeys": []}),
+                }
+            })
+            .collect();
+        let budget = collection_page_budget(ws_cap);
+        let whole = serde_json::to_string(&fact_listing_reply_within(
+            1,
+            None,
+            Ok(facts.clone()),
+            budget,
+        ))
+        .unwrap();
+        assert!(whole.len() > ws_cap, "the fixture must overflow the limit");
+        let ServerFrame::CommandResult { body, .. } =
+            fact_listing_reply_within(1, None, Ok(facts[..2].to_vec()), budget)
+        else {
+            panic!("a command result");
+        };
+        assert_eq!(
+            body,
+            Some(serde_json::json!([facts[0].fact, facts[1].fact]))
+        );
+
+        let mut pages = 0usize;
+        let got = {
+            let mut walk =
+                std::pin::pin!(collect_paged_facts(ws_cap, |req: CollectionPageRequest| {
+                    pages += 1;
+                    let frame = fact_listing_reply_within(
+                        7,
+                        Some(req),
+                        Ok(facts.clone()),
+                        request_page_budget(ws_cap, &req),
+                    );
+                    let wire = serde_json::to_string(&frame).unwrap();
+                    assert!(
+                        wire.len() <= ws_cap,
+                        "page frame {} > limit {ws_cap}",
+                        wire.len()
+                    );
+                    let ServerFrame::CommandResult {
+                        status: 200,
+                        body: Some(body),
+                        ..
+                    } = frame
+                    else {
+                        panic!("a 200 page");
+                    };
+                    std::future::ready(serde_json::from_value::<FactPage>(body).map_err(|_| ()))
+                }));
+            let mut cx = std::task::Context::from_waker(std::task::Waker::noop());
+            let std::task::Poll::Ready(got) = walk.as_mut().poll(&mut cx) else {
+                panic!("ready fetches complete in one poll");
+            };
+            got
+        };
+        assert_eq!(got.unwrap(), facts);
+        assert!(pages > 1, "the walk paged");
+        let ServerFrame::CommandResult { status, .. } = fact_listing_reply_within(
+            1,
+            Some(CollectionPageRequest::default()),
+            Err((503, "lagging".into())),
+            64,
+        ) else {
+            panic!("a command result");
+        };
+        assert_eq!(status, 503);
+    }
+
+    /// #3411 review: one fact larger than the page budget answers a bounded
+    /// 413 — a small frame — instead of an oversized page that would
+    /// disconnect the peer on every attempt.
+    #[test]
+    fn oversized_single_fact_answers_bounded_413() {
+        let big = nano_falcon_protocol::collection_page::KeyedFact {
+            key: 1,
+            fact: serde_json::json!({"activeIncidentKeys": (0..5000u64).collect::<Vec<_>>()}),
+        };
+        let budget = 4096;
+        let frame = fact_listing_reply_within(
+            1,
+            Some(CollectionPageRequest::default()),
+            Ok(vec![big]),
+            budget,
+        );
+        assert!(serde_json::to_string(&frame).unwrap().len() <= budget);
+        let ServerFrame::CommandResult { status, .. } = frame else {
+            panic!("a command result");
+        };
+        assert_eq!(status, 413);
     }
 }
