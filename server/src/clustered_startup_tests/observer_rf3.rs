@@ -903,8 +903,7 @@ async fn promote_observer_endpoint_requires_an_explicit_generation() {
 #[test]
 fn a_voter_refusing_the_handshake_counts_as_reachable() {
     use nano_server_raft::peer::PeerError;
-    assert!(crate::promotion_witness_answered(&Ok(true)));
-    assert!(!crate::promotion_witness_answered(&Ok(false)));
+    assert!(crate::promotion_witness_answered(&Ok(())));
     assert!(crate::promotion_witness_answered(&Err(PeerError::Refused(
         "observer set mismatch".into()
     ))));
@@ -921,4 +920,13 @@ fn a_voter_refusing_the_handshake_counts_as_reachable() {
     ] {
         assert!(!crate::promotion_witness_answered(&Err(e)));
     }
+}
+
+/// #3590 closer look: a fresh probe whose handshake completed proves the voter
+/// answered, even if its lane closed before the verdict was read. Counting it
+/// as lost would let the promotion proceed beside a live voter (fail open).
+#[test]
+fn a_completed_handshake_whose_lane_has_since_closed_counts_as_answered() {
+    let probe: Result<(), nano_server_raft::peer::PeerError> = Ok(());
+    assert!(crate::promotion_witness_answered(&probe));
 }

@@ -27540,11 +27540,7 @@ impl ServerImpl {
         // that refused an earlier attempt opened the breaker, and reading that
         // cooldown as "unreachable" would let an immediate retry promote
         // beside the live, refusing voter.
-        let probe = self
-            .peers
-            .link_fresh_probe(node)
-            .await
-            .map(|link| link.is_connected());
+        let probe = self.peers.link_fresh_probe(node).await.map(|_link| ());
         promotion_witness_answered(&probe)
     }
 
@@ -40628,14 +40624,15 @@ pub(crate) struct ObserverPromotion {
 }
 
 /// The manual observer-promotion liveness verdict for one voter (#3590),
-/// from a link attempt: `Ok(connected)`, or the link error. Only a definite
+/// from a link attempt: `Ok(())` when the handshake completed (the voter
+/// answered, even if its lane has closed since), or the link error. Only a definite
 /// non-answer counts as unreachable; a peer that answered and refused the
 /// link ([`nano_server_raft::peer::PeerError::peer_answered`]) is alive, and a local setup
 /// failure that never dialled proves nothing, so the promotion fails closed beside either
 /// ([`nano_server_raft::peer::PeerError::proves_unreachable`]).
-fn promotion_witness_answered(probe: &Result<bool, nano_server_raft::peer::PeerError>) -> bool {
+fn promotion_witness_answered(probe: &Result<(), nano_server_raft::peer::PeerError>) -> bool {
     match probe {
-        Ok(connected) => *connected,
+        Ok(()) => true,
         Err(e) => !e.proves_unreachable(),
     }
 }
