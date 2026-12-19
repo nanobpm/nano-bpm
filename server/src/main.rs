@@ -2655,8 +2655,13 @@ pub struct ServerImpl {
     /// `promotion_epoch` lock when it adopts another leader's epoch, and only
     /// a successful install of a rebuilt group for `p` clears it. While marked,
     /// the registered group is still the OLD lineage labelled with the NEW
-    /// epoch, so every read-index fence on `p` fails closed.
-    promotion_adoption_pending: Arc<std::sync::Mutex<std::collections::HashSet<u64>>>,
+    /// epoch, so every read-index fence on `p` fails closed. The value is the
+    /// adoption generation: an install clears the mark only when it observed
+    /// that generation after taking the rebuild lock, so a rebuild that began
+    /// before a newer adoption (an in-flight recovery) cannot clear it.
+    promotion_adoption_pending: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
+    /// Monotonic source of adoption generations for `promotion_adoption_pending`.
+    promotion_adoption_generation: Arc<std::sync::atomic::AtomicU64>,
     /// Opt-in (`NANOBPMN_RECLAIM_HANDOFF=1`): on rejoin, reclaim a statically-owned
     /// partition led by a reachable failover incumbent by REQUESTING an openraft
     /// leadership hand-off (the incumbent adds us as a learner, catches us up, then
@@ -3490,8 +3495,9 @@ impl ServerImpl {
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             promotion_adoption_pending: Arc::new(std::sync::Mutex::new(
-                std::collections::HashSet::new(),
+                std::collections::HashMap::new(),
             )),
+            promotion_adoption_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
                 .ok()
                 .as_deref()
@@ -12641,13 +12647,34 @@ impl ServerImpl {
 
     /// Registers a rebuilt group for partition `p` and binds the adopted
     /// promotion epoch to it (#3479 review): from here the epoch labels the
-    /// group it was adopted for, so the adoption mark is cleared.
-    fn install_raft_group(&self, p: u64, part: Arc<crate::raft::RaftPartition>) {
+    /// group it was adopted for, so the adoption mark is cleared — but only
+    /// when `observed` (from [`Self::promotion_adoption_token`], read after the
+    /// rebuild lock was taken) is still the pending adoption. A rebuild that
+    /// started before a newer adoption leaves that adoption marked.
+    fn install_raft_group(&self, p: u64, part: Arc<crate::raft::RaftPartition>, observed: u64) {
         self.raft.insert(part);
+        let mut pending = self
+            .promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.get(&p).is_some_and(|g| *g == observed) {
+            pending.remove(&p);
+        }
+    }
+
+    /// The adoption generation pending for `p` (0 when none). Read it AFTER
+    /// taking `p`'s rebuild lock and pass it to [`Self::install_raft_group`].
+    fn promotion_adoption_token(&self, p: u64) -> u64 {
+        let _epochs = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         self.promotion_adoption_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .remove(&p);
+            .get(&p)
+            .copied()
+            .unwrap_or(0)
     }
 
     /// Whether partition `p` adopted a promotion epoch whose rebuilt group is
@@ -12661,7 +12688,7 @@ impl ServerImpl {
         self.promotion_adoption_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .contains(&p)
+            .contains_key(&p)
     }
 
     /// This node's view of partition `p`'s read lineage (#3479 review): its
@@ -28078,6 +28105,7 @@ impl ServerImpl {
         // then the new core is built and registered — never two live cores for one
         // partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let adoption_token = self.promotion_adoption_token(p);
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
         let topology = self.engine.topology().clone();
@@ -28131,7 +28159,7 @@ impl ServerImpl {
             tracing::error!("leader-durable: promote partition {p} failed to initialize: {e}");
             return;
         }
-        self.install_raft_group(p, part.clone());
+        self.install_raft_group(p, part.clone(), adoption_token);
         metrics::record_promote(p);
         // Block until this fresh single-voter group has actually elected itself
         // (its `current_leader` metric reads `me`) before returning. A sole voter
@@ -28939,10 +28967,14 @@ impl ServerImpl {
                 if leader_node != me {
                     // Marked under the epoch lock, so no fence can read the
                     // new epoch on the old group without seeing the mark.
+                    let generation = self
+                        .promotion_adoption_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .saturating_add(1);
                     self.promotion_adoption_pending
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
-                        .insert(p);
+                        .insert(p, generation);
                 }
                 (true, false)
             } else {
@@ -29458,6 +29490,7 @@ impl ServerImpl {
         // partition: the old core is fully shut down and awaited, then the new core
         // is built and registered — never two live cores for one partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let adoption_token = self.promotion_adoption_token(p);
         // Test-only overlap probe: entering the critical section increments the
         // depth, leaving it decrements. The rebuild lock keeps this at most 1; a
         // concurrent rebuild that slipped past the lock would push it to 2.
@@ -29488,7 +29521,7 @@ impl ServerImpl {
             .await
         {
             Ok(part) => {
-                self.install_raft_group(p, Arc::new(part));
+                self.install_raft_group(p, Arc::new(part), adoption_token);
                 let _ = leader_node;
                 true
             }
@@ -29537,6 +29570,7 @@ impl ServerImpl {
         // Serialize against a concurrent promote / rebuild-as-receiver of the
         // SAME partition (#1455): never two live cores for one partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let adoption_token = self.promotion_adoption_token(p);
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
         // Re-check under the lock: a recovery that queued behind a concurrent
@@ -29698,7 +29732,7 @@ impl ServerImpl {
         };
         match rebuilt {
             Ok(part) => {
-                self.install_raft_group(p, Arc::new(part));
+                self.install_raft_group(p, Arc::new(part), adoption_token);
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {
