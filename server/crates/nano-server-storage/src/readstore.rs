@@ -938,6 +938,16 @@ impl ReadModel {
             .collect()
     }
 
+    /// The call-activity children of `parent` on every shard (#3643): a
+    /// child can be projected on a different shard than its parent, so the
+    /// one-step walk fans out like the other instance-scoped readers.
+    pub fn child_process_instance_keys(&self, parent: Key) -> Vec<Key> {
+        self.shards
+            .iter()
+            .flat_map(|s| s.child_process_instance_keys(parent))
+            .collect()
+    }
+
     /// The OPEN jobs (`Created`/`Activated`) of every shard — or of one
     /// process instance — read through each shard's open-row partial index
     /// (#3634), never the retained terminal history.
