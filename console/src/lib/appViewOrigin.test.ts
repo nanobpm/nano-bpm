@@ -4,6 +4,7 @@ import {
   appEmbedPlaceholder,
   appEmbedState,
   appFrameOrigin,
+  appFrameReferrerPolicy,
   appFrameSrc,
 } from "./appViewOrigin.ts";
 
@@ -39,4 +40,14 @@ test("a running app with its origin still loading is not shown as stopped", () =
   assert.doesNotMatch(appEmbedPlaceholder("loading").title, /Start the app/);
   assert.doesNotMatch(appEmbedPlaceholder("loading").card, /Start the app/);
   assert.match(appEmbedPlaceholder("stopped").card, /Start the app/);
+});
+
+test("only the handoff frame sends a same-origin referrer", () => {
+  assert.equal(appFrameReferrerPolicy(null), "no-referrer");
+  assert.equal(appFrameReferrerPolicy(undefined), "no-referrer");
+  assert.equal(appFrameReferrerPolicy(""), "no-referrer");
+  assert.equal(
+    appFrameReferrerPolicy("https://apps.example.com"),
+    "same-origin",
+  );
 });

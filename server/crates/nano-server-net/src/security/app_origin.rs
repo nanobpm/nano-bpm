@@ -16,24 +16,28 @@
 //!   1. `GET {HANDOFF_PREFIX}{name}` (console origin, signed in) records a
 //!      pending handoff and sends the browser to the app origin's
 //!      `…/{name}/begin`;
-//!   2. `begin` makes sure the browser holds its app-origin browser
-//!      credential ([`APP_COOKIE`], minted and set here when absent), binds
-//!      the credential's digest to the handoff and sends the browser back to
-//!      the console with a new one-time handle;
+//!   2. `begin` binds the handoff to the browser's app-origin credential
+//!      ([`APP_COOKIE`]) when it holds a grant of that console session, else
+//!      to a bootstrap credential ([`BOOT_COOKIE`], set here), which
+//!      authorizes nothing, and sends the browser back to the console with a
+//!      new one-time handle;
 //!   3. the console (only for the same console session) mints the single-use
 //!      token and returns a page that `POST`s it to `…/{name}/redeem` on the
 //!      app origin, which redeems it only when the browser presents the bound
-//!      credential, and records the app grant server-side.
+//!      credential, and records the app grant server-side. A handoff bound to
+//!      a bootstrap credential gets its [`APP_COOKIE`] minted and set here, so
+//!      no credential carrying a grant is issued before the console step
+//!      proves this browser holds the console session.
 //!
 //!   [`APP_COOKIE`] is a `__Host-` HttpOnly cookie (host-only, `Path=/`), so a
 //!   sibling host can never plant one; a plain `nano_app` cookie is never read.
-//!   It is written only once per browser (at its first `begin`) and never per
-//!   app, so overlapping handoffs and redemptions for different apps cannot
+//!   It is written only at a first-time redemption and never per app, so
+//!   overlapping handoffs and redemptions for different apps cannot
 //!   overwrite each other's state: each grant is a separate server-side entry
-//!   keyed by (credential, app). Two first-time handoffs that overlap before
-//!   the browser holds a credential all get the
-//!   same one: `begin` reuses the credential it already minted for that
-//!   console session (see `Handoffs::fresh`), so the cookie never changes
+//!   keyed by (credential, app). Overlapping first-time handoffs of one
+//!   console session share one bootstrap credential, and every redemption
+//!   bound to it sets the same app credential (see `Handoffs::fresh`), so the
+//!   cookie never changes
 //!   mid-flight. A grant is valid only for its app's proxy
 //!   path on the app origin, and only while the console session it was minted
 //!   from is live (logout revokes it). [`AppSessionProvider`] abstains everywhere else, so
@@ -70,6 +74,12 @@ pub const APP_COOKIE: &str = "__Host-nano_app";
 /// this name may have been planted by a sibling host); still a gateway cookie,
 /// so it is never forwarded to an app.
 pub const LEGACY_APP_COOKIE: &str = "nano_app";
+/// The bootstrap cookie a first-time `begin` sets on the app origin (a
+/// browser holding no [`APP_COOKIE`] of the console session). It binds the
+/// handoff to the browser but authorizes nothing: no grant is ever recorded
+/// under it. The app credential is minted and set only by `redeem`, after
+/// the console step proved the same browser holds the console session.
+pub const BOOT_COOKIE: &str = "__Host-nano_app_boot";
 /// Handoff routes: `GET {HANDOFF_PREFIX}{name}` (console origin),
 /// `GET {HANDOFF_PREFIX}{name}/begin` and `POST {HANDOFF_PREFIX}{name}/redeem`
 /// (app origin). Under the auth prefix, so the gate lets them through; each
@@ -219,13 +229,24 @@ pub fn app_cookie(id: &str) -> String {
     format!("{APP_COOKIE}={id}; Path=/; HttpOnly; Secure; SameSite=Lax")
 }
 
+/// The `Set-Cookie` value for bootstrap credential `id` ([`BOOT_COOKIE`]).
+pub fn boot_cookie(id: &str) -> String {
+    format!("{BOOT_COOKIE}={id}; Path=/; HttpOnly; Secure; SameSite=Lax")
+}
+
+/// The request's one distinct value of cookie `name`, or `None` when it has
+/// none or several distinct ones.
+fn single_cookie<'a>(headers: &'a HeaderMap, name: &'a str) -> Option<&'a str> {
+    let mut values = cookie_values(headers, name);
+    let first = values.next()?;
+    (!first.is_empty() && values.all(|v| v == first)).then_some(first)
+}
+
 /// The request's one distinct [`APP_COOKIE`] value, or `None` when it has
 /// none or several distinct ones (ambiguous: see
 /// [`AppSessions::lookup_request`]).
 pub fn single_app_cookie(headers: &HeaderMap) -> Option<&str> {
-    let mut values = cookie_values(headers, APP_COOKIE);
-    let first = values.next()?;
-    (!first.is_empty() && values.all(|v| v == first)).then_some(first)
+    single_cookie(headers, APP_COOKIE)
 }
 
 fn digest(id: &str) -> [u8; 32] {
@@ -263,6 +284,9 @@ struct Handoff {
     stage: Stage,
     /// The digest of the browser credential it is bound to (set by `begin`).
     browser: Option<[u8; 32]>,
+    /// Whether `browser` is a bootstrap credential ([`BOOT_COOKIE`]) rather
+    /// than an app credential: `redeem` then mints the app credential.
+    boot: bool,
     /// The digest of its current handle (the `begin` handle, the console
     /// return handle, then the redemption token).
     handle: [u8; 32],
@@ -285,16 +309,29 @@ struct Handoffs {
     /// Every slot in expiry order (the TTL is constant). Entries already
     /// redeemed or evicted are skipped when they reach the front.
     expiry: VecDeque<(u64, [u8; 32])>,
-    /// The browser credential a first-time `begin` (no [`APP_COOKIE`]) last
-    /// minted for each console session, and when it lapses. Another
-    /// first-time `begin` of the same console session within
-    /// [`HANDOFF_TTL_SECS`] reuses it instead of minting, so overlapping
-    /// first-time handoffs in one browser all set the same cookie and every
-    /// handoff stays bound to the credential the browser ends up holding.
+    /// The first-time credentials of each console session (see [`Fresh`]).
+    /// Another first-time `begin` of the same console session within
+    /// [`HANDOFF_TTL_SECS`] reuses the bootstrap instead of minting, so
+    /// overlapping first-time handoffs in one browser all set the same
+    /// bootstrap cookie, and their redemptions all set the same app cookie.
     /// Each reuse extends it by the TTL, so it outlives every handoff bound
-    /// to it. Only a `begin` carrying a live handle of that console session
-    /// can obtain it.
-    fresh: HashMap<SessionKey, (String, u64)>,
+    /// to it.
+    fresh: HashMap<SessionKey, Fresh>,
+}
+
+/// One console session's first-time credentials.
+struct Fresh {
+    /// The bootstrap credential `begin` hands out ([`BOOT_COOKIE`]). Only a
+    /// `begin` carrying a live handle of the console session can obtain it,
+    /// and it authorizes nothing.
+    boot: String,
+    /// The app credential the first redemption bound to `boot` minted (the
+    /// console step having proved the browser holds the console session);
+    /// later redemptions bound to `boot` reuse it. Never handed out by
+    /// `begin`.
+    cred: Option<String>,
+    /// When it lapses.
+    until: u64,
 }
 
 impl std::fmt::Debug for Handoffs {
@@ -363,22 +400,47 @@ impl Handoffs {
     /// capacity the expired entries are dropped, and when none expired
     /// `candidate` is returned unrecorded (only a later overlapping
     /// first-time handoff then loses its race, as before this cache).
-    fn fresh_credential(&mut self, key: SessionKey, candidate: String, now: u64) -> String {
+    fn fresh_boot(&mut self, key: SessionKey, candidate: String, now: u64) -> String {
         let until = now.saturating_add(HANDOFF_TTL_SECS);
-        if let Some((cred, at)) = self.fresh.get_mut(&key)
-            && *at > now
+        if let Some(f) = self.fresh.get_mut(&key)
+            && f.until > now
         {
-            *at = until;
-            return cred.clone();
+            f.until = until;
+            return f.boot.clone();
         }
         self.fresh.remove(&key);
         if self.fresh.len() >= MAX_HANDOFFS {
-            self.fresh.retain(|_, (_, at)| *at > now);
+            self.fresh.retain(|_, f| f.until > now);
         }
         if self.fresh.len() < MAX_HANDOFFS {
-            self.fresh.insert(key, (candidate.clone(), until));
+            self.fresh.insert(
+                key,
+                Fresh {
+                    boot: candidate.clone(),
+                    cred: None,
+                    until,
+                },
+            );
         }
         candidate
+    }
+
+    /// The app credential for a redemption of console session `key` bound
+    /// to bootstrap digest `boot`: the one an earlier redemption bound to the
+    /// same bootstrap minted, else `candidate`, recorded for reuse.
+    fn fresh_app_credential(
+        &mut self,
+        key: &SessionKey,
+        boot: &[u8; 32],
+        candidate: String,
+        now: u64,
+    ) -> String {
+        match self.fresh.get_mut(key) {
+            Some(f) if f.until > now && digest(&f.boot) == *boot => {
+                f.cred.get_or_insert(candidate).clone()
+            }
+            _ => candidate,
+        }
     }
 
     /// Drops expired tokens: amortised O(1) per minted token.
@@ -548,6 +610,7 @@ impl AppSessions {
                 console_origin: console_origin.to_string(),
                 stage: Stage::Begun,
                 browser: None,
+                boot: false,
                 handle: [0; 32],
             },
         );
@@ -642,18 +705,19 @@ impl AppSessions {
 
     /// Step 2 (app origin): binds the handoff of `begin` handle `handle` to a
     /// browser credential, and returns the console return handle, the console
-    /// origin, the credential and whether the browser must be sent it.
+    /// origin, the credential and whether it is a bootstrap credential the
+    /// browser must be sent ([`BOOT_COOKIE`]).
     ///
-    /// The browser's `existing` credential is reused only when the gateway
-    /// issued it to the console session that started this handoff: it is that
-    /// session's live first-time credential (see [`Handoffs::fresh`]) or holds
-    /// a grant of that session. Any other value — one the gateway never
-    /// issued (planted by app code on the app origin), or one issued to an
-    /// earlier, revoked console session — is replaced by a gateway-minted
-    /// credential, so a grant is never recorded under a credential a third
-    /// party may know or one revocation already ended. One lock covers the
-    /// lookup, the choice and the bind, so overlapping first-time `begin`s of
-    /// one console session always get the same credential.
+    /// The browser's `existing` app credential is reused only when it holds a
+    /// grant of the console session that started this handoff. Otherwise —
+    /// none, one the gateway never issued (planted by app code on the app
+    /// origin), or one issued to an earlier, revoked console session — the
+    /// handoff is bound to the console session's bootstrap credential (see
+    /// [`Fresh`]), which authorizes nothing: `begin` never hands out a
+    /// credential carrying grants, since it has not yet verified that this
+    /// browser holds the console session. One lock covers the lookup, the
+    /// choice and the bind, so overlapping first-time `begin`s of one console
+    /// session always get the same bootstrap.
     pub fn bind_begin_at(
         &self,
         handle: &str,
@@ -678,21 +742,17 @@ impl AppSessions {
             t.remove_handle(&old);
             return None;
         };
-        let owned = existing.filter(|b| {
-            t.fresh
-                .get(&key)
-                .is_some_and(|(cred, at)| *at > now && cred == b)
-                || self.holds_grant_of(b, &key)
-        });
-        let (cred, set) = match owned {
+        let owned = existing.filter(|b| self.holds_grant_of(b, &key));
+        let (cred, boot) = match owned {
             Some(b) => (b.to_string(), false),
-            None => (t.fresh_credential(key, candidate, now), true),
+            None => (t.fresh_boot(key, candidate, now), true),
         };
         let h = t.rekey(&old, digest(&next))?;
         h.browser = Some(digest(&cred));
+        h.boot = boot;
         h.stage = Stage::Bound;
         let origin = h.console_origin.clone();
-        Some((next, origin, cred, set))
+        Some((next, origin, cred, boot))
     }
 
     /// Whether browser credential `browser` holds a grant of console session
@@ -715,19 +775,47 @@ impl AppSessions {
         .map(|(token, _)| token)
     }
 
-    /// Redeems `token` for app `app` from the browser presenting credential
-    /// `browser`: consumes it (even on mismatch) and records the grant of
-    /// `browser` for `app`. Returns `None` when the token is unknown,
-    /// expired, for another app, bound to another browser, or its console
-    /// session has ended.
-    pub fn redeem_at(&self, token: &str, app: &str, browser: &str, now: u64) -> Option<()> {
+    /// [`Self::redeem_with_at`] for a browser presenting `browser` as both
+    /// its app and its bootstrap credential (tests).
+    #[cfg(test)]
+    pub(crate) fn redeem_at(&self, token: &str, app: &str, browser: &str, now: u64) -> Option<()> {
+        self.redeem_with_at(token, app, Some(browser), Some(browser), now)
+            .map(|_| ())
+    }
+
+    /// Redeems `token` for app `app` from the browser presenting app
+    /// credential `existing` and bootstrap credential `boot`: consumes it
+    /// (even on mismatch) and records the grant for `app`. A handoff bound
+    /// to `existing` grants it; one bound to `boot` grants an app credential
+    /// minted now (shared by every redemption bound to the same bootstrap),
+    /// which the browser must be sent. Returns the credential granted and
+    /// whether it is new, or `None` when the token is unknown, expired, for
+    /// another app, bound to another browser, or its console session has
+    /// ended.
+    pub fn redeem_with_at(
+        &self,
+        token: &str,
+        app: &str,
+        existing: Option<&str>,
+        boot: Option<&str>,
+        now: u64,
+    ) -> Option<(String, bool)> {
+        let candidate = random_token(32)?;
         let handoff = self.take(token, Stage::Issued, app, now)?;
-        if handoff.browser? != digest(browser) {
+        let bound = handoff.browser?;
+        let presented = if handoff.boot { boot } else { existing }?;
+        if bound != digest(presented) {
             return None;
         }
         let key = handoff.session;
         self.console.lookup_key_at(&key, now)?;
-        let d = grant_key(browser, app);
+        let (cred, set) = if handoff.boot {
+            let mut t = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
+            (t.fresh_app_credential(&key, &bound, candidate, now), true)
+        } else {
+            (presented.to_string(), false)
+        };
+        let d = grant_key(&cred, app);
         let mut s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         // A re-redemption replaces this browser's grant for `app`.
         s.remove(&d);
@@ -761,7 +849,8 @@ impl AppSessions {
             .entry(key)
             .or_default()
             .push_back((d, app.to_string()));
-        Some(())
+        drop(s);
+        Some((cred, set))
     }
 
     /// The principal and console session key of app session `id` for app
@@ -1028,8 +1117,8 @@ async fn handoff_start(
 }
 
 /// `GET {HANDOFF_PREFIX}{name}/begin` on the app origin (step 2): binds the
-/// handoff to this browser's credential ([`APP_COOKIE`], minted and set when
-/// absent) and sends the browser back to the console with a new one-time handle.
+/// handoff to this browser's credential ([`APP_COOKIE`] when it holds a grant
+/// of the console session, else the bootstrap [`BOOT_COOKIE`], set here) and sends the browser back to the console with a new one-time handle.
 async fn handoff_begin(
     State(apps): State<Arc<AppSessions>>,
     Path(name): Path<String>,
@@ -1047,14 +1136,12 @@ async fn handoff_begin(
         return refused(StatusCode::BAD_REQUEST, "invalid app name");
     }
     // Reuse the browser's credential, so its grants for other apps (and
-    // its other handoffs in flight) stay valid; mint one only when absent.
-    // A browser with none gets the credential already minted for its
-    // console session's first-time handoffs (see `Handoffs::fresh`), so
+    // its other handoffs in flight) stay valid. A browser without one of
+    // this console session gets the session's bootstrap credential (see
+    // `Handoffs::fresh`), which authorizes nothing until `redeem`, so
     // overlapping first-time handoffs never change its cookie mid-flight.
-    // A credential the gateway did not issue to this console session is
-    // replaced (see `AppSessions::bind_begin_at`).
     let existing = single_app_cookie(&headers);
-    let Some((back, console, browser, set)) =
+    let Some((back, console, browser, boot)) =
         q.h.as_deref()
             .and_then(|h| apps.bind_begin_at(h, &name, existing, now_secs()))
     else {
@@ -1066,7 +1153,7 @@ async fn handoff_begin(
         super::console_login::query_encode(&back),
         super::console_login::query_encode(&next)
     ));
-    if set && let Ok(v) = HeaderValue::from_str(&app_cookie(&browser)) {
+    if boot && let Ok(v) = HeaderValue::from_str(&boot_cookie(&browser)) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
     resp
@@ -1094,15 +1181,26 @@ async fn handoff_redeem(
     let Some(token) = f.token.as_deref() else {
         return refused(StatusCode::UNAUTHORIZED, "missing handoff token");
     };
-    // No cookie is written here: the grant is server-side, so concurrent
-    // redemptions for different apps cannot overwrite each other.
-    // Without a credential the token is still consumed (no browser binds to
-    // the empty one).
-    let browser = single_app_cookie(&headers).unwrap_or("");
-    if apps.redeem_at(token, &name, browser, now_secs()).is_none() {
+    // The grant is server-side, so concurrent redemptions for different
+    // apps cannot overwrite each other. A handoff bound to a bootstrap
+    // credential gets its app credential only here, after the console step:
+    // every redemption bound to the same bootstrap gets the same one, so
+    // overlapping first-time handoffs write the same cookie. Without a
+    // credential the token is still consumed.
+    let Some((cred, set)) = apps.redeem_with_at(
+        token,
+        &name,
+        single_app_cookie(&headers),
+        single_cookie(&headers, BOOT_COOKIE),
+        now_secs(),
+    ) else {
         return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff token");
+    };
+    let mut resp = landing_page(&sanitize_next(&name, f.next.as_deref()));
+    if set && let Ok(v) = HeaderValue::from_str(&app_cookie(&cred)) {
+        resp.headers_mut().append(header::SET_COOKIE, v);
     }
-    landing_page(&sanitize_next(&name, f.next.as_deref()))
+    resp
 }
 
 /// The script of [`redeem_form`], allowed by its CSP hash.
@@ -1555,10 +1653,18 @@ pub async fn origin_guard(
             .uri()
             .path_and_query()
             .map_or_else(|| path.clone(), |p| p.as_str().to_string());
-        return see_other(&format!(
+        // This hop stays on the console origin, so it keeps a same-origin
+        // referrer: the handoff reads it as provenance when the browser sends
+        // no Fetch Metadata. Cross-host redirects keep `no-referrer`.
+        let mut resp = see_other(&format!(
             "{HANDOFF_PREFIX}{name}?next={}",
             super::console_login::query_encode(&target)
         ));
+        resp.headers_mut().insert(
+            header::REFERRER_POLICY,
+            HeaderValue::from_static("same-origin"),
+        );
+        return resp;
     }
     // A pass-through app-view response on the console origin must never be
     // stored by a shared cache: a cached copy could later be served to a

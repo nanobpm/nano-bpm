@@ -23,6 +23,7 @@ import {
   appEmbedState,
   appFrameOrigin,
   appFrameSrc,
+  appFrameReferrerPolicy,
 } from "../lib/appViewOrigin";
 import { decideAppViewMessage, isOnAppRoute } from "../lib/appViewMessage";
 
@@ -583,10 +584,11 @@ export default function AppView({
           // Sandboxed embed of the app's own UI. `allow-same-origin` keeps
           // the app on its real origin so its fetches/cookies work: the
           // console origin by default (posture A), or the separate app origin
-          // when configured (#2854), where it holds no console session; `referrerpolicy=same-origin` sends
-          // a referrer only to the console origin (the handoff's provenance
-          // signal when a browser lacks Fetch Metadata) and never leaks
-          // console URLs to another origin. No `allow-top-navigation` — a framed app
+          // when configured (#2854), where it holds no console session. The
+          // referrer policy is `same-origin` only for the handoff (its
+          // provenance signal when a browser lacks Fetch Metadata) and
+          // `no-referrer` otherwise, so a same-origin embed never forwards the
+          // console URL to the app backend. No `allow-top-navigation` — a framed app
           // can't navigate the studio away.
           //
           // `allow-popups-to-escape-sandbox` pairs with `allow-popups`: an
@@ -607,7 +609,7 @@ export default function AppView({
           onLoad={postTheme}
           className="min-h-0 flex-1 border-0 bg-app"
           sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-downloads"
-          referrerPolicy="same-origin"
+          referrerPolicy={appFrameReferrerPolicy(appOrigin)}
         />
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center bg-inset px-6 text-center text-sm text-fg-muted">

@@ -205,26 +205,30 @@ async fn begin_url(app: &axum::Router, session_cookie: &str, name: &str) -> (Str
 }
 
 /// Step 2 from the browser holding `jar`: the console return URL and the
-/// browser's app-origin cookie (`name=value`) afterwards.
+/// browser's app-origin cookies (`name=value[; name=value]`) afterwards.
+/// `begin` never sets the app credential: a browser without one gets only
+/// the bootstrap credential, which authorizes nothing.
 async fn begin(app: &axum::Router, path: &str, jar: Option<&str>) -> (String, String) {
     let r = send(app, get(APP_HOST, path, jar)).await;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    let state = match jar {
-        Some(j) => {
-            assert!(
-                set_cookie(&r, APP_COOKIE).is_none(),
-                "an existing browser credential is never rewritten"
-            );
-            j.to_string()
-        }
-        None => {
-            let set = set_cookie(&r, APP_COOKIE).expect("browser credential");
+    assert!(
+        set_cookie(&r, APP_COOKIE).is_none(),
+        "begin never sets the app credential"
+    );
+    let state = match (jar, set_cookie(&r, BOOT_COOKIE)) {
+        (Some(j), None) => j.to_string(),
+        (jar, Some(set)) => {
             for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/;"] {
                 assert!(set.contains(attr), "{set}");
             }
             assert!(!set.contains("Domain"), "host-only: {set}");
-            set.split(';').next().unwrap().to_string()
+            let boot = set.split(';').next().unwrap().to_string();
+            match jar {
+                Some(j) => format!("{j}; {boot}"),
+                None => boot,
+            }
         }
+        (None, None) => panic!("a fresh browser gets a bootstrap credential"),
     };
     (location(&r), state)
 }
@@ -302,16 +306,23 @@ async fn hand_off(app: &axum::Router, session_cookie: &str, name: &str) -> Strin
         StatusCode::OK,
         "a page, not a cross-site redirect"
     );
-    assert!(
-        set_cookie(&r, APP_COOKIE).is_none(),
-        "redemption writes no cookie: the grant is server-side"
-    );
+    // A first-time redemption sets the app credential; the bootstrap
+    // credential authorizes nothing.
+    let jar = match set_cookie(&r, APP_COOKIE) {
+        Some(set) => {
+            for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/;"] {
+                assert!(set.contains(attr), "{set}");
+            }
+            set.split(';').next().unwrap().to_string()
+        }
+        None => s.state.clone(),
+    };
     let page = body(r).await;
     assert!(
         page.contains(&format!("url=/console/app-view/{name}/x?q=1\"")),
         "{page}"
     );
-    s.state
+    jar
 }
 
 /// The #2854 acceptance test: with isolation configured, an embedded app (its
@@ -1853,10 +1864,10 @@ fn advancing_a_handoff_keeps_its_quota_slot_and_expiry() {
 }
 
 /// Review #3371 (round 6): two FIRST-TIME handoffs that overlap in one
-/// browser (no app cookie yet). The second `begin` reuses the credential the
-/// first minted for this console session, so both set the same cookie and
-/// the cookie never changes mid-flight; both redemptions succeed and leave
-/// the browser authenticated to both apps under that one credential.
+/// browser (no app cookie yet). The second `begin` reuses the bootstrap
+/// credential the first minted for this console session, and both
+/// redemptions set the same app credential, so no cookie changes
+/// mid-flight; both leave the browser authenticated to both apps under it.
 #[tokio::test]
 async fn overlapping_first_time_handoffs_without_a_cookie_both_authenticate() {
     let login = login(Some("https://apps.example.com"));
@@ -1870,17 +1881,38 @@ async fn overlapping_first_time_handoffs_without_a_cookie_both_authenticate() {
         let ba = begin(&app, &pa, None).await;
         let bb = begin(&app, &pb, None).await;
         assert_eq!(ba.1, bb.1, "{a}/{b}: overlapping begins set one cookie");
-        let jar = bb.1.clone();
+        let boot = bb.1.clone();
         let sa = finish_handoff(&app, &cookie, a, ba.0, ba.1).await;
         let sb = finish_handoff(&app, &cookie, b, bb.0, bb.1).await;
-        for (name, s) in [(a, &sa), (b, &sb)] {
+        // Both redemptions set the same app credential (the browser may
+        // send it on the second, or not yet: either way it is the same).
+        let mut set = Vec::new();
+        for (name, s, jar) in [(a, &sa, boot.clone()), (b, &sb, boot.clone())] {
             let r = send(
                 &app,
                 post_form(APP_HOST, &redeem_path(name), &redeem_body(s), Some(&jar)),
             )
             .await;
             assert_eq!(r.status(), StatusCode::OK, "{a}/{b}: redeem {name}");
+            let c = set_cookie(&r, APP_COOKIE).expect("first-time redemption sets it");
+            set.push(c.split(';').next().unwrap().to_string());
         }
+        assert_eq!(
+            set[0], set[1],
+            "{a}/{b}: overlapping redemptions set one cookie"
+        );
+        let jar = set[0].clone();
+        // The bootstrap credential alone reaches no app.
+        let r = send(
+            &app,
+            get(APP_HOST, &format!("/console/app-view/{a}/x"), Some(&boot)),
+        )
+        .await;
+        assert_ne!(
+            r.status(),
+            StatusCode::OK,
+            "{a}/{b}: bootstrap authorizes nothing"
+        );
         for name in [a, b] {
             let r = send(
                 &app,
@@ -2002,10 +2034,10 @@ fn app_admission_is_pinned_to_the_captured_session() {
 }
 
 /// Review #3371 (round 7): `begin` reuses the browser's app cookie only when
-/// the gateway issued it to the console session starting the handoff. A
-/// value planted by app code (never issued) or one issued to an earlier,
-/// revoked console session is replaced by a fresh gateway-minted credential,
-/// and never receives a grant.
+/// it holds a grant of the console session starting the handoff. A value
+/// planted by app code (never issued) or one issued to an earlier, revoked
+/// console session is ignored: the handoff binds to a bootstrap credential,
+/// and the redemption sets a fresh gateway-minted app credential.
 #[tokio::test]
 async fn begin_never_binds_an_unissued_or_revoked_credential() {
     let login = login(Some("https://apps.example.com"));
@@ -2015,12 +2047,9 @@ async fn begin_never_binds_an_unissued_or_revoked_credential() {
     let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
     let planted = format!("{APP_COOKIE}=attacker-known-value");
     let (_, path) = begin_url(&app, &cookie, "acme").await;
-    let r = send(&app, get(APP_HOST, &path, Some(&planted))).await;
-    assert_eq!(r.status(), StatusCode::SEE_OTHER);
-    let set = set_cookie(&r, APP_COOKIE).expect("a fresh credential replaces it");
-    let fresh = set.split(';').next().unwrap().to_string();
-    assert_ne!(fresh, planted);
-    let s = finish_handoff(&app, &cookie, "acme", location(&r), fresh.clone()).await;
+    let (back, state) = begin(&app, &path, Some(&planted)).await;
+    assert_ne!(state, planted, "a bootstrap credential is set");
+    let s = finish_handoff(&app, &cookie, "acme", back, state.clone()).await;
     let redeem = |jar: String| {
         let body = redeem_body(&s);
         let app = app.clone();
@@ -2030,13 +2059,16 @@ async fn begin_never_binds_an_unissued_or_revoked_credential() {
                 post_form(APP_HOST, &redeem_path("acme"), &body, Some(&jar)),
             )
             .await
-            .status()
         }
     };
-    assert_eq!(redeem(planted.clone()).await, StatusCode::UNAUTHORIZED);
-    // (the token was consumed by the refused attempt; hand off again)
+    // The planted value alone does not redeem (the token is consumed).
+    assert_eq!(
+        redeem(planted.clone()).await.status(),
+        StatusCode::UNAUTHORIZED
+    );
     let jar = hand_off(&app, &cookie, "acme").await;
     assert_ne!(jar, planted);
+    assert!(jar.starts_with(&format!("{APP_COOKIE}=")), "{jar}");
     let r = send(
         &app,
         get(APP_HOST, "/console/app-view/acme/x", Some(&planted)),
@@ -2050,9 +2082,25 @@ async fn begin_never_binds_an_unissued_or_revoked_credential() {
     let m = login.sessions().create(alice(), None).unwrap();
     let cookie2 = format!("{}={}", session::SESSION_COOKIE, m.id);
     let (_, path) = begin_url(&app, &cookie2, "acme").await;
-    let r = send(&app, get(APP_HOST, &path, Some(&jar))).await;
-    let set = set_cookie(&r, APP_COOKIE).expect("a revoked credential is replaced");
-    let renewed = set.split(';').next().unwrap().to_string();
+    let (back, state) = begin(&app, &path, Some(&jar)).await;
+    assert_ne!(
+        state, jar,
+        "a revoked credential gets a bootstrap credential"
+    );
+    let s2 = finish_handoff(&app, &cookie2, "acme", back, state.clone()).await;
+    let r = send(
+        &app,
+        post_form(
+            APP_HOST,
+            &redeem_path("acme"),
+            &redeem_body(&s2),
+            Some(&state),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let renewed = set_cookie(&r, APP_COOKIE).expect("a revoked credential is replaced");
+    let renewed = renewed.split(';').next().unwrap().to_string();
     assert_ne!(renewed, jar);
     let r = send(&app, get(APP_HOST, "/console/app-view/acme/x", Some(&jar))).await;
     assert_ne!(
@@ -2060,6 +2108,56 @@ async fn begin_never_binds_an_unissued_or_revoked_credential() {
         StatusCode::OK,
         "the old credential stays invalid"
     );
+}
+
+/// Review #3371 (round 13): `begin` never hands out a credential carrying a
+/// grant. A browser that obtains a console session's `begin` link (and so its
+/// bootstrap credential) but never completes the console step holds nothing
+/// usable, even after the console session's own browser redeems handoffs
+/// bound to the same bootstrap credential.
+#[tokio::test]
+async fn begin_never_hands_out_a_credential_with_grants() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    // The victim's browser completes a first-time handoff.
+    let jar = hand_off(&app, &cookie, "acme").await;
+    // Another browser runs `begin` for a handoff of the same console session
+    // (a leaked link) and is refused at the console step it cannot pass.
+    let (_, path) = begin_url(&app, &cookie, "acme").await;
+    let (_, other) = begin(&app, &path, None).await;
+    assert!(other.starts_with(&format!("{BOOT_COOKIE}=")), "{other}");
+    // Then the victim hands off again, without its app cookie (cleared), so
+    // its handoff binds to the same bootstrap credential.
+    let (_, path) = begin_url(&app, &cookie, "acme").await;
+    let (back, state) = begin(&app, &path, None).await;
+    assert_eq!(state, other, "same console session: same bootstrap");
+    let s = finish_handoff(&app, &cookie, "acme", back, state.clone()).await;
+    let r = send(
+        &app,
+        post_form(
+            APP_HOST,
+            &redeem_path("acme"),
+            &redeem_body(&s),
+            Some(&state),
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::OK);
+    let granted = set_cookie(&r, APP_COOKIE).expect("app credential set at redeem");
+    let granted = granted.split(';').next().unwrap().to_string();
+    for (who, c) in [("victim", &granted), ("victim (first)", &jar)] {
+        let r = send(&app, get(APP_HOST, "/console/app-view/acme/x", Some(c))).await;
+        assert_eq!(r.status(), StatusCode::OK, "{who}");
+    }
+    // The other browser holds only the bootstrap credential: no access.
+    let r = send(
+        &app,
+        get(APP_HOST, "/console/app-view/acme/x", Some(&other)),
+    )
+    .await;
+    assert_ne!(r.status(), StatusCode::OK, "bootstrap authorizes nothing");
 }
 
 /// Review #3371 (round 7): a same-origin form POST under `no-referrer` sends
@@ -2327,4 +2425,29 @@ async fn app_host_on_another_port_is_misdirected_not_console() {
         .body(Body::empty())
         .unwrap();
     assert_eq!(send(&app, req).await.status(), StatusCode::OK);
+}
+
+/// Review #3371 (round 13): the console-origin redirect of an app-view
+/// request into the handoff stays on the console origin, so it keeps a
+/// same-origin referrer (the handoff's provenance signal without Fetch
+/// Metadata); the cross-host hops keep `no-referrer`.
+#[tokio::test]
+async fn app_view_redirect_into_the_handoff_keeps_a_same_origin_referrer() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let r = send(
+        &app,
+        get(CONSOLE_HOST, "/console/app-view/acme/x", Some(&cookie)),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert!(location(&r).starts_with(HANDOFF_PREFIX), "{}", location(&r));
+    assert_eq!(r.headers()[header::REFERRER_POLICY], "same-origin");
+    // Step 1 sends the browser to another host: no referrer.
+    let start = format!("{HANDOFF_PREFIX}acme?next=%2Fconsole%2Fapp-view%2Facme%2Fx");
+    let r = send(&app, get(CONSOLE_HOST, &start, Some(&cookie))).await;
+    assert_eq!(r.status(), StatusCode::SEE_OTHER);
+    assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
 }

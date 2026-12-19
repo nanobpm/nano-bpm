@@ -34,6 +34,18 @@ export function appFrameSrc(
   return `${APP_HANDOFF_PREFIX}${encodeURIComponent(name)}?next=${encodeURIComponent(appSrc)}`;
 }
 
+/**
+ * The iframe `referrerpolicy` for that `src`: `same-origin` only when the frame
+ * starts at the console-origin handoff (whose provenance check reads the
+ * referrer when a browser lacks Fetch Metadata); otherwise `no-referrer`, so a
+ * same-origin embed never forwards the console URL to the app backend.
+ */
+export function appFrameReferrerPolicy(
+  appOrigin: string | null | undefined,
+): "same-origin" | "no-referrer" {
+  return appOrigin ? "same-origin" : "no-referrer";
+}
+
 /** What the app view's UI pane shows. */
 export type AppEmbedState = "embed" | "loading" | "stopped";
 

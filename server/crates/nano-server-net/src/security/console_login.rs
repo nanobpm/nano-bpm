@@ -62,11 +62,12 @@ pub const DEFAULT_RETURN: &str = "/console/";
 pub const SESSION_PATH: &str = "/console/auth/session";
 
 /// The cookies the gateway owns: never forwarded to a proxied app (#2706).
-pub const GATEWAY_COOKIES: [&str; 4] = [
+pub const GATEWAY_COOKIES: [&str; 5] = [
     super::session::SESSION_COOKIE,
     LOGIN_BINDING_COOKIE,
     super::app_origin::APP_COOKIE,
     super::app_origin::LEGACY_APP_COOKIE,
+    super::app_origin::BOOT_COOKIE,
 ];
 
 /// How a request-logging layer (e.g. `DEBUG_REST`) may show a request: the

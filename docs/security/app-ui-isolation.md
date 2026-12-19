@@ -40,13 +40,14 @@ Set `[security.console] app-origin`. The gateway then:
   1. With a live console session, the gateway records a pending handoff for
      that session and app and redirects the frame to
      `https://<app-origin>/console/auth/app-handoff/<name>/begin`.
-  2. `begin` makes sure the browser holds its app-origin browser credential
-     (the `__Host-nano_app` cookie, `HttpOnly; Secure; SameSite=Lax; Path=/`,
-     host-only; set here only when the browser has none, and never rewritten
-     afterwards; a browser with none gets the credential `begin` already
-     minted for that console session within the handoff TTL, so overlapping
-     first-time handoffs all set the same cookie), binds the credential to the handoff and redirects back to
-     the console handoff URL.
+  2. `begin` binds the handoff to the browser's app-origin credential (the
+     `__Host-nano_app` cookie, `HttpOnly; Secure; SameSite=Lax; Path=/`,
+     host-only) when it holds a grant of that console session. Otherwise it
+     binds it to a bootstrap credential (the `__Host-nano_app_boot` cookie,
+     same attributes), which authorizes nothing; overlapping first-time
+     handoffs of one console session within the handoff TTL all get the same
+     one. `begin` never sets `__Host-nano_app`. It then redirects back to the
+     console handoff URL.
   3. The console mints the redemption token only for the console session that
      started the handoff, and answers with a page that `POST`s it to
      `https://<app-origin>/console/auth/app-handoff/<name>/redeem`. The token
@@ -55,9 +56,11 @@ Set `[security.console] app-origin`. The gateway then:
 
   Redemption succeeds only when the browser presents the credential the token
   was bound to, so a token minted for one user cannot sign another browser
-  in. It records the grant (credential, app) on the gateway, writes no cookie
-  (so overlapping handoffs and redemptions for different apps cannot
-  overwrite each other), and returns a small page that navigates to the app. That navigation starts on the app origin, so the app
+  in. It records the grant (credential, app) on the gateway. A handoff bound to
+  a bootstrap credential gets its `__Host-nano_app` credential minted and set
+  here, after the console step proved the browser holds the console session;
+  every redemption bound to the same bootstrap credential sets the same one,
+  so overlapping handoffs cannot overwrite each other. It returns a small page that navigates to the app. That navigation starts on the app origin, so the app
   request is same-origin (a plain redirect would still count as same-site,
   coming from the console). A sibling host cannot plant a `__Host-` cookie,
   and a plain `nano_app` cookie is never read. An app-view request whose
@@ -82,9 +85,10 @@ Set `[security.console] app-origin`. The gateway then:
   at all (`404`), and on the console origin the credential is not read. A
   grant is valid only while the console session it came from is live: signing
   out of the console revokes it, and a proxied app WebSocket ends with the
-  session. `/begin` reuses the browser's credential only when the gateway
-  issued it to the same console session; any other value is replaced by a new
-  one. The proxy never forwards `__Host-nano_app` or `nano_app` to the app.
+  session. `/begin` reuses the browser's credential only when it holds a grant of the
+  same console session; any other value is ignored and a new one is set at
+  redemption. The proxy never forwards `__Host-nano_app`,
+  `__Host-nano_app_boot` or `nano_app` to the app.
 - **Moves browsers off the console origin.** A browser request (one with a
   `Sec-Fetch-*` header or the console session cookie) to
   `/console/app-view/…` on the console origin is redirected (`GET`, `303`) into
@@ -124,7 +128,7 @@ gateway does:
   exempt from that rule.
 - **App responses cannot touch the gateway's cookies.** The app-view proxy
   drops any `Set-Cookie` from an app that names `__Host-nano_session`,
-  `__Host-nano_login`, `__Host-nano_app` or `nano_app`
+  `__Host-nano_login`, `__Host-nano_app`, `__Host-nano_app_boot` or `nano_app`
   (in any letter case), on either origin, so
   an app cannot log the user out or plant a session. Only the gateway's own
   `__Host-` cookies are guaranteed host-only: the `__Host-` prefix forbids a
