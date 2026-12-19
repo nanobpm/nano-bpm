@@ -4,8 +4,9 @@
 //! A plain `BTreeMap` / `BTreeSet` / `VecDeque` / `HashMap` / `Vec` field makes
 //! the snapshot clone O(n) in that collection again. The check reads the
 //! declared field types from source, so a new deep-cloned field fails here the
-//! moment it is declared. Inner values (e.g. a small per-key `BTreeMap`) are
-//! cloned only on a path copy and are out of scope.
+//! moment it is declared. A deep collection nested inside a shared one
+//! (`SharedMap<K, BTreeMap<..>>`) counts too: the first post-snapshot
+//! mutation of its entry clones it whole.
 #![allow(
     clippy::unwrap_used,
     clippy::expect_used,
@@ -41,13 +42,14 @@ const STRUCTS: &[(&str, &str)] = &[
         include_str!("../src/global_listeners.rs"),
         "GlobalTaskListenerState",
     ),
+    (include_str!("../src/state/types.rs"), "DeferredStartQueue"),
 ];
 
 /// Fields that are deliberately not shared, each bounded by construction.
 const ALLOWED: &[(&str, &str)] = &[
-    // The staged install of ONE in-flight deployment: bounded by a single
-    // deployment's size and emptied when it commits.
-    ("State", "staged_deployment_install"),
+    // Per-job inner `Vec`: capped at `SETTLED_TOKENS_PER_JOB_CAP` lease tokens,
+    // so a path copy clones a constant-size value.
+    ("State", "settled_jobs"),
 ];
 
 const DEEP: &[&str] = &[
@@ -98,10 +100,17 @@ fn fields(src: &str, name: &str) -> Vec<(String, String)> {
 }
 
 fn is_deep(ty: &str) -> bool {
-    let ty = ty.trim_start_matches('[');
-    let ty = ty.strip_prefix("Option<").unwrap_or(ty);
-    let ty = ty.strip_prefix("std::collections::").unwrap_or(ty);
-    DEEP.iter().any(|p| ty.starts_with(p))
+    // Any occurrence, not only the outermost type: a deep collection nested
+    // in a shared one (`SharedMap<K, BTreeMap<..>>`) is deep-cloned whole on
+    // the first post-snapshot mutation of its entry (#3730 review).
+    DEEP.iter().any(|p| {
+        ty.match_indices(p).any(|(i, _)| {
+            !ty[..i]
+                .chars()
+                .next_back()
+                .is_some_and(|c| c.is_alphanumeric() || c == '_')
+        })
+    })
 }
 
 #[test]
@@ -124,11 +133,11 @@ fn snapshot_cloned_collections_are_structurally_shared() {
 
 #[test]
 fn guard_detects_a_deep_field() {
-    let src = "pub struct S {\n    /// doc\n    pub a: crate::shared_map::SharedMap<u64, u64>,\n    pub b:\n        std::collections::BTreeMap<u64, u64>,\n    c: [BTreeSet<(u64, u64)>; 3],\n}\n";
+    let src = "pub struct S {\n    /// doc\n    pub a: crate::shared_map::SharedMap<u64, u64>,\n    pub b:\n        std::collections::BTreeMap<u64, u64>,\n    c: [BTreeSet<(u64, u64)>; 3],\n    d: SharedMap<String, BTreeMap<String, u64>>,\n    e: SharedMap<String, MyVec<u64>>,\n}\n";
     let deep: Vec<_> = fields(src, "S")
         .into_iter()
         .filter(|(_, ty)| is_deep(ty))
         .map(|(f, _)| f)
         .collect();
-    assert_eq!(deep, ["b", "c"]);
+    assert_eq!(deep, ["b", "c", "d"]);
 }

@@ -3186,8 +3186,8 @@ pub struct DeferredMessageStart {
 /// slot numbers are a replica-local detail.
 #[derive(Clone, Debug, Default)]
 pub struct DeferredStartQueue {
-    entries: BTreeMap<u64, DeferredMessageStart>,
-    slot_by_key: BTreeMap<Key, u64>,
+    entries: SharedMap<u64, DeferredMessageStart>,
+    slot_by_key: SharedMap<Key, u64>,
     next_slot: u64,
 }
 
@@ -3360,9 +3360,9 @@ pub struct State {
     /// pre-#2387 encoding.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Vec::is_empty")
+        serde(default, skip_serializing_if = "SharedQueue::is_empty")
     )]
-    pub staged_deployment_install: Vec<crate::event::Event>,
+    pub staged_deployment_install: SharedQueue<crate::event::Event>,
     /// The unit id the staging buffer holds records of (#2387; `0` when
     /// empty): a `Continue`/`Commit` batch of any other unit stages and
     /// publishes nothing. Omitted when `0`, like the buffer.
@@ -3514,7 +3514,7 @@ pub struct State {
     /// partition. `serde(default)` so older snapshots deserialize with none.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_release_outbox:
-        SharedMap<Key, BTreeMap<u64, crate::engine::resource_deletion::ReleaseOutboxEntry>>,
+        SharedMap<Key, SharedMap<u64, crate::engine::resource_deletion::ReleaseOutboxEntry>>,
     /// #3209 (Zeebe `DRAINING`): deletions accepted on this partition while
     /// instances of the process definition were still live here, by resource
     /// key. The definition refuses new instances while it drains; the
@@ -3710,7 +3710,7 @@ pub struct State {
         feature = "serde",
         serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub message_start_locks: SharedMap<String, BTreeMap<String, Key>>,
+    pub message_start_locks: SharedMap<String, SharedMap<String, Key>>,
     /// Keyed cross-partition start dispatches this (sender) partition
     /// emitted but whose delivery the target has not yet acknowledged (#2404):
     /// `delivery_key` → the exact [`crate::Event::StartInstanceDispatched`].
@@ -3736,7 +3736,7 @@ pub struct State {
         feature = "serde",
         serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub message_start_deferred: SharedMap<String, BTreeMap<String, DeferredStartQueue>>,
+    pub message_start_deferred: SharedMap<String, SharedMap<String, DeferredStartQueue>>,
     /// Expiry index of [`State::message_start_deferred`] (#2204):
     /// `(deadline, message key)` → the `(process_id, correlation_key)` queues
     /// holding it, so the TTL sweep costs `O(expired × log n)` instead of a
@@ -3747,7 +3747,7 @@ pub struct State {
     /// `MessageStartDeferredRemoved` appliers. In-memory only: rebuilt by
     /// [`State::rebuild_message_expiry_indexes`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub deferred_starts_by_deadline: SharedMap<(u64, Key), BTreeSet<(String, String)>>,
+    pub deferred_starts_by_deadline: SharedMap<(u64, Key), SharedSet<(String, String)>>,
     /// Deadline of each deferred start, by `(process_id, correlation_key,
     /// message key)` (#2204): locates its
     /// [`State::deferred_starts_by_deadline`] entry on removal (the removal
@@ -5138,10 +5138,10 @@ impl State {
     fn derive_deferred_start_indexes(
         &self,
     ) -> (
-        SharedMap<(u64, Key), BTreeSet<(String, String)>>,
+        SharedMap<(u64, Key), SharedSet<(String, String)>>,
         SharedMap<(String, String, Key), u64>,
     ) {
-        let mut by_deadline: SharedMap<(u64, Key), BTreeSet<(String, String)>> = SharedMap::new();
+        let mut by_deadline: SharedMap<(u64, Key), SharedSet<(String, String)>> = SharedMap::new();
         let mut deadlines = SharedMap::new();
         for (process_id, by_key) in &self.message_start_deferred {
             for (correlation_key, queue) in by_key {
