@@ -196,8 +196,23 @@ fn connect_error(e: tokio_tungstenite::tungstenite::Error) -> PeerError {
                 PeerError::Refused(format!("HTTP error: {status}: {body}"))
             }
         }
+        // A TLS handshake rejection (#3590 review): the peer accepted the
+        // TCP connection and answered the handshake, so it is ALIVE even
+        // though the link is refused (e.g. a CA mismatch). Counting it as
+        // unreachable would let an observer promote beside a live quorum.
+        Error::Tls(e) => PeerError::Refused(format!("TLS handshake rejected: {e}")),
+        Error::Io(io) if is_tls_rejection(&io) => {
+            PeerError::Refused(format!("TLS handshake rejected: {io}"))
+        }
         other => PeerError::Connect(other.to_string()),
     }
+}
+
+/// Whether an I/O error carries a rustls protocol/certificate error, i.e. the
+/// peer answered the TLS handshake (tokio-rustls surfaces those as `Io`).
+fn is_tls_rejection(io: &std::io::Error) -> bool {
+    io.get_ref()
+        .is_some_and(|inner| inner.is::<nano_server_net::cluster_tls::rustls::Error>())
 }
 
 /// A peer's answer to a forwarded unary command — the `status`/`body` of its
@@ -3191,6 +3206,25 @@ mod tests {
             .body(Some(b"version boundary".to_vec()))
             .expect("response");
         let refused = connect_error(tokio_tungstenite::tungstenite::Error::Http(Box::new(resp)));
+        let tls_io = connect_error(tokio_tungstenite::tungstenite::Error::Io(
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                nano_server_net::cluster_tls::rustls::Error::InvalidCertificate(
+                    nano_server_net::cluster_tls::rustls::CertificateError::UnknownIssuer,
+                ),
+            ),
+        ));
+        assert!(
+            tls_io.peer_answered(),
+            "a TLS cert rejection proves the voter answered: {tls_io:?}"
+        );
+        let plain_io = connect_error(tokio_tungstenite::tungstenite::Error::Io(
+            std::io::ErrorKind::ConnectionRefused.into(),
+        ));
+        assert!(
+            !plain_io.peer_answered(),
+            "a TCP refusal is unreachability: {plain_io:?}"
+        );
         assert!(matches!(&refused, PeerError::Refused(m) if m.contains("version boundary")));
         assert!(refused.peer_answered());
         let dead = PeerLink::connect("http://127.0.0.1:1")
