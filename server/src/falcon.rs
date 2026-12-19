@@ -8780,7 +8780,8 @@ fn key_listing_reply_within(
             keys,
             req.after,
             budget_bytes,
-        )),
+        ))
+        .map_err(encode_failed),
     })
 }
 
@@ -8793,12 +8794,21 @@ fn fact_listing_reply_within(
 ) -> ServerFrame {
     listing_reply(corr, page, facts, |facts, req| match req {
         None => Ok(Value::Array(facts.into_iter().map(|f| f.fact).collect())),
-        Some(req) => serde_json::to_value(nano_falcon_protocol::collection_page::page_facts(
-            facts,
-            req.after,
-            budget_bytes,
-        )),
+        Some(req) => {
+            // A single fact over the page budget cannot be sent within the
+            // peer message limit: answer a bounded 413, never an oversized
+            // frame that disconnects the peer (#3411 review).
+            let page =
+                nano_falcon_protocol::collection_page::page_facts(facts, req.after, budget_bytes)
+                    .map_err(|e| (413, e.to_string()))?;
+            serde_json::to_value(page).map_err(encode_failed)
+        }
     })
+}
+
+/// A page that failed to encode answers 500.
+fn encode_failed(e: serde_json::Error) -> (u16, String) {
+    (500, format!("collection page encode failed: {e}"))
 }
 
 /// The ONE reply shape behind every collection frame: a listing error answers
@@ -8811,18 +8821,13 @@ fn listing_reply<T>(
     encode: impl FnOnce(
         T,
         Option<nano_falcon_protocol::collection_page::CollectionPageRequest>,
-    ) -> Result<Value, serde_json::Error>,
+    ) -> Result<Value, (u16, String)>,
 ) -> ServerFrame {
-    match listing.map(|items| encode(items, page)) {
-        Ok(Ok(body)) => ServerFrame::CommandResult {
+    match listing.and_then(|items| encode(items, page)) {
+        Ok(body) => ServerFrame::CommandResult {
             corr,
             status: 200,
             body: Some(body),
-        },
-        Ok(Err(e)) => ServerFrame::CommandResult {
-            corr,
-            status: 500,
-            body: Some(Value::String(format!("collection page encode failed: {e}"))),
         },
         Err((status, message)) => ServerFrame::CommandResult {
             corr,
@@ -9045,5 +9050,28 @@ mod collection_paging_tests {
             panic!("a command result");
         };
         assert_eq!(status, 503);
+    }
+
+    /// #3411 review: one fact larger than the page budget answers a bounded
+    /// 413 — a small frame — instead of an oversized page that would
+    /// disconnect the peer on every attempt.
+    #[test]
+    fn oversized_single_fact_answers_bounded_413() {
+        let big = nano_falcon_protocol::collection_page::KeyedFact {
+            key: 1,
+            fact: serde_json::json!({"activeIncidentKeys": (0..5000u64).collect::<Vec<_>>()}),
+        };
+        let budget = 4096;
+        let frame = fact_listing_reply_within(
+            1,
+            Some(CollectionPageRequest::default()),
+            Ok(vec![big]),
+            budget,
+        );
+        assert!(serde_json::to_string(&frame).unwrap().len() <= budget);
+        let ServerFrame::CommandResult { status, .. } = frame else {
+            panic!("a command result");
+        };
+        assert_eq!(status, 413);
     }
 }
