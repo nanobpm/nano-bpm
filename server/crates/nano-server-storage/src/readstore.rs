@@ -804,14 +804,22 @@ impl ReadModel {
     /// a shard's search connection never runs `read`. A search whose `read`
     /// already started runs to completion. `Ok(None)` means the search was
     /// cancelled; `Err` carries a read failure or a failed blocking task.
-    pub async fn agent_search_cancellable<T, F>(
+    ///
+    /// `finish` runs on the same blocking worker AFTER every shard's read
+    /// snapshot is released, so CPU-only work on the owned rows `read`
+    /// returned (decoding, building the REST result) never keeps a shard's
+    /// WAL snapshot pinned (#3657).
+    pub async fn agent_search_cancellable<T, U, F, G>(
         self: Arc<Self>,
         permits: &'static tokio::sync::Semaphore,
         read: F,
-    ) -> Result<Option<T>, AgentSearchFailure>
+        finish: G,
+    ) -> Result<Option<U>, AgentSearchFailure>
     where
         T: Send + 'static,
+        U: Send + 'static,
         F: FnOnce(&AgentSearchSnapshot<'_, '_>) -> rusqlite::Result<T> + Send + 'static,
+        G: FnOnce(T) -> U + Send + 'static,
     {
         use std::sync::atomic::{AtomicBool, Ordering};
         struct CancelOnDrop(Arc<AtomicBool>);
@@ -843,6 +851,7 @@ impl ReadModel {
                 }
                 read(snapshot).map(Some)
             })
+            .map(|read| read.map(finish))
             .map_err(AgentSearchFailure::Read)
         })
         .await
@@ -1477,13 +1486,17 @@ mod tests {
         let busy = model.shards[0].agent_search_guard().unwrap();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
         *PAST_FIRST_CHECK.lock().unwrap() = Some(ready_tx);
-        let search = tokio::spawn(Arc::clone(&model).agent_search_cancellable(permits, {
-            let ran = Arc::clone(&ran);
-            move |_| {
-                ran.store(true, Ordering::SeqCst);
-                Ok(())
-            }
-        }));
+        let search = tokio::spawn(Arc::clone(&model).agent_search_cancellable(
+            permits,
+            {
+                let ran = Arc::clone(&ran);
+                move |_| {
+                    ran.store(true, Ordering::SeqCst);
+                    Ok(())
+                }
+            },
+            |()| (),
+        ));
         // Wait until the blocking worker has passed its first cancellation
         // check (it is now queued on the shard's search connection), so the
         // abort below can only be observed by the post-lock check.
@@ -1504,10 +1517,43 @@ mod tests {
         );
         drop(permit);
         let out = Arc::clone(&model)
-            .agent_search_cancellable(permits, |_| Ok(7))
+            .agent_search_cancellable(permits, |_| Ok(7), |n| n)
             .await
             .unwrap();
         assert_eq!(out, Some(7));
+    }
+
+    /// #3657: `finish` runs only after every shard's search snapshot is
+    /// released, so the REST projection never pins a WAL snapshot.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn agent_search_finish_runs_after_the_snapshot_is_released() {
+        let permits: &'static tokio::sync::Semaphore =
+            Box::leak(Box::new(tokio::sync::Semaphore::new(1)));
+        let model = Arc::new(ReadModel::single_in_memory());
+        let probe = Arc::clone(&model);
+        let out = Arc::clone(&model)
+            .agent_search_cancellable(
+                permits,
+                |_| Ok(5),
+                move |n: i32| {
+                    let (tx, rx) = std::sync::mpsc::channel();
+                    std::thread::spawn(move || {
+                        let free = probe.shards[0].agent_search_guard().is_ok();
+                        let _ = tx.send(free);
+                    });
+                    let free = rx
+                        .recv_timeout(std::time::Duration::from_secs(10))
+                        .unwrap_or(false);
+                    (n, free)
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            out,
+            Some((5, true)),
+            "finish ran while the snapshot was held"
+        );
     }
 
     /// #2634: boot-staged redelivery tails are per partition, accumulate in

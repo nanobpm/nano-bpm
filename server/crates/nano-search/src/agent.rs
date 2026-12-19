@@ -32,13 +32,58 @@ use crate::{
 /// it re-runs both phases, up to [`AGENT_SEARCH_ATTEMPTS`] times; if the rows
 /// keep changing, the last attempt drops every row that changed rather than
 /// serve one that may no longer match the filter.
+///
+/// This composes [`search_agent_instance_page`] and
+/// [`AgentInstanceSearchPage::into_result`]. A caller that holds read
+/// snapshots should call the two separately: the page inside the snapshot,
+/// the projection after releasing it (#3657).
 pub fn search_agent_instances<E>(
+    body: Option<&models::AgentInstanceSearchQuery>,
+    fetch: impl FnMut(&readstore::AgentInstancePushdown) -> Result<Vec<readstore::AgentInstanceRow>, E>,
+    load: impl FnMut(&[Key]) -> Result<Vec<readstore::AgentInstanceRow>, E>,
+) -> Result<models::AgentInstanceSearchQueryResult, SearchError<E>> {
+    search_agent_instance_page(body, fetch, load)?
+        .into_result()
+        .map_err(SearchError::Projection)
+}
+
+/// The SQL-bound part of an agent-instance search: the page envelope and the
+/// page's full rows, in page order. Every row is owned, so no read snapshot is
+/// needed to turn it into the REST result with
+/// [`AgentInstanceSearchPage::into_result`]. Callers holding shard read
+/// snapshots run only this inside them, so decoding tools and copying prompt
+/// content does not keep the snapshots pinned (#3657).
+#[derive(Debug, Clone)]
+pub struct AgentInstanceSearchPage {
+    pub response: models::SearchQueryPageResponse,
+    pub rows: Vec<readstore::AgentInstanceRow>,
+}
+
+impl AgentInstanceSearchPage {
+    /// Project the page rows into the REST search result. Pure: no I/O.
+    pub fn into_result(self) -> Result<models::AgentInstanceSearchQueryResult, serde_json::Error> {
+        let items = self
+            .rows
+            .iter()
+            .map(agent_instance_result)
+            .collect::<Result<_, _>>()?;
+        Ok(models::AgentInstanceSearchQueryResult::new(
+            self.response,
+            items,
+        ))
+    }
+}
+
+/// Phase one and two of [`search_agent_instances`] (see there): filter, sort,
+/// page and consistency-check, returning the owned page rows without building
+/// the REST result.
+pub fn search_agent_instance_page<E>(
     body: Option<&models::AgentInstanceSearchQuery>,
     mut fetch: impl FnMut(
         &readstore::AgentInstancePushdown,
     ) -> Result<Vec<readstore::AgentInstanceRow>, E>,
     mut load: impl FnMut(&[Key]) -> Result<Vec<readstore::AgentInstanceRow>, E>,
-) -> Result<models::AgentInstanceSearchQueryResult, SearchError<E>> {
+) -> Result<AgentInstanceSearchPage, SearchError<E>> {
     let filter = body.and_then(|q| q.filter.as_ref());
     let pushdown = filter
         .map(crate::pushdown::agent_instance_pushdown)
@@ -76,13 +121,11 @@ pub fn search_agent_instances<E>(
             continue;
         }
         full.retain(|key, row| unchanged(key, row));
-        let items: Vec<models::AgentInstanceResult> = page_keys
+        let rows: Vec<readstore::AgentInstanceRow> = page_keys
             .iter()
-            .filter_map(|key| full.get(key))
-            .map(agent_instance_result)
-            .collect::<Result<_, _>>()
-            .map_err(SearchError::Projection)?;
-        return Ok(models::AgentInstanceSearchQueryResult::new(response, items));
+            .filter_map(|key| full.remove(key))
+            .collect();
+        return Ok(AgentInstanceSearchPage { response, rows });
     }
 }
 
@@ -722,6 +765,32 @@ mod search_pushdown_tests {
             |k| store.try_agent_instances_by_keys(k),
         )
         .unwrap()
+    }
+
+    #[test]
+    fn page_rows_are_owned_in_page_order_and_project_like_the_search() {
+        // #3657: the snapshot-bound phase returns owned rows in page order, so
+        // the REST projection can run after the read snapshots are released.
+        let store = store();
+        let body: models::AgentInstanceSearchQuery = serde_json::from_value(
+            serde_json::json!({"sort": [{"field": "agentInstanceKey", "order": "DESC"}], "page": {"limit": 3}}),
+        )
+        .unwrap();
+        let page = search_agent_instance_page(
+            Some(&body),
+            |p| store.try_agent_instance_summaries(p),
+            |k| store.try_agent_instances_by_keys(k),
+        )
+        .unwrap();
+        let all = store.try_agent_instances().unwrap();
+        let (_, keys) = agent_instance_page(Some(&body), &all);
+        let got: Vec<Key> = page.rows.iter().map(|r| r.agent_instance_key).collect();
+        assert_eq!(got, keys);
+        assert!(!got.is_empty());
+        assert_eq!(
+            serde_json::to_value(page.into_result().unwrap()).unwrap(),
+            serde_json::to_value(reference(&store, Some(&body))).unwrap()
+        );
     }
 
     #[test]

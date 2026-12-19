@@ -1556,7 +1556,7 @@ impl TestEngine {
                 let result = self
                     .read_model
                     .with_agent_search_snapshot(|snapshot| {
-                        Ok(nanobpmn_search::agent::search_agent_instances(
+                        Ok(nanobpmn_search::agent::search_agent_instance_page(
                             q.as_ref(),
                             |pushdown| snapshot.summaries(pushdown),
                             |keys| snapshot.by_keys(keys),
@@ -1564,7 +1564,8 @@ impl TestEngine {
                     })
                     .map_err(source_failure)?
                     .map_err(source_failure)?;
-                ok_json(&result)
+                // Project after the snapshot is released (#3657).
+                ok_json(&result.into_result().map_err(source_failure)?)
             }
             Op::SearchAgentInstanceHistory => {
                 let key = path_key("agentInstanceKey", param(0))?;
