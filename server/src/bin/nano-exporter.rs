@@ -2337,6 +2337,125 @@ mod tests {
         assert_eq!(manifest_times(dir.path()).len(), 3);
     }
 
+    /// #3468: a node retrying one eviction during a long downstream outage
+    /// sends the identical batch at a fresh generation (and node time) each
+    /// time. The directory already holds it durably, so only the watermark
+    /// advances: the archive does not grow one copy per retry. Any other
+    /// content, or a restart (which forgets what was committed), still writes.
+    #[test]
+    fn identical_retries_at_newer_generations_do_not_grow_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let line = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+        let other = vec![serde_json::json!({"instanceKey": 2}).to_string()];
+        ad.append(3, &line, Some(NODE_MS), g(1, 1)).unwrap();
+        for seq in 2..50 {
+            ad.append(3, &line, Some(NODE_MS + seq), g(1, seq)).unwrap();
+        }
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS]);
+        // The watermark still advanced: an older generation is superseded,
+        // and an exact retry of the newest generation is acknowledged.
+        assert_eq!(durable_newest(dir.path(), 3).unwrap(), g(1, 49));
+        assert!(matches!(
+            ad.append(3, &line, Some(NODE_MS), g(1, 48)),
+            Err(AppendError::Superseded { .. })
+        ));
+        ad.append(3, &line, Some(NODE_MS), g(1, 49)).unwrap();
+        // Other content at a newer generation is written.
+        ad.append(3, &other, Some(NODE_MS + 60), g(1, 60)).unwrap();
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS + 60]);
+        // After a restart nothing is known to be committed: written again.
+        drop(ad);
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        ad.append(3, &other, Some(NODE_MS + 70), g(1, 70)).unwrap();
+        ad.append(3, &other, Some(NODE_MS + 71), g(1, 71)).unwrap();
+        assert_eq!(
+            manifest_times(dir.path()),
+            vec![NODE_MS, NODE_MS + 60, NODE_MS + 70]
+        );
+    }
+
+    /// #3468: a copy stamped with this host's clock (no node time) is never
+    /// reused for a request carrying node time, nor vice versa.
+    #[test]
+    fn advance_requires_matching_timestamp_provenance() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let line = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+        ad.append(3, &line, None, g(1, 1)).unwrap();
+        ad.append(3, &line, Some(NODE_MS + 2), g(1, 2)).unwrap();
+        assert!(manifest_times(dir.path()).contains(&(NODE_MS + 2)));
+        assert_eq!(manifest_times(dir.path()).len(), 2);
+        ad.append(3, &line, None, g(1, 3)).unwrap();
+        assert_eq!(manifest_times(dir.path()).len(), 3);
+    }
+
+    /// #3468: A@g1 -> unordered B -> A@g2 rewrites A, so a cold read returns
+    /// the acknowledged A rather than B.
+    #[test]
+    fn legacy_append_clears_commitment() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"instanceKey": 1, "v": "a"}).to_string()];
+        let b = vec![serde_json::json!({"instanceKey": 1, "v": "b"}).to_string()];
+        ad.append(3, &a, Some(NODE_MS), g(1, 1)).unwrap();
+        ad.append(3, &b, Some(NODE_MS + 1), None).unwrap();
+        ad.append(3, &a, Some(NODE_MS + 2), g(1, 2)).unwrap();
+        assert_eq!(
+            manifest_times(dir.path()),
+            vec![NODE_MS, NODE_MS + 1, NODE_MS + 2]
+        );
+    }
+
+    /// #3468: a split eviction (chunks A then B) whose B keeps failing is
+    /// resent A, B on every retry; both chunks are reused, so the archive
+    /// does not grow per retry. A later write overlapping A's keys
+    /// invalidates A (a cold read now returns the newer copy), so A is
+    /// written again.
+    #[test]
+    fn split_eviction_retries_do_not_grow_the_archive() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let a = vec![serde_json::json!({"instanceKey": 1}).to_string()];
+        let b = vec![serde_json::json!({"instanceKey": 2}).to_string()];
+        ad.append(3, &a, Some(NODE_MS), g(1, 1)).unwrap();
+        ad.append(3, &b, Some(NODE_MS), g(1, 2)).unwrap();
+        for seq in 1..20 {
+            ad.append(3, &a, Some(NODE_MS + seq), g(1, 2 * seq + 1))
+                .unwrap();
+            ad.append(3, &b, Some(NODE_MS + seq), g(1, 2 * seq + 2))
+                .unwrap();
+        }
+        assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS]);
+        let a2 = vec![serde_json::json!({"instanceKey": 1, "v": 2}).to_string()];
+        ad.append(3, &a2, Some(NODE_MS + 50), g(1, 50)).unwrap();
+        ad.append(3, &a, Some(NODE_MS + 51), g(1, 51)).unwrap();
+        ad.append(3, &b, Some(NODE_MS + 52), g(1, 52)).unwrap();
+        assert_eq!(
+            manifest_times(dir.path()),
+            vec![NODE_MS, NODE_MS, NODE_MS + 50, NODE_MS + 51]
+        );
+    }
+
+    /// #3468: a split eviction of more chunks than the old 16-entry cache,
+    /// retried in full through a persistent downstream failure, never
+    /// rewrites an earlier chunk.
+    #[test]
+    fn large_split_eviction_retries_never_rewrite_earlier_chunks() {
+        const CHUNKS: u64 = 40;
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let chunk = |k: u64| vec![serde_json::json!({"instanceKey": k}).to_string()];
+        let mut seq = 0;
+        for _retry in 0..5 {
+            for k in 0..CHUNKS {
+                seq += 1;
+                ad.append(3, &chunk(k), Some(NODE_MS), g(1, seq)).unwrap();
+            }
+        }
+        assert_eq!(manifest_times(dir.path()).len(), CHUNKS as usize);
+    }
+
     /// #2678 durability (crash-ordering): a crash at each point of the
     /// acknowledgement protocol, then recovery. Whatever the crash point, no
     /// acknowledged record is lost, the node's retry (at a fresh, newer
