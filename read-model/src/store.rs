@@ -2696,7 +2696,12 @@ fn rebuild_schema_preserving_retractions(
                     Some(from) => {
                         let b = instance_history_deletion_boundary(conn)?;
                         let archive = instance_history_deletion_archive(conn)?;
-                        (tombstones, from, legacy_boundary_upgrade(from, b), archive)
+                        (
+                            tombstones,
+                            from,
+                            legacy_boundary_upgrade(from, b, archive),
+                            archive,
+                        )
                     }
                     None => (tombstones, now_ms(), Some(COVERAGE_BOUNDARY_PENDING), None),
                 }
@@ -3030,9 +3035,19 @@ fn set_instance_history_deletion_archive(conn: &Connection, id: u64) -> rusqlite
 /// The boundary state coverage from `from_ms` with `boundary` should carry
 /// (#3046 review): a timestamp-only (absent) boundary on partial coverage
 /// becomes pending; anything else is kept. Pure.
-fn legacy_boundary_upgrade(from_ms: u64, boundary: Option<i64>) -> Option<i64> {
+/// #3051 review: a counted boundary carrying no archive identity (recorded
+/// before the identity key existed) cannot be tied to any archive, so it is
+/// re-measured: it becomes pending too.
+fn legacy_boundary_upgrade(
+    from_ms: u64,
+    boundary: Option<i64>,
+    counted_in: Option<u64>,
+) -> Option<i64> {
     match boundary {
         None if from_ms != 0 => Some(COVERAGE_BOUNDARY_PENDING),
+        Some(b) if from_ms != 0 && b >= 0 && counted_in.is_none() => {
+            Some(COVERAGE_BOUNDARY_PENDING)
+        }
         b => b,
     }
 }
@@ -3042,8 +3057,8 @@ fn legacy_boundary_upgrade(from_ms: u64, boundary: Option<i64>) -> Option<i64> {
 /// (1-based; `0` when unknown). Never consults the wall clock. Pure; see
 /// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] for the boundary states.
 /// A boundary counted in another archive than the one this process is bound
-/// to (`counted_in` vs `bound_to`, #3051) covers nothing: its position means
-/// nothing in the current archive.
+/// to (`counted_in` vs `bound_to`, #3051), or in no known archive, covers
+/// nothing: its position means nothing in the current archive.
 fn deletion_coverage_covers(
     from_ms: Option<u64>,
     boundary: Option<i64>,
@@ -3060,7 +3075,9 @@ fn deletion_coverage_covers(
         // wall clock cannot bound pre-upgrade records (#3046 review), so fail
         // closed until schema init gives it a pending boundary.
         (Some(_), None) => false,
-        (Some(_), Some(_)) if counted_in.is_some() && counted_in != bound_to => false,
+        // #3051 review: partial coverage needs a known archive identity that
+        // matches the bound one; an untagged boundary covers nothing.
+        (Some(_), Some(_)) if counted_in.is_none() || counted_in != bound_to => false,
         (Some(_), Some(b)) => u64::try_from(b).is_ok_and(|b| archived_seq > b),
     }
 }
@@ -5532,7 +5549,8 @@ impl ReadStore {
             && let Some(from) = instance_history_deletion_coverage_from(conn)?
         {
             let b = instance_history_deletion_boundary(conn)?;
-            if let Some(nb) = legacy_boundary_upgrade(from, b)
+            let archive = instance_history_deletion_archive(conn)?;
+            if let Some(nb) = legacy_boundary_upgrade(from, b, archive)
                 && Some(nb) != b
             {
                 set_instance_history_deletion_boundary(conn, nb)?;
@@ -7751,7 +7769,7 @@ impl ReadStore {
     /// written once; any count observed after coverage started bounds every
     /// earlier entry, so the first observation is sound. Returns whether it
     /// was recorded. The boundary is tagged with the archive this process is
-    /// bound to (#3051), if any.
+    /// bound to (#3051); an unbound process records nothing.
     pub fn record_instance_history_deletion_boundary(
         &self,
         manifest_entries: u64,
@@ -7769,6 +7787,11 @@ impl ReadStore {
             .coverage_archive
             .lock()
             .unwrap_or_else(|e| e.into_inner());
+        // #3051 review: a boundary counted in no known archive would cover
+        // nothing, so leave it pending until the process is bound.
+        let Some(id) = bound else {
+            return Ok(false);
+        };
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         let n = tx.execute(
@@ -7778,9 +7801,7 @@ impl ReadStore {
                 i64::try_from(manifest_entries).unwrap_or(i64::MAX)
             ],
         )?;
-        if n > 0
-            && let Some(id) = bound
-        {
+        if n > 0 {
             set_instance_history_deletion_archive(&tx, id)?;
         }
         tx.commit()?;
@@ -17425,6 +17446,14 @@ mod definition_xml_tests {
     /// wall clock says — until the manifest is observed, then opens exactly
     /// past the observed entry count.
     fn observe_manifest(store: &ReadStore) {
+        // #3051 review: a boundary is only recorded in a bound archive.
+        if store.coverage_archive.lock().unwrap().is_none() {
+            assert!(
+                store
+                    .bind_instance_history_deletion_coverage_archive(1)
+                    .unwrap()
+            );
+        }
         assert!(store.instance_history_deletion_boundary_pending().unwrap());
         assert!(
             !store
@@ -17625,6 +17654,52 @@ mod definition_xml_tests {
                 .bind_instance_history_deletion_coverage_archive(11)
                 .unwrap()
         );
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap()
+        );
+    }
+
+    /// #3051 review: a partial boundary recorded before the archive-identity
+    /// key existed carries no identity. It must cover nothing, and an
+    /// upgrade-and-restart (schema init) turns it back to pending, so it is
+    /// re-measured in, and tagged with, the archive the process binds.
+    #[test]
+    fn an_untagged_legacy_boundary_is_remeasured_after_restart() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        // Simulate the pre-identity build: a counted boundary of 0, no archive.
+        {
+            let conn = store.conn.lock().unwrap();
+            super::set_instance_history_deletion_boundary(&conn, 0).unwrap();
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_ARCHIVE_KEY],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(33)
+                .unwrap()
+        );
+        assert!(
+            !store.try_instance_history_deletion_covers(1).unwrap(),
+            "an untagged boundary covers nothing"
+        );
+        store.ensure_schema().unwrap();
+        assert!(
+            store.instance_history_deletion_boundary_pending().unwrap(),
+            "restart turns the untagged boundary back to pending"
+        );
+        observe_manifest(&store);
         assert!(
             store
                 .try_instance_history_deletion_covers(BOUNDARY + 1)

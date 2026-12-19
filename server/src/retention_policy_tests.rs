@@ -268,3 +268,32 @@ fn archive_identity_distinguishes_archives() {
         history_archive_identity(None)
     );
 }
+
+/// #3051 review: the coverage measure holds only a `Weak` store, so a hung
+/// archive read cannot keep the store (and the pruner) alive after shutdown;
+/// once the store is gone the measure is a no-op, and while it lives the
+/// boundary is recorded.
+#[test]
+fn coverage_measure_holds_only_a_weak_store() {
+    use std::sync::Arc;
+
+    use super::{ReadStore, record_deletion_coverage_boundary};
+
+    let dir = tempfile::tempdir().unwrap();
+    let store = Arc::new(ReadStore::open(None).unwrap());
+    let weak = Arc::downgrade(&store);
+    assert!(
+        store
+            .bind_instance_history_deletion_coverage_archive(7)
+            .unwrap()
+    );
+    let pending = store.instance_history_deletion_boundary_pending().unwrap();
+    record_deletion_coverage_boundary(&weak, dir.path(), 0);
+    if pending {
+        assert!(!store.instance_history_deletion_boundary_pending().unwrap());
+    }
+    assert_eq!(Arc::strong_count(&store), 1);
+    drop(store);
+    // The store is gone: nothing to record, and nothing panics.
+    record_deletion_coverage_boundary(&weak, dir.path(), 0);
+}

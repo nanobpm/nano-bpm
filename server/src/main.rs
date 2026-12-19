@@ -6098,8 +6098,21 @@ fn unix_now_ms() -> u64 {
 /// count is the archive's extent when coverage started. Best effort: on
 /// failure the boundary stays pending (fail closed) and the first cold read
 /// records it.
-fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, partition: u64) {
-    match store.instance_history_deletion_boundary_pending() {
+///
+/// Holds only a [`Weak`](std::sync::Weak) store across the unbounded
+/// manifest read (#3051 review): a hung archive must not keep the store
+/// alive, or the pruner's shutdown check never sees the server drop it.
+fn record_deletion_coverage_boundary(
+    store: &std::sync::Weak<ReadStore>,
+    dir: &std::path::Path,
+    partition: u64,
+) {
+    let Some(strong) = store.upgrade() else {
+        return;
+    };
+    let pending = strong.instance_history_deletion_boundary_pending();
+    drop(strong);
+    match pending {
         Ok(true) => {}
         Ok(false) => return,
         Err(e) => {
@@ -6112,11 +6125,13 @@ fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, p
     }
     let recorded = nano_server_storage::history_cold::manifest_entry_count(dir, partition)
         .map_err(|e| e.to_string())
-        .and_then(|n| {
-            store
+        .and_then(|n| match store.upgrade() {
+            Some(store) => store
                 .record_instance_history_deletion_boundary(n)
                 .map(|r| (n, r))
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string()),
+            // The store was dropped while the manifest was read: shutdown.
+            None => Ok((n, false)),
         });
     match recorded {
         Ok((entries, true)) => tracing::info!(
@@ -6138,6 +6153,7 @@ fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, p
 /// and WAL checkpoints continue; coverage stays pending). Appending meanwhile
 /// is still sound: a later count only leaves more records uncovered.
 fn spawn_deletion_coverage_measure(store: Arc<ReadStore>, dir: PathBuf, partition: u64) {
+    let store = Arc::downgrade(&store);
     if let Err(e) = std::thread::Builder::new()
         .name("nanobpmn-coverage-measure".into())
         .spawn(move || record_deletion_coverage_boundary(&store, &dir, partition))
