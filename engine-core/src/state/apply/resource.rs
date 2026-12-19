@@ -407,7 +407,12 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
                 |d| d.definition.id.clone(),
             );
             if let Some(d) = removed {
+                // Instances pinned to the removed version, and legacy
+                // unpinned ones, now resolve by id: re-read their cached
+                // cancel slots (#3583).
+                let process_id = d.definition.id.clone();
                 state.deleted_resource_archive.processes.insert(key, d);
+                state.resync_cancel_slots_of_process(&process_id, key);
             }
             state.suspended_process_definitions.remove(&key);
             state.process_definition_suspension_revisions.remove(&key);

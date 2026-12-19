@@ -829,6 +829,9 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
                     remap_id(&mut user_task.element_id);
                 },
             );
+            // The tasks now rest on the target definition's elements: re-read
+            // which cancel slot each sits in (#3583).
+            state.resync_cancel_slots_of(*instance_key);
             state.timers.update_where(
                 |_, timer| timer.instance_key == *instance_key,
                 |_, timer| {
