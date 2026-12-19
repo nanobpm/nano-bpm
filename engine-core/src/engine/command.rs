@@ -461,6 +461,8 @@ impl Engine {
         }
         self.buffer_scan_from = 0;
         self.pending_lock_releases.clear();
+        self.deferred_drain_memo = (0, 0);
+        self.deferred_drain_drops = 0;
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
@@ -3194,7 +3196,22 @@ impl Engine {
                         .state
                         .message_start_locks
                         .get(&process_id)
-                        .is_some_and(|m| m.contains_key(&correlation_key));
+                        .is_some_and(|m| m.contains_key(&correlation_key))
+                        // #3645 (r4979433946): a pending drain reserves the
+                        // queue, so a publication never overtakes the older
+                        // deferred starts still behind its dead prefix.
+                        // r4980592719: only while the queue still holds
+                        // entries — expiry may empty it between chunks,
+                        // leaving a stale drain that reserves nothing.
+                        || (self
+                            .state
+                            .deferred_start_drain_pending(&process_id, &correlation_key)
+                            && self
+                                .state
+                                .message_start_deferred
+                                .get(&process_id)
+                                .and_then(|m| m.get(&correlation_key))
+                                .is_some_and(|q| !q.is_empty()));
                     let decision = message_start_lock::publish_decision(
                         correlation_key.is_empty(),
                         lock_held,
