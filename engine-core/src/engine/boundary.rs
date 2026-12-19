@@ -2283,6 +2283,16 @@ impl Engine {
         }
     }
 
+    /// Whether a message/signal subscription held by `element_instance_key`
+    /// must take nothing because it sits in a deferred boundary's frozen scope
+    /// (#3464). The single gate every correlation path (local, buffered,
+    /// routed message delivery and signal broadcast) consults *before* any
+    /// payload merge, so a frozen catch can neither advance nor rewrite
+    /// process variables while `canceling` listeners run.
+    pub(crate) fn subscription_frozen(&self, instance_key: Key, element_instance_key: Key) -> bool {
+        self.in_deferred_boundary_scope(instance_key, element_instance_key)
+    }
+
     /// Whether `scope` (an element instance of `instance_key`) is the element
     /// of a deferred interrupting boundary (#3464), or nested in one. Such a
     /// scope is frozen: the boundary already fired, so nothing but its

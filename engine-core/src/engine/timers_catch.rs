@@ -862,6 +862,7 @@ impl Engine {
         let variables = message.variables.clone();
         if local
             && (self.instance_is_halted(instance_key)
+                || self.subscription_frozen(instance_key, element_instance_key)
                 || self
                     .state
                     .instances

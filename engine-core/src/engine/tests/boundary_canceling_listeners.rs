@@ -954,6 +954,15 @@ fn canceling_listener_expression_incident_recovers_during_deferral() {
 /// leading to `te`. Only `a` carries a (task-local) canceling listener; `b`
 /// is a plain user task, or (with `call`) a call activity of `child`.
 fn one_listener_sub_def(call: bool) -> ProcessBuilder {
+    if call {
+        one_listener_sub_def_with(|b| b.call_activity("b", "child"))
+    } else {
+        one_listener_sub_def_with(|b| b.user_task("b"))
+    }
+}
+
+/// [`one_listener_sub_def`] with the plain sibling `b` built by `add_b`.
+fn one_listener_sub_def_with(add_b: fn(ProcessBuilder) -> ProcessBuilder) -> ProcessBuilder {
     let b = ProcessBuilder::new("p")
         .start_event("s")
         .sub_process("sub", "ss")
@@ -971,12 +980,8 @@ fn one_listener_sub_def(call: bool) -> ProcessBuilder {
             }],
         )
         .contained_in("a", "sub");
-    let b = if call {
-        b.call_activity("b", "child")
-    } else {
-        b.user_task("b")
-    };
-    b.contained_in("b", "sub")
+    add_b(b)
+        .contained_in("b", "sub")
         .end_event("be")
         .contained_in("be", "sub")
         .timer_boundary_event("t", "sub", 5_000)
@@ -1094,4 +1099,74 @@ fn child_completion_during_deferral_is_frozen() {
     assert!(!activated(&done, "be"), "{done:?}");
     assert!(completed_via(&engine, inst));
     assert!(engine.variables(inst).get("leak").is_none());
+}
+
+/// Review of #3464: an intermediate message catch left open in the deferred
+/// scope must not consume a message (nor merge its payload into the process)
+/// while canceling listeners run.
+#[test]
+fn message_catch_during_deferral_takes_nothing() {
+    let mut engine = Engine::new();
+    let inst = deploy_and_start(
+        &mut engine,
+        vec![one_listener_sub_def_with(|b| {
+            b.message_intermediate_catch_event("b", "go", "=\"k\"")
+        })
+        .build()
+        .unwrap()],
+    );
+    let fired = engine.trigger_timers(6_000);
+    assert!(!activated(&fired, "te"), "{fired:?}");
+    let events = engine
+        .apply_command(Command::correlate_message_with(
+            "go",
+            "k",
+            vars(&[("leak", Value::Int(1))]),
+        ))
+        .unwrap_or_default();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::MessageCorrelated { .. })),
+        "{events:?}"
+    );
+    assert!(engine.variables(inst).get("leak").is_none());
+    let done = finish_cancel_chain(&mut engine);
+    assert!(activated(&done, "te"), "{done:?}");
+    assert!(completed_via(&engine, inst));
+    assert!(engine.variables(inst).get("leak").is_none());
+}
+
+/// Review of #3464: a signal broadcast must likewise skip an intermediate
+/// signal catch frozen in a deferred scope.
+#[test]
+fn signal_catch_during_deferral_takes_nothing() {
+    let mut engine = Engine::new();
+    let inst = deploy_and_start(
+        &mut engine,
+        vec![
+            one_listener_sub_def_with(|b| b.signal_intermediate_catch_event("b", "go"))
+                .build()
+                .unwrap(),
+        ],
+    );
+    let fired = engine.trigger_timers(6_000);
+    assert!(!activated(&fired, "te"), "{fired:?}");
+    let events = engine
+        .apply_command(Command::BroadcastSignal {
+            signal_key: None,
+            signal_name: "go".into(),
+            variables: vars(&[("leak", Value::Int(1))]),
+        })
+        .unwrap();
+    assert!(
+        !events
+            .iter()
+            .any(|e| matches!(e, Event::SignalCorrelated { .. })),
+        "{events:?}"
+    );
+    assert!(engine.variables(inst).get("leak").is_none());
+    let done = finish_cancel_chain(&mut engine);
+    assert!(activated(&done, "te"), "{done:?}");
+    assert!(completed_via(&engine, inst));
 }
