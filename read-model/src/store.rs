@@ -206,6 +206,29 @@ const INSTANCE_HISTORY_DELETION_COVERAGE_KEY: &str = "instance_history_deletion_
 ///
 /// Carried across every schema rebuild, like the instant.
 const INSTANCE_HISTORY_DELETION_BOUNDARY_KEY: &str = "instance_history_deletion_coverage_from_seq";
+/// `meta` key holding the identity (a fingerprint of the configured target)
+/// of the history archive whose manifest
+/// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] was counted in (#3051). The
+/// boundary is a position in that archive only: a restart pointed at a
+/// different archive must not reuse it, so coverage fails closed while the
+/// bound archive ([`ReadStore::bind_instance_history_deletion_coverage_archive`])
+/// differs from it. Carried across every schema rebuild with the boundary.
+const INSTANCE_HISTORY_DELETION_ARCHIVE_KEY: &str = "instance_history_deletion_coverage_archive_id";
+/// `meta` key: the archive this store's instance-history tombstones were
+/// first bound against (#3051 review). Claimed on the first archive binding,
+/// independently of boundary measurement (a fresh, fully covered store never
+/// measures one), and never overwritten: tombstones are reclaimed only while
+/// bound to this archive, so a switch A -> B -> A cannot lose A's tombstones.
+/// Carried across every schema rebuild with the tombstones.
+const INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY: &str = "instance_history_tombstone_archive_id";
+/// Set (to 1) once this shard's tombstones may belong to more than one
+/// archive, or to an unknown one (#3051 review): a legacy store that already
+/// held tombstones when provenance was first claimed, or a binding to an
+/// archive other than the claimed one. Durable and never cleared, so
+/// reclamation stays disabled: a tombstone may be the only thing hiding a
+/// deleted record in an archive this process is not bound to.
+const INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY: &str =
+    "instance_history_tombstone_archive_mixed";
 /// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] value: boundary not yet observed.
 const COVERAGE_BOUNDARY_PENDING: i64 = -1;
 /// `meta` key flagging that `message_start_subscriptions` awaits an
@@ -2680,18 +2703,34 @@ fn rebuild_schema_preserving_retractions(
         // coverage now: an absent marker is never read as complete coverage.
         // #3046: coverage started here gets a pending append-order boundary;
         // carried coverage keeps its boundary state (absent included).
-        let (instance_tombstones, coverage_from, coverage_boundary) =
+        // #3051: the archive the boundary was counted in is carried with it.
+        // #3051 review: so is the archive the tombstones are bound to.
+        let (tombstone_archive, tombstone_archive_mixed) = if table_exists(conn, "meta")? {
+            (
+                instance_history_tombstone_archive(conn)?,
+                instance_history_tombstone_archive_mixed(conn)?,
+            )
+        } else {
+            (None, false)
+        };
+        let (instance_tombstones, coverage_from, coverage_boundary, coverage_archive) =
             if table_exists(conn, "deleted_process_instances")? {
                 let tombstones = instance_history_tombstones(conn)?;
                 match instance_history_deletion_coverage_from(conn)? {
                     Some(from) => {
                         let b = instance_history_deletion_boundary(conn)?;
-                        (tombstones, from, legacy_boundary_upgrade(from, b))
+                        let archive = instance_history_deletion_archive(conn)?;
+                        (
+                            tombstones,
+                            from,
+                            legacy_boundary_upgrade(from, b, archive),
+                            archive,
+                        )
                     }
-                    None => (tombstones, now_ms(), Some(COVERAGE_BOUNDARY_PENDING)),
+                    None => (tombstones, now_ms(), Some(COVERAGE_BOUNDARY_PENDING), None),
                 }
             } else {
-                (Vec::new(), now_ms(), Some(COVERAGE_BOUNDARY_PENDING))
+                (Vec::new(), now_ms(), Some(COVERAGE_BOUNDARY_PENDING), None)
             };
         // #2705: the incompatible-schema fallback cannot copy rows across
         // a column change, so only same-schema rebuilds keep the audit trail.
@@ -2753,6 +2792,23 @@ fn rebuild_schema_preserving_retractions(
         stamp_instance_history_deletion_coverage(conn, coverage_from)?;
         if let Some(boundary) = coverage_boundary {
             set_instance_history_deletion_boundary(conn, boundary)?;
+        }
+        if let Some(archive) = coverage_archive {
+            set_instance_history_deletion_archive(conn, archive)?;
+        }
+        // Restored verbatim: the tombstones were re-inserted above, so a
+        // claim here would misread them as legacy (unknown provenance).
+        if let Some(archive) = tombstone_archive {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+                params![
+                    INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY,
+                    i64::from_ne_bytes(archive.to_ne_bytes())
+                ],
+            )?;
+        }
+        if tombstone_archive_mixed {
+            set_instance_history_tombstone_archive_mixed(conn)?;
         }
         for (key, xml) in retained_xml.iter().chain(&referenced_xml) {
             conn.execute(
@@ -2987,12 +3043,110 @@ fn set_instance_history_deletion_boundary(conn: &Connection, v: i64) -> rusqlite
     Ok(())
 }
 
+/// The archive `conn`'s coverage boundary was counted in (#3051,
+/// [`INSTANCE_HISTORY_DELETION_ARCHIVE_KEY`]); `None` when unset.
+fn instance_history_deletion_archive(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    meta_archive_id(conn, INSTANCE_HISTORY_DELETION_ARCHIVE_KEY)
+}
+
+/// The archive `conn`'s tombstones are bound to
+/// ([`INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY`]); `None` when unclaimed.
+fn instance_history_tombstone_archive(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    meta_archive_id(conn, INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY)
+}
+
+/// Claims `id` as the tombstones' archive unless one is already recorded;
+/// returns the recorded archive afterwards.
+fn claim_instance_history_tombstone_archive(conn: &Connection, id: u64) -> rusqlite::Result<u64> {
+    // #3051 review: provenance is only known for tombstones written after
+    // the first claim. Existing tombstones at first claim (a legacy store)
+    // or a later binding to another archive make it mixed/unknown.
+    let recorded = instance_history_tombstone_archive(conn)?;
+    let mixed = match recorded {
+        None => {
+            let n: i64 =
+                conn.query_row("SELECT COUNT(*) FROM deleted_process_instances", [], |r| {
+                    r.get(0)
+                })?;
+            n > 0
+        }
+        Some(r) => r != id,
+    };
+    if mixed {
+        set_instance_history_tombstone_archive_mixed(conn)?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (k, v) VALUES (?1, ?2)",
+        params![
+            INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY,
+            i64::from_ne_bytes(id.to_ne_bytes())
+        ],
+    )?;
+    Ok(instance_history_tombstone_archive(conn)?.unwrap_or(id))
+}
+
+/// Whether `conn`'s tombstones may belong to an archive other than the
+/// claimed one ([`INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY`]).
+fn instance_history_tombstone_archive_mixed(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM meta WHERE k = ?1",
+            params![INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Durably marks `conn`'s tombstone provenance mixed/unknown (never cleared).
+fn set_instance_history_tombstone_archive_mixed(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (k, v) VALUES (?1, 1)",
+        params![INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY],
+    )?;
+    Ok(())
+}
+
+/// Reads a bit-preserved archive fingerprint stored under `key` in `meta`.
+fn meta_archive_id(conn: &Connection, key: &str) -> rusqlite::Result<Option<u64>> {
+    let v: Option<i64> = conn
+        .query_row("SELECT v FROM meta WHERE k = ?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(v.map(|v| u64::from_ne_bytes(v.to_ne_bytes())))
+}
+
+/// Writes the archive `conn`'s coverage boundary was counted in (#3051),
+/// bit-preserving the fingerprint in an SQLite `INTEGER`.
+fn set_instance_history_deletion_archive(conn: &Connection, id: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params![
+            INSTANCE_HISTORY_DELETION_ARCHIVE_KEY,
+            i64::from_ne_bytes(id.to_ne_bytes())
+        ],
+    )?;
+    Ok(())
+}
+
 /// The boundary state coverage from `from_ms` with `boundary` should carry
 /// (#3046 review): a timestamp-only (absent) boundary on partial coverage
 /// becomes pending; anything else is kept. Pure.
-fn legacy_boundary_upgrade(from_ms: u64, boundary: Option<i64>) -> Option<i64> {
+/// #3051 review: a counted boundary carrying no archive identity (recorded
+/// before the identity key existed) cannot be tied to any archive, so it is
+/// re-measured: it becomes pending too.
+fn legacy_boundary_upgrade(
+    from_ms: u64,
+    boundary: Option<i64>,
+    counted_in: Option<u64>,
+) -> Option<i64> {
     match boundary {
         None if from_ms != 0 => Some(COVERAGE_BOUNDARY_PENDING),
+        Some(b) if from_ms != 0 && b >= 0 && counted_in.is_none() => {
+            Some(COVERAGE_BOUNDARY_PENDING)
+        }
         b => b,
     }
 }
@@ -3001,9 +3155,14 @@ fn legacy_boundary_upgrade(from_ms: u64, boundary: Option<i64>) -> Option<i64> {
 /// #3046) covers the archive record of manifest entry `archived_seq`
 /// (1-based; `0` when unknown). Never consults the wall clock. Pure; see
 /// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] for the boundary states.
+/// A boundary counted in another archive than the one this process is bound
+/// to (`counted_in` vs `bound_to`, #3051), or in no known archive, covers
+/// nothing: its position means nothing in the current archive.
 fn deletion_coverage_covers(
     from_ms: Option<u64>,
     boundary: Option<i64>,
+    counted_in: Option<u64>,
+    bound_to: Option<u64>,
     archived_seq: u64,
 ) -> bool {
     match (from_ms, boundary) {
@@ -3015,6 +3174,9 @@ fn deletion_coverage_covers(
         // wall clock cannot bound pre-upgrade records (#3046 review), so fail
         // closed until schema init gives it a pending boundary.
         (Some(_), None) => false,
+        // #3051 review: partial coverage needs a known archive identity that
+        // matches the bound one; an untagged boundary covers nothing.
+        (Some(_), Some(_)) if counted_in.is_none() || counted_in != bound_to => false,
         (Some(_), Some(b)) => u64::try_from(b).is_ok_and(|b| archived_seq > b),
     }
 }
@@ -5134,6 +5296,10 @@ pub struct ReadStore {
     /// acquires it per delete chunk) that neither side is starved; reads
     /// (`page_stats`, request-handler queries) never take it.
     write_lock: Mutex<()>,
+    /// The history archive this process reads and appends to (#3051), as
+    /// bound by [`Self::bind_instance_history_deletion_coverage_archive`];
+    /// `None` until bound.
+    coverage_archive: Mutex<Option<u64>>,
     /// Last active-instance count read under `conn` (#2836). Republished after
     /// every export commit and every blocking count, so `GET /metrics` can
     /// report it via [`Self::active_instance_count_nonblocking`] without
@@ -5236,6 +5402,7 @@ impl ReadStore {
         let store = Self {
             conn: Mutex::new(conn),
             write_lock: Mutex::new(()),
+            coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
             archive_path,
@@ -5481,7 +5648,8 @@ impl ReadStore {
             && let Some(from) = instance_history_deletion_coverage_from(conn)?
         {
             let b = instance_history_deletion_boundary(conn)?;
-            if let Some(nb) = legacy_boundary_upgrade(from, b)
+            let archive = instance_history_deletion_archive(conn)?;
+            if let Some(nb) = legacy_boundary_upgrade(from, b, archive)
                 && Some(nb) != b
             {
                 set_instance_history_deletion_boundary(conn, nb)?;
@@ -7685,6 +7853,11 @@ impl ReadStore {
         Ok(deletion_coverage_covers(
             instance_history_deletion_coverage_from(&conn)?,
             instance_history_deletion_boundary(&conn)?,
+            instance_history_deletion_archive(&conn)?,
+            *self
+                .coverage_archive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
             archived_seq,
         ))
     }
@@ -7694,7 +7867,8 @@ impl ReadStore {
     /// archive manifest holds now. Only a pending boundary is set, so it is
     /// written once; any count observed after coverage started bounds every
     /// earlier entry, so the first observation is sound. Returns whether it
-    /// was recorded.
+    /// was recorded. The boundary is tagged with the archive this process is
+    /// bound to (#3051); an unbound process records nothing.
     pub fn record_instance_history_deletion_boundary(
         &self,
         manifest_entries: u64,
@@ -7708,15 +7882,67 @@ impl ReadStore {
         // main-connection writer, so this never contends with the pruner's
         // checkpoint while holding `conn`.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let n = conn.execute(
+        let bound = *self
+            .coverage_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // #3051 review: a boundary counted in no known archive would cover
+        // nothing, so leave it pending until the process is bound.
+        let Some(id) = bound else {
+            return Ok(false);
+        };
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let n = tx.execute(
             "UPDATE meta SET v = ?2 WHERE k = ?1 AND v < 0",
             params![
                 INSTANCE_HISTORY_DELETION_BOUNDARY_KEY,
                 i64::try_from(manifest_entries).unwrap_or(i64::MAX)
             ],
         )?;
+        if n > 0 {
+            set_instance_history_deletion_archive(&tx, id)?;
+        }
+        tx.commit()?;
         Ok(n > 0)
+    }
+
+    /// Binds this process to the history archive identified by `archive_id`
+    /// (#3051): the archive cold reads and the archive writer use, whatever
+    /// the retention mode. Returns `false` when the deletion-coverage boundary
+    /// was counted in a different archive; coverage then fails closed
+    /// (nothing partial is covered) for as long as this binding holds,
+    /// because a manifest position means nothing in another archive.
+    pub fn bind_instance_history_deletion_coverage_archive(
+        &self,
+        archive_id: u64,
+    ) -> rusqlite::Result<bool> {
+        *self
+            .coverage_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(archive_id);
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        claim_instance_history_tombstone_archive(&conn, archive_id)?;
+        Ok(instance_history_deletion_archive(&conn)?.is_none_or(|m| m == archive_id))
+    }
+
+    /// Whether this store may reclaim instance-history tombstones (#3051
+    /// review): only when bound to an archive that is both the one the
+    /// tombstones were first bound against and the one the coverage boundary
+    /// was counted in (or none was counted yet). Unknown provenance fails
+    /// closed.
+    pub fn instance_history_tombstones_reclaimable(&self) -> rusqlite::Result<bool> {
+        let bound = *self
+            .coverage_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bound) = bound else {
+            return Ok(false);
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(!instance_history_tombstone_archive_mixed(&conn)?
+            && instance_history_tombstone_archive(&conn)? == Some(bound)
+            && instance_history_deletion_archive(&conn)?.is_none_or(|m| m == bound))
     }
 
     /// Whether this store still awaits its deletion-coverage boundary
@@ -7736,6 +7962,14 @@ impl ReadStore {
         min_age_ms: u64,
         retained: impl Fn(Key) -> bool,
     ) -> rusqlite::Result<usize> {
+        // #3051 review: tombstones are reclaimed against the archive the
+        // caller swept, which is the archive this process is bound to. Fail
+        // closed when the process is unbound, or bound to an archive other
+        // than the one the coverage boundary was counted in: reclaiming there
+        // would lose tombstones a later switch back to that archive needs.
+        if !self.instance_history_tombstones_reclaimable()? {
+            return Ok(0);
+        }
         let cutoff = now_ms().saturating_sub(min_age_ms);
         // Snapshot the tombstones, then decide retention with the shard's
         // connection released: `retained` may be arbitrarily costly and must
@@ -17339,6 +17573,14 @@ mod definition_xml_tests {
     /// wall clock says — until the manifest is observed, then opens exactly
     /// past the observed entry count.
     fn observe_manifest(store: &ReadStore) {
+        // #3051 review: a boundary is only recorded in a bound archive.
+        if store.coverage_archive.lock().unwrap().is_none() {
+            assert!(
+                store
+                    .bind_instance_history_deletion_coverage_archive(1)
+                    .unwrap()
+            );
+        }
         assert!(store.instance_history_deletion_boundary_pending().unwrap());
         assert!(
             !store
@@ -17485,6 +17727,251 @@ mod definition_xml_tests {
                 .try_instance_history_deletion_covers(BOUNDARY + 1)
                 .unwrap(),
             "a post-upgrade entry dated before the upgrade is covered"
+        );
+    }
+
+    /// #3051: a boundary counted in one archive covers nothing once the
+    /// process is bound to another (a restart pointed at a different
+    /// directory or endpoint), and covers again when bound back. The archive
+    /// identity survives every schema rebuild with the boundary.
+    #[test]
+    fn a_boundary_counted_in_another_archive_covers_nothing() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        observe_manifest(&store);
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .bind_instance_history_deletion_coverage_archive(22)
+                .unwrap(),
+            "binding another archive reports the mismatch"
+        );
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap(),
+            "a position from another archive covers nothing"
+        );
+        for keep in [
+            super::RebuildKeep::RetractionsOnly,
+            super::RebuildKeep::CorrelationSnapshots,
+            super::RebuildKeep::ReseedState,
+        ] {
+            let conn = store.conn.lock().unwrap();
+            super::rebuild_schema_preserving_retractions(&conn, keep).unwrap();
+            drop(conn);
+            assert!(
+                !store
+                    .try_instance_history_deletion_covers(BOUNDARY + 1)
+                    .unwrap()
+            );
+        }
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap()
+        );
+    }
+
+    /// #3051 review: switching A -> B -> A must not lose A's tombstones while
+    /// bound to B: reclamation fails closed on a mismatched (or no) binding,
+    /// so the old tombstone still hides A's archived history on switch-back.
+    #[test]
+    fn tombstones_survive_a_switch_to_another_archive_and_back() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        observe_manifest(&store);
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+            .unwrap();
+        assert!(
+            !store
+                .bind_instance_history_deletion_coverage_archive(22)
+                .unwrap()
+        );
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "an empty archive B must not reclaim A's tombstones"
+        );
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        assert!(store.try_is_instance_history_deleted(5).unwrap());
+        // A switch makes provenance mixed for good: a tombstone written while
+        // bound to B may hide a record only B's archive holds.
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+    }
+
+    /// #3051 review: a fresh, fully covered store never measures a boundary,
+    /// so archive provenance must still be recorded on first binding:
+    /// A -> empty B -> A must not reclaim A's tombstones while bound to B.
+    #[test]
+    fn fresh_store_tombstones_survive_a_switch_to_another_archive_and_back() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+            .unwrap();
+        assert!(store.instance_history_tombstones_reclaimable().unwrap());
+        store
+            .bind_instance_history_deletion_coverage_archive(22)
+            .unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "an empty archive B must not reclaim A's tombstones"
+        );
+        // Provenance survives a schema rebuild.
+        store.ensure_schema().unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        store
+            .bind_instance_history_deletion_coverage_archive(11)
+            .unwrap();
+        assert!(store.try_is_instance_history_deleted(5).unwrap());
+        // A switch makes provenance mixed for good: a tombstone written while
+        // bound to B may hide a record only B's archive holds.
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+    }
+
+    /// #3051 review: a tombstone written while bound to B (after first
+    /// binding A) must not be reclaimed on returning to an empty A, or a
+    /// switch back to B could serve the deleted record.
+    #[test]
+    fn a_tombstone_written_under_another_archive_survives_a_switch_back() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(11)
+            .unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(22)
+            .unwrap();
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 7 }])
+            .unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(11)
+            .unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0
+        );
+        assert!(store.try_is_instance_history_deleted(7).unwrap());
+    }
+
+    /// #3051 review: a legacy store already holding tombstones (of an
+    /// unknown archive) when provenance is first claimed must never reclaim
+    /// them, whichever archive it is first bound to.
+    #[test]
+    fn legacy_tombstones_of_unknown_provenance_are_never_reclaimed() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 9 }])
+            .unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(22)
+            .unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0
+        );
+        store.ensure_schema().unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert!(store.try_is_instance_history_deleted(9).unwrap());
+    }
+
+    /// #3051 review: a partial boundary recorded before the archive-identity
+    /// key existed carries no identity. It must cover nothing, and an
+    /// upgrade-and-restart (schema init) turns it back to pending, so it is
+    /// re-measured in, and tagged with, the archive the process binds.
+    #[test]
+    fn an_untagged_legacy_boundary_is_remeasured_after_restart() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        // Simulate the pre-identity build: a counted boundary of 0, no archive.
+        {
+            let conn = store.conn.lock().unwrap();
+            super::set_instance_history_deletion_boundary(&conn, 0).unwrap();
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_ARCHIVE_KEY],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(33)
+                .unwrap()
+        );
+        assert!(
+            !store.try_instance_history_deletion_covers(1).unwrap(),
+            "an untagged boundary covers nothing"
+        );
+        store.ensure_schema().unwrap();
+        assert!(
+            store.instance_history_deletion_boundary_pending().unwrap(),
+            "restart turns the untagged boundary back to pending"
+        );
+        observe_manifest(&store);
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap()
         );
     }
 
@@ -33875,6 +34362,10 @@ mod history_deletion_tests {
         let path = super::writability_tests::scratch_db();
         {
             let store = ReadStore::open(Some(&path)).unwrap();
+            // Bind before any tombstone exists so their provenance is known.
+            store
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap();
             store
                 .export(&[&created(41, None), &created(42, Some(41))])
                 .unwrap();
@@ -33902,6 +34393,18 @@ mod history_deletion_tests {
         assert!(
             store.try_is_instance_history_deleted(42).unwrap(),
             "after reseed"
+        );
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "#3051: an unbound store reclaims nothing"
+        );
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap()
         );
         // Only 41..=42 is still covered by a retained archive segment.
         let dropped = store
