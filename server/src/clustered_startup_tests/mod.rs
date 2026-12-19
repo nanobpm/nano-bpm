@@ -16416,6 +16416,20 @@ async fn unseeded_mark_is_bound_to_the_rebuilt_member_generation() {
         .expect("drive the follower core to shutdown");
     let recovered = node1.recover_shutdown_partitions_once().await;
     assert!(recovered.contains(&0), "{recovered:?}");
+    // A SECOND receiver rebuild before catch-up keeps the (now healthy)
+    // engine; the outstanding mark must follow it to the newly installed
+    // member, or that member's applied entries can never clear it.
+    node1
+        .raft_registry()
+        .get(0)
+        .expect("the first replacement member")
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the first replacement to shutdown");
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(recovered.contains(&0), "{recovered:?}");
+    assert!(node1.replica_unseeded(0), "still unseeded before catch-up");
     let proc2 = ProcessBuilder::new("unseeded-generation-2")
         .start_event("s")
         .end_event("e")

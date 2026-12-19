@@ -29284,7 +29284,11 @@ impl ServerImpl {
             .unseeded_replicas
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if let Some(slot @ None) = map.get_mut(&p) {
+        // Rebind EVERY outstanding mark, not only an unbound one: a second
+        // receiver rebuild before catch-up keeps the healthy (still empty)
+        // engine, and a mark left bound to the retired member could never be
+        // cleared by the replacement's applied entries.
+        if let Some(slot) = map.get_mut(&p) {
             *slot = Some(Arc::downgrade(part));
         }
     }
