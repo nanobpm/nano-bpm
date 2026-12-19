@@ -174,6 +174,17 @@ impl ProjectionSink for ReadStore {
     }
 }
 
+/// Why [`ReadModel::agent_search_cancellable`] produced no result.
+#[derive(Debug)]
+pub enum AgentSearchFailure {
+    /// The permit semaphore was closed.
+    Closed,
+    /// The blocking task panicked or was aborted.
+    Join,
+    /// The search's read failed.
+    Read(rusqlite::Error),
+}
+
 /// A sharded read model: one [`ReadStore`] per owned partition, presenting the
 /// single-store query API by routing point lookups to the owning partition's
 /// shard and merging scans/counts across shards. This is opening #1 — the read
@@ -187,17 +198,6 @@ impl ProjectionSink for ReadStore {
 /// so a shard's `exported_position` is exactly its partition's projected event
 /// count. Process definitions are replicated to every owned partition under the
 /// same (partition-0) key, so any shard answers a definition query.
-/// Why [`ReadModel::agent_search_cancellable`] produced no result.
-#[derive(Debug)]
-pub enum AgentSearchFailure {
-    /// The permit semaphore was closed.
-    Closed,
-    /// The blocking task panicked or was aborted.
-    Join,
-    /// The search's read failed.
-    Read(rusqlite::Error),
-}
-
 pub struct ReadModel {
     /// Shards indexed positionally; `slot_by_partition` maps a global partition
     /// id to its index here.
