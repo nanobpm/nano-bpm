@@ -12968,10 +12968,18 @@ fn project_event(
         Event::ProcessInstanceTerminated { instance_key } => {
             // #3707: an engine terminal event makes the row's terminal state
             // authoritative, so a sweep-inferred retirement is no longer
-            // restorable by a later (replayed) activation.
+            // restorable by a later (replayed) activation. The sweep inferred
+            // `Completed`; the engine says `Terminated`, so correct the state
+            // in the same statement that clears the marker (the marker is
+            // still visible to the guard). The gauge is not moved: the sweep
+            // already took the row out of the in-flight count.
             tx.cexecute(
-                "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired != 0",
-                params![*instance_key as i64],
+                "UPDATE process_instances SET state = ?2, has_incident = 0, sweep_retired = 0 \
+                 WHERE key = ?1 AND sweep_retired != 0",
+                params![
+                    *instance_key as i64,
+                    instance_state_code(ProcessInstanceState::Terminated)
+                ],
             )?;
             settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
             // `AND state = 0`: count a genuine Active->Terminated transition only
@@ -20961,6 +20969,39 @@ mod definition_xml_tests {
         assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
         assert!(store.process_instance(20).is_none());
         assert!(store.process_instance(21).is_some());
+    }
+
+    /// #3707 review: the engine terminating an instance the orphan sweep had
+    /// retired as `Completed` corrects it to `Terminated` without moving the
+    /// active gauge; a re-delivered termination changes nothing.
+    #[test]
+    fn terminated_after_sweep_retirement_reports_terminated() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(40)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none),
+            1
+        );
+        assert_eq!(
+            store.process_instance(40).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        let gauge = store.active_instance_count();
+        let term = Event::ProcessInstanceTerminated { instance_key: 40 };
+        store.export(&[&term]).unwrap();
+        assert_eq!(
+            store.process_instance(40).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), gauge);
+        store.export(&[&term]).unwrap();
+        assert_eq!(
+            store.process_instance(40).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), gauge);
     }
 
     /// #3707 review: a still-running instance whose wait outlasts several
