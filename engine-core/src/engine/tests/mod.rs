@@ -12,6 +12,7 @@ mod adhoc;
 mod adhoc_drain_scaling;
 mod agent_scan_guard;
 mod boundary;
+mod boundary_canceling_listeners;
 mod bounds_fuzz;
 mod call_activity;
 mod cluster_variables;

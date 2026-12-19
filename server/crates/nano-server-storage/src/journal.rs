@@ -6505,6 +6505,17 @@ impl Journal {
         self.engine.set_event_gateway_runtime(enabled);
     }
 
+    /// Sets, for the NEXT applied command, whether every cluster member
+    /// advertises `boundary-canceling-listeners-v1` (#3464; see
+    /// [`Engine::set_boundary_canceling_listeners`]): the first interrupting
+    /// timer boundary it lets defer behind `canceling` task listeners records
+    /// the replicated latch. Armed and disarmed exactly like
+    /// [`set_event_gateway_runtime`](Self::set_event_gateway_runtime).
+    pub fn set_boundary_canceling_listeners(&mut self, enabled: bool) {
+        let enabled = enabled && self.capability_envelope_armable();
+        self.engine.set_boundary_canceling_listeners(enabled);
+    }
+
     /// Sets, for the NEXT applied command, the activation-budget semantics
     /// stamped into its replicated entry (#2370; see
     /// [`Engine::set_budget_scope`]). Not a capability: every replica applies
@@ -6679,6 +6690,7 @@ impl Journal {
             self.engine.set_start_dispatch_ack(false);
             self.engine.set_start_admission_shed(false);
             self.engine.set_event_gateway_runtime(false);
+            self.engine.set_boundary_canceling_listeners(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
             self.engine

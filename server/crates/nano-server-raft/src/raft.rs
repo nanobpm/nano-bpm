@@ -150,6 +150,16 @@ pub struct ReplicatedCommand {
     /// `false` (the legacy behaviour), omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub event_gateway_runtime: bool,
+    /// Whether every member advertises
+    /// [`FEATURE_BOUNDARY_CANCELING_LISTENERS`](nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS)
+    /// (#3464), decided once by the proposing leader and applied identically
+    /// on every replica: the first interrupting timer boundary it lets defer
+    /// behind `canceling` task listeners records the replicated
+    /// `boundary-canceling-listeners-v1` latch, before which the boundary
+    /// interrupts synchronously everywhere. Additive: absent decodes as
+    /// `false` (the previous behaviour), omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub boundary_canceling_listeners: bool,
     /// Whether this command may record the one-way
     /// `message-correlation-ack-v2` latch (#2037). Decided once by the
     /// proposing leader — `true` only while every cluster member advertises
@@ -338,6 +348,8 @@ struct ReplicatedCommandWireOut<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     event_gateway_runtime: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    boundary_canceling_listeners: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     message_correlation_ack_v2: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     start_dispatch_ack: bool,
@@ -389,6 +401,7 @@ impl Serialize for ReplicatedCommand {
             terminal_deadlines: &self.terminal_deadlines,
             remote_buffered_delivery: self.remote_buffered_delivery,
             event_gateway_runtime: self.event_gateway_runtime,
+            boundary_canceling_listeners: self.boundary_canceling_listeners,
             message_correlation_ack_v2: self.message_correlation_ack_v2,
             start_dispatch_ack: self.start_dispatch_ack,
             stored_value_bounds: self.stored_value_bounds,
@@ -508,6 +521,8 @@ const REMOTE_BUFFERED_DELIVERY_FIELD_BYTES: u64 = 32;
 
 /// Serialized size of `,"event_gateway_runtime":true` (#2004).
 const EVENT_GATEWAY_RUNTIME_FIELD_BYTES: u64 = 29;
+/// Serialized size of `,"boundary_canceling_listeners":true` (#3464).
+const BOUNDARY_CANCELING_LISTENERS_FIELD_BYTES: u64 = 36;
 /// Serialized size of `,"message_correlation_ack_v2":true` (#2037).
 const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
 /// Serialized size of `,"start_dispatch_ack":true,"cluster_version":1`
@@ -784,6 +799,11 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let boundary_listeners = if self.boundary_canceling_listeners {
+            BOUNDARY_CANCELING_LISTENERS_FIELD_BYTES
+        } else {
+            0
+        };
         let ack_v2 = if self.message_correlation_ack_v2 {
             MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES
         } else {
@@ -887,6 +907,7 @@ impl ReplicatedCommand {
             + stamps
             + remote
             + gateway
+            + boundary_listeners
             + ack_v2
             + start_ack
             + bounds
@@ -952,6 +973,14 @@ impl ReplicatedCommand {
     /// [`FEATURE_EVENT_GATEWAY_RUNTIME`](nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME).
     fn enable_event_gateway_runtime(&mut self) {
         self.event_gateway_runtime = true;
+    }
+
+    /// Enables the #3464 boundary `canceling`-listener deferral for this
+    /// command: called by the propose batcher only once every member
+    /// advertises
+    /// [`FEATURE_BOUNDARY_CANCELING_LISTENERS`](nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS).
+    fn enable_boundary_canceling_listeners(&mut self) {
+        self.boundary_canceling_listeners = true;
     }
 
     /// Enables the `message-correlation-ack-v2` latch for this command
@@ -1085,6 +1114,8 @@ struct ReplicatedCommandWire {
     remote_buffered_delivery: bool,
     #[serde(default)]
     event_gateway_runtime: bool,
+    #[serde(default)]
+    boundary_canceling_listeners: bool,
     #[serde(default)]
     message_correlation_ack_v2: bool,
     #[serde(default)]
@@ -1222,6 +1253,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             terminal_deadlines: wire.terminal_deadlines,
             remote_buffered_delivery: wire.remote_buffered_delivery,
             event_gateway_runtime: wire.event_gateway_runtime,
+            boundary_canceling_listeners: wire.boundary_canceling_listeners,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             start_dispatch_ack: wire.start_dispatch_ack,
             stored_value_bounds: wire.stored_value_bounds,
@@ -1251,6 +1283,7 @@ impl ReplicatedCommand {
             terminal_deadlines: std::collections::BTreeMap::new(),
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
+            boundary_canceling_listeners: false,
             message_correlation_ack_v2: false,
             start_dispatch_ack: false,
             stored_value_bounds: false,
@@ -3786,6 +3819,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 terminal_deadlines,
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
+                                boundary_canceling_listeners,
                                 message_correlation_ack_v2,
                                 start_dispatch_ack,
                                 stored_value_bounds,
@@ -3858,6 +3892,12 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // whether this command may latch the
                                 // event-gateway runtime.
                                 journal.set_event_gateway_runtime(event_gateway_runtime);
+                                // #3464: the leader's replicated decision
+                                // whether this command may latch the boundary
+                                // `canceling`-listener deferral.
+                                journal.set_boundary_canceling_listeners(
+                                    boundary_canceling_listeners,
+                                );
                                 journal.set_message_correlation_ack_v2(message_correlation_ack_v2);
                                 // #2404: the leader's replicated decision
                                 // whether this command may latch the
@@ -5649,6 +5689,23 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_event_gateway_runtime);
                 }
+                // Rolling-upgrade gate for the boundary `canceling`-listener
+                // deferral (#3464): a pre-#3464 member interrupts
+                // synchronously, so the leader lets a command record the
+                // `boundary-canceling-listeners-v1` latch — in the entry, for
+                // every replica — only once every member, of this group and
+                // of the cluster, advertises the capability.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_boundary_canceling_listeners);
+                }
                 // Rolling-upgrade gate for the v2 ack output (#2037): the
                 // same cluster-wide decision, for the v2 capability, so a v1
                 // member never receives an ack carrying the resolved element.
@@ -5988,6 +6045,8 @@ impl Batcher {
                 remote_buffered_delivery: false,
                 // Decided by the batcher at proposal time (#2004).
                 event_gateway_runtime: false,
+                // Decided by the batcher at proposal time (#3464).
+                boundary_canceling_listeners: false,
                 message_correlation_ack_v2: false,
                 start_dispatch_ack: false,
                 // Decided by the batcher at proposal time (#2390, #2608).

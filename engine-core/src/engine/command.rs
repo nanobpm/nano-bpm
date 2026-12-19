@@ -1280,6 +1280,7 @@ impl Engine {
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1336,6 +1337,7 @@ impl Engine {
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1410,6 +1412,7 @@ impl Engine {
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1478,6 +1481,7 @@ impl Engine {
                         variables,
                         corrections: crate::model::UserTaskCorrections::default(),
                         chain: Vec::new(),
+                        interrupting_boundary: None,
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -6007,6 +6011,31 @@ impl Engine {
                     }
                     continue;
                 }
+                if let Step::InterruptViaBoundary {
+                    instance_key,
+                    element_instance_key,
+                    ref element_id,
+                    ref boundary_element_id,
+                } = step
+                {
+                    let emitted_from = log.len();
+                    if !self.step_targets_dead_scope(&step) {
+                        let element_id = element_id.clone();
+                        let boundary_element_id = boundary_element_id.clone();
+                        self.take_interrupting_boundary(
+                            log,
+                            &mut queue,
+                            instance_key,
+                            element_instance_key,
+                            &element_id,
+                            boundary_element_id,
+                        );
+                    }
+                    if let Drive::Pause = driver.after_step(&log[emitted_from..]) {
+                        return Some(Paused { queue, cursor });
+                    }
+                    continue;
+                }
                 let (events, followups) = self.process_step(step, &queue);
                 let emitted_from = log.len();
                 for event in events {
@@ -6731,6 +6760,11 @@ impl Engine {
                 element_instance_key,
                 ..
             }
+            | Step::InterruptViaBoundary {
+                instance_key,
+                element_instance_key,
+                ..
+            }
             | Step::ResumeSeededActivation {
                 instance_key,
                 element_instance_key,
@@ -7374,6 +7408,10 @@ impl Engine {
             }
             Step::TriggerEventSubProcess { .. } => {
                 debug_assert!(false, "TriggerEventSubProcess is dispatched by run_with");
+                (Vec::new(), Vec::new())
+            }
+            Step::InterruptViaBoundary { .. } => {
+                debug_assert!(false, "InterruptViaBoundary is dispatched by run_with");
                 (Vec::new(), Vec::new())
             }
             Step::ActivateMiChild {
