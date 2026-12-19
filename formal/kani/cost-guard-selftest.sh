@@ -71,6 +71,9 @@ expect_fail "labelled group lends measurement" "b: README Bound column records n
 # ...and the same group passes once b records its own cost.
 sed_readme 's/b: unmeasured/b: 30 MiB peak RSS/'
 run || { echo "selftest: labelled group failed" >&2; cat "$tmp/err" >&2; exit 1; }
+# ...and a repeated label cannot hide a later over-cap measurement.
+sed_readme 's/a: 12 MiB peak RSS;/a: 12 MiB peak RSS; a: 20 GiB peak RSS;/'
+expect_fail "repeated label" "20 GiB peak RSS is not under"
 
 # An empty (but read) base list still forbids every exemption.
 setup; : >"$tmp/base"
