@@ -68,8 +68,15 @@ if [ ! -d "$src/.git" ]; then
 fi
 # `-e`: a failed cold Maven run (e.g. an unresolvable core extension, #2286)
 # must print its full cause chain, not just "Failed to read artifact descriptor".
+# Transport retries (#3749): Zeebe's `.mvn/extensions.xml` core extension is
+# fetched from Central at Maven bootstrap, before any dependency cache helps, so
+# one HTTP hiccup failed the warm job. Retrying a network fetch is not a test
+# retry. Passed on the command line so they also cover extension resolution.
+mvn_net_retry=(-Daether.connector.http.retryHandler.count=5
+  -Daether.connector.http.retryHandler.interval=10000
+  -Dmaven.wagon.http.retryHandler.count=5)
 if [ ! -f "$src/.nano-traces-built" ]; then
-  (cd "$src" && ./mvnw -q -e -B install -Dquickly -T1C -pl zeebe/engine -am)
+  (cd "$src" && ./mvnw -q -e -B "${mvn_net_retry[@]}" install -Dquickly -T1C -pl zeebe/engine -am)
   touch "$src/.nano-traces-built"
 fi
 cp_file="$src/.nano-traces-classpath"

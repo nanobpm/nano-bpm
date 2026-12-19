@@ -1,0 +1,35 @@
+// Guard (#3749): the warm zeebe-traces job must not depend on a single live
+// Maven Central fetch of Zeebe's bootstrap core extension.
+import assert from 'node:assert/strict';
+import { readFileSync } from 'node:fs';
+import { dirname, join } from 'node:path';
+import { test } from 'node:test';
+import { fileURLToPath } from 'node:url';
+
+import { parse as parseYaml } from 'yaml';
+
+const root = join(dirname(fileURLToPath(import.meta.url)), '..');
+const wf = parseYaml(readFileSync(join(root, '.github/workflows/zeebe-traces-cache.yml'), 'utf8'));
+const job = wf.jobs.warm;
+
+test('the cold Zeebe build sets Maven resolver HTTP retries', () => {
+  const sh = readFileSync(join(root, 'formal/traces/capture.sh'), 'utf8');
+  const opts = sh.match(/mvn_net_retry=\(([^)]*)\)/)?.[1] ?? '';
+  assert.match(sh, /mvnw[^\n]*"\$\{mvn_net_retry\[@\]\}"[^\n]*install/);
+  assert.match(opts, /-Daether\.connector\.http\.retryHandler\.count=[1-9]/);
+  assert.match(opts, /-Dmaven\.wagon\.http\.retryHandler\.count=[1-9]/);
+});
+
+test('bootstrap extension cache is restored before the cold build, keyed independently of the pin', () => {
+  const steps = job.steps;
+  const restoreIdx = steps.findIndex((s) => s.id === 'bootstrap');
+  const buildIdx = steps.findIndex((s) => /cold path/.test(s.name ?? ''));
+  assert.ok(restoreIdx >= 0 && buildIdx > restoreIdx);
+  const r = steps[restoreIdx];
+  assert.match(r.uses, /^actions\/cache\/restore@/);
+  assert.match(r.with.path, /\.m2\/repository\/com\/soebes/);
+  assert.doesNotMatch(r.with.key, /zeebe-pin|hashFiles/);
+  const save = steps.find((s) => /actions\/cache\/save@/.test(s.uses ?? '') && s.with?.key === r.with.key);
+  assert.ok(save, 'bootstrap cache must be saved under the same key');
+  assert.match(save.if, /refs\/heads\/main/);
+});

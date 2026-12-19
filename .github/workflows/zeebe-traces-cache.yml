@@ -17,7 +17,14 @@
 # Callers set NANO_TRACES_OFFLINE on a cache hit or when that artifact exists,
 # and fall back to a cold in-job build only if neither does.
 #
-# No retries: a failed warm is a visible failure of THIS workflow, not of a check.
+# Maven bootstrap (#3749): Zeebe's `.mvn/extensions.xml` core extension
+# (com.soebes incremental-module-builder) is resolved from Central when Maven
+# starts, before any dependency cache helps. So the bootstrap closure is cached
+# under a key independent of the Zeebe pin, and capture.sh's cold build sets the
+# resolver's HTTP retry handler (a transport retry on a network fetch, not a
+# test retry) so a single Central hiccup does not fail the warm.
+#
+# No test retries: a failed warm is a visible failure of THIS workflow, not of a check.
 
 name: Zeebe traces cache (warm)
 
@@ -64,12 +71,29 @@ jobs:
             ~/.cache/nano-zeebe-traces
             ~/.m2/repository
           key: zeebe-traces-m2-${{ hashFiles('formal/parity/zeebe-pin.json') }}
+      # Maven bootstrap closure (core extensions), keyed independently of the
+      # Zeebe pin so a pin bump does not re-fetch it from Central (#3749).
+      - id: bootstrap
+        if: steps.restore.outputs.cache-hit != 'true'
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository/com/soebes
+          key: zeebe-maven-bootstrap-v1
       - name: Build the pinned Zeebe engine (cold path, network allowed)
         if: steps.restore.outputs.cache-hit != 'true'
         env:
           ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
         # `test` compiles and unit-tests the harness against the fresh build.
-        run: formal/traces/capture.sh test
+        run: |
+          if ! formal/traces/capture.sh test; then
+            echo "::error title=Zeebe cold build failed::If the log shows ExtensionResolutionException, Maven Central could not serve Zeebe's bootstrap core extension even after retries (#3749)."
+            exit 1
+          fi
+      - if: steps.restore.outputs.cache-hit != 'true' && steps.bootstrap.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository/com/soebes
+          key: zeebe-maven-bootstrap-v1
       - name: The warmed cache satisfies an offline capture
         if: steps.restore.outputs.cache-hit != 'true'
         env:
