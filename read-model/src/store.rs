@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 45;
+const SCHEMA_VERSION: i64 = 46;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -244,7 +244,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 2853679495333759399;
+const SCHEMA_FINGERPRINT: i64 = 7288126838018602682;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -795,14 +795,18 @@ CREATE TABLE agent_instances (
 CREATE INDEX idx_agent_instances_process_instance ON agent_instances(process_instance_key);
 -- Agent-instance search (#3398): `agent_instances` rows carry large prompt
 -- columns (overflow pages), so the search reads its filter/sort columns from
--- this COVERING index (it holds every column of `AGENT_INSTANCE_SUMMARY_COLS`)
+-- this COVERING index (it holds every real column of `agent_instance_summary_cols`)
 -- and never touches a table row it does not return. Leading `status` makes a
 -- status filter an index search. Pinned by `agent_instance_search_tests`.
+-- `element_instance_keys_json` is deliberately NOT covered (#3674): the array
+-- grows by one key per agent re-entry, so covering it made every index
+-- several times larger (and every scan slower) even for searches that never
+-- filter on it. Only an `elementInstanceKeys` search reads it, from the table.
 CREATE INDEX idx_agent_instances_search ON agent_instances(status, agent_definition_key,
     process_definition_key, process_definition_id, tenant_id, root_process_instance_key,
     process_instance_key, element_instance_key, element_id, creation_date_ms,
     last_updated_date_ms, completion_date_ms, process_definition_version,
-    process_definition_version_tag, element_instance_keys_json);
+    process_definition_version_tag);
 -- Covering lookups for the process-instance filters (#3398): same column set
 -- as `idx_agent_instances_search`, led by the filtered key, so a
 -- (root) process-instance search never reads a table row either.
@@ -811,12 +815,12 @@ CREATE INDEX idx_agent_instances_pi_search ON agent_instances(process_instance_k
     agent_definition_key, process_definition_key, process_definition_id, tenant_id,
     root_process_instance_key, element_instance_key, element_id, creation_date_ms,
     last_updated_date_ms, completion_date_ms, process_definition_version,
-    process_definition_version_tag, element_instance_keys_json);
+    process_definition_version_tag);
 CREATE INDEX idx_agent_instances_root_search ON agent_instances(root_process_instance_key,
     status, agent_definition_key, process_definition_key, process_definition_id, tenant_id,
     process_instance_key, element_instance_key, element_id, creation_date_ms,
     last_updated_date_ms, completion_date_ms, process_definition_version,
-    process_definition_version_tag, element_instance_keys_json);
+    process_definition_version_tag);
 CREATE TABLE agent_history (
     agent_history_key          INTEGER PRIMARY KEY,
     agent_instance_key         INTEGER NOT NULL,
@@ -1118,7 +1122,7 @@ fn ensure_active_counter(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Non-destructively brings the live database at `conn` up to [`SCHEMA`]: creates
 /// any missing table, adds any missing column (`ALTER TABLE ADD COLUMN`), and
-/// creates any missing index. Historical numeric lease columns are converted to
+/// creates any missing index (rebuilding one whose definition changed). Historical numeric lease columns are converted to
 /// text without losing their values or any rows. Idempotent: a partially-applied
 /// run is completed on the next open.
 fn reconcile_to_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -1189,9 +1193,22 @@ fn reconcile_to_schema(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
     for (name, create_sql) in &target.indexes {
-        if !live.indexes.contains_key(name) {
-            ddl.push_str(create_sql);
-            ddl.push_str(";\n");
+        match live.indexes.get(name) {
+            None => {
+                ddl.push_str(create_sql);
+                ddl.push_str(";\n");
+            }
+            // An index whose definition changed in `SCHEMA` (e.g. a column
+            // dropped from a covering index, #3674) is rebuilt: indexes are
+            // derived data, so a stale one would otherwise survive every
+            // upgrade under its old shape, silently.
+            Some(live_sql) if live_sql != create_sql => {
+                ddl.push_str(&format!(
+                    "DROP INDEX \"{}\";\n{create_sql};\n",
+                    name.replace('"', "\"\"")
+                ));
+            }
+            Some(_) => {}
         }
     }
     if !ddl.is_empty() {
@@ -15343,12 +15360,25 @@ const AGENT_INSTANCE_COLS: &str = "agent_instance_key, agent_definition_key, ele
 /// pages. A summary row is only ever matched and sorted, then the returned
 /// page is re-read in full with [`ReadStore::try_agent_instances_by_keys`].
 /// `summary_row_is_the_full_row_minus_payload` pins the column alignment.
-const AGENT_INSTANCE_SUMMARY_COLS: &str = "agent_instance_key, agent_definition_key, \
-     element_instance_key, element_id, process_instance_key, root_process_instance_key, \
-     process_definition_key, process_definition_id, process_definition_version, tenant_id, \
-     status, '', NULL, NULL, NULL, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, '[]', creation_date_ms, \
-     last_updated_date_ms, completion_date_ms, process_definition_version_tag, \
-     element_instance_keys_json, '', NULL";
+///
+/// `element_instance_keys_json` is a placeholder too unless the search filters
+/// on it ([`AgentInstancePushdown::element_instance_keys`], #3674): it is not
+/// in the covering indexes, so reading it reads the table row.
+fn agent_instance_summary_cols(element_instance_keys: bool) -> String {
+    let keys = if element_instance_keys {
+        "element_instance_keys_json"
+    } else {
+        "'[]'"
+    };
+    format!(
+        "agent_instance_key, agent_definition_key, \
+         element_instance_key, element_id, process_instance_key, root_process_instance_key, \
+         process_definition_key, process_definition_id, process_definition_version, tenant_id, \
+         status, '', NULL, NULL, NULL, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, '[]', creation_date_ms, \
+         last_updated_date_ms, completion_date_ms, process_definition_version_tag, \
+         {keys}, '', NULL"
+    )
+}
 
 /// Indexed equality / `$in` predicates pushed down into an agent-instance
 /// search (#3398), mirroring [`RowPushdown`]. Each field is `None` when
@@ -15366,6 +15396,12 @@ pub struct AgentInstancePushdown {
     pub statuses: Option<Vec<String>>,
     pub process_definition_ids: Option<Vec<String>>,
     pub tenant_ids: Option<Vec<String>>,
+    /// Whether the summaries must carry the real `element_instance_keys`
+    /// (the search filters on `elementInstanceKeys`). Not a predicate: the
+    /// column is not covered by the search indexes (#3674), so only a search
+    /// that needs it pays for reading it from the table rows; every other
+    /// summary carries an empty list.
+    pub element_instance_keys: bool,
 }
 
 impl AgentInstancePushdown {
@@ -15400,7 +15436,10 @@ impl AgentInstancePushdown {
     /// unordered: the search sorts in memory, and an `ORDER BY` on the row key
     /// would steer the planner off the covering index onto the table.
     fn select_sql(&self) -> (String, Vec<rusqlite::types::Value>) {
-        let mut sql = format!("SELECT {AGENT_INSTANCE_SUMMARY_COLS} FROM agent_instances");
+        let mut sql = format!(
+            "SELECT {} FROM agent_instances",
+            agent_instance_summary_cols(self.element_instance_keys)
+        );
         let mut args: Vec<rusqlite::types::Value> = Vec::new();
         let mut clauses: Vec<String> = Vec::new();
         push_key_predicate(&mut clauses, &mut args, "agent_instance_key", &self.keys);
@@ -15677,11 +15716,14 @@ pub struct AgentInstanceRow {
 
 impl AgentInstanceRow {
     /// This row as an agent-instance search SUMMARY row (#3398): the full row
-    /// with the payload columns [`AGENT_INSTANCE_SUMMARY_COLS`] leaves as
+    /// with the payload columns [`agent_instance_summary_cols`] leaves as
     /// placeholders blanked. Two rows with equal summaries agree on every
     /// column a search filters or sorts on. Pinned against the SQL by
     /// `summary_row_is_the_full_row_minus_payload`.
-    pub fn search_summary(&self) -> AgentInstanceRow {
+    ///
+    /// `element_instance_keys` mirrors [`AgentInstancePushdown::element_instance_keys`]:
+    /// the keys are kept only when the summary SELECT read them (#3674).
+    pub fn search_summary(&self, element_instance_keys: bool) -> AgentInstanceRow {
         // Every field is listed (no `..self.clone()`), so the payload columns
         // are never deep-copied only to be discarded, and a new field must be
         // classified here before this compiles.
@@ -15717,7 +15759,11 @@ impl AgentInstanceRow {
             last_updated_date_ms: self.last_updated_date_ms,
             completion_date_ms: self.completion_date_ms,
             process_definition_version_tag: self.process_definition_version_tag.clone(),
-            element_instance_keys: self.element_instance_keys.clone(),
+            element_instance_keys: if element_instance_keys {
+                self.element_instance_keys.clone()
+            } else {
+                Vec::new()
+            },
             job_lease: String::new(),
         }
     }
@@ -16128,7 +16174,7 @@ impl ReadStore {
 
     /// The search candidates for `pushdown` as SUMMARY rows (#3398): every
     /// filter/sort column is real, the large payload columns are placeholders
-    /// (see [`AGENT_INSTANCE_SUMMARY_COLS`]). Read from the covering
+    /// (see [`agent_instance_summary_cols`]). Read from the covering
     /// `idx_agent_instances_search`, so the scan never touches the prompt
     /// overflow pages. Unordered. A search that also loads its page reads both
     /// through [`Self::agent_search_guard`] so they share one snapshot.
@@ -36684,8 +36730,20 @@ mod agent_instance_search_tests {
         summaries.sort_by_key(|r| r.agent_instance_key);
         let full = store.try_agent_instances().unwrap();
         assert_eq!(summaries.len(), 40);
-        let stripped: Vec<_> = full.iter().map(AgentInstanceRow::search_summary).collect();
+        let stripped: Vec<_> = full.iter().map(|r| r.search_summary(false)).collect();
         assert_eq!(summaries, stripped);
+        assert!(summaries.iter().all(|r| r.element_instance_keys.is_empty()));
+        // A search that filters on `elementInstanceKeys` reads the real keys.
+        let mut with_keys = store
+            .try_agent_instance_summaries(&AgentInstancePushdown {
+                element_instance_keys: true,
+                ..Default::default()
+            })
+            .unwrap();
+        with_keys.sort_by_key(|r| r.agent_instance_key);
+        let stripped: Vec<_> = full.iter().map(|r| r.search_summary(true)).collect();
+        assert_eq!(with_keys, stripped);
+        assert!(with_keys.iter().all(|r| r.element_instance_keys.len() == 2));
     }
 
     #[test]
@@ -37079,7 +37137,8 @@ mod agent_instance_search_tests {
     fn agent_search_indexes_cover_the_summary_columns() {
         let store = store(1, 16);
         let conn = store.conn.lock().unwrap();
-        let summary: Vec<&str> = super::AGENT_INSTANCE_SUMMARY_COLS
+        let cols = super::agent_instance_summary_cols(false);
+        let summary: Vec<&str> = cols
             .split(',')
             .map(str::trim)
             .filter(|c| c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_') && !c.is_empty())
@@ -37103,6 +37162,90 @@ mod agent_instance_search_tests {
                 assert!(cols.iter().any(|x| x == c), "{index} lacks {c}: {cols:?}");
             }
         }
+    }
+
+    /// #3674: `element_instance_keys_json` grows by one key per agent
+    /// re-entry, so it must stay out of the covering search indexes. Measured
+    /// at 20k agents: covering it grew each index from ~1.4 MB (1 key) to
+    /// ~94 MB (100 keys) and ~344 MB (1000 keys), three times over, and a
+    /// status search scanned ~5x slower at 100 keys. The index size must not
+    /// depend on the array length at all.
+    #[test]
+    fn search_index_size_is_independent_of_element_instance_key_count() {
+        const INDEXES: [&str; 3] = [
+            "idx_agent_instances_search",
+            "idx_agent_instances_pi_search",
+            "idx_agent_instances_root_search",
+        ];
+        let sizes = |keys_per_agent: u64| -> Vec<i64> {
+            let mut events = Vec::new();
+            for k in 1..=200 {
+                let mut a = agent(k, 16);
+                a.element_instance_keys =
+                    (0..keys_per_agent).map(|i| 1 << 51 | k << 12 | i).collect();
+                events.push(Event::AgentInstanceCreated {
+                    instance_key: 1_000 + k % 50,
+                    agent_instance: a,
+                });
+            }
+            let store = ReadStore::open(None).unwrap();
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            let conn = store.conn.lock().unwrap();
+            INDEXES
+                .iter()
+                .map(|index| {
+                    conn.query_row(
+                        "SELECT SUM(pgsize) FROM dbstat WHERE name = ?1",
+                        [index],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        assert_eq!(sizes(1), sizes(500));
+    }
+
+    /// An index whose definition changed in `SCHEMA` is rebuilt on upgrade
+    /// (#3674): a store whose search index still covers
+    /// `element_instance_keys_json` gets the narrowed index on open.
+    #[test]
+    fn upgrade_rebuilds_a_search_index_whose_definition_changed() {
+        let path = super::writability_tests::scratch_db();
+        drop(ReadStore::open(Some(&path)).expect("fresh open"));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_agent_instances_search; \
+                 CREATE INDEX idx_agent_instances_search ON agent_instances(status, \
+                 element_instance_keys_json);",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                [super::SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("reopen at the older version");
+        {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("PRAGMA index_info(idx_agent_instances_search)")
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(2))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                !cols.iter().any(|c| c == "element_instance_keys_json"),
+                "stale index survived the upgrade: {cols:?}"
+            );
+            assert!(cols.iter().any(|c| c == "process_definition_version_tag"));
+        }
+        drop(store);
+        remove_scratch(&path);
     }
 
     /// A store written at v42 by `main` (the audit-fail enrichment,

@@ -114,6 +114,9 @@ pub fn agent_instance_pushdown(f: &models::AgentInstanceFilter) -> AgentInstance
             .filter(|s| !s.iter().any(|s| s == "INITIALIZING")),
         process_definition_ids: query::string_candidates(&f.process_definition_id),
         tenant_ids: query::string_candidates(&f.tenant_id),
+        // Not a predicate (see above): only a search that matches on the
+        // associated keys reads them, off the covering indexes (#3674).
+        element_instance_keys: f.element_instance_keys.is_some(),
     }
 }
 
