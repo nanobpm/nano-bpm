@@ -83,8 +83,8 @@ fn apply<'a>(
         // with another table, column list or predicate (an older declaration)
         // would be kept silently and the search would not get the index it
         // declares. Rebuild any index whose shape differs from its declaration.
-        if let Some(found) = existing_shape(conn, idx.name)?
-            && !found.matches(idx)
+        if let Some(found) = existing_sql(conn, idx.name)?
+            && found != idx.stored_sql()
         {
             conn.execute_batch(&format!("DROP INDEX main.\"{}\"", idx.name))?;
         }
@@ -93,52 +93,20 @@ fn apply<'a>(
     Ok(())
 }
 
-/// The on-disk shape of an existing index, for comparison with its
-/// declaration.
-struct IndexShape {
-    table: String,
-    columns: Vec<String>,
-    sql: String,
-}
-
-impl IndexShape {
-    fn matches(&self, decl: &IndexDecl) -> bool {
-        let where_ok = match decl.where_clause {
-            Some(w) => self.sql.trim_end().ends_with(&format!(" WHERE {w}")),
-            None => !self.sql.to_ascii_uppercase().contains(" WHERE "),
-        };
-        self.table == decl.table
-            && self.columns.len() == decl.columns.len()
-            && self.columns.iter().zip(decl.columns).all(|(a, b)| a == b)
-            && where_ok
-    }
-}
-
-fn existing_shape(conn: &Connection, name: &str) -> rusqlite::Result<Option<IndexShape>> {
-    let row: Option<(String, Option<String>)> = conn
-        .query_row(
-            "SELECT tbl_name, sql FROM main.sqlite_master WHERE type = 'index' AND name = ?1",
-            [name],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )
-        .map(Some)
-        .or_else(|e| match e {
-            rusqlite::Error::QueryReturnedNoRows => Ok(None),
-            e => Err(e),
-        })?;
-    let Some((table, sql)) = row else {
-        return Ok(None);
-    };
-    let mut stmt = conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
-    let columns = stmt
-        .query_map([name], |r| r.get::<_, Option<String>>(0))?
-        .map(|c| c.map(|c| c.unwrap_or_default()))
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(Some(IndexShape {
-        table,
-        columns,
-        sql: sql.unwrap_or_default(),
-    }))
+/// The persisted `CREATE INDEX` text of an existing index (compared with its
+/// declaration's [`IndexDecl::stored_sql`]: column names alone cannot tell an
+/// expression or `DESC` key apart, so an unchanged one would be rebuilt).
+fn existing_sql(conn: &Connection, name: &str) -> rusqlite::Result<Option<String>> {
+    conn.query_row(
+        "SELECT sql FROM main.sqlite_master WHERE type = 'index' AND name = ?1",
+        [name],
+        |r| r.get::<_, Option<String>>(0),
+    )
+    .map(|s| Some(s.unwrap_or_default()))
+    .or_else(|e| match e {
+        rusqlite::Error::QueryReturnedNoRows => Ok(None),
+        e => Err(e),
+    })
 }
 
 #[cfg(test)]
@@ -226,6 +194,44 @@ mod tests {
                     |r| r.get(0),
                 )?;
                 assert!(!sql.contains("WHERE"), "{sql}");
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    #[test]
+    fn unchanged_expression_and_desc_indexes_are_not_rebuilt() {
+        const EXPR: IndexDecl = IndexDecl {
+            name: "qx_probe_jobs_expr",
+            table: "jobs",
+            columns: &["(key < 0)", "key DESC"],
+            where_clause: Some("key > 0"),
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                apply(c, [EXPR].iter())?;
+                let sql: String = c.query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = ?1",
+                    [EXPR.name],
+                    |r| r.get(0),
+                )?;
+                assert_eq!(sql, EXPR.stored_sql());
+                // `apply` rebuilds iff the stored text differs: equal text
+                // means a reopen keeps the index as is.
+                apply(c, [EXPR].iter())?;
+                // Every declared index is stored exactly as declared.
+                apply_indexes(c)?;
+                for f in FAMILIES {
+                    for i in f.indexes {
+                        let s: String = c.query_row(
+                            "SELECT sql FROM sqlite_master WHERE name = ?1",
+                            [i.name],
+                            |r| r.get(0),
+                        )?;
+                        assert_eq!(s, i.stored_sql(), "{}", i.name);
+                    }
+                }
                 Ok(())
             })
             .unwrap();

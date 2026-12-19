@@ -1758,10 +1758,13 @@ pub fn paginate_seek<T>(
         vals: keys.iter().map(|k| project(t, &k.field)).collect(),
         id: id(t),
     };
+    // A cursor issued for a different sort (another number of sort values)
+    // cannot be positioned in this ordering: reject it, never restart.
+    let decode = |c: &str| SeekCursor::decode(c).filter(|cur| cur.vals.len() == keys.len());
     let (begin, end) = match page {
         Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
             let limit = clamp_page_limit(p.limit);
-            let start = match decode_page_cursor("after", p.after.as_deref(), SeekCursor::decode)? {
+            let start = match decode_page_cursor("after", p.after.as_deref(), decode)? {
                 Some(after) => sorted.partition_point(|t| {
                     cursor_of(t).cmp_in(&after, keys) != std::cmp::Ordering::Greater
                 }),
@@ -1771,7 +1774,7 @@ pub fn paginate_seek<T>(
         }
         Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
             let limit = clamp_page_limit(p.limit);
-            let end = match decode_page_cursor("before", p.before.as_deref(), SeekCursor::decode)? {
+            let end = match decode_page_cursor("before", p.before.as_deref(), decode)? {
                 Some(before) => sorted.partition_point(|t| {
                     cursor_of(t).cmp_in(&before, keys) == std::cmp::Ordering::Less
                 }),
@@ -2593,6 +2596,21 @@ mod paginate_key_ordered_tests {
                 paginate_seek(rows(), Some(&req), &keys, project, id).map(|p| p.items.len()),
                 Err(InvalidCursor { field })
             );
+        }
+        // A seek cursor issued for another sort (0 or 2 sort values against a
+        // 1-key sort) cannot be positioned: rejected, never a restart.
+        for vals in [vec![], vec![SortVal::Num(1), SortVal::Num(1)]] {
+            let other = SeekCursor {
+                id: "1".into(),
+                vals,
+            }
+            .encode();
+            for (req, field) in [(fwd(&other), "after"), (back(&other), "before")] {
+                assert_eq!(
+                    paginate_seek(rows(), Some(&req), &keys, project, id).map(|p| p.items.len()),
+                    Err(InvalidCursor { field })
+                );
+            }
         }
         // A well-formed key cursor whose row is gone is rejected too, never a
         // restart at the first page or an empty page.

@@ -110,6 +110,22 @@ fn check_values(f: &FieldDecl, p: &Predicate) -> Result<(), ReadModelError> {
     Ok(())
 }
 
+/// Checks a cursor's sort value against its (sortable, so NOT NULL) sort
+/// field: a NULL or mistyped value would make both SQL comparisons NULL and
+/// silently return an empty page while rows remain.
+fn check_cursor_value(f: &FieldDecl, v: &Value) -> Result<(), ReadModelError> {
+    let bad = |reason| ReadModelError::InvalidValue {
+        field: f.name.to_owned(),
+        reason,
+    };
+    match (v, f.ty) {
+        (Value::Int(_), ColumnType::Integer | ColumnType::Key)
+        | (Value::Text(_), ColumnType::Text) => Ok(()),
+        (Value::Null, _) => Err(bad("cursor sort value must not be NULL")),
+        _ => Err(bad("cursor sort value type does not match the sort field")),
+    }
+}
+
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
@@ -212,6 +228,7 @@ pub fn compile(
         let key_after = key_after_clause(key, cur.key, backwards);
         match sort_field {
             Some(f) => {
+                check_cursor_value(f, &cur.sort_value)?;
                 let s = f.column;
                 let beyond = match f.ty {
                     ColumnType::Key => unsigned_cmp_sql(s, cmp),

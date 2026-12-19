@@ -424,6 +424,61 @@ fn compiler_rejects_undeclared_unsortable_and_ill_typed_input() {
 }
 
 #[test]
+fn compiler_rejects_null_or_ill_typed_cursor_sort_values() {
+    // `n` is an Integer, `name` a Text sort field: both NOT NULL.
+    for (field, bad) in [
+        ("n", Value::Null),
+        ("n", Value::Text("1".into())),
+        ("name", Value::Null),
+        ("name", Value::Int(1)),
+    ] {
+        let spec = QuerySpec {
+            sort: Some(Sort {
+                field: field.into(),
+                descending: false,
+            }),
+            limit: 1,
+            ..QuerySpec::default()
+        };
+        let cur = Cursor {
+            sort_value: bad.clone(),
+            key: 1,
+        };
+        for (c, s) in [
+            (Some(&cur), spec.clone()),
+            (
+                None,
+                QuerySpec {
+                    cursor: Some(cur.clone()),
+                    ..spec.clone()
+                },
+            ),
+        ] {
+            assert!(
+                matches!(
+                    compile(&QT, &s, c, 2),
+                    Err(ReadModelError::InvalidValue { .. })
+                ),
+                "{field} {bad:?}"
+            );
+        }
+    }
+    let good = Cursor {
+        sort_value: Value::Int(1),
+        key: 1,
+    };
+    let spec = QuerySpec {
+        sort: Some(Sort {
+            field: "n".into(),
+            descending: false,
+        }),
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    assert!(compile(&QT, &spec, Some(&good), 2).is_ok());
+}
+
+#[test]
 fn compiled_keyset_sql_has_the_documented_shape() {
     let spec = QuerySpec {
         predicates: vec![Predicate::new("n", Op::Gt, vec![Value::Int(1)])],
