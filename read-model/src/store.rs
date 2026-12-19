@@ -14674,6 +14674,7 @@ fn project_event(
         | Event::RemoteBufferedDeliveryActivated { .. }
         // The event-gateway runtime latch (#2004) is partition bookkeeping.
         | Event::EventGatewayRuntimeActivated { .. }
+        | Event::BoundaryCancelingListenersActivated { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
         | Event::MessageSubscriptionClosing { .. }

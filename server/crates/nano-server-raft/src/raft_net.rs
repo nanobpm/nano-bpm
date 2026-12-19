@@ -926,7 +926,8 @@ pub fn required_features_for_with(
         FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_CALLER_ATTRIBUTION,
         FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
-        FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_EVENT_GATEWAY_RUNTIME,
+        FEATURE_BOUNDARY_CANCELING_LISTENERS, FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+        FEATURE_EVENT_GATEWAY_RUNTIME,
         FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS, FEATURE_FANOUT_BYTE_BOUNDS,
         FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
         FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
@@ -965,6 +966,13 @@ pub fn required_features_for_with(
             // run the legacy race on a pre-#2004 peer.
             if item.event_gateway_runtime && !required.contains(&FEATURE_EVENT_GATEWAY_RUNTIME) {
                 required.push(FEATURE_EVENT_GATEWAY_RUNTIME);
+            }
+            // #3464: an entry that may latch the boundary `canceling`-listener
+            // deferral would interrupt synchronously on a pre-#3464 peer.
+            if item.boundary_canceling_listeners
+                && !required.contains(&FEATURE_BOUNDARY_CANCELING_LISTENERS)
+            {
+                required.push(FEATURE_BOUNDARY_CANCELING_LISTENERS);
             }
             // #2037: an entry that may record the v2 latch, or an ack
             // carrying the resolved element, is v2 output a v1 peer would
@@ -1820,6 +1828,7 @@ mod codec_tests {
                     terminal_deadlines: std::collections::BTreeMap::new(),
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
+                    boundary_canceling_listeners: false,
                     message_correlation_ack_v2: false,
                     start_dispatch_ack: false,
                     stored_value_bounds: false,
@@ -2713,6 +2722,7 @@ mod codec_tests {
                         terminal_deadlines: std::collections::BTreeMap::new(),
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
+                        boundary_canceling_listeners: false,
                         message_correlation_ack_v2: false,
                         start_dispatch_ack: false,
                         stored_value_bounds: false,

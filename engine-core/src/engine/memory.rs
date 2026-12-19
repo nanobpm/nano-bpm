@@ -170,6 +170,7 @@ impl Engine {
             inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
+            boundary_canceling_listeners_envelope: true,
             activations_this_run: BTreeMap::new(),
             budget_roots: BTreeMap::new(),
             message_start_budget_root: None,

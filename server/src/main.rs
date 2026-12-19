@@ -2979,6 +2979,9 @@ impl ServerImpl {
             // multi-node node keeps the legacy #1676 race until every member
             // is known to advertise `event-gateway-runtime-v1`.
             journal.set_event_gateway_runtime(topology.is_single_node());
+            // The same gate for the boundary `canceling`-listener deferral
+            // (#3464).
+            journal.set_boundary_canceling_listeners(topology.is_single_node());
             // The same gate for the v2 ack output (#2037).
             journal.set_message_correlation_ack_v2(topology.is_single_node());
             // The same gate for the start-dispatch acknowledgement protocol
@@ -29716,6 +29719,7 @@ impl ServerImpl {
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
+            FEATURE_BOUNDARY_CANCELING_LISTENERS as BCL,
             FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
             FEATURE_FANOUT_BOUNDS as FB, FEATURE_GLOBAL_LISTENERS as GL, FEATURE_IDENTITY as ID,
@@ -29734,9 +29738,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 22] = [
+        const FEATURES: [&str; 23] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
-            RDD, RDDH, GL,
+            RDD, RDDH, GL, BCL,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29831,6 +29835,11 @@ impl ServerImpl {
                         // holding the global listener registry is
                         // undecodable by a pre-#3277 peer; sticky.
                         engine.global_task_listeners_ever_used(),
+                        // #3464: a (possibly retained) log or snapshot past
+                        // the boundary `canceling`-listener latch holds
+                        // deferred boundary interruptions a pre-#3464 peer
+                        // would never resume; sticky.
+                        engine.boundary_canceling_listeners_required(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
@@ -32512,6 +32521,12 @@ impl ServerImpl {
             .await;
             let gateway_runtime =
                 event_gateway_runtime_gate(self.engine.topology(), &self.peers).await;
+            let boundary_listeners = cluster_feature_gate(
+                self.engine.topology(),
+                &self.peers,
+                nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
+            )
+            .await;
             futures_util::future::join_all(self.engine.all().iter().map(|handle| async move {
                 let (mut produced, routable) = handle.with(move |journal| {
                     // #2447: a fenced journal's partition is OUT OF SERVICE
@@ -32527,6 +32542,8 @@ impl ServerImpl {
                     journal.set_remote_buffered_delivery(remote_delivery);
                     // The cluster-wide #2004 capability gate.
                     journal.set_event_gateway_runtime(gateway_runtime);
+                    // The cluster-wide #3464 capability gate.
+                    journal.set_boundary_canceling_listeners(boundary_listeners);
                     journal.set_message_correlation_ack_v2(ack_v2);
                     // The cluster-wide #2404 capability gate.
                     journal.set_start_dispatch_ack(start_ack);

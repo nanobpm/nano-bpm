@@ -11,6 +11,7 @@ use crate::ActivateElementInstruction;
 mod adhoc;
 mod agent_scan_guard;
 mod boundary;
+mod boundary_canceling_listeners;
 mod bounds_fuzz;
 mod call_activity;
 mod cluster_variables;
