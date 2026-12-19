@@ -682,3 +682,112 @@ fn nested_event_subprocess_during_deferral_does_not_strand_the_outer_boundary() 
         );
     }
 }
+
+/// `s -> sub[ ss -> fork -> (a, ic (8s) -> kill (terminate end)) ] -> e`,
+/// interrupting timer `t` (5s) on `sub` leading to `te`.
+fn nested_terminate_def() -> ProcessDefinition {
+    ProcessBuilder::new("p")
+        .start_event("s")
+        .sub_process("sub", "ss")
+        .start_event("ss")
+        .contained_in("ss", "sub")
+        .parallel_gateway("fork")
+        .contained_in("fork", "sub")
+        .user_task("a")
+        .contained_in("a", "sub")
+        .end_event("se")
+        .contained_in("se", "sub")
+        .timer_intermediate_catch_event("ic", 8_000)
+        .contained_in("ic", "sub")
+        .terminate_end_event("kill")
+        .contained_in("kill", "sub")
+        .timer_boundary_event("t", "sub", 5_000)
+        .end_event("e")
+        .end_event("te")
+        .connect("s", "sub")
+        .connect("ss", "fork")
+        .connect("fork", "a")
+        .connect("fork", "ic")
+        .connect("a", "se")
+        .connect("ic", "kill")
+        .connect("sub", "e")
+        .connect("t", "te")
+        .build()
+        .unwrap()
+}
+
+fn activated(events: &[Event], id: &str) -> bool {
+    events
+        .iter()
+        .any(|e| matches!(e, Event::ElementActivated { element_id, .. } if element_id == id))
+}
+
+fn finish_single_chain(engine: &mut Engine) -> Vec<Event> {
+    let job = engine
+        .activate_jobs("on-cancel", "test-worker", 1, 60_000, 0)
+        .into_iter()
+        .next()
+        .expect("canceling listener job");
+    engine
+        .apply_command(Command::complete_job(job.key))
+        .unwrap()
+}
+
+/// Review of #3464: an intermediate-catch timer inside the deferred scope
+/// must not advance into a terminate end, which would tear the running
+/// `canceling` chain down and drop the boundary's flow (`te`).
+#[test]
+fn nested_terminate_end_during_deferral_does_not_lose_the_boundary_flow() {
+    for split in [true, false] {
+        let (mut engine, mut journal) = engine_with(nested_terminate_def(), true);
+        let inst = start(&mut engine, &mut journal);
+        let mut fired = if split {
+            engine.trigger_timers(6_000)
+        } else {
+            Vec::new()
+        };
+        fired.extend(engine.trigger_timers(10_000));
+        assert_eq!(listener_jobs(&fired), 1, "split={split}: {fired:?}");
+        assert!(
+            !activated(&fired, "kill"),
+            "split={split}: the terminate end must not run: {fired:?}"
+        );
+        let done = finish_single_chain(&mut engine);
+        assert!(
+            activated(&done, "te"),
+            "split={split}: boundary flow: {done:?}"
+        );
+        assert!(!activated(&done, "e"), "split={split}: {done:?}");
+        assert!(completed_via(&engine, inst), "split={split}");
+    }
+}
+
+/// Review of #3464: a modification may not activate an element (here a
+/// terminate end) inside a deferred scope; the boundary still resumes.
+#[test]
+fn modification_cannot_activate_inside_a_deferred_scope() {
+    let (mut engine, mut journal) = engine_with(nested_terminate_def(), true);
+    let inst = start(&mut engine, &mut journal);
+    engine.trigger_timers(6_000);
+    let err = engine
+        .apply_command(Command::ModifyInstance {
+            instance_key: inst,
+            activate_instructions: vec![crate::command::ActivateElementInstruction {
+                element_id: "kill".to_string(),
+                variables: BTreeMap::new(),
+                ancestor_element_instance_key: None,
+                variable_instructions: Vec::new(),
+            }],
+            terminate_instructions: vec![],
+            terminate_element_ids: vec![],
+            move_instructions: vec![],
+        })
+        .unwrap_err();
+    assert!(
+        matches!(err, EngineError::ModificationInstructionInvalid { .. }),
+        "{err:?}"
+    );
+    let done = finish_single_chain(&mut engine);
+    assert!(activated(&done, "te"), "boundary flow: {done:?}");
+    assert!(completed_via(&engine, inst));
+}

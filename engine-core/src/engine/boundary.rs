@@ -2218,6 +2218,32 @@ impl Engine {
         Some(events)
     }
 
+    /// Whether `scope` (an element instance of `instance_key`) is the element
+    /// of a deferred interrupting boundary (#3464), or nested in one. Such a
+    /// scope is frozen: the boundary already fired, so nothing but its
+    /// `canceling` listener chains may advance until the last one drains.
+    /// `false` until the `boundary-canceling-listeners-v1` latch is recorded,
+    /// so the check costs nothing on a cluster that never deferred.
+    pub(crate) fn in_deferred_boundary_scope(&self, instance_key: Key, scope: Key) -> bool {
+        if !self.state.boundary_canceling_listeners_latched || scope == 0 {
+            return false;
+        }
+        self.state.user_tasks.values().any(|t| {
+            t.instance_key == instance_key
+                && t.pending
+                    .as_ref()
+                    .and_then(|p| p.interrupting_boundary.as_ref())
+                    .is_some_and(|d| {
+                        d.element_instance_key == scope
+                            || self.is_ancestor_element_instance(
+                                instance_key,
+                                d.element_instance_key,
+                                scope,
+                            )
+                    })
+        })
+    }
+
     /// Interrupts the activity `element_instance_key`/`element_id` because an
     /// interrupting timer or message boundary fired on it: tears down the work it
     /// owns, terminates its element instance, and disarms any sibling boundaries.
