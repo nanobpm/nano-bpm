@@ -118,7 +118,9 @@ impl SecurityGate {
                 if !cert_identity {
                     seen.client_cert = None;
                 }
-                exempt(&seen) || (login && console_login::is_auth_path(req.path))
+                exempt(&seen)
+                    || (login && console_login::is_auth_path(req.path))
+                    || (!login && is_login_off_config_read(req))
             }),
         })];
         if let Some(secrets) = inputs.cluster_secrets {
@@ -155,6 +157,15 @@ impl SecurityGate {
             ))
         }
     }
+}
+
+/// With console login OFF, the console reads `GET /console/auth/config`
+/// (answered `{"loginEnabled":false}` by the disabled router) before it holds
+/// a gateway credential (#2854). Exactly that read is exempt: any other method
+/// (or an unknown one, failing closed) and any other `/console/auth/` path
+/// stays gated.
+fn is_login_off_config_read(req: &RequestParts<'_>) -> bool {
+    req.method == Some(&Method::GET) && req.path == "/console/auth/config"
 }
 
 impl SecurityGate {
@@ -475,6 +486,52 @@ mod tests {
             .body(axum::body::Body::empty())
             .unwrap();
         assert_eq!(body(app().oneshot(req).await.unwrap()).await, "None");
+    }
+
+    /// #2854 review: with console login OFF the console still reads
+    /// `GET /console/auth/config` (answered `{"loginEnabled":false}`) before
+    /// it holds any gateway credential. The gate must admit exactly that
+    /// request without one, or the app view reads a `401` as an outage and
+    /// retries forever. Every other `/console/auth/` path and method stays
+    /// gated.
+    #[test]
+    fn login_off_admits_only_the_auth_config_read_without_a_credential() {
+        use axum::http::HeaderMap;
+        let headers = HeaderMap::new();
+        let remote: IpAddr = [203, 0, 113, 7].into();
+        let gate = SecurityGate::build(
+            &parse("[security]\nproviders = [\"static-tokens\"]\n"),
+            &WatchedFileFactory::default(),
+            inputs(Some(TOKEN)),
+        )
+        .unwrap();
+        let verdict = |method: &Method, path: &str| {
+            let req = RequestParts::new(&headers, Some(remote), path, None).with_method(method);
+            gate.check(method, &req)
+        };
+        assert!(matches!(
+            verdict(&Method::GET, "/console/auth/config"),
+            GateVerdict::Allow(_)
+        ));
+        for (m, p) in [
+            (Method::POST, "/console/auth/config"),
+            (Method::HEAD, "/console/auth/config"),
+            (Method::GET, "/console/auth/config/x"),
+            (Method::GET, "/console/auth/session"),
+            (Method::POST, "/console/auth/logout"),
+            (Method::GET, "/console/api/x"),
+        ] {
+            assert!(
+                matches!(verdict(&m, p), GateVerdict::Unauthorized(_)),
+                "{m} {p} must stay gated"
+            );
+        }
+        // A request with no known method fails closed.
+        let req = RequestParts::new(&headers, Some(remote), "/console/auth/config", None);
+        assert!(matches!(
+            gate.check(&Method::GET, &req),
+            GateVerdict::Unauthorized(_)
+        ));
     }
 
     const TOKEN: &str = "0123456789abcdef0123456789abcdef";
