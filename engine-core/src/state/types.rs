@@ -2610,6 +2610,28 @@ pub enum FanoutContinuation {
     },
 }
 
+impl FanoutContinuation {
+    /// Whether this is a forced (#3589) `CancelInstance` teardown, the one
+    /// shape a pre-#3049 reader misreads (#3558): it drops `forced` and runs
+    /// the descendants' `canceling` listeners.
+    pub fn is_forced_teardown(&self) -> bool {
+        matches!(
+            self,
+            FanoutContinuation::CancelInstance { forced: true, .. }
+        )
+    }
+
+    /// Whether this continuation depends on
+    /// `fanout-teardown-continuations-v1` (#3558): a forced teardown (see
+    /// [`Self::is_forced_teardown`]) or a [`Self::DeferredStartDrain`]
+    /// (#3645, r4988784874), a variant an older reader cannot decode. Either
+    /// latches `State::fanout_teardown_latched`, so the requirement survives
+    /// compaction and restart.
+    pub fn requires_teardown_capability(&self) -> bool {
+        self.is_forced_teardown() || matches!(self, FanoutContinuation::DeferredStartDrain { .. })
+    }
+}
+
 /// An open **signal** subscription holding a token on a signal catch element (or
 /// guarding an activity via a signal boundary) until a matching signal is
 /// broadcast. Unlike a [`MessageSubscription`], a signal correlates by **name
@@ -3969,6 +3991,35 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub adhoc_script_tools_latched: bool,
+    /// Whether this partition has EVER recorded a forced (#3589)
+    /// `CancelInstance` fan-out continuation, the chunked teardown of a
+    /// signal recipient's call-activity descendants under the #3049 fan-out
+    /// teardown continuations. Never cleared (sticky across the
+    /// continuation clearing, compaction and restart), so journal replay
+    /// restores it too. A pre-#3049 build silently drops the unknown
+    /// `forced` flag and would run the descendants' `canceling` listeners
+    /// instead of discarding them, so a snapshot of a latched state is
+    /// written at [`crate::SNAPSHOT_FORMAT_VERSION`] 11, which such a reader
+    /// refuses (`FormatMismatch`); the host also re-derives the
+    /// `fanout-teardown-continuations-v1` peer requirement from it after a
+    /// restart or snapshot install. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub fanout_teardown_latched: bool,
+    /// Whether this partition's journal carries an
+    /// [`crate::Event::FanoutTeardownForced`] replay fence (#3558). Tracked
+    /// apart from `fanout_teardown_latched`: that capability latch is also
+    /// set by a `DeferredStartDrain` record or backfilled on a legacy
+    /// snapshot restore, neither of which journals the fence, so gating the
+    /// fence on it would let a later forced record reach the journal
+    /// unfenced. Set only by applying the fence itself. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub fanout_teardown_fenced: bool,
     /// Whether this partition has EVER applied or staged a process definition
     /// holding an [`crate::model::ElementKind::ReceiveTask`] (#2751). Never
     /// cleared (a deleted definition still sits in a retained snapshot or log

@@ -181,7 +181,12 @@ fn correlated(events: &[Event]) -> usize {
 fn bytes_without_continuation(out: &[Event]) -> u64 {
     let kept: Vec<Event> = out
         .iter()
-        .filter(|e| !matches!(e, Event::FanoutContinuationRecorded { .. }))
+        .filter(|e| {
+            !matches!(
+                e,
+                Event::FanoutContinuationRecorded { .. } | Event::FanoutTeardownForced { .. }
+            )
+        })
         .cloned()
         .collect();
     measured_bytes(&kept)
@@ -1342,6 +1347,34 @@ fn forced_teardown_starts_no_canceling_listeners() {
         .user_tasks
         .values()
         .all(|t| t.state != crate::state::UserTaskState::Created));
+    // #3558: the first forced continuation record is immediately preceded
+    // by its replay fence (the variant a pre-#3049 replay rejects), written
+    // once: the state latches, so later records need none.
+    let events: Vec<&Event> = commands.iter().flatten().collect();
+    let first_forced = events.iter().position(|e| {
+        matches!(e, Event::FanoutContinuationRecorded { continuation, .. }
+            if continuation.is_forced_teardown())
+    });
+    let forced_records = events
+        .iter()
+        .filter(|e| {
+            matches!(e, Event::FanoutContinuationRecorded { continuation, .. }
+                if continuation.is_forced_teardown())
+        })
+        .count();
+    let fences: Vec<usize> = events
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::FanoutTeardownForced { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(
+        Some(fences.clone()),
+        first_forced.map(|i| vec![i.saturating_sub(1)]),
+        "exactly one fence, right before the first forced record"
+    );
+    assert!(forced_records > 0, "the teardown was forced and chunked");
+    assert!(engine.state().fanout_teardown_latched);
 }
 
 /// Red/green for #3589 (gap 4): teardown chunks are bounded in bytes even
