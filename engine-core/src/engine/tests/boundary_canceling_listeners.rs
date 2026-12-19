@@ -259,6 +259,11 @@ fn no_canceling_listener_records_no_latch() {
 /// [`sub_process_def`] plus an interrupting timer `ta` (8s) on the nested
 /// task `a`, leading to `tae` inside the sub-process.
 fn nested_timeout_def() -> ProcessDefinition {
+    nested_timeout_def_at(8_000)
+}
+
+/// [`nested_timeout_def`] with the nested timer `ta` due after `ta_ms`.
+fn nested_timeout_def_at(ta_ms: u64) -> ProcessDefinition {
     ProcessBuilder::new("p")
         .start_event("s")
         .sub_process("sub", "ss")
@@ -274,7 +279,7 @@ fn nested_timeout_def() -> ProcessDefinition {
         .contained_in("join", "sub")
         .end_event("se")
         .contained_in("se", "sub")
-        .timer_boundary_event("ta", "a", 8_000)
+        .timer_boundary_event("ta", "a", ta_ms)
         .contained_in("ta", "sub")
         .end_event("tae")
         .contained_in("tae", "sub")
@@ -463,4 +468,140 @@ fn latch_selects_the_current_snapshot_format() {
         engine.state().snapshot_format_version(),
         crate::SNAPSHOT_FORMAT_VERSION
     );
+}
+
+/// Activates every pending canceling listener job, keyed by its task element.
+fn listener_jobs_by_element(engine: &mut Engine) -> BTreeMap<String, Key> {
+    engine
+        .activate_jobs("on-cancel", "test-worker", 10, 60_000, 0)
+        .into_iter()
+        .map(|j| (j.element_id, j.key))
+        .collect()
+}
+
+fn complete(engine: &mut Engine, jobs: &BTreeMap<String, Key>, element_id: &str) -> Vec<Event> {
+    engine
+        .apply_command(Command::complete_job(jobs[element_id]))
+        .unwrap()
+}
+
+fn element_instance_of(engine: &Engine, inst: Key, element_id: &str) -> Key {
+    engine
+        .state()
+        .user_tasks
+        .values()
+        .find(|t| t.instance_key == inst && t.element_id == element_id)
+        .map(|t| t.element_instance_key)
+        .expect("user task")
+}
+
+/// Review of #3464: a nested task's timeout defers FIRST (its chain is
+/// running) and the enclosing sub-process's timeout fires meanwhile. The
+/// outer interruption must adopt the running nested chain rather than tear
+/// it down when only its own newly started chains drain.
+#[test]
+fn outer_timeout_adopts_an_already_running_nested_chain() {
+    let (mut engine, mut journal) = engine_with(nested_timeout_def_at(3_000), true);
+    let inst = start(&mut engine, &mut journal);
+    let inner = engine.trigger_timers(4_000);
+    assert_eq!(listener_jobs(&inner), 1, "{inner:?}");
+    let outer = engine.trigger_timers(6_000);
+    assert_eq!(listener_jobs(&outer), 1, "only b starts a chain: {outer:?}");
+    let a_eik = element_instance_of(&engine, inst, "a");
+    let jobs = listener_jobs_by_element(&mut engine);
+    // b's chain drains first: a's adopted chain still holds the sub-process.
+    complete(&mut engine, &jobs, "b");
+    assert!(!completed_via(&engine, inst), "a's chain still runs");
+    assert!(
+        engine
+            .state()
+            .user_tasks
+            .values()
+            .any(|t| t.element_instance_key == a_eik
+                && t.state == crate::state::UserTaskState::Created),
+        "a's canceling chain must not be torn down"
+    );
+    let done = complete(&mut engine, &jobs, "a");
+    assert!(
+        !done.iter().any(|e| matches!(
+            e,
+            Event::ElementActivated { element_id, .. } if element_id == "ta"
+        )),
+        "the outer boundary supersedes the inner one: {done:?}"
+    );
+    assert!(completed_via(&engine, inst), "outer flow taken");
+}
+
+/// Review of #3464: a migration that ADDS a timer boundary inside an element
+/// whose interruption is deferred must not arm it: firing mid-chain it would
+/// interrupt synchronously and discard the deferred resumption.
+#[test]
+fn migration_does_not_arm_a_new_trigger_under_a_deferral() {
+    let (mut engine, mut journal) = engine_with(sub_process_def(), true);
+    let inst = start(&mut engine, &mut journal);
+    let fired = engine.trigger_timers(10_000);
+    assert_eq!(listener_jobs(&fired), 2, "{fired:?}");
+    let target = deploy_key(&mut engine, nested_timeout_def_at(1_000));
+    engine
+        .apply_command(Command::MigrateInstance {
+            instance_key: inst,
+            target_process_definition_key: target,
+            mapping_instructions: vec![
+                ("sub".to_string(), "sub".to_string()),
+                ("a".to_string(), "a".to_string()),
+                ("b".to_string(), "b".to_string()),
+                ("t".to_string(), "t".to_string()),
+            ],
+        })
+        .unwrap();
+    let later = engine.trigger_timers(1_000_000);
+    assert!(
+        !later.iter().any(|e| matches!(
+            e,
+            Event::ElementActivated { element_id, .. } if element_id == "ta"
+        )),
+        "the added timeout must stay unarmed: {later:?}"
+    );
+    let jobs = listener_jobs_by_element(&mut engine);
+    complete(&mut engine, &jobs, "a");
+    assert!(!completed_via(&engine, inst));
+    complete(&mut engine, &jobs, "b");
+    assert!(completed_via(&engine, inst), "outer flow taken");
+}
+
+fn terminate(engine: &mut Engine, inst: Key, eik: Key) -> Result<Vec<Event>, EngineError> {
+    engine.apply_command(Command::ModifyInstance {
+        instance_key: inst,
+        activate_instructions: vec![],
+        terminate_instructions: vec![eik],
+        terminate_element_ids: vec![],
+        move_instructions: vec![],
+    })
+}
+
+/// Review of #3464: terminating a task whose `canceling` chain a deferred
+/// boundary waits on — without terminating the boundary's element — would
+/// discard the resumption and strand the element. Refused atomically, before
+/// and after another chain drained; terminating the element itself is fine.
+#[test]
+fn modification_cannot_discard_a_deferred_boundary_continuation() {
+    let (mut engine, mut journal) = engine_with(sub_process_def(), true);
+    let inst = start(&mut engine, &mut journal);
+    engine.trigger_timers(10_000);
+    let b_eik = element_instance_of(&engine, inst, "b");
+    let err = terminate(&mut engine, inst, b_eik).unwrap_err();
+    assert!(
+        matches!(err, EngineError::ModificationInstructionInvalid { .. }),
+        "{err:?}"
+    );
+    let jobs = listener_jobs_by_element(&mut engine);
+    complete(&mut engine, &jobs, "a");
+    let err = terminate(&mut engine, inst, b_eik).unwrap_err();
+    assert!(
+        matches!(err, EngineError::ModificationInstructionInvalid { .. }),
+        "{err:?}"
+    );
+    assert_eq!(deferred_task(&engine, inst).element_id, "sub");
+    let sub_eik = deferred_task(&engine, inst).element_instance_key;
+    terminate(&mut engine, inst, sub_eik).unwrap();
 }

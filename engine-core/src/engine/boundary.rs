@@ -2132,10 +2132,32 @@ impl Engine {
             };
             starts.push((user_task_key, task_eik, task_element_id, first));
         }
+        // Chains already canceling a task nested in the element (an inner
+        // boundary deferred first, or an early multi-instance body
+        // completion): the element's interruption must wait for them too, so
+        // they are ADOPTED into this deferral without restarting them — the
+        // outer interruption tears the inner element down anyway.
+        let adopted: Vec<(Key, state::PendingUserTaskTransition)> = self
+            .state
+            .user_tasks
+            .values()
+            .filter(|t| t.instance_key == instance_key)
+            .filter_map(|t| {
+                let p = t.pending.as_ref()?;
+                (p.event_type == crate::model::TaskListenerEventType::Canceling
+                    && (t.element_instance_key == element_instance_key
+                        || self.is_ancestor_element_instance(
+                            instance_key,
+                            element_instance_key,
+                            t.element_instance_key,
+                        )))
+                .then(|| (t.key, p.clone()))
+            })
+            .collect();
         let record_latch = match boundary_canceling_gate::boundary_gate_decision(
             self.state.boundary_canceling_listeners_latched,
             self.boundary_canceling_listeners_envelope,
-            starts.len(),
+            starts.len().saturating_add(adopted.len()),
         ) {
             boundary_canceling_gate::BoundaryGateDecision::Synchronous => return None,
             boundary_canceling_gate::BoundaryGateDecision::Defer { record_latch } => record_latch,
@@ -2159,6 +2181,14 @@ impl Engine {
             element_instance_key,
             element_id: element_id.to_string(),
         };
+        for (user_task_key, mut pending) in adopted {
+            pending.interrupting_boundary = Some(deferral.clone());
+            events.push(Event::UserTaskTransitionDeferred {
+                user_task_key,
+                instance_key,
+                pending,
+            });
+        }
         for (user_task_key, task_eik, task_element_id, first) in starts {
             let pending = state::PendingUserTaskTransition {
                 event_type: crate::model::TaskListenerEventType::Canceling,
