@@ -1965,6 +1965,22 @@ function gh(args, { input } = {}) {
 }
 const ghJson = (args) => JSON.parse(gh(args));
 
+/**
+ * The repository's default branch, read from the repository endpoint. The
+ * workflow-run payload's `repository` is a minimal object without
+ * `default_branch`, so it must not be the source. Never guesses `main`: an
+ * unreadable answer returns null, which disables the default-branch shortcut
+ * in `recurs` (fail closed: recurrence then needs two branches).
+ */
+export function repoDefaultBranch(repo, getJson) {
+  try {
+    const b = getJson(`repos/${repo}`)?.default_branch;
+    return typeof b === "string" && b.length > 0 ? b : null;
+  } catch {
+    return null;
+  }
+}
+
 function runLogs(repo, id) {
   try {
     return gh(["run", "view", String(id), "-R", repo, "--log-failed"]);
@@ -2438,7 +2454,7 @@ export function processRun(repo, id, { dryRun = false, issues = null, ledger = n
     else suspects.push(t);
   }
   if (suspects.length === 0) return [];
-  const plan = planRun({ issues: known, ledger: book.entries, suspects, run: ref, defaultBranch: run.repository?.default_branch ?? "main" });
+  const plan = planRun({ issues: known, ledger: book.entries, suspects, run: ref, defaultBranch: repoDefaultBranch(repo, (path) => ghJson(["api", path])) });
   if (plan.breakage) {
     log(`run ${id}: run-level breakage on branch ${ref.branch} (${plan.breakage}): filing nothing`);
     return [{ action: "breakage", branch: ref.branch, reason: plan.breakage }];

@@ -7,6 +7,7 @@ import { test } from "node:test";
 import { fileURLToPath } from "node:url";
 
 import {
+  repoDefaultBranch,
   e2eSubjectDirs,
   e2eSuiteCrate,
   rustPathDepDirs,
@@ -2597,4 +2598,13 @@ test("#3659: a backfilled run 60 days before a sighting on another branch does n
   const p = planRun({ issues: [], ledger, suspects: [T1], run: ref3659(2, "feat/y", "2026-10-18"), defaultBranch: "main" });
   assert.equal(p.actions.some((a) => a.action === "create"), false);
   assert.ok(p.actions.some((a) => a.action === "candidate"));
+});
+
+test("repoDefaultBranch reads the repository endpoint and never guesses main", () => {
+  assert.equal(repoDefaultBranch("o/r", (p) => (p === "repos/o/r" ? { default_branch: "master" } : {})), "master");
+  assert.equal(repoDefaultBranch("o/r", () => ({})), null);
+  assert.equal(repoDefaultBranch("o/r", () => { throw new Error("x"); }), null);
+  // a feature branch named main does not shortcut recurrence when the default is master
+  assert.equal(recurs([{ branch: "main", date: "2026-12-01" }], repoDefaultBranch("o/r", () => ({ default_branch: "master" }))), false);
+  assert.equal(recurs([{ branch: "master", date: "2026-12-01" }], "master"), true);
 });
