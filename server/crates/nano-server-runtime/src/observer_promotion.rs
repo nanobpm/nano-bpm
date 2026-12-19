@@ -25,6 +25,10 @@ pub enum PromotionRefusal {
     /// This observer's replica of the partition is latched on a divergence
     /// (#1664): it must never lead from its own diverged lineage.
     PartitionDiverged(u64),
+    /// This observer's replica of the partition holds no promotable state:
+    /// its engine is dead or journal-fenced, or it was rebuilt empty and no
+    /// leader has reseeded it. Leading it would lose its applied data.
+    PartitionUnseeded(u64),
 }
 
 impl std::fmt::Display for PromotionRefusal {
@@ -48,6 +52,12 @@ impl std::fmt::Display for PromotionRefusal {
             Self::PartitionDiverged(p) => write!(
                 f,
                 "this observer's replica of partition {p} has diverged and cannot lead; nothing \
+                 was promoted"
+            ),
+            Self::PartitionUnseeded(p) => write!(
+                f,
+                "this observer's replica of partition {p} holds no promotable state (its engine \
+                 is dead or fenced, or it was rebuilt empty and not yet resynchronized); nothing \
                  was promoted"
             ),
         }
@@ -88,11 +98,13 @@ pub fn decide_promotion(
 /// changed, so a partition that could never be promoted refuses the whole
 /// request instead of failing half-way (all-or-nothing). `hosted[p]` is
 /// whether this observer hosts a replica of partition `p`, `diverged[p]`
-/// whether that replica is latched on a divergence. A missing flag fails
-/// closed (not hosted, diverged).
+/// whether that replica is latched on a divergence, `unseeded[p]` whether it
+/// holds no promotable state. A missing flag fails closed (not hosted,
+/// diverged, unseeded).
 pub fn preflight_partitions(
     hosted: &[bool],
     diverged: &[bool],
+    unseeded: &[bool],
     num_partitions: u64,
 ) -> Result<(), PromotionRefusal> {
     let mut p = 0u64;
@@ -115,6 +127,13 @@ pub fn preflight_partitions(
         if is_diverged {
             return Err(PromotionRefusal::PartitionDiverged(p));
         }
+        let is_unseeded = match unseeded.get(i) {
+            Some(u) => *u,
+            None => true,
+        };
+        if is_unseeded {
+            return Err(PromotionRefusal::PartitionUnseeded(p));
+        }
         p += 1;
     }
     Ok(())
@@ -127,38 +146,50 @@ mod tests {
     #[test]
     fn preflight_refuses_an_unhosted_or_diverged_partition() {
         assert_eq!(
-            preflight_partitions(&[true, true], &[false, false], 2),
+            preflight_partitions(&[true, true], &[false, false], &[false, false], 2),
             Ok(())
         );
         assert_eq!(
-            preflight_partitions(&[true, false], &[false, false], 2),
+            preflight_partitions(&[true, false], &[false, false], &[false, false], 2),
             Err(PromotionRefusal::PartitionNotHosted(1))
         );
         assert_eq!(
-            preflight_partitions(&[true, true], &[false, true], 2),
+            preflight_partitions(&[true, true], &[false, true], &[false, false], 2),
             Err(PromotionRefusal::PartitionDiverged(1))
         );
         // Missing flags fail closed.
         assert_eq!(
-            preflight_partitions(&[true], &[false], 2),
+            preflight_partitions(&[true], &[false], &[false], 2),
             Err(PromotionRefusal::PartitionNotHosted(1))
         );
         assert_eq!(
-            preflight_partitions(&[true, true], &[false], 2),
+            preflight_partitions(&[true, true], &[false], &[false, false], 2),
             Err(PromotionRefusal::PartitionDiverged(1))
+        );
+        // A dead, fenced or empty-rebuilt replica is never promoted.
+        assert_eq!(
+            preflight_partitions(&[true, true], &[false, false], &[false, true], 2),
+            Err(PromotionRefusal::PartitionUnseeded(1))
+        );
+        assert_eq!(
+            preflight_partitions(&[true, true], &[false, false], &[false], 2),
+            Err(PromotionRefusal::PartitionUnseeded(1))
         );
     }
 
     /// Exhaustive over 3 partitions: allowed iff every partition is hosted and
-    /// none diverged.
+    /// none diverged or unseeded.
     #[test]
     fn preflight_exhaustive_three_partitions() {
         for h in 0u8..8 {
             for d in 0u8..8 {
-                let hosted = [h & 1 != 0, h & 2 != 0, h & 4 != 0];
-                let div = [d & 1 != 0, d & 2 != 0, d & 4 != 0];
-                let ok = preflight_partitions(&hosted, &div, 3).is_ok();
-                assert_eq!(ok, h == 7 && d == 0);
+                for u in 0u8..8 {
+                    let hosted = [h & 1 != 0, h & 2 != 0, h & 4 != 0];
+                    let div = [d & 1 != 0, d & 2 != 0, d & 4 != 0];
+                    let uns = [u & 1 != 0, u & 2 != 0, u & 4 != 0];
+                    let ok = preflight_partitions(&hosted, &div, &uns, 3).is_ok();
+                    assert_eq!(ok, h == 7 && d == 0 && u == 0);
+                }
             }
         }
     }

@@ -459,6 +459,34 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         .lock()
         .expect("probe lock") = None;
 
+    // A replica rebuilt EMPTY (its engine died or was fenced, so the rollback
+    // or the liveness supervisor reconstructed a fresh replica) is never
+    // promoted: a retry would otherwise lead an empty partition and lose its
+    // applied data. The rebuild marks it; the preflight refuses it until a
+    // leader reseeds it.
+    observer
+        .unseeded_replicas
+        .lock()
+        .expect("unseeded lock")
+        .insert(1);
+    assert_eq!(
+        observer.promote_observer().await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::PartitionUnseeded(1)
+        ))
+    );
+    for p in 0..3u64 {
+        assert!(
+            !observer.i_lead_raft(p),
+            "a refused promotion changes nothing"
+        );
+    }
+    observer
+        .unseeded_replicas
+        .lock()
+        .expect("unseeded lock")
+        .remove(&1);
+
     // A request overlapping one in flight is refused, never interleaved.
     {
         let _in_flight = observer.observer_promotion.lock().await;
@@ -502,7 +530,8 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
     for (p, r) in report.iter().enumerate() {
         assert_eq!(r.partition, p as u64);
         assert!(r.promoted, "the observer leads p{p}: {r:?}");
-        assert!(r.epoch >= 1);
+        // A recovery epoch supersedes promotions a stale observer missed.
+        assert!(r.epoch >= crate::fence::RECOVERY_EPOCH_STRIDE, "{r:?}");
         assert_eq!(leader_view(observer, p as u64), Some(u64::from(OBSERVER)));
         let m = observer
             .raft_registry()

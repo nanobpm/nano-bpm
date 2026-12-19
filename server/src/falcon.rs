@@ -3360,10 +3360,14 @@ async fn handle_client_frame_body(
             // then land in the clean receiver instead of colliding with our
             // still-live prior-epoch committed log. Handled inline on this lane, so
             // the ack is sent only after the rebuild has completed.
-            server.handle_promotion(partition, epoch, leader_node).await;
+            // 200 only when we now follow `leader_node`'s lineage: a refused
+            // (fence-losing) or failed adoption answers 409, so the promoter
+            // never mistakes a voter that kept its lineage for one that
+            // stepped down (#3590).
+            let adopted = server.handle_promotion(partition, epoch, leader_node).await;
             conn.send(ServerFrame::CommandResult {
                 corr,
-                status: 200,
+                status: if adopted { 200 } else { 409 },
                 body: None,
             });
         }

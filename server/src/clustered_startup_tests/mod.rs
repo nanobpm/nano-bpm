@@ -23707,8 +23707,16 @@ async fn leader_durable_split_brain_reconverges_to_one_leader_via_epoch_tiebreak
     // Heal: each side now learns of the other's promotion (same epoch). Deliver
     // both announcements. The lowest-id winner (node 1) keeps leadership; node 2
     // adopts (1, 1) and steps down to a learner.
-    node1.handle_promotion(0, 1, 2).await; // tie-loser announcement: node 1 keeps lead
-    node2.handle_promotion(0, 1, 1).await; // winning announcement: node 2 yields
+    // The refusal is REPORTED (#3590): the synchronous step-down barrier
+    // answers 409 for it, so the tie-loser never counts node 1 as stepped down.
+    assert!(
+        !node1.handle_promotion(0, 1, 2).await,
+        "tie-loser announcement: node 1 keeps lead and reports the refusal"
+    );
+    assert!(
+        node2.handle_promotion(0, 1, 1).await,
+        "winning announcement: node 2 yields and reports adoption"
+    );
 
     // Convergence: both agree the leader is node 1 at epoch 1; node 2 no longer
     // leads partition 0 (it rebuilt as a receiver/learner). One history, one

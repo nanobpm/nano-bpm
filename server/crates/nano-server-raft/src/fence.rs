@@ -76,5 +76,25 @@ pub fn next_epoch(cur_epoch: u64, cur_leader: u64, me: u64) -> u64 {
     }
 }
 
+/// How far a manual observer promotion (ADR 0072, #3590) jumps the fence
+/// epoch past the last one this observer saw.
+pub const RECOVERY_EPOCH_STRIDE: u64 = 1 << 32;
+
+/// The epoch a manually promoted observer claims for a partition whose
+/// register it last saw at `cur_epoch` (#3590).
+///
+/// An observer can be STALE: it may have missed earlier promotions among the
+/// voters, so `cur_epoch + 1` can fall below (or tie and lose to) the epoch a
+/// returning voter holds, and that voter would refuse to step down. The
+/// recovery epoch therefore jumps a whole stride, so it supersedes every
+/// lineage that did not run `RECOVERY_EPOCH_STRIDE` overtakes past what the
+/// observer saw. Saturates at `u64::MAX` (a saturated epoch still wins
+/// against every lower one; the stride is unreachable in practice).
+#[inline]
+#[must_use]
+pub fn recovery_epoch(cur_epoch: u64) -> u64 {
+    cur_epoch.saturating_add(RECOVERY_EPOCH_STRIDE)
+}
+
 #[cfg(test)]
 mod tests;

@@ -891,6 +891,10 @@ impl PeerLink {
     /// (where two committed `idx-1` entries would collide). `Ok` iff the peer
     /// confirmed the step-down within `timeout`; on timeout/link failure the caller
     /// defers the learner add to the recovery tick's reconcile.
+    ///
+    /// `Ok(false)` when the peer answered but REFUSED the promotion (it holds
+    /// a lineage that wins the fence, #3590): it did not step down, so the
+    /// caller must not treat it as a receiver of the fresh lineage.
     pub async fn promote_sync(
         &self,
         partition: u64,
@@ -898,7 +902,7 @@ impl PeerLink {
         leader_node: u64,
         leader_addr: String,
         timeout: Duration,
-    ) -> Result<(), PeerError> {
+    ) -> Result<bool, PeerError> {
         self.request_within(timeout, |corr| ClientFrame::PromoteSync {
             corr,
             partition,
@@ -907,7 +911,7 @@ impl PeerLink {
             leader_addr,
         })
         .await
-        .map(|_| ())
+        .map(|r| r.status == 200)
     }
 
     /// Fire-and-forget the runtime SLA-mode switch to this peer, so the cluster

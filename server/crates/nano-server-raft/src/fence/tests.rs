@@ -349,3 +349,24 @@ fn spec_scenarios() {
     stale.role[idx(3)] = Role::Follower; // rebuild_as_receiver / fencing
     assert!(leader_owns_fence(&stale));
 }
+
+/// #3590: a STALE observer's recovery epoch beats every lineage a returning
+/// voter can hold within a stride of overtakes past what the observer saw,
+/// whatever the voter's node id (no tie for the voter to win on node id).
+#[test]
+fn recovery_epoch_supersedes_a_stale_observers_missed_promotions() {
+    for seen in [0u64, 1, 7, 1_000] {
+        let rec = super::recovery_epoch(seen);
+        for missed in [0u64, 1, 2, 100, 10_000] {
+            let voter_epoch = seen + missed;
+            for voter in [0u64, 1, 2, NO_LEADER] {
+                // The voter adopts the observer's announcement even when the
+                // observer has the HIGHER node id.
+                assert!(wins(voter_epoch, voter, rec, u64::from(u32::MAX)));
+            }
+        }
+    }
+    // Saturates, never wraps.
+    assert_eq!(super::recovery_epoch(u64::MAX), u64::MAX);
+    assert_eq!(super::recovery_epoch(u64::MAX - 1), u64::MAX);
+}
