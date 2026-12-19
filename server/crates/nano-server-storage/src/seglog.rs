@@ -1537,7 +1537,7 @@ pub fn multi_snapshot_format_version<'a>(
         .map(nanobpmn_engine_core::State::snapshot_format_version)
         .max()
         .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
-            false, false, false, false, false,
+            false, false, false, false, false, false,
         ))
 }
 
@@ -4707,7 +4707,7 @@ mod tests {
         Command, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
-        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+        PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
     };
 
@@ -9626,7 +9626,11 @@ mod tests {
     #[test]
     fn latched_snapshot_is_written_at_the_format_its_latch_requires() {
         const {
-            assert!(SNAPSHOT_FORMAT_VERSION > PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION);
+            assert!(SNAPSHOT_FORMAT_VERSION > PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION);
+            assert!(
+                PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
+                    > PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+            );
             assert!(
                 PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
                     > PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
@@ -9645,7 +9649,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 8] = [
+        let cases: [(&str, Latch, u32); 9] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -9697,6 +9701,14 @@ mod tests {
             (
                 "script-tools",
                 |s| s.state.adhoc_script_tools_latched = true,
+                PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #3558: a forced teardown continuation ever recorded selects
+            // the current format, which a pre-#3049 build refuses instead of
+            // dropping the `forced` flag.
+            (
+                "fanout-teardown",
+                |s| s.state.fanout_teardown_latched = true,
                 SNAPSHOT_FORMAT_VERSION,
             ),
         ];

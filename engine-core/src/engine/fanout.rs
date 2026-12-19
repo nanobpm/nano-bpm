@@ -683,7 +683,8 @@ impl Engine {
             }
             let cost = self.emission_bytes(&Event::ProcessInstanceTerminating {
                 instance_key: *root,
-            }) + self.emission_bytes(&self.cancel_continuation_record(*root, true));
+            }) + self.emission_bytes(&self.forced_teardown_fence(*root))
+                + self.emission_bytes(&self.cancel_continuation_record(*root, true));
             if !fanout_budget::admit_registration(
                 spent,
                 cost,
@@ -1077,8 +1078,26 @@ impl Engine {
         instance_key: Key,
         forced: bool,
     ) {
+        if forced && !self.state.fanout_teardown_latched {
+            // #3558: the replay fence a pre-#3049 reader rejects, written
+            // once per partition: replay is all-or-nothing from the first
+            // record (a pruned prefix fails closed, and a v11 snapshot is
+            // refused), so the first fence already rejects every later
+            // forced record. The registration cost reserves it regardless.
+            let fence = self.forced_teardown_fence(instance_key);
+            self.emit(log, fence);
+        }
         let record = self.cancel_continuation_record(instance_key, forced);
         self.emit(log, record);
+    }
+
+    /// The replay fence (#3558) written before a forced cancel continuation
+    /// of `instance_key`; see [`Event::FanoutTeardownForced`].
+    fn forced_teardown_fence(&self, instance_key: Key) -> Event {
+        Event::FanoutTeardownForced {
+            partition: self.partition_id,
+            key: instance_key,
+        }
     }
 
     /// The `FanoutContinuationRecorded` of a chunked cancel of `instance_key`.

@@ -112,8 +112,9 @@ pub use memory::EngineSnapshot;
 pub use memory::{
     snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
-    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
-    PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
+    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
+    PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
+    SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
@@ -458,6 +459,9 @@ pub struct Engine {
     /// Test-only upper bound on [`Self::fanout_cap`] (#2578); `usize::MAX`
     /// in production. Host-local, never persisted.
     fanout_cap_ceiling: usize,
+    /// Test-only upper bound on a bounded [`Self::fanout_byte_budget`]
+    /// (#3558); `u64::MAX` in production. Host-local, never persisted.
+    fanout_byte_budget_ceiling: u64,
     /// The emitted-bytes budget one fan-out chunk is sized under (#2584;
     /// see [`fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`]): a
     /// `BroadcastSignal` chunk takes only as many recipients as their

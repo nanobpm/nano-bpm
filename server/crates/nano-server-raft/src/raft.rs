@@ -256,6 +256,20 @@ pub struct ReplicatedCommand {
     /// unbounded in bytes, as the previous release did; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub fanout_byte_bounds: bool,
+    /// Whether this entry is applied with the #3049 fan-out teardown
+    /// continuations
+    /// ([`Engine::set_fanout_teardown_continuations`](nanobpmn_engine_core::Engine::set_fanout_teardown_continuations)):
+    /// a byte-bounded `BroadcastSignal` chunk tears an interrupting
+    /// recipient's oversized call-activity descendants down through
+    /// chunked-cancel continuations before delivering it. Decided once by the
+    /// proposing leader — `true` only while every member advertises
+    /// [`FEATURE_FANOUT_TEARDOWN_CONTINUATIONS`](nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS`] so an older binary
+    /// refuses it on log reload. Additive: absent decodes as `false` and
+    /// tears down inline, as the previous release did; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub fanout_teardown_continuations: bool,
     /// Whether this entry names the reused definition on an all-duplicate
     /// deployment's `DeploymentCreated` (#3080,
     /// [`Engine::set_deployment_reused_definition`](nanobpmn_engine_core::Engine::set_deployment_reused_definition)),
@@ -343,6 +357,8 @@ struct ReplicatedCommandWireOut<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     fanout_byte_bounds: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    fanout_teardown_continuations: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     deployment_reused_definition: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
@@ -383,6 +399,7 @@ impl Serialize for ReplicatedCommand {
             adhoc_tool_boundaries: self.adhoc_tool_boundaries,
             adhoc_script_tools: self.adhoc_script_tools,
             fanout_byte_bounds: self.fanout_byte_bounds,
+            fanout_teardown_continuations: self.fanout_teardown_continuations,
             deployment_reused_definition: self.deployment_reused_definition,
             cluster_version: cluster_version_for(
                 self.start_dispatch_ack,
@@ -397,6 +414,7 @@ impl Serialize for ReplicatedCommand {
                 self.adhoc_script_tools,
                 self.command.carries_receive_task(),
                 self.fanout_byte_bounds,
+                self.fanout_teardown_continuations,
                 self.deployment_reused_definition,
             ),
             entry_version: self.entry_version,
@@ -554,7 +572,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -627,6 +645,20 @@ const DEPLOYMENT_REUSED_DEFINITION_FIELD_BYTES: u64 = 57;
 /// (#2906): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
 const ADHOC_SCRIPT_TOOLS_FIELD_BYTES: u64 = 47;
+/// The cluster version of an entry marked for the #3049 fan-out teardown
+/// continuations (`fanout_teardown_continuations`). A binary supporting at
+/// most [`CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION`] ignores the unknown flag and
+/// would tear an interrupting signal recipient's call-activity descendants
+/// down inline in the chunk where upgraded replicas split the teardown into
+/// chunked-cancel continuations, so its journal would diverge. Stamping it
+/// past that release makes the old decoder fail closed on log reload; the
+/// outbound capability gate protects replication.
+pub const CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS: u32 = 14;
+/// Serialized size of
+/// `,"fanout_teardown_continuations":true,"cluster_version":14` (#3049): the
+/// mark plus the cluster version it implies, an upper bound whatever other
+/// latch is also set.
+const FANOUT_TEARDOWN_CONTINUATIONS_FIELD_BYTES: u64 = 58;
 /// Serialized size of `,"adhoc_tool_boundaries":true,"cluster_version":8`
 /// (#632): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -688,9 +720,12 @@ pub fn cluster_version_for(
     adhoc_script_tools: bool,
     receive_task: bool,
     fanout_byte_bounds: bool,
+    fanout_teardown_continuations: bool,
     deployment_reused_definition: bool,
 ) -> u32 {
-    if deployment_reused_definition {
+    if fanout_teardown_continuations {
+        CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS
+    } else if deployment_reused_definition {
         CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
     } else if adhoc_script_tools {
         CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
@@ -832,12 +867,18 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let teardown = if self.fanout_teardown_continuations {
+            FANOUT_TEARDOWN_CONTINUATIONS_FIELD_BYTES
+        } else {
+            0
+        };
         let reused_definition = if self.deployment_reused_definition {
             DEPLOYMENT_REUSED_DEFINITION_FIELD_BYTES
         } else {
             0
         };
         self.command.approx_bytes()
+            + teardown
             + reused_definition
             + adhoc_script
             + identity_revision
@@ -977,6 +1018,13 @@ impl ReplicatedCommand {
         self.fanout_byte_bounds = true;
     }
 
+    /// Marks this command for the #3049 fan-out teardown continuations:
+    /// called by the propose batcher only once every member advertises
+    /// [`FEATURE_FANOUT_TEARDOWN_CONTINUATIONS`](nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS).
+    fn enable_fanout_teardown_continuations(&mut self) {
+        self.fanout_teardown_continuations = true;
+    }
+
     /// Marks this command for the #3080 reused-definition record: called by
     /// the propose batcher only once every member advertises
     /// [`FEATURE_DEPLOYMENT_REUSED_DEFINITION`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION).
@@ -1058,6 +1106,8 @@ struct ReplicatedCommandWire {
     adhoc_script_tools: bool,
     #[serde(default)]
     fanout_byte_bounds: bool,
+    #[serde(default)]
+    fanout_teardown_continuations: bool,
     #[serde(default)]
     deployment_reused_definition: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
@@ -1146,6 +1196,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.adhoc_script_tools,
             legacy_command.command.carries_receive_task(),
             wire.fanout_byte_bounds,
+            wire.fanout_teardown_continuations,
             wire.deployment_reused_definition,
         );
         if wire.cluster_version != expected_cluster_version {
@@ -1183,6 +1234,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
             adhoc_script_tools: wire.adhoc_script_tools,
             fanout_byte_bounds: wire.fanout_byte_bounds,
+            fanout_teardown_continuations: wire.fanout_teardown_continuations,
             deployment_reused_definition: wire.deployment_reused_definition,
             entry_version: wire.entry_version,
             budget_semantics,
@@ -1211,6 +1263,7 @@ impl ReplicatedCommand {
             adhoc_tool_boundaries: false,
             adhoc_script_tools: false,
             fanout_byte_bounds: false,
+            fanout_teardown_continuations: false,
             deployment_reused_definition: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
@@ -3745,6 +3798,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 adhoc_tool_boundaries,
                                 adhoc_script_tools,
                                 fanout_byte_bounds,
+                                fanout_teardown_continuations,
                                 deployment_reused_definition,
                                 // Validated against the command at decode.
                                 entry_version: _,
@@ -3790,6 +3844,13 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // the previous release's routing, and no
                                 // script-tool deployment).
                                 journal.set_adhoc_script_tools(adhoc_script_tools);
+                                // #3049: the fan-out teardown continuations
+                                // the leader marked, applied as written
+                                // (unmarked: inline teardown, as the previous
+                                // release did).
+                                journal.set_fanout_teardown_continuations(
+                                    fanout_teardown_continuations,
+                                );
                                 // #3080: the reused-definition record the
                                 // leader marked, applied as written
                                 // (unmarked: the previous release's record).
@@ -5733,6 +5794,22 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_deployment_reused_definition);
                 }
+                // Rolling-upgrade boundary of the #3049 fan-out teardown
+                // continuations (`CLUSTER_VERSION` 14): a signal recipient's
+                // oversized teardown is split into continuations only once
+                // every member splits it too. Until then every replica tears
+                // it down inline in the chunk.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_fanout_teardown_continuations);
+                }
                 // #2700: a caller is replicated only once every member of
                 // this group journals its `CallerAttributed` lead record. An
                 // older replica would ignore it and journal none, so its
@@ -5932,6 +6009,8 @@ impl Batcher {
                 adhoc_script_tools: false,
                 // Decided by the batcher at proposal time (#2584).
                 fanout_byte_bounds: false,
+                // Decided by the batcher at proposal time (#3049).
+                fanout_teardown_continuations: false,
                 // Decided by the batcher at proposal time (#3080).
                 deployment_reused_definition: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
@@ -14507,6 +14586,38 @@ mod tests {
         }
     }
 
+    /// An in-process transport whose member `legacy` lacks only `feature`
+    /// (it advertises every other capability), so one rolling-upgrade gate
+    /// is isolated while the others stay marked.
+    struct LacksFeature {
+        inner: crate::raft_net::LocalCluster,
+        legacy: NodeId,
+        feature: &'static str,
+    }
+
+    impl RaftTransport for LacksFeature {
+        fn send<'a>(
+            &'a self,
+            target: NodeId,
+            partition: u64,
+            req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            self.inner.send(target, partition, req)
+        }
+
+        fn peer_supports<'a>(
+            &'a self,
+            target: NodeId,
+            feature: &'static str,
+        ) -> futures_util::future::BoxFuture<'a, bool> {
+            let ok = target != self.legacy || feature != self.feature;
+            Box::pin(async move { ok })
+        }
+    }
+
     /// Boots a 3-voter p0 group (node 0 leader) over `transport`, perturbs
     /// follower 2's chain, proposes past the next digest point and reports
     /// whether follower 2 fail-stopped on a divergence.
@@ -17099,6 +17210,169 @@ mod tests {
         assert!(pending.iter().all(|p| *p == 1), "continuation: {pending:?}");
     }
 
+    /// Boots a 3-voter p0 group over `transport` with a fan-out test ceiling
+    /// of 3 records and 2 KiB, parks one instance on a call activity whose called instance
+    /// holds 8 user tasks under a signal boundary, broadcasts the signal and
+    /// returns: whether the committed entry was marked
+    /// `fanout_teardown_continuations`, whether the broadcast entry recorded
+    /// a forced teardown continuation (with its #3558 replay fence), and
+    /// each replica's `fanout_teardown_continuations_required` latch. The
+    /// replicas are asserted byte-identical.
+    async fn teardown_on_group(
+        cluster: crate::raft_net::LocalCluster,
+        transport: Arc<dyn RaftTransport>,
+    ) -> (bool, bool, Vec<bool>) {
+        let mut parts = Vec::new();
+        let mut engines = Vec::new();
+        for id in 0u64..3 {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine
+                .with(|j| {
+                    j.set_fanout_cap_ceiling_for_test(3);
+                    j.set_fanout_byte_budget_ceiling_for_test(2 * 1024);
+                })
+                .await;
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                engine.clone(),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+            engines.push(engine);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0u64..3 {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await
+        );
+        let mut child = ProcessBuilder::new("wide-child")
+            .start_event("cs")
+            .parallel_gateway("fork")
+            .parallel_gateway("join")
+            .end_event("ce")
+            .connect("cs", "fork")
+            .connect("join", "ce");
+        for i in 0..8 {
+            let t = format!("ct{i}");
+            child = child
+                .user_task(t.clone())
+                .connect("fork", t.clone())
+                .connect(t, "join");
+        }
+        let parent = ProcessBuilder::new("await-signal")
+            .start_event("start")
+            .call_activity("call", "wide-child")
+            .end_event("end")
+            .end_event("after")
+            .connect("start", "call")
+            .connect("call", "end")
+            .signal_boundary_event("sig", "call", "all-clear")
+            .connect("sig", "after")
+            .build()
+            .expect("valid parent");
+        parts[0]
+            .propose(
+                Command::DeployProcess(child.build().expect("valid child")),
+                1_000,
+            )
+            .await
+            .expect("deploy child");
+        parts[0]
+            .propose(Command::DeployProcess(parent), 1_001)
+            .await
+            .expect("deploy parent");
+        parts[0]
+            .propose(Command::create_instance("await-signal"), 1_002)
+            .await
+            .expect("create");
+        let events = parts[0]
+            .propose(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                2_000,
+            )
+            .await
+            .expect("broadcast");
+        let forced = events.iter().any(|e| {
+            matches!(e, Event::FanoutContinuationRecorded { continuation, .. }
+                if continuation.is_forced_teardown())
+        });
+        let fenced = events
+            .iter()
+            .any(|e| matches!(e, Event::FanoutTeardownForced { .. }));
+        assert_eq!(forced, fenced, "a forced record travels with its fence");
+        let idx = last_log_index(&parts[0]);
+        for p in &parts {
+            assert!(applied_at_least(p, idx).await, "every replica applies");
+        }
+        let mut latched = Vec::new();
+        for e in &engines {
+            latched.push(
+                e.with(|j| j.engine().fanout_teardown_continuations_required())
+                    .await,
+            );
+        }
+        assert_byte_identical(
+            &[&engines[0], &engines[1], &engines[2]],
+            "after the teardown broadcast",
+        )
+        .await;
+        let marked = cluster_capability_gate(
+            &parts[0].raft,
+            transport.as_ref(),
+            nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+        )
+        .await;
+        for p in &parts {
+            p.raft.shutdown().await.ok();
+        }
+        (marked, forced, latched)
+    }
+
+    /// #3558 review: the `fanout_teardown_continuations` entry mark, driven
+    /// through Raft apply. While a member lacks the capability the leader
+    /// marks nothing and every replica tears the oversized recipient down
+    /// inline (no forced continuation, no latch); in an all-capable group the
+    /// mark reaches every replica's apply, which splits the teardown into a
+    /// forced continuation. Removing the apply-side setter fails the control.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn teardown_continuation_mark_reaches_raft_apply() {
+        use crate::raft_net::LocalCluster;
+        let cluster = LocalCluster::default();
+        // The legacy member lacks only the teardown capability, so the
+        // entry is still byte-bounded and the inline path is the gate's.
+        let mixed: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+            inner: cluster.clone(),
+            legacy: 2,
+            feature: nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+        });
+        let (marked, forced, latched) = teardown_on_group(cluster, mixed).await;
+        assert!(!marked, "a mixed-version group never marks an entry");
+        assert!(!forced, "inline teardown records no forced continuation");
+        assert_eq!(latched, vec![false; 3]);
+
+        let cluster = LocalCluster::default();
+        let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let (marked, forced, latched) = teardown_on_group(cluster, all_new).await;
+        assert!(marked, "an all-new group marks the entry");
+        assert!(forced, "the marked entry splits the teardown");
+        assert_eq!(latched, vec![true; 3]);
+    }
+
     /// #2700 mixed-version fence: an older replica ignores the replicated
     /// `caller` and journals no `CallerAttributed` record, so its entry
     /// digest chain would diverge from an upgraded replica's. While any group
@@ -17493,7 +17767,11 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
+            CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS
+        );
+        assert_eq!(
+            CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS,
+            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION + 1
         );
         assert_eq!(
             CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION,
@@ -17526,7 +17804,7 @@ mod tests {
         assert_eq!(
             cluster_version_for(
                 false, false, false, false, true, false, false, false, false, false, false, false,
-                false
+                false, false
             ),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
@@ -17884,6 +18162,74 @@ mod tests {
             assert!(back.deployment_reused_definition);
             let forged = marked.replace(
                 &format!(r#","cluster_version":{CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION}"#),
+                "",
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+
+    /// #3558 previous-release decoder regression: a release supporting at most
+    /// `CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION` ignores the unknown
+    /// `fanout_teardown_continuations` flag (and would tear a signal
+    /// recipient's descendants down inline), so a marked entry must carry
+    /// `CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS` whatever other latch is
+    /// set, and that release's decoder refuses it. An unmarked entry keeps
+    /// its previous stamp and shape (and applies as before), the mark's
+    /// charge covers its bytes, and a stripped stamp is refused.
+    #[test]
+    fn fanout_teardown_continuations_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 =
+            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..32 {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            if mask & 4 != 0 {
+                entry.enable_fanout_bounds();
+            }
+            if mask & 8 != 0 {
+                entry.enable_fanout_byte_bounds();
+            }
+            if mask & 16 != 0 {
+                entry.enable_adhoc_script_tools();
+            }
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                !unmarked.contains("fanout_teardown_continuations"),
+                "{unmarked}"
+            );
+            assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+            assert!(!back.fanout_teardown_continuations);
+            let unmarked_bytes = entry.approx_bytes();
+            entry.enable_fanout_teardown_continuations();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                marked.contains(r#""fanout_teardown_continuations":true"#),
+                "{marked}"
+            );
+            assert_eq!(
+                cluster_version(&marked),
+                CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS,
+                "{marked}"
+            );
+            assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            assert!(
+                entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                "{marked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.fanout_teardown_continuations);
+            let forged = marked.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS}"#),
                 "",
             );
             assert!(
