@@ -2605,6 +2605,12 @@ pub struct ServerImpl {
     /// a single leader. Empty (epoch 0 implied) unless leader-durable recovery has
     /// fired. Soft state, never journaled.
     promotion_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    /// Node-wide guard of a manual observer promotion (#3590). Held from the
+    /// preflight through the announcement or rollback, so two overlapping
+    /// requests can never interleave their per-partition rebuilds; holds the
+    /// completed promotion's report, so a repeated request returns it instead
+    /// of rebuilding live lineages at a reused epoch.
+    observer_promotion: Arc<tokio::sync::Mutex<Option<Vec<ObserverPromotion>>>>,
     /// Opt-in (`NANOBPMN_RECLAIM_HANDOFF=1`): on rejoin, reclaim a statically-owned
     /// partition led by a reachable failover incumbent by REQUESTING an openraft
     /// leadership hand-off (the incumbent adds us as a learner, catches us up, then
@@ -3429,6 +3435,7 @@ impl ServerImpl {
             history_cold: nano_server_storage::history_cold::ColdSource::Off,
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            observer_promotion: Arc::new(tokio::sync::Mutex::new(None)),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
                 .ok()
                 .as_deref()
@@ -27684,7 +27691,27 @@ impl ServerImpl {
     ///
     /// Data-loss bound: entries the voters committed that this observer had
     /// not yet applied are lost (see ADR 0072).
+    ///
+    /// Serialized node-wide: a request that overlaps one in flight is refused
+    /// ([`ObserverPromotionError::InProgress`]), and a request after a
+    /// completed promotion returns that promotion's report without rebuilding
+    /// anything (idempotent).
     pub(crate) async fn promote_observer(
+        &self,
+    ) -> Result<Vec<ObserverPromotion>, ObserverPromotionError> {
+        let Ok(mut done) = self.observer_promotion.try_lock() else {
+            return Err(ObserverPromotionError::InProgress);
+        };
+        if let Some(report) = done.as_ref() {
+            return Ok(report.clone());
+        }
+        let report = self.promote_observer_serialized().await?;
+        *done = Some(report.clone());
+        Ok(report)
+    }
+
+    /// The body of [`Self::promote_observer`], run under its node-wide guard.
+    async fn promote_observer_serialized(
         &self,
     ) -> Result<Vec<ObserverPromotion>, ObserverPromotionError> {
         use nano_server_runtime::observer_promotion::{decide_promotion, preflight_partitions};
@@ -40049,6 +40076,8 @@ async fn snapshot_blockers_handler(server: ServerImpl) -> Response {
 pub(crate) enum ObserverPromotionError {
     /// Refused before any lineage changed (HTTP 409).
     Refused(nano_server_runtime::observer_promotion::PromotionRefusal),
+    /// Another promotion request is in flight on this node (HTTP 409).
+    InProgress,
     /// Partition `partition` failed to promote; the partitions in
     /// `rolled_back` were rebuilt as leaderless receivers, so none is left
     /// promoted (HTTP 500). The request can be retried.
@@ -40062,6 +40091,7 @@ impl std::fmt::Display for ObserverPromotionError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Refused(r) => write!(f, "{r}"),
+            Self::InProgress => write!(f, "an observer promotion is already in progress"),
             Self::Failed {
                 partition,
                 rolled_back,
@@ -40091,10 +40121,18 @@ pub(crate) struct ObserverPromotion {
 
 /// `POST /debug/cluster/promote-observer` (#3590): the operator's manual
 /// disaster-recovery promotion of THIS observer node. 409 when refused.
+///
+/// The promotion runs in its own caller-preserving task: a cancelled request
+/// (client disconnect, timeout) only stops observing it, so it can never stop
+/// between a local promotion and its rollback or fence loop.
 async fn promote_observer_handler(server: ServerImpl) -> Response {
-    let (status, body) = match server.promote_observer().await {
+    let outcome =
+        nano_server_storage::caller_scope::spawn(async move { server.promote_observer().await })
+            .await
+            .unwrap_or_else(|e| std::panic::resume_unwind(e.into_panic()));
+    let (status, body) = match outcome {
         Ok(parts) => (StatusCode::OK, serde_json::json!({ "partitions": parts })),
-        Err(e @ ObserverPromotionError::Refused(_)) => (
+        Err(e @ (ObserverPromotionError::Refused(_) | ObserverPromotionError::InProgress)) => (
             StatusCode::CONFLICT,
             serde_json::json!({ "detail": e.to_string() }),
         ),

@@ -459,11 +459,45 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         .lock()
         .expect("probe lock") = None;
 
-    // The retry promotes every partition.
-    let report = observer
-        .promote_observer()
-        .await
-        .expect("promotion allowed once every voter is lost");
+    // A request overlapping one in flight is refused, never interleaved.
+    {
+        let _in_flight = observer.observer_promotion.lock().await;
+        assert_eq!(
+            observer.promote_observer().await.err(),
+            Some(crate::ObserverPromotionError::InProgress)
+        );
+    }
+
+    // The retry promotes every partition, even when the HTTP request is
+    // cancelled right away: the promotion runs in its own task.
+    let _cancelled = tokio::time::timeout(
+        std::time::Duration::from_millis(1),
+        crate::promote_observer_handler(observer.clone()),
+    )
+    .await;
+    let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+    let report = loop {
+        match observer.promote_observer().await {
+            Err(crate::ObserverPromotionError::InProgress)
+                if tokio::time::Instant::now() < deadline =>
+            {
+                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+            }
+            other => break other.expect("promotion allowed once every voter is lost"),
+        }
+    };
+    // A repeated request returns the completed promotion, rebuilding nothing.
+    let again = observer.promote_observer().await.expect("idempotent");
+    assert_eq!(
+        again
+            .iter()
+            .map(|r| (r.partition, r.epoch))
+            .collect::<Vec<_>>(),
+        report
+            .iter()
+            .map(|r| (r.partition, r.epoch))
+            .collect::<Vec<_>>()
+    );
     assert_eq!(report.len(), 3);
     for (p, r) in report.iter().enumerate() {
         assert_eq!(r.partition, p as u64);
