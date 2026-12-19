@@ -7922,12 +7922,17 @@ impl ReadStore {
         // commits, so a failed claim (e.g. SQLITE_BUSY) leaves the store
         // unbound: it reclaims no tombstones and leaves its boundary pending,
         // instead of running bound to an archive the store never recorded.
+        // Lock order: write_lock -> conn -> coverage_archive, the order
+        // every other path takes (`try_instance_history_deletion_covers`
+        // holds `conn` while reading the binding), so a concurrent coverage
+        // lookup and a rebind cannot deadlock.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let mut slot = self
             .coverage_archive
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         *slot = None;
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
         claim_instance_history_tombstone_archive(&tx, archive_id)?;
         let matches = instance_history_deletion_archive(&tx)?.is_none_or(|m| m == archive_id);
