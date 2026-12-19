@@ -221,6 +221,18 @@ impl Cluster {
             .env("NANOBPMN_SNAPSHOT_INTERVAL_MS", "3600000")
             // The forced-snapshot endpoint is opt-in (off by default).
             .env("NANOBPMN_DEBUG_JOURNAL_SNAPSHOT", "1")
+            // #3592: switch off the ADR-0020 Tier-1 fsync guard. All three
+            // members share the runner's one disk, so the members in a recovery
+            // window (a restarted owner, a failover incumbent) inflate the
+            // fsync latency of the one member that is not. Tier-1 relaxes only
+            // on recovering members, so that healthy member alone sheds every
+            // forwarded create with a 503, and `create_on_every_partition`
+            // never lands one on the partition it leads (CI: landed per
+            // partition `[0, 30, 30]` with only Tier-1 refusals, every member
+            // reachable and equally weighted). On real hardware each member has
+            // its own disk; admission control is not what this harness tests.
+            // Binaries without the knob ignore it.
+            .env("NANOBPMN_TIER1", "0")
             .stdin(Stdio::null())
             .stdout(file.try_clone().unwrap())
             .stderr(file);
