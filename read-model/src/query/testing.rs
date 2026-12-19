@@ -159,18 +159,13 @@ pub fn differential_walk<R>(
         at = end;
     }
 
-    // Backwards from past the last row.
-    let Some((last_s, last_k)) = reference.last().cloned() else {
-        return Ok(());
-    };
-    let mut cursor = Cursor {
-        sort_value: last_s,
-        key: last_k,
-    };
-    let mut end = reference.len() - 1;
+    // Backwards from past the last row: the first backward page has no
+    // cursor, so every row (including the last) is checked backwards too.
+    let mut cursor: Option<Cursor> = None;
+    let mut end = reference.len();
     while end > 0 {
         let s = QuerySpec {
-            cursor: Some(cursor.clone()),
+            cursor: cursor.clone(),
             direction: PageDirection::Before,
             ..spec.clone()
         };
@@ -189,9 +184,12 @@ pub fn differential_walk<R>(
                 page.has_more
             ));
         }
+        if start == 0 {
+            break;
+        }
         match page.first {
-            Some(c) => cursor = c,
-            None => break,
+            Some(c) => cursor = Some(c),
+            None => return Err(format!("backward page ending {end}: no first cursor")),
         }
         end = start;
     }

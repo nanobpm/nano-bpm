@@ -126,6 +126,21 @@ fn check_cursor_value(f: &FieldDecl, v: &Value) -> Result<(), ReadModelError> {
     }
 }
 
+/// A declared column may be a SQL expression (`n = 1 OR n = 2`): wrap
+/// anything but a plain identifier in parentheses before an operator is
+/// applied to it, so operator precedence can never change its meaning.
+fn operand(column: &str) -> String {
+    let plain = !column.is_empty()
+        && column
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '.');
+    if plain {
+        column.to_owned()
+    } else {
+        format!("({column})")
+    }
+}
+
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
@@ -165,7 +180,7 @@ pub fn compile(
             residual.push(p.clone());
             continue;
         }
-        let c = f.column;
+        let c = &operand(f.column);
         let n = p.values.len();
         let range = |op: &str| match f.ty {
             ColumnType::Key => unsigned_cmp_sql(c, op),
@@ -238,7 +253,7 @@ pub fn compile(
         match sort_field {
             Some(f) => {
                 check_cursor_value(f, &cur.sort_value)?;
-                let s = f.column;
+                let s = &operand(f.column);
                 let beyond = match f.ty {
                     ColumnType::Key => unsigned_cmp_sql(s, cmp),
                     _ => format!("{s} {cmp} ?"),
@@ -267,12 +282,15 @@ pub fn compile(
     let key_order = format!("({key} < 0) {key_dir}, {key} {key_dir}");
     match sort_field {
         Some(f) if f.ty == ColumnType::Key => {
-            let s = f.column;
+            let s = &operand(f.column);
             sql.push_str(&format!(
                 " ORDER BY ({s} < 0) {dir}, {s} {dir}, {key_order}"
             ));
         }
-        Some(f) => sql.push_str(&format!(" ORDER BY {} {dir}, {key_order}", f.column)),
+        Some(f) => sql.push_str(&format!(
+            " ORDER BY {} {dir}, {key_order}",
+            operand(f.column)
+        )),
         None => sql.push_str(&format!(" ORDER BY {key_order}")),
     }
     sql.push_str(" LIMIT ?");

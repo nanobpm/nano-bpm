@@ -75,6 +75,14 @@ const FIELDS: &[FieldDecl] = &[
         ops: &[],
         sortable: true,
     },
+    // A declared SQL expression: operators must not rebind its `OR`.
+    FieldDecl {
+        name: "nexpr",
+        column: "n = 1 OR n = 2",
+        ty: ColumnType::Integer,
+        ops: &[Op::Eq, Op::Neq, Op::Gt, Op::Lt],
+        sortable: true,
+    },
 ];
 
 const QT: ResourceDecl = ResourceDecl {
@@ -119,6 +127,7 @@ fn value_of(r: &Row, field: &str) -> Value {
         "name" => Value::Text(r.name.clone()),
         "n" | "n_res" => Value::Int(r.n),
         "keyf" => Value::Int(r.key),
+        "nexpr" => Value::Int(i64::from(r.n == 1 || r.n == 2)),
         "tag" => r.tag.clone().map_or(Value::Null, Value::Text),
         other => panic!("unknown field {other}"),
     }
@@ -878,4 +887,69 @@ fn like_matches_agrees_with_dp_reference_exhaustively() {
 fn like_matches_literal_long_is_fast() {
     let s = "x".repeat(200_000);
     assert!(like_matches(&s, &s));
+}
+
+#[test]
+fn expression_fields_keep_their_meaning_under_filters_cursors_and_sorts() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = rows();
+    setup(&store, &rows);
+    for op in [Op::Eq, Op::Neq, Op::Gt, Op::Lt] {
+        for v in [0, 1] {
+            for limit in [1, 4, 100] {
+                check(
+                    &store,
+                    &rows,
+                    &QuerySpec {
+                        predicates: vec![Predicate::new("nexpr", op, vec![Value::Int(v)])],
+                        limit,
+                        ..QuerySpec::default()
+                    },
+                );
+            }
+        }
+    }
+    for descending in [false, true] {
+        for limit in [1, 7] {
+            check(
+                &store,
+                &rows,
+                &QuerySpec {
+                    sort: Some(Sort {
+                        field: "nexpr".into(),
+                        descending,
+                    }),
+                    limit,
+                    ..QuerySpec::default()
+                },
+            );
+        }
+    }
+}
+
+#[test]
+fn differential_walk_handles_a_single_row_both_ways() {
+    let store = ReadStore::open(None).unwrap();
+    let rows = vec![row(5, "only", None)];
+    setup(&store, &rows);
+    let spec = QuerySpec {
+        limit: 1,
+        ..QuerySpec::default()
+    };
+    // One row: the backward walk must still run (and agree) for it.
+    let err = store
+        .with_read_conn(|c| {
+            Ok(differential_walk(
+                c,
+                &QT,
+                &spec,
+                &rows,
+                |r| r.key,
+                |r| value_of(r, "n"),
+                |_| true,
+                |_: &Connection, _, _| Ok(true),
+            ))
+        })
+        .unwrap();
+    assert!(err.is_ok(), "{err:?}");
 }
