@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 43;
+const SCHEMA_VERSION: i64 = 44;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -216,7 +216,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -704050651752848396;
+const SCHEMA_FINGERPRINT: i64 = -2864516101754344756;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -828,6 +828,14 @@ CREATE INDEX idx_agent_history_instance ON agent_history(agent_instance_key);
 CREATE INDEX idx_jobs_instance ON jobs(instance_key);
 CREATE INDEX idx_incidents_instance ON incidents(instance_key);
 CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
+-- Open-row partial indexes backing the wait-states search (#3634): a JOB /
+-- USER_TASK wait state is an open row, so the search reads only the few open
+-- rows instead of every job / task ever projected. The literals are the
+-- `job_state_code(Created | Activated)` / `user_task_state_code(Created)`
+-- codes; `open_wait_rows_read_the_partial_indexes` pins that the queries use
+-- these indexes (a renumbered code would turn them back into table scans).
+CREATE INDEX idx_jobs_open ON jobs(instance_key) WHERE state IN (0, 1);
+CREATE INDEX idx_user_tasks_open ON user_tasks(instance_key) WHERE state = 0;
 CREATE INDEX idx_decision_instances_instance ON decision_instances(instance_key);
 -- Decision-instance deletion (#2478): the by-evaluation lookup, the
 -- per-evaluation retraction (including standalone `instance_key = 0` rows,
@@ -2802,6 +2810,26 @@ fn live_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>
 
 /// The SQL `WHERE` clause restricting a per-instance read to `instance`
 /// (bound as `?1`), or nothing for an unscoped read.
+/// `SELECT` of the open (`Created`/`Activated`) jobs, optionally of one
+/// instance (`?1`). The state predicate is spelled exactly as the
+/// `idx_jobs_open` partial index's `WHERE`, so SQLite can use the index.
+fn open_jobs_sql(scoped: bool) -> String {
+    let (c, a) = (
+        job_state_code(JobState::Created),
+        job_state_code(JobState::Activated),
+    );
+    let scope = if scoped { " AND instance_key = ?1" } else { "" };
+    format!("SELECT {JOB_COLS} FROM jobs WHERE state IN ({c}, {a}){scope}")
+}
+
+/// `SELECT` of the open (`Created`) user tasks, optionally of one instance,
+/// matching the `idx_user_tasks_open` partial index's `WHERE`.
+fn open_user_tasks_sql(scoped: bool) -> String {
+    let c = user_task_state_code(UserTaskState::Created);
+    let scope = if scoped { " AND instance_key = ?1" } else { "" };
+    format!("SELECT {USER_TASK_COLS} FROM user_tasks WHERE state = {c}{scope}")
+}
+
 fn instance_filter(instance: Option<Key>) -> &'static str {
     if instance.is_some() {
         " WHERE instance_key = ?1"
@@ -7704,6 +7732,39 @@ impl ReadStore {
     /// `instance_key` index (#3206 review: per-instance wait polling).
     pub fn jobs_of_instance(&self, instance_key: Key) -> Vec<JobRow> {
         self.jobs_scoped(Some(instance_key))
+    }
+
+    /// The OPEN (`Created`/`Activated`) jobs — every one, or one process
+    /// instance's — read through the `idx_jobs_open` partial index, so the
+    /// wait-states search never loads the retained terminal history (#3634).
+    pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(&open_jobs_sql(instance.is_some()))
+            .or_corrupt("prepare open jobs");
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                map_job,
+            )
+            .or_corrupt("query open jobs");
+        rows.map(|r| r.or_corrupt("decode row")).collect()
+    }
+
+    /// The OPEN (`Created`) user tasks — every one, or one process
+    /// instance's — read through the `idx_user_tasks_open` partial index (#3634).
+    pub fn open_user_tasks(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(&open_user_tasks_sql(instance.is_some()))
+            .or_corrupt("prepare open user_tasks");
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                map_user_task,
+            )
+            .or_corrupt("query open user_tasks");
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     fn jobs_scoped(&self, instance: Option<Key>) -> Vec<JobRow> {
@@ -36228,5 +36289,165 @@ mod agent_instance_search_tests {
         let full = store.try_agent_instances_by_keys(&page).unwrap();
         assert_eq!(full.len(), 50);
         assert!(full.iter().all(|r| r.system_prompt.is_some()));
+    }
+}
+
+/// #3634: the wait-states search reads only OPEN jobs / user tasks, through
+/// their partial indexes, never the retained terminal history.
+#[cfg(test)]
+mod open_wait_rows_tests {
+    use super::*;
+
+    /// 200 jobs and 200 user tasks over 20 instances; only every 50th row is
+    /// open (jobs alternate `Created`/`Activated`), the rest terminal.
+    fn fixture() -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut job = tx
+                    .prepare(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, process_definition_key) \
+                         VALUES (?1, ?2, ?1, 'e', 't', ?3, 3, 'p', '1')",
+                    )
+                    .unwrap();
+                let mut task = tx
+                    .prepare(
+                        "INSERT INTO user_tasks (key, instance_key, element_instance_key, \
+                         element_id, state, created_at_ms, process_definition_id, \
+                         process_definition_key, process_definition_version) \
+                         VALUES (?1, ?2, ?1, 'e', ?3, 0, 'p', '1', 1)",
+                    )
+                    .unwrap();
+                for k in 1..=200i64 {
+                    let instance = k % 20 + 1;
+                    let open = k % 50 == 0;
+                    let js = if !open {
+                        job_state_code(JobState::Completed)
+                    } else if k % 100 == 0 {
+                        job_state_code(JobState::Activated)
+                    } else {
+                        job_state_code(JobState::Created)
+                    };
+                    let ts = if open {
+                        user_task_state_code(UserTaskState::Created)
+                    } else {
+                        user_task_state_code(UserTaskState::Completed)
+                    };
+                    job.execute(rusqlite::params![k, instance, js]).unwrap();
+                    task.execute(rusqlite::params![k, instance, ts]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        store
+    }
+
+    fn plan(store: &ReadStore, sql: &str, scoped: bool) -> String {
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<i64> = if scoped { vec![1] } else { vec![] };
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn open_wait_rows_read_the_partial_indexes() {
+        let store = fixture();
+        for scoped in [false, true] {
+            let jobs = plan(&store, &open_jobs_sql(scoped), scoped);
+            assert!(jobs.contains("idx_jobs_open"), "jobs plan: {jobs}");
+            // A scan of the (open-rows-only) partial index is fine; a bare
+            // table scan is the #3634 defect.
+            assert!(
+                !jobs.split(" | ").any(|r| r == "SCAN jobs"),
+                "jobs plan: {jobs}"
+            );
+            let tasks = plan(&store, &open_user_tasks_sql(scoped), scoped);
+            assert!(tasks.contains("idx_user_tasks_open"), "tasks plan: {tasks}");
+            assert!(
+                !tasks.split(" | ").any(|r| r == "SCAN user_tasks"),
+                "tasks plan: {tasks}"
+            );
+        }
+    }
+
+    /// Differential: the open readers return exactly the open subset of the
+    /// full readers, unscoped and per instance.
+    #[test]
+    fn open_readers_match_filtering_the_full_readers() {
+        let store = fixture();
+        let open_job = |j: &JobRow| matches!(j.state, JobState::Created | JobState::Activated);
+        let open_task = |t: &UserTaskRow| t.state == UserTaskState::Created;
+        let keys = |mut v: Vec<Key>| {
+            v.sort_unstable();
+            v
+        };
+        let want: Vec<Key> = store
+            .jobs()
+            .into_iter()
+            .filter(|j| open_job(j))
+            .map(|j| j.key)
+            .collect();
+        assert_eq!(want.len(), 4);
+        assert_eq!(
+            keys(store.open_jobs(None).into_iter().map(|j| j.key).collect()),
+            keys(want)
+        );
+        let want: Vec<Key> = store
+            .user_tasks()
+            .into_iter()
+            .filter(|t| open_task(t))
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(want.len(), 4);
+        assert_eq!(
+            keys(
+                store
+                    .open_user_tasks(None)
+                    .into_iter()
+                    .map(|t| t.key)
+                    .collect()
+            ),
+            keys(want)
+        );
+        for i in 1..=20u64 {
+            let want: Vec<Key> = store
+                .jobs_of_instance(i)
+                .into_iter()
+                .filter(|j| open_job(j))
+                .map(|j| j.key)
+                .collect();
+            assert_eq!(
+                keys(
+                    store
+                        .open_jobs(Some(i))
+                        .into_iter()
+                        .map(|j| j.key)
+                        .collect()
+                ),
+                keys(want)
+            );
+            let want: Vec<Key> = store
+                .user_tasks_of_instance(i)
+                .into_iter()
+                .filter(|t| open_task(t))
+                .map(|t| t.key)
+                .collect();
+            assert_eq!(
+                keys(
+                    store
+                        .open_user_tasks(Some(i))
+                        .into_iter()
+                        .map(|t| t.key)
+                        .collect()
+                ),
+                keys(want)
+            );
+        }
     }
 }
