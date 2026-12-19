@@ -4,13 +4,11 @@
 //! that serve them (`pub const INDEXES`). [`apply_indexes`] runs at every
 //! store open and creates them with `CREATE INDEX IF NOT EXISTS`, so a family
 //! adds an index without touching `SCHEMA` or the migration list in
-//! `store.rs`. Declared index names carry [`INDEX_PREFIX`] so they never
+//! `store.rs`. Declared index names carry [`INDEX_PREFIX`](super::INDEX_PREFIX) so they never
 //! collide with a `SCHEMA` index.
 
 use rusqlite::Connection;
 
-#[cfg(doc)]
-use super::INDEX_PREFIX;
 use super::{IndexDecl, ResourceDecl};
 
 pub mod agent_wait;
