@@ -27522,7 +27522,7 @@ impl ServerImpl {
             let me = u64::from(topology.node_id);
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
-                for p in topology.replica_partitions() {
+                for p in observer_learner_reconcile_partitions(&topology) {
                     let leads = server.raft.get(p).is_some_and(|part| {
                         part.raft.metrics().borrow().current_leader == Some(me)
                     });
@@ -41210,6 +41210,14 @@ fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String
 /// able to reconcile (demote itself), so excluding observers would strand it.
 fn observer_learner_reconcile_runs(raft: bool, has_observers: bool, mode: ReplicationMode) -> bool {
     raft && has_observers && mode != ReplicationMode::LeaderDurable
+}
+
+/// The partitions the observer learner reconciliation scans for ones this
+/// node leads (#3620): every partition it HOSTS a Raft member for. Not
+/// `replica_partitions()`, which is empty on an observer, so a stale-voting
+/// observer that won an election would never reconcile (demote) itself.
+fn observer_learner_reconcile_partitions(topology: &cluster::Topology) -> Vec<u64> {
+    topology.hosted_partitions()
 }
 
 fn voters_without_observers(voters: &[u64], observers: &[u32]) -> Option<Vec<u64>> {

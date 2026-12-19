@@ -1159,3 +1159,27 @@ fn observer_learner_reconcile_runs_on_any_node_with_observers() {
     assert!(!runs(true, false, M::Quorum));
     assert!(!runs(true, true, M::LeaderDurable));
 }
+
+/// #3620 review: the reconciliation must scan partitions an OBSERVER leads.
+/// Red before the fix: it iterated `replica_partitions()`, empty on an
+/// observer, so a stale-voting observer leader never demoted itself.
+#[test]
+fn observer_learner_reconcile_scans_every_partition_an_observer_hosts() {
+    let topo = |node_id: u32| cluster::Topology {
+        node_id,
+        peers: (0..4)
+            .map(|i| format!("http://localhost:{}", 9000 + i))
+            .collect(),
+        num_partitions: 3,
+        replication_factor: 3,
+        observers: vec![3],
+    };
+    assert_eq!(
+        crate::observer_learner_reconcile_partitions(&topo(3)),
+        vec![0, 1, 2]
+    );
+    assert_eq!(
+        crate::observer_learner_reconcile_partitions(&topo(0)),
+        topo(0).replica_partitions()
+    );
+}
