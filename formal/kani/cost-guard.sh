@@ -41,24 +41,29 @@ fi
 mapfile -t grandfathered < <(grep -vE '^\s*(#|$)' "$allow" || true)
 
 # Shrink-only by name: every entry must already be on the base revision's list.
+# base_read tracks whether a baseline was read at all, separately from its
+# contents: an empty base list is a real baseline (nothing may be added).
 base_list=""
+base_read=0
 if [[ -n "${KANI_COST_BASE_ALLOW:-}" ]]; then
   base_list="$(cat "$KANI_COST_BASE_ALLOW")"
+  base_read=1
 else
   base_ref="${KANI_COST_BASE:-origin/main}"
   rel="$(git -C "$here" rev-parse --show-prefix 2>/dev/null || true)unmeasured-harnesses.txt"
   if base_list="$(git -C "$here" show "$base_ref:$rel" 2>/dev/null)"; then
-    :
+    base_read=1
   else
     base_list=""
     echo "cost-guard: notice: no base list at $base_ref; name check skipped" >&2
   fi
 fi
-if [[ -n "$base_list" ]]; then
-  mapfile -t base_entries < <(grep -vE '^\s*(#|$)' <<<"$base_list" || true)
+if [[ $base_read -eq 1 ]]; then
+  base_entries=()
+  [[ -n "$base_list" ]] && mapfile -t base_entries < <(grep -vE '^\s*(#|$)' <<<"$base_list" || true)
   for g in "${grandfathered[@]}"; do
     found=0
-    for b in "${base_entries[@]}"; do [[ "$b" == "$g" ]] && { found=1; break; }; done
+    for b in "${base_entries[@]+"${base_entries[@]}"}"; do [[ "$b" == "$g" ]] && { found=1; break; }; done
     [[ $found -eq 1 ]] || err "$g: added to unmeasured-harnesses.txt (not on the base list): measure it instead"
   done
 fi
@@ -80,18 +85,28 @@ for h in "${harnesses[@]}"; do
   fi
   # Bound column: the last cell of the table row.
   bound="$(awk -F'|' '{print $(NF-1)}' <<<"$row")"
-  m="$(grep -oE '[0-9]+(\.[0-9]+)? ?(MiB|GiB) peak RSS' <<<"$bound" | head -1 || true)"
-  if [[ -z "$m" ]]; then
+  # Every "<n> MiB|GiB peak RSS" in the cell counts (grouped rows record one
+  # per harness). The number must be a whole token: a digit, comma or dot
+  # before it means unsupported formatting ("10,000 MiB"), which is an error
+  # rather than a suffix silently parsed as "000 MiB".
+  if grep -qE '[0-9.,][0-9]*[,][0-9]+(\.[0-9]+)? ?(MiB|GiB) peak RSS' <<<"$bound"; then
+    err "$h: README Bound column records a peak RSS with unsupported number formatting; write plain digits (e.g. \"10000 MiB peak RSS\")"
+    continue
+  fi
+  mapfile -t ms < <(grep -oE '(^|[^0-9.,])[0-9]+(\.[0-9]+)? ?(MiB|GiB) peak RSS' <<<"$bound" | sed -E 's/^[^0-9]//' || true)
+  if [[ ${#ms[@]} -eq 0 ]]; then
     is_grandfathered "$h" ||
       err "$h: README Bound column records no measured peak RSS (\"<n> MiB peak RSS\"); run formal/kani/check.sh $h and record it"
     continue
   fi
   is_grandfathered "$h" &&
     err "$h: now records a peak RSS; remove it from formal/kani/unmeasured-harnesses.txt"
-  num="${m%% *}"; num="${num%MiB*}"; num="${num%GiB*}"
-  mib="$(awk -v n="$num" -v u="$m" 'BEGIN { printf "%d", (u ~ /GiB/) ? n * 1024 : n }')"
-  [[ "$mib" -lt "$cap_mib" ]] ||
-    err "$h: recorded peak RSS $m is not under the ${cap_mib} MiB cap; shrink the bound"
+  for m in "${ms[@]}"; do
+    num="${m%% *}"; num="${num%MiB*}"; num="${num%GiB*}"
+    mib="$(awk -v n="$num" -v u="$m" 'BEGIN { printf "%d", (u ~ /GiB/) ? n * 1024 : n }')"
+    [[ "$mib" -lt "$cap_mib" ]] ||
+      err "$h: recorded peak RSS $m is not under the ${cap_mib} MiB cap; shrink the bound"
+  done
 done
 
 for g in "${grandfathered[@]}"; do

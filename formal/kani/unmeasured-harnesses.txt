@@ -1,7 +1,7 @@
 # Kani harnesses that predate the cost guard (#3764) and have no measured
 # peak RSS in README.md. This list only shrinks: measure a harness, record
 # "<n> MiB peak RSS" in its README Bound column, and delete it here.
-# max: 70
+# max: 69
 flow_arrivals_preserve_join_invariant
 job_index_resync_keeps_lockstep
 parallel_join_fires_only_when_every_flow_taken
@@ -71,4 +71,3 @@ cluster_tls_leaf_decision_bounds_signatures
 cluster_tls_handshake_bucket_is_bounded
 cluster_tls_pq_node_trusts_no_classical_ca_by_default
 live_start_admission_is_bounded
-offheap_recheck_decision_fails_closed

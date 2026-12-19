@@ -50,4 +50,16 @@ expect_fail "new unmeasured" "d: README Bound column records no measured"
 setup; sed_readme 's/12 MiB/20 GiB/'
 expect_fail "over cap" "not under"
 
+# A formatted number must not be parsed by its suffix ("10,000" -> "000").
+setup; sed_readme 's/12 MiB/10,000 MiB/'
+expect_fail "comma number" "unsupported number formatting"
+
+# Grouped row: a later over-cap measurement must fail even if the first passes.
+setup; sed_readme 's/12 MiB peak RSS/12 MiB peak RSS; x: 20 GiB peak RSS/'
+expect_fail "grouped row" "20 GiB peak RSS is not under"
+
+# An empty (but read) base list still forbids every exemption.
+setup; : >"$tmp/base"
+expect_fail "empty baseline" "b: added to unmeasured-harnesses.txt"
+
 echo "cost-guard selftest: ok"
