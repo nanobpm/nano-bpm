@@ -2608,6 +2608,44 @@ pub enum FanoutContinuation {
         )]
         operation_reference: Option<i64>,
     },
+    /// A same-instance scope teardown an interrupting signal recipient's
+    /// trigger would emit, split across commands (#3559) because it exceeds
+    /// the fan-out byte budget on its own. Keyed by the recipient's signal
+    /// subscription. While it is pending, the scope (`scope_element_instance_key`
+    /// and everything inside it; `0` is the whole instance) is halted:
+    /// commands against its elements are rejected and its triggers do not
+    /// fire, while the instance itself stays active. Each chunk terminates the
+    /// innermost live members within the budget; the broadcast delivers the
+    /// trigger once what is left fits, and clears this continuation first.
+    ScopeTeardown {
+        instance_key: Key,
+        /// The interrupted scope: the attached activity of an interrupting
+        /// boundary, or the host scope of an interrupting event sub-process.
+        scope_element_instance_key: Key,
+        /// The recipient's signal subscription (also the continuation key).
+        subscription_key: Key,
+        /// The broadcast whose delivery started this teardown (#3559
+        /// review): only that broadcast may deliver to the reserved
+        /// recipient while the teardown is pending. `0` (a record written
+        /// before the field existed) reserves it for no particular one.
+        #[cfg_attr(feature = "serde", serde(default))]
+        signal_key: Key,
+        /// As [`FanoutContinuation::SignalBroadcast::operation_reference`].
+        #[cfg_attr(feature = "serde", serde(default))]
+        operation_reference: Option<i64>,
+        /// The containers whose `ElementTerminating` the first chunk already
+        /// journaled, parent first (#3559 review): the interrupted activity
+        /// of a boundary and every member with another member (or a called
+        /// instance) inside it. Zeebe's parent-before-child lifecycle order
+        /// needs a container's TERMINATING ahead of its first descendant's,
+        /// which a chunk terminating innermost members first would invert;
+        /// while the continuation is pending (and for the rest of the
+        /// command that clears it) every termination site skips the
+        /// duplicate TERMINATING of these keys. Empty for a record written
+        /// before the field existed.
+        #[cfg_attr(feature = "serde", serde(default))]
+        announced: Vec<Key>,
+    },
 }
 
 /// An open **signal** subscription holding a token on a signal catch element (or
