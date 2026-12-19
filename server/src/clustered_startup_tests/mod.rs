@@ -27558,6 +27558,78 @@ fn observer_definition_mirror_token_tracks_every_mirror_input() {
         let t = crate::observer_definition_mirror_token(&s);
         assert!(!seen.contains(&t), "mutation did not move the token");
         seen.push(t);
+}
+
+/// #3479 review: a self-promotion re-validates its claim under the rebuild
+/// lock. A peer's promotion adopted while it queued supersedes it, and a
+/// fresh log never reuses an epoch an earlier fresh log of ours carried.
+#[test]
+fn self_promotion_epoch_aborts_when_superseded_and_never_reuses_a_lineage() {
+    let none = crate::fence::NO_LEADER;
+    // Fresh claim over an empty register.
+    assert_eq!(self_promotion_epoch((0, none), 1, 0, None), Some(1));
+    // Our own register: re-asserting keeps the epoch for the first fresh log.
+    assert_eq!(self_promotion_epoch((1, 0), 1, 0, None), Some(1));
+    // A peer at a newer epoch adopted before the lock: superseded.
+    assert_eq!(self_promotion_epoch((2, 1), 1, 0, None), None);
+    // A tie-winning peer (lower node id) at the same epoch: superseded.
+    assert_eq!(self_promotion_epoch((1, 0), 1, 2, None), None);
+    // A tie-losing peer at the same epoch, or an older peer: we win.
+    assert_eq!(self_promotion_epoch((1, 3), 1, 2, None), Some(1));
+    assert_eq!(self_promotion_epoch((1, 3), 2, 2, None), Some(2));
+    // A repeated fresh log at an epoch we already formed moves past it.
+    assert_eq!(self_promotion_epoch((1, 0), 1, 0, Some(1)), Some(2));
+    assert_eq!(self_promotion_epoch((1, 0), 1, 0, Some(5)), Some(6));
+    assert_eq!(self_promotion_epoch((3, 0), 3, 0, Some(1)), Some(3));
+    // Exhaustion fails closed instead of wrapping.
+    assert_eq!(
+        self_promotion_epoch((u64::MAX, 0), u64::MAX, 0, Some(u64::MAX)),
+        None
+    );
+}
+
+/// #3479 review: a peer promotion adopted before a queued self-promotion
+/// takes the rebuild lock aborts it — the registered group is not replaced
+/// and the peer's register and adoption mark stand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_self_promotion_superseded_by_peer_adoption_aborts() {
+    let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+    let original = node0
+        .raft_registry()
+        .get(0)
+        .expect("partition 0 is hosted at boot");
+    node0.promotion_epoch.lock().unwrap().insert(0, (2, 1));
+    node0
+        .promotion_adoption_pending
+        .lock()
+        .unwrap()
+        .insert(0, 7);
+
+    node0.promote_partition(0, 1).await;
+
+    let cur = node0.raft_registry().get(0).expect("still registered");
+    assert!(
+        Arc::ptr_eq(&cur, &original),
+        "a superseded promotion must not rebuild"
+    );
+    assert_eq!(
+        node0.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((2, 1))
+    );
+    assert!(
+        node0.promotion_adoption_pending(0),
+        "the peer adoption stays marked"
+    );
+
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    for h in handles.drain(..) {
+        h.abort();
     }
 }
 
