@@ -17719,7 +17719,7 @@ mod tests {
         assert_eq!(
             cluster_version_for(
                 false, false, false, false, true, false, false, false, false, false, false, false,
-                false, false
+                false, false, false
             ),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
