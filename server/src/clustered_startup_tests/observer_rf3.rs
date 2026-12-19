@@ -30,9 +30,20 @@ async fn eventually(mut cond: impl FnMut() -> bool) -> bool {
 
 /// Starts three voters (RF=3, `quorum`) plus one observer, in process.
 async fn start_observer_cluster() -> [ServerImpl; 4] {
+    let nodes = start_cluster_with_observers(&[OBSERVER]).await;
+    match <[ServerImpl; 4]>::try_from(nodes) {
+        Ok(nodes) => nodes,
+        Err(_) => panic!("four nodes"),
+    }
+}
+
+/// Starts three voters (RF=3, `quorum`) plus the `observers` (node ids
+/// `3..`), in process.
+async fn start_cluster_with_observers(observers: &[u32]) -> Vec<ServerImpl> {
+    let count = 3 + observers.len() as u32;
     let mut listeners = Vec::new();
     let mut ports = Vec::new();
-    for i in 0..4u32 {
+    for i in 0..count {
         let l = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await
             .unwrap_or_else(|_| panic!("bind node {i}"));
@@ -49,7 +60,7 @@ async fn start_observer_cluster() -> [ServerImpl; 4] {
             peers: peers.clone(),
             num_partitions: 3,
             replication_factor: 3,
-            observers: vec![OBSERVER],
+            observers: observers.to_vec(),
         };
         let journals: Vec<Journal> = topology
             .local_partitions()
@@ -58,7 +69,7 @@ async fn start_observer_cluster() -> [ServerImpl; 4] {
             .collect();
         build_server_in_memory(journals, topology)
     };
-    let nodes = [build_node(0), build_node(1), build_node(2), build_node(3)];
+    let nodes: Vec<ServerImpl> = (0..count).map(build_node).collect();
     for server in &nodes {
         let listener = listeners.remove(0);
         let registry = falcon::Registry::new();
@@ -68,12 +79,7 @@ async fn start_observer_cluster() -> [ServerImpl; 4] {
             axum::serve(listener, app).await.ok();
         });
     }
-    tokio::join!(
-        nodes[0].raft_bootstrap(),
-        nodes[1].raft_bootstrap(),
-        nodes[2].raft_bootstrap(),
-        nodes[3].raft_bootstrap()
-    );
+    futures_util::future::join_all(nodes.iter().map(|n| n.raft_bootstrap())).await;
 
     nodes
 }
@@ -468,7 +474,7 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         .unseeded_replicas
         .lock()
         .expect("unseeded lock")
-        .insert(1);
+        .insert(1, None);
     assert_eq!(
         observer.promote_observer().await.err(),
         Some(crate::ObserverPromotionError::Refused(
@@ -564,6 +570,70 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         assert_eq!(obs_jobs(observer, p).await, 2, "p{p} takes writes");
     }
 
+    for node in &nodes {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+}
+
+/// #3590: with TWO observers, once observer A is promoted and observer B
+/// follows A's lineage, A is the sole voter even though it is no configured
+/// voter. While the original voters stay down, promoting B must be refused
+/// (A is reachable): it would replace a healthy lineage and discard writes B
+/// has not applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_second_observer_is_not_promoted_over_a_reachable_promoted_observer() {
+    use nano_server_runtime::observer_promotion::PromotionRefusal;
+    let nodes = start_cluster_with_observers(&[3, 4]).await;
+    assert!(
+        eventually(|| (0..3).all(|p| leader_view(&nodes[0], p).is_some())).await,
+        "every partition elects a leader"
+    );
+    // Kill every voter; the two observers keep talking to each other.
+    for i in 0..3u32 {
+        for (j, node) in nodes.iter().enumerate() {
+            if j as u32 != i {
+                node.peers.fail_node(i).await;
+            }
+        }
+        for o in [3u32, 4] {
+            nodes[i as usize].peers.fail_node(o).await;
+        }
+        for p in 0..3u64 {
+            if let Some(part) = nodes[i as usize].raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    let (a, b) = (&nodes[3], &nodes[4]);
+    let report = a
+        .promote_observer()
+        .await
+        .expect("observer A is promoted once every voter is lost");
+    assert!(report.iter().all(|r| r.promoted), "{report:?}");
+    // B learns A's promotion of every partition.
+    assert!(
+        eventually(|| {
+            let map = b.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+            (0..3u64).all(|p| map.get(&p).is_some_and(|&(_, l)| l == 3))
+        })
+        .await,
+        "observer B adopts A's lineage"
+    );
+    assert_eq!(
+        b.promote_observer().await.err(),
+        Some(crate::ObserverPromotionError::Refused(
+            PromotionRefusal::VoterReachable(3)
+        )),
+        "B must not replace A's reachable lineage"
+    );
+    for p in 0..3u64 {
+        assert!(a.i_lead_raft(p), "A still leads p{p}");
+        assert!(!b.i_lead_raft(p), "B leads nothing");
+    }
     for node in &nodes {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {

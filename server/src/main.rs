@@ -2620,7 +2620,16 @@ pub struct ServerImpl {
     /// Replica partitions rebuilt EMPTY after their engine died or was fenced
     /// and not yet reseeded by a leader (#3590): a manual observer promotion
     /// refuses them, since leading one would discard its applied state.
-    unseeded_replicas: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
+    ///
+    /// The mark is bound to the GENERATION of the raft member installed by
+    /// that rebuild (`Some(weak)`, `None` while the rebuild is still
+    /// installing it): only that member's applied entries clear it, never a
+    /// predecessor still registered while the replacement engine is built.
+    unseeded_replicas: Arc<
+        std::sync::Mutex<
+            std::collections::HashMap<u64, Option<std::sync::Weak<crate::raft::RaftPartition>>>,
+        >,
+    >,
     /// Opt-in (`NANOBPMN_RECLAIM_HANDOFF=1`): on rejoin, reclaim a statically-owned
     /// partition led by a reachable failover incumbent by REQUESTING an openraft
     /// leadership hand-off (the incumbent adds us as a learner, catches us up, then
@@ -3447,7 +3456,7 @@ impl ServerImpl {
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             observer_promotion: Arc::new(tokio::sync::Mutex::new(None)),
             receiver_adopted: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
-            unseeded_replicas: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
+            unseeded_replicas: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
                 .ok()
                 .as_deref()
@@ -7118,6 +7127,9 @@ pub(crate) struct RebuildDepthProbe {
     /// Fault injection for the observer promotion rollback (#3590): the
     /// partition whose local promotion is made to fail.
     pub(crate) fail_observer_promotion_at: Arc<std::sync::Mutex<Option<u64>>>,
+    /// Receiver rebuilds that installed a new member (#3590): a duplicate
+    /// promotion announcement must never rebuild an adopted receiver twice.
+    pub(crate) receiver_rebuilds: Arc<std::sync::atomic::AtomicUsize>,
 }
 
 /// Recovery-tick passes a returning owner waits for an in-flight hand-off before
@@ -27568,7 +27580,7 @@ impl ServerImpl {
     /// may keep acking writes that are later discarded when it sees the higher
     /// epoch — bounded loss, never permanent divergence (higher epoch always wins).
     async fn promote_partition(&self, p: u64, epoch: u64) {
-        if let Some(part) = self.promote_partition_local(p, epoch).await {
+        if let Some(part) = self.promote_partition_local(p, epoch, false).await {
             self.announce_promoted_partition(&part, p, epoch).await;
         }
     }
@@ -27581,10 +27593,15 @@ impl ServerImpl {
     /// itself). Split out so a multi-partition promotion (#3590) can promote
     /// every partition locally first and roll back before any peer learns of
     /// a partial promotion.
+    ///
+    /// `require_seeded` (a manual observer promotion, #3590) revalidates the
+    /// preflight's reseeding evidence UNDER the rebuild lock: a replica a
+    /// concurrent rebuild emptied after the preflight is refused here.
     async fn promote_partition_local(
         &self,
         p: u64,
         epoch: u64,
+        require_seeded: bool,
     ) -> Option<Arc<crate::raft::RaftPartition>> {
         use crate::raft::RaftPartition;
         // Serialize the rebuild against any concurrent rebuild/recover of the SAME
@@ -27592,6 +27609,12 @@ impl ServerImpl {
         // then the new core is built and registered — never two live cores for one
         // partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        if require_seeded && self.replica_unseeded(p) {
+            tracing::error!(
+                "observer promotion: partition {p} was rebuilt empty after the preflight;                  refusing to lead it (#3590)"
+            );
+            return None;
+        }
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
         let topology = self.engine.topology().clone();
@@ -27742,9 +27765,15 @@ impl ServerImpl {
     async fn promote_observer_serialized(
         &self,
     ) -> Result<Vec<ObserverPromotion>, ObserverPromotionError> {
-        use nano_server_runtime::observer_promotion::{decide_promotion, preflight_partitions};
+        use nano_server_runtime::observer_promotion::{
+            decide_promotion, preflight_partitions, promotion_witnesses,
+        };
         let topology = self.engine.topology().clone();
-        let voters = topology.voters();
+        let voters = promotion_witnesses(
+            &topology.voters(),
+            &self.current_lineage_incumbents(topology.num_partitions),
+            topology.node_id,
+        );
         let mut reachable = Vec::with_capacity(voters.len());
         for &v in &voters {
             reachable.push(self.peer_reachable(v).await);
@@ -27808,7 +27837,7 @@ impl ServerImpl {
             let part = if injected {
                 None
             } else {
-                self.promote_partition_local(p, epoch).await
+                self.promote_partition_local(p, epoch, true).await
             };
             match part {
                 Some(part) if self.i_lead_raft(p) => {
@@ -27852,6 +27881,40 @@ impl ServerImpl {
         }
         self.spawn_promoted_observer_fence(fenced);
         Ok(out)
+    }
+
+    /// Every node this node knows leads or votes in a partition's CURRENT
+    /// lineage (#3590): the leader of each adopted promotion register and the
+    /// voters of each local member's membership. A previously promoted
+    /// observer is not a configured voter, so these must also be unreachable
+    /// before another observer may replace its lineage.
+    fn current_lineage_incumbents(&self, num_partitions: u64) -> Vec<u32> {
+        let mut out = Vec::new();
+        {
+            let map = self
+                .promotion_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            for p in 0..num_partitions {
+                if let Some(&(_, leader)) = map.get(&p)
+                    && leader != crate::fence::NO_LEADER
+                    && let Ok(n) = u32::try_from(leader)
+                {
+                    out.push(n);
+                }
+            }
+        }
+        for p in 0..num_partitions {
+            if let Some(part) = self.raft.get(p) {
+                let metrics = part.raft.metrics().borrow().clone();
+                for v in metrics.membership_config.membership().voter_ids() {
+                    if let Ok(n) = u32::try_from(v) {
+                        out.push(n);
+                    }
+                }
+            }
+        }
+        out
     }
 
     /// Fences a manually promoted observer's lineages (#3590): while this node
@@ -28694,11 +28757,10 @@ impl ServerImpl {
         // Rebuild our member for `p` as a fresh receiver so the new leader can
         // replicate to us (a learner of the OLD group would reject the new leader's
         // lower-term, fresh log). No initialize: we only receive.
-        if self.rebuild_as_receiver(p, leader_node).await {
-            self.receiver_adopted
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(p, (epoch, leader_node));
+        if self
+            .rebuild_as_receiver_adopting(p, leader_node, Some(epoch))
+            .await
+        {
             tracing::info!(
                 "leader-durable: node {me} rejoined partition {p} as a learner of node {leader_node} (epoch {epoch})"
             );
@@ -29180,7 +29242,7 @@ impl ServerImpl {
             self.unseeded_replicas
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
-                .insert(p);
+                .insert(p, None);
             self.replica_engine_for(p).await
         }
     }
@@ -29190,21 +29252,41 @@ impl ServerImpl {
     /// yet (its raft member has applied nothing since). Clears the mark once
     /// the member has applied an entry from an authoritative leader.
     fn replica_unseeded(&self, p: u64) -> bool {
-        let mut set = self
+        let mut map = self
             .unseeded_replicas
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        if !set.contains(&p) {
+        let Some(generation) = map.get(&p) else {
             return false;
-        }
-        let reseeded = self
-            .raft
-            .get(p)
-            .is_some_and(|part| part.raft.metrics().borrow().last_applied.is_some());
+        };
+        // Only the member the empty rebuild installed can carry reseeding
+        // evidence: a predecessor still registered (the rebuild has not
+        // installed its replacement yet) or any other member keeps the mark.
+        let reseeded = match (
+            generation.as_ref().and_then(|w| w.upgrade()),
+            self.raft.get(p),
+        ) {
+            (Some(bound), Some(cur)) => {
+                Arc::ptr_eq(&bound, &cur) && cur.raft.metrics().borrow().last_applied.is_some()
+            }
+            _ => false,
+        };
         if reseeded {
-            set.remove(&p);
+            map.remove(&p);
         }
         !reseeded
+    }
+
+    /// Binds a pending unseeded mark of `p` to the member `part` an empty
+    /// receiver rebuild just installed (see [`Self::replica_unseeded`]).
+    fn bind_unseeded_generation(&self, p: u64, part: &Arc<crate::raft::RaftPartition>) {
+        let mut map = self
+            .unseeded_replicas
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if let Some(slot @ None) = map.get_mut(&p) {
+            *slot = Some(Arc::downgrade(part));
+        }
     }
 
     /// Rebuild this node's member for `p` as a fresh receiver (uninitialized —
@@ -29214,11 +29296,32 @@ impl ServerImpl {
     /// our member down and rebuild it clean so replication resumes. Returns whether
     /// the rebuild succeeded.
     async fn rebuild_as_receiver(&self, p: u64, leader_node: u64) -> bool {
+        self.rebuild_as_receiver_adopting(p, leader_node, None)
+            .await
+    }
+
+    /// [`Self::rebuild_as_receiver`] for an ADOPTED promotion at `adopt_epoch`
+    /// (#3590): under the rebuild lock, a receiver that already completed the
+    /// adoption of `(epoch, leader_node)` is kept (a concurrent duplicate
+    /// announcement must not tear down a receiver that acknowledged the new
+    /// lineage and received its entries), and a successful rebuild records
+    /// the adoption before the lock is released.
+    async fn rebuild_as_receiver_adopting(
+        &self,
+        p: u64,
+        leader_node: u64,
+        adopt_epoch: Option<u64>,
+    ) -> bool {
         use crate::raft::RaftPartition;
         // Serialize the rebuild against any concurrent promote/recover of the SAME
         // partition: the old core is fully shut down and awaited, then the new core
         // is built and registered — never two live cores for one partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        if let Some(epoch) = adopt_epoch
+            && self.receiver_adopted_for(p) == Some((epoch, leader_node))
+        {
+            return true;
+        }
         // Test-only overlap probe: entering the critical section increments the
         // depth, leaving it decrements. The rebuild lock keeps this at most 1; a
         // concurrent rebuild that slipped past the lock would push it to 2.
@@ -29249,8 +29352,19 @@ impl ServerImpl {
             .await
         {
             Ok(part) => {
-                self.raft.insert(Arc::new(part));
-                let _ = leader_node;
+                let part = Arc::new(part);
+                self.raft.insert(part.clone());
+                self.bind_unseeded_generation(p, &part);
+                if let Some(epoch) = adopt_epoch {
+                    self.receiver_adopted
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(p, (epoch, leader_node));
+                }
+                #[cfg(test)]
+                self.rebuild_depth_probe
+                    .receiver_rebuilds
+                    .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 true
             }
             Err(e) => {
@@ -29459,7 +29573,9 @@ impl ServerImpl {
         };
         match rebuilt {
             Ok(part) => {
-                self.raft.insert(Arc::new(part));
+                let part = Arc::new(part);
+                self.raft.insert(part.clone());
+                self.bind_unseeded_generation(p, &part);
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {

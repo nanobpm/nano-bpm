@@ -16347,6 +16347,137 @@ async fn a_dead_predecessor_engine_actor_is_rebuilt_not_reused() {
     }
 }
 
+/// #3590: the reseeding evidence that clears an EMPTY replica's unseeded
+/// mark is bound to the member generation that rebuild installs. While a
+/// dead-engine rebuild has published its empty replacement engine but the
+/// predecessor member (which HAS applied entries) is still registered, the
+/// mark must hold; only the replacement member's own applied entries clear it.
+#[tokio::test]
+async fn unseeded_mark_is_bound_to_the_rebuilt_member_generation() {
+    let (_node0, node1, part0, part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let proc = ProcessBuilder::new("unseeded-generation")
+        .start_event("s")
+        .end_event("e")
+        .connect("s", "e")
+        .build()
+        .expect("valid process");
+    part0
+        .propose(Command::DeployProcess(proc), 1_000)
+        .await
+        .expect("propose deploy via the leader");
+    let mut applied = false;
+    for _ in 0..500 {
+        if part1.raft.metrics().borrow().last_applied.is_some() {
+            applied = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(applied, "the predecessor member applied entries");
+
+    // Kill the replica engine, so a receiver rebuild reconstructs it EMPTY.
+    let replica = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    node1
+        .raft_replicas
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, replica.clone());
+    replica.spawn_job(|_journal| panic!("kill the engine actor"));
+    for _ in 0..300 {
+        if !replica.is_alive() {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(!replica.is_alive(), "the engine actor died");
+
+    // The interleaving: the empty replacement engine is published, the
+    // predecessor member is still registered with applied entries.
+    let fresh = node1
+        .rebuild_engine_for_receiver(0)
+        .await
+        .expect("a fresh replica engine");
+    assert!(fresh.is_alive());
+    assert!(
+        node1.replica_unseeded(0),
+        "the predecessor's applied entries are no reseeding evidence"
+    );
+    assert!(
+        node1.replica_unseeded(0),
+        "a refused check never clears the mark"
+    );
+
+    // The actual dead-engine rebuild installs the replacement member; it is
+    // unseeded until it applies the leader's entries.
+    part1
+        .raft
+        .shutdown()
+        .await
+        .expect("drive the follower core to shutdown");
+    let recovered = node1.recover_shutdown_partitions_once().await;
+    assert!(recovered.contains(&0), "{recovered:?}");
+    let proc2 = ProcessBuilder::new("unseeded-generation-2")
+        .start_event("s")
+        .end_event("e")
+        .connect("s", "e")
+        .build()
+        .expect("valid process");
+    part0
+        .propose(Command::DeployProcess(proc2), 2_000)
+        .await
+        .expect("propose via the leader");
+    let mut reseeded = false;
+    for _ in 0..500 {
+        if !node1.replica_unseeded(0) {
+            reseeded = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(reseeded, "the replacement member's own entries reseed it");
+
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
+/// #3590: concurrent DUPLICATE announcements of the same promotion rebuild
+/// the receiver once. The adoption is rechecked and recorded under the
+/// partition rebuild lock, so the second never tears down the receiver the
+/// first already installed for that lineage.
+#[tokio::test]
+async fn concurrent_duplicate_promotion_announcements_rebuild_the_receiver_once() {
+    let (_node0, node1, part0, _part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let before = node1
+        .rebuild_depth_probe
+        .receiver_rebuilds
+        .load(std::sync::atomic::Ordering::SeqCst);
+    let (a, b) = tokio::join!(
+        node1.handle_promotion(0, 7, 0),
+        node1.handle_promotion(0, 7, 0)
+    );
+    assert!(a && b, "both report the lineage followed");
+    let after = node1
+        .rebuild_depth_probe
+        .receiver_rebuilds
+        .load(std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(after - before, 1, "the adopted receiver is rebuilt once");
+    // A later duplicate is a no-op too.
+    assert!(node1.handle_promotion(0, 7, 0).await);
+    assert_eq!(
+        node1
+            .rebuild_depth_probe
+            .receiver_rebuilds
+            .load(std::sync::atomic::Ordering::SeqCst),
+        after
+    );
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
 /// Defect-class guard (issue #53 follow-through): rebuilding a follower as a
 /// fresh receiver reverts its local log, and the leader's replication
 /// progress must NOT panic on that reversion (openraft's

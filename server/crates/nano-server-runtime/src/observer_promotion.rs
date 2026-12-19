@@ -94,6 +94,29 @@ pub fn decide_promotion(
     Ok(num_partitions)
 }
 
+/// The nodes whose reachability gates a promotion (#3590): the configured
+/// `voters` plus every `incumbents` node this observer knows leads or votes
+/// in a partition's CURRENT lineage (a promoted observer, or a member of a
+/// lineage this node now follows), deduplicated, excluding this node `me`.
+/// An earlier promoted observer is not a configured voter, so without it a
+/// second observer would replace a healthy, reachable lineage.
+pub fn promotion_witnesses(voters: &[u32], incumbents: &[u32], me: u32) -> Vec<u32> {
+    let mut out: Vec<u32> = Vec::with_capacity(voters.len() + incumbents.len());
+    for list in [voters, incumbents] {
+        let mut i = 0usize;
+        while i < list.len() {
+            if let Some(&n) = list.get(i)
+                && n != me
+                && !out.contains(&n)
+            {
+                out.push(n);
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
 /// Preflight of an allowed promotion, run before ANY partition's lineage is
 /// changed, so a partition that could never be promoted refuses the whole
 /// request instead of failing half-way (all-or-nothing). `hosted[p]` is
@@ -192,6 +215,22 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn witnesses_include_promoted_incumbents_once_and_never_self() {
+        assert_eq!(promotion_witnesses(&[0, 1, 2], &[], 4), vec![0, 1, 2]);
+        // A promoted observer (3) gates a second observer's (4) promotion.
+        assert_eq!(
+            promotion_witnesses(&[0, 1, 2], &[3, 3, 0, 4], 4),
+            vec![0, 1, 2, 3]
+        );
+        // So a reachable incumbent refuses it even with every voter lost.
+        let w = promotion_witnesses(&[0, 1, 2], &[3], 4);
+        assert_eq!(
+            decide_promotion(true, &w, &[false, false, false, true], 3),
+            Err(PromotionRefusal::VoterReachable(3))
+        );
     }
 
     #[test]
