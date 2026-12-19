@@ -90,6 +90,7 @@ ALL_HARNESSES=(
   seeded_result_scope_follows_scope_captures
   handoff_has_outputs_is_exact
   accept_copy_converges_to_newest
+  journal_fence_only_before_first_revisioned_record
   message_start_publish_decision_total_and_sound
   deferred_drop_admission_is_bounded
   live_start_admission_is_bounded

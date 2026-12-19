@@ -463,8 +463,8 @@ fn listener_delete_then_stale_create_stays_deleted() {
         .unwrap();
     assert_eq!(
         deleted.len(),
-        1,
-        "a revisioned delete records its tombstone"
+        2,
+        "a revisioned delete records its tombstone (after the #3606 journal fence)"
     );
     assert!(follower
         .apply_command(copy_cmd(global("a", "old", &[G::All], 0, false), 4))

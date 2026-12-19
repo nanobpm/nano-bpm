@@ -59,6 +59,17 @@ pub(crate) async fn bounded_step<T>(
     }
 }
 
+/// The outcome of one supervised distribution attempt: a panicked or
+/// cancelled attempt is a retryable 503, so the resumer keeps running.
+pub(crate) async fn supervised_attempt<T>(
+    attempt: tokio::task::JoinHandle<Result<T, (u16, String)>>,
+) -> Result<T, (u16, String)> {
+    match attempt.await {
+        Ok(result) => result,
+        Err(e) => Err((503, format!("the distribution attempt failed: {e}"))),
+    }
+}
+
 /// Whether `command` is an AUTHORITATIVE partition-0 configuration write —
 /// one that records a pending distribution which must then be drained.
 /// Distributed copies and acknowledgements are not.
@@ -211,7 +222,17 @@ impl ServerImpl {
                 if !server.writes_partition0() {
                     continue;
                 }
-                match server.distribute_pending().await {
+                // Each attempt runs supervised in its own task: a recipient
+                // actor that dies mid-copy or mid-read-back panics its
+                // `DeepthiHandle::with` call, and that must fail only this
+                // attempt, never end the resumer (#3606).
+                let attempt = server.clone();
+                let outcome =
+                    supervised_attempt(tokio::spawn(
+                        async move { attempt.distribute_pending().await },
+                    ))
+                    .await;
+                match outcome {
                     Ok(0) => {}
                     Ok(n) => {
                         tracing::info!(acknowledged = n, "resumed configuration distribution");
@@ -240,6 +261,18 @@ mod tests {
         let r: Result<(), _> =
             bounded_step(DISTRIBUTION_STEP_BOUND, "the copy", std::future::pending()).await;
         assert_eq!(r.map_err(|(s, _)| s), Err(503));
+    }
+
+    /// A recipient actor dying mid-copy panics the attempt; supervision
+    /// turns that into a retryable failure so the resumer loop survives
+    /// and a later attempt still runs.
+    #[tokio::test]
+    async fn panicked_attempt_is_retryable_and_the_next_attempt_runs() {
+        let r: Result<u64, _> =
+            supervised_attempt(tokio::spawn(async { panic!("recipient actor is gone") })).await;
+        assert_eq!(r.map_err(|(s, _)| s), Err(503));
+        let next = supervised_attempt(tokio::spawn(async { Ok::<u64, (u16, String)>(1) })).await;
+        assert_eq!(next, Ok(1));
     }
 
     #[tokio::test]

@@ -34,3 +34,16 @@ fn accept_copy_converges_to_newest() {
     kani::cover!(a > b && held == a);
     kani::cover!(stored > a && stored > b && held == stored);
 }
+
+/// The recipient journal fence (#3606) is emitted exactly before the first
+/// revisioned record: never for a legacy record, never once the partition
+/// already depends on revisions.
+#[kani::proof]
+fn journal_fence_only_before_first_revisioned_record() {
+    let revision: u64 = kani::any();
+    let required: bool = kani::any();
+    let fence = needs_journal_fence(revision, required);
+    assert_eq!(fence, revision != LEGACY_REVISION && !required);
+    kani::cover!(fence);
+    kani::cover!(!fence && revision != LEGACY_REVISION);
+}

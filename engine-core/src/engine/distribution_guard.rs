@@ -53,6 +53,16 @@ pub fn ack_clears(pending: u64, acked: u64) -> bool {
     acked >= pending
 }
 
+/// Whether a record journaling configuration revision `revision` must be
+/// preceded by the one-time `ConfigDistributionActivated` journal fence
+/// (#3606): it is revisioned and this partition has not yet depended on
+/// revisions. Without the fence a pre-#3606 reader replaying the journal of
+/// a partition that only ever received copies would silently drop the
+/// revisions and tombstones (unknown fields) instead of failing closed.
+pub fn needs_journal_fence(revision: u64, already_required: bool) -> bool {
+    revision != LEGACY_REVISION && !already_required
+}
+
 #[cfg(test)]
 mod tests;
 

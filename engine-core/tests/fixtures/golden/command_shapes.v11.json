@@ -118,7 +118,6 @@
   "CreateGlobalTaskListener.listener",
   "CreateGlobalTaskListener.priority",
   "CreateGlobalTaskListener.retries",
-  "CreateGlobalTaskListener.revision",
   "CreateGlobalTaskListener.source",
   "CreateInstance",
   "CreateInstance.business_id",
