@@ -636,16 +636,18 @@ impl PeerLink {
         let reader_pending = pending.clone();
         let reader_connected = connected.clone();
         let reader = tokio::spawn(async move {
+            // Sliced committed replies in flight on this link (#3690).
+            let mut slices = reply_reassembly();
             while let Some(frame) = stream.next().await {
                 match frame {
                     Ok(Message::Text(txt)) => {
                         if let Ok(sf) = serde_json::from_str::<ServerFrame>(&txt) {
-                            route_server_frame(sf, &reader_pending).await;
+                            route_server_frame(sf, &reader_pending, &mut slices).await;
                         }
                     }
                     Ok(Message::Binary(bin)) => {
                         if let Ok(sf) = serde_json::from_slice::<ServerFrame>(&bin) {
-                            route_server_frame(sf, &reader_pending).await;
+                            route_server_frame(sf, &reader_pending, &mut slices).await;
                         }
                     }
                     Ok(Message::Close(_)) | Err(_) => break,
@@ -1604,6 +1606,7 @@ impl PeerLink {
         self.request_within(deadline, |corr| ClientFrame::ForwardInstanceLessCreate {
             corr,
             command,
+            max_reply_bytes: Some(own_reply_limit()),
         })
         .await
     }
@@ -1979,6 +1982,7 @@ impl PeerLink {
             request_timeout,
             origin_protocol: Some(origin_protocol.to_string()),
             operation_reference,
+            max_reply_bytes: Some(own_reply_limit()),
         })
         .await
     }
@@ -2016,18 +2020,72 @@ impl PeerLink {
             request_timeout,
             origin_protocol: Some(origin_protocol.to_string()),
             operation_reference,
+            max_reply_bytes: Some(own_reply_limit()),
         })
         .await
     }
 }
 
-/// Resolves a `CommandResult`/`InstanceCompleted` to its waiting request; other
-/// frames (job pushes, credits, heartbeats) are not used by the unary uplink.
-async fn route_server_frame(frame: ServerFrame, pending: &Pending) {
+/// This node's peer-link receive limit, advertised on a forwarded create so
+/// the owner slices the committed reply to fit it (#3690 review).
+fn own_reply_limit() -> u64 {
+    u64::try_from(crate::raft_net::max_cluster_ws_message_bytes()).unwrap_or(u64::MAX)
+}
+
+/// A link's reassembly of sliced committed replies (#3690), bounded per reply
+/// by the largest atomic frame a node commits.
+fn reply_reassembly() -> nano_falcon_protocol::reply_transfer::ReplyReassembly {
+    nano_falcon_protocol::reply_transfer::ReplyReassembly::new(
+        usize::try_from(nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES)
+            .unwrap_or(usize::MAX)
+            .saturating_mul(2),
+    )
+}
+
+/// Resolves a `CommandResult`/`InstanceCompleted` (or the last slice of a
+/// sliced `CommandResult`, #3690) to its waiting request; other frames (job
+/// pushes, credits, heartbeats) are not used by the unary uplink.
+async fn route_server_frame(
+    frame: ServerFrame,
+    pending: &Pending,
+    slices: &mut nano_falcon_protocol::reply_transfer::ReplyReassembly,
+) {
+    // Forget sliced replies whose request is gone (timed out, cancelled) on
+    // EVERY frame the link reads (heartbeats included), not only on further
+    // slices, so an abandoned transfer never outlives its waiter.
+    if slices.pending() > 0 {
+        let map = pending.lock().await;
+        slices.retain(|c| map.contains_key(&c));
+    }
     match frame {
         ServerFrame::CommandResult { corr, status, body } => {
             if let Some(tx) = pending.lock().await.remove(&corr) {
                 let _ = tx.send(PeerResult { status, body });
+            }
+        }
+        ServerFrame::CommandResultSlice {
+            corr,
+            seq,
+            bytes,
+            last,
+        } => {
+            let mut map = pending.lock().await;
+            if !map.contains_key(&corr) {
+                return;
+            }
+            let result = match slices.accept(corr, seq, &bytes, last) {
+                Ok(None) => return,
+                Ok(Some((status, body))) => PeerResult { status, body },
+                // The peer committed but its reply is lost: the outcome is
+                // unknown, exactly like a link that closed mid-request, so a
+                // non-idempotent caller must not blindly retry it.
+                Err(e) => {
+                    tracing::warn!(error = %e, "dropping a sliced peer reply");
+                    link_closed_result()
+                }
+            };
+            if let Some(tx) = map.remove(&corr) {
+                let _ = tx.send(result);
             }
         }
         // Async await-completion: surfaces as a 200 with the completion payload.
@@ -2790,6 +2848,70 @@ mod tests {
     }
 
     use super::*;
+
+    /// #3690: a committed reply larger than the peer message cap arrives as
+    /// in-order slices and resolves its waiter with exactly the reply; a
+    /// broken transfer fails the waiter as an unknown outcome (never hangs it
+    /// until the timeout, never reports a fabricated result).
+    #[tokio::test]
+    async fn sliced_reply_resolves_its_waiter_exactly() {
+        let body = serde_json::json!({"output": "é\"x".repeat(5000)});
+        let frames =
+            nano_falcon_protocol::reply_transfer::slice_reply(11, 200, Some(body.clone()), 4096)
+                .unwrap();
+        assert!(frames.len() > 1, "the reply must actually be sliced");
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(11, tx);
+        let mut slices = reply_reassembly();
+        for f in frames {
+            route_server_frame(f, &pending, &mut slices).await;
+        }
+        let got = rx.await.unwrap();
+        assert_eq!((got.status, got.body), (200, Some(body)));
+        assert_eq!(slices.pending(), 0);
+
+        // A gap in the transfer: the waiter fails as link-closed (unknown).
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(12, tx);
+        for (seq, last) in [(0, false), (2, true)] {
+            let f = ServerFrame::CommandResultSlice {
+                corr: 12,
+                seq,
+                bytes: "{".into(),
+                last,
+            };
+            route_server_frame(f, &pending, &mut slices).await;
+        }
+        assert!(is_link_closed_result(&rx.await.unwrap()));
+
+        // A slice for a request that is gone is not retained.
+        let f = ServerFrame::CommandResultSlice {
+            corr: 13,
+            seq: 0,
+            bytes: "{".into(),
+            last: false,
+        };
+        route_server_frame(f, &pending, &mut slices).await;
+        assert_eq!(slices.pending(), 0);
+
+        // A transfer abandoned mid-way (its waiter timed out) is released by
+        // the next frame of any kind, e.g. a heartbeat.
+        let (tx, rx) = oneshot::channel();
+        pending.lock().await.insert(14, tx);
+        let f = ServerFrame::CommandResultSlice {
+            corr: 14,
+            seq: 0,
+            bytes: "{".into(),
+            last: false,
+        };
+        route_server_frame(f, &pending, &mut slices).await;
+        assert_eq!(slices.pending(), 1);
+        pending.lock().await.remove(&14);
+        drop(rx);
+        route_server_frame(ServerFrame::Heartbeat, &pending, &mut slices).await;
+        assert_eq!(slices.pending(), 0);
+    }
 
     /// #1931: every `PeerError` variant is classified as a class — transport
     /// failures are retryable and surface as 503, never 500/502 (which SDKs
