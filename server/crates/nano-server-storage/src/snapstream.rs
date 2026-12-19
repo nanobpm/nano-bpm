@@ -500,6 +500,10 @@ pub struct SpillStores {
     /// lean payload as of the capture, never a newer re-spilled one. See
     /// [`crate::varstore::VarPin`].
     pub varstore_pin: Option<crate::varstore::VarPin>,
+    /// Raised when this write cannot resolve a captured off-heap row (missing
+    /// or unreadable), so the journal's next capture revalidates every row
+    /// rather than trusting its incremental cache (#3579).
+    pub revalidate: Option<crate::offheap_validation::RevalidateSignal>,
 }
 
 /// Store-backed streaming write (#1337): the production entry point. Streams
@@ -539,6 +543,7 @@ pub fn write_streaming_snapshot_from_stores(
         absences,
         pins,
         varstore_pin,
+        revalidate,
     } = stores;
     // Shared by both readers; held until the write is done (#1880, #1885).
     let pins = Arc::new(pins);
@@ -555,7 +560,11 @@ pub fn write_streaming_snapshot_from_stores(
         read_cold: {
             let absences = absences.clone();
             let pins = Arc::clone(&pins);
-            move |key| read_cold_from_store(key, cold_store.as_ref(), absences.as_ref(), &pins)
+            let revalidate = revalidate.clone();
+            move |key| {
+                read_cold_from_store(key, cold_store.as_ref(), absences.as_ref(), &pins)
+                    .inspect_err(|_| raise_revalidate(revalidate.as_ref()))
+            }
         },
         resolve_spilled: move |snap| {
             resolve_spilled_from_stores(
@@ -567,6 +576,7 @@ pub fn write_streaming_snapshot_from_stores(
                 &pins,
                 varstore_pin.as_ref(),
             )
+            .inspect_err(|_| raise_revalidate(revalidate.as_ref()))
         },
         control_only,
     })
@@ -962,6 +972,7 @@ fn write_multi_streaming_snapshot_inner(
             absences,
             pins,
             varstore_pin,
+            revalidate,
         } = stores;
         // Reuse the single-partition spill-resolution closure logic per row.
         let resolve = |snap: &mut InstanceSnapshot| {
@@ -974,6 +985,7 @@ fn write_multi_streaming_snapshot_inner(
                 &pins,
                 varstore_pin.as_ref(),
             )
+            .inspect_err(|_| raise_revalidate(revalidate.as_ref()))
         };
         let push = |chunk: &mut Vec<(u64, InstanceSnapshot)>,
                     w: &mut BufWriter<File>,
@@ -994,7 +1006,8 @@ fn write_multi_streaming_snapshot_inner(
             push(&mut chunk, &mut w, snap)?;
         }
         for key in cold_keys {
-            let snap = read_cold_from_store(key, cold_store.as_ref(), absences.as_ref(), &pins)?;
+            let snap = read_cold_from_store(key, cold_store.as_ref(), absences.as_ref(), &pins)
+                .inspect_err(|_| raise_revalidate(revalidate.as_ref()))?;
             push(&mut chunk, &mut w, snap)?;
         }
     }
@@ -1049,6 +1062,12 @@ fn flush_multi_chunk(
 /// (a lean var-store miss with a surviving legacy spill row is refused).
 /// Reads a cold instance's row, failing closed when absent or unreadable. A
 /// DEFINITIVE absence is recorded in `absences` first (#1447).
+fn raise_revalidate(signal: Option<&crate::offheap_validation::RevalidateSignal>) {
+    if let Some(signal) = signal {
+        signal.raise();
+    }
+}
+
 fn read_cold_from_store(
     key: Key,
     cold_store: Option<&Arc<VarSpillStore>>,
@@ -1950,6 +1969,7 @@ mod tests {
                 absences: None,
                 pins: Vec::new(),
                 varstore_pin: None,
+                revalidate: None,
             },
             false,
         );
@@ -2006,6 +2026,7 @@ mod tests {
                 absences: Some(absences.clone()),
                 pins: Vec::new(),
                 varstore_pin: None,
+                revalidate: None,
             },
             false,
         );
@@ -2092,6 +2113,7 @@ mod tests {
                 absences: None,
                 pins,
                 varstore_pin: None,
+                revalidate: None,
             },
             false,
         )
@@ -2191,6 +2213,7 @@ mod tests {
                 absences: None,
                 pins: Vec::new(),
                 varstore_pin,
+                revalidate: None,
             },
             false,
         )
