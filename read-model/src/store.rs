@@ -330,9 +330,11 @@ CREATE TABLE process_instances (
     parent_element_instance_key INTEGER,
     suspended_date_ms INTEGER,
     end_date_ms INTEGER,
-    -- #3707: 1 while the row's terminal state was INFERRED by the orphan sweep
-    -- (`reconcile_orphaned_active`), not projected from an engine terminal
-    -- event. Only such a row may be restored to Active by a new activation.
+    -- #3707: non-zero while the row's terminal state was INFERRED by the
+    -- orphan sweep (`reconcile_orphaned_active`), not projected from an engine
+    -- terminal event; the value counts the sweeps that found the key absent
+    -- from the engine's live set. Only such a row may be restored to Active
+    -- by a new activation.
     sweep_retired INTEGER NOT NULL DEFAULT 0
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
@@ -347,6 +349,10 @@ CREATE INDEX idx_process_instances_state ON process_instances(state);
 -- scanning every instance.
 CREATE INDEX idx_process_instances_suspended ON process_instances(suspended_date_ms)
     WHERE suspended_date_ms IS NOT NULL;
+-- Partial index over sweep-retired rows only (#3707): every orphan sweep
+-- reads them, and must not scan the retained terminal history to do so.
+CREATE INDEX idx_process_instances_sweep_retired ON process_instances(sweep_retired)
+    WHERE sweep_retired != 0;
 CREATE TABLE jobs (
     business_id            TEXT,
     key                    INTEGER PRIMARY KEY,
@@ -3341,7 +3347,7 @@ fn terminal_state_predicate(column: &str) -> String {
     format!("{column} IN ({completed}, {terminated})")
 }
 /// Like [`terminal_state_predicate`], but excludes rows the orphan sweep
-/// retired (`sweep_retired = 1`, #3707): their terminal state is inferred and
+/// retired (`sweep_retired != 0`, #3707): their terminal state is inferred and
 /// may be undone by a later activation, which needs the row and its elements.
 /// Every eviction selection uses this, so a recoverable retirement is never
 /// pruned before it is authoritatively settled.
@@ -3370,27 +3376,45 @@ fn reopen_sweep_resolved_incidents(
     Ok(())
 }
 
-/// #3707: clears the sweep markers of terminal rows a previous orphan sweep
-/// retired whose keys are still absent from the engine's `live` set, making
-/// them authoritatively settled (and so evictable) like an engine terminal.
+/// #3707: how many orphan sweeps must find a sweep-retired key absent from
+/// the engine's live set before its retirement is settled (and so becomes
+/// evictable). Sweeps run about once a minute; the grace must outlast the
+/// longest wait a still-running instance can sit through between visible
+/// activations (e.g. a five-minute polling timer) many times over, so a later
+/// activation can still restore it. A key seen live again resets nothing: its
+/// next activation restores it outright.
+const SWEEP_SETTLE_STRIKES: i64 = 60;
+
+/// #3707: counts one more absent observation on every terminal row a previous
+/// orphan sweep retired whose key is still absent from the engine's `live`
+/// set, and settles those that reach [`SWEEP_SETTLE_STRIKES`], making them
+/// authoritatively settled (and so evictable) like an engine terminal.
 fn settle_absent_sweep_retired(
     tx: &rusqlite::Transaction,
     live: &std::collections::BTreeSet<Key>,
 ) -> rusqlite::Result<()> {
-    let retired: Vec<i64> = {
+    let retired: Vec<(i64, i64)> = {
         let mut stmt = tx.prepare(&format!(
-            "SELECT key FROM process_instances WHERE sweep_retired = 1 AND {}",
+            "SELECT key, sweep_retired FROM process_instances WHERE sweep_retired != 0 AND {}",
             terminal_state_predicate("state")
         ))?;
-        let rows = stmt.query_map([], |r| r.get::<_, i64>(0))?;
-        rows.collect::<rusqlite::Result<Vec<i64>>>()?
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<(i64, i64)>>>()?
     };
-    for k in retired {
+    for (k, strikes) in retired {
         if live.contains(&(k as Key)) {
             continue;
         }
+        let next = strikes.saturating_add(1);
+        if next < SWEEP_SETTLE_STRIKES {
+            tx.cexecute(
+                "UPDATE process_instances SET sweep_retired = ?2 WHERE key = ?1 AND sweep_retired != 0",
+                params![k, next],
+            )?;
+            continue;
+        }
         tx.cexecute(
-            "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired = 1",
+            "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired != 0",
             params![k],
         )?;
         settle_sweep_resolved_incidents(tx, k)?;
@@ -7226,13 +7250,12 @@ impl ReadStore {
             Ok(t) => t,
             Err(_) => return 0,
         };
-        // #3707: settle rows an EARLIER sweep retired that this sweep again
-        // finds absent from the engine's live set. A genuine orphan's terminal
-        // event never reaches this projection, so without this second-strike
-        // confirmation its `sweep_retired` marker would never clear and
-        // retention could never reclaim it. Runs before this pass retires new
-        // orphans, so a fresh retirement always gets one sweep interval to be
-        // restored. A row reactivated after `live` was captured is Active with
+        // #3707: count another absent observation on rows an EARLIER sweep
+        // retired, settling those absent for `SWEEP_SETTLE_STRIKES` sweeps. A
+        // genuine orphan's terminal event never reaches this projection, so
+        // without this its `sweep_retired` marker would never clear and
+        // retention could never reclaim it; the long grace keeps a slow but
+        // still-running instance restorable by its next activation. A row reactivated after `live` was captured is Active with
         // the marker cleared, so the `state`/marker guard leaves it alone.
         if settle_absent_sweep_retired(&tx, live).is_err() {
             return 0;
@@ -12910,7 +12933,7 @@ fn project_event(
             // authoritative, so a sweep-inferred retirement is no longer
             // restorable by a later (replayed) activation.
             tx.cexecute(
-                "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired = 1",
+                "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired != 0",
                 params![*instance_key as i64],
             )?;
             settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
@@ -12947,7 +12970,7 @@ fn project_event(
             // authoritative, so a sweep-inferred retirement is no longer
             // restorable by a later (replayed) activation.
             tx.cexecute(
-                "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired = 1",
+                "UPDATE process_instances SET sweep_retired = 0 WHERE key = ?1 AND sweep_retired != 0",
                 params![*instance_key as i64],
             )?;
             settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
@@ -13056,13 +13079,13 @@ fn project_event(
             // firing and tasks keep completing. Only a genuinely new element
             // row counts: a re-delivered activation of an already-projected
             // element never resurrects a finished instance. And only a row the
-            // sweep retired (`sweep_retired = 1`) is eligible: a missing element
+            // sweep retired (`sweep_retired != 0`) is eligible: a missing element
             // row does not prove a new activation after a snapshot seed or a
             // terminal-archive recovery, so an authoritatively completed
             // instance is never reopened by a replayed old activation.
             if tx.cexecute(
                 "UPDATE process_instances SET state = ?2, sweep_retired = 0 \
-                 WHERE key = ?1 AND state = ?3 AND sweep_retired = 1 AND NOT EXISTS \
+                 WHERE key = ?1 AND state = ?3 AND sweep_retired != 0 AND NOT EXISTS \
                  (SELECT 1 FROM element_instances WHERE element_instance_key = ?4)",
                 params![
                     *instance_key as i64,
@@ -20927,12 +20950,44 @@ mod definition_xml_tests {
         );
         // Both are recoverable after the first sweep: nothing is evictable.
         assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
-        // Second sweep: 20 still absent (genuine orphan); 21 shows up live.
+        // Later sweeps: 20 stays absent (genuine orphan); 21 shows up live.
+        // Neither is settled before the grace of `SWEEP_SETTLE_STRIKES` sweeps.
         let live: std::collections::BTreeSet<u64> = [21].into_iter().collect();
+        for _ in 1..super::SWEEP_SETTLE_STRIKES - 1 {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
         store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
         assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
         assert!(store.process_instance(20).is_none());
         assert!(store.process_instance(21).is_some());
+    }
+
+    /// #3707 review: a still-running instance whose wait outlasts several
+    /// sweeps (a five-minute polling timer vs. one-minute sweeps) stays
+    /// restorable: repeated absent sweeps short of the grace do not settle it.
+    #[test]
+    fn repeated_absent_sweeps_keep_retired_row_restorable() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(30)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        for _ in 0..6 {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        }
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 30,
+                element_instance_key: 901,
+                element_id: "waitPoll".to_string(),
+                scope: 30,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(30).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
     }
 
     #[test]
