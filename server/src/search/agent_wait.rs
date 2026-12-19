@@ -49,14 +49,35 @@ fn wait_filter_is_exact(filter: Option<&models::ElementInstanceWaitStateFilter>)
         && root_process_instance_key.is_none()
         && element_id.is_none()
         && element_type.is_none()
-        && matches!(
-            process_instance_key,
-            None | Some(models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(_))
-        )
+        && match process_instance_key {
+            None => true,
+            // Key scoping parses the key as `u64`, but the residual matcher
+            // compares the original string, so only a canonical decimal key
+            // (no leading zeros, no sign) selects exactly the matches.
+            Some(models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(k)) => {
+                is_canonical_key(&k.0)
+            }
+            Some(_) => false,
+        }
         && matches!(
             wait_state_type,
             None | Some(models::WaitStateTypeFilterProperty::WaitStateTypeEnum(_))
         )
+}
+
+/// Whether `key` is the canonical decimal form of a `u64` (#3756): the
+/// string a parsed key renders back to, so a string comparison against it
+/// agrees with the numeric scope.
+fn is_canonical_key(key: &str) -> bool {
+    key.parse::<u64>().is_ok_and(|n| n.to_string() == key)
+}
+
+/// `(totalItems, hasMoreTotalItems)` of a residual-filtered keyset page
+/// (#3756): the matches seen are only a lower bound when rows follow the page
+/// (`more`) or precede it (`after_cursor`, earlier pages were not counted).
+fn residual_page_total(seen: usize, more: bool, after_cursor: bool) -> (i64, bool) {
+    let seen = i64::try_from(seen).unwrap_or(i64::MAX);
+    (seen.saturating_add(i64::from(more)), more || after_cursor)
 }
 
 impl ServerImpl {
@@ -461,7 +482,7 @@ impl ServerImpl {
                     .map_err(|_| ())?;
                 (i64::try_from(total).unwrap_or(i64::MAX), false)
             } else {
-                (items.len() as i64 + i64::from(more), more)
+                residual_page_total(items.len(), more, after.is_some())
             };
             let mut response = query::page_response(
                 total,
@@ -577,5 +598,29 @@ impl ServerImpl {
             Err(_) => return Err(()),
         };
         Ok(Resp::Status200_TheAgentInstanceSearchResult(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_canonical_key, residual_page_total};
+
+    #[test]
+    fn only_canonical_decimal_keys_are_exact() {
+        assert!(is_canonical_key("123"));
+        assert!(is_canonical_key("0"));
+        assert!(!is_canonical_key("000123"));
+        assert!(!is_canonical_key("+123"));
+        assert!(!is_canonical_key(""));
+        assert!(!is_canonical_key("12a"));
+    }
+
+    #[test]
+    fn residual_total_is_a_lower_bound_after_a_cursor() {
+        // Final forward page of eight matches at limit 3: two seen, none
+        // after, but six on earlier pages — the total is not exact.
+        assert_eq!(residual_page_total(2, false, true), (2, true));
+        assert_eq!(residual_page_total(3, true, false), (4, true));
+        assert_eq!(residual_page_total(2, false, false), (2, false));
     }
 }
