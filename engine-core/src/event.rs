@@ -773,6 +773,16 @@ pub enum Event {
         target: DistributionTarget,
         revision: u64,
     },
+    /// A recipient partition journals its first revisioned configuration
+    /// copy (#3606). Emitted immediately before that copy, so a pre-#3606
+    /// reader replaying this journal rejects it as an unknown variant (fail
+    /// closed) instead of silently dropping the revisions and tombstones the
+    /// later copies carry. (Partition 0's journal is fenced by
+    /// [`Event::DistributionAcknowledged`]; its authoritative writes keep the
+    /// previous release's shape.) State is unchanged: the
+    /// requirement is derived from the revision counters. Partition-level;
+    /// names no instance.
+    ConfigDistributionActivated { partition: u64 },
 
     /// A new process instance was created (carries a single token at its start
     /// event) with its initial variables. `created_at` is the logical instant
@@ -3525,6 +3535,7 @@ impl Event {
             | Event::GlobalTaskListenerUpdated { .. }
             | Event::GlobalTaskListenerDeleted { .. }
             | Event::DistributionAcknowledged { .. }
+            | Event::ConfigDistributionActivated { .. }
             | Event::IdentityChanged { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
@@ -3767,6 +3778,7 @@ impl Event {
             | Event::MessageCorrelationAckV2Activated { partition }
             | Event::DeploymentInstallStagingActivated { partition }
             | Event::StartDispatchAckActivated { partition }
+            | Event::ConfigDistributionActivated { partition }
             // #2279: names a FOREIGN (deployment-partition) resource key.
             | Event::ResourceDeletionFenceChanged { partition, .. }
             | Event::ResourceDeletionFenceReleasedThrough { partition, .. }

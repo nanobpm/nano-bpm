@@ -174,6 +174,9 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         | Event::GlobalTaskListenerUpdated { .. }
         | Event::GlobalTaskListenerDeleted { .. }
         | Event::DistributionAcknowledged { .. } => resource::apply_resource(state, event),
+        // A journal fence only (#3606): the requirement it marks is derived
+        // from the revision counters the next record advances.
+        Event::ConfigDistributionActivated { .. } => {}
         Event::IdentityChanged { record, revision } => {
             // Latch (#2701): a create-then-delete nets `identity` back to
             // unused, but a snapshot retained in between still holds it.

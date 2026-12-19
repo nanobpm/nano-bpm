@@ -7633,6 +7633,16 @@ impl Engine {
             0
         };
         let event = self.normalize_emission(event, delivery_key);
+        // #3606: a recipient's first revisioned copy is preceded by a
+        // variant a pre-#3606 reader cannot decode, so its journal replay
+        // fails closed instead of dropping revisions and tombstones.
+        if distribution_guard::needs_journal_fence(
+            config_copy_revision_of(&event),
+            self.state.config_distribution_required(),
+        ) {
+            let partition = self.partition_id;
+            self.emit_normalized(log, Event::ConfigDistributionActivated { partition });
+        }
         self.emit_normalized(log, event);
     }
 
@@ -8061,6 +8071,48 @@ pub(crate) fn attribute_caller(
             out
         }
         _ => events,
+    }
+}
+
+/// The distribution revision a recipient-side configuration COPY journals
+/// (#3606); `0` for an authoritative write, a legacy (unrevisioned) copy or
+/// any other record. Only copies are journal-fenced here: partition 0's
+/// authoritative writes keep the previous release's event shape (its journal
+/// is fenced by `DistributionAcknowledged`), while a recipient partition
+/// never journals an acknowledgement and so needs its own fence.
+fn config_copy_revision_of(event: &Event) -> u64 {
+    match event {
+        Event::ClusterVariableCreated {
+            revision,
+            distributed: true,
+            ..
+        }
+        | Event::ClusterVariableUpdated {
+            revision,
+            distributed: true,
+            ..
+        }
+        | Event::ClusterVariableDeleted {
+            revision,
+            distributed: true,
+            ..
+        }
+        | Event::GlobalTaskListenerCreated {
+            revision,
+            distributed: true,
+            ..
+        }
+        | Event::GlobalTaskListenerUpdated {
+            revision,
+            distributed: true,
+            ..
+        }
+        | Event::GlobalTaskListenerDeleted {
+            revision,
+            distributed: true,
+            ..
+        } => *revision,
+        _ => 0,
     }
 }
 

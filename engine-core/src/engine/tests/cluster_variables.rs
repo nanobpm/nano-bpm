@@ -441,7 +441,8 @@ fn value_of(engine: &Recorded, name: &str) -> Option<Value> {
 fn out_of_order_copies_across_gateways_keep_the_newest_revision() {
     let mut follower = Recorded::default();
     // Gateway B's copy (revision 2) overtakes gateway A's (revision 1).
-    assert_eq!(follower.apply_command(copy("cfg", 2, 2)).unwrap().len(), 1);
+    // The journal fence (#3606) precedes the first revisioned record.
+    assert_eq!(follower.apply_command(copy("cfg", 2, 2)).unwrap().len(), 2);
     let stale = follower.apply_command(copy("cfg", 1, 1)).unwrap();
     assert!(stale.is_empty(), "a stale copy emits nothing: {stale:?}");
     assert_eq!(value_of(&follower, "cfg"), Some(Value::Int(2)));
@@ -476,7 +477,8 @@ fn delete_then_stale_update_stays_deleted() {
 
     // The delete arrives before the create ever did: it still tombstones.
     let mut fresh = Recorded::default();
-    assert_eq!(fresh.apply_command(delete_copy("cfg", 3)).unwrap().len(), 1);
+    // The journal fence (#3606) precedes the first revisioned record.
+    assert_eq!(fresh.apply_command(delete_copy("cfg", 3)).unwrap().len(), 2);
     assert!(fresh.apply_command(copy("cfg", 2, 2)).unwrap().is_empty());
     assert_eq!(value_of(&fresh, "cfg"), None);
     // A re-create after the delete (a newer revision) lands.
@@ -514,7 +516,7 @@ fn legacy_copies_win_only_without_revisioned_history() {
 #[test]
 fn authoritative_writes_record_pending_distribution_until_acknowledged() {
     let mut p0 = Recorded::default();
-    let revision_of = |events: &[Event]| match events.first() {
+    let revision_of = |events: &[Event]| match events.last() {
         Some(Event::ClusterVariableCreated {
             revision,
             distributed,
@@ -679,5 +681,63 @@ fn config_distribution_advances_the_snapshot_format_stickily() {
     assert_eq!(
         listeners.state().snapshot_format_version(),
         crate::SNAPSHOT_FORMAT_VERSION
+    );
+}
+
+/// A recipient partition journals no `DistributionAcknowledged` (only
+/// partition 0 does), so its journal needs its own old-reader fence (#3606):
+/// the first revisioned copy is preceded by exactly one
+/// `ConfigDistributionActivated`, which a pre-#3606 decoder rejects as an
+/// unknown variant instead of silently dropping the revisions/tombstones.
+#[test]
+fn recipient_journal_is_fenced_before_its_first_revisioned_copy() {
+    let mut follower = Recorded::default();
+    let first = follower.apply_command(delete_copy("gone", 4)).unwrap();
+    assert!(
+        matches!(
+            first.as_slice(),
+            [
+                Event::ConfigDistributionActivated { partition: 0 },
+                Event::ClusterVariableDeleted { revision: 4, .. }
+            ]
+        ),
+        "{first:?}"
+    );
+    // One-way: later revisioned records are not re-fenced.
+    let next = follower.apply_command(copy("cfg", 1, 5)).unwrap();
+    assert!(
+        matches!(next.as_slice(), [Event::ClusterVariableCreated { .. }]),
+        "{next:?}"
+    );
+    // The fence is in the journal as an externally tagged variant an older
+    // reader cannot decode.
+    let json = serde_json::to_string(&first[0]).unwrap();
+    assert!(json.contains("ConfigDistributionActivated"), "{json}");
+    assert_eq!(
+        replay(&follower).cluster_variables(),
+        follower.cluster_variables()
+    );
+}
+
+/// A legacy (unrevisioned) copy and an authoritative write keep the
+/// previous release's event shape: only recipient copies are fenced.
+#[test]
+fn legacy_copy_and_authoritative_write_are_not_fenced() {
+    let mut follower = Recorded::default();
+    let events = follower.apply_command(copy("cfg", 1, 0)).unwrap();
+    assert!(
+        matches!(events.as_slice(), [Event::ClusterVariableCreated { .. }]),
+        "{events:?}"
+    );
+    let mut p0 = Recorded::default();
+    let events = p0
+        .apply_command(create(None, "x", Value::Int(1), false))
+        .unwrap();
+    assert!(
+        matches!(
+            events.as_slice(),
+            [Event::ClusterVariableCreated { revision: 1, .. }]
+        ),
+        "{events:?}"
     );
 }

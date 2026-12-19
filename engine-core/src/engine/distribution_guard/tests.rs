@@ -29,3 +29,14 @@ fn ack_clears_only_a_covered_revision() {
     assert!(ack_clears(3, 4));
     assert!(!ack_clears(4, 3));
 }
+
+#[test]
+fn journal_fence_precedes_only_the_first_revisioned_record() {
+    assert!(needs_journal_fence(1, false));
+    assert!(needs_journal_fence(u64::MAX, false));
+    // Legacy (unrevisioned) records keep the previous release's shape.
+    assert!(!needs_journal_fence(LEGACY_REVISION, false));
+    // Once the partition depends on revisions the fence is already there.
+    assert!(!needs_journal_fence(1, true));
+    assert!(!needs_journal_fence(LEGACY_REVISION, true));
+}

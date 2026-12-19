@@ -795,6 +795,11 @@
     }
   },
   {
+    "ConfigDistributionActivated": {
+      "partition": 2
+    }
+  },
+  {
     "ResourceDeletionReleaseQueued": {
       "partition": 1,
       "resource_key": 28,

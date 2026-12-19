@@ -190,6 +190,7 @@ fn event_never_affects_spillability(event: &Event) -> bool {
             | Event::GlobalTaskListenerUpdated { .. }
             | Event::GlobalTaskListenerDeleted { .. }
             | Event::DistributionAcknowledged { .. }
+            | Event::ConfigDistributionActivated { .. }
             | Event::IdentityChanged { .. }
             | Event::DeploymentInstallStaged { .. }
             | Event::DeploymentInstallStagingCleared {}

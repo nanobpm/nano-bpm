@@ -1868,6 +1868,8 @@ fn build_event_witnesses() -> Vec<Event> {
             },
             revision: 9,
         },
+        // #3606 recipient journal fence (additive variant, no version bump).
+        Event::ConfigDistributionActivated { partition: 2 },
         // #2447 resource-deletion release outbox (additive variants, no
         // version bump): only a multi-partition engine emits them, so the
         // single-partition executed corpus never does. Pinned here with
