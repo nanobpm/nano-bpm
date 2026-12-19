@@ -2388,11 +2388,12 @@ async fn handle_client_frame_body(
             // The forward id is claimed HERE, before the spawn (#3692), so a
             // gateway's recovery frame that races this one on a new
             // connection waits for it instead of reporting an unknown outcome.
-            let claim = forward_id.map(|id| {
-                server
-                    .forwarded_evaluations
-                    .claim(&id, recover_only, std::time::Instant::now())
-            });
+            // A recovery without an id is never applied (#3692 review).
+            let claim = server.forwarded_evaluations.claim_frame(
+                forward_id.as_deref(),
+                recover_only,
+                std::time::Instant::now(),
+            );
             let server = server.clone();
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {

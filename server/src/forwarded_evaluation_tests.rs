@@ -154,10 +154,10 @@ async fn a_deduped_forward_applies_once_and_answers_duplicates_and_recoveries() 
         events: vec![decision_evaluated(0)],
         decision: None,
     };
-    let Claim::Run(tx) = server.forwarded_evaluations.claim("id", false, now) else {
+    let Claim::Run(run) = server.forwarded_evaluations.claim("id", false, now) else {
         panic!("first frame runs");
     };
-    tx.send_replace(Some(Ok(reply())));
+    server.forwarded_evaluations.publish(run, Ok(reply()), 1);
     // A duplicate and a recovery both read the recorded outcome, never
     // re-applying the command.
     for recover_only in [false, true] {
@@ -224,4 +224,65 @@ fn a_failed_or_skipped_recovery_keeps_the_original_unknown_outcome() {
     )
     .unwrap();
     assert_eq!(ok.status, 500);
+}
+
+#[tokio::test]
+async fn the_gateway_recovers_a_committed_evaluation_after_a_lost_reply() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use nano_server_raft::peer::{PeerError, PeerResult};
+
+    use crate::forwarded_evaluation_dedupe::{Claim, ForwardedEvaluationDedupe, await_outcome};
+    // A fake leader: the dedupe record plus an apply counter. Its first
+    // frame commits and publishes, then the reply is lost (#3692 review).
+    let leader = ForwardedEvaluationDedupe::<u32>::default();
+    let applied = AtomicUsize::new(0);
+    let now = std::time::Instant::now();
+    let frame = |id: String, recover_only: bool| {
+        let claim = leader.claim(&id, recover_only, now);
+        let applied = &applied;
+        let leader = &leader;
+        async move {
+            match claim {
+                Claim::Run(run) => {
+                    let key = applied.fetch_add(1, Ordering::SeqCst) as u32 + 41;
+                    leader.publish(run, key, 4);
+                    Err(PeerError::Timeout)
+                }
+                Claim::Wait(rx) => match await_outcome(rx).await {
+                    Some(key) => Ok(PeerResult {
+                        status: 200,
+                        body: Some(serde_json::json!(key)),
+                    }),
+                    None => Ok(PeerResult {
+                        status: 500,
+                        body: None,
+                    }),
+                },
+                Claim::Unknown => Ok(PeerResult {
+                    status: 500,
+                    body: None,
+                }),
+            }
+        }
+    };
+    let got = forward_evaluation_with_recovery(
+        frame("fwd-1".into(), false),
+        Some("fwd-1".into()),
+        |id, _| async move { Some(frame(id, true).await) },
+    )
+    .await
+    .unwrap();
+    assert_eq!(got.status, 200);
+    assert_eq!(got.body, Some(serde_json::json!(41)));
+    assert_eq!(applied.load(Ordering::SeqCst), 1, "applied exactly once");
+
+    // Without a forward id (a leader that does not dedupe) no recovery runs.
+    let skipped = forward_evaluation_with_recovery(
+        async { Err::<PeerResult, _>(PeerError::Timeout) },
+        None,
+        |_, _| async { panic!("no recovery without a forward id") },
+    )
+    .await;
+    assert!(matches!(skipped, Err(PeerError::Timeout)));
 }

@@ -32,29 +32,57 @@ pub(crate) const FORWARD_DEDUPE_TTL: Duration = Duration::from_secs(600);
 /// At most this many outcomes are kept; the oldest go first.
 pub(crate) const FORWARD_DEDUPE_CAPACITY: usize = 4096;
 
+/// At most this many bytes of outcome are retained across all entries
+/// (#3692 review). An outcome over the budget, or one evicted to make room,
+/// keeps its id with an unretained marker: a duplicate or a recovery then
+/// gets an unknown outcome and never re-applies the evaluation.
+pub(crate) const FORWARD_DEDUPE_BYTE_BUDGET: usize = 64 * 1024 * 1024;
+
+/// The published state of one forwarded evaluation.
+#[derive(Clone)]
+pub(crate) enum Slot<V> {
+    /// The first frame is still applying.
+    Pending,
+    /// The recorded outcome.
+    Done(V),
+    /// Applied, but its outcome is not retained: report it unknown.
+    Unretained,
+}
+
+/// The right to apply a claimed id; publish through
+/// [`ForwardedEvaluationDedupe::publish`].
+pub(crate) struct Runner<V> {
+    id: String,
+    at: Instant,
+    tx: watch::Sender<Slot<V>>,
+}
+
 /// What the leader does with a forwarded evaluation frame.
 pub(crate) enum Claim<V> {
     /// First sight of this id: apply the evaluation and publish its outcome.
-    Run(watch::Sender<Option<V>>),
+    Run(Runner<V>),
     /// The id is already known: wait for (or read) its outcome.
-    Wait(watch::Receiver<Option<V>>),
+    Wait(watch::Receiver<Slot<V>>),
     /// A recovery for an id this node has no record of: never apply.
     Unknown,
 }
 
 struct Entry<V> {
     at: Instant,
-    outcome: watch::Receiver<Option<V>>,
+    bytes: usize,
+    outcome: watch::Receiver<Slot<V>>,
 }
 
 struct Inner<V> {
     entries: HashMap<String, Entry<V>>,
     order: VecDeque<(Instant, String)>,
+    retained: usize,
 }
 
 pub(crate) struct ForwardedEvaluationDedupe<V> {
     ttl: Duration,
     capacity: usize,
+    byte_budget: usize,
     inner: Mutex<Inner<V>>,
 }
 
@@ -64,15 +92,41 @@ impl<V> Default for ForwardedEvaluationDedupe<V> {
     }
 }
 
+fn unretained<V>() -> watch::Receiver<Slot<V>> {
+    watch::channel(Slot::Unretained).1
+}
+
 impl<V> ForwardedEvaluationDedupe<V> {
     pub(crate) fn new(ttl: Duration, capacity: usize) -> Self {
+        Self::with_byte_budget(ttl, capacity, FORWARD_DEDUPE_BYTE_BUDGET)
+    }
+
+    pub(crate) fn with_byte_budget(ttl: Duration, capacity: usize, byte_budget: usize) -> Self {
         Self {
             ttl,
             capacity: capacity.max(1),
+            byte_budget,
             inner: Mutex::new(Inner {
                 entries: HashMap::new(),
                 order: VecDeque::new(),
+                retained: 0,
             }),
+        }
+    }
+
+    /// The claim for a frame's optional forward id. A frame without an id is
+    /// a legacy request (`None`: apply as before), unless it is a recovery:
+    /// a recovery without an id can name nothing, so it is never applied.
+    pub(crate) fn claim_frame(
+        &self,
+        id: Option<&str>,
+        recover_only: bool,
+        now: Instant,
+    ) -> Option<Claim<V>> {
+        match id {
+            Some(id) => Some(self.claim(id, recover_only, now)),
+            None if recover_only => Some(Claim::Unknown),
+            None => None,
         }
     }
 
@@ -88,22 +142,76 @@ impl<V> ForwardedEvaluationDedupe<V> {
         if recover_only {
             return Claim::Unknown;
         }
-        let (tx, rx) = watch::channel(None);
+        let (tx, rx) = watch::channel(Slot::Pending);
         inner.entries.insert(
             id.to_string(),
             Entry {
                 at: now,
+                bytes: 0,
                 outcome: rx,
             },
         );
         inner.order.push_back((now, id.to_string()));
         while inner.entries.len() > self.capacity {
-            let Some((_, oldest)) = inner.order.pop_front() else {
+            let Some((at, oldest)) = inner.order.pop_front() else {
                 break;
             };
-            inner.entries.remove(&oldest);
+            Self::remove(&mut inner, &oldest, at);
         }
-        Claim::Run(tx)
+        Claim::Run(Runner {
+            id: id.to_string(),
+            at: now,
+            tx,
+        })
+    }
+
+    /// Publishes a run's outcome, `bytes` its retained size. Waiters always
+    /// get the outcome; the record keeps it only within the byte budget,
+    /// evicting the oldest retained outcomes to unretained markers first.
+    pub(crate) fn publish(&self, run: Runner<V>, outcome: V, bytes: usize) {
+        let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        let Inner {
+            entries,
+            order,
+            retained,
+        } = &mut *inner;
+        let current = entries.get(&run.id).is_some_and(|e| e.at == run.at);
+        if current {
+            if bytes > self.byte_budget {
+                if let Some(entry) = entries.get_mut(&run.id) {
+                    entry.outcome = unretained();
+                }
+            } else {
+                let mut i = 0;
+                while retained.saturating_add(bytes) > self.byte_budget && i < order.len() {
+                    if let Some((at, id)) = order.get(i)
+                        && let Some(entry) = entries.get_mut(id)
+                        && entry.at == *at
+                        && entry.bytes > 0
+                    {
+                        *retained = retained.saturating_sub(entry.bytes);
+                        entry.bytes = 0;
+                        entry.outcome = unretained();
+                    }
+                    i += 1;
+                }
+                if let Some(entry) = entries.get_mut(&run.id) {
+                    entry.bytes = bytes;
+                    *retained = retained.saturating_add(bytes);
+                }
+            }
+        }
+        drop(inner);
+        run.tx.send_replace(Slot::Done(outcome));
+    }
+
+    fn remove(inner: &mut Inner<V>, id: &str, at: Instant) {
+        // Only drop the entry this order slot inserted.
+        if inner.entries.get(id).is_some_and(|e| e.at == at)
+            && let Some(entry) = inner.entries.remove(id)
+        {
+            inner.retained = inner.retained.saturating_sub(entry.bytes);
+        }
     }
 
     fn evict(&self, inner: &mut Inner<V>, now: Instant) {
@@ -112,10 +220,7 @@ impl<V> ForwardedEvaluationDedupe<V> {
                 break;
             }
             if let Some((at, id)) = inner.order.pop_front() {
-                // Only drop the entry this order slot inserted.
-                if inner.entries.get(&id).is_some_and(|e| e.at == at) {
-                    inner.entries.remove(&id);
-                }
+                Self::remove(inner, &id, at);
             }
         }
     }
@@ -128,14 +233,33 @@ impl<V> ForwardedEvaluationDedupe<V> {
             .entries
             .len()
     }
+
+    #[cfg(test)]
+    pub(crate) fn retained_bytes(&self) -> usize {
+        self.inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retained
+    }
 }
 
 /// Waits for a claimed outcome. `None` when its runner vanished without
-/// publishing one (the outcome is then unknown).
-pub(crate) async fn await_outcome<V: Clone>(mut rx: watch::Receiver<Option<V>>) -> Option<V> {
-    let published = rx.wait_for(Option::is_some).await.map(|v| v.clone());
-    // On error the sender is gone: a value it published last is still readable.
-    published.unwrap_or_else(|_| rx.borrow().clone())
+/// publishing one, or its outcome was not retained (the outcome is then
+/// unknown).
+pub(crate) async fn await_outcome<V: Clone>(mut rx: watch::Receiver<Slot<V>>) -> Option<V> {
+    let waited = rx
+        .wait_for(|s| !matches!(s, Slot::Pending))
+        .await
+        .map(|s| s.clone());
+    let slot = match waited {
+        Ok(s) => s,
+        // The sender is gone: a value it published last is still readable.
+        Err(_) => rx.borrow().clone(),
+    };
+    match slot {
+        Slot::Done(v) => Some(v),
+        Slot::Pending | Slot::Unretained => None,
+    }
 }
 
 #[cfg(test)]
