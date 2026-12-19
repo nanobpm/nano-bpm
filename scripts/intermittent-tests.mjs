@@ -1778,7 +1778,10 @@ export function runBreakage(suspects) {
 
 /** Whether a candidate's runs make it a suspected intermittent failure. */
 export function recurs(runs, defaultBranch) {
-  if (runs.some((r) => defaultBranch && r.branch === defaultBranch)) return true;
+  // A default-branch sighting counts only from a run on the base repo itself:
+  // a fork's pull_request run can carry a head_branch named like the default
+  // branch. Old ledger runs without `onBase` count as not-on-base.
+  if (runs.some((r) => defaultBranch && r.onBase === true && r.branch === defaultBranch)) return true;
   return new Set(runs.map((r) => r.branch)).size >= 2;
 }
 
@@ -2438,7 +2441,7 @@ export function processRun(repo, id, { dryRun = false, issues = null, ledger = n
     return [];
   }
   const changed = changedFiles(repo, run);
-  const ref = { url: run.html_url, branch: run.head_branch, sha: run.head_sha, event: run.event, date: String(run.created_at).slice(0, 10) };
+  const ref = { url: run.html_url, branch: run.head_branch, sha: run.head_sha, event: run.event, onBase: run.head_repository?.full_name === repo && run.event !== "pull_request", date: String(run.created_at).slice(0, 10) };
   const known = issues ?? trackedIssues(repo);
   const book = ledger ?? loadLedger(repo);
   const ctxFor = workflowContext(run.path, (path) => fileAt(repo, path, run.head_sha), (t) => failureExcerpt(logText, t, all));

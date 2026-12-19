@@ -2437,7 +2437,7 @@ import {
   LEDGER_MAX_BODY_CHARS,
 } from "./intermittent-tests.mjs";
 
-const ref3659 = (n, branch, date = "2026-12-17") => ({ url: `https://github.com/o/r/actions/runs/${n}`, branch, sha: `s${n}`, event: "push", date });
+const ref3659 = (n, branch, date = "2026-12-17") => ({ url: `https://github.com/o/r/actions/runs/${n}`, branch, sha: `s${n}`, event: "push", onBase: true, date });
 const T1 = { name: "a::flaky", file: "tests/a.test.mjs" };
 const T2 = { name: "a::flaky2", file: "tests/a.test.mjs" };
 
@@ -2507,6 +2507,20 @@ test("#3659: a single feature branch failing repeatedly stays a candidate", () =
 test("#3659: one failure on the default branch files at once", () => {
   const p = planRun({ issues: [], ledger: [], suspects: [T1], run: ref3659(1, "main"), defaultBranch: "main" });
   assert.equal(p.actions[0].action, "create");
+});
+
+test("#3659: a fork pull_request run on a branch named main does not count as the default branch", () => {
+  const fork = { ...ref3659(1, "main"), event: "pull_request", onBase: false };
+  const p = planRun({ issues: [], ledger: [], suspects: [T1], run: fork, defaultBranch: "main" });
+  assert.equal(p.actions.some((a) => a.action === "create"), false);
+  assert.equal(p.ledger.length, 1);
+  assert.equal(p.ledger[0].runs[0].onBase, false);
+  // A legacy ledger run without the flag counts as not-on-base.
+  const { onBase: _drop, ...legacy } = ref3659(2, "main");
+  assert.equal(recurs([legacy], "main"), false);
+  // The same sighting from a base-repo push run still promotes.
+  const q = planRun({ issues: [], ledger: [], suspects: [T1], run: ref3659(1, "main"), defaultBranch: "main" });
+  assert.equal(q.actions[0].action, "create");
 });
 
 test("#3659: an already-tracked test appends without waiting for recurrence", () => {
@@ -2606,5 +2620,5 @@ test("repoDefaultBranch reads the repository endpoint and never guesses main", (
   assert.equal(repoDefaultBranch("o/r", () => { throw new Error("x"); }), null);
   // a feature branch named main does not shortcut recurrence when the default is master
   assert.equal(recurs([{ branch: "main", date: "2026-12-01" }], repoDefaultBranch("o/r", () => ({ default_branch: "master" }))), false);
-  assert.equal(recurs([{ branch: "master", date: "2026-12-01" }], "master"), true);
+  assert.equal(recurs([{ branch: "master", onBase: true, date: "2026-12-01" }], "master"), true);
 });
