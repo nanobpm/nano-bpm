@@ -19237,7 +19237,11 @@ async fn rf3_owned_partition_fence_passes_on_a_follower_router_owner() {
 #[test]
 fn raft_read_index_body_decodes_only_its_exact_shape() {
     use serde_json::json;
-    let l = ReadLineage { term: 3, epoch: 1 };
+    let l = ReadLineage {
+        term: 3,
+        epoch: 1,
+        promoter: 2,
+    };
     assert_eq!(
         parse_read_index_body(Some(&read_index_body(Some(42), l))),
         Some((Some(42), l))
@@ -19255,11 +19259,19 @@ fn raft_read_index_body_decodes_only_its_exact_shape() {
         None
     );
     assert_eq!(
-        parse_read_index_body(Some(&json!({"readIndex": -1, "term": 3, "epoch": 1}))),
+        parse_read_index_body(Some(&json!({"readIndex": 42, "term": 3, "epoch": 1}))),
         None
     );
     assert_eq!(
-        parse_read_index_body(Some(&json!({"readIndex": "7", "term": 3, "epoch": 1}))),
+        parse_read_index_body(Some(
+            &json!({"readIndex": -1, "term": 3, "epoch": 1, "promoter": 2})
+        )),
+        None
+    );
+    assert_eq!(
+        parse_read_index_body(Some(
+            &json!({"readIndex": "7", "term": 3, "epoch": 1, "promoter": 2})
+        )),
         None
     );
 }
@@ -19443,12 +19455,31 @@ async fn owned_partitions_raft_fence_fails_closed_between_epoch_adoption_and_ret
 /// local group and any term or epoch mismatch, before or after the wait.
 #[test]
 fn follower_fence_lineage_holds_only_on_one_live_lineage() {
-    let l = ReadLineage { term: 3, epoch: 1 };
+    let l = ReadLineage {
+        term: 3,
+        epoch: 1,
+        promoter: 2,
+    };
     assert!(follower_fence_lineage_holds(l, l, l, true));
     assert!(!follower_fence_lineage_holds(l, l, l, false));
-    let other_term = ReadLineage { term: 4, epoch: 1 };
-    let other_epoch = ReadLineage { term: 3, epoch: 2 };
-    for x in [other_term, other_epoch] {
+    let other_term = ReadLineage {
+        term: 4,
+        epoch: 1,
+        promoter: 2,
+    };
+    let other_epoch = ReadLineage {
+        term: 3,
+        epoch: 2,
+        promoter: 2,
+    };
+    // Equal epoch and term, different promoter: a losing promotion's fresh
+    // log is a different lineage from the winner's.
+    let other_promoter = ReadLineage {
+        term: 3,
+        epoch: 1,
+        promoter: 3,
+    };
+    for x in [other_term, other_epoch, other_promoter] {
         assert!(!follower_fence_lineage_holds(l, l, x, true));
         assert!(!follower_fence_lineage_holds(x, l, l, true));
         // The answering leader's lineage differs from the owner's.

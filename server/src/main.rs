@@ -12957,9 +12957,13 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&p)
-            .map(|&(e, _)| e)
-            .unwrap_or(0);
-        ReadLineage { term, epoch }
+            .copied()
+            .unwrap_or((0, 0));
+        ReadLineage {
+            term,
+            epoch: epoch.0,
+            promoter: epoch.1,
+        }
     }
 
     /// Whether this node leads Raft `partition` and a quorum round-trip
@@ -38383,6 +38387,10 @@ pub(crate) use nanobpmn_read_model::value_to_json;
 pub(crate) struct ReadLineage {
     pub(crate) term: u64,
     pub(crate) epoch: u64,
+    /// The node whose promotion formed this lineage's fresh log (0 when the
+    /// partition was never app-promoted). Different promoters can form fresh
+    /// logs at the same epoch and term, so epoch alone does not name a log.
+    pub(crate) promoter: u64,
 }
 
 /// Pure decision (#3479 review): may a follower owner that waited until it
@@ -38447,7 +38455,7 @@ fn follower_fence_lineage_holds(
 /// group as led (#2925 review).
 /// The read index and the answering leader's lineage of a `RaftReadIndex`
 /// answer body (#3529, #3479 review): `{"readIndex": n | null, "term": t,
-/// "epoch": e}`. `None` for any other shape (including a missing lineage),
+/// "epoch": e, "promoter": p}`. `None` for any other shape (including a missing lineage),
 /// so a malformed answer fails closed.
 fn parse_read_index_body(body: Option<&serde_json::Value>) -> Option<(Option<u64>, ReadLineage)> {
     let body = body?;
@@ -38455,12 +38463,25 @@ fn parse_read_index_body(body: Option<&serde_json::Value>) -> Option<(Option<u64
     let index = if v.is_null() { None } else { Some(v.as_u64()?) };
     let term = body.get("term")?.as_u64()?;
     let epoch = body.get("epoch")?.as_u64()?;
-    Some((index, ReadLineage { term, epoch }))
+    let promoter = body.get("promoter")?.as_u64()?;
+    Some((
+        index,
+        ReadLineage {
+            term,
+            epoch,
+            promoter,
+        },
+    ))
 }
 
 /// The `RaftReadIndex` answer body [`parse_read_index_body`] decodes.
 pub(crate) fn read_index_body(index: Option<u64>, lineage: ReadLineage) -> serde_json::Value {
-    serde_json::json!({ "readIndex": index, "term": lineage.term, "epoch": lineage.epoch })
+    serde_json::json!({
+        "readIndex": index,
+        "term": lineage.term,
+        "epoch": lineage.epoch,
+        "promoter": lineage.promoter,
+    })
 }
 
 fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> Option<u64> {
