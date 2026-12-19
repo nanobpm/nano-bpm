@@ -2592,6 +2592,22 @@ pub enum FanoutContinuation {
         )]
         forced: bool,
     },
+    /// A message-start deferred-queue drain (#3645) with expired, suspended
+    /// or deleted entries left to drop after the lock on
+    /// `(process_id, correlation_key)` was released. Each chunk drops a
+    /// budgeted slice and, once the dead prefix is gone, starts the next
+    /// live deferred start under a fresh lock.
+    DeferredStartDrain {
+        process_id: String,
+        correlation_key: String,
+        /// As [`FanoutContinuation::SignalBroadcast::operation_reference`]:
+        /// the releasing command's, inherited by every chunk (r4985072274).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        operation_reference: Option<i64>,
+    },
 }
 
 /// An open **signal** subscription holding a token on a signal catch element (or
@@ -3754,6 +3770,16 @@ pub struct State {
     /// event carries no deadline). Same maintenance as that index.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub deferred_start_deadlines: BTreeMap<(String, String, Key), u64>,
+    /// Index of pending [`FanoutContinuation::DeferredStartDrain`]s (#3645):
+    /// `(process_id, correlation_key)` → the continuation's key in
+    /// [`State::pending_fanouts`]. Makes "is a drain pending for this queue"
+    /// `O(log n)` — both for deduplicating a continuation and for reserving
+    /// the queue against a publication that would overtake it. Maintained
+    /// only by the `FanoutContinuationRecorded` / `FanoutContinuationCleared`
+    /// appliers. In-memory only: rebuilt by
+    /// [`State::rebuild_message_expiry_indexes`] on snapshot restore.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub deferred_start_drains: BTreeMap<(String, String), Key>,
     /// Instances on this partition holding a message-start lock (#2137),
     /// keyed by instance key: released when the instance ends. Derived from
     /// [`crate::Event::MessageStartEventCorrelated`] (with a lock partition)
@@ -5108,6 +5134,31 @@ impl State {
         let (by_deadline, deadlines) = self.derive_deferred_start_indexes();
         self.deferred_starts_by_deadline = by_deadline;
         self.deferred_start_deadlines = deadlines;
+        self.deferred_start_drains = self.derive_deferred_start_drains();
+    }
+
+    /// Derives [`State::deferred_start_drains`] from
+    /// [`State::pending_fanouts`] (the single source of truth).
+    pub fn derive_deferred_start_drains(&self) -> BTreeMap<(String, String), Key> {
+        let mut out = BTreeMap::new();
+        for (key, continuation) in &self.pending_fanouts {
+            if let FanoutContinuation::DeferredStartDrain {
+                process_id,
+                correlation_key,
+                ..
+            } = continuation
+            {
+                out.insert((process_id.clone(), correlation_key.clone()), *key);
+            }
+        }
+        out
+    }
+
+    /// Whether a [`FanoutContinuation::DeferredStartDrain`] is pending for
+    /// `(process_id, correlation_key)` (#3645).
+    pub fn deferred_start_drain_pending(&self, process_id: &str, correlation_key: &str) -> bool {
+        self.deferred_start_drains
+            .contains_key(&(process_id.to_string(), correlation_key.to_string()))
     }
 
     /// Adds one deferred start to both expiry indexes.

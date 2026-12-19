@@ -316,7 +316,11 @@ jobs:
     # Sized with headroom over the slowest leg: the x86_64-apple-darwin cross
     # build on macos-14 with a cold cache took 44.7 min at v0.0.25 (vs ~25 min at
     # v0.0.24), so a 45-min cap killed it and skipped the publish (#1309).
-    timeout-minutes: 90
+    # The darwin legs (fat LTO, codegen-units=1, cold on purpose #2286) grew to
+    # 67-89 min by v0.24.1/v0.25.0 and darwin-arm64 overran 90 min, so the cap
+    # is 150 (#3742) — the same as `build-darwin-dry-run`. It is a wedge guard,
+    # not a budget; `build-gate` below makes an overrun fail the run loudly.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -695,6 +699,24 @@ jobs:
       override-expires: ${{ vars.SECURITY_GATE_OVERRIDE_EXPIRES }} # release-preflight: optional (set only for a hotfix override)
     secrets:
       RELEASE_APP_PRIVATE_KEY: ${{ secrets.RELEASE_APP_PRIVATE_KEY }}
+
+  # A cancelled (timed-out) or failed `build` leg skips `publish` silently, so
+  # the release looks published but carries no gateway binaries (#3742). Fail
+  # the run loudly instead.
+  build-gate:
+    name: Release build legs all succeeded
+    if: ${{ always() && github.ref_type == 'tag' }}
+    needs: build
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Fail unless every build leg succeeded
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+        run: |
+          if [ "$BUILD_RESULT" != "success" ]; then
+            echo "::error title=Release build incomplete::build matrix result is '$BUILD_RESULT' (a leg was cancelled, timed out or failed), so the publish job did not run and the release has no gateway binaries. Fix the leg and re-run the failed jobs."
+            exit 1
+          fi
 
   publish:
     name: Upload binaries + trigger plugin release
