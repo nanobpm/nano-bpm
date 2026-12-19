@@ -3359,10 +3359,35 @@ fn element_instance_state_from(code: i64) -> ElementInstanceState {
 /// milliseconds) are identical, so the projection code above is unchanged.
 #[cfg(not(target_arch = "wasm32"))]
 fn now_ms() -> u64 {
+    #[cfg(test)]
+    if let Some(fixed) = test_clock::fixed() {
+        return fixed;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Test-only observation-time override for [`now_ms`] (#2960 review): pins
+/// the batch clock per thread so fallback-instant tests assert exact values
+/// instead of wall-clock windows (which a backwards clock step breaks).
+#[cfg(all(test, not(target_arch = "wasm32")))]
+mod test_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FIXED: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn fixed() -> Option<u64> {
+        FIXED.with(Cell::get)
+    }
+
+    /// Sets (or clears, with `None`) this thread's projection clock.
+    pub(super) fn set(at: Option<u64>) {
+        FIXED.with(|c| c.set(at));
+    }
 }
 
 /// `wasm32-unknown-unknown` has no platform clock — `std::time::SystemTime::now()`
@@ -29591,6 +29616,133 @@ mod read_surface_tests {
             task(100).completion_date_ms,
             Some(done_at),
             "date unchanged"
+        );
+    }
+
+    /// #2960: a fresh terminal transition without an engine instant (a
+    /// pre-field record, `0`) falls back to the projecting batch's clock, for
+    /// COMPLETED and CANCELED alike, and the snapshot reseed of a pre-field
+    /// terminal task (`terminal_at: None`) does the same. The fallback values
+    /// are exactly their batch's observation time (clock pinned). This fixture
+    /// pins strictly increasing batch times, so here the dates follow projection
+    /// order. That is not a general guarantee: batches can share a millisecond
+    /// or see a backward clock step, the creation floor can lift an earlier
+    /// batch's date, and projection order is not when the task really finished.
+    // The clock override exists only on native targets (wasm reads `Date.now()`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn user_task_fallback_completion_dates_follow_projection_order() {
+        // Fixed observation times: the fallback is exactly the batch clock.
+        struct ClearClock;
+        impl Drop for ClearClock {
+            fn drop(&mut self) {
+                super::test_clock::set(None);
+            }
+        }
+        let _clear = ClearClock;
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        let mut created = user_task_created(100, 1, "review");
+        if let Event::UserTaskCreated { created_at, .. } = &mut created {
+            *created_at = 1_000;
+        }
+        store
+            .export(&[&created, &user_task_created(101, 2, "approve")])
+            .expect("project tasks");
+
+        super::test_clock::set(Some(7_000));
+        store
+            .export(&[&Event::UserTaskCompleted {
+                user_task_key: 100,
+                instance_key: 1,
+                completed_at: 0,
+            }])
+            .expect("complete");
+        super::test_clock::set(Some(8_000));
+        store
+            .export(&[&Event::UserTaskCanceled {
+                user_task_key: 101,
+                instance_key: 2,
+                canceled_at: 0,
+            }])
+            .expect("cancel");
+
+        let done_at = store.user_task(100).unwrap().completion_date_ms.unwrap();
+        let cancel_at = store.user_task(101).unwrap().completion_date_ms.unwrap();
+        assert_eq!(done_at, 7_000, "COMPLETED fallback is its batch time");
+        assert_eq!(cancel_at, 8_000, "CANCELED fallback is its batch time");
+
+        // The scan carries the same distinct dates as the point lookups.
+        let mut terminal: Vec<_> = store
+            .user_tasks()
+            .into_iter()
+            .filter_map(|t| t.completion_date_ms.map(|d| (d, t.key)))
+            .collect();
+        terminal.sort();
+        assert_eq!(terminal, vec![(done_at, 100), (cancel_at, 101)]);
+
+        // A live terminal transition whose batch clock is BEHIND creation
+        // (clock skew) is floored at the creation instant, never earlier.
+        let mut late = user_task_created(102, 3, "late");
+        if let Event::UserTaskCreated { created_at, .. } = &mut late {
+            *created_at = 50_000;
+        }
+        store.export(&[&late]).expect("project late task");
+        super::test_clock::set(Some(9_000));
+        store
+            .export(&[&Event::UserTaskCompleted {
+                user_task_key: 102,
+                instance_key: 3,
+                completed_at: 0,
+            }])
+            .expect("complete late task");
+        assert_eq!(
+            store.user_task(102).unwrap().completion_date_ms,
+            Some(50_000),
+            "live fallback is floored at creation"
+        );
+
+        // Snapshot reseed of pre-field terminal tasks (no instant) falls back
+        // to the reseed time, bounded below by creation.
+        let mut state = nanobpmn_engine_core::State::default();
+        for (k, st, created_at) in [
+            (200, UserTaskState::Completed, 1_000),
+            (201, UserTaskState::Canceled, u64::MAX / 4),
+        ] {
+            state.user_tasks.insert(
+                k,
+                nanobpmn_engine_core::UserTask {
+                    key: k,
+                    instance_key: k - 199,
+                    element_instance_key: k + 1_000,
+                    element_id: "t".into(),
+                    state: st,
+                    assignee: None,
+                    candidate_groups: Vec::new(),
+                    candidate_users: Vec::new(),
+                    due_date: None,
+                    follow_up_date: None,
+                    priority: 50,
+                    form_key: None,
+                    external_form_reference: None,
+                    created_at,
+                    pending: None,
+                    terminal_at: None,
+                },
+            );
+        }
+        super::test_clock::set(Some(8_500));
+        let reseeded = ReadStore::open(None).expect("in-memory read store opens");
+        super::test_clock::set(Some(9_000));
+        reseeded.seed_from_engine_state(&state).expect("reseed");
+        assert_eq!(
+            reseeded.user_task(200).unwrap().completion_date_ms,
+            Some(9_000),
+            "reseed fallback is the reseed time"
+        );
+        assert_eq!(
+            reseeded.user_task(201).unwrap().completion_date_ms,
+            Some(u64::MAX / 4),
+            "reseed fallback is bounded below by creation"
         );
     }
 
