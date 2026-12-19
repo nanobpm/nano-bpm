@@ -19167,19 +19167,29 @@ async fn rf3_owned_partition_fence_passes_on_a_follower_router_owner() {
 #[test]
 fn raft_read_index_body_decodes_only_its_exact_shape() {
     use serde_json::json;
+    let l = ReadLineage { term: 3, epoch: 1 };
     assert_eq!(
-        parse_read_index_body(Some(&json!({"readIndex": 42}))),
-        Some(Some(42))
+        parse_read_index_body(Some(&read_index_body(Some(42), l))),
+        Some((Some(42), l))
     );
     assert_eq!(
-        parse_read_index_body(Some(&json!({"readIndex": null}))),
-        Some(None)
+        parse_read_index_body(Some(&read_index_body(None, l))),
+        Some((None, l))
     );
     assert_eq!(parse_read_index_body(None), None);
     assert_eq!(parse_read_index_body(Some(&json!({}))), None);
-    assert_eq!(parse_read_index_body(Some(&json!({"readIndex": -1}))), None);
+    // #3479 review: an answer without the leader's lineage fails closed.
+    assert_eq!(parse_read_index_body(Some(&json!({"readIndex": 42}))), None);
     assert_eq!(
-        parse_read_index_body(Some(&json!({"readIndex": "7"}))),
+        parse_read_index_body(Some(&json!({"readIndex": 42, "term": 3}))),
+        None
+    );
+    assert_eq!(
+        parse_read_index_body(Some(&json!({"readIndex": -1, "term": 3, "epoch": 1}))),
+        None
+    );
+    assert_eq!(
+        parse_read_index_body(Some(&json!({"readIndex": "7", "term": 3, "epoch": 1}))),
         None
     );
 }
@@ -19279,18 +19289,46 @@ async fn owned_partitions_raft_fence_fails_closed_on_a_rebuild_during_the_probe(
     parity_shutdown(nodes, serve).await;
 }
 
+/// #3479 review: the answering leader rebuilt its log (a promotion it
+/// adopted) before the owner adopted that promotion. The owner's own lineage
+/// is unchanged across the probe, so only comparing the leader's lineage in
+/// the `RaftReadIndex` answer catches that the read index belongs to a
+/// different log. Without it the fence returns Ok and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_fails_closed_on_a_remote_rebuild_not_yet_adopted() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+    {
+        let mut map = n1.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(0).or_insert((0, 1));
+        entry.0 = entry.0.saturating_add(1);
+    }
+    let rebuilt = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("a read index from a rebuilt leader log must fail closed");
+    assert_eq!(rebuilt.0, 503, "{rebuilt:?}");
+    assert!(rebuilt.1.contains("lineage"), "{rebuilt:?}");
+    parity_shutdown(nodes, serve).await;
+}
+
 /// #3479 review: the pure lineage decision rejects a replaced or retired
 /// local group and any term or epoch mismatch, before or after the wait.
 #[test]
 fn follower_fence_lineage_holds_only_on_one_live_lineage() {
     let l = ReadLineage { term: 3, epoch: 1 };
-    assert!(follower_fence_lineage_holds(l, l, true));
-    assert!(!follower_fence_lineage_holds(l, l, false));
+    assert!(follower_fence_lineage_holds(l, l, l, true));
+    assert!(!follower_fence_lineage_holds(l, l, l, false));
     let other_term = ReadLineage { term: 4, epoch: 1 };
     let other_epoch = ReadLineage { term: 3, epoch: 2 };
     for x in [other_term, other_epoch] {
-        assert!(!follower_fence_lineage_holds(l, x, true));
-        assert!(!follower_fence_lineage_holds(x, l, true));
+        assert!(!follower_fence_lineage_holds(l, l, x, true));
+        assert!(!follower_fence_lineage_holds(x, l, l, true));
+        // The answering leader's lineage differs from the owner's.
+        assert!(!follower_fence_lineage_holds(l, x, l, true));
     }
 }
 
