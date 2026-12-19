@@ -1411,6 +1411,13 @@ pub enum Event {
         user_task_key: Key,
         instance_key: Key,
         assignee: Option<String>,
+        /// Logical instant of the assignment (the engine's clock reading for
+        /// the command), recorded in the usage ledger as a task-user (TU)
+        /// sighting (#3278). Defaulted to `0` so journals written before this
+        /// field existed still replay; `0` is omitted on write so a legacy
+        /// assignment re-serializes byte-identically (journal hash chain).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        assigned_at: u64,
     },
     /// A user task's attributes were changed via the update endpoint. Each field
     /// is `Some` only when that attribute was part of the changeset; an empty

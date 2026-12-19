@@ -133,6 +133,9 @@ jobs:
               # The CI cache-budget guard and what it checks (#3087).
               - 'scripts/ci-cache-budget.test.mjs'
               - 'scripts/cache-usage.mjs'
+              # The zeebe-traces bootstrap guard and what it checks (#3749).
+              - 'scripts/zeebe-traces-bootstrap.test.mjs'
+              - 'formal/traces/capture.sh'
               - 'formal/feel-scala/fetch-feel-scala.sh'
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'
@@ -715,6 +718,8 @@ jobs:
         run: node --test scripts/rust-toolchain-pin.test.mjs
       - name: CI cache budget (main-only big caches, dependency keepalive, #3087)
         run: node --test scripts/ci-cache-budget.test.mjs
+      - name: Zeebe traces warm survives Maven Central bootstrap hiccups (#3749)
+        run: node --test scripts/zeebe-traces-bootstrap.test.mjs
       - name: Cargo build-dir layout (no pre-1.100-only globs, #2540)
         run: node --test scripts/cargo-build-dir-layout.test.mjs
       - name: Codegen postprocess fails closed on infallible FromStr

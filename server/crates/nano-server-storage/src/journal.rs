@@ -6596,6 +6596,14 @@ impl Journal {
         self.engine.set_deployment_reused_definition(enabled);
     }
 
+    /// Sets whether the next commands journal `UserTaskAssigned::assigned_at`
+    /// (#3278, see
+    /// [`Engine::set_usage_assigned_at`](nanobpmn_engine_core::Engine::set_usage_assigned_at)):
+    /// applied as written on every replica from the entry's mark.
+    pub fn set_usage_assigned_at(&mut self, enabled: bool) {
+        self.engine.set_usage_assigned_at(enabled);
+    }
+
     /// The keys of every pending chunked fan-out (#2578), for the standalone
     /// tick to apply one [`continue_fanout`](Self::continue_fanout) per key —
     /// each in its OWN engine-actor turn, so queued client work interleaves
@@ -6716,6 +6724,7 @@ impl Journal {
             self.engine.set_adhoc_tool_boundaries(true);
             self.engine.set_adhoc_script_tools(true);
             self.engine.set_deployment_reused_definition(true);
+            self.engine.set_usage_assigned_at(true);
         }
     }
 

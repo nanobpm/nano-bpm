@@ -1301,6 +1301,7 @@ impl Engine {
                             user_task_key,
                             instance_key,
                             assignee: Some(assignee),
+                            assigned_at: self.assignment_instant(),
                         },
                     );
                 }
@@ -1356,6 +1357,7 @@ impl Engine {
                             user_task_key,
                             instance_key,
                             assignee: None,
+                            assigned_at: self.assignment_instant(),
                         },
                     );
                 }

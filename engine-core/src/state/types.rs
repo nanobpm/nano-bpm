@@ -4019,6 +4019,21 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub receive_task_latched: bool,
+    /// The **usage ledger** (#3278): per-interval, per-tenant counts of
+    /// started root process instances, evaluated decision instances and the
+    /// distinct user-task assignees, folded by the applier from the events
+    /// that create usage. Never pruned with instance history, so
+    /// `getUsageMetrics` keeps counting retained-away instances. Always
+    /// written, so a snapshot round-trips it exactly (a restored follower's
+    /// state equals the live replica's); an older reader ignores the field.
+    /// A snapshot WITHOUT it (written before #3278) restores with unknown
+    /// coverage, so windows before the next recorded usage are reported
+    /// incomplete rather than exact. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "crate::state::usage::UsageLedger::unknown_coverage")
+    )]
+    pub usage: crate::state::usage::UsageLedger,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a
