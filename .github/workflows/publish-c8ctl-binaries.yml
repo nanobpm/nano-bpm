@@ -315,7 +315,10 @@ jobs:
     # Sized with headroom over the slowest leg: the x86_64-apple-darwin cross
     # build on macos-14 with a cold cache took 44.7 min at v0.0.25 (vs ~25 min at
     # v0.0.24), so a 45-min cap killed it and skipped the publish (#1309).
-    timeout-minutes: 90
+    # The native darwin legs then grew to 76-89 min (v0.24.1) and darwin-arm64
+    # passed 90 min at v0.25.0, cancelling it and skipping the publish again
+    # (#3742), so the cap now sits well above them.
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
