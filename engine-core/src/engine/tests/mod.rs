@@ -627,7 +627,7 @@ fn assert_job_index_consistent(engine: &Engine) {
         expected
             .into_iter()
             .map(|(k, v)| (k, v.into()))
-            .collect::<BTreeMap<_, crate::shared_map::SharedSet<_>>>(),
+            .collect::<crate::shared_map::SharedMap<_, crate::shared_map::SharedSet<_>>>(),
         "activatable index drifted from jobs"
     );
     assert_eq!(

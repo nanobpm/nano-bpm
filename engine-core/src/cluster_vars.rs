@@ -75,15 +75,22 @@ pub struct ClusterVariableState {
     /// Global-scoped cluster variables, keyed by name.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(
+            default,
+            skip_serializing_if = "crate::shared_map::SharedMap::is_empty"
+        )
     )]
-    pub global: BTreeMap<String, ClusterVariable>,
+    pub global: crate::shared_map::SharedMap<String, ClusterVariable>,
     /// Tenant-scoped cluster variables, keyed by tenant id then name.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(
+            default,
+            skip_serializing_if = "crate::shared_map::SharedMap::is_empty"
+        )
     )]
-    pub tenants: BTreeMap<String, BTreeMap<String, ClusterVariable>>,
+    pub tenants:
+        crate::shared_map::SharedMap<String, crate::shared_map::SharedMap<String, ClusterVariable>>,
     /// The last id handed to a created variable.
     #[cfg_attr(feature = "serde", serde(default))]
     pub next_id: u64,
@@ -100,7 +107,11 @@ impl ClusterVariableState {
     /// case, which lets the engine keep its zero-copy variable-resolution fast
     /// path.
     pub fn is_empty(&self) -> bool {
-        self.global.is_empty() && self.tenants.values().all(BTreeMap::is_empty)
+        self.global.is_empty()
+            && self
+                .tenants
+                .values()
+                .all(crate::shared_map::SharedMap::is_empty)
     }
 
     /// The variable stored for `(tenant, name)` (`None` tenant = global).
@@ -185,7 +196,10 @@ impl ClusterVariableState {
         }
     }
 
-    fn scope_mut(&mut self, tenant: Option<&str>) -> &mut BTreeMap<String, ClusterVariable> {
+    fn scope_mut(
+        &mut self,
+        tenant: Option<&str>,
+    ) -> &mut crate::shared_map::SharedMap<String, ClusterVariable> {
         match tenant {
             None => &mut self.global,
             Some(t) => self.tenants.entry(t.to_string()).or_default(),

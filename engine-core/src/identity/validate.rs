@@ -121,7 +121,7 @@ impl Named {
             Named::Tenant => None,
         }
     }
-    fn map(self, state: &IdentityState) -> &std::collections::BTreeMap<String, NamedEntity> {
+    fn map(self, state: &IdentityState) -> &crate::shared_map::SharedMap<String, NamedEntity> {
         match self {
             Named::Group => &state.groups,
             Named::Role => &state.roles,
