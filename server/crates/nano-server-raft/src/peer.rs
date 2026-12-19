@@ -1615,16 +1615,21 @@ impl PeerLink {
     /// conditional start evaluation, #3680) to a partition leader; the reply
     /// carries the journaled events. `deadline` bounds the whole exchange: the
     /// caller derives it from the command (a conditional start also waits for
-    /// its subscription routing on the leader).
+    /// its subscription routing on the leader). `forward_id` / `recover_only`
+    /// drive the leader's dedupe (#3692).
     pub async fn forward_instance_less_create(
         &self,
         command: nanobpmn_engine_core::Command,
+        forward_id: Option<String>,
+        recover_only: bool,
         deadline: Duration,
     ) -> Result<PeerResult, PeerError> {
         self.request_within(deadline, |corr| ClientFrame::ForwardInstanceLessCreate {
             corr,
             command,
             max_reply_bytes: Some(own_reply_limit()),
+            forward_id,
+            recover_only,
         })
         .await
     }

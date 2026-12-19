@@ -107,10 +107,10 @@ fn agent_instance_owner_index_matches_instances() {
     };
     let expected = derived(&engine.state);
     assert_eq!(expected.len(), INSTANCES);
-    assert_eq!(engine.state.agent_instance_owners, expected);
+    assert_eq!(engine.state.agent_instance_owners, expected.clone().into());
     engine.state.agent_instance_owners.clear();
     engine.state.rebuild_children_index();
-    assert_eq!(engine.state.agent_instance_owners, expected);
+    assert_eq!(engine.state.agent_instance_owners, expected.clone().into());
     // Removing an instance drops its agents from the index.
     let (&aik, &pi) = expected.iter().next().unwrap();
     engine.state.remove_instance(pi);

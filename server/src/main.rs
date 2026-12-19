@@ -12,6 +12,7 @@
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
+mod forwarded_evaluation_dedupe;
 mod identity_api;
 mod identity_forward;
 mod identity_init;
@@ -2219,6 +2220,12 @@ type BroadcastRoutingGate = Arc<
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
+    /// Leader-side outcomes of forwarded evaluations by forward id (#3692).
+    pub(crate) forwarded_evaluations: Arc<
+        forwarded_evaluation_dedupe::ForwardedEvaluationDedupe<
+            Result<ForwardedEvaluationReply, (u16, String)>,
+        >,
+    >,
     /// The read model — a per-partition sharded aggregate. All `search*`/`get*`
     /// queries are answered from here (eventually consistent), never from hot
     /// engine state.
@@ -3403,6 +3410,7 @@ impl ServerImpl {
         );
         let server = Self {
             engine,
+            forwarded_evaluations: Arc::default(),
             store,
             jobs_available: Arc::new(tokio::sync::Notify::new()),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
@@ -3696,8 +3704,8 @@ fn pending_subscription_opens_from_journals(
 /// definitions through the index fallback, so the seed must include them too
 /// (otherwise a freshly-seeded peer cannot resolve what the owner can).
 fn seed_versions<'a, T>(
-    versions: &'a std::collections::BTreeMap<Key, T>,
-    latest: &'a std::collections::BTreeMap<String, T>,
+    versions: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
+    latest: &'a nanobpmn_engine_core::shared_map::SharedMap<String, T>,
     key: impl Fn(&T) -> Key,
 ) -> std::collections::BTreeMap<Key, &'a T> {
     let mut all: std::collections::BTreeMap<Key, &'a T> =
@@ -3718,9 +3726,9 @@ fn seed_versions<'a, T>(
 /// deletion copy removes it afterwards, and a replica already holding the
 /// tombstone ignores it. Seed-only: live resolution never sees the archive.
 fn seed_versions_with_archived<'a, T>(
-    versions: &'a std::collections::BTreeMap<Key, T>,
-    latest: &'a std::collections::BTreeMap<String, T>,
-    archived: &'a std::collections::BTreeMap<Key, T>,
+    versions: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
+    latest: &'a nanobpmn_engine_core::shared_map::SharedMap<String, T>,
+    archived: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
     key: impl Fn(&T) -> Key,
 ) -> std::collections::BTreeMap<Key, &'a T> {
     let mut all = seed_versions(versions, latest, key);
@@ -5367,6 +5375,13 @@ fn build_server(
     ));
     // Tombstones are recorded whether or not cold reads are on, so they are
     // reclaimed against a readable archive either way.
+    // #3051: bind every shard to the archive cold reads serve, whatever the
+    // retention mode, BEFORE the sweeper starts: a boundary counted there
+    // stays usable, a boundary counted in another archive is never reused,
+    // and an unbound or mismatched shard reclaims no tombstones.
+    for (pid, shard, _, _) in &pending {
+        bind_deletion_coverage_archive(shard, *pid, cold_target.as_ref());
+    }
     if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
         spawn_tombstone_sweeper(server.store.clone(), dir.clone());
     }
@@ -6176,8 +6191,33 @@ fn unix_now_ms() -> u64 {
 /// count is the archive's extent when coverage started. Best effort: on
 /// failure the boundary stays pending (fail closed) and the first cold read
 /// records it.
-fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, partition: u64) {
-    match store.instance_history_deletion_boundary_pending() {
+///
+/// Holds only a [`Weak`](std::sync::Weak) store across the unbounded
+/// manifest read (#3051 review): a hung archive must not keep the store
+/// alive, or the pruner's shutdown check never sees the server drop it.
+fn record_deletion_coverage_boundary(
+    store: &std::sync::Weak<ReadStore>,
+    dir: &std::path::Path,
+    partition: u64,
+) {
+    record_deletion_coverage_boundary_with(store, partition, || {
+        nano_server_storage::history_cold::manifest_entry_count(dir, partition)
+    });
+}
+
+/// [`record_deletion_coverage_boundary`] with the manifest count injected,
+/// so a test can hold the count blocked and drop the store meanwhile.
+fn record_deletion_coverage_boundary_with(
+    store: &std::sync::Weak<ReadStore>,
+    partition: u64,
+    count: impl FnOnce() -> std::io::Result<u64>,
+) {
+    let Some(strong) = store.upgrade() else {
+        return;
+    };
+    let pending = strong.instance_history_deletion_boundary_pending();
+    drop(strong);
+    match pending {
         Ok(true) => {}
         Ok(false) => return,
         Err(e) => {
@@ -6188,13 +6228,15 @@ fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, p
             return;
         }
     }
-    let recorded = nano_server_storage::history_cold::manifest_entry_count(dir, partition)
+    let recorded = count()
         .map_err(|e| e.to_string())
-        .and_then(|n| {
-            store
+        .and_then(|n| match store.upgrade() {
+            Some(store) => store
                 .record_instance_history_deletion_boundary(n)
                 .map(|r| (n, r))
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string()),
+            // The store was dropped while the manifest was read: shutdown.
+            None => Ok((n, false)),
         });
     match recorded {
         Ok((entries, true)) => tracing::info!(
@@ -6206,6 +6248,85 @@ fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, p
         Err(e) => tracing::warn!(
             partition,
             "history deletion coverage: recording the boundary failed: {e}"
+        ),
+    }
+}
+
+/// Records the deletion-coverage boundary (#3046) on its own thread
+/// (#3051): listing a mounted archive directory has no timeout, so a hung
+/// archive must block only this one-shot worker, never the pruner (appends
+/// and WAL checkpoints continue; coverage stays pending). Appending meanwhile
+/// is still sound: a later count only leaves more records uncovered.
+fn spawn_deletion_coverage_measure(store: Arc<ReadStore>, dir: PathBuf, partition: u64) {
+    let store = Arc::downgrade(&store);
+    if let Err(e) = std::thread::Builder::new()
+        .name("nanobpmn-coverage-measure".into())
+        .spawn(move || record_deletion_coverage_boundary(&store, &dir, partition))
+    {
+        tracing::warn!(
+            partition,
+            "history deletion coverage: cannot spawn the manifest count ({e}); \
+             the first cold read records the boundary"
+        );
+    }
+}
+
+/// The identity of a history archive target (#3051): a stable FNV-1a
+/// fingerprint of its kind and location, stored with the deletion-coverage
+/// boundary so a restart against another archive cannot reuse a manifest
+/// position counted in this one.
+fn history_archive_identity(target: Option<&ArchiveTarget>) -> u64 {
+    // #3051 review: hash the path's raw OS bytes, never `Path::display()`,
+    // which is lossy (invalid UTF-8 collapses to U+FFFD) and would let two
+    // distinct directories share an identity. For a UTF-8 path the bytes
+    // are the same as before, so stored identities stay valid.
+    let label: Vec<u8> = match target {
+        Some(ArchiveTarget::Dir(dir)) => {
+            let mut l = b"dir:".to_vec();
+            l.extend_from_slice(dir.as_os_str().as_encoded_bytes());
+            l
+        }
+        Some(ArchiveTarget::Exporter(endpoint)) => format!("exporter:{endpoint}").into_bytes(),
+        Some(ArchiveTarget::S3(cfg)) => format!("s3:{cfg}").into_bytes(),
+        None => b"none".to_vec(),
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &label {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Binds `store` to the history archive cold reads serve (#3051), whatever
+/// the retention mode. Logs when the boundary belongs to another archive.
+fn bind_deletion_coverage_archive(
+    store: &ReadStore,
+    partition: u64,
+    cold_target: Option<&ArchiveTarget>,
+) {
+    // #3051 review: with no archive configured there is nothing to bind to.
+    // Binding the identity of "no archive" would claim the tombstones for it
+    // for good, so enabling a real archive later could never reclaim them.
+    // An unbound shard reclaims nothing and leaves its boundary pending.
+    if cold_target.is_none() {
+        return;
+    }
+    match store
+        .bind_instance_history_deletion_coverage_archive(history_archive_identity(cold_target))
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::error!(
+            partition,
+            "the history-deletion coverage boundary was counted in a different history \
+             archive than the one now configured; archived history is reported unavailable \
+             rather than served (#3051)"
+        ),
+        Err(e) => tracing::warn!(
+            partition,
+            "cannot bind the history-deletion coverage archive ({e}); the shard stays \
+             unbound, so it reclaims no tombstones and archived history is reported \
+             unavailable (#3051)"
         ),
     }
 }
@@ -6339,7 +6460,7 @@ fn spawn_adaptive_pruner(
         .name("nanobpmn-pruner".into())
         .spawn(move || {
             if let Some(dir) = boundary_dir {
-                record_deletion_coverage_boundary(&store, &dir, partition);
+                spawn_deletion_coverage_measure(store.clone(), dir, partition);
             }
             let mut archive_failing = false;
             // Last time this shard's archive acknowledged a batch (or the
@@ -8512,9 +8633,43 @@ fn resolve_archive_target(
     fn non_blank(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|d| !d.is_empty())
     }
-    non_blank(archive_dir)
-        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
-        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())))
+    match non_blank(archive_dir) {
+        // A relative directory is resolved against the startup working
+        // directory (#3051), so the archive identity stored with the
+        // deletion-coverage boundary names one archive whatever directory a
+        // later restart runs from. If it cannot be resolved there is no
+        // archive target: no archiving and no cold reads, never a guess.
+        // #3051 review: symlinks are resolved too, so retargeting a
+        // configured symlink to another archive between restarts changes
+        // the identity, and archive I/O uses the same pinned directory.
+        Some(d) => resolve_archive_dir(Path::new(d)).map(ArchiveTarget::Dir),
+        None => non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())),
+    }
+}
+
+/// Resolves an archive directory to the physical path it names now
+/// (#3051): absolute, with every symlink in its existing prefix resolved.
+/// A not-yet-created tail has no symlinks to resolve and is appended as
+/// is. `None` when no prefix can be resolved (fail closed: no archive).
+fn resolve_archive_dir(dir: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(dir).ok()?;
+    let mut existing = abs.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(mut real) => {
+                for part in tail.iter().rev() {
+                    real.push(part);
+                }
+                return Some(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tail.push(existing.file_name()?);
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
@@ -8601,8 +8756,26 @@ fn resolve_retention(
     archive_s3: Option<nano_server_storage::history_archive_s3::S3Config>,
     high_bytes: u64,
 ) -> RetentionCfg {
+    // #3051 review: a directory that is configured but cannot be resolved
+    // is a misconfigured archive, not an absent one. Fail closed: never
+    // fall through to another target or to a deleting policy.
+    let dir_configured = archive_dir.is_some_and(|d| !d.trim().is_empty());
+    let dir_target = resolve_archive_target(archive_dir, None);
+    if dir_configured && dir_target.is_none() {
+        let explicit_drop = matches!(
+            retention.map(str::to_ascii_lowercase).as_deref(),
+            Some("drop") | Some("adaptive") | Some("auto") | Some("dynamic")
+        );
+        if !explicit_drop {
+            tracing::error!(
+                "NANOBPMN_HISTORY_ARCHIVE_DIR cannot be resolved; history \
+                 retention is off so nothing is deleted without archiving"
+            );
+            return RetentionCfg::Off;
+        }
+    }
     // Precedence: directory, then S3 object storage, then exporter endpoint.
-    let archive = resolve_archive_target(archive_dir, None)
+    let archive = dir_target
         .or_else(|| archive_s3.map(ArchiveTarget::S3))
         .or_else(|| resolve_archive_target(None, archive_endpoint));
     let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
@@ -20625,6 +20798,44 @@ impl ServerImpl {
         })
     }
 
+    /// [`apply_forwarded_instance_less_create`] under the forward id's dedupe
+    /// claim (#3692): the first frame for an id applies the command and
+    /// records the outcome; a duplicate or a recovery answers that outcome
+    /// and never applies; a recovery for an unknown id is a 500 unknown
+    /// outcome. No claim (an older gateway): apply, as before.
+    ///
+    /// [`apply_forwarded_instance_less_create`]: Self::apply_forwarded_instance_less_create
+    pub(crate) async fn apply_forwarded_instance_less_create_deduped(
+        &self,
+        command: Command,
+        claim: Option<
+            forwarded_evaluation_dedupe::Claim<Result<ForwardedEvaluationReply, (u16, String)>>,
+        >,
+    ) -> Result<ForwardedEvaluationReply, (u16, String)> {
+        use forwarded_evaluation_dedupe::{Claim, await_outcome};
+        match claim {
+            None => self.apply_forwarded_instance_less_create(command).await,
+            Some(Claim::Run(run)) => {
+                let outcome = self.apply_forwarded_instance_less_create(command).await;
+                self.forwarded_evaluations.publish(
+                    run,
+                    outcome.clone(),
+                    forwarded_evaluation_outcome_bytes(&outcome),
+                );
+                outcome
+            }
+            Some(Claim::Wait(rx)) => await_outcome(rx)
+                .await
+                .unwrap_or_else(|| Err(forwarded_evaluation_unknown_on_leader())),
+            Some(Claim::Unknown) => Err(forwarded_evaluation_unknown_on_leader()),
+            Some(Claim::Busy) => Err((
+                503,
+                "too many forwarded evaluations in flight on the partition leader; retry"
+                    .to_string(),
+            )),
+        }
+    }
+
     /// Forwards an instance-less create to a peer partition leader (#3680).
     /// Sheds a retryable 503 when no partition has a reachable leader, or the
     /// leader does not advertise `FEATURE_INSTANCE_LESS_CREATE_FORWARD`
@@ -20653,19 +20864,42 @@ impl ServerImpl {
             ));
         }
         let deadline = forwarded_evaluation_deadline(&command);
-        match link.forward_instance_less_create(command, deadline).await {
-            Ok(r) if r.status == 200 => {
-                let body = r.body.unwrap_or(serde_json::Value::Null);
-                serde_json::from_value::<ForwardedEvaluationReply>(body)
-                    .map(|reply| InstanceLessOutcome {
-                        events: Arc::new(reply.events),
-                        decision_meta: reply.decision,
-                    })
-                    .map_err(|e| (500, format!("peer answered undecodable events: {e}")))
+        // #3692: tag the evaluation so a post-send transport failure can
+        // recover the committed outcome from a leader that dedupes.
+        let dedupe =
+            link.supports(nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_DEDUPE);
+        let forward_id = dedupe.then(|| uuid::Uuid::new_v4().to_string());
+        let used = link.clone();
+        let first =
+            link.forward_instance_less_create(command.clone(), forward_id.clone(), false, deadline);
+        let result = forward_evaluation_with_recovery(first, forward_id, |id, e| async move {
+            tracing::warn!(
+                node,
+                error = %e,
+                "forwarded evaluation outcome unknown; recovering it from the leader"
+            );
+            // A timed-out link stays cached as connected: retire exactly it
+            // so the recovery redials instead of reusing the stalled socket.
+            self.peers.drop_link_if_same(node, &used).await;
+            // Only a link that (still) advertises dedupe may carry the
+            // recovery: a node restarted on an older binary would ignore
+            // `recoverOnly` and apply the evaluation again.
+            match self.peer_link(node).await {
+                Ok(link)
+                    if link.supports(
+                        nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
+                    ) =>
+                {
+                    Some(
+                        link.forward_instance_less_create(command, Some(id), true, deadline)
+                            .await,
+                    )
+                }
+                _ => None,
             }
-            Ok(r) => Err(forwarded_evaluation_rejection(r.status, peer_detail(&r))),
-            Err(e) => Err(forwarded_evaluation_transport_error(&e)),
-        }
+        })
+        .await;
+        forwarded_evaluation_result(result)
     }
 
     /// Applies `command` on the partition owning `key` and returns its events +
@@ -37775,7 +38009,7 @@ struct InstanceLessOutcome {
 }
 
 /// The body of a `ForwardInstanceLessCreate` reply (#3680).
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ForwardedEvaluationReply {
     events: Vec<Event>,
     #[serde(default)]
@@ -37847,6 +38081,95 @@ fn forwarded_evaluation_rejection(status: u16, detail: String) -> (u16, String) 
         400 | 403 | 404 | 503 => (status, detail),
         _ => (500, detail),
     }
+}
+
+/// The gateway's outcome of a forwarded evaluation's (possibly recovered)
+/// peer exchange (#3680, #3692).
+fn forwarded_evaluation_result(
+    result: Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+) -> Result<InstanceLessOutcome, (u16, String)> {
+    match result {
+        Ok(r) if r.status == 200 => {
+            let body = r.body.unwrap_or(serde_json::Value::Null);
+            serde_json::from_value::<ForwardedEvaluationReply>(body)
+                .map(|reply| InstanceLessOutcome {
+                    events: Arc::new(reply.events),
+                    decision_meta: reply.decision,
+                })
+                .map_err(|e| (500, format!("peer answered undecodable events: {e}")))
+        }
+        Ok(r) => Err(forwarded_evaluation_rejection(r.status, peer_detail(&r))),
+        Err(e) => Err(forwarded_evaluation_transport_error(&e)),
+    }
+}
+
+/// Combines an unknown-outcome forward failure with its recovery attempt
+/// (#3692). Only a leader's answer replaces the original error: a skipped
+/// recovery (`None`: no link, or the link lacks dedupe) or ANY recovery
+/// transport failure — even a pre-send `NotSent` — keeps the original
+/// unknown-outcome error, since the first attempt may have committed and a
+/// retryable 503 would invite a duplicate evaluation.
+/// Sends a forwarded evaluation and, when its outcome is unknown after the
+/// send and it carries a forward id, recovers that outcome under the SAME id
+/// (#3692). `recover` gets the id and the first error's text and returns the
+/// recovery reply, or `None` when it could not send one.
+async fn forward_evaluation_with_recovery<F, R, RF>(
+    first: F,
+    forward_id: Option<String>,
+    recover: R,
+) -> Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>
+where
+    F: std::future::Future<
+            Output = Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+        >,
+    R: FnOnce(String, String) -> RF,
+    RF: std::future::Future<
+            Output = Option<
+                Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+            >,
+        >,
+{
+    match (first.await, forward_id) {
+        (Err(e), Some(id)) if e.outcome_unknown() => {
+            let recovery = recover(id, e.to_string()).await;
+            recovered_evaluation_result(e, recovery)
+        }
+        (first, _) => first,
+    }
+}
+
+/// The retained size of a leader-side forwarded evaluation outcome (#3692
+/// review): its encoded reply, or its error message.
+fn forwarded_evaluation_outcome_bytes(
+    outcome: &Result<ForwardedEvaluationReply, (u16, String)>,
+) -> usize {
+    match outcome {
+        Ok(reply) => serde_json::to_vec(reply).map_or(usize::MAX, |v| v.len()),
+        Err((_, message)) => message.len(),
+    }
+}
+
+fn recovered_evaluation_result(
+    first: nano_server_raft::peer::PeerError,
+    recovery: Option<Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>>,
+) -> Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError> {
+    match recovery {
+        Some(Ok(reply)) => Ok(reply),
+        Some(Err(_)) | None => Err(first),
+    }
+}
+
+/// A leader's answer to a recovery it cannot serve (#3692): it has no
+/// record of the forward id (never arrived, expired, or the leader
+/// restarted), or the apply vanished. Never a retryable 503: the evaluation
+/// may have been applied.
+fn forwarded_evaluation_unknown_on_leader() -> (u16, String) {
+    (
+        500,
+        "the partition leader has no record of this forwarded evaluation; the evaluation \
+         outcome is unknown (it may have been applied)"
+            .to_string(),
+    )
 }
 
 /// Maps a transport failure of a forwarded evaluation (#3680 review). An

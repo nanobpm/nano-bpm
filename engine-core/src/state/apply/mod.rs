@@ -257,9 +257,9 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
                     .staged_deployment_install_bytes
                     .saturating_add(record.install_record_frame_bytes());
             }
-            state
-                .staged_deployment_install
-                .extend(records.iter().cloned());
+            for record in records {
+                state.staged_deployment_install.push_back(record.clone());
+            }
         }
         // A leading record fragment (#2420): only marker-published units
         // carry fragments.

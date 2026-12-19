@@ -22,8 +22,6 @@
 //! pinned on its pending record when it starts, so a concurrent CRUD change
 //! never shifts the listener indices of an in-flight chain.
 
-use std::collections::BTreeMap;
-
 use crate::model::{TaskListener, TaskListenerEventType};
 
 /// Zeebe's default listener-job retries when a create/update omits `retries`.
@@ -169,9 +167,12 @@ pub struct GlobalTaskListenerState {
     /// The listeners, keyed by id.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(
+            default,
+            skip_serializing_if = "crate::shared_map::SharedMap::is_empty"
+        )
     )]
-    pub listeners: BTreeMap<String, GlobalTaskListener>,
+    pub listeners: crate::shared_map::SharedMap<String, GlobalTaskListener>,
     /// One-way: set by the first create and never cleared, so the retained
     /// log/snapshot keeps requiring `global-task-listeners-v1` of every peer
     /// after the last listener is deleted (rolling-upgrade gate).
