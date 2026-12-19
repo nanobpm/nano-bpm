@@ -1746,6 +1746,42 @@ impl Command {
         }
     }
 
+    /// Whether this command carries a *distribution* (#3606): a distributed
+    /// cluster-variable / global-listener copy stamped with an authoritative
+    /// revision, or an [`Command::AcknowledgeDistribution`]. A pre-#3606
+    /// binary decodes a revisioned copy by silently dropping the unknown
+    /// `revision` (applying it last-writer-wins) and cannot decode the
+    /// acknowledgement, so the transport stamps such an entry with the
+    /// config-distribution cluster version and an old decoder refuses it on
+    /// log reload. No legacy entry carries either shape, so retained legacy
+    /// logs keep their previous stamp. The single derivation.
+    pub fn carries_distribution_revision(&self) -> bool {
+        match self {
+            Command::AcknowledgeDistribution { .. } => true,
+            Command::CreateClusterVariable {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::DeleteClusterVariable {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::CreateGlobalTaskListener {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::DeleteGlobalTaskListener {
+                distributed: true,
+                revision,
+                ..
+            } => *revision != 0,
+            _ => false,
+        }
+    }
+
     /// Whether this command carries partition 0's identity revisions
     /// (#2803): an identity command that stamps them, or an install whose
     /// records (nested staged ones included) hold a stamped
