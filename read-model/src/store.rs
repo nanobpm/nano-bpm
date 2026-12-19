@@ -3530,6 +3530,7 @@ fn terminal_state_predicate(column: &str) -> String {
 /// may be undone by a later activation, which needs the row and its elements.
 /// Every eviction selection uses this, so a recoverable retirement is never
 /// pruned before it is authoritatively settled.
+#[cfg(feature = "native")]
 fn evictable_terminal_predicate(column: &str) -> String {
     format!("{} AND sweep_retired = 0", terminal_state_predicate(column))
 }
