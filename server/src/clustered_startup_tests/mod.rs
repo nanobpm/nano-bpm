@@ -16492,6 +16492,50 @@ async fn concurrent_duplicate_promotion_announcements_rebuild_the_receiver_once(
     }
 }
 
+/// #3590 review: an announcement whose rebuild queued behind the partition
+/// rebuild lock while a NEWER epoch was selected must not install its (older)
+/// receiver and acknowledge: the fence selection runs under the same lock as
+/// the receiver installation, so it sees the newer register and refuses.
+#[tokio::test]
+async fn an_announcement_superseded_while_queued_is_refused_not_installed() {
+    let (_node0, node1, part0, _part1) = two_node_p0_group(ReplicationMode::LeaderDurable).await;
+    let lock = node1.partition_rebuild_lock(0);
+    let held = lock.clone().lock_owned().await;
+    let older = {
+        let node1 = node1.clone();
+        tokio::spawn(async move { node1.handle_promotion(0, 7, 0).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    // A newer lineage is selected while the older handler is queued.
+    node1
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, (9, 2));
+    drop(held);
+    let acked = older.await.expect("handler task");
+    assert!(!acked, "a superseded announcement is never acknowledged");
+    assert_ne!(
+        node1.receiver_adopted_for(0),
+        Some((7, 0)),
+        "the superseded lineage's receiver is never installed"
+    );
+    assert_eq!(
+        node1
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&0)
+            .copied(),
+        Some((9, 2)),
+        "the newer register stands"
+    );
+    part0.raft.shutdown().await.ok();
+    if let Some(p) = node1.raft_registry().get(0) {
+        p.raft.shutdown().await.ok();
+    }
+}
+
 /// Defect-class guard (issue #53 follow-through): rebuilding a follower as a
 /// fresh receiver reverts its local log, and the leader's replication
 /// progress must NOT panic on that reversion (openraft's

@@ -407,13 +407,13 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
 
     // Refused on a voter, and while the voters are reachable.
     assert_eq!(
-        nodes[0].promote_observer().await.err(),
+        nodes[0].promote_observer(1).await.err(),
         Some(crate::ObserverPromotionError::Refused(
             PromotionRefusal::NotAnObserver
         ))
     );
     assert!(matches!(
-        observer.promote_observer().await.err(),
+        observer.promote_observer(1).await.err(),
         Some(crate::ObserverPromotionError::Refused(
             PromotionRefusal::VoterReachable(_)
         ))
@@ -439,6 +439,36 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         }
     }
 
+    // #3590 review: a generation whose epoch does not supersede a register
+    // this observer already saw is refused before any lineage changes, and
+    // the refusal names the minimum generation to choose.
+    let seen = 5 * crate::fence::RECOVERY_EPOCH_STRIDE;
+    observer
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(1, (seen, 1));
+    assert_eq!(
+        observer.promote_observer(5).await.err(),
+        Some(crate::ObserverPromotionError::Generation(
+            crate::fence::RecoveryGenerationError::NotAbove {
+                seen_epoch: seen,
+                min: 6
+            }
+        ))
+    );
+    for p in 0..3u64 {
+        assert!(
+            !observer.i_lead_raft(p),
+            "a refused generation changes nothing"
+        );
+    }
+    observer
+        .promotion_epoch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .remove(&1);
+
     // All-or-nothing: a failure on the last partition rolls back the ones
     // already promoted, so none is left promoted and writable.
     *observer
@@ -447,7 +477,7 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         .lock()
         .expect("probe lock") = Some(2);
     assert_eq!(
-        observer.promote_observer().await.err(),
+        observer.promote_observer(1).await.err(),
         Some(crate::ObserverPromotionError::Failed {
             partition: 2,
             rolled_back: vec![0, 1, 2],
@@ -476,7 +506,7 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         .expect("unseeded lock")
         .insert(1, None);
     assert_eq!(
-        observer.promote_observer().await.err(),
+        observer.promote_observer(1).await.err(),
         Some(crate::ObserverPromotionError::Refused(
             PromotionRefusal::PartitionUnseeded(1)
         ))
@@ -497,7 +527,7 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
     {
         let _in_flight = observer.observer_promotion.lock().await;
         assert_eq!(
-            observer.promote_observer().await.err(),
+            observer.promote_observer(1).await.err(),
             Some(crate::ObserverPromotionError::InProgress)
         );
     }
@@ -506,12 +536,12 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
     // cancelled right away: the promotion runs in its own task.
     let _cancelled = tokio::time::timeout(
         std::time::Duration::from_millis(1),
-        crate::promote_observer_handler(observer.clone()),
+        crate::promote_observer_handler(observer.clone(), Some("1")),
     )
     .await;
     let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
     let report = loop {
-        match observer.promote_observer().await {
+        match observer.promote_observer(1).await {
             Err(crate::ObserverPromotionError::InProgress)
                 if tokio::time::Instant::now() < deadline =>
             {
@@ -521,7 +551,7 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         }
     };
     // A repeated request returns the completed promotion, rebuilding nothing.
-    let again = observer.promote_observer().await.expect("idempotent");
+    let again = observer.promote_observer(1).await.expect("idempotent");
     assert_eq!(
         again
             .iter()
@@ -570,6 +600,55 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
         assert_eq!(obs_jobs(observer, p).await, 2, "p{p} takes writes");
     }
 
+    // A different generation is refused while the promotion is live.
+    assert_eq!(
+        observer.promote_observer(2).await.err(),
+        Some(crate::ObserverPromotionError::AlreadyPromoted { generation: 1 })
+    );
+
+    // #3590 review: a promoted lineage's core that shuts down is NOT rebuilt
+    // as an uninitialized receiver (it would sit leaderless while reporting
+    // recovered), and the stale report is no longer returned as success.
+    observer
+        .raft_registry()
+        .get(0)
+        .expect("promoted group")
+        .raft
+        .shutdown()
+        .await
+        .ok();
+    let recovered = observer.recover_shutdown_partitions_once().await;
+    assert!(
+        !recovered.contains(&0),
+        "a promoted lineage is never demoted to a receiver: {recovered:?}"
+    );
+    assert!(
+        observer
+            .raft_registry()
+            .get(0)
+            .is_some_and(|p| p.is_shutdown()),
+        "the dead core is left for the operator"
+    );
+    assert_eq!(
+        observer.promote_observer(1).await.err(),
+        Some(crate::ObserverPromotionError::Generation(
+            crate::fence::RecoveryGenerationError::NotAbove {
+                seen_epoch: crate::fence::RECOVERY_EPOCH_STRIDE,
+                min: 2
+            }
+        )),
+        "the stale report is not returned as success"
+    );
+    let repaired = observer
+        .promote_observer(2)
+        .await
+        .expect("re-promotion at a higher generation repairs the lineage");
+    assert!(repaired.iter().all(|r| r.promoted), "{repaired:?}");
+    for p in 0..3u64 {
+        assert!(observer.i_lead_raft(p), "the observer leads p{p} again");
+        assert_eq!(obs_jobs(observer, p).await, 2, "p{p} state kept");
+    }
+
     for node in &nodes {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {
@@ -610,7 +689,7 @@ async fn a_second_observer_is_not_promoted_over_a_reachable_promoted_observer() 
     }
     let (a, b) = (&nodes[3], &nodes[4]);
     let report = a
-        .promote_observer()
+        .promote_observer(1)
         .await
         .expect("observer A is promoted once every voter is lost");
     assert!(report.iter().all(|r| r.promoted), "{report:?}");
@@ -624,7 +703,7 @@ async fn a_second_observer_is_not_promoted_over_a_reachable_promoted_observer() 
         "observer B adopts A's lineage"
     );
     assert_eq!(
-        b.promote_observer().await.err(),
+        b.promote_observer(2).await.err(),
         Some(crate::ObserverPromotionError::Refused(
             PromotionRefusal::VoterReachable(3)
         )),
@@ -634,6 +713,51 @@ async fn a_second_observer_is_not_promoted_over_a_reachable_promoted_observer() 
         assert!(a.i_lead_raft(p), "A still leads p{p}");
         assert!(!b.i_lead_raft(p), "B leads nothing");
     }
+
+    // #3590 review: a lineage a promotion only STAGED (promoted locally, not
+    // yet published) is never advertised to a soliciting peer, so a later
+    // partition's failure can roll it back without any peer holding it.
+    {
+        let staged = crate::StagedObserverLineages::new(a.staged_observer_lineages.clone());
+        staged.stage(0);
+        {
+            let mut map = b.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+            map.remove(&0);
+            map.remove(&1);
+        }
+        a.answer_promotion_solicit(4).await;
+        assert!(
+            eventually(|| b
+                .promotion_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&1)
+                .is_some_and(|&(_, l)| l == 3))
+            .await,
+            "a published lineage is advertised"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(
+            b.promotion_epoch
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&0),
+            None,
+            "a staged lineage is not advertised"
+        );
+    }
+    // Published (the guard dropped): advertised again.
+    a.answer_promotion_solicit(4).await;
+    assert!(
+        eventually(|| b
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&0)
+            .is_some_and(|&(_, l)| l == 3))
+        .await,
+        "the lineage is advertised once published"
+    );
     for node in &nodes {
         for p in 0..3u64 {
             if let Some(part) = node.raft_registry().get(p) {
@@ -646,15 +770,17 @@ async fn a_second_observer_is_not_promoted_over_a_reachable_promoted_observer() 
 #[test]
 fn cluster_admin_cli_parses_promote_observer() {
     let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    let path = "/debug/cluster/promote-observer";
     assert_eq!(
         crate::parse_cluster_admin_args(&args(&[]), "8080"),
         Ok(None)
     );
     assert_eq!(
-        crate::parse_cluster_admin_args(&args(&["cluster", "promote-observer"]), "9"),
-        Ok(Some(
-            "http://127.0.0.1:9/debug/cluster/promote-observer".into()
-        ))
+        crate::parse_cluster_admin_args(
+            &args(&["cluster", "promote-observer", "--generation", "3"]),
+            "9"
+        ),
+        Ok(Some(format!("http://127.0.0.1:9{path}?generation=3")))
     );
     assert_eq!(
         crate::parse_cluster_admin_args(
@@ -662,17 +788,92 @@ fn cluster_admin_cli_parses_promote_observer() {
                 "cluster",
                 "promote-observer",
                 "--url",
-                "https://dr.example.com/"
+                "https://dr.example.com/",
+                "--generation",
+                "1",
             ]),
             "9"
         ),
-        Ok(Some(
-            "https://dr.example.com/debug/cluster/promote-observer".into()
-        ))
+        Ok(Some(format!("https://dr.example.com{path}?generation=1")))
     );
     assert!(crate::parse_cluster_admin_args(&args(&["cluster", "nope"]), "9").is_err());
     assert!(
-        crate::parse_cluster_admin_args(&args(&["cluster", "promote-observer", "--url"]), "9")
-            .is_err()
+        crate::parse_cluster_admin_args(
+            &args(&["cluster", "promote-observer", "--generation", "1", "--url"]),
+            "9"
+        )
+        .is_err()
     );
+}
+
+/// #3590 review: the recovery generation is never guessed. Without one (or
+/// with 0, a non-number, or a repeated flag) the CLI refuses and says how to
+/// choose it.
+#[test]
+fn cluster_admin_cli_requires_an_explicit_generation() {
+    let args = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+    for bad in [
+        &["cluster", "promote-observer"][..],
+        &["cluster", "promote-observer", "--url", "http://localhost:9"],
+        &["cluster", "promote-observer", "--generation", "0"],
+        &["cluster", "promote-observer", "--generation", "-1"],
+        &["cluster", "promote-observer", "--generation", "two"],
+        &["cluster", "promote-observer", "--generation"],
+        &[
+            "cluster",
+            "promote-observer",
+            "--generation",
+            "1",
+            "--generation",
+            "2",
+        ],
+    ] {
+        let err = crate::parse_cluster_admin_args(&args(bad), "9")
+            .expect_err("a missing or invalid generation is refused");
+        assert!(err.contains("--generation"), "{bad:?}: {err}");
+    }
+    let missing = crate::parse_cluster_admin_args(&args(&["cluster", "promote-observer"]), "9")
+        .expect_err("refused");
+    assert!(
+        missing.contains("higher than every generation used in an earlier"),
+        "the error says how to choose a generation: {missing}"
+    );
+}
+
+/// #3590 review: the endpoint refuses (400) a request without a valid
+/// generation before touching anything, with the same guidance.
+#[tokio::test]
+async fn promote_observer_endpoint_requires_an_explicit_generation() {
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    for raw in [None, Some("0"), Some("x"), Some("")] {
+        let resp = crate::promote_observer_handler(server.clone(), raw).await;
+        assert_eq!(resp.status(), http::StatusCode::BAD_REQUEST, "{raw:?}");
+        let body = axum::body::to_bytes(resp.into_body(), 1 << 16)
+            .await
+            .expect("body");
+        let body = String::from_utf8_lossy(&body);
+        assert!(body.contains("recovery generation"), "{raw:?}: {body}");
+    }
+}
+
+/// #3590 review: the promotion preflight counts a voter that ANSWERED and
+/// refused this observer's handshake (version, observer-set, feature
+/// mismatch, an HTTP rejection) as reachable, so the promotion fails closed
+/// beside a running voting cluster. Only a definite non-answer is unreachable.
+#[test]
+fn a_voter_refusing_the_handshake_counts_as_reachable() {
+    use nano_server_raft::peer::PeerError;
+    assert!(crate::promotion_witness_answered(&Ok(true)));
+    assert!(!crate::promotion_witness_answered(&Ok(false)));
+    assert!(crate::promotion_witness_answered(&Err(PeerError::Refused(
+        "observer set mismatch".into()
+    ))));
+    for e in [
+        PeerError::Connect("connection refused".into()),
+        PeerError::Closed,
+        PeerError::Timeout,
+        PeerError::NotSent,
+    ] {
+        assert!(!crate::promotion_witness_answered(&Err(e)));
+    }
 }

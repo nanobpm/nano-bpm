@@ -57,6 +57,11 @@ const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 500;
 pub enum PeerError {
     /// The WebSocket to the peer could not be established.
     Connect(String),
+    /// The peer ANSWERED the handshake but the link was refused: an HTTP
+    /// rejection (cluster secret, upgrade boundary), or a partition-count,
+    /// version, required-feature or observer-set mismatch (#3590). Unlike
+    /// [`PeerError::Connect`], the peer is alive.
+    Refused(String),
     /// The link closed (peer down, network drop) before the response arrived.
     Closed,
     /// No response within the request timeout.
@@ -72,6 +77,7 @@ impl std::fmt::Display for PeerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PeerError::Connect(e) => write!(f, "peer connect failed: {e}"),
+            PeerError::Refused(e) => write!(f, "peer refused the link: {e}"),
             PeerError::Closed => write!(f, "peer link closed before response"),
             PeerError::Timeout => write!(f, "peer request timed out"),
             PeerError::NotSent => {
@@ -94,9 +100,11 @@ impl PeerError {
     /// purpose: a new variant must make an explicit retryability decision.
     pub fn is_retryable(&self) -> bool {
         match self {
-            PeerError::Connect(_) | PeerError::Closed | PeerError::Timeout | PeerError::NotSent => {
-                true
-            }
+            PeerError::Connect(_)
+            | PeerError::Refused(_)
+            | PeerError::Closed
+            | PeerError::Timeout
+            | PeerError::NotSent => true,
         }
     }
 
@@ -116,8 +124,21 @@ impl PeerError {
     /// pre-send. Exhaustive on purpose.
     pub fn outcome_unknown(&self) -> bool {
         match self {
-            PeerError::Connect(_) | PeerError::NotSent => false,
+            PeerError::Connect(_) | PeerError::Refused(_) | PeerError::NotSent => false,
             PeerError::Closed | PeerError::Timeout => true,
+        }
+    }
+
+    /// Whether the failure proves the peer is ALIVE: it answered the
+    /// handshake and refused the link (#3590). Exhaustive on purpose: a
+    /// liveness probe that must fail closed (a manual observer promotion)
+    /// treats only a definite non-answer as unreachable.
+    pub fn peer_answered(&self) -> bool {
+        match self {
+            PeerError::Refused(_) => true,
+            PeerError::Connect(_) | PeerError::Closed | PeerError::Timeout | PeerError::NotSent => {
+                false
+            }
         }
     }
 
@@ -168,10 +189,11 @@ fn connect_error(e: tokio_tungstenite::tungstenite::Error) -> PeerError {
                 .as_deref()
                 .map(|b| String::from_utf8_lossy(b).into_owned())
                 .unwrap_or_default();
+            // The peer answered (with an HTTP rejection): it is alive.
             if body.is_empty() {
-                PeerError::Connect(format!("HTTP error: {status}"))
+                PeerError::Refused(format!("HTTP error: {status}"))
             } else {
-                PeerError::Connect(format!("HTTP error: {status}: {body}"))
+                PeerError::Refused(format!("HTTP error: {status}: {body}"))
             }
         }
         other => PeerError::Connect(other.to_string()),
@@ -598,7 +620,7 @@ impl PeerLink {
             &cluster_join::local_version_header(),
             header(cluster_join::CLUSTER_VERSION_HEADER).as_deref(),
         )
-        .map_err(|e| PeerError::Connect(e.to_string()))?;
+        .map_err(|e| PeerError::Refused(e.to_string()))?;
         // ADR 0072: refuse a peer whose observer set differs (only when it is
         // topology-aware, i.e. answered with its partition count).
         if let Some(local) = observers
@@ -608,7 +630,7 @@ impl PeerLink {
                 local,
                 header(cluster_join::CLUSTER_OBSERVERS_HEADER).as_deref(),
             )
-            .map_err(|e| PeerError::Connect(e.to_string()))?;
+            .map_err(|e| PeerError::Refused(e.to_string()))?;
         }
         // Disable Nagle on the peer socket: the Falcon protocol carries small,
         // latency-sensitive request/response frames (notably Raft AppendEntries),
@@ -3094,6 +3116,29 @@ mod tests {
         // Port 1 is privileged/unused — connect must fail, not hang.
         let err = PeerLink::connect("http://127.0.0.1:1").await;
         assert!(matches!(err, Err(PeerError::Connect(_))));
+    }
+
+    /// #3590 review: a peer that ANSWERS the handshake with an HTTP rejection
+    /// is alive ([`PeerError::Refused`], `peer_answered`), unlike a peer
+    /// that cannot be reached at all, so a fail-closed liveness probe never
+    /// mistakes a refusing voter for a lost one.
+    #[tokio::test]
+    async fn an_http_refusal_is_an_answer_and_a_dead_port_is_not() {
+        let resp = tokio_tungstenite::tungstenite::http::Response::builder()
+            .status(409)
+            .body(Some(b"version boundary".to_vec()))
+            .expect("response");
+        let refused = connect_error(tokio_tungstenite::tungstenite::Error::Http(Box::new(resp)));
+        assert!(matches!(&refused, PeerError::Refused(m) if m.contains("version boundary")));
+        assert!(refused.peer_answered());
+        let dead = PeerLink::connect("http://127.0.0.1:1")
+            .await
+            .err()
+            .expect("port 1 refuses");
+        assert!(!dead.peer_answered(), "{dead}");
+        for e in [PeerError::Closed, PeerError::Timeout, PeerError::NotSent] {
+            assert!(!e.peer_answered());
+        }
     }
 
     fn stalled_link() -> PeerLink {

@@ -77,12 +77,26 @@ partition (https://github.com/nanobpm/nano-bpm/issues/3590). It is an admin comm
 automatic**: failover, reclaim and hand-off still iterate the replica set only, so an observer
 never promotes itself.
 
-- **Command.** `POST /debug/cluster/promote-observer` on the observer (behind the same
+- **Command.** `POST /debug/cluster/promote-observer?generation=<N>` on the observer (behind the same
   authentication as every other route), or the CLI
-  `nanobpm-gateway-rest-server cluster promote-observer [--url <observer base URL>]`, which posts
+  `nanobpm-gateway-rest-server cluster promote-observer --generation <N> [--url <observer base URL>]`, which posts
   to it (sending `NANOBPM_API_TOKEN` as a bearer token when set). The response lists, per
   partition, the promotion epoch, whether the observer now leads it, and `appliedIndex`: the last
   entry of the lost lineage the observer had applied, i.e. the recovery point.
+- **Recovery generation.** The operator must supply the generation; it is never defaulted or
+  derived (a request without a positive one is refused, 400, with how to choose it). Generation
+  `N` promotes at epoch `N * 2^32` (`fence::recovery_epoch`). Two observers that last saw the
+  same epoch cannot tell their recoveries apart locally, so a derived epoch could tie and the
+  lower node id would win, leaving the later recovery unable to fence the earlier one. The
+  operator therefore gives every promotion a generation higher than every earlier one in the
+  cluster; the highest wins. A generation whose epoch does not supersede the register the
+  observer already saw is refused (409) before anything changes, naming the minimum. A repeated
+  request with the same generation returns the completed report while that promotion is still
+  live; once a promoted lineage's core has shut down (it is not rebuilt as a receiver) the
+  operator re-runs the command with a higher generation.
+- **Liveness probe.** A voter that answers the observer's handshake and refuses the link
+  (version, observer-set or required-feature mismatch, an HTTP rejection) is alive, so it counts
+  as reachable and refuses the promotion. Only a voter that does not answer counts as lost.
 - **Refusal.** One pure kernel (`nano_server_runtime::observer_promotion::decide_promotion`)
   decides. The request is refused (409) on a node that is not an observer, and while **any**
   voter is reachable: a reachable voter means the voting cluster can still recover itself, and a
@@ -90,13 +104,14 @@ never promotes itself.
 - **All-or-nothing.** Before any lineage changes, a preflight
   (`observer_promotion::preflight_partitions`) refuses the request (409) if the observer hosts no
   replica of some partition, or its replica is divergence-latched. Then every partition is
-  promoted **locally** first, without telling any peer. If one fails, every partition touched so
+  promoted **locally** first, without telling any peer: a staged lineage is hidden from solicit
+  answers and learner reconciliation until every partition succeeds. If one fails, every partition touched so
   far is rolled back to a leaderless receiver, the request answers 500 naming the failed
   partition, and nothing was announced; the operator retries. Only when every partition is
   promoted is each one announced and its members re-added. After a rollback, a retry reports
   `appliedIndex` as unknown (the engine state is kept, the lost lineage's index is not).
 - **Lineage.** For each partition the observer forms a fresh single-voter group on its applied
-  state, at the next promotion epoch, exactly as a `leader-durable` failover does
+  state, at the generation's epoch, exactly as a `leader-durable` failover does
   (`promote_partition`), in both replication modes. `change_voters_to` on the old group is not
   usable: it needs a commit by a voter quorum, and the precondition is that no voter answers.
 - **Fencing.** The promotion is announced at its epoch, and a fence loop on the promoted observer
