@@ -2372,7 +2372,7 @@ impl PeerSet {
                     if !self.meets_requirements(&link) {
                         drop(links);
                         link.retire_app_lane().await;
-                        return Err(PeerError::Connect(format!(
+                        return Err(PeerError::Refused(format!(
                             "node {node_id} does not advertise a required cluster feature"
                         )));
                     }
