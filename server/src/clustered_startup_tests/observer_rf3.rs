@@ -1139,16 +1139,42 @@ async fn observer_gateway_forwards_decision_and_conditional_evaluations_to_a_vot
 #[test]
 fn voters_without_observers_demotes_only_observers() {
     use crate::voters_without_observers as v;
-    assert_eq!(v(&[0, 1, 2], &[], &[3]), None);
-    assert_eq!(v(&[0, 1, 3], &[], &[3]), Some(vec![0, 1]));
-    assert_eq!(v(&[], &[], &[3]), None);
+    assert_eq!(v(&[0, 1, 2], &[], 0, &[3]), None);
+    assert_eq!(v(&[0, 1, 3], &[], 0, &[3]), Some(vec![0, 1]));
+    assert_eq!(v(&[], &[], 0, &[3]), None);
     // Sole voter is an observer, no eligible learner: never empty the set.
-    assert_eq!(v(&[3], &[], &[3]), None);
-    assert_eq!(v(&[3], &[(4, 9)], &[3, 4]), None);
-    // Sole voter is an observer: transfer voting to the most caught-up
+    assert_eq!(v(&[3], &[], 9, &[3]), None);
+    assert_eq!(v(&[3], &[(4, 9)], 9, &[3, 4]), None);
+    // Sole voter is an observer: transfer voting to a fully caught-up
     // non-observer learner (ties to the lowest id), never to an observer.
-    assert_eq!(v(&[3], &[(1, 5), (2, 9), (4, 99)], &[3, 4]), Some(vec![2]));
-    assert_eq!(v(&[3], &[(2, 7), (1, 7)], &[3]), Some(vec![1]));
+    assert_eq!(
+        v(&[3], &[(1, 5), (2, 9), (4, 99)], 9, &[3, 4]),
+        Some(vec![2])
+    );
+    assert_eq!(v(&[3], &[(2, 7), (1, 7)], 7, &[3]), Some(vec![1]));
+    // #3620 review: a lagging or never-replicated learner (likely
+    // unreachable) is not eligible; the group stays fenced instead.
+    assert_eq!(v(&[3], &[(1, 5), (2, 8)], 9, &[3]), None);
+    assert_eq!(v(&[3], &[(1, 0)], 0, &[3]), None);
+}
+
+/// #3620 review: a configured observer never serves its led partitions, so a
+/// stale sole-voter observer that cannot yet hand off voting is fenced from
+/// proposing mutations (clock tick, activation). Red before the fix:
+/// `led_partitions` had no observer gate.
+#[test]
+fn observer_never_serves_led_partitions() {
+    let topo = |node_id: u32| cluster::Topology {
+        node_id,
+        peers: (0..4)
+            .map(|i| format!("http://localhost:{}", 9000 + i))
+            .collect(),
+        num_partitions: 3,
+        replication_factor: 3,
+        observers: vec![3],
+    };
+    assert!(!crate::node_may_serve_led_partitions(&topo(3)));
+    assert!(crate::node_may_serve_led_partitions(&topo(0)));
 }
 
 /// #3620 review: the observer reconciliation (whose first step demotes

@@ -27760,11 +27760,13 @@ impl ServerImpl {
         // Non-voting learners with their matched log index (leader-only), so a
         // group whose every voter is an observer can hand voting to the most
         // caught-up eligible learner instead of keeping the observer voting.
-        let learners: Vec<(u64, u64)> = {
+        let (last_log, learners): (u64, Vec<(u64, u64)>) = {
             let metrics = part.raft.metrics();
             let m = metrics.borrow();
+            let last_log = m.last_log_index.unwrap_or(0);
             let repl = m.replication.as_ref();
-            m.membership_config
+            let learners = m
+                .membership_config
                 .membership()
                 .learner_ids()
                 .map(|n| {
@@ -27774,23 +27776,37 @@ impl ServerImpl {
                         .unwrap_or(0);
                     (n, matched)
                 })
-                .collect()
+                .collect();
+            (last_log, learners)
         };
         let observer_votes = voters
             .iter()
             .any(|v| topology.observers.iter().any(|o| u64::from(*o) == *v));
         if observer_votes
-            && voters_without_observers(&voters, &learners, &topology.observers).is_none()
+            && voters_without_observers(&voters, &learners, last_log, &topology.observers).is_none()
         {
             tracing::error!(
                 "raft: partition {p}'s voters {voters:?} are all configured observers and no \
                  eligible non-observer learner exists to take over voting; the group stays \
-                 fenced on the observer until a voting replica rejoins (ADR 0072)"
+                 fenced (an observer never serves its led partitions) until a voting replica \
+                 rejoins and catches up (ADR 0072)"
             );
             return true;
         }
-        if let Some(keep) = voters_without_observers(&voters, &learners, &topology.observers) {
-            match part.change_voters_to(keep.clone()).await {
+        if let Some(keep) =
+            voters_without_observers(&voters, &learners, last_log, &topology.observers)
+        {
+            // Bounded: a transfer target that went offline, or a lost quorum,
+            // must not wedge the sequential reconciliation of other partitions.
+            // An unfinished (joint) change is re-driven on the next tick, which
+            // reads the joint voter set and re-issues the same target.
+            match tokio::time::timeout(OBSERVER_DEMOTE_TIMEOUT, part.change_voters_to(keep.clone()))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "timed out after {OBSERVER_DEMOTE_TIMEOUT:?}; retried next tick"
+                    ))
+                }) {
                 Ok(()) => tracing::warn!(
                     "raft: node {} demoted configured observer(s) from partition {p}'s voters \
                      {voters:?} -> {keep:?} (ADR 0072)",
@@ -30344,9 +30360,17 @@ impl ServerImpl {
     /// paths (activation, clock tick) fan out over THIS set so serving follows
     /// leadership, not static ownership — the new leader of a failed partition
     /// drives its jobs and timers.
+    ///
+    /// ADR 0072 (#3620): a configured OBSERVER never serves, even when a stale
+    /// membership left it voting and it won (or kept) leadership — this is the
+    /// fence for a group whose voting cannot yet be transferred off it.
     fn led_partitions(&self) -> Vec<u64> {
-        let node_id = self.engine.topology().node_id as u64;
-        (0..self.engine.topology().num_partitions)
+        let topology = self.engine.topology();
+        if !node_may_serve_led_partitions(topology) {
+            return Vec::new();
+        }
+        let node_id = topology.node_id as u64;
+        (0..topology.num_partitions)
             .filter(|&p| {
                 self.raft.get(p).is_some_and(|part| {
                     part.raft.metrics().borrow().current_leader == Some(node_id)
@@ -41294,6 +41318,16 @@ fn observer_learner_reconcile_partitions(topology: &cluster::Topology) -> Vec<u6
     topology.hosted_partitions()
 }
 
+/// Upper bound on one partition's observer-demotion membership change (#3620).
+const OBSERVER_DEMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// ADR 0072 serving fence (#3620): whether this node may serve (activate jobs,
+/// tick timers) the partitions it leads. A configured observer never may, so a
+/// stale membership that still has it voting cannot let it propose mutations.
+fn node_may_serve_led_partitions(topology: &cluster::Topology) -> bool {
+    !topology.is_observer(topology.node_id)
+}
+
 /// ADR 0072 membership validation (#3620): the voter set partition leaders
 /// must converge to when a configured `observers` node is among `voters` —
 /// the voters minus every observer — or `None` when no observer votes.
@@ -41302,12 +41336,16 @@ fn observer_learner_reconcile_partitions(topology: &cluster::Topology) -> Vec<u6
 /// owner is now an observer and was re-replicated its old membership), voting
 /// is TRANSFERRED to the most caught-up non-observer learner (`learners` is
 /// `(node, matched log index)`; ties go to the lowest id) rather than leaving
-/// the observer voting. `None` there only when no eligible learner exists, in
+/// the observer voting. Only a learner that has acknowledged the leader's
+/// whole log (`matched >= last_log`, and a non-empty log) is eligible: a
+/// lagging or never-replicated learner is likely unreachable and would leave
+/// the change waiting on a quorum it cannot form. `None` there only when no eligible learner exists, in
 /// which case the caller must fence (log) instead of emptying the voter set.
 /// Pure, so the decision is unit-tested.
 fn voters_without_observers(
     voters: &[u64],
     learners: &[(u64, u64)],
+    last_log: u64,
     observers: &[u32],
 ) -> Option<Vec<u64>> {
     let is_observer = |v: &u64| observers.iter().any(|o| u64::from(*o) == *v);
@@ -41320,7 +41358,7 @@ fn voters_without_observers(
     }
     let mut best: Option<(u64, u64)> = None;
     for &(n, matched) in learners {
-        if is_observer(&n) || voters.contains(&n) {
+        if is_observer(&n) || voters.contains(&n) || matched == 0 || matched < last_log {
             continue;
         }
         best = match best {
