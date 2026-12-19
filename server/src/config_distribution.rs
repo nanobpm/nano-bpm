@@ -74,9 +74,22 @@ impl ServerImpl {
                         .to_string(),
                 ));
             };
-            let Some(pending) = tokio::time::timeout(
+            // The journal applies an entry to engine state before its write
+            // is durable, so the snapshot may hold a concurrent authoritative
+            // write whose persistence is still pending, failed or timed out.
+            // Take a durability barrier in the same critical section (as
+            // `drain_resource_deletion_release_outbox_pass` does): it
+            // resolves only once every write enqueued before the snapshot is
+            // durable, and fails closed when the writer is gone. Nothing is
+            // distributed unless it does, so no recipient ever persists a
+            // revision partition 0 could lose on restart.
+            let Some((pending, barrier)) = tokio::time::timeout(
                 crate::ENGINE_HEALTH_PROBE_BOUND,
-                handle.try_with(|j| j.engine().pending_distributions()),
+                handle.try_with(|j| {
+                    let pending = j.engine().pending_distributions();
+                    let barrier = (!pending.is_empty()).then(|| j.barrier());
+                    (pending, barrier)
+                }),
             )
             .await
             .ok()
@@ -86,6 +99,20 @@ impl ServerImpl {
                     "partition 0's pending distributions could not be read".to_string(),
                 ));
             };
+            if let Some(barrier) = barrier {
+                let durable =
+                    tokio::time::timeout(crate::ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
+                        .await
+                        .unwrap_or(false);
+                if !durable {
+                    return Err((
+                        503,
+                        "partition 0's pending configuration writes are not yet durable; \
+                         the distribution stays pending and will be resumed"
+                            .to_string(),
+                    ));
+                }
+            }
             let partitions = self.engine.partition_count() as u64;
             let mut acknowledged = 0;
             for distribution in pending {

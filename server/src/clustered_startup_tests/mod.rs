@@ -27298,3 +27298,79 @@ fn observer_definition_mirror_token_tracks_every_mirror_input() {
         seen.push(t);
     }
 }
+
+/// #3606 review regression: the journal applies an entry to engine state
+/// before its write is durable, so partition 0's pending-distribution
+/// snapshot can hold an authoritative configuration write whose persistence
+/// failed. The distributor must not fan it out: with partition 0's writer
+/// gone, no copy reaches partition 1 and the record stays pending, so no
+/// recipient persists a revision partition 0 could lose on restart.
+#[tokio::test]
+async fn config_distribution_waits_for_partition_zero_durability() {
+    let dir = std::env::temp_dir().join(format!(
+        "nanobpmn-3606-config-barrier-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://n0".into()],
+        num_partitions: 2,
+        replication_factor: 1,
+        observers: Vec::new(),
+    };
+    let owned = topology.local_partitions();
+    let varstore = Arc::new(varstore::VarStore::open(None).unwrap());
+    let (writer, recovery) =
+        SharedWriter::open_segmented(&dir, &owned, 2, Some(&varstore)).unwrap();
+    let mut engines: std::collections::HashMap<u64, nanobpmn_engine_core::Engine> =
+        recovery.engines.into_iter().collect();
+    let journals: Vec<Journal> = owned
+        .iter()
+        .map(|&p| {
+            let engine = engines
+                .remove(&p)
+                .unwrap_or_else(|| nanobpmn_engine_core::Engine::with_partition(p));
+            Journal::from_engine_shared(p, engine, true, &writer)
+        })
+        .collect();
+    let server = build_server_in_memory(journals, topology);
+    apply_on_partition(
+        &server,
+        0,
+        Command::CreateClusterVariable {
+            tenant_id: None,
+            name: "limit".into(),
+            value: nanobpmn_engine_core::Value::number(1.0),
+            kind: nanobpmn_engine_core::ClusterVariableKind::Json,
+            metadata: std::collections::BTreeMap::new(),
+            distributed: false,
+            revision: 0,
+        },
+    )
+    .await;
+    server
+        .engine_handle_for(0)
+        .expect("single node hosts all")
+        .with(|j| j.kill_writer())
+        .await;
+
+    assert!(
+        server.distribute_pending().await.is_err(),
+        "distribution must fail closed while partition 0 is not durable"
+    );
+    let on_one = server
+        .engine_handle_for(1)
+        .expect("single node hosts all")
+        .with(|j| j.engine().cluster_variables().get(None, "limit").is_some())
+        .await;
+    assert!(!on_one, "a copy must not outrun partition 0's durability");
+    let still_pending = server
+        .engine_handle_for(0)
+        .expect("single node hosts all")
+        .with(|j| j.engine().pending_distributions().len())
+        .await;
+    assert_eq!(still_pending, 1, "the record stays pending for the resumer");
+    let _ = std::fs::remove_dir_all(&dir);
+}

@@ -632,3 +632,52 @@ fn pending_distributions_converge_a_follower_and_drain_on_ack() {
     }
     assert!(p0.pending_distributions().is_empty());
 }
+
+/// #3606: a revisioned configuration write (cluster variable or global
+/// listener) advances the snapshot format to the current one, and keeps it
+/// there after delete and snapshot recovery — so a rolled-back binary
+/// refuses the snapshot (FormatMismatch) instead of silently dropping the
+/// revisions, tombstones and pending distributions once the version-fenced
+/// log entries have been compacted away.
+#[test]
+fn config_distribution_advances_the_snapshot_format_stickily() {
+    let mut engine = Engine::new();
+    assert!(engine.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+    engine
+        .apply_command(create(None, "limit", Value::number(1.0), false))
+        .unwrap();
+    assert!(engine.config_distribution_ever_used());
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    engine
+        .apply_command(Command::DeleteClusterVariable {
+            tenant_id: None,
+            name: "limit".into(),
+            distributed: false,
+            revision: 0,
+        })
+        .unwrap();
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION,
+        "sticky across delete (the tombstone must survive)"
+    );
+    #[cfg(feature = "serde")]
+    {
+        let restored = Engine::from_snapshot(engine.snapshot());
+        assert_eq!(
+            restored.state().snapshot_format_version(),
+            crate::SNAPSHOT_FORMAT_VERSION,
+            "sticky across snapshot recovery (the compacted-log case)"
+        );
+    }
+    // The global-listener counter alone also fences.
+    let mut listeners = Engine::new();
+    listeners.state_mut().global_task_listeners.revision = 1;
+    assert_eq!(
+        listeners.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+}
