@@ -1,0 +1,216 @@
+//! Deterministic nwf-scale read-model fixture (epic #3641).
+//!
+//! Builds a file-backed read-model database shaped like a long-running
+//! workforce deployment: many completed element instances and jobs with few
+//! open, plus agent instances carrying ~25 KB prompt blobs. Every value is a
+//! pure function of the row index, so two runs produce byte-identical tables
+//! and benchmark numbers are comparable across commits.
+//!
+//! It is shared by path (`#[path]`), not as a crate: the read-model smoke test
+//! (`read-model/tests/nwf_fixture.rs`) builds it at [`Scale::SMOKE`], and the
+//! server's search-route benchmark (`server/benches/search_routes.rs`) builds
+//! it at [`Scale::NWF`].
+//!
+//! Rows are written with plain `INSERT`s on a separate connection after
+//! [`ReadStore::open`] has created the schema, then the store is reopened, so
+//! the fixture exercises exactly the tables and indexes production reads.
+
+#![allow(dead_code, reason = "each consumer uses a different subset")]
+
+use std::path::Path;
+
+use nanobpmn_read_model::ReadStore;
+use nanobpmn_read_model::query::rusqlite::{self, Connection, params};
+
+/// Row counts of one fixture.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Scale {
+    pub process_instances: u64,
+    pub element_instances: u64,
+    pub jobs: u64,
+    /// Jobs left open (`Created`); the rest are `Completed`.
+    pub open_jobs: u64,
+    pub agent_instances: u64,
+    /// Bytes of the `system_prompt` blob on each agent instance.
+    pub agent_blob_bytes: usize,
+}
+
+impl Scale {
+    /// The nwf-scale shape: ~1.5M element instances, ~600k jobs (few open),
+    /// ~20k agent instances of ~25 KB each.
+    pub const NWF: Scale = Scale {
+        process_instances: 100_000,
+        element_instances: 1_500_000,
+        jobs: 600_000,
+        open_jobs: 500,
+        agent_instances: 20_000,
+        agent_blob_bytes: 25_000,
+    };
+
+    /// A tiny shape with the same proportions, for tests.
+    pub const SMOKE: Scale = Scale {
+        process_instances: 100,
+        element_instances: 1_500,
+        jobs: 600,
+        open_jobs: 5,
+        agent_instances: 20,
+        agent_blob_bytes: 2_500,
+    };
+
+    /// `NANOBPMN_BENCH_SCALE=smoke` selects [`Scale::SMOKE`]; anything else
+    /// (or unset) is [`Scale::NWF`].
+    pub fn from_env() -> Scale {
+        match std::env::var("NANOBPMN_BENCH_SCALE").as_deref() {
+            Ok("smoke") => Scale::SMOKE,
+            _ => Scale::NWF,
+        }
+    }
+}
+
+/// Key ranges: disjoint so a key identifies its table, as in production.
+pub const PI_BASE: i64 = 1 << 40;
+pub const EI_BASE: i64 = 2 << 40;
+pub const JOB_BASE: i64 = 3 << 40;
+pub const AGENT_BASE: i64 = 4 << 40;
+
+/// Fixed epoch for every timestamp (2026-01-01T00:00:00Z).
+pub const T0_MS: i64 = 1_767_225_600_000;
+
+/// Process definitions the instances spread over.
+pub const DEFINITIONS: u64 = 8;
+
+/// Job types the jobs spread over.
+pub const JOB_TYPES: u64 = 16;
+
+/// The process instance key element instance / job / agent `i` belongs to.
+pub fn instance_of(i: u64, scale: &Scale) -> i64 {
+    PI_BASE + (i % scale.process_instances.max(1)) as i64
+}
+
+fn definition_of(pi: u64) -> u64 {
+    pi % DEFINITIONS
+}
+
+/// Builds the fixture at `path` (which must not exist yet) and returns the
+/// opened store.
+pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
+    drop(ReadStore::open(Some(path))?);
+    let mut conn = Connection::open(path)?;
+    conn.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = OFF;")?;
+    let tx = conn.transaction()?;
+    {
+        let mut pi = tx.prepare(
+            "INSERT INTO process_instances (key, process_id, process_definition_id, \
+             process_definition_key, version, state, start_date_ms, has_incident, tags, \
+             end_date_ms) VALUES (?1, ?2, ?2, ?3, 1, ?4, ?5, 0, '[]', ?6)",
+        )?;
+        for i in 0..scale.process_instances {
+            let def = definition_of(i);
+            let open = i % 50 == 0;
+            let start = T0_MS + i as i64 * 1_000;
+            pi.execute(params![
+                PI_BASE + i as i64,
+                format!("process-{def}"),
+                (1_000 + def).to_string(),
+                if open { 0 } else { 1 },
+                start,
+                if open { None } else { Some(start + 60_000) },
+            ])?;
+        }
+        let mut ei = tx.prepare(
+            "INSERT INTO element_instances (element_instance_key, instance_key, \
+             process_definition_id, process_definition_key, element_id, element_type, state, \
+             start_date_ms, end_date_ms, scope_key) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?2)",
+        )?;
+        for i in 0..scale.element_instances {
+            let pi_key = instance_of(i, scale);
+            let def = definition_of((pi_key - PI_BASE) as u64);
+            let open = i % 1_000 == 0;
+            let start = T0_MS + i as i64 * 10;
+            ei.execute(params![
+                EI_BASE + i as i64,
+                pi_key,
+                format!("process-{def}"),
+                (1_000 + def).to_string(),
+                format!("task-{}", i % 12),
+                if i % 3 == 0 {
+                    "SERVICE_TASK"
+                } else {
+                    "USER_TASK"
+                },
+                if open { 0 } else { 1 },
+                start,
+                if open { None } else { Some(start + 5) },
+            ])?;
+        }
+        let mut job = tx.prepare(
+            "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, job_type, \
+             state, retries, process_definition_id, process_definition_key, created_at_ms, \
+             end_ms) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 3, ?7, ?8, ?9, ?10)",
+        )?;
+        // Open jobs are spread evenly through the key range so neither end of
+        // a key-ordered scan finds them all at once.
+        let stride = (scale.jobs / scale.open_jobs.max(1)).max(1);
+        for i in 0..scale.jobs {
+            let pi_key = instance_of(i, scale);
+            let def = definition_of((pi_key - PI_BASE) as u64);
+            let open = i % stride == 0 && i / stride < scale.open_jobs;
+            let created = T0_MS + i as i64 * 20;
+            job.execute(params![
+                JOB_BASE + i as i64,
+                pi_key,
+                EI_BASE + (i % scale.element_instances.max(1)) as i64,
+                format!("task-{}", i % 12),
+                format!("job-type-{}", i % JOB_TYPES),
+                if open { 0 } else { 4 },
+                format!("process-{def}"),
+                (1_000 + def).to_string(),
+                created,
+                if open { None } else { Some(created + 7) },
+            ])?;
+        }
+        let mut agent = tx.prepare(
+            "INSERT INTO agent_instances (agent_instance_key, element_instance_key, element_id, \
+             process_instance_key, root_process_instance_key, process_definition_key, \
+             process_definition_id, tenant_id, status, agent_type, system_prompt, \
+             creation_date_ms, last_updated_date_ms) \
+             VALUES (?1, ?2, 'agent', ?3, ?3, ?4, ?5, '<default>', ?6, 'ai-agent', ?7, ?8, ?8)",
+        )?;
+        for i in 0..scale.agent_instances {
+            let pi_key = instance_of(i, scale);
+            let def = definition_of((pi_key - PI_BASE) as u64);
+            agent.execute(params![
+                AGENT_BASE + i as i64,
+                EI_BASE + (i % scale.element_instances.max(1)) as i64,
+                pi_key,
+                (1_000 + def) as i64,
+                format!("process-{def}"),
+                if i % 100 == 0 { "RUNNING" } else { "COMPLETED" },
+                blob(i, scale.agent_blob_bytes),
+                T0_MS + i as i64 * 1_000,
+            ])?;
+        }
+    }
+    tx.commit()?;
+    conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")?;
+    drop(conn);
+    ReadStore::open(Some(path))
+}
+
+/// A deterministic, non-repeating-prefix text blob of `len` bytes.
+fn blob(i: u64, len: usize) -> String {
+    let mut s = format!("agent {i} system prompt: ");
+    let mut x = i.wrapping_mul(6_364_136_223_846_793_005).wrapping_add(1);
+    while s.len() < len {
+        x = x
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        s.push(char::from(b'a' + (x >> 59) as u8 % 26));
+        if x.is_multiple_of(7) {
+            s.push(' ');
+        }
+    }
+    s.truncate(len);
+    s
+}

@@ -537,6 +537,10 @@ out=$$(cd "$$d" && rustup run $(FMT_TOOLCHAIN) cargo fmt 2>&1); rc=$$?; \
 		[ $$rc -eq 0 ] || exit 1; \
 	done'
 
+.PHONY: bench-search-routes
+bench-search-routes: ## nwf-scale search-route benchmark (#3641); NANOBPMN_BENCH_SCALE=smoke for a quick run
+	cd server && cargo bench --bench search_route_bench
+
 .PHONY: fmt-check
 fmt-check: ## Verify formatting with the pinned nightly rustfmt (CI gate; fails on drift)
 	@./scripts/with-fmt-stubs.sh sh -c 'for d in $(FMT_CRATES); do \

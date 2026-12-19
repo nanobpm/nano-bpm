@@ -17,6 +17,7 @@ impl ServerImpl {
     ) -> Result<apis::job::SearchJobsResponse, ()> {
         use apis::job::SearchJobsResponse as Resp;
 
+        let started = std::time::Instant::now();
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
         // Indexed candidates (#1890); the shared matcher still runs over them.
         let jobs = match filter {
@@ -54,6 +55,17 @@ impl ServerImpl {
             .into_iter()
             .map(|job| job_search_result(job, &roots))
             .collect();
+        // Per-route metrics + slow-query WARN (#3641). Until this route moves
+        // onto the query layer, its "scan" is every candidate row loaded.
+        crate::search::observe_query(
+            "searchJobs",
+            &nanobpmn_read_model::query::QueryStats {
+                rows_scanned: jobs.len() as u64,
+                rows_returned: items.len() as u64,
+                ..Default::default()
+            },
+            started.elapsed(),
+        );
 
         Ok(Resp::Status200_TheJobSearchResult(
             models::JobSearchQueryResult::new(page.response, items),
