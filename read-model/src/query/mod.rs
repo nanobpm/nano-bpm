@@ -23,7 +23,7 @@ pub mod testing;
 
 pub use compiler::{
     CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, compile, eval_predicate,
-    like_matches, value_cmp,
+    like_matches, validate, value_cmp,
 };
 pub use error::ReadModelError;
 pub use field::{ALL_OPS, ColumnType, FieldDecl, INDEX_PREFIX, IndexDecl, Op, ResourceDecl, Value};
