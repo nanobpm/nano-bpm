@@ -408,6 +408,23 @@ pub fn router(login: Arc<ConsoleLogin>) -> axum::Router {
     }
 }
 
+/// The router mounted when console login is OFF: only
+/// `GET /console/auth/config`, answering an explicit `{"loginEnabled":false}`
+/// (#2854). The console treats any other answer — a `404` or an HTML page from
+/// a proxy in front of the gateway — as a failed read and retries, so a
+/// transient proxy error can never be cached as "no login, no app origin".
+pub fn disabled_router() -> axum::Router {
+    axum::Router::new().route(
+        "/console/auth/config",
+        axum::routing::get(|| async {
+            (
+                [(header::CACHE_CONTROL, "no-store")],
+                axum::Json(serde_json::json!({ "loginEnabled": false })),
+            )
+        }),
+    )
+}
+
 /// A safe post-login target: a console SPA page under `/console`. Never the
 /// login routes, the JSON API (`/console/api/…`) or app-view proxy
 /// (`/console/app-view…`) — a cross-site login link must not become a

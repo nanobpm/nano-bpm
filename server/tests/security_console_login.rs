@@ -465,8 +465,9 @@ async fn loopback_is_unchanged_without_a_login_provider() {
         .send()
         .await
         .unwrap();
-    // Without the routes the path is a 404, or the console SPA's fallback
-    // page with the `console` feature: never the login config.
-    let body = r.text().await.unwrap();
-    assert!(!body.contains("loginEnabled"), "no login routes: {body}");
+    // Without login the path answers an explicit `loginEnabled: false`
+    // (#2854), so the console never mistakes a proxy's 404 for "no login".
+    assert_eq!(r.status(), 200);
+    let body: serde_json::Value = r.json().await.unwrap();
+    assert_eq!(body, serde_json::json!({ "loginEnabled": false }));
 }

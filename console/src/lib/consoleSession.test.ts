@@ -34,7 +34,10 @@ afterEach(() => resetConsoleSessionForTests());
 
 describe("console session (#2706)", () => {
   it("is off when the gateway has no login routes", async () => {
-    assert.equal(await fetchLoginConfig(() => json(404, {})), null);
+    assert.equal(
+      await fetchLoginConfig(() => json(200, { loginEnabled: false })),
+      null,
+    );
     assert.equal(
       await fetchLoginConfig(() => Promise.reject(new Error("x"))),
       null,
@@ -170,6 +173,9 @@ describe("console session (#2706)", () => {
       await loadLoginConfig(() => json(200, { loginEnabled: false })),
       null,
     );
+    // #2854: a 404 (e.g. a proxy in front of the gateway) is a failed read the
+    // caller retries, never "login disabled"; the gateway says so explicitly.
+    await assert.rejects(loadLoginConfig(() => json(404, {})), /HTTP 404/);
   });
 
   it("a config read that stalls (headers sent, body never ends) times out", async () => {

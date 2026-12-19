@@ -433,6 +433,8 @@ pub async fn run(
         app = app.merge(nano_server_net::security::console_login::router(
             Arc::clone(login),
         ));
+    } else {
+        app = app.merge(nano_server_net::security::console_login::disabled_router());
     }
     // Same local-operator boundary as the gateway console (issue #2299).
     let app = crate::local_operator::apply_console_access_policy(app);

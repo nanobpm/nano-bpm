@@ -216,7 +216,10 @@ export default defineConfig({
       // `/console/auth` — the login routes and `/console/auth/config`, which
       //     the app view reads (#2854) before mounting its frame; without the
       //     proxy the SPA fallback HTML answers it and the frame never mounts.
-      "/console/auth": { target: backend, changeOrigin: true },
+      //     Unlike the others it keeps the browser-facing `Host`
+      //     (`changeOrigin: false`): sign-in and logout check `Origin` against
+      //     `Host`, and a rewritten `Host` would fail that check with a 403.
+      "/console/auth": { target: backend, changeOrigin: false },
       "/v2": { target: backend, changeOrigin: true },
     },
   },

@@ -54,9 +54,8 @@ export const LOGIN_CONFIG_DEADLINE_MS = 10_000;
 
 /**
  * The login configuration, or `null` when the gateway has no console login
- * (a `404` — the gateway answers `/console/auth/*` with one when no login is
- * mounted — or `loginEnabled: false`). Rejects on a transient failure
- * (network error, `429` or another non-404 error status, an HTML or other
+ * (it answers an explicit `loginEnabled: false`). Rejects on a transient
+ * failure (network error, a `404` or any other error status, an HTML or other
  * non-JSON page such as a proxy's maintenance page, a body without a boolean
  * `loginEnabled`, or a read that outlasts `deadlineMs`), so a caller never
  * mistakes an outage for "no login, no app origin" and can retry.
@@ -89,7 +88,8 @@ async function readLoginConfig(
     headers: { Accept: "application/json" },
     signal,
   });
-  if (r.status === 404) return null;
+  // A gateway without console login answers `{ loginEnabled: false }`
+  // explicitly; a 404 is a proxy or routing fault, never "login disabled".
   if (!r.ok) throw new Error(`login config: HTTP ${r.status}`);
   const type = r.headers.get("content-type") ?? "";
   if (!type.includes("json")) {

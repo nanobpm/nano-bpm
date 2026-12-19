@@ -102,6 +102,10 @@ export default function AppView({
   // route changes so a fixed/renamed icon — or a different app that reuses the
   // same icon string — recovers without a remount.
   const [iconFailed, setIconFailed] = useState(false);
+  // Bumped by "Reload app": remounts the frame through the handoff, so a grant
+  // the gateway evicted (its per-session app cap) is re-issued without
+  // restarting the app (#2854).
+  const [frameGen, setFrameGen] = useState(0);
   useEffect(() => setIconFailed(false), [name, appUi?.icon]);
   useEffect(() => setDrilled(false), [name]);
   const logRef = useRef<HTMLDivElement | null>(null);
@@ -542,6 +546,16 @@ export default function AppView({
   // chooser so lifecycle controls stay reachable in either presentation.
   const controls = running ? (
     <>
+      {canEmbed && !headless && (
+        <button
+          type="button"
+          onClick={() => setFrameGen((g) => g + 1)}
+          className={`${btn} border border-edge text-fg hover:bg-hover`}
+          title="Reload the app UI (re-runs the sign-in handoff)"
+        >
+          Reload app
+        </button>
+      )}
       <button
         type="button"
         onClick={restart}
@@ -602,7 +616,7 @@ export default function AppView({
           // already severs any back-reference to the opener. In-host targets
           // (processExplorer) don't rely on this — they route via the
           // nano-navigate postMessage bridge, no popup.
-          key={frameSrc}
+          key={`${frameGen}:${frameSrc}`}
           ref={iframeRef}
           title={`${appUi?.label || displayName} UI`}
           src={frameSrc}

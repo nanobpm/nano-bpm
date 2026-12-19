@@ -42852,6 +42852,8 @@ async fn main() {
             app = app.merge(nano_server_net::security::console_login::router(
                 std::sync::Arc::clone(login),
             ));
+        } else {
+            app = app.merge(nano_server_net::security::console_login::disabled_router());
         }
         crate::security_gate::install_token_claims(
             security_config
