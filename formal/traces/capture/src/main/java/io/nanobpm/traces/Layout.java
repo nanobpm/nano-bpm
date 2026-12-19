@@ -9,6 +9,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -110,32 +111,34 @@ final class Layout {
    */
   static String addDi(final String xml) throws IOException {
     final Document doc = parse(xml);
-    final Map<String, Box> boxes = new HashMap<>();
     final List<Element> processes = children(doc.getDocumentElement(), Set.of("process"));
     if (processes.isEmpty()) {
       throw new IOException("no bpmn:process to lay out");
     }
-    final Map<String, Box> roots = new LinkedHashMap<>();
-    final Map<String, List<Element>> flows = new HashMap<>();
+    final Map<String, Element> byId = new LinkedHashMap<>();
     for (final Element process : processes) {
-      final List<Element> own = new ArrayList<>();
-      final Box root = layoutContainer(process, boxes, own);
-      roots.put(root.id, root);
-      flows.put(root.id, own);
+      byId.put(process.getAttribute("id"), process);
     }
+    final Set<String> pooled = new HashSet<>();
     final StringBuilder di = new StringBuilder();
     int diagrams = 0;
     for (final Element c : children(doc.getDocumentElement(), Set.of("collaboration"))) {
       final StringBuilder shapes = new StringBuilder();
       final StringBuilder edges = new StringBuilder();
-      collaboration(c, roots, flows, boxes, shapes, edges);
+      collaboration(c, byId, pooled, shapes, edges);
       diagram(di, suffix(diagrams++), c.getAttribute("id"), shapes, edges);
     }
-    for (final Box root : roots.values()) {
+    for (final Element process : processes) {
+      if (pooled.contains(process.getAttribute("id"))) {
+        continue;
+      }
+      final Map<String, Box> boxes = new HashMap<>();
+      final List<Element> own = new ArrayList<>();
+      final Box root = layoutContainer(process, boxes, own);
       root.offset(PAD, PAD);
       final StringBuilder shapes = new StringBuilder();
       final StringBuilder edges = new StringBuilder();
-      processDi(root, flows.get(root.id), boxes, shapes, edges);
+      processDi(root, own, boxes, shapes, edges);
       diagram(di, suffix(diagrams++), root.id, shapes, edges);
     }
     final String stripped = stripDiagrams(xml);
@@ -173,32 +176,35 @@ final class Layout {
   }
 
   /**
-   * Emits one collaboration's diagram content: a pool around each referenced process (removed
-   * from {@code roots}, so it is drawn only here), a black-box pool below them for each
-   * participant without a process (or whose process another collaboration already drew), and an
-   * edge per message flow.
+   * Emits one collaboration's diagram content: a pool around each referenced process, laid out
+   * afresh for this plane (so a process two collaborations share is drawn completely in both, and
+   * recorded in {@code pooled} so it gets no standalone diagram), a black-box pool below them for
+   * each participant without a process, and an edge per message flow.
    */
   private static void collaboration(
       final Element c,
-      final Map<String, Box> roots,
-      final Map<String, List<Element>> flows,
-      final Map<String, Box> boxes,
+      final Map<String, Element> processes,
+      final Set<String> pooled,
       final StringBuilder shapes,
       final StringBuilder edges)
       throws IOException {
+    final Map<String, Box> boxes = new HashMap<>();
     final List<Element> participants = children(c, Set.of("participant"));
     final List<Element> blackBoxes = new ArrayList<>();
     int y = 0;
     for (final Element p : participants) {
-      final Box root = roots.remove(p.getAttribute("processRef"));
-      if (root == null) {
+      final Element process = processes.get(p.getAttribute("processRef"));
+      if (process == null) {
         blackBoxes.add(p);
         continue;
       }
+      pooled.add(process.getAttribute("id"));
+      final List<Element> own = new ArrayList<>();
+      final Box root = layoutContainer(process, boxes, own);
       root.offset(PAD, PAD + y);
       y += root.h + GAP_Y;
       pool(p, root.x - POOL_LABEL, root.y, root.w + POOL_LABEL, root.h, boxes, shapes);
-      processDi(root, flows.get(root.id), boxes, shapes, edges);
+      processDi(root, own, boxes, shapes, edges);
     }
     for (final Element p : blackBoxes) {
       pool(p, PAD - POOL_LABEL, PAD + y, 600, 60, boxes, shapes);
@@ -288,6 +294,14 @@ final class Layout {
     return opaque;
   }
 
+  /**
+   * Suffixes every DI element id in one plane's content with the plane's suffix, so an element
+   * drawn in several planes (a process two collaborations share) keeps document-unique DI ids.
+   */
+  private static String uniqueDiIds(final CharSequence content, final String suffix) {
+    return content.toString().replace("_di\" bpmnElement=\"", "_di" + suffix + "\" bpmnElement=\"");
+  }
+
   private static void diagram(
       final StringBuilder di,
       final String suffix,
@@ -304,8 +318,8 @@ final class Layout {
         .append("\" bpmnElement=\"")
         .append(owner)
         .append("\">\n")
-        .append(shapes)
-        .append(edges)
+        .append(uniqueDiIds(shapes, suffix))
+        .append(uniqueDiIds(edges, suffix))
         .append("    </bpmndi:BPMNPlane>\n  </bpmndi:BPMNDiagram>\n");
   }
 

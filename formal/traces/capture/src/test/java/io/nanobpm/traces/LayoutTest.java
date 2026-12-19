@@ -10,6 +10,8 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.Test;
@@ -276,6 +278,41 @@ public class LayoutTest {
     final int[] qStart = bounds(laid, "qStart");
     assertTrue(qStart[1] >= poolQ[1] && qStart[1] + qStart[3] <= poolQ[1] + poolQ[3]);
     assertTrue("black box below its pool", bounds(laid, "bb2")[1] >= poolQ[1] + poolQ[3]);
+  }
+
+  @Test
+  public void drawsAProcessSharedByTwoCollaborationsInFullInEach() throws IOException {
+    final String collabs =
+        """
+          <bpmn:collaboration id="c1">
+            <bpmn:participant id="poolP1" processRef="p" />
+            <bpmn:participant id="bb1" />
+            <bpmn:messageFlow id="m1" sourceRef="bb1" targetRef="a" />
+          </bpmn:collaboration>
+          <bpmn:collaboration id="c2">
+            <bpmn:participant id="poolP2" processRef="p" />
+            <bpmn:participant id="bb2" />
+            <bpmn:messageFlow id="m2" sourceRef="bb2" targetRef="a" />
+          </bpmn:collaboration>
+        """;
+    final String laid =
+        Layout.addDi(model("").replace("<bpmn:process id=\"p\"", collabs + "<bpmn:process id=\"p\""));
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    assertFalse("no standalone plane for a pooled process", laid.contains("bpmnElement=\"p\">"));
+    final int c2 = laid.indexOf("bpmnElement=\"c2\">");
+    assertTrue(c2 > 0);
+    final String first = laid.substring(0, c2);
+    final String second = laid.substring(c2);
+    for (final String id : new String[] {"start", "a", "inner", "timer", "f1", "s1", "loop"}) {
+      assertEquals(id + " drawn once in c1", 1, count(first, "bpmnElement=\"" + id + "\""));
+      assertEquals(id + " drawn once in c2", 1, count(second, "bpmnElement=\"" + id + "\""));
+    }
+    final Matcher ids = Pattern.compile(" id=\"([^\"]+)\"").matcher(laid);
+    final Set<String> seen = new HashSet<>();
+    while (ids.find()) {
+      assertTrue("duplicate id " + ids.group(1), seen.add(ids.group(1)));
+    }
   }
 
   @Test
