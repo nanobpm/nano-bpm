@@ -1426,7 +1426,10 @@ fn app_view_public_prefix(name: &str) -> String {
 /// able to widen a service-worker scope beyond its own proxy path onto the
 /// console origin), and `clear-site-data` (its `"cookies"` directive clears
 /// cookies for the whole registered domain, so an app could wipe the
-/// console's session cookie despite `set-cookie` filtering). CSP is dropped wholesale rather than surgically edited: an
+/// console's session cookie despite `set-cookie` filtering), and
+/// `x-accel-*` (a reverse proxy such as NGINX in front of the gateway treats
+/// `X-Accel-Redirect` and its siblings as internal routing instructions, so an
+/// app could route outside the app-view proxy boundary). CSP is dropped wholesale rather than surgically edited: an
 /// app's own CSP has no authority over the console origin that now frames it,
 /// and partial rewriting is error-prone. `content-encoding` is deliberately
 /// NOT stripped — reqwest doesn't decode it, so the relayed bytes still match.
@@ -1446,7 +1449,7 @@ fn app_view_strip_response_header(name: &str) -> bool {
             | "content-security-policy-report-only"
             | "service-worker-allowed"
             | "clear-site-data"
-    )
+    ) || name.starts_with("x-accel-")
 }
 
 /// Rewrite an upstream `Location` (redirect) header so the browser stays inside
@@ -6043,6 +6046,11 @@ mod app_view_proxy_tests {
             "content-security-policy-report-only",
             "service-worker-allowed",
             "clear-site-data",
+            "x-accel-redirect",
+            "x-accel-buffering",
+            "x-accel-expires",
+            "x-accel-limit-rate",
+            "x-accel-charset",
             "content-length",
             "connection",
         ] {

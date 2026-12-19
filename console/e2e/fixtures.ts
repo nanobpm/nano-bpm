@@ -665,6 +665,18 @@ export async function stubApp(
     return route.fallback();
   });
 
+  // The app view waits for `/console/auth/config` before mounting the frame
+  // (#2854). Answer it explicitly: a 404 is the gateway's "no console login"
+  // (so no separate app origin), never the dev server's SPA fallback HTML,
+  // which the config loader rightly rejects as an outage.
+  await page.route("**/console/auth/config", (route) =>
+    route.fulfill({
+      status: 404,
+      contentType: "application/json",
+      body: JSON.stringify({ error: "not found" }),
+    }),
+  );
+
   await page.route(
     `**/console/app-view/${encodeURIComponent(name)}/**`,
     (route) =>

@@ -2151,3 +2151,85 @@ async fn signing_in_again_without_isolation_keeps_the_previous_session() {
         "previous session kept"
     );
 }
+
+#[test]
+fn origins_compare_with_default_ports_on_one_side_only() {
+    for (url, origin) in [
+        (
+            "https://console.example.com:443/x",
+            "https://console.example.com",
+        ),
+        (
+            "https://console.example.com/x",
+            "https://console.example.com:443",
+        ),
+        (
+            "HTTPS://Console.Example.com?q",
+            "https://console.example.com",
+        ),
+        ("http://localhost:80", "http://localhost"),
+        (
+            "https://console.example.com:8443/",
+            "https://console.example.com:8443",
+        ),
+    ] {
+        assert!(same_origin_url(url, origin), "{url} vs {origin}");
+    }
+    for (url, origin) in [
+        (
+            "https://console.example.com:8443/",
+            "https://console.example.com",
+        ),
+        ("http://console.example.com/", "https://console.example.com"),
+        (
+            "https://console.example.com.evil.com/",
+            "https://console.example.com",
+        ),
+        (
+            "https://u@console.example.com/",
+            "https://console.example.com",
+        ),
+        ("ftp://console.example.com/", "ftp://console.example.com"),
+        ("not a url", "https://console.example.com"),
+    ] {
+        assert!(!same_origin_url(url, origin), "{url} vs {origin}");
+    }
+    // Without Fetch Metadata, a Referer with the default port on one side only
+    // is the console origin, not a cross-origin start.
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::REFERER,
+        "https://console.example.com:443/console/".parse().unwrap(),
+    );
+    assert!(console_provenance(&h, "https://console.example.com"));
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::REFERER,
+        "https://console.example.com/console/".parse().unwrap(),
+    );
+    assert!(console_provenance(&h, "https://console.example.com:443"));
+    let mut h = HeaderMap::new();
+    h.insert(
+        header::ORIGIN,
+        "https://apps.example.com:443".parse().unwrap(),
+    );
+    assert!(app_provenance(&h, "https://apps.example.com"));
+}
+
+#[test]
+fn debug_never_prints_first_time_app_cookies() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(1_000)));
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let n = console.create_at(alice(), None, 1_000).unwrap();
+    let h = apps
+        .mint_at(&n.id, "acme", "https://console.example.com", 1_000)
+        .unwrap();
+    let (_, _, cred, set) = apps.bind_begin_at(&h, "acme", None, 1_000).unwrap();
+    assert!(set);
+    let dump = format!("{apps:?}");
+    assert!(!dump.contains(&cred), "fresh app cookie in Debug output");
+    assert!(!dump.contains(&n.id), "console cookie in Debug output");
+}

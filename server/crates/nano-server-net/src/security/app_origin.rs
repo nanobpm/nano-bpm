@@ -273,7 +273,8 @@ struct Handoff {
 /// table. Each handoff lives in a fixed slot (its `begin` handle's digest)
 /// for its whole life; advancing it only moves its handle alias, so it keeps
 /// its quota slot and its expiry entry.
-#[derive(Debug, Default)]
+/// `Debug` reports counts only: [`Handoffs::fresh`] holds raw app cookies.
+#[derive(Default)]
 struct Handoffs {
     by_token: HashMap<[u8; 32], Handoff>,
     /// Current handle digest -> slot.
@@ -294,6 +295,18 @@ struct Handoffs {
     /// to it. Only a `begin` carrying a live handle of that console session
     /// can obtain it.
     fresh: HashMap<SessionKey, (String, u64)>,
+}
+
+impl std::fmt::Debug for Handoffs {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Handoffs")
+            .field("by_token", &self.by_token.len())
+            .field("handles", &self.handles.len())
+            .field("by_session", &self.by_session.len())
+            .field("expiry", &self.expiry.len())
+            .field("fresh", &self.fresh.len())
+            .finish()
+    }
 }
 
 impl Handoffs {
@@ -1156,9 +1169,8 @@ fn app_provenance(headers: &HeaderMap, app_origin: &str) -> bool {
             return matches!(site, Some(Ok("same-origin")));
         }
         return o.to_str().is_ok_and(|o| {
-            o.trim()
-                .trim_end_matches('/')
-                .eq_ignore_ascii_case(app_origin)
+            let o = canonical_origin(o.trim().trim_end_matches('/'));
+            o.is_some() && o == canonical_origin(app_origin)
         });
     }
     if let Some(site) = site {
@@ -1210,13 +1222,39 @@ fn console_provenance(headers: &HeaderMap, console_origin: &str) -> bool {
 }
 
 /// Whether URL `url` is on origin `origin` (`scheme://host[:port]`).
+/// Both are compared as parsed HTTP(S) origins, so a default port written on
+/// one side only (`https://h:443` vs `https://h`) still matches.
 fn same_origin_url(url: &str, origin: &str) -> bool {
-    url.get(..origin.len())
-        .is_some_and(|p| p.eq_ignore_ascii_case(origin))
-        && matches!(
-            url.as_bytes().get(origin.len()),
-            None | Some(b'/' | b'?' | b'#')
-        )
+    let end = url
+        .find("://")
+        .map(|i| i + 3)
+        .and_then(|i| url[i..].find(['/', '?', '#']).map(|j| i + j))
+        .unwrap_or(url.len());
+    match (canonical_origin(&url[..end]), canonical_origin(origin)) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+/// `scheme://host[:port]` lowercased, with the scheme's default port removed;
+/// `None` unless it is a bare HTTP(S) origin (no userinfo, path or query).
+fn canonical_origin(origin: &str) -> Option<String> {
+    let (scheme, authority) = origin.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    let default = match scheme.as_str() {
+        "http" => 80,
+        "https" => 443,
+        _ => return None,
+    };
+    if authority.contains(['@', '/', '?', '#']) {
+        return None;
+    }
+    let a: axum::http::uri::Authority = authority.parse().ok()?;
+    let host = a.host().to_ascii_lowercase();
+    Some(match a.port_u16() {
+        Some(p) if p != default => format!("{scheme}://{host}:{p}"),
+        _ => format!("{scheme}://{host}"),
+    })
 }
 
 /// A non-frameable console-origin page with a link that restarts the handoff
