@@ -6190,6 +6190,23 @@ fn record_deletion_coverage_boundary_with(
     }
 }
 
+/// The deletion-coverage boundary sink of an exporter archive target
+/// (#3621): records the manifest entry count nano-exporter measured under the
+/// partition lock of an epoch reservation, which fenced every earlier
+/// writer's append (a pre-upgrade request still in flight cannot land past
+/// it). A cold read's listing is not fenced, so it never records the
+/// boundary of an exporter archive; an exporter without the handshake leaves
+/// coverage pending.
+fn exporter_deletion_coverage_sink(
+    store: &Arc<ReadStore>,
+    partition: u64,
+) -> nano_server_storage::history_archive::BoundarySink {
+    let store = Arc::downgrade(store);
+    Box::new(move |entries| {
+        record_deletion_coverage_boundary_with(&store, partition, || Ok(entries));
+    })
+}
+
 /// Records the deletion-coverage boundary (#3046) on its own thread
 /// (#3051): listing a mounted archive directory has no timeout, so a hung
 /// archive must block only this one-shot worker, never the pruner (appends
@@ -6358,6 +6375,7 @@ fn spawn_adaptive_pruner(
                 .map(|a| {
                     a.with_max_body(history_archive_max_body())
                         .with_owner_check(owner_check)
+                        .with_boundary_sink(exporter_deletion_coverage_sink(&store, partition))
                 })
                 .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
         } {
@@ -6378,8 +6396,9 @@ fn spawn_adaptive_pruner(
     // #3046: a shard whose deletion coverage started in this build awaits
     // its append-order boundary. This pruner holds the directory archive's
     // writer lock and has appended nothing yet, so the manifest's entry count
-    // now is exactly the pre-upgrade extent. Other targets record it at the
-    // first cold read instead (a later, still sound, count).
+    // now is exactly the pre-upgrade extent. An exporter target records it
+    // from the epoch-reservation handshake instead (#3621,
+    // `exporter_deletion_coverage_sink`); its cold-read listing is unfenced.
     let boundary_dir = match archive_target {
         Some(ArchiveTarget::Dir(dir)) if archive.is_some() => Some(dir.clone()),
         _ => None,

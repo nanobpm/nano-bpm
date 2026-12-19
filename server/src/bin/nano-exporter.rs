@@ -59,7 +59,11 @@
 //! writer epoch with `POST /archive/epoch` first, which fences every batch of
 //! an older epoch (an earlier owner's request still in flight, #3507), and a
 //! retry at a fresh generation of content still current in the directory is
-//! not written again (bounded growth during a target outage, #3507). When the directory is created empty next to a durable
+//! not written again (bounded growth during a target outage, #3507). The
+//! reservation answer also carries the partition's manifest entry count,
+//! measured under the same partition lock after the fence (and fencing batches
+//! without a generation too): the node's deletion-coverage boundary, which no
+//! earlier writer's delayed append can land past (#3621). When the directory is created empty next to a durable
 //! target (Elasticsearch), earlier history may exist only in that target: the
 //! directory then records its coverage start (`coverage-start.json`) and the
 //! listing reports it in `x-nano-archive-coverage-start-ms`, so a node treats a
@@ -82,7 +86,8 @@ use axum::middleware::{self, Next};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use nano_server_storage::history_archive::{
-    ARCHIVE_GENERATION_HEADER, ARCHIVED_AT_HEADER, ArchiveGeneration, PARTITION_HEADER,
+    ARCHIVE_GENERATION_HEADER, ARCHIVE_MANIFEST_ENTRIES_HEADER, ARCHIVED_AT_HEADER,
+    ArchiveGeneration, PARTITION_HEADER,
 };
 use nano_server_storage::remote_sink::{
     EXPORTER_SECRET_HEADER, exporter_secret_ok, validate_exporter_secret,
@@ -534,6 +539,13 @@ async fn archive(
 /// so the node never reuses a generation it issued before. The answer is the
 /// epoch as decimal text (200). Without a readable archive directory there is
 /// no ordering to fence (501), and the node keeps its local epochs.
+///
+/// Deletion-coverage handshake (#3621): the answer also carries the
+/// partition's manifest entry count in [`ARCHIVE_MANIFEST_ENTRIES_HEADER`],
+/// measured under the partition lock that reserved the epoch. An append
+/// still running holds that lock (the reservation is then a retryable 503),
+/// and every later one of an older epoch, or without a generation, is fenced,
+/// so no earlier writer's manifest line can land past the count.
 async fn archive_epoch(
     State(state): State<AppState>,
     work: Option<axum::Extension<Work>>,
@@ -557,7 +569,12 @@ async fn archive_epoch(
     })
     .await;
     match reserved {
-        Ok(Ok(epoch)) => (StatusCode::OK, epoch.to_string()).into_response(),
+        Ok(Ok((epoch, entries))) => (
+            StatusCode::OK,
+            [(ARCHIVE_MANIFEST_ENTRIES_HEADER, entries.to_string())],
+            epoch.to_string(),
+        )
+            .into_response(),
         Ok(Err(e)) => {
             tracing::warn!("nano-exporter: partition {partition} epoch reservation failed: {e}");
             append_error_response(&e)
@@ -859,6 +876,20 @@ impl ArchiveDir {
         let digest = batch_digest(lines);
         let node_stamped = archived_at.is_some();
         let Some(generation) = generation else {
+            // #3621: once a writer reserved an epoch, a batch without a
+            // generation (an older node's request still in flight) is an
+            // earlier writer's: fenced like an older epoch, so it cannot land
+            // past the deletion-coverage boundary the reservation measured.
+            if slot.fence > 0 {
+                let fenced = ArchiveGeneration {
+                    epoch: slot.fence,
+                    seq: 0,
+                };
+                return Err(AppendError::Superseded {
+                    at: fenced,
+                    seen: slot.newest.map_or(fenced, |n| n.max(fenced)),
+                });
+            }
             Self::forget_overlapping(slot, keys.as_ref());
             Self::writer(slot)?.append(lines, at)?;
             return Ok(());
@@ -932,13 +963,15 @@ impl ArchiveDir {
 
     /// Reserves a new writer epoch for `partition` (#3507): newer than the
     /// reserved epoch, the watermark's epoch and the node's `floor`, and
-    /// durable before it is returned. Every batch of an older epoch is then
-    /// superseded.
+    /// durable before it is returned. Every batch of an older epoch (or
+    /// without a generation) is then superseded. Also returns the manifest's
+    /// entry count, measured under the same partition lock once the fence is
+    /// durable (#3621): no earlier writer's append can land past it.
     fn reserve_epoch(
         &self,
         partition: u64,
         floor: Option<ArchiveGeneration>,
-    ) -> Result<u64, AppendError> {
+    ) -> Result<(u64, u64), AppendError> {
         let slot = self.slot(partition);
         let mut slot = match slot.try_lock() {
             Ok(g) => g,
@@ -962,7 +995,9 @@ impl ArchiveDir {
         // A new writer may run under a different deletion-coverage floor:
         // never let it reuse a copy the previous owner wrote.
         Self::forget_all(slot);
-        Ok(epoch)
+        let entries =
+            nano_server_storage::history_cold::manifest_entry_count(&self.dir, partition)?;
+        Ok((epoch, entries))
     }
 
     /// Opens the partition's writer and loads its durable watermark and
@@ -2725,10 +2760,10 @@ mod tests {
     fn a_reservation_forgets_remembered_copies() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let old = ad.reserve_epoch(3, None).unwrap();
+        let old = ad.reserve_epoch(3, None).unwrap().0;
         ad.append(3, &rec(1, "a"), Some(NODE_MS), g(old, 1))
             .unwrap();
-        let new = ad.reserve_epoch(3, None).unwrap();
+        let new = ad.reserve_epoch(3, None).unwrap().0;
         ad.append(3, &rec(1, "a"), Some(NODE_MS + 9), g(new, 1))
             .unwrap();
         assert_eq!(manifest_times(dir.path()).len(), 2);
@@ -2776,12 +2811,12 @@ mod tests {
     fn reuse_is_by_digest_within_an_epoch_only() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let first = ad.reserve_epoch(3, None).unwrap();
+        let first = ad.reserve_epoch(3, None).unwrap().0;
         ad.append(3, &rec(1, "a"), Some(99), g(first, 1)).unwrap();
         ad.append(3, &rec(1, "a"), Some(101), g(first, 2)).unwrap();
         ad.append(3, &rec(1, "a"), Some(98), g(first, 3)).unwrap();
         assert_eq!(manifest_times(dir.path()), vec![99]);
-        let second = ad.reserve_epoch(3, None).unwrap();
+        let second = ad.reserve_epoch(3, None).unwrap().0;
         ad.append(3, &rec(1, "a"), Some(100), g(second, 1)).unwrap();
         assert_eq!(manifest_times(dir.path()), vec![99, 100]);
         ad.append(3, &rec(1, "a"), Some(102), g(second, 2)).unwrap();
@@ -2812,11 +2847,11 @@ mod tests {
     fn a_new_owner_reservation_fences_an_earlier_owner_in_flight_request() {
         let dir = tempfile::tempdir().unwrap();
         let ad = ArchiveDir::new(dir.path().to_path_buf());
-        let old = ad.reserve_epoch(3, None).unwrap();
+        let old = ad.reserve_epoch(3, None).unwrap().0;
         ad.append(3, &rec(1, "old-1"), Some(NODE_MS), g(old, 20))
             .unwrap();
         // The new owner reserves (its local floor is behind) and writes.
-        let new = ad.reserve_epoch(3, g(1, 1)).unwrap();
+        let new = ad.reserve_epoch(3, g(1, 1)).unwrap().0;
         assert!(new > old);
         // The old owner's delayed request, newer than the watermark, is
         // fenced before the new owner's first write lands...
@@ -2835,9 +2870,75 @@ mod tests {
         ));
         assert_eq!(manifest_times(dir.path()), vec![NODE_MS, NODE_MS + 9]);
         // A reservation is newer than the node's floor too.
-        assert_eq!(ad.reserve_epoch(3, g(40, 2)).unwrap(), 41);
+        assert_eq!(ad.reserve_epoch(3, g(40, 2)).unwrap().0, 41);
         std::fs::write(fence_path(dir.path(), 4), "x").unwrap();
         assert!(matches!(ad.reserve_epoch(4, None), Err(AppendError::Io(_))));
+    }
+
+    /// #3621: the reservation is the deletion-coverage handshake. An append
+    /// still running holds the partition lock, so the reservation waits for
+    /// it (Busy); once reserved, the count includes every landed line, and a
+    /// delayed pre-upgrade append (an older epoch, or an older node's batch
+    /// without a generation) is fenced, so no line lands past the count.
+    #[test]
+    fn a_delayed_pre_upgrade_append_cannot_land_past_the_reserved_boundary() {
+        use nano_server_storage::history_cold::manifest_entry_count;
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        let old = ad.reserve_epoch(3, None).unwrap().0;
+        ad.append(3, &rec(1, "a"), Some(NODE_MS), g(old, 1))
+            .unwrap();
+        // A pre-upgrade append in flight holds the partition lock.
+        {
+            let slot = ad.slot(3);
+            let _in_flight = slot.lock().unwrap();
+            assert!(matches!(ad.reserve_epoch(3, None), Err(AppendError::Busy)));
+        }
+        ad.append(3, &rec(2, "b"), Some(NODE_MS), g(old, 2))
+            .unwrap();
+        let (new, entries) = ad.reserve_epoch(3, g(1, 1)).unwrap();
+        assert_eq!(entries, 2);
+        assert_eq!(entries, manifest_entry_count(dir.path(), 3).unwrap());
+        // Delayed pre-upgrade appends arrive after the handshake: fenced.
+        assert!(matches!(
+            ad.append(3, &rec(3, "late"), Some(NODE_MS + 1), g(old, 3)),
+            Err(AppendError::Superseded { .. })
+        ));
+        assert!(matches!(
+            ad.append(3, &rec(4, "late"), Some(NODE_MS + 1), None),
+            Err(AppendError::Superseded { seen, .. })
+                if seen == ArchiveGeneration { epoch: new, seq: 0 }
+        ));
+        assert_eq!(
+            manifest_entry_count(dir.path(), 3).unwrap(),
+            entries,
+            "no fenced append landed past the boundary"
+        );
+        // The new owner's own appends land after it.
+        ad.append(3, &rec(5, "new"), Some(NODE_MS + 2), g(new, 1))
+            .unwrap();
+        assert_eq!(manifest_entry_count(dir.path(), 3).unwrap(), entries + 1);
+    }
+
+    /// #3621: before any reservation an older node's batch without a
+    /// generation is still written (compatibility) and the first
+    /// reservation counts it; after it, such a batch is fenced, durably.
+    #[test]
+    fn generation_less_batches_are_fenced_only_after_a_reservation() {
+        let dir = tempfile::tempdir().unwrap();
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        ad.append(3, &rec(1, "a"), None, None).unwrap();
+        assert_eq!(ad.reserve_epoch(3, None).unwrap(), (1, 1));
+        assert!(matches!(
+            ad.append(3, &rec(2, "b"), None, None),
+            Err(AppendError::Superseded { .. })
+        ));
+        drop(ad);
+        let ad = ArchiveDir::new(dir.path().to_path_buf());
+        assert!(matches!(
+            ad.append(3, &rec(2, "b"), None, None),
+            Err(AppendError::Superseded { .. })
+        ));
     }
 
     /// #3507 over HTTP: `POST /archive/epoch` reserves increasing epochs
@@ -2863,6 +2964,18 @@ mod tests {
         assert_eq!(
             send(st.clone(), reserve(Some("7.3"), Some("s3cret"))).await,
             (StatusCode::OK, b"8".to_vec())
+        );
+        // #3621: the answer carries the manifest's entry count.
+        let resp = app(st.clone(), 1 << 20)
+            .oneshot(reserve(None, Some("s3cret")))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::OK);
+        assert_eq!(
+            resp.headers()
+                .get(ARCHIVE_MANIFEST_ENTRIES_HEADER)
+                .and_then(|v| v.to_str().ok()),
+            Some("0")
         );
         assert_eq!(
             send(st.clone(), reserve(Some("bad"), Some("s3cret")))

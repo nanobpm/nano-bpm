@@ -254,7 +254,9 @@ pub struct Coverage {
     pub archive_unreadable: Option<String>,
     /// Entry count of each partition manifest read to its end (#3046):
     /// absent for a manifest the read could not finish (a budget stop, an
-    /// unreadable or oversized line), whose count would be a lower bound.
+    /// unreadable or oversized line), whose count would be a lower bound,
+    /// and for every manifest of an exporter archive, whose listing is not
+    /// fenced against in-flight appends (#3621).
     pub manifest_entries: BTreeMap<u64, u64>,
     /// Set when the archive covers only records archived from this time
     /// (unix ms) on: earlier history is held elsewhere (an exporter's
@@ -614,9 +616,16 @@ fn load_segments(
             let expired = || started.elapsed() >= budget.timeout;
             match read_bounded_line(&mut reader, MAX_MANIFEST_LINE, &mut buf, expired) {
                 Ok(BoundedLine::Eof) => {
-                    coverage
-                        .manifest_entries
-                        .insert(partition, u64::try_from(line_no).unwrap_or(u64::MAX));
+                    // #3621: an exporter's listing is not fenced against its
+                    // writers (a delayed pre-upgrade append can still land
+                    // past it), so only a directory read reports the count;
+                    // an exporter archive's boundary comes from the epoch
+                    // reservation handshake instead.
+                    if matches!(files, Files::Dir(_)) {
+                        coverage
+                            .manifest_entries
+                            .insert(partition, u64::try_from(line_no).unwrap_or(u64::MAX));
+                    }
                     break;
                 }
                 // Checked once a further line is known to exist, so manifests
@@ -3146,7 +3155,13 @@ mod tests {
                 local.0.as_ref().map(|(r, at)| (r.instance_key, at.clone())),
                 "key {key}"
             );
-            assert_eq!(got.1, local.1, "key {key}");
+            // #3621: an exporter listing is not fenced against in-flight
+            // appends, so it never reports a deletion-coverage count.
+            assert!(got.1.manifest_entries.is_empty(), "key {key}");
+            assert!(!local.1.manifest_entries.is_empty(), "key {key}");
+            let mut local_cov = local.1.clone();
+            local_cov.manifest_entries.clear();
+            assert_eq!(got.1, local_cov, "key {key}");
             assert!(got.1.complete(), "{:?}", got.1);
         }
         let keys = |a: &ColdArchive| {
@@ -3155,6 +3170,8 @@ mod tests {
                 v.push(r.instance_key);
                 ControlFlow::Continue(())
             });
+            let mut cov = cov;
+            cov.manifest_entries.clear();
             (v, cov)
         };
         assert_eq!(
