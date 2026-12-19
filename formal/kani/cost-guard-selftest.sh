@@ -64,6 +64,14 @@ expect_fail "scientific signed number" "unsupported number formatting"
 setup; sed_readme 's/12 MiB peak RSS/12 MiB peak RSS; x: 20 GiB peak RSS/'
 expect_fail "grouped row" "20 GiB peak RSS is not under"
 
+# Grouped row with per-member labels: a's measurement must not cover b.
+setup; sed_readme '/^| `b` /d' ; sed_readme 's/^| `a` | `f.rs` | p | .*/| `a` \/ `b` | `f.rs` | p | a: 12 MiB peak RSS; b: unmeasured |/'
+printf '# max: 1\nc\n' >"$tmp/allow"; cp "$tmp/allow" "$tmp/base"
+expect_fail "labelled group lends measurement" "b: README Bound column records no measured"
+# ...and the same group passes once b records its own cost.
+sed_readme 's/b: unmeasured/b: 30 MiB peak RSS/'
+run || { echo "selftest: labelled group failed" >&2; cat "$tmp/err" >&2; exit 1; }
+
 # An empty (but read) base list still forbids every exemption.
 setup; : >"$tmp/base"
 expect_fail "empty baseline" "b: added to unmeasured-harnesses.txt"

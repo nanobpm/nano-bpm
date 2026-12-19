@@ -85,6 +85,19 @@ for h in "${harnesses[@]}"; do
   fi
   # Bound column: the last cell of the table row.
   bound="$(awk -F'|' '{print $(NF-1)}' <<<"$row")"
+  # A grouped row (several harnesses in the first cell) may record one cost per
+  # member as "<name>: ...; <name>: ...". Once any member is labelled, each
+  # member is judged only on its own segment, so "a: 12 MiB peak RSS; b:
+  # unmeasured" cannot lend a's measurement to b. An unlabelled cell is one
+  # shared cost for the whole group.
+  names="$(awk -F'|' '{print $2}' <<<"$row" | grep -oE '`[^`]+`' | tr -d '`' || true)"
+  bound="$(NAMES="$names" H="$h" perl -ne '
+    chomp; my $b = $_; my $h = $ENV{H};
+    my @n = grep { length } split /\n/, $ENV{NAMES};
+    my $lab = sub { my $q = quotemeta shift; qr/(?:^|[;(]\s*|\s)`?$q`?\s*:/ };
+    if (@n > 1 && grep { $b =~ $lab->($_) } @n) {
+      if ($b =~ /${\ $lab->($h)}([^;]*)/) { print $1 } else { print "" }
+    } else { print $b }' <<<"$bound")"
   # Every "<n> MiB|GiB peak RSS" in the cell counts (grouped rows record one
   # per harness). The number must be a whole token: a letter, sign, comma or
   # underscore before it, or a digit group split by whitespace, means
