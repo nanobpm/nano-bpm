@@ -5332,6 +5332,10 @@ fn build_server(
         .inflight_remote_owned
         .store(!gauge_plan.reconcile_adjusts_gauge, Ordering::Relaxed);
     for (pid, shard, rx, queued) in pending {
+        // #3051: bind every shard to the archive cold reads serve, whatever
+        // the retention mode, so a boundary counted there stays usable and a
+        // boundary counted in another archive is never reused.
+        bind_deletion_coverage_archive(&shard, pid, cold_target.as_ref());
         // Adaptive (disk-pressure) retention prunes in a dedicated per-shard
         // thread so eviction does not compete for CPU with projection inside the
         // saturated exporter thread. `Off`/`Fixed` need no such thread.
@@ -6128,6 +6132,68 @@ fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, p
     }
 }
 
+/// Records the deletion-coverage boundary (#3046) on its own thread
+/// (#3051): listing a mounted archive directory has no timeout, so a hung
+/// archive must block only this one-shot worker, never the pruner (appends
+/// and WAL checkpoints continue; coverage stays pending). Appending meanwhile
+/// is still sound: a later count only leaves more records uncovered.
+fn spawn_deletion_coverage_measure(store: Arc<ReadStore>, dir: PathBuf, partition: u64) {
+    if let Err(e) = std::thread::Builder::new()
+        .name("nanobpmn-coverage-measure".into())
+        .spawn(move || record_deletion_coverage_boundary(&store, &dir, partition))
+    {
+        tracing::warn!(
+            partition,
+            "history deletion coverage: cannot spawn the manifest count ({e}); \
+             the first cold read records the boundary"
+        );
+    }
+}
+
+/// The identity of a history archive target (#3051): a stable FNV-1a
+/// fingerprint of its kind and location, stored with the deletion-coverage
+/// boundary so a restart against another archive cannot reuse a manifest
+/// position counted in this one.
+fn history_archive_identity(target: Option<&ArchiveTarget>) -> u64 {
+    let label = match target {
+        Some(ArchiveTarget::Dir(dir)) => format!("dir:{}", dir.display()),
+        Some(ArchiveTarget::Exporter(endpoint)) => format!("exporter:{endpoint}"),
+        Some(ArchiveTarget::S3(cfg)) => format!("s3:{cfg}"),
+        None => "none".to_string(),
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in label.bytes() {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Binds `store` to the history archive cold reads serve (#3051), whatever
+/// the retention mode. Logs when the boundary belongs to another archive.
+fn bind_deletion_coverage_archive(
+    store: &ReadStore,
+    partition: u64,
+    cold_target: Option<&ArchiveTarget>,
+) {
+    match store
+        .bind_instance_history_deletion_coverage_archive(history_archive_identity(cold_target))
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::error!(
+            partition,
+            "the history-deletion coverage boundary was counted in a different history \
+             archive than the one now configured; archived history is reported unavailable \
+             rather than served (#3051)"
+        ),
+        Err(e) => tracing::warn!(
+            partition,
+            "cannot bind the history-deletion coverage archive ({e}); archived history \
+             is reported unavailable (#3051)"
+        ),
+    }
+}
+
 /// The durable archive-epoch file of a shard's exporter archive target
 /// (#2678): next to the shard's database, so it is per partition and survives
 /// a restart. An in-memory shard has no durable place for it, so the archive
@@ -6257,7 +6323,7 @@ fn spawn_adaptive_pruner(
         .name("nanobpmn-pruner".into())
         .spawn(move || {
             if let Some(dir) = boundary_dir {
-                record_deletion_coverage_boundary(&store, &dir, partition);
+                spawn_deletion_coverage_measure(store.clone(), dir, partition);
             }
             let mut archive_failing = false;
             // Last time this shard's archive acknowledged a batch (or the
@@ -8430,9 +8496,15 @@ fn resolve_archive_target(
     fn non_blank(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|d| !d.is_empty())
     }
-    non_blank(archive_dir)
-        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
-        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())))
+    match non_blank(archive_dir) {
+        // A relative directory is resolved against the startup working
+        // directory (#3051), so the archive identity stored with the
+        // deletion-coverage boundary names one archive whatever directory a
+        // later restart runs from. If it cannot be resolved there is no
+        // archive target: no archiving and no cold reads, never a guess.
+        Some(d) => std::path::absolute(d).ok().map(ArchiveTarget::Dir),
+        None => non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())),
+    }
 }
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by

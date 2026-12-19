@@ -1,8 +1,8 @@
 use std::path::PathBuf;
 
 use super::{
-    ArchiveTarget, RetentionCfg, cold_source, parse_cold_reads, resolve_archive_target,
-    resolve_retention,
+    ArchiveTarget, RetentionCfg, cold_source, history_archive_identity, parse_cold_reads,
+    resolve_archive_target, resolve_retention,
 };
 
 #[test]
@@ -225,5 +225,46 @@ fn unrecognised_value_falls_through_to_the_default() {
     assert_eq!(
         resolve_retention(Some("bogus"), 0, None, None, None, BUDGET),
         RetentionCfg::Off
+    );
+}
+
+/// #3051: a relative archive directory is fingerprinted as the absolute path
+/// it names at startup, so a restart from another working directory (another
+/// archive) cannot reuse a coverage boundary measured in the first one.
+#[test]
+fn relative_archive_dir_resolves_against_the_startup_working_directory() {
+    let cwd = std::env::current_dir().expect("cwd");
+    assert_eq!(
+        resolve_archive_target(Some(" archive "), Some("http://x/archive")),
+        Some(ArchiveTarget::Dir(cwd.join("archive")))
+    );
+    assert_eq!(
+        resolve_archive_target(Some("/arch"), None),
+        Some(ArchiveTarget::Dir(PathBuf::from("/arch")))
+    );
+}
+
+/// #3051: the archive identity stored with the coverage boundary tells
+/// archives apart by kind and location, and is stable for one archive.
+#[test]
+fn archive_identity_distinguishes_archives() {
+    let a = ArchiveTarget::Dir(PathBuf::from("/arch/a"));
+    let b = ArchiveTarget::Dir(PathBuf::from("/arch/b"));
+    let e = ArchiveTarget::Exporter("/arch/a".to_string());
+    assert_eq!(
+        history_archive_identity(Some(&a)),
+        history_archive_identity(Some(&a.clone()))
+    );
+    assert_ne!(
+        history_archive_identity(Some(&a)),
+        history_archive_identity(Some(&b))
+    );
+    assert_ne!(
+        history_archive_identity(Some(&a)),
+        history_archive_identity(Some(&e))
+    );
+    assert_ne!(
+        history_archive_identity(Some(&a)),
+        history_archive_identity(None)
     );
 }
