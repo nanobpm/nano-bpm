@@ -450,10 +450,12 @@ impl Engine {
 
     /// The `assigned_at` a `UserTaskAssigned` emitted now carries (#3278):
     /// the command's clock reading, or `0` ("unknown", the legacy encoding)
-    /// while [`Self::set_usage_assigned_at`] is off.
+    /// while [`Self::set_usage_assigned_at`] is off. A gated stamp is never
+    /// `0`: at engine clock 0 it reads `1`, so it cannot collide with the
+    /// legacy "untimed" sentinel. 1 ms stays in the same usage bucket as 0.
     pub(crate) fn assignment_instant(&self) -> u64 {
         if self.usage_assigned_at {
-            self.now
+            self.now.max(1)
         } else {
             0
         }

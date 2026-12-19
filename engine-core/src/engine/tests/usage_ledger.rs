@@ -333,6 +333,29 @@ fn zero_clock_starts_and_evaluations_are_counted_and_complete() {
     assert!(usage.decision_instances >= 1);
 }
 
+/// #3357 closer look: an explicit assignment at engine clock 0 with the
+/// capability gate on must not journal the legacy `0` "untimed" sentinel, so
+/// the assignee counts and the ledger stays complete.
+#[test]
+fn zero_clock_explicit_assignment_is_counted_and_complete() {
+    let mut engine = Engine::new();
+    engine.now = 0;
+    engine.set_usage_assigned_at(true);
+    engine
+        .apply_command(Command::DeployProcess(approval()))
+        .unwrap();
+    let created = engine
+        .apply_command(Command::create_instance("approval"))
+        .unwrap();
+    let task = user_task_of(&created);
+    engine
+        .apply_command(Command::assign_user_task(task, "erin"))
+        .unwrap();
+    let totals = engine.state().usage.totals(0, u64::MAX - 1);
+    assert!(totals.overall().assignees.contains("erin"));
+    assert!(!totals.incomplete, "a gated zero-clock assignment is timed");
+}
+
 /// #3357 review: `UserTaskCreated.created_at` is always a real timestamp, so a
 /// model-assigned task created at engine clock 0 counts as TU and leaves the
 /// ledger complete (only a legacy `UserTaskAssigned` with `assigned_at == 0`
