@@ -41671,8 +41671,11 @@ async fn main() {
                 // Publish the resident variable-payload gauge (~1 Hz): an O(N)
                 // per-partition scan at Low priority, decisive attribution of the
                 // burst balloon (resident variables vs in-flight pipeline copies).
-                if tick.is_multiple_of(4) {
-                    metrics::set_resident_var_bytes(engine.resident_variable_bytes_total().await);
+                // A dead partition actor yields `None` (#3670): skip the sample.
+                if tick.is_multiple_of(4)
+                    && let Some(bytes) = engine.resident_variable_bytes_total().await
+                {
+                    metrics::set_resident_var_bytes(bytes);
                 }
                 metrics::set_raft_live_batches(crate::raft::live_batches());
                 metrics::set_raft_live_batch_bytes(crate::raft::live_batch_bytes());
@@ -42575,7 +42578,11 @@ async fn main() {
                     monitor_server.active_worker_cap.load(Ordering::Relaxed) as i64,
                 );
 
-                let activatable = monitor_server.engine.activatable_job_counts().await;
+                // A dead partition actor makes the Low-priority aggregates answer
+                // `None` (#3670): skip this tick instead of unwinding the monitor.
+                let Some(activatable) = monitor_server.engine.activatable_job_counts().await else {
+                    continue;
+                };
                 // Refresh the runnable (task-job) backlog the admission gate and
                 // backlog governor read: the total count of task jobs the engine
                 // holds (Created + Activated), summed across owned partitions.
@@ -42585,7 +42592,9 @@ async fn main() {
                 // still seen (activatable alone would miss it). The governor can
                 // pull the cap toward the knee without ever shedding a legitimately
                 // parked population.
-                let runnable = monitor_server.engine.job_backlog().await;
+                let Some(runnable) = monitor_server.engine.job_backlog().await else {
+                    continue;
+                };
                 monitor_server
                     .runnable_backlog
                     .store(runnable, Ordering::Relaxed);
