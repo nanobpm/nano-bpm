@@ -15,6 +15,7 @@ import {
   missingCredentials,
   formatMissing,
   readReleaseWorkflows,
+  localReusableWorkflows,
   preflight,
 } from "./release-preflight.mjs";
 
@@ -156,12 +157,14 @@ const MENTION = /(?<![\w.-])(vars|secrets)\s*\.\s*[A-Za-z_]/gi;
 /** Decode a lexed scalar token's quoting the way YAML does (escapes, '' and line folding are irrelevant to the count). */
 function decodeToken(tok) {
   if (tok.startsWith('"')) {
-    return tok.replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[\s\S])/g, (_, e) => {
+    // An escaped line break joins the lines and drops the continuation's
+    // indentation; an unescaped one folds (indentation is not content).
+    return tok.replace(/\\\r?\n[ \t]*/g, "").replace(/[ \t]*\r?\n[ \t]*/g, " ").replace(/\\(x[0-9a-fA-F]{2}|u[0-9a-fA-F]{4}|U[0-9a-fA-F]{8}|[\s\S])/g, (_, e) => {
       if (/^[xuU]/.test(e)) return String.fromCodePoint(parseInt(e.slice(1), 16));
       return { n: "\n", t: "\t", r: "\r", 0: "\0", " ": " ", "/": "/", '"': '"', "\\": "\\" }[e] ?? "";
     });
   }
-  if (tok.startsWith("'")) return tok.replace(/''/g, "'");
+  if (tok.startsWith("'")) return tok.replace(/[ \t]*\r?\n[ \t]*/g, " ").replace(/''/g, "'");
   return tok;
 }
 
@@ -190,9 +193,52 @@ test("the accounting guard counts decoded scalars (escaped references)", () => {
     'jobs:\n  a:\n    steps:\n      - run: "${{ \\x73ecrets.G }}"\n',
     'jobs:\n  a:\n    steps:\n      - run: "${{ format(\'}}{0}\', secrets.G) }}"\n',
     "jobs:\n  a:\n    steps:\n      - run: 'x ${{ secrets.G }}' # vars.Y\n",
+    // escaped line break: YAML drops the continuation line's indentation
+    'jobs:\n  a:\n    steps:\n      - run: "${{ sec\\\n          rets.G }}"\n',
   ]) {
     assertAccounted(yml, yml);
     assert.deepEqual(workflowCredentials(yml).refs.map((r) => r.name), ["G"], yml);
+  }
+});
+
+test("pre-flight follows local reusable workflows (security-gate RELEASE_APP_ID)", () => {
+  const workflows = readReleaseWorkflows(root, ["release-ai-assert-npm.yml"]);
+  assert.ok("security-gate.yml" in workflows, "the called security-gate.yml must be read");
+  const names = requiredCredentials(workflows).map((r) => r.name);
+  assert.ok(names.includes("RELEASE_APP_ID"), `RELEASE_APP_ID missing from ${names}`);
+});
+
+test("reusable-workflow calls are discovered in quoted and flow-style jobs", () => {
+  for (const yml of [
+    "jobs:\n  g:\n    uses: ./.github/workflows/security-gate.yml\n",
+    "jobs:\n  g:\n    uses: './.github/workflows/security-gate.yml'\n",
+    'jobs:\n  g:\n    uses: "./.github/workflows/security-gate.yml"\n',
+    "jobs:\n  g: { uses: ./.github/workflows/security-gate.yml }\n",
+    "jobs: { g: { uses: './.github/workflows/security-gate.yml' } }\n",
+  ]) {
+    assert.deepEqual(localReusableWorkflows(yml), ["security-gate.yml"], yml);
+  }
+  assert.deepEqual(localReusableWorkflows("jobs:\n  g:\n    uses: org/repo/.github/workflows/x.yml@v1\n"), []);
+});
+
+test("YAML anchors, aliases and tags fail closed (derivation and pre-flight)", () => {
+  const cases = {
+    anchoredJob: "jobs:\n  a: &j\n    steps:\n      - run: ${{ secrets.X }}\n",
+    anchoredMapping: "jobs:\n  a:\n    env: &c\n      K: ${{ secrets.X }}\n",
+    flowAlias: "jobs:\n  s:\n    env: &c { K: '${{ secrets.X }}' }\n  p:\n    environment: production\n    env: { E: *c }\n",
+    taggedScalar: "jobs:\n  a:\n    env:\n      K: !!str ${{ secrets.X }}\n",
+  };
+  for (const [name, yml] of Object.entries(cases)) {
+    const { unresolvable } = workflowCredentials(yml);
+    assert.ok(unresolvable.some((u) => /anchor\/alias\/tag/.test(u.reason)), name);
+    const dir = mkdtempSync(join(tmpdir(), "preflight-yaml-"));
+    try {
+      mkdirSync(join(dir, ".github/workflows"), { recursive: true });
+      writeFileSync(join(dir, ".github/workflows/release-x.yml"), yml);
+      assert.throws(() => preflight({ root: dir, files: ["release-x.yml"], repo: "o/r", log: () => {} }), /cannot derive/, name);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   }
 });
 
