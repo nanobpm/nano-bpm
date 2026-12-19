@@ -1,0 +1,215 @@
+//! Test harnesses for the query layer, shared by every family migration.
+//!
+//! * [`differential_walk`] runs a search through the layer and through an
+//!   in-memory reference (the family's existing matcher plus a sort), walking
+//!   every page forwards (`searchAfter`) and backwards (`searchBefore`), and
+//!   reports the first difference in results, order or `has_more`.
+//! * [`explain_spec`], [`plan_uses_index`] and [`plan_scans`] read
+//!   `EXPLAIN QUERY PLAN` for a compiled search, so a family can assert each
+//!   declared filter is served by its index and never by a table scan.
+//!
+//! They return `Result<_, String>` (not panics) so they can live in the
+//! library for downstream crates' tests; callers `unwrap()` in tests.
+
+use rusqlite::Connection;
+
+use super::ReadModelError;
+use super::compiler::{Cursor, PageDirection, Predicate, QuerySpec, compile, eval_predicate};
+use super::field::{ResourceDecl, Value};
+use super::read::{ReadOptions, RowBudget, explain, select_page};
+
+/// `EXPLAIN QUERY PLAN` of the first phase-1 statement for `spec`.
+pub fn explain_spec(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+) -> Result<Vec<String>, ReadModelError> {
+    let q = compile(resource, spec, None, spec.limit.saturating_add(1))?;
+    explain(conn, &q.sql, &q.params)
+}
+
+/// Whether the plan reads through `index` (covering or not).
+///
+/// The name must match as a whole token: `qx_a` does not match a plan line
+/// that reads through `qx_ab`, for either the plain or the covering form,
+/// whether the name is followed by its constraint list or ends the line.
+pub fn plan_uses_index(plan: &[String], index: &str) -> bool {
+    plan.iter().any(|l| {
+        ["USING INDEX ", "USING COVERING INDEX "]
+            .iter()
+            .any(|lead| {
+                l.match_indices(lead).any(|(at, m)| {
+                    let rest = &l[at + m.len()..];
+                    rest.strip_prefix(index)
+                        .is_some_and(|after| after.is_empty() || after.starts_with(' '))
+                })
+            })
+    })
+}
+
+/// Whether the plan full-scans `table` (a `SCAN` with no index).
+pub fn plan_scans(plan: &[String], table: &str) -> bool {
+    plan.iter().any(|l| {
+        let l = l.trim();
+        (l == format!("SCAN {table}") || l.starts_with(&format!("SCAN {table} ")))
+            && !l.contains("USING")
+    })
+}
+
+/// The reference semantics of a conjunction of predicates over one row,
+/// given how to read a field's value from it.
+pub fn spec_matches<R>(
+    resource: &ResourceDecl,
+    row: &R,
+    preds: &[Predicate],
+    value_of: impl Fn(&R, &str) -> Value,
+) -> bool {
+    preds.iter().all(|p| {
+        resource
+            .field(&p.field)
+            .is_some_and(|f| eval_predicate(f.ty, &value_of(row, &p.field), p))
+    })
+}
+
+/// In-memory reference order: rows the `matcher` admits, sorted by
+/// `(sort_of, key_of)` in `spec`'s direction. Ignores the cursor.
+pub fn reference_order<R>(
+    resource: &ResourceDecl,
+    rows: &[R],
+    spec: &QuerySpec,
+    key_of: impl Fn(&R) -> i64,
+    sort_of: impl Fn(&R) -> Value,
+    matcher: impl Fn(&R) -> bool,
+) -> Vec<(Value, i64)> {
+    let mut out: Vec<(Value, i64)> = rows
+        .iter()
+        .filter(|r| matcher(r))
+        .map(|r| {
+            let k = key_of(r);
+            let s = if spec.sort.is_some() {
+                sort_of(r)
+            } else {
+                Value::Int(k)
+            };
+            (s, k)
+        })
+        .collect();
+    out.sort_by(|a, b| super::compiler::row_order(resource, spec, (&a.0, a.1), (&b.0, b.1)));
+    out
+}
+
+/// Walks every page of `spec` through the layer, forwards then backwards,
+/// and compares each page with the reference.
+#[allow(clippy::too_many_arguments, reason = "test harness entry point")]
+pub fn differential_walk<R>(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    rows: &[R],
+    key_of: impl Fn(&R) -> i64,
+    sort_of: impl Fn(&R) -> Value,
+    matcher: impl Fn(&R) -> bool,
+    mut residual: impl FnMut(&Connection, i64, &[Predicate]) -> Result<bool, ReadModelError>,
+) -> Result<(), String> {
+    if spec.limit == 0 {
+        return Err("differential_walk needs a page size > 0".into());
+    }
+    let reference = reference_order(resource, rows, spec, key_of, sort_of, matcher);
+    let opts = ReadOptions {
+        budget: RowBudget(rows.len().saturating_add(spec.limit).saturating_add(2)),
+        explain: false,
+    };
+    let mut run = |s: &QuerySpec| {
+        select_page(conn, resource, s, opts, &mut residual, |_, keys| {
+            Ok(keys.to_vec())
+        })
+        .map_err(|e| format!("layer failed: {e}"))
+    };
+    let keys = |xs: &[(Value, i64)]| xs.iter().map(|(_, k)| *k).collect::<Vec<_>>();
+
+    // Forwards.
+    let mut cursor: Option<Cursor> = None;
+    let mut at = 0usize;
+    loop {
+        let s = QuerySpec {
+            cursor: cursor.clone(),
+            direction: PageDirection::After,
+            ..spec.clone()
+        };
+        let (page, _) = run(&s)?;
+        let end = (at + spec.limit).min(reference.len());
+        let want = keys(&reference[at..end]);
+        if page.items != want {
+            return Err(format!(
+                "forward page at {at}: layer {:?} != reference {want:?}",
+                page.items
+            ));
+        }
+        let more = end < reference.len();
+        if page.has_more != more {
+            return Err(format!(
+                "forward page at {at}: has_more {} != {more}",
+                page.has_more
+            ));
+        }
+        if !more {
+            break;
+        }
+        cursor = page.last;
+        at = end;
+    }
+
+    // Backwards from past the last row: the first backward page has no
+    // cursor, so every row (including the last) is checked backwards too.
+    let mut cursor: Option<Cursor> = None;
+    let mut end = reference.len();
+    while end > 0 {
+        let s = QuerySpec {
+            cursor: cursor.clone(),
+            direction: PageDirection::Before,
+            ..spec.clone()
+        };
+        let (page, _) = run(&s)?;
+        let start = end.saturating_sub(spec.limit);
+        let want = keys(&reference[start..end]);
+        if page.items != want {
+            return Err(format!(
+                "backward page ending {end}: layer {:?} != reference {want:?}",
+                page.items
+            ));
+        }
+        if page.has_more != (start > 0) {
+            return Err(format!(
+                "backward page ending {end}: has_more {}",
+                page.has_more
+            ));
+        }
+        if start == 0 {
+            break;
+        }
+        match page.first {
+            Some(c) => cursor = Some(c),
+            None => return Err(format!("backward page ending {end}: no first cursor")),
+        }
+        end = start;
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod plan_match_tests {
+    use super::plan_uses_index;
+
+    #[test]
+    fn index_name_matches_as_a_whole_token_only() {
+        for lead in ["USING INDEX", "USING COVERING INDEX"] {
+            let mid = vec![format!("SEARCH t {lead} qx_ab (x>?)")];
+            let end = vec![format!("SCAN t {lead} qx_ab")];
+            for plan in [&mid, &end] {
+                assert!(!plan_uses_index(plan, "qx_a"), "{plan:?}");
+                assert!(plan_uses_index(plan, "qx_ab"), "{plan:?}");
+            }
+        }
+        assert!(!plan_uses_index(&["SCAN t".into()], "qx_a"));
+    }
+}
