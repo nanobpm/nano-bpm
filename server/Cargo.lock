@@ -1861,7 +1861,7 @@ dependencies = [
 
 [[package]]
 name = "nanobpm-gateway-rest-server"
-version = "0.24.1"
+version = "0.25.0"
 dependencies = [
  "anyhow",
  "async-trait",

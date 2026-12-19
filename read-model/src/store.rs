@@ -41,7 +41,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 42;
+const SCHEMA_VERSION: i64 = 43;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -216,7 +216,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -3792141493745136550;
+const SCHEMA_FINGERPRINT: i64 = -704050651752848396;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -764,6 +764,30 @@ CREATE TABLE agent_instances (
     job_lease                 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX idx_agent_instances_process_instance ON agent_instances(process_instance_key);
+-- Agent-instance search (#3398): `agent_instances` rows carry large prompt
+-- columns (overflow pages), so the search reads its filter/sort columns from
+-- this COVERING index (it holds every column of `AGENT_INSTANCE_SUMMARY_COLS`)
+-- and never touches a table row it does not return. Leading `status` makes a
+-- status filter an index search. Pinned by `agent_instance_search_tests`.
+CREATE INDEX idx_agent_instances_search ON agent_instances(status, agent_definition_key,
+    process_definition_key, process_definition_id, tenant_id, root_process_instance_key,
+    process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag, element_instance_keys_json);
+-- Covering lookups for the process-instance filters (#3398): same column set
+-- as `idx_agent_instances_search`, led by the filtered key, so a
+-- (root) process-instance search never reads a table row either.
+-- `agent_search_indexes_cover_the_summary_columns` pins the column sets.
+CREATE INDEX idx_agent_instances_pi_search ON agent_instances(process_instance_key, status,
+    agent_definition_key, process_definition_key, process_definition_id, tenant_id,
+    root_process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag, element_instance_keys_json);
+CREATE INDEX idx_agent_instances_root_search ON agent_instances(root_process_instance_key,
+    status, agent_definition_key, process_definition_key, process_definition_id, tenant_id,
+    process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag, element_instance_keys_json);
 CREATE TABLE agent_history (
     agent_history_key          INTEGER PRIMARY KEY,
     agent_instance_key         INTEGER NOT NULL,
@@ -5014,6 +5038,16 @@ fn prune_oldest_terminal(
 /// data. The mutex is independent of the engine lock, so reads never contend
 /// with engine writes.
 pub struct ReadStore {
+    /// Lazily opened read-only connection a file-backed shard's agent-instance
+    /// search reads through (#3398), so a large candidate scan never holds
+    /// `conn` and unrelated request handlers never queue behind it (WAL lets
+    /// it read concurrently with the exporter). `None` until first use; an
+    /// in-memory store has no path and reads through `conn`.
+    ///
+    /// Declared before `conn` on purpose: fields drop in declaration order,
+    /// so this reader closes first and `conn`, the last connection, can
+    /// checkpoint and remove the `-wal`/`-shm` files on a clean shutdown.
+    search_conn: Mutex<Option<Connection>>,
     conn: Mutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
@@ -5050,6 +5084,11 @@ pub struct ReadStore {
     /// model. See [`ReadStore::archive_terminal_instances`] /
     /// [`ReadStore::replay_terminal_archive`].
     archive_path: Option<PathBuf>,
+    /// The database file SQLite resolved for `conn` at open (#3398), or
+    /// `None` for an in-memory database (`:memory:`, `file::memory:` URIs, or
+    /// no path), which SQLite reports with an empty file name. Captured once
+    /// so opening the search connection never takes the shared `conn` mutex.
+    search_file: Option<String>,
 }
 
 /// Result of projecting a batch of events into the read model.
@@ -5063,6 +5102,20 @@ pub struct ExportOutcome {
     /// transitions (never raw event occurrences), re-delivered create/terminal
     /// events contribute zero, so the gauge cannot drift under idempotent replay.
     pub inflight_delta: i64,
+}
+
+/// The file the dedicated agent-search connection may reopen (#3398), or
+/// `None` when searches must read through the shared connection: an
+/// in-memory database (SQLite reports an empty file name), or a `file:` URI
+/// path. A URI can carry open options (`vfs=`, `mode=`, `nolock=`, ...) that
+/// the resolved file name drops, so reopening it could bypass the writer's
+/// locking and lose the consistent-snapshot guarantee.
+fn search_file_for(path: Option<&Path>, resolved: Option<&str>) -> Option<String> {
+    let configured = path?;
+    if configured.to_string_lossy().starts_with("file:") {
+        return None;
+    }
+    resolved.filter(|file| !file.is_empty()).map(str::to_owned)
 }
 
 impl ReadStore {
@@ -5097,6 +5150,7 @@ impl ReadStore {
     /// migrations and is never destructively wiped) and its path is retained.
     fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
+        let search_file = search_file_for(path, conn.path());
         let archive_path = match (with_archive, path) {
             (true, Some(p)) => {
                 let ap = Self::terminal_archive_path(p);
@@ -5113,6 +5167,8 @@ impl ReadStore {
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
             archive_path,
+            search_conn: Mutex::new(None),
+            search_file,
         };
         store.ensure_schema()?;
         // A persistent store whose schema already matched is opened without any
@@ -5369,6 +5425,14 @@ impl ReadStore {
         // below-floor recovery then reprojects live instances from the engine
         // snapshot. Additive evolution (the common case) never reaches this.
         if let Err(migrate_err) = reconcile_to_schema(conn) {
+            // A resource failure (disk/page quota full, I/O error, out of
+            // memory, lock contention) says nothing about schema
+            // compatibility. Rebuilding then could succeed on emptied tables
+            // and reset `exported_position`, losing history the compacted
+            // journal cannot replay: surface the error instead (#3398).
+            if is_resource_error(&migrate_err) {
+                return Err(migrate_err);
+            }
             tracing::warn!(
                 error = %migrate_err,
                 "read-model schema could not be additively migrated to the current \
@@ -6652,7 +6716,7 @@ impl ReadStore {
         // best-effort: a concurrent reader can hold it back, and that is fine —
         // the next sweep retries.
         if self.wal_len_bytes() >= read_wal_truncate_bytes() {
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            truncate_wal_fail_fast(&conn);
         }
         Ok(summary)
     }
@@ -6826,7 +6890,7 @@ impl ReadStore {
             return false;
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        truncate_wal_fail_fast(conn);
         true
     }
 
@@ -14787,6 +14851,115 @@ const AGENT_INSTANCE_COLS: &str = "agent_instance_key, agent_definition_key, ele
      model_calls, tool_calls, job_key, tools_json, creation_date_ms, last_updated_date_ms, \
      completion_date_ms, process_definition_version_tag, element_instance_keys_json, CAST(job_lease AS TEXT), system_prompt_json";
 
+/// The search-summary `SELECT` for [`AgentInstanceRow`] (#3398), in the column
+/// order [`map_agent_instance`] reads. Every column a search filters or sorts
+/// on is real (and held by the covering `idx_agent_instances_search`); the
+/// large or unfiltered columns (prompts, tools, limits, metrics, lease) are
+/// constant placeholders so a search never reads a table row's overflow
+/// pages. A summary row is only ever matched and sorted, then the returned
+/// page is re-read in full with [`ReadStore::try_agent_instances_by_keys`].
+/// `summary_row_is_the_full_row_minus_payload` pins the column alignment.
+const AGENT_INSTANCE_SUMMARY_COLS: &str = "agent_instance_key, agent_definition_key, \
+     element_instance_key, element_id, process_instance_key, root_process_instance_key, \
+     process_definition_key, process_definition_id, process_definition_version, tenant_id, \
+     status, '', NULL, NULL, NULL, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, '[]', creation_date_ms, \
+     last_updated_date_ms, completion_date_ms, process_definition_version_tag, \
+     element_instance_keys_json, '', NULL";
+
+/// Indexed equality / `$in` predicates pushed down into an agent-instance
+/// search (#3398), mirroring [`RowPushdown`]. Each field is `None` when
+/// unconstrained, or the set of values the column must take (`Some(vec![])`
+/// matches nothing). It only ever narrows the candidates to a superset of the
+/// true result; the caller still applies the full spec matcher.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentInstancePushdown {
+    pub keys: Option<Vec<Key>>,
+    pub agent_definition_keys: Option<Vec<Key>>,
+    pub process_instance_keys: Option<Vec<Key>>,
+    pub root_process_instance_keys: Option<Vec<Key>>,
+    pub process_definition_keys: Option<Vec<Key>>,
+    /// Stored status labels ([`AgentInstanceStatus::as_str`]).
+    pub statuses: Option<Vec<String>>,
+    pub process_definition_ids: Option<Vec<String>>,
+    pub tenant_ids: Option<Vec<String>>,
+}
+
+impl AgentInstancePushdown {
+    /// Whether some constrained column admits no value, so no row can match.
+    pub fn is_empty_result(&self) -> bool {
+        self.keys.as_ref().is_some_and(Vec::is_empty)
+            || self
+                .agent_definition_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .process_instance_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .root_process_instance_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .process_definition_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self.statuses.as_ref().is_some_and(Vec::is_empty)
+            || self
+                .process_definition_ids
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self.tenant_ids.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// The single canonical summary SELECT (and bound arguments). Deliberately
+    /// unordered: the search sorts in memory, and an `ORDER BY` on the row key
+    /// would steer the planner off the covering index onto the table.
+    fn select_sql(&self) -> (String, Vec<rusqlite::types::Value>) {
+        let mut sql = format!("SELECT {AGENT_INSTANCE_SUMMARY_COLS} FROM agent_instances");
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        push_key_predicate(&mut clauses, &mut args, "agent_instance_key", &self.keys);
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "agent_definition_key",
+            &self.agent_definition_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "process_instance_key",
+            &self.process_instance_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "root_process_instance_key",
+            &self.root_process_instance_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "process_definition_key",
+            &self.process_definition_keys,
+        );
+        push_text_predicate(&mut clauses, &mut args, "status", &self.statuses);
+        push_text_predicate(
+            &mut clauses,
+            &mut args,
+            "process_definition_id",
+            &self.process_definition_ids,
+        );
+        push_text_predicate(&mut clauses, &mut args, "tenant_id", &self.tenant_ids);
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        (sql, args)
+    }
+}
+
 /// The `SELECT` column list for [`AgentHistoryRow`], single-sourced.
 const AGENT_HISTORY_COLS: &str = "agent_history_key, agent_instance_key, element_instance_key, \
      process_instance_key, root_process_instance_key, process_definition_key, \
@@ -15018,6 +15191,54 @@ pub struct AgentInstanceRow {
     pub job_lease: String,
 }
 
+impl AgentInstanceRow {
+    /// This row as an agent-instance search SUMMARY row (#3398): the full row
+    /// with the payload columns [`AGENT_INSTANCE_SUMMARY_COLS`] leaves as
+    /// placeholders blanked. Two rows with equal summaries agree on every
+    /// column a search filters or sorts on. Pinned against the SQL by
+    /// `summary_row_is_the_full_row_minus_payload`.
+    pub fn search_summary(&self) -> AgentInstanceRow {
+        // Every field is listed (no `..self.clone()`), so the payload columns
+        // are never deep-copied only to be discarded, and a new field must be
+        // classified here before this compiles.
+        AgentInstanceRow {
+            agent_instance_key: self.agent_instance_key,
+            agent_definition_key: self.agent_definition_key,
+            element_instance_key: self.element_instance_key,
+            element_id: self.element_id.clone(),
+            process_instance_key: self.process_instance_key,
+            root_process_instance_key: self.root_process_instance_key,
+            process_definition_key: self.process_definition_key,
+            process_definition_id: self.process_definition_id.clone(),
+            process_definition_version: self.process_definition_version,
+            tenant_id: self.tenant_id.clone(),
+            status: self.status,
+            agent_type: String::new(),
+            model: None,
+            provider: None,
+            system_prompt: None,
+            max_tokens: -1,
+            max_model_calls: -1,
+            max_tool_calls: -1,
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_token_count: 0,
+            cache_creation_token_count: 0,
+            cache_read_token_count: 0,
+            model_calls: 0,
+            tool_calls: 0,
+            job_key: 0,
+            tools_json: "[]".to_string(),
+            creation_date_ms: self.creation_date_ms,
+            last_updated_date_ms: self.last_updated_date_ms,
+            completion_date_ms: self.completion_date_ms,
+            process_definition_version_tag: self.process_definition_version_tag.clone(),
+            element_instance_keys: self.element_instance_keys.clone(),
+            job_lease: String::new(),
+        }
+    }
+}
+
 /// A projected AgentHistory turn row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentHistoryRow {
@@ -15076,12 +15297,208 @@ fn agent_role_from_label(s: &str) -> AgentHistoryRole {
     }
 }
 
+/// SQLite failures caused by the environment rather than by the schema.
+fn is_resource_error(err: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        err.sqlite_error_code(),
+        Some(
+            ErrorCode::DiskFull
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::OutOfMemory
+                | ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::ReadOnly
+                | ErrorCode::CannotOpen
+                | ErrorCode::FileLockingProtocolFailed
+        )
+    )
+}
+
 fn commit_status_from_label(s: &str) -> AgentHistoryCommitStatus {
     match s {
         "PENDING" => AgentHistoryCommitStatus::Pending,
         "DISCARDED" => AgentHistoryCommitStatus::Discarded,
         _ => AgentHistoryCommitStatus::Committed,
     }
+}
+
+/// `wal_checkpoint(TRUNCATE)` that gives up at once when a reader (an
+/// agent search's snapshot, #3398) holds the WAL, instead of waiting out the
+/// connection's busy timeout while the caller may hold `write_lock` and block
+/// exports. Truncation is best-effort: the next pruner wake retries. The
+/// connection's busy timeout is restored afterwards.
+#[cfg(feature = "native")]
+fn truncate_wal_fail_fast(conn: &Connection) {
+    let previous: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .unwrap_or(0);
+    let _ = conn.busy_timeout(std::time::Duration::ZERO);
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(
+        u64::try_from(previous).unwrap_or(0),
+    ));
+}
+
+/// A locked agent-search connection of one shard; see
+/// [`ReadStore::agent_search_guard`].
+pub enum AgentSearchGuard<'a> {
+    /// An in-memory store's shared connection.
+    Shared(std::sync::MutexGuard<'a, Connection>),
+    /// A file-backed shard's dedicated read-only search connection.
+    Own(std::sync::MutexGuard<'a, Option<Connection>>),
+}
+
+impl AgentSearchGuard<'_> {
+    fn conn(&self) -> rusqlite::Result<&Connection> {
+        match self {
+            Self::Shared(conn) => Ok(conn),
+            Self::Own(slot) => slot.as_ref().ok_or(rusqlite::Error::InvalidQuery),
+        }
+    }
+}
+
+/// Both phases of an agent-instance search (#3398) over one read snapshot per
+/// shard: every shard's search connection is locked and inside one read
+/// transaction for the whole of [`Self::read`], so the candidate summaries and
+/// the page's full rows can never come from different commits.
+pub struct AgentSearchSnapshot<'s, 'a> {
+    guards: &'s [AgentSearchGuard<'a>],
+    /// The shard index each phase-one candidate came from, so phase two looks
+    /// each key up on its own shard only.
+    origin: std::cell::RefCell<std::collections::HashMap<Key, usize>>,
+}
+
+impl AgentSearchSnapshot<'_, '_> {
+    /// Runs `read` with every guard's connection inside one read transaction,
+    /// rolled back afterwards (whatever `read` returns).
+    pub fn read<T, E: From<rusqlite::Error>>(
+        guards: &[AgentSearchGuard<'_>],
+        read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        // Rolls back every begun transaction on drop, so a panicking `read`
+        // (or any early return) never leaves a cached connection inside a
+        // transaction pinning the WAL.
+        struct Rollback<'g, 'a> {
+            guards: &'g [AgentSearchGuard<'a>],
+            begun: usize,
+        }
+        impl Drop for Rollback<'_, '_> {
+            fn drop(&mut self) {
+                for guard in self.guards.iter().take(self.begun) {
+                    if let Ok(conn) = guard.conn() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                }
+            }
+        }
+        let mut tx = Rollback { guards, begun: 0 };
+        for guard in guards {
+            guard
+                .conn()
+                .and_then(|c| c.execute_batch("BEGIN"))
+                .map_err(E::from)?;
+            tx.begun += 1;
+        }
+        // A deferred transaction takes its snapshot at its first read: pin
+        // every shard's snapshot now, before either phase runs.
+        guards
+            .iter()
+            .try_for_each(|g| {
+                g.conn()?
+                    .query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))
+                    .or_else(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => Ok(()),
+                        e => Err(e),
+                    })
+            })
+            .map_err(E::from)?;
+        let snapshot = AgentSearchSnapshot {
+            guards,
+            origin: std::cell::RefCell::new(std::collections::HashMap::new()),
+        };
+        let out = read(&snapshot);
+        drop(tx);
+        out
+    }
+
+    /// Phase one over every shard: the candidate summary rows (unordered).
+    pub fn summaries(
+        &self,
+        pushdown: &AgentInstancePushdown,
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let mut rows = Vec::new();
+        let mut origin = self.origin.borrow_mut();
+        for (shard, guard) in self.guards.iter().enumerate() {
+            for row in agent_instance_summaries_on(guard.conn()?, pushdown)? {
+                origin.insert(row.agent_instance_key, shard);
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Phase two: the page's full rows, each key looked up only on the shard
+    /// phase one found it on (a key phase one never saw is looked up on every
+    /// shard).
+    pub fn by_keys(&self, keys: &[Key]) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let origin = self.origin.borrow();
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); self.guards.len()];
+        for &key in keys {
+            match origin.get(&key) {
+                Some(&shard) => {
+                    if let Some(bucket) = per_shard.get_mut(shard) {
+                        bucket.push(key);
+                    }
+                }
+                None => per_shard.iter_mut().for_each(|b| b.push(key)),
+            }
+        }
+        let mut rows = Vec::new();
+        for (guard, bucket) in self.guards.iter().zip(&per_shard) {
+            if !bucket.is_empty() {
+                rows.extend(agent_instances_by_keys_on(guard.conn()?, bucket)?);
+            }
+        }
+        rows.sort_by_key(|r| r.agent_instance_key);
+        Ok(rows)
+    }
+}
+
+fn agent_instance_summaries_on(
+    conn: &Connection,
+    pushdown: &AgentInstancePushdown,
+) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+    if pushdown.is_empty_result() {
+        return Ok(Vec::new());
+    }
+    let (sql, args) = pushdown.select_sql();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), map_agent_instance)?;
+    rows.collect()
+}
+
+fn agent_instances_by_keys_on(
+    conn: &Connection,
+    keys: &[Key],
+) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(PUSHDOWN_MAX_IN) {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances \
+             WHERE agent_instance_key IN ({}) ORDER BY agent_instance_key",
+            vec!["?"; chunk.len()].join(",")
+        ))?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+            map_agent_instance,
+        )?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    out.sort_by_key(|r| r.agent_instance_key);
+    Ok(out)
 }
 
 fn map_agent_instance(r: &rusqlite::Row) -> rusqlite::Result<AgentInstanceRow> {
@@ -15223,6 +15640,73 @@ impl ReadStore {
         ))?;
         let rows = stmt.query_map([], map_agent_instance)?;
         rows.collect()
+    }
+
+    /// The search candidates for `pushdown` as SUMMARY rows (#3398): every
+    /// filter/sort column is real, the large payload columns are placeholders
+    /// (see [`AGENT_INSTANCE_SUMMARY_COLS`]). Read from the covering
+    /// `idx_agent_instances_search`, so the scan never touches the prompt
+    /// overflow pages. Unordered. A search that also loads its page reads both
+    /// through [`Self::agent_search_guard`] so they share one snapshot.
+    pub fn try_agent_instance_summaries(
+        &self,
+        pushdown: &AgentInstancePushdown,
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let guard = self.agent_search_guard()?;
+        agent_instance_summaries_on(guard.conn()?, pushdown)
+    }
+
+    /// The full rows of the given agent instances (the returned page of a
+    /// search, #3398), in `agent_instance_key` order. Unknown keys are absent.
+    pub fn try_agent_instances_by_keys(
+        &self,
+        keys: &[Key],
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let guard = self.agent_search_guard()?;
+        agent_instances_by_keys_on(guard.conn()?, keys)
+    }
+
+    /// Runs `read` over this store's [`AgentSearchSnapshot`] (#3398): both
+    /// search phases inside one read transaction on the search connection.
+    pub fn with_agent_search_snapshot<T>(
+        &self,
+        read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let guards = [self.agent_search_guard()?];
+        AgentSearchSnapshot::read(&guards, read)
+    }
+
+    /// Locks the connection an agent-instance search reads through (#3398): a
+    /// file-backed shard's dedicated read-only connection (opened on first
+    /// use), so the read never holds the shared `conn` other request handlers
+    /// and the exporter use; an in-memory store (no path, nothing to share)
+    /// reads through `conn`. Hold it across [`AgentSearchSnapshot::read`] so
+    /// both search phases see one snapshot.
+    ///
+    /// Whether the store is in-memory is asked of the shared connection
+    /// itself (once, at open — see `search_file`), not inferred from the configured `path`: a configured
+    /// `:memory:` (or `file::memory:` URI) path is an in-memory database
+    /// SQLite reports with no file name, and opening that path again would
+    /// open a second, empty database. The dedicated connection opens the
+    /// file SQLite resolved for `conn`, so it is always the same database.
+    pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
+        let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let Some(file) = self.search_file.as_deref() else {
+                drop(slot);
+                return Ok(AgentSearchGuard::Shared(
+                    self.conn.lock().unwrap_or_else(|e| e.into_inner()),
+                ));
+            };
+            let conn = Connection::open_with_flags(
+                file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            *slot = Some(conn);
+        }
+        Ok(AgentSearchGuard::Own(slot))
     }
 
     /// A single AgentInstance by its dedicated key.
@@ -15545,6 +16029,67 @@ mod writability_tests {
             500,
             "additive migration must NOT reset the exported_position (compaction floor)"
         );
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn migration_resource_failure_is_surfaced_not_rebuilt() {
+        // #3398: a reconcile that fails for an environmental reason (here the
+        // page quota is full while building a new index) must surface the
+        // error, never fall back to the destructive rebuild that empties the
+        // tables and resets `exported_position`.
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            // Enough rows that rebuilding the dropped index needs more pages
+            // than the quota headroom below, while a rebuild (which frees the
+            // old tables) would fit.
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) \
+                 INSERT INTO process_instances \
+                 (key, process_id, process_definition_id, process_definition_key, \
+                  version, state, start_date_ms, has_incident, tags, business_id) \
+                 SELECT i, 'p', 'p', printf('%0200d', i), 1, 1, 0, 0, '[]', NULL FROM n",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE meta SET v = 500 WHERE k = 'exported_position'", [])
+                .unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_process_instances_definition;
+                 DELETE FROM meta WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        // No free pages left: the new index must grow the file.
+        conn.execute_batch("VACUUM").unwrap();
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        let _: i64 = conn
+            .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let err = ReadStore::ensure_schema_on(&conn).expect_err("quota-full migration must fail");
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+            .unwrap();
+        let cursor: i64 = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = 'exported_position'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 20000, "rows must survive a resource failure");
+        assert_eq!(cursor, 500, "cursor must survive a resource failure");
+        drop(conn);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
@@ -21166,8 +21711,11 @@ mod definition_xml_tests {
         assert!(second[0].contains("o-updated"));
         assert!(store.process_instance(1).is_none());
         drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        let archive = ReadStore::terminal_archive_path(&path);
+        for base in [&path, &archive] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
         }
     }
 
@@ -35024,5 +35572,662 @@ mod instance_state_pushdown_tests {
                 assert_eq!(desc(o, l), want, "desc offset {o} limit {l}");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod agent_instance_search_tests {
+    //! #3398: an agent-instance search reads its candidates from the covering
+    //! `idx_agent_instances_search` (never the prompt-laden table rows), a
+    //! selective filter is an index SEARCH, and only the returned page is
+    //! re-read in full.
+
+    use nanobpmn_engine_core::{
+        AgentDefinition, AgentHistoryContent, AgentHistoryContentType, AgentInstance,
+        AgentInstanceLimits, AgentInstanceMetrics, AgentInstanceStatus, AgentType, Event, Key,
+    };
+
+    use super::{AgentInstancePushdown, AgentInstanceRow, ReadStore};
+
+    const STATUSES: [AgentInstanceStatus; 3] = [
+        AgentInstanceStatus::Idle,
+        AgentInstanceStatus::Thinking,
+        AgentInstanceStatus::Completed,
+    ];
+
+    fn agent(key: Key, prompt_bytes: usize) -> AgentInstance {
+        let status = STATUSES[(key % 3) as usize];
+        AgentInstance {
+            agent_instance_key: key,
+            agent_definition_key: 7 + key % 2,
+            element_instance_key: key + 100_000,
+            element_instance_keys: vec![key + 100_000, key + 200_000],
+            element_id: format!("agent{}", key % 4),
+            process_instance_key: 1_000 + key % 50,
+            root_process_instance_key: 2_000 + key % 25,
+            bpmn_process_id: format!("proc{}", key % 2),
+            process_definition_key: 99 + key % 3,
+            process_definition_version: 1,
+            process_definition_version_tag: key.is_multiple_of(5).then(|| "v1".to_string()),
+            tenant_id: if key.is_multiple_of(7) {
+                "t7"
+            } else {
+                "<default>"
+            }
+            .to_string(),
+            agent_type: AgentType::AiAgentTask,
+            status,
+            definition: AgentDefinition {
+                model: Some("gpt".to_string()),
+                provider: Some("openai".to_string()),
+                system_prompt: Some(vec![AgentHistoryContent {
+                    content_type: AgentHistoryContentType::Text,
+                    text: Some("x".repeat(prompt_bytes)),
+                    document_reference: None,
+                    object: None,
+                }]),
+            },
+            limits: AgentInstanceLimits::default(),
+            metrics: AgentInstanceMetrics::default(),
+            tools: Vec::new(),
+            job_key: key + 300_000,
+            job_lease: String::new(),
+            created_at: 1_000 + key,
+            last_updated_at: 2_000 + key,
+            completed_at: if status == AgentInstanceStatus::Completed {
+                3_000 + key
+            } else {
+                0
+            },
+        }
+    }
+
+    fn store(n: Key, prompt_bytes: usize) -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        let events: Vec<Event> = (1..=n)
+            .map(|k| Event::AgentInstanceCreated {
+                instance_key: 1_000 + k % 50,
+                agent_instance: agent(k, prompt_bytes),
+            })
+            .collect();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        store
+    }
+
+    fn plan(store: &ReadStore, p: &AgentInstancePushdown) -> String {
+        let (sql, args) = p.select_sql();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn summary_row_is_the_full_row_minus_payload() {
+        let store = store(40, 16);
+        let mut summaries = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        summaries.sort_by_key(|r| r.agent_instance_key);
+        let full = store.try_agent_instances().unwrap();
+        assert_eq!(summaries.len(), 40);
+        let stripped: Vec<_> = full.iter().map(AgentInstanceRow::search_summary).collect();
+        assert_eq!(summaries, stripped);
+    }
+
+    #[test]
+    fn every_search_reads_only_the_covering_index_or_a_key_index() {
+        let store = store(200, 16);
+        // Unfiltered: a scan of the covering index, never of the table.
+        let p = plan(&store, &AgentInstancePushdown::default());
+        assert!(
+            p.contains("USING COVERING INDEX idx_agent_instances_"),
+            "unfiltered search must scan a covering index; plan: {p}"
+        );
+        let status = AgentInstancePushdown {
+            statuses: Some(vec!["IDLE".to_string()]),
+            ..Default::default()
+        };
+        let p = plan(&store, &status);
+        assert!(
+            p.contains("SEARCH agent_instances USING COVERING INDEX idx_agent_instances_search"),
+            "status filter must be a covering-index search; plan: {p}"
+        );
+        for (shape, index) in [
+            (
+                // Deliberate, bounded exception: a key-led lookup reads table
+                // rows, at most one per requested key (the `$in` list), so its
+                // cost is bounded by the request, not by the table. A
+                // key-led covering index would duplicate every summary column
+                // on every export for that bounded saving.
+                AgentInstancePushdown {
+                    keys: Some(vec![3, 4]),
+                    ..Default::default()
+                },
+                "PRIMARY KEY",
+            ),
+            (
+                AgentInstancePushdown {
+                    process_instance_keys: Some(vec![1_003]),
+                    statuses: Some(vec!["IDLE".to_string()]),
+                    ..Default::default()
+                },
+                "COVERING INDEX idx_agent_instances_",
+            ),
+            (
+                AgentInstancePushdown {
+                    process_instance_keys: Some(vec![1_003]),
+                    ..Default::default()
+                },
+                "COVERING INDEX idx_agent_instances_pi_search",
+            ),
+            (
+                AgentInstancePushdown {
+                    root_process_instance_keys: Some(vec![2_003]),
+                    ..Default::default()
+                },
+                "COVERING INDEX idx_agent_instances_root_search",
+            ),
+        ] {
+            let p = plan(&store, &shape);
+            assert!(
+                p.contains("SEARCH agent_instances") && p.contains(index) && !p.contains("SCAN"),
+                "{shape:?} must search through {index}; plan: {p}"
+            );
+        }
+    }
+
+    /// A file-backed shard's search reads through its own read-only
+    /// connection (#3398), not the shared `conn`: it runs while `conn` is held
+    /// and still sees every committed export.
+    #[test]
+    fn file_backed_search_reads_on_its_own_connection() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let export = |range: std::ops::RangeInclusive<Key>| {
+            let events: Vec<Event> = range
+                .map(|k| Event::AgentInstanceCreated {
+                    instance_key: 1_000 + k % 50,
+                    agent_instance: agent(k, 16),
+                })
+                .collect();
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).unwrap();
+        };
+        export(1..=5);
+        {
+            // Both reads run on a scoped worker with a timeout, so a regression
+            // that falls back to the held (non-reentrant) `conn` fails the test
+            // instead of deadlocking it. The guard is released before joining.
+            let held = store.conn.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let rows = store
+                        .try_agent_instance_summaries(&AgentInstancePushdown::default())
+                        .map(|r| r.len());
+                    let page = store.try_agent_instances_by_keys(&[2, 4]).map(|r| r.len());
+                    let _ = tx.send((rows, page));
+                });
+                let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+                drop(held);
+                let (rows, page) = got.expect("search blocked on the shared conn");
+                assert_eq!(rows.unwrap(), 5);
+                assert_eq!(page.unwrap(), 2);
+            });
+        }
+        export(6..=8);
+        let rows = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        assert_eq!(rows.len(), 8);
+        drop(store);
+        let archive = ReadStore::terminal_archive_path(&path);
+        for base in [&path, &archive] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
+        }
+    }
+
+    fn remove_scratch(path: &std::path::Path) {
+        let archive = ReadStore::terminal_archive_path(path);
+        for base in [path, archive.as_path()] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
+        }
+    }
+
+    /// #3398: both search phases read one snapshot. An export that changes a
+    /// returned row's payload and deletes another match after phase one is
+    /// invisible to phase two, so the page's payload and the total agree.
+    #[test]
+    fn agent_search_snapshot_pins_both_phases_to_one_commit() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let export = |ai: AgentInstance| {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + ai.agent_instance_key % 50,
+                agent_instance: ai,
+            };
+            store.export(&[&event]).unwrap();
+        };
+        for k in 1..=3 {
+            export(agent(k, 16));
+        }
+        let (summaries, page) = store
+            .with_agent_search_snapshot(|snap| {
+                let summaries = snap.summaries(&AgentInstancePushdown::default())?;
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "the snapshot must not hold the shared conn (the export would hang)"
+                );
+                // A committed export between the phases: payload of row 1
+                // changes, row 3 is deleted.
+                export(agent(1, 64));
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM agent_instances WHERE agent_instance_key = 3",
+                        [],
+                    )
+                    .unwrap();
+                Ok((summaries, snap.by_keys(&[1, 3])?))
+            })
+            .unwrap();
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(page.len(), 2, "phase two must see the phase-one commit");
+        let old = store_prompt_len(&page[0]);
+        assert_eq!(old, store_prompt_len(&agent_row(16)));
+        // Outside the snapshot the new commit is visible.
+        assert_eq!(store.try_agent_instances_by_keys(&[1, 3]).unwrap().len(), 1);
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    /// #3398: phase two looks each key up on the shard phase one found it
+    /// on. Two shards, keys requested in alternating shard order: every key
+    /// must come back with its own prompt, never another shard's row.
+    #[test]
+    fn agent_search_snapshot_loads_each_key_from_its_own_shard() {
+        let shards = [
+            ReadStore::open(None).unwrap(),
+            ReadStore::open(None).unwrap(),
+        ];
+        for k in 1..=6 {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + k,
+                agent_instance: agent(k, 16 * k as usize),
+            };
+            shards[(k % 2) as usize].export(&[&event]).unwrap();
+        }
+        let guards: Vec<_> = shards
+            .iter()
+            .map(|s| s.agent_search_guard().unwrap())
+            .collect();
+        let keys = [1, 2, 3, 4, 5, 6];
+        let (summaries, page) = super::AgentSearchSnapshot::read(&guards, |snap| {
+            let summaries = snap.summaries(&AgentInstancePushdown::default())?;
+            Ok::<_, rusqlite::Error>((summaries, snap.by_keys(&keys)?))
+        })
+        .unwrap();
+        drop(guards);
+        assert_eq!(summaries.len(), 6);
+        assert_eq!(page.len(), 6);
+        for (row, k) in page.iter().zip(keys) {
+            assert_eq!(row.agent_instance_key, k);
+            assert_eq!(
+                store_prompt_len(row),
+                store_prompt_len(&agent_row(16 * k as usize)),
+                "key {k} returned another row's prompt"
+            );
+        }
+    }
+
+    /// #3398: a `file:` URI path may carry locking options (`vfs=...`)
+    /// that the resolved file name drops, so searches on it read through
+    /// the shared connection instead of reopening the bare file.
+    #[test]
+    fn uri_paths_never_get_a_dedicated_search_connection() {
+        assert_eq!(
+            super::search_file_for(
+                Some(std::path::Path::new("file:/tmp/rm.sqlite?vfs=unix-dotfile")),
+                Some("/tmp/rm.sqlite"),
+            ),
+            None
+        );
+        assert_eq!(super::search_file_for(None, Some("")), None);
+        assert_eq!(
+            super::search_file_for(Some(std::path::Path::new(":memory:")), Some("")),
+            None
+        );
+        assert_eq!(
+            super::search_file_for(
+                Some(std::path::Path::new("/tmp/rm.sqlite")),
+                Some("/tmp/rm.sqlite")
+            ),
+            Some("/tmp/rm.sqlite".to_owned())
+        );
+    }
+
+    /// #3398: the read-only search connection closes before the writable
+    /// one, so a clean shutdown checkpoints the WAL and removes the
+    /// `-wal`/`-shm` files instead of leaving them behind.
+    #[test]
+    fn dropping_a_store_after_a_search_removes_the_wal_files() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .export(&[&Event::AgentInstanceCreated {
+                instance_key: 1_000,
+                agent_instance: agent(1, 16),
+            }])
+            .unwrap();
+        let found = store
+            .with_agent_search_snapshot(|snap| snap.summaries(&AgentInstancePushdown::default()))
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(
+            store.search_conn.lock().unwrap().is_some(),
+            "the search must have opened its own connection"
+        );
+        drop(store);
+        for suffix in ["-wal", "-shm"] {
+            let mut side = path.clone().into_os_string();
+            side.push(suffix);
+            assert!(
+                !std::path::Path::new(&side).exists(),
+                "{suffix} file left behind after a clean shutdown"
+            );
+        }
+        remove_scratch(&path);
+    }
+
+    /// #3398: a panicking search callback must still roll back its read
+    /// transaction, so the next search on the cached connection succeeds.
+    #[test]
+    fn agent_search_snapshot_rolls_back_when_the_callback_panics() {
+        for path in [Some(super::writability_tests::scratch_db()), None] {
+            let store = ReadStore::open(path.as_deref()).unwrap();
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_001,
+                agent_instance: agent(1, 16),
+            };
+            store.export(&[&event]).unwrap();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = store.with_agent_search_snapshot(|snap| -> rusqlite::Result<()> {
+                    snap.summaries(&AgentInstancePushdown::default())?;
+                    panic!("search callback panicked");
+                });
+            }));
+            assert!(panicked.is_err());
+            let rows = store
+                .with_agent_search_snapshot(|snap| {
+                    snap.summaries(&AgentInstancePushdown::default())?;
+                    snap.by_keys(&[1, 2])
+                })
+                .unwrap();
+            assert_eq!(rows.len(), 1, "the next search must succeed");
+            drop(store);
+            if let Some(path) = path {
+                remove_scratch(&path);
+            }
+        }
+    }
+
+    /// #3398: a store opened at a configured `:memory:` path is in-memory, so
+    /// the search must read the shared connection, not open `:memory:` again
+    /// (a second, empty database that would return no rows).
+    #[test]
+    fn agent_search_on_a_memory_path_reads_the_same_database() {
+        let store = ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false).unwrap();
+        let event = Event::AgentInstanceCreated {
+            instance_key: 1_001,
+            agent_instance: agent(1, 16),
+        };
+        store.export(&[&event]).unwrap();
+        let (summaries, page) = store
+            .with_agent_search_snapshot(|snap| {
+                Ok((
+                    snap.summaries(&AgentInstancePushdown::default())?,
+                    snap.by_keys(&[1])?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(summaries.len(), 1, "phase one must see the stored row");
+        assert_eq!(page.len(), 1, "phase two must see the stored row");
+    }
+
+    fn store_prompt_len(row: &AgentInstanceRow) -> usize {
+        format!("{:?}", row.system_prompt).len()
+    }
+
+    fn agent_row(prompt_bytes: usize) -> AgentInstanceRow {
+        let store = ReadStore::open(None).unwrap();
+        let event = Event::AgentInstanceCreated {
+            instance_key: 1_001,
+            agent_instance: agent(1, prompt_bytes),
+        };
+        store.export(&[&event]).unwrap();
+        store.try_agent_instances_by_keys(&[1]).unwrap().remove(0)
+    }
+
+    /// #3398: a search holding a read snapshot must not make the pruner's WAL
+    /// TRUNCATE wait out the busy timeout while it holds `write_lock`.
+    #[cfg(feature = "native")]
+    #[test]
+    fn wal_truncate_fails_fast_behind_a_pinned_reader() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in 1..=20 {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + k,
+                agent_instance: agent(k, 256),
+            };
+            store.export(&[&event]).unwrap();
+        }
+        let conn = store.prune_connection().unwrap().expect("file-backed");
+        let elapsed = store
+            .with_agent_search_snapshot(|_snap| {
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "the snapshot must not hold the shared conn (the export would hang)"
+                );
+                // A commit that lands after the reader started.
+                let event = Event::AgentInstanceCreated {
+                    instance_key: 1_100,
+                    agent_instance: agent(100, 256),
+                };
+                store.export(&[&event]).unwrap();
+                let started = std::time::Instant::now();
+                assert!(store.checkpoint_wal_if_larger_than(&conn, 1));
+                Ok(started.elapsed())
+            })
+            .unwrap();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "TRUNCATE waited {elapsed:?} for the pinned reader"
+        );
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert!(timeout > 0, "the busy timeout must be restored");
+        drop(conn);
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    /// Every agent search index holds every real column of the summary SELECT,
+    /// so a new summary column cannot silently make a filter non-covering.
+    #[test]
+    fn agent_search_indexes_cover_the_summary_columns() {
+        let store = store(1, 16);
+        let conn = store.conn.lock().unwrap();
+        let summary: Vec<&str> = super::AGENT_INSTANCE_SUMMARY_COLS
+            .split(',')
+            .map(str::trim)
+            .filter(|c| c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_') && !c.is_empty())
+            .filter(|c| *c != "agent_instance_key")
+            .collect();
+        assert!(summary.len() >= 14, "summary columns: {summary:?}");
+        for index in [
+            "idx_agent_instances_search",
+            "idx_agent_instances_pi_search",
+            "idx_agent_instances_root_search",
+        ] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA index_info({index})"))
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(2))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for c in &summary {
+                assert!(cols.iter().any(|x| x == c), "{index} lacks {c}: {cols:?}");
+            }
+        }
+    }
+
+    /// A store written at v42 by `main` (the audit-fail enrichment,
+    /// [`super::AUDIT_FAIL_ENRICH_SCHEMA_VERSION`]) has no agent search indexes.
+    /// Opening it must add them: if this schema shared that version, the
+    /// already-current fast path would skip the reconcile, and every agent
+    /// search on an upgraded store would fall back to a full table scan.
+    #[test]
+    fn store_stamped_at_the_audit_enrich_version_gains_the_agent_search_indexes() {
+        const INDEXES: [&str; 3] = [
+            "idx_agent_instances_search",
+            "idx_agent_instances_pi_search",
+            "idx_agent_instances_root_search",
+        ];
+        let path = super::writability_tests::scratch_db();
+        drop(ReadStore::open(Some(&path)).expect("fresh open"));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            for index in INDEXES {
+                conn.execute_batch(&format!("DROP INDEX {index}")).unwrap();
+            }
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                [super::AUDIT_FAIL_ENRICH_SCHEMA_VERSION],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("reopen at the older version");
+        {
+            let conn = store.conn.lock().unwrap();
+            for index in INDEXES {
+                let found: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+                        [index],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(found, 1, "{index} missing after upgrading a v42 store");
+            }
+        }
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    #[test]
+    fn pushdown_returns_exactly_the_admitted_rows() {
+        let store = store(300, 16);
+        let all = store.try_agent_instances().unwrap();
+        let keys = |p: &AgentInstancePushdown| {
+            let mut k: Vec<Key> = store
+                .try_agent_instance_summaries(p)
+                .unwrap()
+                .iter()
+                .map(|r| r.agent_instance_key)
+                .collect();
+            k.sort_unstable();
+            k
+        };
+        let expect = |f: &dyn Fn(&AgentInstanceRow) -> bool| {
+            all.iter()
+                .filter(|r| f(r))
+                .map(|r| r.agent_instance_key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(&AgentInstancePushdown {
+                statuses: Some(vec!["IDLE".into(), "COMPLETED".into()]),
+                process_instance_keys: Some(vec![1_003, 1_004]),
+                ..Default::default()
+            }),
+            expect(&|r| matches!(
+                r.status,
+                AgentInstanceStatus::Idle | AgentInstanceStatus::Completed
+            ) && [1_003, 1_004].contains(&r.process_instance_key))
+        );
+        assert_eq!(
+            keys(&AgentInstancePushdown {
+                tenant_ids: Some(vec!["t7".into()]),
+                process_definition_ids: Some(vec!["proc1".into()]),
+                agent_definition_keys: Some(vec![8]),
+                process_definition_keys: Some(vec![100]),
+                root_process_instance_keys: Some(vec![2_007, 2_021]),
+                ..Default::default()
+            }),
+            expect(&|r| r.tenant_id == "t7"
+                && r.process_definition_id == "proc1"
+                && r.agent_definition_key == 8
+                && r.process_definition_key == 100
+                && [2_007, 2_021].contains(&r.root_process_instance_key))
+        );
+        assert!(
+            keys(&AgentInstancePushdown {
+                keys: Some(vec![]),
+                ..Default::default()
+            })
+            .is_empty()
+        );
+        let page = store.try_agent_instances_by_keys(&[9, 3, 12_345]).unwrap();
+        assert_eq!(
+            page,
+            all.iter()
+                .filter(|r| [3, 9].contains(&r.agent_instance_key))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The issue's shape: agent instances with ~25 KB prompts. A filtered
+    /// search reads summaries only (no prompt is decoded, and the plan test
+    /// above proves no table row is read); only the returned page carries its
+    /// prompts. No wall-clock assertion: the plan is the deterministic guard.
+    #[test]
+    fn large_prompts_stay_off_the_search_path() {
+        let store = store(2_000, 25_000);
+        let summaries = store
+            .try_agent_instance_summaries(&AgentInstancePushdown {
+                statuses: Some(vec!["IDLE".to_string()]),
+                process_instance_keys: Some(vec![1_003]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!summaries.is_empty());
+        assert!(summaries.iter().all(|r| r.system_prompt.is_none()));
+        let unfiltered = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        assert_eq!(unfiltered.len(), 2_000);
+        let page: Vec<Key> = unfiltered
+            .iter()
+            .take(50)
+            .map(|r| r.agent_instance_key)
+            .collect();
+        let full = store.try_agent_instances_by_keys(&page).unwrap();
+        assert_eq!(full.len(), 50);
+        assert!(full.iter().all(|r| r.system_prompt.is_some()));
     }
 }
