@@ -842,7 +842,7 @@ impl ReadModel {
                 return Ok(None);
             }
             #[cfg(test)]
-            tests::signal_past_first_cancel_check();
+            tests::signal_past_first_cancel_check(&self);
             self.with_agent_search_snapshot(|snapshot| {
                 // Re-checked once every shard's search connection is held:
                 // the wait for them is where a queued search spends its time.
@@ -1453,20 +1453,46 @@ fn globalise(
 mod tests {
     use super::*;
 
-    /// Test-only readiness hook (#3398): the next blocking search worker to
-    /// pass its first cancellation check signals here, so a test can cancel
-    /// it at the post-lock check deterministically.
-    static PAST_FIRST_CHECK: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>> =
-        std::sync::Mutex::new(None);
+    /// A readiness hook armed for one specific model: the target's address
+    /// and the sender to signal.
+    type ReadinessHook = Option<(usize, std::sync::mpsc::Sender<()>)>;
 
-    pub(super) fn signal_past_first_cancel_check() {
-        let tx = PAST_FIRST_CHECK
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .take();
-        if let Some(tx) = tx {
+    /// Test-only readiness hook (#3398): the next blocking search worker *on
+    /// the armed model* to pass its first cancellation check signals here, so
+    /// a test can cancel it at the post-lock check deterministically. Keyed
+    /// by model (#3760 review) so a concurrently running test's search on
+    /// another model can never consume the signal.
+    static PAST_FIRST_CHECK: std::sync::Mutex<ReadinessHook> = std::sync::Mutex::new(None);
+
+    fn model_id(model: &ReadModel) -> usize {
+        std::ptr::from_ref(model) as usize
+    }
+
+    fn arm_past_first_cancel_check(model: &ReadModel, tx: std::sync::mpsc::Sender<()>) {
+        *PAST_FIRST_CHECK.lock().unwrap_or_else(|e| e.into_inner()) = Some((model_id(model), tx));
+    }
+
+    pub(super) fn signal_past_first_cancel_check(model: &ReadModel) {
+        let mut hook = PAST_FIRST_CHECK.lock().unwrap_or_else(|e| e.into_inner());
+        if hook.as_ref().is_some_and(|(id, _)| *id == model_id(model))
+            && let Some((_, tx)) = hook.take()
+        {
             let _ = tx.send(());
         }
+    }
+
+    /// #3760 review: a search on a model the hook was not armed for leaves
+    /// the hook in place, so only the intended search can satisfy it.
+    #[test]
+    fn readiness_hook_fires_only_for_its_armed_model() {
+        let armed = ReadModel::single_in_memory();
+        let other = ReadModel::single_in_memory();
+        let (tx, rx) = std::sync::mpsc::channel();
+        arm_past_first_cancel_check(&armed, tx);
+        signal_past_first_cancel_check(&other);
+        assert!(rx.try_recv().is_err(), "another model consumed the hook");
+        signal_past_first_cancel_check(&armed);
+        assert!(rx.try_recv().is_ok(), "the armed model did not signal");
     }
 
     fn shard() -> Arc<ReadStore> {
@@ -1485,7 +1511,7 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let busy = model.shards[0].agent_search_guard().unwrap();
         let (ready_tx, ready_rx) = std::sync::mpsc::channel();
-        *PAST_FIRST_CHECK.lock().unwrap() = Some(ready_tx);
+        arm_past_first_cancel_check(&model, ready_tx);
         let search = tokio::spawn(Arc::clone(&model).agent_search_cancellable(
             permits,
             {
