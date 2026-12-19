@@ -2526,6 +2526,16 @@ pub struct ServerImpl {
     /// over the clustered fact-collection wait is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_stall: Arc<std::sync::atomic::AtomicBool>,
+    /// Test seam (#3479 review): added to the leader-confirmed read index a
+    /// follower owner waits for, modelling an owner whose apply is held
+    /// behind the confirmed position, so the fence's apply wait is pinned.
+    #[cfg(test)]
+    owned_partitions_raft_fence_read_index_lead: Arc<std::sync::atomic::AtomicU64>,
+    /// Test seam (#3479 review): when set, the follower fence adopts a
+    /// higher promotion epoch while its leader probe is in flight, modelling
+    /// a rebuild of the partition during the probe.
+    #[cfg(test)]
+    owned_partitions_raft_fence_promote_during_probe: Arc<std::sync::atomic::AtomicBool>,
     /// Whether this node's `/cluster` handshake response advertises its
     /// release version (#1702). Always `true` in production; a test clears it
     /// to model a pre-#1702 binary. Separate from
@@ -2640,6 +2650,23 @@ pub struct ServerImpl {
     /// a single leader. Empty (epoch 0 implied) unless leader-durable recovery has
     /// fired. Soft state, never journaled.
     promotion_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    /// Partitions whose newly adopted promotion epoch (#3479 review) is not
+    /// yet bound to an installed group: `handle_promotion` marks `p` under the
+    /// `promotion_epoch` lock when it adopts another leader's epoch, and only
+    /// a successful install of a rebuilt group for `p` clears it. While marked,
+    /// the registered group is still the OLD lineage labelled with the NEW
+    /// epoch, so every read-index fence on `p` fails closed. The value is the
+    /// adoption generation: an install clears the mark only when it observed
+    /// that generation after taking the rebuild lock, so a rebuild that began
+    /// before a newer adoption (an in-flight recovery) cannot clear it.
+    promotion_adoption_pending: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
+    /// Monotonic source of adoption generations for `promotion_adoption_pending`.
+    promotion_adoption_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The highest promotion epoch at which THIS node formed a fresh Raft log
+    /// for each partition (#3479 review). A fresh log restarts terms and
+    /// indices, so it must never reuse an epoch an earlier fresh log already
+    /// carried: see [`self_promotion_epoch`].
+    promotion_formed_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
     /// Opt-in (`NANOBPMN_RECLAIM_HANDOFF=1`): on rejoin, reclaim a statically-owned
     /// partition led by a reachable failover incumbent by REQUESTING an openraft
     /// leadership hand-off (the incumbent adds us as a learner, catches us up, then
@@ -3448,6 +3475,14 @@ impl ServerImpl {
             owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             owned_partitions_raft_fence_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            owned_partitions_raft_fence_read_index_lead: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
+            #[cfg(test)]
+            owned_partitions_raft_fence_promote_during_probe: Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ),
             advertise_cluster_version: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             drain_guard: Arc::new(crate::drain_guard::DrainGuard::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
@@ -3466,6 +3501,13 @@ impl ServerImpl {
             history_cold: nano_server_storage::history_cold::ColdSource::Off,
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            promotion_adoption_pending: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            promotion_adoption_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            promotion_formed_epoch: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
                 .ok()
                 .as_deref()
@@ -12612,6 +12654,114 @@ impl ServerImpl {
             link.confirm_leader_quorum(partition, budget).await,
             Ok(r) if r.status == 200
         )
+    }
+
+    /// Registers a rebuilt group for partition `p` and binds the adopted
+    /// promotion epoch to it (#3479 review): from here the epoch labels the
+    /// group it was adopted for, so the adoption mark is cleared — but only
+    /// when `observed` (from [`Self::promotion_adoption_token`], read after the
+    /// rebuild lock was taken) is still the pending adoption. A rebuild that
+    /// started before a newer adoption leaves that adoption marked.
+    fn install_raft_group(&self, p: u64, part: Arc<crate::raft::RaftPartition>, observed: u64) {
+        self.raft.insert(part);
+        let mut pending = self
+            .promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.get(&p).is_some_and(|g| *g == observed) {
+            pending.remove(&p);
+        }
+    }
+
+    /// Re-validates and reserves a self-promotion of `p` claimed at `claimed`
+    /// (#3479 review), atomically under the `promotion_epoch` lock: `None`
+    /// when a peer's promotion now holds the register, else the epoch the
+    /// fresh log carries (recorded as the register and as formed).
+    fn reserve_self_promotion_epoch(&self, p: u64, claimed: u64, me: u64) -> Option<u64> {
+        let mut map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let register = map.get(&p).copied().unwrap_or((0, crate::fence::NO_LEADER));
+        let mut formed = self
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let epoch = self_promotion_epoch(register, claimed, me, formed.get(&p).copied())?;
+        map.insert(p, (epoch, me));
+        formed.insert(p, epoch);
+        Some(epoch)
+    }
+
+    /// Registers a self-promoted group for `p` (#3479 review) only if the
+    /// register still names this node at `epoch`, checked atomically with
+    /// the install under the `promotion_epoch` lock. The group then IS the
+    /// partition's lineage, so any older adoption mark is cleared (an
+    /// adoption after the reservation would have replaced the register).
+    fn install_promoted_raft_group(
+        &self,
+        p: u64,
+        part: Arc<crate::raft::RaftPartition>,
+        epoch: u64,
+        me: u64,
+    ) -> bool {
+        let map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.get(&p).copied() != Some((epoch, me)) {
+            return false;
+        }
+        self.raft.insert(part);
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+        true
+    }
+
+    /// The adoption generation pending for `p` (0 when none). Read it AFTER
+    /// taking `p`'s rebuild lock and pass it to [`Self::install_raft_group`].
+    fn promotion_adoption_token(&self, p: u64) -> u64 {
+        let _epochs = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether partition `p` adopted a promotion epoch whose rebuilt group is
+    /// not installed yet (#3479 review). Read under the `promotion_epoch`
+    /// lock so it is consistent with the epoch `local_read_lineage` reports.
+    fn promotion_adoption_pending(&self, p: u64) -> bool {
+        let _epochs = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&p)
+    }
+
+    /// This node's view of partition `p`'s read lineage (#3479 review): its
+    /// local Raft group's current term and the adopted promotion epoch (0
+    /// when the partition was never app-promoted).
+    fn local_read_lineage(&self, part: &crate::raft::RaftPartition, p: u64) -> ReadLineage {
+        let term = part.raft.metrics().borrow().current_term;
+        let epoch = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .map(|&(e, _)| e)
+            .unwrap_or(0);
+        ReadLineage { term, epoch }
     }
 
     /// Whether this node leads Raft `partition` and a quorum round-trip
@@ -22575,8 +22725,30 @@ impl ServerImpl {
             let me = u64::from(self.engine.topology().node_id);
             let leader = live_current_leader(&part.raft.metrics().borrow());
             if leader == Some(me) {
+                let before = self.local_read_lineage(&part, p);
+                let adopting_before = self.promotion_adoption_pending(p);
                 match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
-                    Ok(Ok(_)) => continue,
+                    Ok(Ok(_)) => {
+                        // #3479 review: the barrier only proves this group's
+                        // own log. A promotion adopted (or a rebuild) around
+                        // it means that log is no longer the partition's.
+                        let same_live_group =
+                            self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
+                                && live_current_leader(&part.raft.metrics().borrow()) == Some(me)
+                                && !adopting_before
+                                && !self.promotion_adoption_pending(p);
+                        let after = self.local_read_lineage(&part, p);
+                        if !follower_fence_lineage_holds(before, before, after, same_live_group) {
+                            return Err((
+                                503,
+                                format!(
+                                    "partition {p}'s Raft lineage changed during the fence; \
+                                     nothing was deleted, retry later"
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
                     Ok(Err(e)) => {
                         return Err((
                             503,
@@ -22604,6 +22776,8 @@ impl ServerImpl {
             // applied through it, so history listing stays live without
             // moving leadership back.
             let deadline = tokio::time::Instant::now() + timeout;
+            let before = self.local_read_lineage(&part, p);
+            let adopting_before = self.promotion_adoption_pending(p);
             let read_index = match leader {
                 None => Err("it has no live leader".to_string()),
                 // Boxed: polled inline, the peer round-trip's debug-build poll
@@ -22612,7 +22786,7 @@ impl ServerImpl {
                 // tokio-worker stack (stack overflow in CI, #3533).
                 Some(l) => Box::pin(self.remote_leader_read_index(p, l, deadline)).await,
             };
-            let read_index = read_index.map_err(|why| {
+            let (read_index, leader_lineage) = read_index.map_err(|why| {
                 (
                     503,
                     format!(
@@ -22621,6 +22795,26 @@ impl ServerImpl {
                     ),
                 )
             })?;
+            #[cfg(test)]
+            if self
+                .owned_partitions_raft_fence_promote_during_probe
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // Models a promotion adopted while the read-index request ran.
+                let mut map = self
+                    .promotion_epoch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = map.entry(p).or_insert((0, leader.unwrap_or(me)));
+                entry.0 = entry.0.saturating_add(1);
+            }
+            #[cfg(test)]
+            let read_index = read_index.map(|i| {
+                i.saturating_add(
+                    self.owned_partitions_raft_fence_read_index_lead
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                )
+            });
             let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
             if part
                 .raft
@@ -22635,6 +22829,25 @@ impl ServerImpl {
                         "partition {p} did not apply through a leader-confirmed position \
                          within {} ms; nothing was deleted, retry later",
                         timeout.as_millis()
+                    ),
+                ));
+            }
+            // The local group must still be the registered, live one, led by
+            // the leader that gave the read index, on an unchanged lineage
+            // (#3479 review): a promotion restarts indices.
+            let same_live_group = self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
+                && live_current_leader(&part.raft.metrics().borrow()) == leader;
+            let after = self.local_read_lineage(&part, p);
+            // A promotion adopted but not yet installed labels the OLD group
+            // with the NEW epoch, so the lineages alone could still match.
+            let same_live_group =
+                same_live_group && !adopting_before && !self.promotion_adoption_pending(p);
+            if !follower_fence_lineage_holds(before, leader_lineage, after, same_live_group) {
+                return Err((
+                    503,
+                    format!(
+                        "partition {p}'s Raft lineage changed during the fence; \
+                         nothing was deleted, retry later"
                     ),
                 ));
             }
@@ -22653,7 +22866,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<(Option<u64>, ReadLineage), String> {
         // The WHOLE remote call (connect, admission, response) is bounded by
         // `deadline`: neither a stalled dial nor the transport margin may hold
         // history enumeration past the fence's timeout.
@@ -22675,7 +22888,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<(Option<u64>, ReadLineage), String> {
         let node = u32::try_from(leader).map_err(|_| format!("leader {leader} is out of range"))?;
         // The Raft lane (#3529 review): see `PeerLink::raft_read_index`.
         let link = self
@@ -22712,7 +22925,7 @@ impl ServerImpl {
         &self,
         partition: u64,
         budget: std::time::Duration,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<(Option<u64>, ReadLineage), String> {
         let Some(part) = self.raft.get(partition) else {
             return Err(format!("this node does not host partition {partition}"));
         };
@@ -22721,7 +22934,27 @@ impl ServerImpl {
             return Err(format!("this node does not lead partition {partition}"));
         }
         match tokio::time::timeout(budget, part.raft.get_read_log_id()).await {
-            Ok(Ok((read_log_id, _applied))) => Ok(read_log_id.map(|l| l.index)),
+            Ok(Ok((read_log_id, _applied))) => {
+                // The lineage the index belongs to (#3479 review): the
+                // asking follower compares it with its own, so an index from
+                // a rebuilt log is never matched against an old applied one.
+                let lineage = self.local_read_lineage(&part, partition);
+                if self.promotion_adoption_pending(partition) {
+                    return Err(format!(
+                        "partition {partition}'s Raft lineage is being rebuilt (a promotion \
+                         is adopted but not yet installed)"
+                    ));
+                }
+                if live_current_leader(&part.raft.metrics().borrow()) != Some(me)
+                    || !self
+                        .raft
+                        .get(partition)
+                        .is_some_and(|now| Arc::ptr_eq(&now, &part))
+                {
+                    return Err(format!("this node no longer leads partition {partition}"));
+                }
+                Ok((read_log_id.map(|l| l.index), lineage))
+            }
             Ok(Err(e)) => Err(format!(
                 "partition {partition} leadership not confirmed: {e}"
             )),
@@ -27956,6 +28189,17 @@ impl ServerImpl {
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
+        // #3479 review: re-validate the claim now that the rebuild lock is
+        // held. A peer promotion adopted while this one queued supersedes it
+        // (abort), and a fresh log never reuses an epoch an earlier fresh log
+        // of ours carried (the epoch is bumped past it).
+        let Some(epoch) = self.reserve_self_promotion_epoch(p, epoch, me) else {
+            tracing::warn!(
+                "leader-durable: promote partition {p} (epoch {epoch}) aborted: a peer's \
+                 promotion superseded it before the rebuild started"
+            );
+            return;
+        };
 
         // Tear down the stale group (a learner of the dead leader) before
         // replacing it, so its openraft task and sockets are released. This also
@@ -28005,7 +28249,14 @@ impl ServerImpl {
             tracing::error!("leader-durable: promote partition {p} failed to initialize: {e}");
             return;
         }
-        self.raft.insert(part.clone());
+        if !self.install_promoted_raft_group(p, part.clone(), epoch, me) {
+            tracing::warn!(
+                "leader-durable: promote partition {p} (epoch {epoch}) aborted: a peer's \
+                 promotion superseded it during the rebuild"
+            );
+            part.raft.shutdown().await.ok();
+            return;
+        }
         metrics::record_promote(p);
         // Block until this fresh single-voter group has actually elected itself
         // (its `current_leader` metric reads `me`) before returning. A sole voter
@@ -28810,6 +29061,18 @@ impl ServerImpl {
             let wins = crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node);
             if wins {
                 map.insert(p, (epoch, leader_node));
+                if leader_node != me {
+                    // Marked under the epoch lock, so no fence can read the
+                    // new epoch on the old group without seeing the mark.
+                    let generation = self
+                        .promotion_adoption_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .saturating_add(1);
+                    self.promotion_adoption_pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(p, generation);
+                }
                 (true, false)
             } else {
                 (false, cur_epoch == epoch && cur_leader == me)
@@ -29324,6 +29587,7 @@ impl ServerImpl {
         // partition: the old core is fully shut down and awaited, then the new core
         // is built and registered — never two live cores for one partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let adoption_token = self.promotion_adoption_token(p);
         // Test-only overlap probe: entering the critical section increments the
         // depth, leaving it decrements. The rebuild lock keeps this at most 1; a
         // concurrent rebuild that slipped past the lock would push it to 2.
@@ -29354,7 +29618,7 @@ impl ServerImpl {
             .await
         {
             Ok(part) => {
-                self.raft.insert(Arc::new(part));
+                self.install_raft_group(p, Arc::new(part), adoption_token);
                 let _ = leader_node;
                 true
             }
@@ -29403,6 +29667,7 @@ impl ServerImpl {
         // Serialize against a concurrent promote / rebuild-as-receiver of the
         // SAME partition (#1455): never two live cores for one partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let adoption_token = self.promotion_adoption_token(p);
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
         // Re-check under the lock: a recovery that queued behind a concurrent
@@ -29564,7 +29829,11 @@ impl ServerImpl {
         };
         match rebuilt {
             Ok(part) => {
-                self.raft.insert(Arc::new(part));
+                // A resumed durable log is the OLD lineage: it must not bind a
+                // promotion adopted before this recovery took the lock (#3479
+                // review), so only a fresh receiver may clear the mark.
+                let observed = recovery_install_adoption_token(rebuilt_fresh, adoption_token);
+                self.install_raft_group(p, Arc::new(part), observed);
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {
@@ -39418,20 +39687,93 @@ pub(crate) use nanobpmn_read_model::json_to_value;
 /// keeps a single source of truth with the projection.
 pub(crate) use nanobpmn_read_model::value_to_json;
 
+/// The Raft lineage a leader-confirmed read index belongs to (#3479 review):
+/// the leader's Raft term and the partition's leader-durable promotion
+/// epoch. `promote_partition` restarts a fresh log (indices restart), so a
+/// read index is only comparable with a replica's applied index on the SAME
+/// lineage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadLineage {
+    pub(crate) term: u64,
+    pub(crate) epoch: u64,
+}
+
+/// Pure decision (#3479 review): may a follower owner that waited until it
+/// applied through the leader's `RaftReadIndex` answer trust its local state?
+/// Only if the local group it waited on is still the registered, live one,
+/// led by the leader it asked (`same_live_group`), and its lineage is the
+/// same before the read-index request and after the apply wait. A rebuild,
+/// retirement or promotion in between fails closed.
+/// Pure decision (#3479 review): the adoption token a shutdown recovery
+/// passes to `install_raft_group`. Only a FRESH receiver joins the adopted
+/// lineage; a resumed durable log is the old one, so it passes 0 (no
+/// generation) and leaves any pending adoption marked.
+fn recovery_install_adoption_token(rebuilt_fresh: bool, observed: u64) -> u64 {
+    if rebuilt_fresh { observed } else { 0 }
+}
+
+/// Pure decision (#3479 review): the epoch a self-promotion of a partition
+/// may form its fresh log at, given the promotion register `(epoch, leader)`
+/// read under its lock, the `claimed` epoch, this node `me`, and the highest
+/// epoch this node already formed a fresh log at (`formed`). `None` when a
+/// peer's promotion holds the register and beats the claim (the promotion was
+/// superseded while it queued). A fresh log restarts terms and indices, so it
+/// never reuses a formed epoch: it moves strictly past it (`None` on the
+/// unreachable u64 exhaustion, failing closed).
+fn self_promotion_epoch(
+    register: (u64, u64),
+    claimed: u64,
+    me: u64,
+    formed: Option<u64>,
+) -> Option<u64> {
+    let (cur_epoch, cur_leader) = register;
+    let base = if cur_leader == me {
+        if cur_epoch > claimed {
+            cur_epoch
+        } else {
+            claimed
+        }
+    } else if crate::fence::wins(cur_epoch, cur_leader, claimed, me) {
+        claimed
+    } else {
+        return None;
+    };
+    match formed {
+        Some(f) if f >= base => f.checked_add(1),
+        _ => Some(base),
+    }
+}
+
+fn follower_fence_lineage_holds(
+    local_before: ReadLineage,
+    leader: ReadLineage,
+    local_after: ReadLineage,
+    same_live_group: bool,
+) -> bool {
+    same_live_group && local_before == local_after && leader == local_before
+}
+
 /// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
 /// the core has shut down or its main loop failed, because a stopped core keeps
 /// its last `current_leader` (openraft's shutdown path updates only `state` and
 /// `running_state`), so reading `current_leader` alone would report a dead
 /// group as led (#2925 review).
-/// The read index of a `RaftReadIndex` answer body (#3529):
-/// `{"readIndex": n}` or `{"readIndex": null}` (nothing committed yet).
-/// `None` for any other shape, so a malformed answer fails closed.
-fn parse_read_index_body(body: Option<&serde_json::Value>) -> Option<Option<u64>> {
-    let v = body?.get("readIndex")?;
-    if v.is_null() {
-        return Some(None);
-    }
-    v.as_u64().map(Some)
+/// The read index and the answering leader's lineage of a `RaftReadIndex`
+/// answer body (#3529, #3479 review): `{"readIndex": n | null, "term": t,
+/// "epoch": e}`. `None` for any other shape (including a missing lineage),
+/// so a malformed answer fails closed.
+fn parse_read_index_body(body: Option<&serde_json::Value>) -> Option<(Option<u64>, ReadLineage)> {
+    let body = body?;
+    let v = body.get("readIndex")?;
+    let index = if v.is_null() { None } else { Some(v.as_u64()?) };
+    let term = body.get("term")?.as_u64()?;
+    let epoch = body.get("epoch")?.as_u64()?;
+    Some((index, ReadLineage { term, epoch }))
+}
+
+/// The `RaftReadIndex` answer body [`parse_read_index_body`] decodes.
+pub(crate) fn read_index_body(index: Option<u64>, lineage: ReadLineage) -> serde_json::Value {
+    serde_json::json!({ "readIndex": index, "term": lineage.term, "epoch": lineage.epoch })
 }
 
 fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> Option<u64> {

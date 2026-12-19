@@ -2364,10 +2364,16 @@ async fn handle_client_frame_body(
             // A gateway collecting a DRD `deleteHistory` batch (#2478
             // review): this node's evaluations, live and archived, behind its
             // own Raft fence — or a non-200, never a partial list.
-            let keys = server
-                .local_decision_requirements_history_keys(decision_requirements_key)
-                .await;
-            conn.send(key_listing_reply(corr, page, keys));
+            // Spawned (#3479 review): its fence may probe a peer's Raft
+            // leader whose reader awaits a reciprocal collection on this link.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server
+                    .local_decision_requirements_history_keys(decision_requirements_key)
+                    .await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
         ClientFrame::ForwardInstanceLessCreate { corr, command } => {
             // A gateway leading no partition (#3680) forwards a decision or
@@ -2408,26 +2414,38 @@ async fn handle_client_frame_body(
             // A gateway collecting a filtered decision-deletion batch (#3206
             // review): this node's matching evaluations, live and archived,
             // behind its own Raft fence — or a non-200, never a partial list.
-            let keys = server.local_decision_evaluation_keys_json(filter).await;
-            conn.send(key_listing_reply(corr, page, keys));
+            // Spawned (#3479 review), like the listing above.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server.local_decision_evaluation_keys_json(filter).await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
         ClientFrame::CollectInstanceFacts { corr, query } => {
             // A gateway collecting statistics or a batch selection across
             // every owner (#3282): this node's facts, behind its own Raft
             // fence — or a non-200, never a partial list.
-            let frame = match server.local_instance_facts_json(query).await {
-                Ok(facts) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(facts),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+            // Spawned (#3479 review): reciprocal collections after leadership
+            // transfers would otherwise park both readers behind each other's
+            // leader probe.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let frame = match server.local_instance_facts_json(query).await {
+                    Ok(facts) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: Some(facts),
+                    },
+                    Err((status, message)) => ServerFrame::CommandResult {
+                        corr,
+                        status,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
+            });
         }
         ClientFrame::QueryUsageMetrics {
             corr,
@@ -2470,10 +2488,18 @@ async fn handle_client_frame_body(
                 // A gateway collecting a `deleteHistory` batch (#2281): this
                 // node's ended instances, live and archived, after its own
                 // projection barrier — or a non-200, never a partial list.
-                let keys = server
-                    .local_definition_history_keys(&process_definition_keys)
-                    .await;
-                conn.send(key_listing_reply(corr, page, keys));
+                // Spawned (#3479 review): the barrier may probe a peer's
+                // Raft leader over a link whose reader is itself awaiting
+                // this answer (a forwarded deletion's preflight), so the
+                // reader loop must keep serving frames meanwhile.
+                let server = server.clone();
+                let conn = conn.clone();
+                nano_server_raft::caller::spawn(async move {
+                    let keys = server
+                        .local_definition_history_keys(&process_definition_keys)
+                        .await;
+                    conn.send(key_listing_reply(corr, page, keys));
+                });
                 return;
             }
             // A gateway collecting a definition suspend/resume batch (#2205)
@@ -2496,29 +2522,37 @@ async fn handle_client_frame_body(
             delete_history,
             history_disposition,
         } => {
-            // A non-owner gateway forwarded this to the deploy-partition owner
-            // (#1954). Apply it locally only: a node that no longer owns
-            // partition 0 answers 503 and never forwards again. The owner's
-            // cleanup disposition rides the reply when asked (#3476).
-            let frame = match server
-                .delete_resource_owned(resource_key, operation_reference, delete_history)
-                .await
-            {
-                Ok(outcome) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: crate::resource_deletion_disposition::encode_forwarded_deletion(
-                        outcome,
-                        history_disposition,
-                    ),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+            // Spawned (#3479 review): the owner's history preflight asks the
+            // forwarding peer for its history, whose fence may probe THIS
+            // node's Raft leader over this very connection; serving the
+            // deletion inline would leave that probe unread until timeout.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                // A non-owner gateway forwarded this to the deploy-partition owner
+                // (#1954). Apply it locally only: a node that no longer owns
+                // partition 0 answers 503 and never forwards again. The owner's
+                // cleanup disposition rides the reply when asked (#3476).
+                let frame = match server
+                    .delete_resource_owned(resource_key, operation_reference, delete_history)
+                    .await
+                {
+                    Ok(outcome) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: crate::resource_deletion_disposition::encode_forwarded_deletion(
+                            outcome,
+                            history_disposition,
+                        ),
+                    },
+                    Err((status, message)) => ServerFrame::CommandResult {
+                        corr,
+                        status,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
+            });
         }
         ClientFrame::InstallDeploymentIntoPartition {
             corr,
@@ -2950,10 +2984,10 @@ async fn handle_client_frame_body(
                 let deadline = std::time::Duration::from_millis(deadline_ms)
                     .min(crate::write_forward_timeout());
                 let frame = match server.local_leader_read_index(partition, deadline).await {
-                    Ok(read_index) => ServerFrame::CommandResult {
+                    Ok((read_index, lineage)) => ServerFrame::CommandResult {
                         corr,
                         status: 200,
-                        body: Some(serde_json::json!({ "readIndex": read_index })),
+                        body: Some(crate::read_index_body(read_index, lineage)),
                     },
                     Err(message) => ServerFrame::CommandResult {
                         corr,
