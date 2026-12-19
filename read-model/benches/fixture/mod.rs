@@ -33,6 +33,12 @@ pub struct Scale {
     pub agent_instances: u64,
     /// Bytes of the `system_prompt` blob on each agent instance.
     pub agent_blob_bytes: usize,
+    /// Committed conversation-history turns per agent instance.
+    pub history_turns: u64,
+    /// User-operation audit-log rows, spread over [`Scale::audited_user_tasks`].
+    pub audit_logs: u64,
+    /// Distinct user-task keys the audit-log rows belong to.
+    pub audited_user_tasks: u64,
 }
 
 impl Scale {
@@ -45,6 +51,9 @@ impl Scale {
         open_jobs: 500,
         agent_instances: 20_000,
         agent_blob_bytes: 25_000,
+        history_turns: 5,
+        audit_logs: 200_000,
+        audited_user_tasks: 20_000,
     };
 
     /// A tiny shape with the same proportions, for tests.
@@ -55,6 +64,9 @@ impl Scale {
         open_jobs: 5,
         agent_instances: 20,
         agent_blob_bytes: 2_500,
+        history_turns: 5,
+        audit_logs: 200,
+        audited_user_tasks: 20,
     };
 
     /// `NANOBPMN_BENCH_SCALE=smoke` selects [`Scale::SMOKE`]; anything else
@@ -72,6 +84,11 @@ pub const PI_BASE: i64 = 1 << 40;
 pub const EI_BASE: i64 = 2 << 40;
 pub const JOB_BASE: i64 = 3 << 40;
 pub const AGENT_BASE: i64 = 4 << 40;
+pub const HISTORY_BASE: i64 = 5 << 40;
+pub const AUDIT_BASE: i64 = 6 << 40;
+/// User-task keys the audit-log rows reference (no `user_tasks` rows: the
+/// task-scoped audit-log read is keyed on `audit_logs.user_task_key` only).
+pub const USER_TASK_BASE: i64 = 7 << 40;
 
 /// Fixed epoch for every timestamp (2026-01-01T00:00:00Z).
 pub const T0_MS: i64 = 1_767_225_600_000;
@@ -189,6 +206,45 @@ pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
                 if i % 100 == 0 { "RUNNING" } else { "COMPLETED" },
                 blob(i, scale.agent_blob_bytes),
                 T0_MS + i as i64 * 1_000,
+            ])?;
+        }
+        let mut hist = tx.prepare(
+            "INSERT INTO agent_history (agent_history_key, agent_instance_key, \
+             element_instance_key, process_instance_key, root_process_instance_key, \
+             process_definition_key, process_definition_id, tenant_id, loop_iteration, role, \
+             produced_at_ms, content_json, commit_status) \
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, '<default>', ?7, ?8, ?9, ?10, 'COMMITTED')",
+        )?;
+        for i in 0..scale.agent_instances {
+            let pi_key = instance_of(i, scale);
+            let def = definition_of((pi_key - PI_BASE) as u64);
+            for turn in 0..scale.history_turns {
+                let n = i * scale.history_turns + turn;
+                hist.execute(params![
+                    HISTORY_BASE + n as i64,
+                    AGENT_BASE + i as i64,
+                    EI_BASE + (i % scale.element_instances.max(1)) as i64,
+                    pi_key,
+                    (1_000 + def) as i64,
+                    format!("process-{def}"),
+                    turn as i64,
+                    if turn % 2 == 0 { "USER" } else { "ASSISTANT" },
+                    T0_MS + n as i64 * 100,
+                    format!("[{{\"type\":\"text\",\"text\":\"turn {n}\"}}]"),
+                ])?;
+            }
+        }
+        let mut audit = tx.prepare(
+            "INSERT INTO audit_logs (key, operation_type, entity_type, category, result, \
+             actor_type, actor_id, tenant_id, timestamp_ms, user_task_key) \
+             VALUES (?1, 'UPDATE', 'USER_TASK', 'USER_TASKS', 'SUCCESS', 'USER', 'demo', \
+             '<default>', ?2, ?3)",
+        )?;
+        for i in 0..scale.audit_logs {
+            audit.execute(params![
+                AUDIT_BASE + i as i64,
+                T0_MS + i as i64 * 50,
+                USER_TASK_BASE + (i % scale.audited_user_tasks.max(1)) as i64,
             ])?;
         }
     }

@@ -12,8 +12,10 @@
 //!    meet their budgets, so one heavy search cannot stall the other routes.
 //!
 //! Bounded for CI: a fixed iteration count, no retries, and a wall-clock
-//! deadline (`NANOBPMN_BENCH_DEADLINE_S`, default 1800) that fails the run
-//! rather than letting it hang. `NANOBPMN_BENCH_SCALE=smoke` runs the same
+//! deadline (`NANOBPMN_BENCH_DEADLINE_S`, default 1800), enforced by a
+//! watchdog thread that exits unsuccessfully even if a read blocks. A route
+//! whose probe returns no rows (an unpopulated fixture table, or a read the
+//! fixture cannot reach) is reported as unbenchmarked, never as in budget. `NANOBPMN_BENCH_SCALE=smoke` runs the same
 //! checks on a tiny fixture.
 //!
 //! Run: `cargo bench --manifest-path server/Cargo.toml --bench search_route_bench`
@@ -24,18 +26,16 @@
     reason = "non-production target (benchmark)"
 )]
 
-#[path = "../../read-model/benches/fixture/mod.rs"]
-mod fixture;
 #[path = "search_routes/mod.rs"]
 mod search_routes;
 
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nanobpmn_read_model::ReadStore;
 use nanobpmn_read_model::query::ReadModelError;
-use search_routes::{FAMILIES, ProbeOutcome, SearchRoute};
+use search_routes::{FAMILIES, ProbeOutcome, SearchRoute, fixture};
 
 /// Probe runs per route; the median is compared with the budget.
 const ITERATIONS: usize = 3;
@@ -43,12 +43,24 @@ const ITERATIONS: usize = 3;
 /// Budget of the keyed point read used as the always-in-budget control route.
 const POINT_READ_BUDGET: Duration = Duration::from_millis(50);
 
-fn deadline() -> Instant {
+fn deadline() -> Duration {
     let secs = std::env::var("NANOBPMN_BENCH_DEADLINE_S")
         .ok()
         .and_then(|v| v.parse::<u64>().ok())
         .unwrap_or(1_800);
-    Instant::now() + Duration::from_secs(secs)
+    Duration::from_secs(secs)
+}
+
+/// Enforces the deadline independently of the benchmark thread: a fixture
+/// build, probe, point read or worker join that blocks can never return to
+/// check a deadline itself, so a watchdog thread exits the process
+/// unsuccessfully once it passes.
+fn spawn_watchdog(limit: Duration) {
+    std::thread::spawn(move || {
+        std::thread::sleep(limit);
+        eprintln!("FAIL deadline of {limit:?} exceeded (watchdog)");
+        std::process::exit(1);
+    });
 }
 
 fn median(route: &SearchRoute, store: &ReadStore) -> (Duration, ProbeOutcome) {
@@ -83,6 +95,7 @@ fn point_read(store: &ReadStore) -> Duration {
 fn main() {
     let scale = fixture::Scale::from_env();
     let deadline = deadline();
+    spawn_watchdog(deadline);
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("read-model.db");
     let t = Instant::now();
@@ -95,13 +108,25 @@ fn main() {
         "{:<22} {:<38} {:>10} {:>8} {:>12} {:>9}  status",
         "family", "route", "median_ms", "budget", "scanned", "returned"
     );
+    let mut unbenchmarked: Vec<&'static str> = Vec::new();
     for family in FAMILIES {
         for route in family.routes {
-            if Instant::now() > deadline {
-                failures.push("deadline exceeded during the per-route pass".to_owned());
-                break;
-            }
             let (med, out) = median(route, &store);
+            if !out.is_benchmarked() {
+                // No rows: an empty fixture table, or a read the fixture
+                // cannot reach. Its latency is not a budget result.
+                unbenchmarked.push(route.operation_id);
+                println!(
+                    "{:<22} {:<38} {:>10} {:>8} {:>12} {:>9}  unbenchmarked (no fixture rows)",
+                    family.name,
+                    route.operation_id,
+                    med.as_millis(),
+                    route.budget_ms,
+                    out.rows_scanned,
+                    out.rows_returned
+                );
+                continue;
+            }
             let over = med > Duration::from_millis(route.budget_ms);
             let status = match (over, route.expected_over_budget) {
                 (false, false) => "ok",
@@ -133,25 +158,39 @@ fn main() {
     // Concurrent-load check.
     if let Some((_, heavy)) = heaviest {
         let stop = Arc::new(AtomicBool::new(false));
-        let started = Arc::new(std::sync::Barrier::new(2));
+        // Heavy probe runs begun / completed by the worker.
+        let begun = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
         let worker = {
-            let (store, stop, started) =
-                (Arc::clone(&store), Arc::clone(&stop), Arc::clone(&started));
+            let (store, stop, begun, completed) = (
+                Arc::clone(&store),
+                Arc::clone(&stop),
+                Arc::clone(&begun),
+                Arc::clone(&completed),
+            );
             std::thread::spawn(move || {
-                started.wait();
-                let mut runs = 0u64;
-                while !stop.load(Ordering::Relaxed) {
+                // Checked after each run, so at least one run always starts.
+                loop {
+                    begun.fetch_add(1, Ordering::SeqCst);
                     (heavy.probe)(&store);
-                    runs += 1;
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
                 }
-                runs
             })
         };
-        // The heavy search is running (or about to) from here on.
-        started.wait();
+        // Measure only once the heavy search is actually executing (the
+        // worker has begun a run); the watchdog bounds this wait.
+        while begun.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
         let mut checked = 0;
         for route in FAMILIES.iter().flat_map(|f| f.routes) {
-            if route.expected_over_budget || route.operation_id == heavy.operation_id {
+            if route.expected_over_budget
+                || route.operation_id == heavy.operation_id
+                || unbenchmarked.contains(&route.operation_id)
+            {
                 continue;
             }
             let (med, _) = median(route, &store);
@@ -172,15 +211,23 @@ fn main() {
                 heavy.operation_id
             ));
         }
-        stop.store(true, Ordering::Relaxed);
-        let runs = worker.join().unwrap();
+        // The worker had begun a run before the first measurement and only
+        // leaves its loop after `stop`, so the heavy probe was executing for
+        // the whole measurement window.
+        stop.store(true, Ordering::SeqCst);
+        worker.join().unwrap();
+        let runs = completed.load(Ordering::SeqCst);
         println!(
             "concurrent load: {} ran {runs}x; {checked} in-budget route(s) + point read ({point:?}) checked",
             heavy.operation_id
         );
     }
-    if Instant::now() > deadline {
-        failures.push("deadline exceeded".to_owned());
+    if !unbenchmarked.is_empty() {
+        println!(
+            "unbenchmarked ({}): {}",
+            unbenchmarked.len(),
+            unbenchmarked.join(", ")
+        );
     }
 
     if failures.is_empty() {

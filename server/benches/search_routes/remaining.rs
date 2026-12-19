@@ -1,8 +1,9 @@
 //! `remaining` family routes (handlers in `server/src/search/remaining.rs`); see `mod.rs`.
 //!
-//! Unmigrated probes run the unbounded loader(s) the handler reads today.
+//! Probes run the read(s) the handler issues today (unbounded loaders for
+//! unmigrated routes).
 
-use super::{SEARCH_BUDGET_MS, SearchRoute, full_load};
+use super::{SEARCH_BUDGET_MS, SearchRoute, fixture_keys, full_load, outcome, unbenchmarked};
 
 pub const ROUTES: &[SearchRoute] = &[
     SearchRoute {
@@ -11,7 +12,25 @@ pub const ROUTES: &[SearchRoute] = &[
         path: "/agent-instances/{agentInstanceKey}/history/search",
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: true,
-        probe: |s| full_load(s.agent_instances().len()),
+        // The handler's per-agent history read (`try_agent_history_of`, the
+        // COMMITTED default of `agent_history_commit_statuses`).
+        probe: |s| {
+            let rows = nanobpmn_search::agent::search_agent_instance_history(
+                fixture_keys::AGENT_INSTANCE,
+                None,
+                |agent, statuses| s.try_agent_history_of(agent, statuses),
+            )
+            .map(|r| r.items.len())
+            .unwrap_or(0);
+            let scanned = s
+                .try_agent_history_of(
+                    fixture_keys::AGENT_INSTANCE,
+                    &[nanobpmn_engine_core::AgentHistoryCommitStatus::Committed],
+                )
+                .map(|h| h.len())
+                .unwrap_or(0);
+            outcome(scanned, rows)
+        },
     },
     SearchRoute {
         operation_id: "searchAuditLogs",
@@ -27,7 +46,8 @@ pub const ROUTES: &[SearchRoute] = &[
         path: "/batch-operation-items/search",
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: true,
-        probe: |s| full_load(s.process_instances().len()),
+        // Read from a store the `ReadStore` fixture does not build.
+        probe: unbenchmarked,
     },
     SearchRoute {
         operation_id: "searchBatchOperations",
@@ -35,7 +55,8 @@ pub const ROUTES: &[SearchRoute] = &[
         path: "/batch-operations/search",
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: true,
-        probe: |s| full_load(s.process_instances().len()),
+        // Read from a store the `ReadStore` fixture does not build.
+        probe: unbenchmarked,
     },
     SearchRoute {
         operation_id: "searchClusterVariables",
@@ -43,7 +64,8 @@ pub const ROUTES: &[SearchRoute] = &[
         path: "/cluster-variables/search",
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: true,
-        probe: |s| full_load(s.variables().len()),
+        // Read from a store the `ReadStore` fixture does not build.
+        probe: unbenchmarked,
     },
     SearchRoute {
         operation_id: "searchIncidents",
@@ -67,7 +89,11 @@ pub const ROUTES: &[SearchRoute] = &[
         path: "/user-tasks/{userTaskKey}/audit-logs/search",
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: true,
-        probe: |s| full_load(s.audit_logs().len()),
+        // The handler's task-scoped, indexed audit-log read.
+        probe: |s| {
+            let rows = s.audit_logs_for_user_task(fixture_keys::USER_TASK).len();
+            outcome(rows, rows)
+        },
     },
     SearchRoute {
         operation_id: "searchUserTasks",

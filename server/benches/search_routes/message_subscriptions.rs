@@ -2,7 +2,7 @@
 //!
 //! Unmigrated probes run the unbounded loader(s) the handler reads today.
 
-use super::{SEARCH_BUDGET_MS, SearchRoute, full_load};
+use super::{SEARCH_BUDGET_MS, SearchRoute, outcome};
 
 pub const ROUTES: &[SearchRoute] = &[
     SearchRoute {
@@ -12,7 +12,8 @@ pub const ROUTES: &[SearchRoute] = &[
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: true,
         probe: |s| {
-            full_load(s.correlated_message_subscriptions().len() + s.process_instances().len())
+            let matched = s.correlated_message_subscriptions().len();
+            outcome(matched + s.process_instances().len(), matched)
         },
     },
     SearchRoute {
@@ -21,6 +22,9 @@ pub const ROUTES: &[SearchRoute] = &[
         path: "/message-subscriptions/search",
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: true,
-        probe: |s| full_load(s.message_subscriptions().len() + s.process_instances().len()),
+        probe: |s| {
+            let matched = s.message_subscriptions().len();
+            outcome(matched + s.process_instances().len(), matched)
+        },
     },
 ];

@@ -29,6 +29,8 @@ fn digest(store: &nanobpmn_read_model::ReadStore) -> Vec<(String, i64, i64)> {
                 ("element_instances", "element_instance_key"),
                 ("jobs", "key"),
                 ("agent_instances", "agent_instance_key"),
+                ("agent_history", "agent_history_key"),
+                ("audit_logs", "key"),
             ] {
                 let (n, sum): (i64, i64) = c.query_row(
                     &format!("SELECT COUNT(*), TOTAL({key} % 1000003) FROM {table}"),
@@ -56,7 +58,9 @@ fn smoke_fixture_has_the_nwf_shape_and_is_deterministic() {
             s.process_instances as i64,
             s.element_instances as i64,
             s.jobs as i64,
-            s.agent_instances as i64
+            s.agent_instances as i64,
+            (s.agent_instances * s.history_turns) as i64,
+            s.audit_logs as i64,
         ]
     );
     let (open_jobs, blob): (i64, i64) = a
@@ -78,4 +82,19 @@ fn smoke_fixture_has_the_nwf_shape_and_is_deterministic() {
     // The production loaders read the fixture.
     assert_eq!(a.jobs().len() as u64, s.jobs);
     assert_eq!(a.element_instances().len() as u64, s.element_instances);
+    // The task-scoped audit-log and agent-history reads the benchmark probes
+    // find their rows.
+    assert_eq!(
+        a.audit_logs_for_user_task(fixture::USER_TASK_BASE as u64)
+            .len() as u64,
+        s.audit_logs / s.audited_user_tasks
+    );
+    assert_eq!(
+        a.agent_history_of(
+            fixture::AGENT_BASE as u64,
+            &[nanobpmn_engine_core::AgentHistoryCommitStatus::Committed]
+        )
+        .len() as u64,
+        s.history_turns
+    );
 }

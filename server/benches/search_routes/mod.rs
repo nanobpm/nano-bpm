@@ -13,10 +13,31 @@
 //!   operations (`spec/*.yaml`, the source the generated router is built from)
 //!   whose `*_impl` handler lives in a `server/src/search/` family module.
 //!
+//! A probe that returns no rows (an unpopulated fixture table, or a handler
+//! read the `ReadStore`-only fixture cannot reach: see [`unbenchmarked`]) is
+//! reported as unbenchmarked, not as a budget result.
+//!
 //! A family migration edits only its own file here: it replaces the route's
 //! probe with the query-layer read its handler now issues and flips
 //! `expected_over_budget` to `false`.
 #![allow(dead_code, reason = "each consumer uses a different subset")]
+
+/// The nwf-scale fixture the probes run against, owned here so the probes'
+/// keys derive from it (shared by path, as the read-model smoke test does).
+#[path = "../../../read-model/benches/fixture/mod.rs"]
+pub mod fixture;
+
+/// The fixture rows the scoped probes address, derived from [`fixture`].
+pub mod fixture_keys {
+    use super::fixture;
+
+    /// Process instance 0: element instances `i` with `i % process_instances == 0`.
+    pub const PROCESS_INSTANCE: u64 = fixture::PI_BASE as u64;
+    /// Agent instance 0, with `history_turns` committed history turns.
+    pub const AGENT_INSTANCE: u64 = fixture::AGENT_BASE as u64;
+    /// The first audited user task.
+    pub const USER_TASK: u64 = fixture::USER_TASK_BASE as u64;
+}
 
 pub mod agent_wait;
 pub mod decisions;
@@ -97,12 +118,37 @@ pub const FAMILIES: &[Family] = &[
     },
 ];
 
-/// The outcome of an unmigrated route: its handler loads the whole table
-/// (`rows` rows) and pages in memory.
-pub fn full_load(rows: usize) -> ProbeOutcome {
-    let rows = rows as u64;
+/// The outcome of a route whose handler read `scanned` rows (every table it
+/// touched, auxiliary lookups included) to produce `matched` result rows,
+/// paged to [`PAGE`]. The two are kept apart: an auxiliary read (e.g. the
+/// process instances a subscription search joins against) is cost, never
+/// result.
+pub fn outcome(scanned: usize, matched: usize) -> ProbeOutcome {
     ProbeOutcome {
-        rows_scanned: rows,
-        rows_returned: rows.min(PAGE),
+        rows_scanned: scanned as u64,
+        rows_returned: (matched as u64).min(PAGE),
+    }
+}
+
+/// An unmigrated route whose handler loads its whole result table (`rows`)
+/// and pages in memory.
+pub fn full_load(rows: usize) -> ProbeOutcome {
+    outcome(rows, rows)
+}
+
+/// The probe of a route this `ReadStore`-only fixture cannot exercise (its
+/// handler reads a store the fixture does not build). It returns no rows, so
+/// the runner reports the route as unbenchmarked rather than as in budget.
+pub fn unbenchmarked(_: &ReadStore) -> ProbeOutcome {
+    ProbeOutcome::default()
+}
+
+impl ProbeOutcome {
+    /// A probe that returned no rows ran against an empty (unpopulated)
+    /// fixture table or could not reach the handler's read: its latency says
+    /// nothing about the route, so it is reported as unbenchmarked, never as a
+    /// latency-budget result, and never chosen as the concurrent-load route.
+    pub fn is_benchmarked(&self) -> bool {
+        self.rows_returned > 0
     }
 }

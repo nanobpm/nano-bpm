@@ -1,8 +1,9 @@
 //! `element_instances` family routes (handlers in `server/src/search/element_instances.rs`); see `mod.rs`.
 //!
-//! Unmigrated probes run the unbounded loader(s) the handler reads today.
+//! Probes run the read(s) the handler issues today (unbounded loaders for
+//! unmigrated routes).
 
-use super::{SEARCH_BUDGET_MS, SearchRoute, full_load};
+use super::{SEARCH_BUDGET_MS, SearchRoute, fixture_keys, full_load, outcome, unbenchmarked};
 
 pub const ROUTES: &[SearchRoute] = &[
     SearchRoute {
@@ -11,7 +12,10 @@ pub const ROUTES: &[SearchRoute] = &[
         path: "/process-definitions/{processDefinitionKey}/statistics/element-instances",
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: true,
-        probe: |s| full_load(s.element_instances().len()),
+        // The handler collects facts through `statistics_instance_facts`
+        // (definition scope + active-owner filter) on `ServerImpl`, which a
+        // `ReadStore` fixture cannot reach.
+        probe: unbenchmarked,
     },
     SearchRoute {
         operation_id: "getProcessInstanceStatistics",
@@ -19,7 +23,13 @@ pub const ROUTES: &[SearchRoute] = &[
         path: "/process-instances/{processInstanceKey}/statistics/element-instances",
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: true,
-        probe: |s| full_load(s.element_instances().len()),
+        // The handler's scoped, indexed read of one instance's elements.
+        probe: |s| {
+            let rows = s
+                .element_instances_of_instance(fixture_keys::PROCESS_INSTANCE)
+                .len();
+            outcome(rows, rows)
+        },
     },
     SearchRoute {
         operation_id: "searchElementInstanceIncidents",
@@ -27,7 +37,10 @@ pub const ROUTES: &[SearchRoute] = &[
         path: "/element-instances/{elementInstanceKey}/incidents/search",
         budget_ms: SEARCH_BUDGET_MS,
         expected_over_budget: true,
-        probe: |s| full_load(s.element_instances().len() + s.incidents().len()),
+        probe: |s| {
+            let matched = s.incidents().len();
+            outcome(s.element_instances().len() + matched, matched)
+        },
     },
     SearchRoute {
         operation_id: "searchElementInstances",
