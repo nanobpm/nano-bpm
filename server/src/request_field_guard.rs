@@ -432,7 +432,7 @@ fn honoured_sort_field_values_have_an_explicit_dispatcher_arm() {
         .map(|e| e.expect("nano-search entry").path())
         .filter(|p| p.extension().is_some_and(|x| x == "rs"))
         .collect();
-    // The per-family search handler modules (ADR 0072), also listed from
+    // The per-family search handler modules (ADR 0073), also listed from
     // disk so a family's dispatcher is scanned wherever it lives.
     let family_dir = repo_root().join("server/src/search");
     sources.extend(

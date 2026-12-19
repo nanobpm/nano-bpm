@@ -1,4 +1,4 @@
-//! `decisions` family declarations (ADR 0072, seam (b)).
+//! `decisions` family declarations (ADR 0073, seam (b)).
 //!
 //! The family's migration task owns this file: it declares the family's
 //! searchable resources (fields, operators, sortability) and, next to them,

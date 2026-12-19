@@ -1,4 +1,4 @@
-# ADR 0072 — Declarative, pushdown-first read-model query layer
+# ADR 0073 — Declarative, pushdown-first read-model query layer
 
 Status: **Accepted**
 Date: 2026-12-18

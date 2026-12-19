@@ -1,4 +1,4 @@
-//! Per-family search route handlers (ADR 0072, epic #3641).
+//! Per-family search route handlers (ADR 0073, epic #3641).
 //!
 //! Every search/list REST handler lives in exactly one family module below, so
 //! a family's migration onto the read-model query layer
@@ -7,8 +7,8 @@
 //! (`stub_impls.rs`) dispatches to the `*_impl` methods, which are inherent
 //! `impl ServerImpl` blocks defined here.
 //!
-//! Handler-to-family table (the authoritative copy is ADR 0072,
-//! `docs/adr/0072-declarative-read-model-query-layer.md`; keep them in step):
+//! Handler-to-family table (the authoritative copy is ADR 0073,
+//! `docs/adr/0073-declarative-read-model-query-layer.md`; keep them in step):
 //!
 //! | module | handlers |
 //! |---|---|

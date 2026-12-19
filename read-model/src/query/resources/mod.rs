@@ -1,4 +1,4 @@
-//! Per-family declaration registry (ADR 0072, seam (b)).
+//! Per-family declaration registry (ADR 0073, seam (b)).
 //!
 //! Each family module owns its resource/field declarations AND the indexes
 //! that serve them (`pub const INDEXES`). [`apply_indexes`] runs at every
@@ -79,9 +79,66 @@ fn apply<'a>(
     indexes: impl Iterator<Item = &'a IndexDecl>,
 ) -> rusqlite::Result<()> {
     for idx in indexes {
+        // `IF NOT EXISTS` matches on the name alone: a same-named index left
+        // with another table, column list or predicate (an older declaration)
+        // would be kept silently and the search would not get the index it
+        // declares. Rebuild any index whose shape differs from its declaration.
+        if let Some(found) = existing_shape(conn, idx.name)?
+            && !found.matches(idx)
+        {
+            conn.execute_batch(&format!("DROP INDEX main.\"{}\"", idx.name))?;
+        }
         conn.execute_batch(&idx.ddl())?;
     }
     Ok(())
+}
+
+/// The on-disk shape of an existing index, for comparison with its
+/// declaration.
+struct IndexShape {
+    table: String,
+    columns: Vec<String>,
+    sql: String,
+}
+
+impl IndexShape {
+    fn matches(&self, decl: &IndexDecl) -> bool {
+        let where_ok = match decl.where_clause {
+            Some(w) => self.sql.trim_end().ends_with(&format!(" WHERE {w}")),
+            None => !self.sql.to_ascii_uppercase().contains(" WHERE "),
+        };
+        self.table == decl.table
+            && self.columns.len() == decl.columns.len()
+            && self.columns.iter().zip(decl.columns).all(|(a, b)| a == b)
+            && where_ok
+    }
+}
+
+fn existing_shape(conn: &Connection, name: &str) -> rusqlite::Result<Option<IndexShape>> {
+    let row: Option<(String, Option<String>)> = conn
+        .query_row(
+            "SELECT tbl_name, sql FROM main.sqlite_master WHERE type = 'index' AND name = ?1",
+            [name],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .map(Some)
+        .or_else(|e| match e {
+            rusqlite::Error::QueryReturnedNoRows => Ok(None),
+            e => Err(e),
+        })?;
+    let Some((table, sql)) = row else {
+        return Ok(None);
+    };
+    let mut stmt = conn.prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")?;
+    let columns = stmt
+        .query_map([name], |r| r.get::<_, Option<String>>(0))?
+        .map(|c| c.map(|c| c.unwrap_or_default()))
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some(IndexShape {
+        table,
+        columns,
+        sql: sql.unwrap_or_default(),
+    }))
 }
 
 #[cfg(test)]
@@ -129,6 +186,46 @@ mod tests {
                     |r| r.get(0),
                 )?;
                 assert_eq!(n, 1);
+                Ok(())
+            })
+            .unwrap();
+    }
+
+    fn columns_of(c: &Connection, name: &str) -> Vec<String> {
+        let mut st = c
+            .prepare("SELECT name FROM pragma_index_info(?1) ORDER BY seqno")
+            .unwrap();
+        st.query_map([name], |r| r.get(0))
+            .unwrap()
+            .collect::<rusqlite::Result<Vec<String>>>()
+            .unwrap()
+    }
+
+    #[test]
+    fn a_same_named_index_with_other_columns_is_rebuilt() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .with_read_conn(|c| {
+                // A stale index under the declared name, on the wrong columns.
+                c.execute_batch(&format!(
+                    "CREATE INDEX main.\"{}\" ON jobs (key, state)",
+                    PROBE.name
+                ))?;
+                apply(c, [PROBE].iter())?;
+                assert_eq!(columns_of(c, PROBE.name), vec!["key".to_string()]);
+                // A stale partial index under the declared name is rebuilt too.
+                c.execute_batch(&format!(
+                    "DROP INDEX main.\"{0}\"; CREATE INDEX main.\"{0}\" ON jobs (key) \
+                     WHERE key > 0",
+                    PROBE.name
+                ))?;
+                apply(c, [PROBE].iter())?;
+                let sql: String = c.query_row(
+                    "SELECT sql FROM sqlite_master WHERE name = ?1",
+                    [PROBE.name],
+                    |r| r.get(0),
+                )?;
+                assert!(!sql.contains("WHERE"), "{sql}");
                 Ok(())
             })
             .unwrap();

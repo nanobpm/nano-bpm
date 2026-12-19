@@ -1,4 +1,4 @@
-//! The declarative read-model query layer (ADR 0072, epic #3641).
+//! The declarative read-model query layer (ADR 0073, epic #3641).
 //!
 //! One compiler for every search resource: a family declares its fields
 //! ([`FieldDecl`]) and the indexes that serve them ([`IndexDecl`]) in

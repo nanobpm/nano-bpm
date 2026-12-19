@@ -1,4 +1,4 @@
-//! `remaining` search family handlers (ADR 0072, epic #3641).
+//! `remaining` search family handlers (ADR 0073, epic #3641).
 //!
 //! Moved verbatim out of `main.rs`; `main.rs` (and the generated API trait
 //! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
@@ -73,7 +73,10 @@ impl ServerImpl {
 
         let sorted: Vec<(u64, StoredClusterVariable)> =
             matched.into_iter().map(|v| (v.id, v)).collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
         let items: Vec<models::ClusterVariableSearchResult> = page
             .items
             .iter()
@@ -92,9 +95,10 @@ impl ServerImpl {
     ) -> Result<apis::audit_log::SearchAuditLogsResponse, ()> {
         use apis::audit_log::SearchAuditLogsResponse as Resp;
         let rows = self.store.audit_logs();
-        Ok(Resp::Status200_TheAuditLogsSearchResult(
+        Ok(Resp::Status200_TheAuditLogsSearchResult(page_or_400!(
             nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
-        ))
+            Resp
+        )))
     }
 
     /// `POST /v2/user-tasks/{userTaskKey}/audit-logs/search` (#2705): the
@@ -114,7 +118,10 @@ impl ServerImpl {
         };
         let rows = self.store.audit_logs_for_user_task(key);
         Ok(Resp::Status200_TheUserTaskAuditLogSearchResult(
-            nanobpmn_search::audit_log::search_user_task_audit_logs(&rows, body.as_ref()),
+            page_or_400!(
+                nanobpmn_search::audit_log::search_user_task_audit_logs(&rows, body.as_ref()),
+                Resp
+            ),
         ))
     }
 
@@ -124,9 +131,10 @@ impl ServerImpl {
     ) -> Result<apis::incident::SearchIncidentsResponse, ()> {
         use apis::incident::SearchIncidentsResponse as Resp;
 
-        Ok(Resp::Status200_TheIncidentSearchResult(
+        Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
             nanobpmn_search::incident::search_incidents(&self.read_source(), body.as_ref()),
-        ))
+            Resp
+        )))
     }
 
     pub(crate) async fn search_resources_impl(
@@ -170,7 +178,10 @@ impl ServerImpl {
             .into_iter()
             .map(|row| (row.resource_key, row))
             .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
         let items: Vec<models::ResourceResult> =
             page.items.into_iter().map(resource_result).collect();
 
@@ -203,12 +214,19 @@ impl ServerImpl {
             }
         };
 
-        let result = nanobpmn_search::agent::search_agent_instance_history(
+        let result = match nanobpmn_search::agent::search_agent_instance_history(
             key,
             body.as_ref(),
             |agent, statuses| self.store.try_agent_history_of(agent, statuses),
-        )
-        .map_err(|_| ())?;
+        ) {
+            Ok(result) => result,
+            Err(nanobpmn_search::SearchError::InvalidCursor(e)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    crate::invalid_cursor_problem(&e),
+                ));
+            }
+            Err(_) => return Err(()),
+        };
         Ok(Resp::Status200_TheAgentInstanceHistorySearchResult(result))
     }
 
@@ -217,9 +235,10 @@ impl ServerImpl {
         body: &Option<models::UserTaskSearchQuery>,
     ) -> Result<apis::user_task::SearchUserTasksResponse, ()> {
         use apis::user_task::SearchUserTasksResponse as Resp;
-        Ok(Resp::Status200_TheUserTaskSearchResult(
+        Ok(Resp::Status200_TheUserTaskSearchResult(page_or_400!(
             nanobpmn_search::user_task::search_user_tasks(&self.read_source(), body.as_ref()),
-        ))
+            Resp
+        )))
     }
 
     /// Searches variables in the read model. Each variable is reported under the
@@ -235,13 +254,14 @@ impl ServerImpl {
         // `truncateValues` defaults to true: long values are truncated and the
         // result flags `isTruncated`.
         let truncate = query_params.truncate_values.unwrap_or(true);
-        Ok(Resp::Status200_TheVariableSearchResult(
+        Ok(Resp::Status200_TheVariableSearchResult(page_or_400!(
             nanobpmn_search::variable::search_variables(
                 &self.read_source(),
                 truncate,
                 body.as_ref(),
             ),
-        ))
+            Resp
+        )))
     }
 
     /// `POST /v2/batch-operations/search`.
@@ -297,7 +317,10 @@ impl ServerImpl {
 
         let sorted: Vec<(u64, BatchOperationRecord)> =
             matched.into_iter().map(|rec| (rec.key, rec)).collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
         let items: Vec<models::BatchOperationResponse> =
             page.items.iter().map(batch_operation_response).collect();
 
@@ -385,7 +408,10 @@ impl ServerImpl {
                 )
             })
             .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
+        let page = page_or_400!(
+            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
+            Resp
+        );
 
         Ok(Resp::Status200_TheBatchOperationSearchResult(
             models::BatchOperationItemSearchQueryResult::new(page.response, page.items),

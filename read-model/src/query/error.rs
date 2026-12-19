@@ -2,7 +2,7 @@
 
 use std::fmt;
 
-/// Every failure the declarative query layer (ADR 0072) can report.
+/// Every failure the declarative query layer (ADR 0073) can report.
 ///
 /// The layer fails closed: an undeclared field, a value of the wrong type or a
 /// search that would scan more rows than its explicit budget is an error, never
