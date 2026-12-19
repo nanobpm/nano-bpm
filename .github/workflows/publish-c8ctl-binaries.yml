@@ -135,10 +135,11 @@ jobs:
     runs-on: ubuntu-24.04
     outputs:
       matrix: ${{ steps.matrix.outputs.matrix }}
-      # The darwin dry run's runner and targets, from the same matrix file.
+      # The darwin dry run's runner, targets and LTO profile, from the same matrix file.
       darwin_os: ${{ steps.matrix.outputs.darwin_os }}
       darwin_targets: ${{ steps.matrix.outputs.darwin_targets }}
       darwin_cargo_targets: ${{ steps.matrix.outputs.darwin_cargo_targets }}
+      darwin_lto_fast: ${{ steps.matrix.outputs.darwin_lto_fast }}
     steps:
       # Full history + tags (#2807): console/scripts/build-changelog.mjs derives
       # the embedded "What's new" (console/dist/changelog.json) from the v* tags
@@ -330,6 +331,10 @@ jobs:
         # `exclude`. Notes on the legs (data in the JSON file):
         # target: aarch64-apple-darwin
         # target: x86_64-apple-darwin
+        # Both darwin legs set `lto_fast` (#3742): fat LTO's single-threaded
+        # final stage on the hosted macOS runners took 67 min (x64) and passed
+        # the 90-min cap (arm64) at v0.25.0, while the thin-LTO legs build in
+        # 10-17 min.
         # Linux legs cross-compile with cargo-zigbuild, pinning a glibc floor
         # (`.2.31` = Ubuntu 20.04) so the dynamically-linked `-gnu` binaries run
         # on older distros. Building natively on ubuntu-24.04 (glibc 2.39) would
@@ -530,8 +535,15 @@ jobs:
           PR_NUMBER: ${{ github.event.pull_request.number }}
           PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           DARWIN_CARGO_TARGETS: ${{ needs.prepare.outputs.darwin_cargo_targets }}
+          DARWIN_LTO_FAST: ${{ needs.prepare.outputs.darwin_lto_fast }}
         run: |
           set -euo pipefail
+          # Same release profile as the darwin legs (matrix `lto_fast`, #3742):
+          # on fat LTO this two-target build outlasts the job cap.
+          if [ "$DARWIN_LTO_FAST" = "true" ]; then
+            export CARGO_PROFILE_RELEASE_LTO=thin
+            export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16
+          fi
           # Word-split on purpose: "--target a --target b".
           # shellcheck disable=SC2086
           ../scripts/run-unless-superseded.sh \
