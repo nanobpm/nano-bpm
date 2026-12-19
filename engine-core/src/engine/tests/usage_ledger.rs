@@ -302,3 +302,33 @@ fn an_initially_assigned_task_counts_without_an_assignment_command() {
         "replay rebuilds the ledger"
     );
 }
+
+/// #3357 review: logical instant 0 is a real timestamp (a fresh engine's
+/// clock starts there). A root start and a decision evaluation at 0 must be
+/// counted and must not mark the ledger's coverage unknown.
+#[test]
+fn zero_clock_starts_and_evaluations_are_counted_and_complete() {
+    let mut engine = Engine::new();
+    engine.now = 0;
+    engine
+        .apply_command(Command::DeployProcess(approval()))
+        .unwrap();
+    engine
+        .apply_command(Command::DeployDecisionRequirements(vec![greeting_dmn()]))
+        .unwrap();
+    engine
+        .apply_command(Command::create_instance("approval"))
+        .unwrap();
+    engine
+        .apply_command(Command::EvaluateDecision {
+            decision: DecisionReference::Id("greeting".to_string()),
+            variables: vars(&[("lang", Value::Str("en".to_string()))]),
+        })
+        .unwrap();
+    let totals = engine.state().usage.totals(0, u64::MAX - 1);
+    assert!(!totals.incomplete, "zero-clock records marked incomplete");
+    assert_ne!(engine.state().usage.coverage_starts_at, COVERAGE_UNKNOWN);
+    let usage = totals.overall();
+    assert_eq!(usage.process_instances, 1);
+    assert!(usage.decision_instances >= 1);
+}

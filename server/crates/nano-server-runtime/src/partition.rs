@@ -689,22 +689,33 @@ impl Partitions {
     ///
     /// Returns `None` when any owned partition's engine actor is dead (#3357
     /// review): the read is fallible so the caller answers an unavailable
-    /// error instead of the request panicking on the dead-actor `expect`.
+    /// error instead of the request panicking on the dead-actor `expect` (or
+    /// when the blocking aggregation task panics).
     pub async fn usage_totals(
         &self,
         start: u64,
         end: u64,
     ) -> Option<nanobpmn_engine_core::UsageTotals> {
-        let mut totals = nanobpmn_engine_core::UsageTotals::default();
+        // #3357 review: the actor only takes an O(1) clone of each ledger
+        // (its buckets are a persistent `SharedMap`); the historical scan and
+        // the merge run on a blocking worker, so a wide window never holds
+        // the exclusive engine actor and blocks command processing.
+        let mut ledgers = Vec::new();
         for h in self.all() {
-            let part = h
-                .try_with_low(move |j: &mut crate::journal::Journal| {
-                    j.state().usage.totals(start, end)
-                })
-                .await?;
-            totals.merge(&part);
+            ledgers.push(
+                h.try_with_low(|j: &mut crate::journal::Journal| j.state().usage.clone())
+                    .await?,
+            );
         }
-        Some(totals)
+        tokio::task::spawn_blocking(move || {
+            let mut totals = nanobpmn_engine_core::UsageTotals::default();
+            for ledger in &ledgers {
+                totals.merge(&ledger.totals(start, end));
+            }
+            totals
+        })
+        .await
+        .ok()
     }
 
     /// Total runnable (task-job) backlog: the count of *live* jobs — both

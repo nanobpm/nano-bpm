@@ -122,9 +122,10 @@ impl UsageLedger {
 
     /// Records one usage `record` for `tenant` at logical instant `at`.
     ///
-    /// `at == 0` is an **untimed** record (an assignment journalled without
-    /// `assigned_at`): it cannot be placed in a bucket, so it is not counted
-    /// and coverage becomes [`COVERAGE_UNKNOWN`].
+    /// `at == None` is an **untimed** record (a legacy assignment journalled
+    /// without `assigned_at`): it cannot be placed in a bucket, so it is not
+    /// counted and coverage becomes [`COVERAGE_UNKNOWN`]. `Some(0)` is a valid
+    /// instant (a fresh engine's clock starts at 0) and is counted (#3357).
     ///
     /// [`COVERAGE_UNKNOWN`] is **permanent** (#3357 review): logical time may
     /// roll back (`plan_command_at` permits decreasing timestamps), so no
@@ -133,12 +134,12 @@ impl UsageLedger {
     /// pre-ledger snapshot ([`Self::unknown_coverage`]). A minute-2 start
     /// after a missing minute-100 start must not make minute 100 look
     /// complete. New usage is still counted; only the complete flag is lost.
-    pub fn record(&mut self, at: u64, tenant: &str, record: UsageRecord) {
-        if at == 0 {
+    pub fn record(&mut self, at: Option<u64>, tenant: &str, record: UsageRecord) {
+        let Some(at) = at else {
             self.coverage_starts_at = COVERAGE_UNKNOWN;
             self.untimed_gap = true;
             return;
-        }
+        };
         let bucket = self
             .buckets
             .entry(Self::bucket_of(at))
@@ -414,7 +415,11 @@ mod tests {
     fn legacy_snapshot_then_rollback_never_reports_complete() {
         use super::*;
         let mut ledger = UsageLedger::unknown_coverage();
-        ledger.record(2 * USAGE_BUCKET_MS + 5, "t", UsageRecord::ProcessInstance);
+        ledger.record(
+            Some(2 * USAGE_BUCKET_MS + 5),
+            "t",
+            UsageRecord::ProcessInstance,
+        );
         let minute_100 = ledger.totals(100 * USAGE_BUCKET_MS, 101 * USAGE_BUCKET_MS);
         assert!(minute_100.incomplete, "zero starts reported as complete");
         assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
@@ -430,11 +435,11 @@ mod tests {
     #[test]
     fn untimed_assignment_then_rollback_never_reports_complete() {
         let mut ledger = UsageLedger::default();
-        ledger.record(USAGE_BUCKET_MS, "t", UsageRecord::ProcessInstance);
+        ledger.record(Some(USAGE_BUCKET_MS), "t", UsageRecord::ProcessInstance);
         // Assigned (really) at minute 100, journalled untimed.
-        ledger.record(0, "t", UsageRecord::Assignee("ann".into()));
+        ledger.record(None, "t", UsageRecord::Assignee("ann".into()));
         // Next timed record rolls the clock back to minute 2.
-        ledger.record(2 * USAGE_BUCKET_MS, "t", UsageRecord::ProcessInstance);
+        ledger.record(Some(2 * USAGE_BUCKET_MS), "t", UsageRecord::ProcessInstance);
         let minute_100 = ledger.totals(100 * USAGE_BUCKET_MS, 101 * USAGE_BUCKET_MS);
         assert!(minute_100.incomplete, "zero assignees reported as complete");
         assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
@@ -484,10 +489,14 @@ mod tests {
         let mut ledger = UsageLedger::default();
         for i in 0..500 {
             let tenant = if i % 3 == 0 { "t1" } else { "<default>" };
-            ledger.record(1, tenant, UsageRecord::Assignee(format!("user-{i:04}")));
+            ledger.record(
+                Some(1),
+                tenant,
+                UsageRecord::Assignee(format!("user-{i:04}")),
+            );
         }
-        ledger.record(1, "t2", UsageRecord::ProcessInstance);
-        ledger.record(1, "t1", UsageRecord::DecisionInstance);
+        ledger.record(Some(1), "t2", UsageRecord::ProcessInstance);
+        ledger.record(Some(1), "t1", UsageRecord::DecisionInstance);
         let totals = ledger.totals(0, u64::MAX);
         for budget in [0usize, 1, 40, 1000, 1 << 20] {
             assert_eq!(
@@ -505,8 +514,12 @@ mod tests {
         let mut ledger = UsageLedger::default();
         for i in 0..3 {
             let name = format!("{}{i}", "\u{1}".repeat(2000));
-            ledger.record(1, "<default>", UsageRecord::Assignee(name));
-            ledger.record(1, "t\"\\", UsageRecord::Assignee(format!("q\"{i}\\\n")));
+            ledger.record(Some(1), "<default>", UsageRecord::Assignee(name));
+            ledger.record(
+                Some(1),
+                "t\"\\",
+                UsageRecord::Assignee(format!("q\"{i}\\\n")),
+            );
         }
         let totals = ledger.totals(0, u64::MAX);
         for budget in [0usize, 4096, 12_500, 30_000, 1 << 20] {
@@ -519,9 +532,9 @@ mod tests {
     #[test]
     fn an_oversized_assignee_is_an_error_not_an_oversized_page() {
         let mut ledger = UsageLedger::default();
-        ledger.record(1, "<default>", UsageRecord::Assignee("a".into()));
+        ledger.record(Some(1), "<default>", UsageRecord::Assignee("a".into()));
         ledger.record(
-            1,
+            Some(1),
             "<default>",
             UsageRecord::Assignee(format!("b{}", "\u{1}".repeat(1000))),
         );
@@ -542,13 +555,13 @@ mod tests {
         let mut ledger = UsageLedger::default();
         for i in 0..3000 {
             let tenant = format!("tenant-{i:05}-{}", "x".repeat(i % 50));
-            ledger.record(1, &tenant, UsageRecord::ProcessInstance);
+            ledger.record(Some(1), &tenant, UsageRecord::ProcessInstance);
             if i % 4 == 0 {
-                ledger.record(1, &tenant, UsageRecord::Assignee(format!("u{i}")));
-                ledger.record(1, &tenant, UsageRecord::Assignee(format!("v{i}")));
+                ledger.record(Some(1), &tenant, UsageRecord::Assignee(format!("u{i}")));
+                ledger.record(Some(1), &tenant, UsageRecord::Assignee(format!("v{i}")));
             }
             if i % 7 == 0 {
-                ledger.record(1, &tenant, UsageRecord::DecisionInstance);
+                ledger.record(Some(1), &tenant, UsageRecord::DecisionInstance);
             }
         }
         let totals = ledger.totals(0, u64::MAX);
@@ -579,16 +592,24 @@ mod tests {
     #[test]
     fn records_aggregate_per_interval_and_window_is_inclusive() {
         let mut ledger = UsageLedger::default();
-        ledger.record(1, "<default>", UsageRecord::ProcessInstance);
+        ledger.record(Some(1), "<default>", UsageRecord::ProcessInstance);
         ledger.record(
-            USAGE_BUCKET_MS - 1,
+            Some(USAGE_BUCKET_MS - 1),
             "<default>",
             UsageRecord::ProcessInstance,
         );
-        ledger.record(USAGE_BUCKET_MS, "<default>", UsageRecord::DecisionInstance);
-        ledger.record(USAGE_BUCKET_MS, "t1", UsageRecord::Assignee("ann".into()));
         ledger.record(
-            2 * USAGE_BUCKET_MS,
+            Some(USAGE_BUCKET_MS),
+            "<default>",
+            UsageRecord::DecisionInstance,
+        );
+        ledger.record(
+            Some(USAGE_BUCKET_MS),
+            "t1",
+            UsageRecord::Assignee("ann".into()),
+        );
+        ledger.record(
+            Some(2 * USAGE_BUCKET_MS),
             "t1",
             UsageRecord::Assignee("ann".into()),
         );
@@ -618,12 +639,12 @@ mod tests {
     #[test]
     fn merge_adds_counts_and_unions_assignees() {
         let mut a = UsageLedger::default();
-        a.record(1, "<default>", UsageRecord::ProcessInstance);
-        a.record(1, "<default>", UsageRecord::Assignee("ann".into()));
+        a.record(Some(1), "<default>", UsageRecord::ProcessInstance);
+        a.record(Some(1), "<default>", UsageRecord::Assignee("ann".into()));
         let mut b = UsageLedger::default();
-        b.record(1, "<default>", UsageRecord::ProcessInstance);
-        b.record(1, "<default>", UsageRecord::Assignee("ann".into()));
-        b.record(1, "t2", UsageRecord::Assignee("bob".into()));
+        b.record(Some(1), "<default>", UsageRecord::ProcessInstance);
+        b.record(Some(1), "<default>", UsageRecord::Assignee("ann".into()));
+        b.record(Some(1), "t2", UsageRecord::Assignee("bob".into()));
         let mut totals = a.totals(0, u64::MAX);
         totals.merge(&b.totals(0, u64::MAX));
         let overall = totals.overall();
@@ -639,7 +660,7 @@ mod tests {
     fn buckets_are_one_minute_and_window_edges_round_to_the_minute() {
         assert_eq!(USAGE_BUCKET_MS, 60_000);
         let mut ledger = UsageLedger::default();
-        ledger.record(3_000_007, "<default>", UsageRecord::ProcessInstance);
+        ledger.record(Some(3_000_007), "<default>", UsageRecord::ProcessInstance);
         assert_eq!(UsageLedger::bucket_of(3_000_007), 3_000_000);
         let bucket = UsageLedger::bucket_of(3_000_007);
         // Documented granularity: a window selects buckets by their start.
@@ -658,7 +679,7 @@ mod tests {
         let mut ledger = UsageLedger::unknown_coverage();
         assert!(ledger.totals(0, u64::MAX - 1).incomplete);
         ledger.record(
-            5 * USAGE_BUCKET_MS + 7,
+            Some(5 * USAGE_BUCKET_MS + 7),
             "<default>",
             UsageRecord::ProcessInstance,
         );
@@ -671,8 +692,12 @@ mod tests {
     #[test]
     fn untimed_assignment_is_not_counted_and_moves_coverage_forward() {
         let mut ledger = UsageLedger::default();
-        ledger.record(USAGE_BUCKET_MS, "<default>", UsageRecord::ProcessInstance);
-        ledger.record(0, "<default>", UsageRecord::Assignee("ann".into()));
+        ledger.record(
+            Some(USAGE_BUCKET_MS),
+            "<default>",
+            UsageRecord::ProcessInstance,
+        );
+        ledger.record(None, "<default>", UsageRecord::Assignee("ann".into()));
         assert_eq!(ledger.coverage_starts_at, COVERAGE_UNKNOWN);
         let window = ledger.totals(0, u64::MAX - 1);
         assert!(window.incomplete);
@@ -681,7 +706,7 @@ mod tests {
             "never placed in 1970"
         );
         ledger.record(
-            3 * USAGE_BUCKET_MS,
+            Some(3 * USAGE_BUCKET_MS),
             "<default>",
             UsageRecord::Assignee("bob".into()),
         );
@@ -697,7 +722,11 @@ mod tests {
             coverage_starts_at: 2 * USAGE_BUCKET_MS,
             ..UsageLedger::default()
         };
-        later.record(USAGE_BUCKET_MS, "<default>", UsageRecord::ProcessInstance);
+        later.record(
+            Some(USAGE_BUCKET_MS),
+            "<default>",
+            UsageRecord::ProcessInstance,
+        );
         let mut merged = fresh.clone();
         merged.merge(&later.totals(0, 10));
         assert!(merged.incomplete);

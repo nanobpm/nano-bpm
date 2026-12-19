@@ -211,7 +211,7 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             if failure.is_none() {
                 for _ in evaluated_decisions.iter() {
                     state.usage.record(
-                        *evaluated_at,
+                        Some(*evaluated_at),
                         crate::cluster_vars::DEFAULT_TENANT,
                         crate::state::usage::UsageRecord::DecisionInstance,
                     );

@@ -112,7 +112,7 @@ pub(super) fn apply_instance(state: &mut State, event: &Event) {
             // call-activity child is part of its root's usage.
             if parent_process_instance_key.is_none() {
                 state.usage.record(
-                    *created_at,
+                    Some(*created_at),
                     crate::cluster_vars::DEFAULT_TENANT,
                     crate::state::usage::UsageRecord::ProcessInstance,
                 );
