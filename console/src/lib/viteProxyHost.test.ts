@@ -7,10 +7,17 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 
 test("every Vite dev proxy keeps the browser-facing Host", () => {
-  const src = readFileSync(new URL("../../vite.config.ts", import.meta.url), "utf8");
+  const src = readFileSync(
+    new URL("../../vite.config.ts", import.meta.url),
+    "utf8",
+  );
   const entries = [...src.matchAll(/"(\/[^"]*)":\s*\{([^}]*)\}/g)];
   assert.ok(entries.length >= 3, "found the proxy entries");
   for (const [, path, body] of entries) {
-    assert.match(body, /changeOrigin:\s*false/, `${path} must keep the browser Host`);
+    assert.match(
+      body,
+      /changeOrigin:\s*false/,
+      `${path} must keep the browser Host`,
+    );
   }
 });

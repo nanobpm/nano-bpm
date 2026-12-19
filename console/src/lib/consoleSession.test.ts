@@ -175,7 +175,10 @@ describe("console session (#2706)", () => {
     );
     // #2854: a 404 (e.g. a proxy in front of the gateway) is a failed read the
     // caller retries, never "login disabled"; the gateway says so explicitly.
-    await assert.rejects(loadLoginConfig(() => json(404, {})), /HTTP 404/);
+    await assert.rejects(
+      loadLoginConfig(() => json(404, {})),
+      /HTTP 404/,
+    );
   });
 
   it("a config read that stalls (headers sent, body never ends) times out", async () => {
