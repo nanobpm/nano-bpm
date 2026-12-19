@@ -130,6 +130,15 @@ fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
 }
 
+/// Validates `spec` against `resource` exactly as [`compile`] does (unknown
+/// or unsortable fields, mistyped predicate and cursor values) without
+/// touching a store. A reader that may answer from no store at all (an
+/// observer's empty sharded read model) calls this so an invalid spec is
+/// rejected identically everywhere, never answered with an empty page.
+pub fn validate(resource: &ResourceDecl, spec: &QuerySpec) -> Result<(), ReadModelError> {
+    compile(resource, spec, None, 0).map(|_| ())
+}
+
 /// Compiles `spec` into the phase-1 key query, positioned at `cursor` (which
 /// overrides `spec.cursor`, so the read API can advance through candidate
 /// chunks) and fetching at most `fetch` rows.
