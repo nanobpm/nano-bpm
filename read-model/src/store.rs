@@ -33,7 +33,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::backend;
 
 mod audit;
+mod open_waits;
 pub use audit::AuditLogRow;
+pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pages};
 
 /// Monotonic read-model schema version, recorded in `meta(schema_version)`.
 ///
@@ -8324,28 +8326,13 @@ impl ReadStore {
         let filter = instance_filter(instance);
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT wait_key, wait_type, instance_key, element_instance_key, element_id, \
-                 detail, due_at_ms FROM event_waits{filter}",
+                "SELECT {EVENT_WAIT_COLS} FROM event_waits{filter}",
             ))
             .or_corrupt("prepare event_waits");
         let rows = stmt
             .query_map(
                 rusqlite::params_from_iter(instance.map(|k| k as i64)),
-                |r| {
-                    let code: String = r.get(1)?;
-                    let Some(wait_type) = EventWaitType::parse(&code) else {
-                        return Ok(None);
-                    };
-                    Ok(Some(EventWaitRow {
-                        wait_key: r.get::<_, i64>(0)? as Key,
-                        wait_type,
-                        instance_key: r.get::<_, i64>(2)? as Key,
-                        element_instance_key: r.get::<_, i64>(3)? as Key,
-                        element_id: r.get(4)?,
-                        detail: r.get(5)?,
-                        due_at_ms: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
-                    }))
-                },
+                map_event_wait,
             )
             .or_corrupt("query event_waits");
         rows.filter_map(|r| r.ok().flatten()).collect()
@@ -9537,6 +9524,28 @@ fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRo
 }
 
 /// Column list for `message_subscriptions` selects.
+/// The columns [`map_event_wait`] reads, in order.
+const EVENT_WAIT_COLS: &str = "wait_key, wait_type, instance_key, element_instance_key, element_id, \
+     detail, due_at_ms";
+
+/// Maps an `event_waits` row ([`EVENT_WAIT_COLS`]); `None` for a `wait_type`
+/// code this build does not know.
+fn map_event_wait(r: &rusqlite::Row) -> rusqlite::Result<Option<EventWaitRow>> {
+    let code: String = r.get(1)?;
+    let Some(wait_type) = EventWaitType::parse(&code) else {
+        return Ok(None);
+    };
+    Ok(Some(EventWaitRow {
+        wait_key: r.get::<_, i64>(0)? as Key,
+        wait_type,
+        instance_key: r.get::<_, i64>(2)? as Key,
+        element_instance_key: r.get::<_, i64>(3)? as Key,
+        element_id: r.get(4)?,
+        detail: r.get(5)?,
+        due_at_ms: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+    }))
+}
+
 const MESSAGE_SUBSCRIPTION_COLS: &str = "subscription_key, instance_key, element_instance_key, \
      element_id, message_name, correlation_key, created_at_ms, business_id";
 
