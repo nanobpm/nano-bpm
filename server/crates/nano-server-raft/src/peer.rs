@@ -2335,8 +2335,44 @@ impl PeerSet {
     /// liveness probe that must not read a cooldown as "peer down" — a manual
     /// observer promotion must contact every voter, because an open breaker
     /// (opened by an earlier refusal) says nothing about the voter now.
+    ///
+    /// It also never answers from the link cache: a cached link's connected
+    /// flags can stay set after a voter host loses power without a FIN/RST, so
+    /// a cached link proves nothing about the voter now. Every call performs a
+    /// fresh, bounded dial + handshake; the probe link is torn down afterwards
+    /// and never published, so it cannot displace the cached link.
     pub async fn link_fresh_probe(&self, node_id: u32) -> Result<PeerLink, PeerError> {
-        self.link_inner(node_id, false).await
+        if self.unreachable.lock().await.contains(&node_id) {
+            return Err(PeerError::Connect(format!(
+                "node {node_id} marked unreachable (fault injection)"
+            )));
+        }
+        let addr = self
+            .topology
+            .peer_addr(node_id)
+            .ok_or_else(|| PeerError::Local(format!("no address for node {node_id}")))?;
+        let required = self
+            .required_features
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let dial = PeerLink::connect_member(
+            addr,
+            Some(self.topology.num_partitions),
+            Some(&crate::cluster::observers_header(&self.topology.observers)),
+            &required,
+        )
+        .await;
+        crate::metrics::record_peer_connect_attempt(node_id, dial.is_ok());
+        let link = dial?;
+        let answered_ok = self.meets_requirements(&link);
+        link.retire_app_lane().await;
+        if !answered_ok {
+            return Err(PeerError::Refused(format!(
+                "node {node_id} does not advertise a required cluster feature"
+            )));
+        }
+        Ok(link)
     }
 
     /// Returns a link whose RAFT lane is live, for replication RPCs. Prefers the
@@ -3627,6 +3663,23 @@ mod tests {
             Err(e) => e.to_string(),
         };
         assert!(gated.contains("circuit-open"), "breaker still gates link");
+    }
+
+    /// #3590: a promotion liveness probe never answers from the link cache. A
+    /// cached link whose flags still read connected (a voter host that lost
+    /// power without a FIN/RST) must not count as a current answer: the probe
+    /// dials the now-unreachable voter and fails, and leaves the cache alone.
+    #[tokio::test]
+    async fn fresh_probe_ignores_a_cached_stalled_link() {
+        let peers = peers_with_dead_peer();
+        let stalled = stalled_link();
+        peers.links.lock().await.insert(1, stalled.clone());
+        match peers.link_fresh_probe(1).await {
+            Ok(_) => panic!("unreachable voter: the cached link must not answer the probe"),
+            Err(e) => assert!(e.proves_unreachable(), "{e}"),
+        }
+        let kept = peers.cached_live_link(1).await.expect("cache untouched");
+        assert!(kept.same_connection(&stalled));
     }
 
     /// After the cooldown elapses, exactly one probe dial is admitted again (so a
