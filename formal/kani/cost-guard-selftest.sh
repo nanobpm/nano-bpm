@@ -19,6 +19,8 @@ run() {
     KANI_COST_ALLOW="$tmp/allow" KANI_COST_BASE_ALLOW="$tmp/base" \
     "$here/cost-guard.sh" >/dev/null 2>"$tmp/err"
 }
+# Portable in-place edit (GNU-only `sed -i` is banned): sed_readme <script>.
+sed_readme() { sed "$1" "$tmp/readme" >"$tmp/readme.new" && mv "$tmp/readme.new" "$tmp/readme"; }
 expect_fail() {
   if run; then echo "selftest: $1: guard passed, want failure" >&2; exit 1; fi
   grep -q "$2" "$tmp/err" || { echo "selftest: $1: no '$2' message" >&2; cat "$tmp/err" >&2; exit 1; }
@@ -28,12 +30,12 @@ setup; run || { echo "selftest: valid fixture failed" >&2; cat "$tmp/err" >&2; e
 
 # Measure c, then swap a new unmeasured d into the freed slot: count stays 2.
 setup; echo d >>"$tmp/h"; row d unmeasured >>"$tmp/readme"
-sed -i 's/^| `c` .*/| `c` | `f.rs` | p | Cost: 1 GiB peak RSS |/' "$tmp/readme"
+sed_readme 's/^| `c` .*/| `c` | `f.rs` | p | Cost: 1 GiB peak RSS |/'
 printf '# max: 2\nb\nd\n' >"$tmp/allow"
 expect_fail "replaced exemption" "d: added to unmeasured-harnesses.txt"
 
 # A grandfathered harness still needs its README row.
-setup; sed -i '/^| `b` /d' "$tmp/readme"
+setup; sed_readme '/^| `b` /d'
 expect_fail "missing grandfathered row" "b: no row"
 
 # Growth past the frozen count.
@@ -45,7 +47,7 @@ setup; echo d >>"$tmp/h"; row d unmeasured >>"$tmp/readme"
 expect_fail "new unmeasured" "d: README Bound column records no measured"
 
 # Over the cap.
-setup; sed -i 's/12 MiB/20 GiB/' "$tmp/readme"
+setup; sed_readme 's/12 MiB/20 GiB/'
 expect_fail "over cap" "not under"
 
 echo "cost-guard selftest: ok"
