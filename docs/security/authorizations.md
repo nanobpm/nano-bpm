@@ -207,12 +207,12 @@ own log like other identity records and folds into `IdentityState::enforcement`.
 - **Versioned through `CLUSTER_VERSION`.** An entry carrying the policy (the
   command, or an install of its record, as `Command::carries_enforcement_policy`
   derives) is stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` (14)
-  whatever other latch is set (#3455), so every release that does not enforce
-  the policy per command (v0.21 through v0.24.0, and v0.24.1, which supports
-  at most 12) refuses it on log reload (downgrade refused) instead of applying
-  attributed commands unchecked. v0.24.1 enforces the policy per command
-  but rejects stamp 14 on reload. Entries committed under the original legacy
-  stamp, `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), still reload. The
+  whatever other latch is set (#3455), so every earlier release refuses it on
+  log reload (downgrade refused). v0.21 through v0.24.0 do not enforce the
+  policy per command, so refusing the stamp keeps them from applying
+  attributed commands unchecked. v0.24.1 does enforce it per command, but it
+  supports at most cluster version 12 and so also rejects stamp 14 on reload.
+  Entries committed under the original legacy stamp, `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), still reload. The
   command is refused 503 until every peer advertises
   `authz-enforcement-policy-v3`, and such an entry never replicates to a peer
   that does not. `-v2` marks a binary that enforces the policy per command

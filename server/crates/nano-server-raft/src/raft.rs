@@ -17511,6 +17511,62 @@ mod tests {
         }
     }
 
+    /// #3455: an install carrying both a receive-task definition and the
+    /// enforcement policy is stamped 14, and still reloads under the stamp a
+    /// previous release wrote for it (9, the receive-task latch, when no
+    /// higher-priority legacy flag is set). Any other stamp is refused.
+    #[test]
+    fn receive_task_and_policy_install_stamps_14_and_reloads_legacy_9() {
+        use nanobpmn_engine_core::identity::{IdentityRecord, authz::AuthorizationPolicy};
+        let process = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+            <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" messageRef="M" />
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        let policy = AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: true,
+        };
+        let command = Command::InstallDeployment {
+            events: vec![
+                Event::ProcessDeployed {
+                    deployment_key: 1,
+                    process_definition_key: 2,
+                    version: 1,
+                    process,
+                },
+                Event::IdentityChanged {
+                    revision: 0,
+                    record: IdentityRecord::EnforcementPolicySet(policy),
+                },
+            ],
+            stage: Default::default(),
+            fragment: None,
+        };
+        assert!(command.carries_receive_task());
+        assert!(command.carries_enforcement_policy());
+        let entry = ReplicatedCommand::new(command.clone(), 1);
+        let latches = entry.cluster_version_latches();
+        assert_eq!(latches.stamp(), CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2);
+        assert_eq!(latches.legacy_stamp(), Some(CLUSTER_VERSION_RECEIVE_TASK));
+        let json = serde_json::to_string(&entry).unwrap();
+        let current = r#""cluster_version":14"#;
+        assert!(json.contains(current), "{json}");
+        for other in 1..=SUPPORTED_CLUSTER_VERSION {
+            let forged = json.replace(current, &format!(r#""cluster_version":{other}"#));
+            let decoded = serde_json::from_str::<ReplicatedCommand>(&forged);
+            if other == 9 || other == 14 {
+                let back = decoded.unwrap_or_else(|e| panic!("{forged}: {e}"));
+                assert_eq!(back.command, command, "{forged}");
+            } else {
+                assert!(decoded.is_err(), "{forged}");
+            }
+        }
+    }
+
     /// Boots a 3-voter p0 group over `transport` with a fan-out test ceiling
     /// of 3, broadcasts a signal to 8 waiting instances and returns the
     /// correlations the broadcast entry produced, each replica's pending
