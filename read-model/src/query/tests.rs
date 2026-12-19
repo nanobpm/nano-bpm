@@ -760,3 +760,67 @@ fn key_fields_sort_and_compare_unsigned() {
     };
     assert_eq!(walk_keys(&store, &gt), vec![high, -1]);
 }
+
+/// Reference DP matcher (the previous implementation): the backtracking
+/// `like_matches` must agree with it on every small pattern/text pair.
+fn like_matches_dp(pattern: &str, text: &str) -> bool {
+    let mut toks: Vec<Option<Option<char>>> = Vec::new(); // None=Any, Some(None)=One
+    let mut it = pattern.chars();
+    while let Some(c) = it.next() {
+        toks.push(match c {
+            '\\' => Some(Some(it.next().unwrap_or('\\'))),
+            '*' => None,
+            '?' => Some(None),
+            o => Some(Some(o)),
+        });
+    }
+    let text: Vec<char> = text.chars().collect();
+    let mut row = vec![false; text.len() + 1];
+    row[0] = true;
+    for t in &toks {
+        let mut next = vec![false; text.len() + 1];
+        for j in 0..=text.len() {
+            next[j] = match t {
+                None => row[j] || (j > 0 && next[j - 1]),
+                Some(None) => j > 0 && row[j - 1],
+                Some(Some(c)) => j > 0 && row[j - 1] && text[j - 1] == *c,
+            };
+        }
+        row = next;
+    }
+    row[text.len()]
+}
+
+#[test]
+fn like_matches_agrees_with_dp_reference_exhaustively() {
+    fn all(alpha: &[char], max: usize) -> Vec<String> {
+        let mut out = vec![String::new()];
+        let mut layer = vec![String::new()];
+        for _ in 0..max {
+            let mut nl = Vec::new();
+            for s in &layer {
+                for c in alpha {
+                    let mut t = s.clone();
+                    t.push(*c);
+                    nl.push(t);
+                }
+            }
+            out.extend(nl.iter().cloned());
+            layer = nl;
+        }
+        out
+    }
+    let pats = all(&['a', 'b', '*', '?', '\\'], 4);
+    let texts = all(&['a', 'b', '*', '\\'], 4);
+    for p in &pats {
+        for t in &texts {
+            assert_eq!(like_matches(p, t), like_matches_dp(p, t), "{p:?} vs {t:?}");
+        }
+    }
+}
+
+#[test]
+fn like_matches_literal_long_is_fast() {
+    let s = "x".repeat(200_000);
+    assert!(like_matches(&s, &s));
+}
