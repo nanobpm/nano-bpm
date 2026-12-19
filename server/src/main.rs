@@ -20659,6 +20659,11 @@ impl ServerImpl {
                 .await
                 .unwrap_or_else(|| Err(forwarded_evaluation_unknown_on_leader())),
             Some(Claim::Unknown) => Err(forwarded_evaluation_unknown_on_leader()),
+            Some(Claim::Busy) => Err((
+                503,
+                "too many forwarded evaluations in flight on the partition leader; retry"
+                    .to_string(),
+            )),
         }
     }
 

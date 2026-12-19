@@ -29,7 +29,11 @@ use tokio::sync::watch;
 /// the longest forwarded deadline plus a reconnect.
 pub(crate) const FORWARD_DEDUPE_TTL: Duration = Duration::from_secs(600);
 
-/// At most this many outcomes are kept; the oldest go first.
+/// At most this many ids are kept; the oldest *finished* ones go first. An
+/// in-flight (pending) claim is never evicted, by capacity or by TTL: that
+/// would let a duplicate of its id run the evaluation a second time (#3692
+/// review). When every slot is in flight, a new evaluation is refused
+/// ([`Claim::Busy`]) before it is applied.
 pub(crate) const FORWARD_DEDUPE_CAPACITY: usize = 4096;
 
 /// At most this many bytes of outcome are retained across all entries
@@ -65,6 +69,9 @@ pub(crate) enum Claim<V> {
     Wait(watch::Receiver<Slot<V>>),
     /// A recovery for an id this node has no record of: never apply.
     Unknown,
+    /// The record is full of in-flight claims: refuse before applying, so
+    /// the caller sheds a retryable 503 (nothing was applied).
+    Busy,
 }
 
 struct Entry<V> {
@@ -142,6 +149,9 @@ impl<V> ForwardedEvaluationDedupe<V> {
         if recover_only {
             return Claim::Unknown;
         }
+        if inner.entries.len() >= self.capacity && !Self::evict_oldest_finished(&mut inner) {
+            return Claim::Busy;
+        }
         let (tx, rx) = watch::channel(Slot::Pending);
         inner.entries.insert(
             id.to_string(),
@@ -152,12 +162,6 @@ impl<V> ForwardedEvaluationDedupe<V> {
             },
         );
         inner.order.push_back((now, id.to_string()));
-        while inner.entries.len() > self.capacity {
-            let Some((at, oldest)) = inner.order.pop_front() else {
-                break;
-            };
-            Self::remove(&mut inner, &oldest, at);
-        }
         Claim::Run(Runner {
             id: id.to_string(),
             at: now,
@@ -214,14 +218,56 @@ impl<V> ForwardedEvaluationDedupe<V> {
         }
     }
 
+    /// Whether the order slot `(at, id)` names a live entry still in flight:
+    /// unpublished, with its runner alive (a vanished runner can never apply,
+    /// so its entry is safe to drop).
+    fn is_pending(inner: &Inner<V>, id: &str, at: Instant) -> bool {
+        inner.entries.get(id).is_some_and(|e| {
+            e.at == at
+                && e.outcome.has_changed().is_ok()
+                && matches!(*e.outcome.borrow(), Slot::Pending)
+        })
+    }
+
+    /// Removes the oldest finished entry (dropping stale order slots on the
+    /// way). `false` when every live entry is still in flight.
+    fn evict_oldest_finished(inner: &mut Inner<V>) -> bool {
+        let mut i = 0;
+        while i < inner.order.len() {
+            let Some((at, id)) = inner.order.get(i).cloned() else {
+                break;
+            };
+            if Self::is_pending(inner, &id, at) {
+                i += 1;
+                continue;
+            }
+            inner.order.remove(i);
+            let live = inner.entries.get(&id).is_some_and(|e| e.at == at);
+            Self::remove(inner, &id, at);
+            if live {
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Drops expired entries, except in-flight ones (see
+    /// [`FORWARD_DEDUPE_CAPACITY`]).
     fn evict(&self, inner: &mut Inner<V>, now: Instant) {
-        while let Some((at, _)) = inner.order.front() {
-            if now.saturating_duration_since(*at) < self.ttl {
+        let mut i = 0;
+        while i < inner.order.len() {
+            let Some((at, id)) = inner.order.get(i).cloned() else {
+                break;
+            };
+            if now.saturating_duration_since(at) < self.ttl {
                 break;
             }
-            if let Some((at, id)) = inner.order.pop_front() {
-                Self::remove(inner, &id, at);
+            if Self::is_pending(inner, &id, at) {
+                i += 1;
+                continue;
             }
+            inner.order.remove(i);
+            Self::remove(inner, &id, at);
         }
     }
 

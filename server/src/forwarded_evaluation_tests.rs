@@ -259,7 +259,7 @@ async fn the_gateway_recovers_a_committed_evaluation_after_a_lost_reply() {
                         body: None,
                     }),
                 },
-                Claim::Unknown => Ok(PeerResult {
+                Claim::Unknown | Claim::Busy => Ok(PeerResult {
                     status: 500,
                     body: None,
                 }),

@@ -80,6 +80,37 @@ fn the_record_is_bounded_and_drops_the_oldest() {
     assert!(matches!(d.claim("c", true, now), Claim::Wait(_)));
 }
 
+#[tokio::test]
+async fn capacity_never_evicts_an_in_flight_claim() {
+    let d = ForwardedEvaluationDedupe::<u32>::new(Duration::from_secs(600), 2);
+    let now = Instant::now();
+    let first = run(d.claim("a", false, now));
+    let _second = run(d.claim("b", false, now));
+    // Full of in-flight claims: a new id is refused, not run.
+    assert!(matches!(d.claim("c", false, now), Claim::Busy));
+    // A duplicate of the in-flight id still waits; it never runs again.
+    let Claim::Wait(rx) = d.claim("a", false, now) else {
+        panic!("in-flight claim evicted");
+    };
+    d.publish(first, 7, 1);
+    assert_eq!(await_outcome(rx).await, Some(7));
+    // A finished entry can now make room, the in-flight one cannot.
+    assert!(matches!(d.claim("c", false, now), Claim::Run(_)));
+    assert!(matches!(d.claim("b", false, now), Claim::Wait(_)));
+    assert!(matches!(d.claim("a", true, now), Claim::Unknown));
+}
+
+#[test]
+fn the_ttl_never_evicts_an_in_flight_claim() {
+    let d = ForwardedEvaluationDedupe::<u32>::new(Duration::from_secs(10), 16);
+    let t0 = Instant::now();
+    let _pending = run(d.claim("a", false, t0));
+    assert!(matches!(
+        d.claim("a", false, t0 + Duration::from_secs(60)),
+        Claim::Wait(_)
+    ));
+}
+
 #[test]
 fn a_recovery_frame_without_an_id_is_never_applied() {
     let d = ForwardedEvaluationDedupe::<u32>::default();
