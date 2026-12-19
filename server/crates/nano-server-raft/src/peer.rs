@@ -426,14 +426,15 @@ impl PeerLink {
                     peer = %nano_server_runtime::secret_env::redact_value(base_url),
                     "cluster TLS not enforced: TLS link failed ({e}); falling back to a PLAINTEXT peer link"
                 );
-                Self::connect_over(
+                let fallback = Self::connect_over(
                     base_url,
                     false,
                     num_partitions,
                     observers,
                     required_features,
                 )
-                .await
+                .await;
+                Self::keep_answered(e, fallback)
             }
             other => other,
         }
@@ -483,7 +484,8 @@ impl PeerLink {
             observers,
             required_features,
         )
-        .await?;
+        .await
+        .map_err(Self::after_app_handshake)?;
 
         Ok(Self {
             out_app,
@@ -496,6 +498,31 @@ impl PeerLink {
             app_tasks: Arc::new(std::sync::Mutex::new(app_guard.disarm())),
             remote_features: Arc::new(remote_features),
         })
+    }
+
+    /// Classifies a Raft-lane dial failure that follows a SUCCESSFUL app-lane
+    /// handshake (#3590): the peer already answered, so a later transport
+    /// failure must not erase that proof of liveness. A liveness probe (the
+    /// manual observer promotion) would otherwise read a live voter as lost.
+    fn after_app_handshake(e: PeerError) -> PeerError {
+        match e {
+            PeerError::Connect(m) => {
+                PeerError::Refused(format!("app handshake answered, raft lane failed: {m}"))
+            }
+            other => other,
+        }
+    }
+
+    /// Keeps the TLS attempt's proof that the peer answered when the
+    /// plaintext fallback then fails without an answer (#3590).
+    fn keep_answered(
+        first: PeerError,
+        fallback: Result<Self, PeerError>,
+    ) -> Result<Self, PeerError> {
+        match fallback {
+            Err(e) if first.peer_answered() && !e.peer_answered() => Err(first),
+            other => other,
+        }
     }
 
     /// Whether the peer advertised replicated-command `feature` on its
@@ -3116,6 +3143,32 @@ mod tests {
                 "{base} tls={tls}"
             );
         }
+    }
+
+    /// #3590 review: an app handshake that succeeded followed by a failed
+    /// Raft-lane dial (or a failed plaintext fallback after an answered TLS
+    /// attempt) must keep the proof that the peer answered.
+    #[test]
+    fn answered_evidence_survives_a_later_dial_failure() {
+        let raft_failed = PeerLink::after_app_handshake(PeerError::Connect("refused".into()));
+        assert!(raft_failed.peer_answered(), "{raft_failed}");
+        let refused = PeerLink::after_app_handshake(PeerError::Refused("x".into()));
+        assert!(refused.peer_answered());
+        let kept = PeerLink::keep_answered(
+            PeerError::Refused("tls answered".into()),
+            Err(PeerError::Connect("plaintext dead".into())),
+        );
+        assert!(matches!(kept, Err(ref e) if e.peer_answered()));
+        let dead = PeerLink::keep_answered(
+            PeerError::Connect("tls dead".into()),
+            Err(PeerError::Connect("plaintext dead".into())),
+        );
+        assert!(matches!(dead, Err(ref e) if !e.peer_answered()));
+        let answered_later = PeerLink::keep_answered(
+            PeerError::Connect("tls dead".into()),
+            Err(PeerError::Refused("plaintext answered".into())),
+        );
+        assert!(matches!(answered_later, Err(ref e) if e.peer_answered()));
     }
 
     /// A forwarded request to an unreachable peer fails cleanly (connect error),
