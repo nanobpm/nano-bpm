@@ -47,10 +47,16 @@ final class Scenarios {
     final Set<String> edges = new TreeSet<>();
     final Set<String> needsShape = new TreeSet<>();
     final Set<String> needsEdge = new TreeSet<>();
+    final Set<String> ids = new TreeSet<>();
+    final Set<String> duplicates = new TreeSet<>();
     for (final String[] tag : startTags(doc)) {
       final String name = tag[0];
       final String id = tag[1];
       final String bpmnElement = tag[2];
+      // A repeated id makes every reference to it (bpmnElement, sourceRef, ...) ambiguous.
+      if (id != null && !ids.add(id)) {
+        duplicates.add(id);
+      }
       switch (name) {
         case "BPMNPlane" -> plane = true;
         case "BPMNShape" -> {
@@ -75,6 +81,10 @@ final class Scenarios {
           }
         }
       }
+    }
+    if (!duplicates.isEmpty()) {
+      throw new IllegalArgumentException(
+          scenario + ": process.bpmn has duplicate ids: " + duplicates);
     }
     final Set<String> missing = new TreeSet<>(needsShape);
     missing.removeAll(shapes);

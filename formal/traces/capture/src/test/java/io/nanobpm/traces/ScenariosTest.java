@@ -117,4 +117,11 @@ public class ScenariosTest {
     final String renamed = MODEL.replace("bpmndi", "bpmn-di");
     Scenarios.requireDi(renamed, DIR);
   }
+
+  @Test
+  public void rejectsDuplicateIds() {
+    // Two DI shapes sharing an id make every reference to it ambiguous.
+    final String dup = MODEL.replace("id=\"end_di\"", "id=\"start_di\"");
+    assertThrows(IllegalArgumentException.class, () -> Scenarios.requireDi(dup, DIR));
+  }
 }

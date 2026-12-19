@@ -182,6 +182,57 @@ public class LayoutTest {
   }
 
   @Test
+  public void generatedDiIdsNeverCollideWithModelIds() throws IOException {
+    // Distinct nodes `start` and `start_di`: a naive `<id>_di` scheme gives two DI elements the
+    // id `start_di` (one of them also colliding with the model node itself).
+    final String xml =
+        model("")
+            .replace(
+                "<bpmn:startEvent id=\"start\" />",
+                "<bpmn:startEvent id=\"start\" /><bpmn:endEvent id=\"start_di\" />"
+                    + "<bpmn:endEvent id=\"nano_harvest_plane\" />");
+    final String laid = Layout.addDi(xml);
+    Scenarios.requireDi(laid, DIR);
+    final Matcher m = Pattern.compile("\\sid=\"([^\"]*)\"").matcher(laid);
+    final java.util.Set<String> seen = new java.util.HashSet<>();
+    while (m.find()) {
+      assertTrue("duplicate id " + m.group(1), seen.add(m.group(1)));
+    }
+  }
+
+  @Test
+  public void drawsAnUnpooledProcessInItsOwnDiagram() throws IOException {
+    // A collaboration plus an independent (unpooled) process, e.g. a call-activity callee.
+    final String collab =
+        """
+          <bpmn:collaboration id="c">
+            <bpmn:participant id="poolP" processRef="p" />
+          </bpmn:collaboration>
+        """;
+    final String callee =
+        """
+          <bpmn:process id="q" isExecutable="true">
+            <bpmn:startEvent id="qStart" />
+            <bpmn:endEvent id="qEnd" />
+            <bpmn:sequenceFlow id="qf" sourceRef="qStart" targetRef="qEnd" />
+          </bpmn:process>
+        """;
+    final String xml =
+        model(callee).replace("<bpmn:process id=\"p\"", collab + "<bpmn:process id=\"p\"");
+    final String laid = Layout.addDi(xml);
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    final int cPlane = laid.indexOf("bpmnElement=\"c\">");
+    final int qPlane = laid.indexOf("bpmnElement=\"q\">");
+    assertTrue("a plane for the collaboration and for q", cPlane >= 0 && qPlane > cPlane);
+    assertTrue(laid.indexOf("bpmnElement=\"start\"") < qPlane);
+    assertTrue(laid.indexOf("bpmnElement=\"qStart\"") > qPlane);
+    assertTrue(laid.indexOf("bpmnElement=\"qf\"") > qPlane);
+    // The callee's plane starts at the origin, not below the collaboration's pools.
+    assertTrue(bounds(laid, "qStart")[1] < bounds(laid, "end")[1] + 200);
+  }
+
+  @Test
   public void keepsTrailingCommentsAndProcessingInstructions() throws IOException {
     final String tail = "<!-- generated model --><?nano keep?>\n";
     final String xml = model("") + tail;
