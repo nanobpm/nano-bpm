@@ -2713,3 +2713,39 @@ fn deferred_start_drain_latches_the_teardown_fence() {
         crate::SNAPSHOT_FORMAT_VERSION
     );
 }
+
+/// r4989037312: a v10 snapshot can carry a pending teardown-capable
+/// continuation (forced `CancelInstance` or `DeferredStartDrain`) without the
+/// `fanout_teardown_latched` field (#3558). Restore must backfill the latch
+/// from the pending continuations, before any clear erases the evidence, so
+/// the restored state still writes the current format.
+#[cfg(feature = "serde")]
+#[test]
+fn restore_backfills_teardown_latch_from_pending_continuations() {
+    use crate::state::{apply, FanoutContinuation};
+    let mut engine = Engine::new();
+    apply(
+        &mut engine.state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 79,
+            continuation: FanoutContinuation::DeferredStartDrain {
+                process_id: "p".into(),
+                correlation_key: "k".into(),
+                operation_reference: None,
+            },
+        },
+    );
+    let mut value = serde_json::to_value(engine.snapshot()).unwrap();
+    let removed = value["state"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fanout_teardown_latched");
+    assert!(removed.is_some(), "field present before stripping");
+    let restored = Engine::from_snapshot(serde_json::from_value(value).unwrap());
+    assert!(restored.state().fanout_teardown_latched);
+    assert_eq!(
+        restored.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+}

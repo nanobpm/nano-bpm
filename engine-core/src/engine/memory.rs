@@ -58,6 +58,18 @@ impl Engine {
         if !snapshot.state.pending_fanouts.is_empty() {
             snapshot.state.fanout_continuations_latched = true;
         }
+        // #3558 review: likewise a v10 snapshot can carry a pending
+        // teardown-capable continuation (forced `CancelInstance`,
+        // `DeferredStartDrain`) without `fanout_teardown_latched`; latch
+        // it from the evidence before a clear can erase it.
+        if snapshot
+            .state
+            .pending_fanouts
+            .values()
+            .any(|c| c.requires_teardown_capability())
+        {
+            snapshot.state.fanout_teardown_latched = true;
+        }
         for deployed in snapshot
             .state
             .processes
