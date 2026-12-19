@@ -333,21 +333,42 @@ pub fn like_matches(pattern: &str, text: &str) -> bool {
         });
     }
     let text: Vec<char> = text.chars().collect();
-    // Classic DP over (pattern prefix, text prefix).
-    let mut row = vec![false; text.len() + 1];
-    row[0] = true;
-    for t in &toks {
-        let mut next = vec![false; text.len() + 1];
-        for j in 0..=text.len() {
-            next[j] = match t {
-                Tok::Any => row[j] || (j > 0 && next[j - 1]),
-                Tok::One => j > 0 && row[j - 1],
-                Tok::Lit(c) => j > 0 && row[j - 1] && text[j - 1] == *c,
-            };
+    // Greedy backtracking with a remembered `*` position: linear for patterns
+    // without `*`, O(pattern * text) only in the worst `*` case.
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < text.len() {
+        match toks.get(pi) {
+            Some(Tok::Any) => {
+                star = Some((pi, ti));
+                pi += 1;
+                continue;
+            }
+            Some(Tok::One) => {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            Some(Tok::Lit(c)) if text.get(ti) == Some(c) => {
+                pi += 1;
+                ti += 1;
+                continue;
+            }
+            _ => {}
         }
-        row = next;
+        match star {
+            Some((sp, st)) => {
+                star = Some((sp, st + 1));
+                pi = sp + 1;
+                ti = st + 1;
+            }
+            None => return false,
+        }
     }
-    row[text.len()]
+    while toks.get(pi) == Some(&Tok::Any) {
+        pi += 1;
+    }
+    pi == toks.len()
 }
 
 /// The reference (in-memory) semantics of one predicate over a field value:
