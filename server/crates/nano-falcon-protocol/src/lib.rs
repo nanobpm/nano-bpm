@@ -1504,6 +1504,18 @@ pub enum ClientFrame {
         corr: u64,
         #[schemars(with = "serde_json::Value")]
         command: nanobpmn_engine_core::Command,
+        /// The gateway's id for this evaluation (#3692). A leader advertising
+        /// `FEATURE_INSTANCE_LESS_CREATE_DEDUPE` applies one id at most once
+        /// and keeps its outcome, so a duplicate frame answers the first
+        /// outcome. Absent from an older gateway: no dedupe.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        forward_id: Option<String>,
+        /// A gateway recovering the outcome of `forward_id` after a post-send
+        /// transport failure (#3692): the leader answers the recorded
+        /// outcome and never applies the command; an id it has no record of
+        /// is answered as a 500 unknown outcome.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        recover_only: bool,
     },
     /// **Intra-cluster only.** A gateway that does not own the deploy partition
     /// (partition 0) forwards a process-definition suspend (`suspended = true`)
