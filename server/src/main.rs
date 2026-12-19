@@ -646,6 +646,13 @@ pub(crate) struct ServerReadSource<'a>(pub(crate) &'a ReadModel);
 
 nanobpmn_search::impl_read_source!(ServerReadSource<'_>, |s| s.0);
 
+/// How many agent-instance searches (#3398) may run on blocking workers at
+/// once; further searches queue asynchronously for a permit. Every search
+/// takes the first shard's search-connection mutex, so more than one permit
+/// gives no parallelism: extra holders would only block their blocking
+/// workers on that mutex instead of waiting asynchronously here.
+const AGENT_SEARCH_CONCURRENCY: usize = 1;
+
 impl ServerImpl {
     /// This node's read model as a shared-search row source.
     pub(crate) fn read_source(&self) -> ServerReadSource<'_> {
@@ -20836,10 +20843,26 @@ impl ServerImpl {
     ) -> Result<apis::agent_instance::SearchAgentInstancesResponse, ()> {
         use apis::agent_instance::SearchAgentInstancesResponse as Resp;
 
-        let result = nanobpmn_search::agent::search_agent_instances(body.as_ref(), || {
-            self.store.try_agent_instances()
-        })
-        .map_err(|_| ())?;
+        // The search reads SQLite synchronously and waits on each shard's
+        // search-connection mutex, so it runs on a blocking worker, never on a
+        // Tokio worker (#3398): a burst of searches cannot starve unrelated
+        // routes. The semaphore bounds how many blocking workers it occupies,
+        // and a search whose client disconnects while queued never runs.
+        static AGENT_SEARCH_PERMITS: tokio::sync::Semaphore =
+            tokio::sync::Semaphore::const_new(AGENT_SEARCH_CONCURRENCY);
+        let body = body.clone();
+        let result = Arc::clone(&self.store)
+            .agent_search_cancellable(&AGENT_SEARCH_PERMITS, move |snapshot| {
+                Ok(nanobpmn_search::agent::search_agent_instances(
+                    body.as_ref(),
+                    |pushdown| snapshot.summaries(pushdown),
+                    |keys| snapshot.by_keys(keys),
+                ))
+            })
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?
+            .map_err(|_| ())?;
         Ok(Resp::Status200_TheAgentInstanceSearchResult(result))
     }
 
