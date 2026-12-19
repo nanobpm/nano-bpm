@@ -1619,10 +1619,13 @@ impl Engine {
 /// other latch is set. v0.21 through v0.24.1 read up to version `10`, and
 /// those before v0.24.1 decode the policy but run no per-command check: a node
 /// downgraded onto such a snapshot would apply attributed commands unchecked.
-/// Writing v11 makes every one of them refuse it as `FormatMismatch` and fall
-/// back to replay, whose policy-bearing entries carry a cluster version they
-/// refuse too (fail closed). Version `8` is therefore no longer written; this
-/// build still reads it.
+/// Writing v11 makes every one of them refuse the snapshot as
+/// `FormatMismatch`. That rejection alone does not refuse the downgrade: the
+/// fallback is journal replay, and the engine events it replays carry no Raft
+/// cluster-version stamp. The downgrade is refused separately by the retained
+/// Raft log, whose policy-bearing entries carry a cluster version those
+/// releases refuse on log reload (fail closed). Version `8` is therefore no
+/// longer written; this build still reads it.
 pub const SNAPSHOT_FORMAT_VERSION: u32 = 11;
 
 /// The snapshot format version written once a script-task ad-hoc tool was

@@ -384,21 +384,7 @@ impl Serialize for ReplicatedCommand {
             adhoc_script_tools: self.adhoc_script_tools,
             fanout_byte_bounds: self.fanout_byte_bounds,
             deployment_reused_definition: self.deployment_reused_definition,
-            cluster_version: cluster_version_for(
-                self.start_dispatch_ack,
-                self.stored_value_bounds,
-                self.start_admission_shed,
-                self.stored_value_bounds_v2,
-                self.fanout_bounds,
-                self.caller.is_some(),
-                self.command.carries_enforcement_policy(),
-                self.adhoc_tool_boundaries,
-                self.command.carries_identity_revision(),
-                self.adhoc_script_tools,
-                self.command.carries_receive_task(),
-                self.fanout_byte_bounds,
-                self.deployment_reused_definition,
-            ),
+            cluster_version: self.cluster_version_latches().stamp(),
             entry_version: self.entry_version,
         }
         .serialize(serializer)
@@ -553,7 +539,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// higher version instead of silently ignoring the unknown latch flag(s) it
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
-/// A future one-way latch bumps this and [`cluster_version_for`] together.
+/// A future one-way latch bumps this and [`ClusterVersionLatches::stamp`] together.
 pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
@@ -632,7 +618,7 @@ const DEPLOYMENT_REUSED_DEFINITION_FIELD_BYTES: u64 = 57;
 /// policy-bearing entry past them makes a node downgraded onto such a log fail
 /// closed on log reload instead of applying attributed commands unchecked.
 /// Policy-bearing entries committed under the previous stamp still decode
-/// here (see [`cluster_version_accepts`]).
+/// here (see [`ClusterVersionLatches::accepts`]).
 pub const CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2: u32 = 14;
 /// Serialized size of `,"adhoc_script_tools":true,"cluster_version":12`
 /// (#2906): the mark plus the cluster version it implies, an upper bound
@@ -680,160 +666,88 @@ fn is_base_cluster_version(version: &u32) -> bool {
     *version == CLUSTER_VERSION_BASE
 }
 
-/// The cluster version an entry with these one-way latch flags is stamped
-/// with (#2404): the single derivation used when encoding an entry and when
-/// validating a decoded one, so the stamp cannot drift from the flags.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one flag per cluster-version latch, each read in precedence order"
-)]
-pub fn cluster_version_for(
-    start_dispatch_ack: bool,
-    stored_value_bounds: bool,
-    start_admission_shed: bool,
-    stored_value_bounds_v2: bool,
-    fanout_bounds: bool,
-    caller_attributed: bool,
-    enforcement_policy: bool,
-    adhoc_tool_boundaries: bool,
-    identity_revision: bool,
-    adhoc_script_tools: bool,
-    receive_task: bool,
-    fanout_byte_bounds: bool,
-    deployment_reused_definition: bool,
-) -> u32 {
-    if enforcement_policy {
-        // #3455: the newest stamp, so every release that does not enforce
-        // the policy (or predates this stamp) refuses the entry on reload.
-        CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2
-    } else {
-        pre_enforcement_cluster_version_for(
-            start_dispatch_ack,
-            stored_value_bounds,
-            start_admission_shed,
-            stored_value_bounds_v2,
-            fanout_bounds,
-            caller_attributed,
-            enforcement_policy,
-            adhoc_tool_boundaries,
-            identity_revision,
-            adhoc_script_tools,
-            receive_task,
-            fanout_byte_bounds,
-            deployment_reused_definition,
-        )
+/// The one-way latch flags that decide an entry's cluster version (#2404),
+/// by name: built once per entry, then used both to stamp it on encode and to
+/// validate (and report) the stamp on decode, so the writer and the reader
+/// cannot disagree on which flag is which.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClusterVersionLatches {
+    pub start_dispatch_ack: bool,
+    pub stored_value_bounds: bool,
+    pub start_admission_shed: bool,
+    pub stored_value_bounds_v2: bool,
+    pub fanout_bounds: bool,
+    pub caller_attributed: bool,
+    pub enforcement_policy: bool,
+    pub adhoc_tool_boundaries: bool,
+    pub identity_revision: bool,
+    pub adhoc_script_tools: bool,
+    pub receive_task: bool,
+    pub fanout_byte_bounds: bool,
+    pub deployment_reused_definition: bool,
+}
+
+impl ClusterVersionLatches {
+    /// The cluster version an entry with these latches is stamped with: the
+    /// single derivation used when encoding an entry and when validating a
+    /// decoded one, so the stamp cannot drift from the flags.
+    pub fn stamp(&self) -> u32 {
+        if self.enforcement_policy {
+            // #3455: the newest stamp, so every release that does not enforce
+            // the policy (or predates this stamp) refuses the entry on reload.
+            CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2
+        } else {
+            self.pre_enforcement_stamp()
+        }
     }
-}
 
-/// Whether a decoded entry's `found` stamp is legal for these latch flags:
-/// the stamp [`cluster_version_for`] writes, or — for a policy-bearing entry
-/// committed before #3455 — the stamp the previous releases wrote
-/// ([`pre_enforcement_cluster_version_for`]). The single validation rule, so
-/// a log written by an earlier release keeps reloading after the upgrade.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one flag per cluster-version latch, each read in precedence order"
-)]
-pub fn cluster_version_accepts(
-    found: u32,
-    start_dispatch_ack: bool,
-    stored_value_bounds: bool,
-    start_admission_shed: bool,
-    stored_value_bounds_v2: bool,
-    fanout_bounds: bool,
-    caller_attributed: bool,
-    enforcement_policy: bool,
-    adhoc_tool_boundaries: bool,
-    identity_revision: bool,
-    adhoc_script_tools: bool,
-    receive_task: bool,
-    fanout_byte_bounds: bool,
-    deployment_reused_definition: bool,
-) -> bool {
-    let current = cluster_version_for(
-        start_dispatch_ack,
-        stored_value_bounds,
-        start_admission_shed,
-        stored_value_bounds_v2,
-        fanout_bounds,
-        caller_attributed,
-        enforcement_policy,
-        adhoc_tool_boundaries,
-        identity_revision,
-        adhoc_script_tools,
-        receive_task,
-        fanout_byte_bounds,
-        deployment_reused_definition,
-    );
-    let previous = pre_enforcement_cluster_version_for(
-        start_dispatch_ack,
-        stored_value_bounds,
-        start_admission_shed,
-        stored_value_bounds_v2,
-        fanout_bounds,
-        caller_attributed,
-        enforcement_policy,
-        adhoc_tool_boundaries,
-        identity_revision,
-        adhoc_script_tools,
-        receive_task,
-        fanout_byte_bounds,
-        deployment_reused_definition,
-    );
-    found == current || (enforcement_policy && found == previous)
-}
+    /// The stamp releases before #3455 wrote for a policy-bearing entry,
+    /// still accepted on reload so a log committed before the upgrade keeps
+    /// loading; `None` when the entry carries no policy.
+    pub fn legacy_stamp(&self) -> Option<u32> {
+        self.enforcement_policy
+            .then(|| self.pre_enforcement_stamp())
+    }
 
-/// The stamp releases before #3455 wrote: the policy ranks between the
-/// caller attribution and the ad-hoc tool boundaries. Still written for
-/// every entry without the policy; read for policy-bearing entries already
-/// in a log.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one flag per cluster-version latch, each read in precedence order"
-)]
-fn pre_enforcement_cluster_version_for(
-    start_dispatch_ack: bool,
-    stored_value_bounds: bool,
-    start_admission_shed: bool,
-    stored_value_bounds_v2: bool,
-    fanout_bounds: bool,
-    caller_attributed: bool,
-    enforcement_policy: bool,
-    adhoc_tool_boundaries: bool,
-    identity_revision: bool,
-    adhoc_script_tools: bool,
-    receive_task: bool,
-    fanout_byte_bounds: bool,
-    deployment_reused_definition: bool,
-) -> u32 {
-    if deployment_reused_definition {
-        CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
-    } else if adhoc_script_tools {
-        CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
-    } else if identity_revision {
-        CLUSTER_VERSION_IDENTITY_REVISION
-    } else if fanout_byte_bounds {
-        CLUSTER_VERSION_FANOUT_BYTE_BOUNDS
-    } else if receive_task {
-        CLUSTER_VERSION_RECEIVE_TASK
-    } else if adhoc_tool_boundaries {
-        CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
-    } else if enforcement_policy {
-        CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
-    } else if caller_attributed {
-        CLUSTER_VERSION_CALLER_ATTRIBUTION
-    } else if fanout_bounds {
-        CLUSTER_VERSION_FANOUT_BOUNDS
-    } else if stored_value_bounds_v2 {
-        CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2
-    } else if start_admission_shed {
-        CLUSTER_VERSION_START_ADMISSION_SHED
-    } else if stored_value_bounds {
-        CLUSTER_VERSION_STORED_VALUE_BOUNDS
-    } else if start_dispatch_ack {
-        CLUSTER_VERSION_START_DISPATCH_ACK
-    } else {
-        CLUSTER_VERSION_BASE
+    /// Whether a decoded entry's `found` stamp is legal for these latches:
+    /// [`Self::stamp`] or [`Self::legacy_stamp`]. The single validation rule.
+    pub fn accepts(&self, found: u32) -> bool {
+        found == self.stamp() || self.legacy_stamp() == Some(found)
+    }
+
+    /// The stamp releases before #3455 wrote: the policy ranks between the
+    /// caller attribution and the ad-hoc tool boundaries. Still written for
+    /// every entry without the policy.
+    fn pre_enforcement_stamp(&self) -> u32 {
+        if self.deployment_reused_definition {
+            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
+        } else if self.adhoc_script_tools {
+            CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
+        } else if self.identity_revision {
+            CLUSTER_VERSION_IDENTITY_REVISION
+        } else if self.fanout_byte_bounds {
+            CLUSTER_VERSION_FANOUT_BYTE_BOUNDS
+        } else if self.receive_task {
+            CLUSTER_VERSION_RECEIVE_TASK
+        } else if self.adhoc_tool_boundaries {
+            CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
+        } else if self.enforcement_policy {
+            CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
+        } else if self.caller_attributed {
+            CLUSTER_VERSION_CALLER_ATTRIBUTION
+        } else if self.fanout_bounds {
+            CLUSTER_VERSION_FANOUT_BOUNDS
+        } else if self.stored_value_bounds_v2 {
+            CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2
+        } else if self.start_admission_shed {
+            CLUSTER_VERSION_START_ADMISSION_SHED
+        } else if self.stored_value_bounds {
+            CLUSTER_VERSION_STORED_VALUE_BOUNDS
+        } else if self.start_dispatch_ack {
+            CLUSTER_VERSION_START_DISPATCH_ACK
+        } else {
+            CLUSTER_VERSION_BASE
+        }
     }
 }
 
@@ -849,6 +763,25 @@ pub fn cluster_version_error(found: u32) -> String {
 }
 
 impl ReplicatedCommand {
+    /// This entry's cluster-version latches, by name (#2404).
+    fn cluster_version_latches(&self) -> ClusterVersionLatches {
+        ClusterVersionLatches {
+            start_dispatch_ack: self.start_dispatch_ack,
+            stored_value_bounds: self.stored_value_bounds,
+            start_admission_shed: self.start_admission_shed,
+            stored_value_bounds_v2: self.stored_value_bounds_v2,
+            fanout_bounds: self.fanout_bounds,
+            caller_attributed: self.caller.is_some(),
+            enforcement_policy: self.command.carries_enforcement_policy(),
+            adhoc_tool_boundaries: self.adhoc_tool_boundaries,
+            identity_revision: self.command.carries_identity_revision(),
+            adhoc_script_tools: self.adhoc_script_tools,
+            receive_task: self.command.carries_receive_task(),
+            fanout_byte_bounds: self.fanout_byte_bounds,
+            deployment_reused_definition: self.deployment_reused_definition,
+        }
+    }
+
     /// Approximate serialized size of the whole replicated item — the command
     /// AND its envelope metadata. The single size estimate the propose batcher
     /// uses for `NANOBPMN_RAFT_MAX_ENTRY_BYTES` accounting, so a cascade that
@@ -1249,41 +1182,23 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                         `stored_value_bounds`"
                 .to_string());
         }
-        let flags = (
-            wire.start_dispatch_ack,
-            wire.stored_value_bounds,
-            wire.start_admission_shed,
-            wire.stored_value_bounds_v2,
-            wire.fanout_bounds,
-            wire.caller.is_some(),
-            legacy_command.command.carries_enforcement_policy(),
-            wire.adhoc_tool_boundaries,
-            legacy_command.command.carries_identity_revision(),
-            wire.adhoc_script_tools,
-            legacy_command.command.carries_receive_task(),
-            wire.fanout_byte_bounds,
-            wire.deployment_reused_definition,
-        );
-        if !cluster_version_accepts(
-            wire.cluster_version,
-            flags.0,
-            flags.1,
-            flags.2,
-            flags.3,
-            flags.4,
-            flags.5,
-            flags.6,
-            flags.7,
-            flags.8,
-            flags.9,
-            flags.10,
-            flags.11,
-            flags.12,
-        ) {
-            let expected_cluster_version = cluster_version_for(
-                flags.0, flags.1, flags.2, flags.3, flags.4, flags.5, flags.6, flags.7, flags.8,
-                flags.9, flags.10, flags.11, flags.12,
-            );
+        let latches = ClusterVersionLatches {
+            start_dispatch_ack: wire.start_dispatch_ack,
+            stored_value_bounds: wire.stored_value_bounds,
+            start_admission_shed: wire.start_admission_shed,
+            stored_value_bounds_v2: wire.stored_value_bounds_v2,
+            fanout_bounds: wire.fanout_bounds,
+            caller_attributed: wire.caller.is_some(),
+            enforcement_policy: legacy_command.command.carries_enforcement_policy(),
+            adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
+            identity_revision: legacy_command.command.carries_identity_revision(),
+            adhoc_script_tools: wire.adhoc_script_tools,
+            receive_task: legacy_command.command.carries_receive_task(),
+            fanout_byte_bounds: wire.fanout_byte_bounds,
+            deployment_reused_definition: wire.deployment_reused_definition,
+        };
+        if !latches.accepts(wire.cluster_version) {
+            let expected_cluster_version = latches.stamp();
             return Err(format!(
                 "replicated entry cluster version {} does not match its latch flags \
                  (expected {expected_cluster_version})",
@@ -17436,7 +17351,7 @@ mod tests {
             },
         ];
         for command in carriers {
-            for mask in 0u16..512 {
+            for mask in 0u16..1024 {
                 let mut entry = ReplicatedCommand::new(command.clone(), 1);
                 entry.start_dispatch_ack = mask & 1 != 0;
                 entry.stored_value_bounds = mask & 2 != 0;
@@ -17460,6 +17375,11 @@ mod tests {
                 if mask & 256 != 0 {
                     entry.enable_adhoc_script_tools();
                 }
+                // The fully upgraded propose batcher marks every entry
+                // (#3080): stamp 13 must not override the policy stamp.
+                if mask & 512 != 0 {
+                    entry.enable_deployment_reused_definition();
+                }
                 let json = serde_json::to_string(&entry).unwrap();
                 assert_eq!(
                     cluster_version(&json),
@@ -17474,6 +17394,10 @@ mod tests {
                 );
                 let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
                 assert_eq!(back.command, entry.command);
+                assert_eq!(
+                    back.deployment_reused_definition, entry.deployment_reused_definition,
+                    "{json}"
+                );
                 let current = stamp(CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2);
                 let forged = json.replace(&current, "");
                 assert!(
@@ -17483,22 +17407,18 @@ mod tests {
                 // The stamp a previous release wrote for this entry still
                 // reloads here (a log committed before the upgrade), and no
                 // other stamp does.
-                let previous = pre_enforcement_cluster_version_for(
-                    entry.start_dispatch_ack,
-                    entry.stored_value_bounds,
-                    entry.start_admission_shed,
-                    entry.stored_value_bounds_v2,
-                    entry.fanout_bounds,
-                    entry.caller.is_some(),
-                    true,
-                    entry.adhoc_tool_boundaries,
-                    false,
-                    entry.adhoc_script_tools,
-                    false,
-                    entry.fanout_byte_bounds,
-                    false,
-                );
-                assert!(previous <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+                let previous = entry
+                    .cluster_version_latches()
+                    .legacy_stamp()
+                    .expect("a policy-bearing entry has a legacy stamp");
+                // A reused-definition mark (#3080) postdates v0.24.1: a
+                // pre-#3455 build carrying it stamped the policy entry 13.
+                let previous_bound = if entry.deployment_reused_definition {
+                    CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
+                } else {
+                    PREVIOUS_SUPPORTED_CLUSTER_VERSION
+                };
+                assert!(previous <= previous_bound, "{json}");
                 let legacy = json.replace(&current, &stamp(previous));
                 let back: ReplicatedCommand =
                     serde_json::from_str(&legacy).unwrap_or_else(|e| panic!("{legacy}: {e}"));
@@ -17772,10 +17692,11 @@ mod tests {
             CLUSTER_VERSION_CALLER_ATTRIBUTION + 1
         );
         assert_eq!(
-            cluster_version_for(
-                false, false, false, false, true, false, false, false, false, false, false, false,
-                false
-            ),
+            ClusterVersionLatches {
+                fanout_bounds: true,
+                ..Default::default()
+            }
+            .stamp(),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
