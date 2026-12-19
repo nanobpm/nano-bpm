@@ -186,15 +186,21 @@ pub struct GlobalTaskListenerState {
     /// tombstone) so a stale copy cannot resurrect it (#3606).
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(
+            default,
+            skip_serializing_if = "crate::shared_map::SharedMap::is_empty"
+        )
     )]
-    pub revisions: BTreeMap<String, u64>,
+    pub revisions: crate::shared_map::SharedMap<String, u64>,
     /// Partition 0's pending distributions by listener id (#3606).
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(
+            default,
+            skip_serializing_if = "crate::shared_map::SharedMap::is_empty"
+        )
     )]
-    pub pending: BTreeMap<String, u64>,
+    pub pending: crate::shared_map::SharedMap<String, u64>,
 }
 
 #[cfg(feature = "serde")]
