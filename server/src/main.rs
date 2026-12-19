@@ -2531,6 +2531,11 @@ pub struct ServerImpl {
     /// behind the confirmed position, so the fence's apply wait is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_read_index_lead: Arc<std::sync::atomic::AtomicU64>,
+    /// Test seam (#3479 review): when set, the follower fence adopts a
+    /// higher promotion epoch while its leader probe is in flight, modelling
+    /// a rebuild of the partition during the probe.
+    #[cfg(test)]
+    owned_partitions_raft_fence_promote_during_probe: Arc<std::sync::atomic::AtomicBool>,
     /// Whether this node's `/cluster` handshake response advertises its
     /// release version (#1702). Always `true` in production; a test clears it
     /// to model a pre-#1702 binary. Separate from
@@ -3454,6 +3459,10 @@ impl ServerImpl {
             #[cfg(test)]
             owned_partitions_raft_fence_read_index_lead: Arc::new(
                 std::sync::atomic::AtomicU64::new(0),
+            ),
+            #[cfg(test)]
+            owned_partitions_raft_fence_promote_during_probe: Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
             ),
             advertise_cluster_version: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             drain_guard: Arc::new(crate::drain_guard::DrainGuard::new(
@@ -12618,6 +12627,21 @@ impl ServerImpl {
             link.confirm_leader_quorum(partition, budget).await,
             Ok(r) if r.status == 200
         )
+    }
+
+    /// This node's view of partition `p`'s read lineage (#3479 review): its
+    /// local Raft group's current term and the adopted promotion epoch (0
+    /// when the partition was never app-promoted).
+    fn local_read_lineage(&self, part: &crate::raft::RaftPartition, p: u64) -> ReadLineage {
+        let term = part.raft.metrics().borrow().current_term;
+        let epoch = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .map(|&(e, _)| e)
+            .unwrap_or(0);
+        ReadLineage { term, epoch }
     }
 
     /// Whether this node leads Raft `partition` and a quorum round-trip
@@ -22610,6 +22634,7 @@ impl ServerImpl {
             // applied through it, so history listing stays live without
             // moving leadership back.
             let deadline = tokio::time::Instant::now() + timeout;
+            let before = self.local_read_lineage(&part, p);
             let read_index = match leader {
                 None => Err("it has no live leader".to_string()),
                 // Boxed: polled inline, the peer round-trip's debug-build poll
@@ -22627,6 +22652,19 @@ impl ServerImpl {
                     ),
                 )
             })?;
+            #[cfg(test)]
+            if self
+                .owned_partitions_raft_fence_promote_during_probe
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // Models a promotion adopted while the read-index request ran.
+                let mut map = self
+                    .promotion_epoch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = map.entry(p).or_insert((0, leader.unwrap_or(me)));
+                entry.0 = entry.0.saturating_add(1);
+            }
             #[cfg(test)]
             let read_index = read_index.map(|i| {
                 i.saturating_add(
@@ -22648,6 +22686,21 @@ impl ServerImpl {
                         "partition {p} did not apply through a leader-confirmed position \
                          within {} ms; nothing was deleted, retry later",
                         timeout.as_millis()
+                    ),
+                ));
+            }
+            // The local group must still be the registered, live one, led by
+            // the leader that gave the read index, on an unchanged lineage
+            // (#3479 review): a promotion restarts indices.
+            let same_live_group = self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
+                && live_current_leader(&part.raft.metrics().borrow()) == leader;
+            let after = self.local_read_lineage(&part, p);
+            if !follower_fence_lineage_holds(before, after, same_live_group) {
+                return Err((
+                    503,
+                    format!(
+                        "partition {p}'s Raft lineage changed during the fence; \
+                         nothing was deleted, retry later"
                     ),
                 ));
             }
@@ -39219,6 +39272,31 @@ pub(crate) use nanobpmn_read_model::json_to_value;
 /// needs the identical encoding); re-exported here so the gateway's REST mapping
 /// keeps a single source of truth with the projection.
 pub(crate) use nanobpmn_read_model::value_to_json;
+
+/// The Raft lineage a leader-confirmed read index belongs to (#3479 review):
+/// the leader's Raft term and the partition's leader-durable promotion
+/// epoch. `promote_partition` restarts a fresh log (indices restart), so a
+/// read index is only comparable with a replica's applied index on the SAME
+/// lineage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadLineage {
+    pub(crate) term: u64,
+    pub(crate) epoch: u64,
+}
+
+/// Pure decision (#3479 review): may a follower owner that waited until it
+/// applied through the leader's `RaftReadIndex` answer trust its local state?
+/// Only if the local group it waited on is still the registered, live one,
+/// led by the leader it asked (`same_live_group`), and its lineage is the
+/// same before the read-index request and after the apply wait. A rebuild,
+/// retirement or promotion in between fails closed.
+fn follower_fence_lineage_holds(
+    local_before: ReadLineage,
+    local_after: ReadLineage,
+    same_live_group: bool,
+) -> bool {
+    same_live_group && local_before == local_after
+}
 
 /// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
 /// the core has shut down or its main loop failed, because a stopped core keeps
