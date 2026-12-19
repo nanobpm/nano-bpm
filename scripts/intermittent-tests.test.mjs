@@ -2419,3 +2419,107 @@ test("suspectClassifier: an unknown Cargo closure is resolved once per crate and
   assert.ok(caught[0] instanceof Error);
   assert.strictEqual(caught[1], caught[0], "the memoised closure failure is the same error object");
 });
+
+// ---------------------------------------------------------------------------
+// #3659: group by run, require recurrence, dedupe
+// ---------------------------------------------------------------------------
+import {
+  runBreakage,
+  recurs,
+  planRun,
+  trackedTests,
+  parseLedger,
+  ledgerBody,
+  pruneLedger,
+  groupIssueBody,
+  RUN_BREAKAGE_MAX_TESTS,
+} from "./intermittent-tests.mjs";
+
+const ref3659 = (n, branch, date = "2026-12-17") => ({ url: `https://github.com/o/r/actions/runs/${n}`, branch, sha: `s${n}`, event: "push", date });
+const T1 = { name: "a::flaky", file: "tests/a.test.mjs" };
+const T2 = { name: "a::flaky2", file: "tests/a.test.mjs" };
+
+test("#3659: the recorded #567-#607 runner-breakage batch files no issue", () => {
+  const fx = JSON.parse(readFileSync(join(dirname(fileURLToPath(import.meta.url)), "fixtures/intermittent-runs/runner-breakage-batch.json"), "utf8"));
+  const issues = [];
+  let ledger = [];
+  let filed = 0;
+  let breakages = 0;
+  for (const r of fx.runs) {
+    const p = planRun({ issues, ledger, suspects: r.suspects, run: r.ref, defaultBranch: fx.defaultBranch });
+    if (p.breakage) breakages++;
+    filed += p.actions.filter((a) => a.action === "create").length;
+    ledger = p.ledger;
+  }
+  assert.equal(fx.runs.reduce((n, r) => n + r.suspects.length, 0), 41);
+  assert.equal(breakages, 8);
+  assert.equal(filed, 0);
+  assert.deepEqual(ledger, []);
+});
+
+test("#3659: run-level breakage by count and by file spread", () => {
+  const many = Array.from({ length: RUN_BREAKAGE_MAX_TESTS + 1 }, (_, i) => ({ name: `t${i}`, file: "f.mjs" }));
+  assert.equal(runBreakage(many).breakage, true);
+  assert.equal(runBreakage(many.slice(0, RUN_BREAKAGE_MAX_TESTS)).breakage, false);
+  assert.equal(runBreakage([T1, { name: "b", file: "tests/b.test.mjs" }]).breakage, true);
+  assert.equal(runBreakage([T1]).breakage, false);
+});
+
+test("#3659: recurrence needs two branches or the default branch", () => {
+  assert.equal(recurs([ref3659(1, "feat/x"), ref3659(2, "feat/x"), ref3659(3, "feat/x")], "main"), false);
+  assert.equal(recurs([ref3659(1, "feat/x"), ref3659(2, "feat/y")], "main"), true);
+  assert.equal(recurs([ref3659(1, "main")], "main"), true);
+});
+
+test("#3659: a single feature branch failing repeatedly stays a candidate", () => {
+  let ledger = [];
+  for (const n of [1, 2, 3]) {
+    const p = planRun({ issues: [], ledger, suspects: [T1], run: ref3659(n, "feat/x"), defaultBranch: "main" });
+    assert.deepEqual(p.actions.map((a) => a.action), ["candidate"]);
+    ledger = p.ledger;
+  }
+  assert.equal(ledger[0].runs.length, 3);
+  const p = planRun({ issues: [], ledger, suspects: [T1], run: ref3659(4, "feat/y"), defaultBranch: "main" });
+  assert.equal(p.actions[0].action, "create");
+  assert.equal(p.actions[0].body.split("\n").filter((l) => l.startsWith("- https://")).length, 4);
+  assert.deepEqual(p.ledger, []);
+});
+
+test("#3659: one failure on the default branch files at once", () => {
+  const p = planRun({ issues: [], ledger: [], suspects: [T1], run: ref3659(1, "main"), defaultBranch: "main" });
+  assert.equal(p.actions[0].action, "create");
+});
+
+test("#3659: an already-tracked test appends without waiting for recurrence", () => {
+  const issues = [{ number: 9, state: "OPEN", body: `${groupIssueBody([T1], [ref3659(1, "main")])}` }];
+  const p = planRun({ issues, ledger: [], suspects: [T1], run: ref3659(2, "feat/x"), defaultBranch: "main" });
+  assert.equal(p.actions[0].action, "update");
+  assert.equal(p.actions[0].number, 9);
+});
+
+test("#3659: tests with an identical failing-run list share one issue", () => {
+  let p = planRun({ issues: [], ledger: [], suspects: [T1, T2], run: ref3659(1, "feat/x"), defaultBranch: "main" });
+  p = planRun({ issues: [], ledger: p.ledger, suspects: [T1, T2], run: ref3659(2, "feat/y"), defaultBranch: "main" });
+  const creates = p.actions.filter((a) => a.action === "create");
+  assert.equal(creates.length, 1);
+  assert.deepEqual(creates[0].tests, [T1.name, T2.name]);
+  const issue = { number: 5, state: "OPEN", body: creates[0].body };
+  assert.deepEqual(trackedTests(issue), [T1, T2]);
+  // A later recurrence of either test appends to the shared issue, once.
+  const q = planRun({ issues: [issue], ledger: [], suspects: [T1, T2], run: ref3659(3, "main"), defaultBranch: "main" });
+  assert.deepEqual(q.actions.map((a) => [a.action, a.number]), [["update", 5], ["update", 5]]);
+});
+
+test("#3659: different run lists stay separate issues", () => {
+  let p = planRun({ issues: [], ledger: [], suspects: [T1], run: ref3659(1, "feat/x"), defaultBranch: "main" });
+  p = planRun({ issues: [], ledger: p.ledger, suspects: [T1, T2], run: ref3659(2, "feat/y"), defaultBranch: "main" });
+  assert.deepEqual(p.actions.map((a) => a.action).sort(), ["candidate", "create"]);
+});
+
+test("#3659: the ledger round-trips through its issue body and prunes stale entries", () => {
+  const entries = [{ name: T1.name, file: T1.file, runs: [ref3659(1, "feat/x", "2026-12-17")] }, { name: "old", file: null, runs: [ref3659(2, "feat/x", "2026-10-01")] }];
+  assert.deepEqual(parseLedger(ledgerBody(entries)), entries);
+  assert.deepEqual(parseLedger("no ledger here"), []);
+  assert.deepEqual(pruneLedger(entries, "2026-12-18").map((e) => e.name), [T1.name]);
+  assert.equal(pruneLedger(entries, "2026-12-18", { maxEntries: 0 }).length, 0);
+});

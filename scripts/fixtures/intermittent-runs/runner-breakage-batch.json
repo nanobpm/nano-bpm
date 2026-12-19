@@ -1,0 +1,71 @@
+{
+  "_comment": "Recorded shape of the jwulf/c8ctl-plugin-nano #567-#607 batch (2026-12-17): 41 suspected failures from 8 runs on two branches whose changes killed the harness process tree. Test names are the ones the issues named; per-run sets reconstructed from the issue run lists.",
+  "defaultBranch": "main",
+  "runs": [
+    { "ref": { "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/101", "branch": "feat/issue-393", "sha": "a1", "event": "pull_request", "date": "2026-12-17" },
+      "suspects": [
+        { "name": "parsePsTime parses elapsed time", "file": "tests/unit/ps.test.ts" },
+        { "name": "parsePsTime handles days", "file": "tests/unit/ps.test.ts" },
+        { "name": "applyAssign sets a variable", "file": "tests/unit/assign.test.ts" },
+        { "name": "diffJobTypes reports added types", "file": "tests/unit/jobTypes.test.ts" },
+        { "name": "resolveAssignInputs merges inputs", "file": "tests/unit/assign.test.ts" }
+      ] },
+    { "ref": { "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/102", "branch": "feat/issue-393", "sha": "a2", "event": "pull_request", "date": "2026-12-17" },
+      "suspects": [
+        { "name": "parsePsTime parses elapsed time", "file": "tests/unit/ps.test.ts" },
+        { "name": "applyAssign sets a variable", "file": "tests/unit/assign.test.ts" },
+        { "name": "supervisor stops the fleet", "file": "tests/unit/supervisor.test.ts" },
+        { "name": "supervisor drains workers", "file": "tests/unit/supervisor.test.ts" },
+        { "name": "worker reports idle", "file": "tests/unit/worker.test.ts" }
+      ] },
+    { "ref": { "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/103", "branch": "feat/issue-393", "sha": "a3", "event": "push", "date": "2026-12-17" },
+      "suspects": [
+        { "name": "diffJobTypes reports added types", "file": "tests/unit/jobTypes.test.ts" },
+        { "name": "diffJobTypes reports removed types", "file": "tests/unit/jobTypes.test.ts" },
+        { "name": "worker reports idle", "file": "tests/unit/worker.test.ts" },
+        { "name": "worker restarts on crash", "file": "tests/unit/worker.test.ts" },
+        { "name": "resolveAssignInputs merges inputs", "file": "tests/unit/assign.test.ts" }
+      ] },
+    { "ref": { "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/104", "branch": "feat/issue-393", "sha": "a4", "event": "push", "date": "2026-12-17" },
+      "suspects": [
+        { "name": "parsePsTime handles days", "file": "tests/unit/ps.test.ts" },
+        { "name": "supervisor stops the fleet", "file": "tests/unit/supervisor.test.ts" },
+        { "name": "applyAssign sets a variable", "file": "tests/unit/assign.test.ts" },
+        { "name": "applyAssign rejects bad paths", "file": "tests/unit/assign.test.ts" },
+        { "name": "profile loads defaults", "file": "tests/unit/profile.test.ts" }
+      ] },
+    { "ref": { "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/201", "branch": "feat/issue-407", "sha": "b1", "event": "pull_request", "date": "2026-12-17" },
+      "suspects": [
+        { "name": "parsePsTime parses elapsed time", "file": "tests/unit/ps.test.ts" },
+        { "name": "applyAssign sets a variable", "file": "tests/unit/assign.test.ts" },
+        { "name": "diffJobTypes reports added types", "file": "tests/unit/jobTypes.test.ts" },
+        { "name": "resolveAssignInputs merges inputs", "file": "tests/unit/assign.test.ts" },
+        { "name": "profile loads defaults", "file": "tests/unit/profile.test.ts" }
+      ] },
+    { "ref": { "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/202", "branch": "feat/issue-407", "sha": "b2", "event": "pull_request", "date": "2026-12-17" },
+      "suspects": [
+        { "name": "supervisor stops the fleet", "file": "tests/unit/supervisor.test.ts" },
+        { "name": "supervisor drains workers", "file": "tests/unit/supervisor.test.ts" },
+        { "name": "worker restarts on crash", "file": "tests/unit/worker.test.ts" },
+        { "name": "parsePsTime handles days", "file": "tests/unit/ps.test.ts" },
+        { "name": "profile merges overrides", "file": "tests/unit/profile.test.ts" }
+      ] },
+    { "ref": { "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/203", "branch": "feat/issue-407", "sha": "b3", "event": "push", "date": "2026-12-17" },
+      "suspects": [
+        { "name": "diffJobTypes reports removed types", "file": "tests/unit/jobTypes.test.ts" },
+        { "name": "applyAssign rejects bad paths", "file": "tests/unit/assign.test.ts" },
+        { "name": "worker reports idle", "file": "tests/unit/worker.test.ts" },
+        { "name": "profile merges overrides", "file": "tests/unit/profile.test.ts" },
+        { "name": "resolveAssignInputs merges inputs", "file": "tests/unit/assign.test.ts" }
+      ] },
+    { "ref": { "url": "https://github.com/jwulf/c8ctl-plugin-nano/actions/runs/204", "branch": "feat/issue-407", "sha": "b4", "event": "push", "date": "2026-12-17" },
+      "suspects": [
+        { "name": "parsePsTime parses elapsed time", "file": "tests/unit/ps.test.ts" },
+        { "name": "supervisor drains workers", "file": "tests/unit/supervisor.test.ts" },
+        { "name": "diffJobTypes reports added types", "file": "tests/unit/jobTypes.test.ts" },
+        { "name": "applyAssign sets a variable", "file": "tests/unit/assign.test.ts" },
+        { "name": "profile loads defaults", "file": "tests/unit/profile.test.ts" },
+        { "name": "worker restarts on crash", "file": "tests/unit/worker.test.ts" }
+      ] }
+  ]
+}
