@@ -460,6 +460,8 @@ pub async fn run(
         app = app.merge(nano_server_net::security::console_login::router(
             Arc::clone(login),
         ));
+    } else {
+        app = app.merge(nano_server_net::security::console_login::disabled_router());
     }
     // Same local-operator boundary as the gateway console (issue #2299).
     let app = crate::local_operator::apply_console_access_policy(app);
@@ -484,7 +486,7 @@ pub async fn run(
     };
     let mut app = nano_server_net::security::gate::apply_gate(app, gate);
     if let Some(login) = login {
-        app = nano_server_net::security::console_login::apply_login_redirect(app, login);
+        app = nano_server_net::security::console_login::apply_login_redirect(app, login, false);
     }
     // One caching policy for every console response (issue #3423), outermost so
     // responses rejected by the access policy, gate or login redirect carry it.

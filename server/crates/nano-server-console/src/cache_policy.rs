@@ -356,7 +356,8 @@ mod tests {
             for guard in [
                 "apply_console_access_policy(",
                 "gate::apply_gate(",
-                "console_login::apply_login_redirect(",
+                // `apply_login_redirect(` or `apply_login_redirect_only(`.
+                "console_login::apply_login_redirect",
             ] {
                 let Some(at) = code.rfind(guard) else {
                     panic!("{name}: expected {guard} in the entry point");

@@ -17,6 +17,14 @@ import {
   useIsNarrow,
 } from "@nanobpm/process-explorer/ui";
 import { cssVar, TOKEN_KEYS } from "../theme/themes";
+import { loadConsoleSession } from "../lib/consoleSession";
+import {
+  appEmbedPlaceholder,
+  appEmbedState,
+  appFrameOrigin,
+  appFrameSrc,
+  appFrameReferrerPolicy,
+} from "../lib/appViewOrigin";
 import { decideAppViewMessage, isOnAppRoute } from "../lib/appViewMessage";
 
 // The console-integrated control surface for a supervised app (ADR 0057, issue
@@ -94,10 +102,47 @@ export default function AppView({
   // route changes so a fixed/renamed icon — or a different app that reuses the
   // same icon string — recovers without a remount.
   const [iconFailed, setIconFailed] = useState(false);
+  // Bumped by "Reload app": remounts the frame through the handoff, so a grant
+  // the gateway evicted (its per-session app cap) is re-issued without
+  // restarting the app (#2854).
+  const [frameGen, setFrameGen] = useState(0);
   useEffect(() => setIconFailed(false), [name, appUi?.icon]);
   useEffect(() => setDrilled(false), [name]);
   const logRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  // The separate app origin (#2854), once `/console/auth/config` is read:
+  // `undefined` while loading (the frame waits, so it never loads twice),
+  // `null` for the console origin.
+  const [appOrigin, setAppOrigin] = useState<string | null | undefined>(
+    undefined,
+  );
+  useEffect(() => {
+    let live = true;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    // Retry a transient failure: choosing the console origin on an outage
+    // would target the wrong origin for the frame's messages until reload.
+    const attempt = (delay: number) => {
+      loadConsoleSession().then(
+        (cfg) => {
+          if (live) setAppOrigin(cfg?.appOrigin ?? null);
+        },
+        () => {
+          if (live) {
+            timer = setTimeout(
+              () => attempt(Math.min(delay * 2, 30_000)),
+              delay,
+            );
+          }
+        },
+      );
+    };
+    attempt(500);
+    return () => {
+      live = false;
+      if (timer !== undefined) clearTimeout(timer);
+    };
+  }, []);
+  const frameOrigin = appFrameOrigin(appOrigin, window.location.origin);
   // Monotonic id source for stable React keys: assigning a per-line id on
   // ingest means trimming the front of the capped buffer never shifts an
   // existing line's key, so React re-renders only the changed rows instead of
@@ -226,8 +271,8 @@ export default function AppView({
   // `data-appearance` don't cascade in. We read the *resolved* token values and
   // appearance straight off <html> — which ThemeProvider keeps current with the
   // built-in palette plus any theme-pack / imported overrides — and postMessage
-  // them to the frame. Same-origin proxy (posture A), so we target the console
-  // origin. The Urban runtime mirrors these onto its own :root (@nanobpm/urban).
+  // them to the frame, targeting the origin the app runs on (the console's, or
+  // the separate app origin, #2854). The Urban runtime mirrors these onto its own :root (@nanobpm/urban).
   const postTheme = useCallback(() => {
     const frame = iframeRef.current?.contentWindow;
     if (!frame) return;
@@ -240,11 +285,8 @@ export default function AppView({
       if (value) vars[prop] = value;
     }
     const appearance = html.dataset.appearance === "light" ? "light" : "dark";
-    frame.postMessage(
-      { type: "nano-theme", appearance, vars },
-      window.location.origin,
-    );
-  }, []);
+    frame.postMessage({ type: "nano-theme", appearance, vars }, frameOrigin);
+  }, [frameOrigin]);
 
   // The app announces `nano-app-ready` once its runtime installs the listener
   // (→ reply with the current theme), and posts `nano-navigate` when an embedded
@@ -260,7 +302,7 @@ export default function AppView({
   useEffect(() => {
     const onMessage = (ev: MessageEvent) => {
       if (
-        ev.origin !== window.location.origin ||
+        ev.origin !== frameOrigin ||
         ev.source !== iframeRef.current?.contentWindow
       ) {
         return;
@@ -290,7 +332,7 @@ export default function AppView({
     };
     window.addEventListener("message", onMessage);
     return () => window.removeEventListener("message", onMessage);
-  }, [postTheme, navigate, name]);
+  }, [postTheme, navigate, name, frameOrigin]);
 
   // Re-push whenever the resolved theme on <html> changes — its inline token
   // overrides (theme packs / imports, which ThemeProvider may apply *async* as
@@ -459,7 +501,12 @@ export default function AppView({
     status === "running" || status === "starting" || status === "stopping";
   const headless = !appUi?.enabled || appUi?.port == null;
   // The embedded UI can only be served while the app's own server is up.
-  const canEmbed = !headless && status === "running";
+  const embedState = appEmbedState(
+    !headless && status === "running",
+    appOrigin,
+  );
+  const canEmbed = embedState === "embed";
+  const placeholder = appEmbedPlaceholder(embedState);
   // Headless apps have no App tab; coerce the active tab to logs for them.
   const activeTab: "app" | "logs" = headless ? "logs" : tab;
   // The app's declared landing path is resolved *within* its own app-view
@@ -486,6 +533,7 @@ export default function AppView({
     }
     return appViewBase;
   })();
+  const frameSrc = appFrameSrc(name, appSrc, appOrigin);
   // An app-shipped image icon is served path-guarded from the icon route;
   // bundled glyph names are a rail-only concern. Classification + themed
   // rendering are shared with the rail via `isAssetIcon` / `AppIcon` (single
@@ -498,6 +546,16 @@ export default function AppView({
   // chooser so lifecycle controls stay reachable in either presentation.
   const controls = running ? (
     <>
+      {canEmbed && !headless && (
+        <button
+          type="button"
+          onClick={() => setFrameGen((g) => g + 1)}
+          className={`${btn} border border-edge text-fg hover:bg-hover`}
+          title="Reload the app UI (re-runs the sign-in handoff)"
+        >
+          Reload app
+        </button>
+      )}
       <button
         type="button"
         onClick={restart}
@@ -537,10 +595,14 @@ export default function AppView({
     activeTab === "app" && !headless ? (
       canEmbed ? (
         <iframe
-          // Sandboxed embed of the app's own UI. `allow-same-origin` is
-          // required because the app is proxied same-origin (posture A) so
-          // its fetches/cookies work; `referrerpolicy=no-referrer` avoids
-          // leaking console URLs. No `allow-top-navigation` — a framed app
+          // Sandboxed embed of the app's own UI. `allow-same-origin` keeps
+          // the app on its real origin so its fetches/cookies work: the
+          // console origin by default (posture A), or the separate app origin
+          // when configured (#2854), where it holds no console session. The
+          // referrer policy is `same-origin` only for the handoff (its
+          // provenance signal when a browser lacks Fetch Metadata) and
+          // `no-referrer` otherwise, so a same-origin embed never forwards the
+          // console URL to the app backend. No `allow-top-navigation` — a framed app
           // can't navigate the studio away.
           //
           // `allow-popups-to-escape-sandbox` pairs with `allow-popups`: an
@@ -554,21 +616,21 @@ export default function AppView({
           // already severs any back-reference to the opener. In-host targets
           // (processExplorer) don't rely on this — they route via the
           // nano-navigate postMessage bridge, no popup.
-          key={appSrc}
+          key={`${frameGen}:${frameSrc}`}
           ref={iframeRef}
           title={`${appUi?.label || displayName} UI`}
-          src={appSrc}
+          src={frameSrc}
           onLoad={postTheme}
           className="min-h-0 flex-1 border-0 bg-app"
           sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-downloads"
-          referrerPolicy="no-referrer"
+          referrerPolicy={appFrameReferrerPolicy(appOrigin)}
         />
       ) : (
         <div className="flex min-h-0 flex-1 items-center justify-center bg-inset px-6 text-center text-sm text-fg-muted">
           <p>
-            Start the app to view its UI.
+            {placeholder.title}
             <br />
-            The embedded view loads once the app is running.
+            {placeholder.detail}
           </p>
         </div>
       )
@@ -605,9 +667,7 @@ export default function AppView({
           {
             key: "app" as const,
             label: "App UI",
-            description: canEmbed
-              ? "Open the embedded app"
-              : "Start the app to view its UI",
+            description: canEmbed ? "Open the embedded app" : placeholder.card,
           },
         ]),
     {

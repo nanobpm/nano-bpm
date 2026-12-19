@@ -5,6 +5,8 @@ import {
   fetchCurrentUser,
   fetchLoginConfig,
   initConsoleSession,
+  loadConsoleSession,
+  loadLoginConfig,
   loginUrl,
   logout,
   redirectToLoginOn401,
@@ -14,7 +16,12 @@ import {
 } from "./consoleSession";
 
 const json = (status: number, body: unknown) =>
-  Promise.resolve(new Response(JSON.stringify(body), { status }));
+  Promise.resolve(
+    new Response(JSON.stringify(body), {
+      status,
+      headers: { "content-type": "application/json" },
+    }),
+  );
 
 const loc = (pathname = "/console/instances", search = "?x=1") => ({
   pathname,
@@ -27,7 +34,10 @@ afterEach(() => resetConsoleSessionForTests());
 
 describe("console session (#2706)", () => {
   it("is off when the gateway has no login routes", async () => {
-    assert.equal(await fetchLoginConfig(() => json(404, {})), null);
+    assert.equal(
+      await fetchLoginConfig(() => json(200, { loginEnabled: false })),
+      null,
+    );
     assert.equal(
       await fetchLoginConfig(() => Promise.reject(new Error("x"))),
       null,
@@ -78,6 +88,117 @@ describe("console session (#2706)", () => {
     await initConsoleSession(fetcher);
     assert.equal(fetcher.mock.callCount(), 1, "memoized");
     assert.equal(redirectToLoginOn401(401, loc()), true);
+  });
+
+  it("does not memoize a transient config failure", async () => {
+    let n = 0;
+    const fetcher = mock.fn(() => {
+      n += 1;
+      return n === 1
+        ? json(503, {})
+        : json(200, {
+            loginEnabled: true,
+            basic: true,
+            oidc: null,
+            appOrigin: "https://apps.example.com",
+          });
+    });
+    await assert.rejects(loadConsoleSession(fetcher));
+    const cfg = await loadConsoleSession(fetcher);
+    assert.equal(cfg?.appOrigin, "https://apps.example.com");
+    assert.equal(fetcher.mock.callCount(), 2, "retried after the failure");
+  });
+
+  it("retries a rate-limited config read instead of caching login-off", async () => {
+    let n = 0;
+    const fetcher = mock.fn(() => {
+      n += 1;
+      return n === 1
+        ? json(429, {})
+        : json(200, {
+            loginEnabled: true,
+            basic: true,
+            oidc: null,
+            appOrigin: "https://apps.example.com",
+          });
+    });
+    await assert.rejects(loadConsoleSession(fetcher));
+    const cfg = await loadConsoleSession(fetcher);
+    assert.equal(cfg?.appOrigin, "https://apps.example.com");
+  });
+
+  it("retries an HTML page (a proxy's maintenance page) instead of caching login-off", async () => {
+    let n = 0;
+    const fetcher = mock.fn(() => {
+      n += 1;
+      return n === 1
+        ? Promise.resolve(
+            new Response("<!doctype html><html></html>", {
+              status: 200,
+              headers: { "content-type": "text/html; charset=utf-8" },
+            }),
+          )
+        : json(200, {
+            loginEnabled: true,
+            basic: true,
+            oidc: null,
+            appOrigin: "https://apps.example.com",
+          });
+    });
+    await assert.rejects(loadConsoleSession(fetcher));
+    const cfg = await loadConsoleSession(fetcher);
+    assert.equal(cfg?.appOrigin, "https://apps.example.com");
+  });
+
+  it("retries a JSON body without a boolean loginEnabled", async () => {
+    for (const bad of [{}, { loginEnabled: "yes" }, null]) {
+      resetConsoleSessionForTests();
+      let n = 0;
+      const fetcher = mock.fn(() => {
+        n += 1;
+        return n === 1
+          ? json(200, bad)
+          : json(200, {
+              loginEnabled: true,
+              basic: true,
+              oidc: null,
+              appOrigin: "https://apps.example.com",
+            });
+      });
+      await assert.rejects(loadConsoleSession(fetcher), JSON.stringify(bad));
+      const cfg = await loadConsoleSession(fetcher);
+      assert.equal(cfg?.appOrigin, "https://apps.example.com");
+    }
+    assert.equal(
+      await loadLoginConfig(() => json(200, { loginEnabled: false })),
+      null,
+    );
+    // #2854: a 404 (e.g. a proxy in front of the gateway) is a failed read the
+    // caller retries, never "login disabled"; the gateway says so explicitly.
+    await assert.rejects(
+      loadLoginConfig(() => json(404, {})),
+      /HTTP 404/,
+    );
+  });
+
+  it("a config read that stalls (headers sent, body never ends) times out", async () => {
+    const stalled = () =>
+      Promise.resolve(
+        new Response(new ReadableStream({ start() {} }), {
+          status: 200,
+          headers: { "content-type": "application/json" },
+        }),
+      );
+    await assert.rejects(loadLoginConfig(stalled, 20), /timed out/);
+    const hung = () => new Promise<Response>(() => {});
+    await assert.rejects(loadLoginConfig(hung, 20), /timed out/);
+  });
+
+  it("init resolves null on a network error", async () => {
+    assert.equal(
+      await initConsoleSession(() => Promise.reject(new Error("offline"))),
+      null,
+    );
   });
 
   it("init leaves the redirect off without console login", async () => {
