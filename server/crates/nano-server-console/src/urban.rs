@@ -297,7 +297,7 @@ pub(crate) fn toolkit_package_dir(real: &Path) -> Option<std::path::PathBuf> {
 }
 
 /// Whether the resolved toolkit's `urban data` gateway has the long-lived
-/// `--serve` mode (@nanobpm/urban >= 0.100.0, #1836). A `data`-capable toolkit
+/// `--serve` mode (#1836). The version floor is [`urban_meets_data_min_version`]. A `data`-capable toolkit
 /// without it is rejected with an upgrade instruction (no fallback).
 pub(crate) async fn urban_supports_data_serve(urban: &Path) -> bool {
     urban_help_text(urban)
@@ -604,6 +604,52 @@ fn help_indicates_data(help: &str) -> bool {
     help.contains("urban data")
 }
 
+/// The minimum `@nanobpm/urban` release the console drives `urban data --serve`
+/// on (#3585): 0.107.6 is the first release carrying nano-ide#662's datasource
+/// hardening (root-confined SQLite paths, symlink-aware containment, and an
+/// authorizer denying ATTACH/DETACH/load_extension), at parity with the
+/// console's own `data_sdk.ts` (#2312). Older toolkits are rejected with an
+/// upgrade instruction rather than serving an unhardened datasource.
+pub(crate) const URBAN_DATA_MIN_VERSION: (u64, u64, u64) = (0, 107, 6);
+
+/// Pure predicate: is `version` (a `package.json` semver, pre-release/build
+/// suffixes ignored) at least `floor`? `None` when it does not parse.
+pub(crate) fn version_meets_floor(version: &str, floor: (u64, u64, u64)) -> Option<bool> {
+    let core = version.trim().trim_start_matches('v');
+    let core = core.split(['-', '+']).next()?;
+    let mut parts = core.split('.');
+    let major = parts.next()?.parse::<u64>().ok()?;
+    let minor = parts.next()?.parse::<u64>().ok()?;
+    let patch = parts.next()?.parse::<u64>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some((major, minor, patch) >= floor)
+}
+
+/// The `version` of the npm package a resolved `urban` launcher runs, read
+/// from the same package directory [`toolkit_identity`] stamps. `None` when
+/// the launcher is not inside a resolvable `@nanobpm/urban` install.
+pub(crate) fn urban_toolkit_version(urban: &Path) -> Option<String> {
+    let real = std::fs::canonicalize(urban).ok()?;
+    let dir = toolkit_package_dir(&real)?;
+    let bytes = std::fs::read(dir.join("package.json")).ok()?;
+    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
+    v.get("version")?.as_str().map(str::to_owned)
+}
+
+/// Whether the resolved toolkit is new enough for `urban data` (#3585). A
+/// resolvable package whose version is below [`URBAN_DATA_MIN_VERSION`], or is
+/// unparseable, fails. A launcher with no resolvable package manifest (a bare
+/// binary on `PATH`, `NANOBPMN_URBAN_BIN` pointing at a standalone script) has
+/// no version to check and relies on the `--serve` help gate alone.
+pub(crate) fn urban_meets_data_min_version(urban: &Path) -> bool {
+    match urban_toolkit_version(urban) {
+        Some(v) => version_meets_floor(&v, URBAN_DATA_MIN_VERSION).unwrap_or(false),
+        None => true,
+    }
+}
+
 /// The serve mode is advertised on the `urban data` help line(s).
 fn help_indicates_data_serve(help: &str) -> bool {
     help.lines()
@@ -613,6 +659,49 @@ fn help_indicates_data_serve(help: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3585: the hardened-datasource floor is 0.107.6.
+    #[test]
+    fn version_meets_floor_compares_semver() {
+        let f = URBAN_DATA_MIN_VERSION;
+        assert_eq!(version_meets_floor("0.107.6", f), Some(true));
+        assert_eq!(version_meets_floor("0.108.0", f), Some(true));
+        assert_eq!(version_meets_floor("1.0.0", f), Some(true));
+        assert_eq!(version_meets_floor("0.107.7-rc.1", f), Some(true));
+        assert_eq!(version_meets_floor("0.107.5", f), Some(false));
+        assert_eq!(version_meets_floor("0.100.0", f), Some(false));
+        assert_eq!(version_meets_floor("0.99.99", f), Some(false));
+        assert_eq!(version_meets_floor("garbage", f), None);
+        assert_eq!(version_meets_floor("0.107", f), None);
+        assert_eq!(version_meets_floor("0.107.6.1", f), None);
+    }
+
+    /// #3585: an installed toolkit below the floor is refused; at/above passes;
+    /// a launcher without a package manifest is not version-gated.
+    #[cfg(unix)]
+    #[test]
+    fn urban_meets_data_min_version_reads_installed_package() {
+        let base = std::env::temp_dir().join(format!("urban-minver-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let pkg = base.join("node_modules").join("@nanobpm").join("urban");
+        let bin = base.join("node_modules").join(".bin");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::create_dir_all(&bin).unwrap();
+        let shim = bin.join("urban");
+        std::fs::write(&shim, "#!/bin/sh\n").unwrap();
+        std::fs::write(pkg.join("package.json"), r#"{"version":"0.107.5"}"#).unwrap();
+        assert!(!urban_meets_data_min_version(&shim));
+        std::fs::write(pkg.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
+        assert!(urban_meets_data_min_version(&shim));
+        std::fs::write(pkg.join("package.json"), r#"{"version":"nope"}"#).unwrap();
+        assert!(!urban_meets_data_min_version(&shim));
+        let lone_dir = base.join("standalone");
+        std::fs::create_dir_all(&lone_dir).unwrap();
+        let lone = lone_dir.join("lone-urban");
+        std::fs::write(&lone, "#!/bin/sh\n").unwrap();
+        assert!(urban_meets_data_min_version(&lone));
+        let _ = std::fs::remove_dir_all(&base);
+    }
 
     /// #1836: npm shims (Windows `urban.cmd`, regular files) sit outside the
     /// package, so a toolkit-only update must change the identity in both the

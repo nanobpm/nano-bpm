@@ -2,7 +2,7 @@
 //!
 //! A single-shot gateway spawns a fresh Node process (pair) for
 //! every Data-panel op; #1329 bounded how many run at once, but each op still
-//! paid a cold Node start. `@nanobpm/urban` >= 0.100.0 ships a serve mode
+//! paid a cold Node start. `@nanobpm/urban` >= 0.100.0 ships a serve mode (the console requires >= 0.107.6, #3585)
 //! (nanobpm/nano-ide#627): one JSON request per stdin line carrying an `id`,
 //! one JSON reply per stdout line echoing it, errors as replies, a clean exit
 //! on stdin EOF. This module keeps at most one such worker alive per project
