@@ -651,6 +651,26 @@ impl Engine {
             }
         }
 
+        // Nor may an activation land inside an element whose interrupting
+        // boundary is deferred behind `canceling` listeners (#3464): the
+        // element is already interrupted, and new work there (a terminate end,
+        // say) could tear a chain down and discard the boundary's resumption.
+        for planned in &activations {
+            let existing = planned.resolution.existing;
+            if self.in_deferred_boundary_scope(instance_key, existing) {
+                return Err(invalid(
+                    instance_key,
+                    &process_id,
+                    format!(
+                        "an activate instruction for element '{}' inside element instance \
+                         '{existing}', whose interrupting boundary is waiting on canceling \
+                         listeners",
+                        planned.element_id
+                    ),
+                ));
+            }
+        }
+
         // An activation may not land in a flow-scope instance this command
         // terminates (Zeebe `ERROR_MESSAGE_ACTIVATION_FLOW_SCOPE_TERMINATED`).
         for planned in &activations {
