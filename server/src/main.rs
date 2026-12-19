@@ -4168,7 +4168,10 @@ fn identity_sync_retires_link(error: &nano_server_raft::peer::PeerError) -> bool
     use nano_server_raft::peer::PeerError;
     match error {
         PeerError::Timeout | PeerError::Closed => true,
-        PeerError::Connect(_) | PeerError::Refused(_) | PeerError::NotSent => false,
+        PeerError::Connect(_)
+        | PeerError::Local(_)
+        | PeerError::Refused(_)
+        | PeerError::NotSent => false,
     }
 }
 
@@ -40627,12 +40630,13 @@ pub(crate) struct ObserverPromotion {
 /// The manual observer-promotion liveness verdict for one voter (#3590),
 /// from a link attempt: `Ok(connected)`, or the link error. Only a definite
 /// non-answer counts as unreachable; a peer that answered and refused the
-/// link ([`nano_server_raft::peer::PeerError::peer_answered`]) is alive, so the promotion fails
-/// closed beside it.
+/// link ([`nano_server_raft::peer::PeerError::peer_answered`]) is alive, and a local setup
+/// failure that never dialled proves nothing, so the promotion fails closed beside either
+/// ([`nano_server_raft::peer::PeerError::proves_unreachable`]).
 fn promotion_witness_answered(probe: &Result<bool, nano_server_raft::peer::PeerError>) -> bool {
     match probe {
         Ok(connected) => *connected,
-        Err(e) => e.peer_answered(),
+        Err(e) => !e.proves_unreachable(),
     }
 }
 

@@ -908,6 +908,11 @@ fn a_voter_refusing_the_handshake_counts_as_reachable() {
     assert!(crate::promotion_witness_answered(&Err(PeerError::Refused(
         "observer set mismatch".into()
     ))));
+    // A local setup failure (bad header, underivable URL) never dialled the
+    // voter: the probe must not count it as lost (#3590 review).
+    assert!(crate::promotion_witness_answered(&Err(PeerError::Local(
+        "invalid cluster secret".into()
+    ))));
     for e in [
         PeerError::Connect("connection refused".into()),
         PeerError::Closed,

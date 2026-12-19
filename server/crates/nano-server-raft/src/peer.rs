@@ -57,6 +57,12 @@ const DEFAULT_BREAKER_COOLDOWN_MS: u64 = 500;
 pub enum PeerError {
     /// The WebSocket to the peer could not be established.
     Connect(String),
+    /// A LOCAL setup failure before any peer was contacted (#3590): an
+    /// invalid outbound header (cluster secret, API token), an underivable
+    /// peer URL or address, or an unloadable cluster TLS client config. It
+    /// says nothing about the peer's liveness, so a fail-closed liveness
+    /// probe must not read it as "unreachable".
+    Local(String),
     /// The peer ANSWERED the handshake but the link was refused: an HTTP
     /// rejection (cluster secret, upgrade boundary), or a partition-count,
     /// version, required-feature or observer-set mismatch (#3590). Unlike
@@ -77,6 +83,7 @@ impl std::fmt::Display for PeerError {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             PeerError::Connect(e) => write!(f, "peer connect failed: {e}"),
+            PeerError::Local(e) => write!(f, "peer link setup failed locally: {e}"),
             PeerError::Refused(e) => write!(f, "peer refused the link: {e}"),
             PeerError::Closed => write!(f, "peer link closed before response"),
             PeerError::Timeout => write!(f, "peer request timed out"),
@@ -101,6 +108,7 @@ impl PeerError {
     pub fn is_retryable(&self) -> bool {
         match self {
             PeerError::Connect(_)
+            | PeerError::Local(_)
             | PeerError::Refused(_)
             | PeerError::Closed
             | PeerError::Timeout
@@ -124,7 +132,10 @@ impl PeerError {
     /// pre-send. Exhaustive on purpose.
     pub fn outcome_unknown(&self) -> bool {
         match self {
-            PeerError::Connect(_) | PeerError::Refused(_) | PeerError::NotSent => false,
+            PeerError::Connect(_)
+            | PeerError::Local(_)
+            | PeerError::Refused(_)
+            | PeerError::NotSent => false,
             PeerError::Closed | PeerError::Timeout => true,
         }
     }
@@ -136,9 +147,26 @@ impl PeerError {
     pub fn peer_answered(&self) -> bool {
         match self {
             PeerError::Refused(_) => true,
+            PeerError::Connect(_)
+            | PeerError::Local(_)
+            | PeerError::Closed
+            | PeerError::Timeout
+            | PeerError::NotSent => false,
+        }
+    }
+
+    /// Whether the failure PROVES the peer did not answer (#3590): a
+    /// transport non-answer. Neither a peer that answered
+    /// ([`PeerError::Refused`]) nor a local setup failure that never dialled
+    /// ([`PeerError::Local`]) proves it; a fail-closed liveness probe (the
+    /// manual observer promotion) counts a voter as lost only on this.
+    /// Exhaustive on purpose.
+    pub fn proves_unreachable(&self) -> bool {
+        match self {
             PeerError::Connect(_) | PeerError::Closed | PeerError::Timeout | PeerError::NotSent => {
-                false
+                true
             }
+            PeerError::Refused(_) | PeerError::Local(_) => false,
         }
     }
 
@@ -571,10 +599,10 @@ impl PeerLink {
         use tokio_tungstenite::tungstenite::client::IntoClientRequest;
         let mut request = ws_url
             .into_client_request()
-            .map_err(|e| PeerError::Connect(e.to_string()))?;
+            .map_err(|e| PeerError::Local(e.to_string()))?;
         if let Some(secret) = secret {
             let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(secret)
-                .map_err(|e| PeerError::Connect(format!("invalid cluster secret: {e}")))?;
+                .map_err(|e| PeerError::Local(format!("invalid cluster secret: {e}")))?;
             request.headers_mut().insert(
                 tokio_tungstenite::tungstenite::http::HeaderName::from_static(
                     nano_falcon_protocol::CLUSTER_SECRET_HEADER,
@@ -586,7 +614,7 @@ impl PeerLink {
         // or the cluster secret (issue #2299); present the token when set.
         if let Some(authz) = nano_server_net::remote_auth::outbound_authorization() {
             let value = tokio_tungstenite::tungstenite::http::HeaderValue::from_str(&authz)
-                .map_err(|_| PeerError::Connect("invalid NANOBPM_API_TOKEN value".to_string()))?;
+                .map_err(|_| PeerError::Local("invalid NANOBPM_API_TOKEN value".to_string()))?;
             request.headers_mut().insert(
                 tokio_tungstenite::tungstenite::http::header::AUTHORIZATION,
                 value,
@@ -2385,7 +2413,7 @@ impl PeerSet {
         let addr = self
             .topology
             .peer_addr(node_id)
-            .ok_or_else(|| PeerError::Connect(format!("no address for node {node_id}")))?;
+            .ok_or_else(|| PeerError::Local(format!("no address for node {node_id}")))?;
         // Onset-diagnosis instrument: count every dial to a peer, split by outcome.
         // A survivor's redial rate to a *dead* peer is the "wasted send work" signal.
         let required = self
@@ -2535,7 +2563,7 @@ fn cluster_tls_connector(ws_url: &str) -> Result<tokio_tungstenite::Connector, P
     {
         return select_connector(ws_url, None);
     }
-    let tls = cluster_tls_client().map_err(PeerError::Connect)?;
+    let tls = cluster_tls_client().map_err(PeerError::Local)?;
     select_connector(ws_url, tls)
 }
 
@@ -2551,9 +2579,9 @@ fn select_connector(
             let paths = nano_server_net::cluster_tls::ClusterTlsPaths::default();
             nano_server_net::cluster_tls::client_config(&paths)
                 .map(tokio_tungstenite::Connector::Rustls)
-                .map_err(|e| PeerError::Connect(e.to_string()))
+                .map_err(|e| PeerError::Local(e.to_string()))
         }
-        (false, Some(_)) => Err(PeerError::Connect(
+        (false, Some(_)) => Err(PeerError::Local(
             nano_server_net::cluster_tls::refuse_plaintext_peer(false, true)
                 .err()
                 .unwrap_or_default(),
@@ -2626,7 +2654,7 @@ pub async fn connect_cluster_ws(
 /// than dialled on its public port.
 fn ws_url(base_url: &str, tls: bool) -> Result<String, PeerError> {
     let internal = nano_server_net::cluster_addr::internal_base_url(base_url).ok_or_else(|| {
-        PeerError::Connect(format!(
+        PeerError::Local(format!(
             "peer {}: cannot derive its internal cluster port (#2674)",
             nano_server_runtime::secret_env::redact_value(base_url)
         ))
@@ -3000,14 +3028,14 @@ mod tests {
             nano_server_net::cluster_tls::client_config(&cluster_tls_paths("client")).unwrap();
         assert!(matches!(
             select_connector("ws://10.0.0.2:8080/cluster", Some(tls.clone())),
-            Err(PeerError::Connect(_))
+            Err(PeerError::Local(_))
         ));
         // The refusal never echoes the URL, which may carry credentials.
         match select_connector(
             "ws://user:pw@10.0.0.2:8080/cluster?token=s3cret",
             Some(tls.clone()),
         ) {
-            Err(PeerError::Connect(msg)) => {
+            Err(PeerError::Local(msg)) => {
                 assert!(
                     !msg.contains("pw") && !msg.contains("s3cret") && !msg.contains("10.0.0.2"),
                     "{msg}"
@@ -3117,6 +3145,38 @@ mod tests {
         assert!(!err.contains("hunter2") && !err.contains("alice"), "{err}");
         assert!(!err.contains("s3cr3t"), "{err}");
         assert!(err.contains("host:65000"), "{err}");
+    }
+
+    /// #3590 review: every local setup failure (never dialled) is
+    /// [`PeerError::Local`], which neither proves the peer answered nor that
+    /// it is unreachable, so a fail-closed liveness probe refuses on it.
+    #[test]
+    fn local_setup_failures_never_prove_a_peer_unreachable() {
+        let underivable = ws_url("http://host:65000", false).unwrap_err();
+        assert!(matches!(underivable, PeerError::Local(_)), "{underivable}");
+        let tls =
+            nano_server_net::cluster_tls::client_config(&cluster_tls_paths("client")).unwrap();
+        let plaintext = select_connector("ws://10.0.0.2:8080/cluster", Some(tls))
+            .err()
+            .expect("plaintext refused");
+        assert!(matches!(plaintext, PeerError::Local(_)), "{plaintext}");
+        for e in [
+            underivable,
+            plaintext,
+            PeerError::Local("bad header".into()),
+        ] {
+            assert!(!e.proves_unreachable(), "{e}");
+            assert!(!e.peer_answered(), "{e}");
+        }
+        assert!(!PeerError::Refused("x".into()).proves_unreachable());
+        for e in [
+            PeerError::Connect("x".into()),
+            PeerError::Closed,
+            PeerError::Timeout,
+            PeerError::NotSent,
+        ] {
+            assert!(e.proves_unreachable(), "{e}");
+        }
     }
 
     #[test]
