@@ -420,3 +420,38 @@ fn no_archive_then_first_archive_keeps_tombstones_reclaimable() {
         .unwrap();
     assert!(store.instance_history_tombstones_reclaimable().unwrap());
 }
+
+/// #3051 review: a configured archive directory that cannot be resolved
+/// must never fall through to a deleting policy (legacy fixed cap) nor to a
+/// different archive target. Fail closed: no pruning.
+#[cfg(unix)]
+#[test]
+fn unresolvable_archive_dir_never_selects_deletion() {
+    let tmp = tempfile::tempdir().unwrap();
+    // A regular file used as a directory component: canonicalize fails with
+    // NotADirectory, not NotFound, so the dir cannot be resolved.
+    let file = tmp.path().join("not-a-dir");
+    std::fs::write(&file, b"x").unwrap();
+    let bad = file.join("archive");
+    let bad = bad.to_str().unwrap();
+    assert_eq!(resolve_archive_target(Some(bad), None), None);
+    assert_eq!(
+        resolve_retention(None, 500, Some(bad), None, None, BUDGET),
+        RetentionCfg::Off
+    );
+    assert_eq!(
+        resolve_retention(
+            Some("archive"),
+            500,
+            Some(bad),
+            Some("http://x/a"),
+            None,
+            BUDGET
+        ),
+        RetentionCfg::Off
+    );
+    assert_eq!(
+        resolve_retention(None, 0, Some(bad), Some("http://x/a"), None, BUDGET),
+        RetentionCfg::Off
+    );
+}

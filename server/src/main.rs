@@ -8666,8 +8666,26 @@ fn resolve_retention(
     archive_s3: Option<nano_server_storage::history_archive_s3::S3Config>,
     high_bytes: u64,
 ) -> RetentionCfg {
+    // #3051 review: a directory that is configured but cannot be resolved
+    // is a misconfigured archive, not an absent one. Fail closed: never
+    // fall through to another target or to a deleting policy.
+    let dir_configured = archive_dir.is_some_and(|d| !d.trim().is_empty());
+    let dir_target = resolve_archive_target(archive_dir, None);
+    if dir_configured && dir_target.is_none() {
+        let explicit_drop = matches!(
+            retention.map(str::to_ascii_lowercase).as_deref(),
+            Some("drop") | Some("adaptive") | Some("auto") | Some("dynamic")
+        );
+        if !explicit_drop {
+            tracing::error!(
+                "NANOBPMN_HISTORY_ARCHIVE_DIR cannot be resolved; history \
+                 retention is off so nothing is deleted without archiving"
+            );
+            return RetentionCfg::Off;
+        }
+    }
     // Precedence: directory, then S3 object storage, then exporter endpoint.
-    let archive = resolve_archive_target(archive_dir, None)
+    let archive = dir_target
         .or_else(|| archive_s3.map(ArchiveTarget::S3))
         .or_else(|| resolve_archive_target(None, archive_endpoint));
     let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
