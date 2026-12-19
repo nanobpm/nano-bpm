@@ -6565,6 +6565,15 @@ impl Journal {
         self.engine.fanout_teardown_continuations()
     }
 
+    /// Sets whether the next commands name the reused definition on an
+    /// identical redeployment (#3080, see
+    /// [`Engine::set_deployment_reused_definition`](nanobpmn_engine_core::Engine::set_deployment_reused_definition)):
+    /// applied as written on every replica from the entry's mark. Reset to the
+    /// current semantics at the entry boundary.
+    pub fn set_deployment_reused_definition(&mut self, enabled: bool) {
+        self.engine.set_deployment_reused_definition(enabled);
+    }
+
     /// The keys of every pending chunked fan-out (#2578), for the standalone
     /// tick to apply one [`continue_fanout`](Self::continue_fanout) per key —
     /// each in its OWN engine-actor turn, so queued client work interleaves
@@ -6684,6 +6693,7 @@ impl Journal {
                 .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
             self.engine.set_adhoc_tool_boundaries(true);
             self.engine.set_adhoc_script_tools(true);
+            self.engine.set_deployment_reused_definition(true);
         }
         // #3558: a fresh engine (snapshot restore, replacement) starts with
         // the teardown continuations off; a local command always runs them,
