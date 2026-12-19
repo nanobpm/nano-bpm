@@ -2008,7 +2008,7 @@ pub fn gather() -> String {
 /// The field set mirrors the advisor's `Snapshot` one-for-one; the caller (the
 /// gateway bin, which depends on both crates) maps it into the advisor's type.
 /// Storage deliberately does **not** depend on the advisor crate — the advisor is a
-/// shared leaf that ProcessOS also links, and the one-way rule is that Nano never
+/// shared leaf that the optimization plane also links, and the one-way rule is that Nano never
 /// links back into a consumer of its metrics.
 ///
 /// Only the console-gated advisor calls this; allowed (not gated) so the narrow
@@ -2700,7 +2700,7 @@ mod tests {
     #[test]
     fn provisioning_signals_read_the_same_values_the_exposition_renders() {
         // The narrow reader must agree with the `/metrics` text the advisor used to
-        // parse — otherwise the console panel and the ProcessOS cockpit would see
+        // parse — otherwise the console panel and the optimization cockpit would see
         // different provisioning numbers for the same instant. Unique labels keep
         // the assertion isolated from the shared registry.
         set_job_type_provisioning("test-provsig-type", 9, 4);

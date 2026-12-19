@@ -528,7 +528,7 @@ fn a_signal_recipient_that_ends_a_parent_cancels_its_child_before_the_next_recip
     assert_parent_end_cancels_child_before_next_recipient(engine);
 }
 
-/// #2584 review r4907687236: tickless drivers (wasm `TestEngine`, processos
+/// #2584 review r4907687236: tickless drivers (wasm `TestEngine`,
 /// simulators) must deliver signals with the SAME semantics as an upgraded
 /// server, not the legacy trigger-all-first order reserved for entries a
 /// pre-#2584 leader wrote.

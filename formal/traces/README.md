@@ -159,15 +159,16 @@ Each harvested test whose deployment + commands map onto the scenario script
 vocabulary becomes `scenarios/h-<Class>-<method>/` (`process.bpmn` +
 `script.json`); the `h-` prefix marks harvested scenarios. **DI:** the
 `Bpmn.createExecutableProcess` builders emit no DI, so the harvester runs the
-harvested XML through processos' layout/DI emitter (`processos layout`, the
-`PROCESSOS_BIN` binary — built automatically when unset). A model that still
+harvested XML through the harness's own JDK-only layout/DI emitter
+(`capture/.../Layout.java`: a layered left-to-right layout that keeps the
+model verbatim and only inserts the diagram). A model that still
 has no complete DI is **not** committed: the test is counted out-of-scope with
 the reason in `harvest/out-of-scope.json`. Goldens are then captured by
 `Capture` from the SAME committed DI-bearing XML, so Zeebe and nano run
 identical models.
 
 `harvest/summary.json` carries the counts (tests seen, harvested, laid out by
-processos, out-of-scope, per class). The nano runner's `corpus_report` test
+`Layout`, out-of-scope, per class). The nano runner's `corpus_report` test
 prints them in CI —
 
 ```

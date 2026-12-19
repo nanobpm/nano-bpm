@@ -63,13 +63,14 @@ final class Scenarios {
             edges.add(bpmnElement);
           }
         }
-        case "sequenceFlow" -> {
+        case "sequenceFlow", "messageFlow" -> {
           if (id != null) {
             needsEdge.add(id);
           }
         }
         default -> {
-          if (FLOW_NODES.contains(name) && id != null) {
+          // A collaboration's pools need shapes too, black-box ones included.
+          if ((FLOW_NODES.contains(name) || "participant".equals(name)) && id != null) {
             needsShape.add(id);
           }
         }
