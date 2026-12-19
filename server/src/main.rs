@@ -42578,6 +42578,27 @@ async fn main() {
                     monitor_server.active_worker_cap.load(Ordering::Relaxed) as i64,
                 );
 
+                // Engine-actor (deepthi) heartbeat per owned partition: the
+                // dead/wedged/idle discriminator for the sustained-load
+                // completion-freeze. Published BEFORE the fallible aggregates
+                // below, so a dead actor (which makes them skip the tick, #3670)
+                // still reports `nanobpm_actor_alive` = 0 instead of a stale 1.
+                let mut any_actor_alive = false;
+                for handle in monitor_server.engine.all() {
+                    let s = handle.stats();
+                    let alive = s.alive.load(std::sync::atomic::Ordering::Relaxed);
+                    any_actor_alive |= alive;
+                    crate::metrics::set_actor_stats(
+                        s.partition,
+                        alive,
+                        s.jobs.load(std::sync::atomic::Ordering::Relaxed),
+                        s.current_job_ms(),
+                        s.hi_depth.load(std::sync::atomic::Ordering::Relaxed),
+                        s.lo_depth.load(std::sync::atomic::Ordering::Relaxed),
+                        s.busy_nanos.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                }
+
                 // A dead partition actor makes the Low-priority aggregates answer
                 // `None` (#3670): skip this tick instead of unwinding the monitor.
                 let Some(activatable) = monitor_server.engine.activatable_job_counts().await else {
@@ -42744,25 +42765,6 @@ async fn main() {
                 // place (never reimplemented in TypeScript). Console builds only.
                 #[cfg(feature = "console")]
                 crate::provisioning::tick();
-
-                // Engine-actor (deepthi) heartbeat per owned partition: the
-                // dead/wedged/idle discriminator for the sustained-load
-                // completion-freeze.
-                let mut any_actor_alive = false;
-                for handle in monitor_server.engine.all() {
-                    let s = handle.stats();
-                    let alive = s.alive.load(std::sync::atomic::Ordering::Relaxed);
-                    any_actor_alive |= alive;
-                    crate::metrics::set_actor_stats(
-                        s.partition,
-                        alive,
-                        s.jobs.load(std::sync::atomic::Ordering::Relaxed),
-                        s.current_job_ms(),
-                        s.hi_depth.load(std::sync::atomic::Ordering::Relaxed),
-                        s.lo_depth.load(std::sync::atomic::Ordering::Relaxed),
-                        s.busy_nanos.load(std::sync::atomic::Ordering::Relaxed),
-                    );
-                }
 
                 // Drain-stall admission guard (options 3+4): derive the drain
                 // throughput (completions/s) and read the active backlog, fold them
