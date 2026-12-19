@@ -1138,13 +1138,17 @@ async fn observer_gateway_forwards_decision_and_conditional_evaluations_to_a_vot
 /// configured observers from a voter set, and never empties it.
 #[test]
 fn voters_without_observers_demotes_only_observers() {
-    assert_eq!(crate::voters_without_observers(&[0, 1, 2], &[3]), None);
-    assert_eq!(
-        crate::voters_without_observers(&[0, 1, 3], &[3]),
-        Some(vec![0, 1])
-    );
-    assert_eq!(crate::voters_without_observers(&[3], &[3]), None);
-    assert_eq!(crate::voters_without_observers(&[], &[3]), None);
+    use crate::voters_without_observers as v;
+    assert_eq!(v(&[0, 1, 2], &[], &[3]), None);
+    assert_eq!(v(&[0, 1, 3], &[], &[3]), Some(vec![0, 1]));
+    assert_eq!(v(&[], &[], &[3]), None);
+    // Sole voter is an observer, no eligible learner: never empty the set.
+    assert_eq!(v(&[3], &[], &[3]), None);
+    assert_eq!(v(&[3], &[(4, 9)], &[3, 4]), None);
+    // Sole voter is an observer: transfer voting to the most caught-up
+    // non-observer learner (ties to the lowest id), never to an observer.
+    assert_eq!(v(&[3], &[(1, 5), (2, 9), (4, 99)], &[3, 4]), Some(vec![2]));
+    assert_eq!(v(&[3], &[(2, 7), (1, 7)], &[3]), Some(vec![1]));
 }
 
 /// #3620 review: the observer reconciliation (whose first step demotes
