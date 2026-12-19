@@ -20702,13 +20702,23 @@ impl ServerImpl {
                     error = %e,
                     "forwarded evaluation outcome unknown; recovering it from the leader"
                 );
-                match self.peer_link(node).await {
-                    Ok(link) => {
-                        link.forward_instance_less_create(command, Some(id), true, deadline)
-                            .await
+                // Only a link that (still) advertises dedupe may carry the
+                // recovery: a node restarted on an older binary would ignore
+                // `recoverOnly` and apply the evaluation again.
+                let recovery = match self.peer_link(node).await {
+                    Ok(link)
+                        if link.supports(
+                            nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
+                        ) =>
+                    {
+                        Some(
+                            link.forward_instance_less_create(command, Some(id), true, deadline)
+                                .await,
+                        )
                     }
-                    Err(_) => Err(e),
-                }
+                    _ => None,
+                };
+                recovered_evaluation_result(e, recovery)
             }
             (first, _) => first,
         };
@@ -37908,6 +37918,22 @@ fn forwarded_evaluation_result(
         }
         Ok(r) => Err(forwarded_evaluation_rejection(r.status, peer_detail(&r))),
         Err(e) => Err(forwarded_evaluation_transport_error(&e)),
+    }
+}
+
+/// Combines an unknown-outcome forward failure with its recovery attempt
+/// (#3692). Only a leader's answer replaces the original error: a skipped
+/// recovery (`None`: no link, or the link lacks dedupe) or ANY recovery
+/// transport failure — even a pre-send `NotSent` — keeps the original
+/// unknown-outcome error, since the first attempt may have committed and a
+/// retryable 503 would invite a duplicate evaluation.
+fn recovered_evaluation_result(
+    first: nano_server_raft::peer::PeerError,
+    recovery: Option<Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>>,
+) -> Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError> {
+    match recovery {
+        Some(Ok(reply)) => Ok(reply),
+        Some(Err(_)) | None => Err(first),
     }
 }
 

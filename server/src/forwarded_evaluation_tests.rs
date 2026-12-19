@@ -187,3 +187,41 @@ async fn a_deduped_forward_applies_once_and_answers_duplicates_and_recoveries() 
         .unwrap_err();
     assert_eq!(err.0, 500);
 }
+
+#[test]
+fn a_failed_or_skipped_recovery_keeps_the_original_unknown_outcome() {
+    use nano_server_raft::peer::{PeerError, PeerResult};
+    // Every recovery transport failure (incl. pre-send NotSent and Connect)
+    // and a skipped recovery (no link / link without dedupe) must keep the
+    // first attempt's unknown outcome: never a retryable 503 (#3692).
+    let firsts = || [PeerError::Closed, PeerError::Timeout];
+    for (i, first) in firsts().into_iter().enumerate() {
+        let expected = forwarded_evaluation_result(Err(first)).err().unwrap().0;
+        assert_ne!(expected, 503);
+        let recoveries = [
+            None,
+            Some(Err(PeerError::NotSent)),
+            Some(Err(PeerError::Connect("down".into()))),
+            Some(Err(PeerError::Closed)),
+            Some(Err(PeerError::Timeout)),
+        ];
+        for recovery in recoveries {
+            let first = firsts().into_iter().nth(i).unwrap();
+            let (status, _) =
+                forwarded_evaluation_result(recovered_evaluation_result(first, recovery))
+                    .err()
+                    .unwrap();
+            assert_eq!(status, expected);
+        }
+    }
+    // A leader answer replaces the error.
+    let ok = recovered_evaluation_result(
+        PeerError::Timeout,
+        Some(Ok(PeerResult {
+            status: 500,
+            body: None,
+        })),
+    )
+    .unwrap();
+    assert_eq!(ok.status, 500);
+}
