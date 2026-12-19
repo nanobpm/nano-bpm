@@ -5285,6 +5285,13 @@ fn build_server(
     ));
     // Tombstones are recorded whether or not cold reads are on, so they are
     // reclaimed against a readable archive either way.
+    // #3051: bind every shard to the archive cold reads serve, whatever the
+    // retention mode, BEFORE the sweeper starts: a boundary counted there
+    // stays usable, a boundary counted in another archive is never reused,
+    // and an unbound or mismatched shard reclaims no tombstones.
+    for (pid, shard, _, _) in &pending {
+        bind_deletion_coverage_archive(shard, *pid, cold_target.as_ref());
+    }
     if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
         spawn_tombstone_sweeper(server.store.clone(), dir.clone());
     }
@@ -5332,10 +5339,6 @@ fn build_server(
         .inflight_remote_owned
         .store(!gauge_plan.reconcile_adjusts_gauge, Ordering::Relaxed);
     for (pid, shard, rx, queued) in pending {
-        // #3051: bind every shard to the archive cold reads serve, whatever
-        // the retention mode, so a boundary counted there stays usable and a
-        // boundary counted in another archive is never reused.
-        bind_deletion_coverage_archive(&shard, pid, cold_target.as_ref());
         // Adaptive (disk-pressure) retention prunes in a dedicated per-shard
         // thread so eviction does not compete for CPU with projection inside the
         // saturated exporter thread. `Off`/`Fixed` need no such thread.

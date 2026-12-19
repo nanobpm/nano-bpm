@@ -2160,6 +2160,11 @@ mod tests {
         seeded(d.path());
         let model = crate::readstore::ReadModel::single_in_memory();
         let shard = model.shards().remove(0).1;
+        assert!(
+            shard
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap()
+        );
         for k in [10u64, 20, 99] {
             shard
                 .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: k }])
@@ -2218,6 +2223,11 @@ mod tests {
         seeded(d.path());
         let model = crate::readstore::ReadModel::single_in_memory();
         let shard = model.shards().remove(0).1;
+        assert!(
+            shard
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap()
+        );
         shard
             .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 99 }])
             .unwrap();
@@ -2313,6 +2323,11 @@ mod tests {
         seeded(d.path());
         let model = crate::readstore::ReadModel::single_in_memory();
         let shard = model.shards().remove(0).1;
+        assert!(
+            shard
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap()
+        );
         shard
             .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 99 }])
             .unwrap();

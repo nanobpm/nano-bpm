@@ -7826,6 +7826,21 @@ impl ReadStore {
         Ok(instance_history_deletion_archive(&conn)?.is_none_or(|m| m == archive_id))
     }
 
+    /// Whether this store may reclaim instance-history tombstones (#3051
+    /// review): only when bound to an archive and that archive is the one
+    /// the coverage boundary was counted in (or none was counted yet).
+    pub fn instance_history_tombstones_reclaimable(&self) -> rusqlite::Result<bool> {
+        let bound = *self
+            .coverage_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bound) = bound else {
+            return Ok(false);
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(instance_history_deletion_archive(&conn)?.is_none_or(|m| m == bound))
+    }
+
     /// Whether this store still awaits its deletion-coverage boundary
     /// (#3046), so the archive manifest should be counted.
     pub fn instance_history_deletion_boundary_pending(&self) -> rusqlite::Result<bool> {
@@ -7843,6 +7858,14 @@ impl ReadStore {
         min_age_ms: u64,
         retained: impl Fn(Key) -> bool,
     ) -> rusqlite::Result<usize> {
+        // #3051 review: tombstones are reclaimed against the archive the
+        // caller swept, which is the archive this process is bound to. Fail
+        // closed when the process is unbound, or bound to an archive other
+        // than the one the coverage boundary was counted in: reclaiming there
+        // would lose tombstones a later switch back to that archive needs.
+        if !self.instance_history_tombstones_reclaimable()? {
+            return Ok(0);
+        }
         let cutoff = now_ms().saturating_sub(min_age_ms);
         // Snapshot the tombstones, then decide retention with the shard's
         // connection released: `retained` may be arbitrarily costly and must
@@ -17664,6 +17687,46 @@ mod definition_xml_tests {
                 .try_instance_history_deletion_covers(BOUNDARY)
                 .unwrap()
         );
+    }
+
+    /// #3051 review: switching A -> B -> A must not lose A's tombstones while
+    /// bound to B: reclamation fails closed on a mismatched (or no) binding,
+    /// so the old tombstone still hides A's archived history on switch-back.
+    #[test]
+    fn tombstones_survive_a_switch_to_another_archive_and_back() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        observe_manifest(&store);
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+            .unwrap();
+        assert!(
+            !store
+                .bind_instance_history_deletion_coverage_archive(22)
+                .unwrap()
+        );
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "an empty archive B must not reclaim A's tombstones"
+        );
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        assert!(store.try_is_instance_history_deleted(5).unwrap());
+        assert!(store.instance_history_tombstones_reclaimable().unwrap());
     }
 
     /// #3051 review: a partial boundary recorded before the archive-identity
@@ -34126,6 +34189,18 @@ mod history_deletion_tests {
         assert!(
             store.try_is_instance_history_deleted(42).unwrap(),
             "after reseed"
+        );
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "#3051: an unbound store reclaims nothing"
+        );
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap()
         );
         // Only 41..=42 is still covered by a retained archive segment.
         let dropped = store
