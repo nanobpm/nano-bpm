@@ -3,6 +3,7 @@
  */
 package io.nanobpm.traces;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -123,5 +124,20 @@ public class ScenariosTest {
     // Two DI shapes sharing an id make every reference to it ambiguous.
     final String dup = MODEL.replace("id=\"end_di\"", "id=\"start_di\"");
     assertThrows(IllegalArgumentException.class, () -> Scenarios.requireDi(dup, DIR));
+  }
+
+  @Test
+  public void rejectsDuplicateIdsAfterReferenceDecoding() {
+    // `start&#95;di`, `start&#x5f;di` and `start_di` are one id to an XML parser.
+    for (final String ref : new String[] {"&#95;", "&#x5f;", "&#x5F;"}) {
+      final String dup = MODEL.replace("id=\"end_di\"", "id=\"start" + ref + "di\"");
+      assertThrows(IllegalArgumentException.class, () -> Scenarios.requireDi(dup, DIR));
+    }
+  }
+
+  @Test
+  public void decodesPredefinedEntitiesAndKeepsUnknownOnes() {
+    assertEquals("a<b>&\"'", Scenarios.decode("a&lt;b&gt;&amp;&quot;&apos;"));
+    assertEquals("x&foo;", Scenarios.decode("x&foo;"));
   }
 }

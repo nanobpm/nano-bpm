@@ -44,9 +44,10 @@ final class Layout {
   private static final Pattern DIAGRAM =
       Pattern.compile(
           "<([\\w.-]+:)?BPMNDiagram\\b(?:[^>]*/>|[\\s\\S]*?</\\1?BPMNDiagram\\s*>)\\s*");
-  /** CDATA sections and comments: their text is content, never markup. */
+  /** CDATA sections, comments and processing instructions: their text is never markup. */
   private static final Pattern OPAQUE =
-      Pattern.compile("<!\\[CDATA\\[[\\s\\S]*?(?:]]>|$)|<!--[\\s\\S]*?(?:-->|$)");
+      Pattern.compile(
+          "<!\\[CDATA\\[[\\s\\S]*?(?:]]>|$)|<!--[\\s\\S]*?(?:-->|$)|<\\?[\\s\\S]*?(?:\\?>|$)");
   private static final Pattern DEFINITIONS_END =
       Pattern.compile("</([\\w.-]+:)?definitions\\s*>");
 
@@ -137,8 +138,8 @@ final class Layout {
   }
 
   /**
-   * Returns {@code xml} with complete BPMN DI covering every flow node and flow: one diagram for
-   * a collaboration's participant processes, and one diagram per process outside it (each such
+   * Returns {@code xml} with complete BPMN DI covering every flow node and flow: one diagram per
+   * collaboration (its pools and their processes), and one diagram per process outside it (each such
    * process, e.g. a call-activity callee, keeps its own plane). Generated DI ids never collide
    * with an id the model keeps, nor with each other.
    */
@@ -148,32 +149,34 @@ final class Layout {
     // Reserve the ids the output keeps (the old diagrams are dropped, so theirs are free).
     final Ids ids = new Ids(parse(stripped));
     final Map<String, Box> boxes = new HashMap<>();
-    int planeY = 0;
     final List<Element> processes = children(doc.getDocumentElement(), Set.of("process"));
     if (processes.isEmpty()) {
       throw new IOException("no bpmn:process to lay out");
     }
     final List<Element> collaborations =
         children(doc.getDocumentElement(), Set.of("collaboration"));
-    // Processes drawn inside a collaboration's pools; any other process gets its own diagram.
-    final Set<String> pooled = new HashSet<>();
-    for (final Element c : collaborations) {
-      for (final Element p : children(c, Set.of("participant"))) {
+    // The collaboration each pooled process is drawn in; any other process gets its own diagram.
+    final Map<String, Integer> pooled = new HashMap<>();
+    for (int ci = 0; ci < collaborations.size(); ci++) {
+      for (final Element p : children(collaborations.get(ci), Set.of("participant"))) {
         if (p.hasAttribute("processRef")) {
-          pooled.add(p.getAttribute("processRef"));
+          pooled.putIfAbsent(p.getAttribute("processRef"), ci);
         }
       }
     }
+    // Each collaboration has its own plane, so its pools stack from that plane's origin.
+    final int[] planeYs = new int[collaborations.size()];
     final List<StringBuilder> shapes = new ArrayList<>();
     final List<List<Element>> flows = new ArrayList<>();
     final List<Box> roots = new ArrayList<>();
     for (final Element process : processes) {
       final List<Element> own = new ArrayList<>();
       final Box root = layoutContainer(process, boxes, own);
-      if (pooled.contains(process.getAttribute("id"))) {
-        // Pools stack in the collaboration's plane.
-        root.offset(PAD, PAD + planeY);
-        planeY += root.h + GAP_Y;
+      final Integer owner = pooled.get(process.getAttribute("id"));
+      if (owner != null) {
+        // Pools stack in their collaboration's plane.
+        root.offset(PAD, PAD + planeYs[owner]);
+        planeYs[owner] += root.h + GAP_Y;
       } else {
         // An unpooled process has a plane of its own.
         root.offset(PAD, PAD);
@@ -201,29 +204,30 @@ final class Layout {
       edges.add(sb);
     }
     final StringBuilder di = new StringBuilder();
-    if (!collaborations.isEmpty()) {
+    for (int ci = 0; ci < collaborations.size(); ci++) {
       final StringBuilder allShapes = new StringBuilder();
       final StringBuilder allEdges = new StringBuilder();
       final List<Element> poolProcesses = new ArrayList<>();
       final List<Box> poolRoots = new ArrayList<>();
       for (int i = 0; i < processes.size(); i++) {
-        if (pooled.contains(processes.get(i).getAttribute("id"))) {
+        if (Integer.valueOf(ci).equals(pooled.get(processes.get(i).getAttribute("id")))) {
           poolProcesses.add(processes.get(i));
           poolRoots.add(roots.get(i));
         }
       }
       collaboration(
-          collaborations, poolProcesses, poolRoots, boxes, planeY, allShapes, allEdges, ids);
+          collaborations.get(ci), poolProcesses, poolRoots, boxes, planeYs[ci], allShapes,
+          allEdges, ids);
       for (int i = 0; i < processes.size(); i++) {
-        if (pooled.contains(processes.get(i).getAttribute("id"))) {
+        if (Integer.valueOf(ci).equals(pooled.get(processes.get(i).getAttribute("id")))) {
           allShapes.append(shapes.get(i));
           allEdges.append(edges.get(i));
         }
       }
-      diagram(di, ids, collaborations.get(0).getAttribute("id"), allShapes, allEdges);
+      diagram(di, ids, collaborations.get(ci).getAttribute("id"), allShapes, allEdges);
     }
     for (int i = 0; i < processes.size(); i++) {
-      if (!pooled.contains(processes.get(i).getAttribute("id"))) {
+      if (!pooled.containsKey(processes.get(i).getAttribute("id"))) {
         diagram(di, ids, processes.get(i).getAttribute("id"), shapes.get(i), edges.get(i));
       }
     }
@@ -236,10 +240,10 @@ final class Layout {
 
   /**
    * Emits a pool per participant (around its process's layout, or below everything for a
-   * black-box pool) and an edge per message flow, for every collaboration in the model.
+   * black-box pool) and an edge per message flow, for one collaboration (its own diagram).
    */
   private static void collaboration(
-      final List<Element> collaborations,
+      final Element collaboration,
       final List<Element> processes,
       final List<Box> roots,
       final Map<String, Box> boxes,
@@ -254,7 +258,8 @@ final class Layout {
     }
     int y = startY;
     final List<Element> messageFlows = new ArrayList<>();
-    for (final Element c : collaborations) {
+    {
+      final Element c = collaboration;
       for (final Element p : children(c, Set.of("participant"))) {
         final Box root = byProcess.remove(p.getAttribute("processRef"));
         final Box pool = new Box(p.getAttribute("id"), "participant");

@@ -243,6 +243,46 @@ public class LayoutTest {
     final String fake = model("") + "<!-- </bpmn:definitions> -->\n";
     final String laidFake = Layout.addDi(fake);
     assertTrue(laidFake.endsWith("</bpmn:definitions>\n<!-- </bpmn:definitions> -->\n"));
+    // Nor is one inside a trailing processing instruction.
+    final String pi = model("") + "<?nano </bpmn:definitions>?>\n";
+    final String laidPi = Layout.addDi(pi);
+    assertTrue(laidPi.endsWith("</bpmn:definitions>\n<?nano </bpmn:definitions>?>\n"));
+    assertTrue(laidPi.indexOf("<bpmndi:BPMNDiagram") < laidPi.indexOf("<?nano"));
+  }
+
+  @Test
+  public void emitsADiagramPerCollaboration() throws IOException {
+    final String collabs =
+        """
+          <bpmn:collaboration id="c">
+            <bpmn:participant id="poolP" processRef="p" />
+          </bpmn:collaboration>
+          <bpmn:collaboration id="c2">
+            <bpmn:participant id="poolQ" processRef="q" />
+          </bpmn:collaboration>
+        """;
+    final String other =
+        """
+          <bpmn:process id="q" isExecutable="true">
+            <bpmn:startEvent id="qStart" />
+            <bpmn:endEvent id="qEnd" />
+            <bpmn:sequenceFlow id="qf" sourceRef="qStart" targetRef="qEnd" />
+          </bpmn:process>
+        """;
+    final String xml =
+        model(other).replace("<bpmn:process id=\"p\"", collabs + "<bpmn:process id=\"p\"");
+    final String laid = Layout.addDi(xml);
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    final int c = laid.indexOf("bpmnElement=\"c\">");
+    final int c2 = laid.indexOf("bpmnElement=\"c2\">");
+    assertTrue("a plane per collaboration", c >= 0 && c2 > c);
+    assertTrue(laid.indexOf("bpmnElement=\"poolP\"") < c2);
+    assertTrue(laid.indexOf("bpmnElement=\"start\"") < c2);
+    assertTrue(laid.indexOf("bpmnElement=\"poolQ\"") > c2);
+    assertTrue(laid.indexOf("bpmnElement=\"qStart\"") > c2);
+    // The second collaboration's plane starts at its own origin.
+    assertTrue(bounds(laid, "qStart")[1] < bounds(laid, "end")[1] + 200);
   }
 
   @Test
