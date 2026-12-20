@@ -14,9 +14,8 @@ import java.util.regex.Pattern;
 /** Scenario-format checks shared in intent with the Rust loader (both reject a model without DI). */
 final class Scenarios {
 
-  private static final Pattern TAG_START = Pattern.compile("<([\\w.-]+:)?(\\w+)[\\s/>]");
-  private static final Pattern COMMENT = Pattern.compile("<!--.*?-->", Pattern.DOTALL);
-  private static final Pattern CDATA = Pattern.compile("<!\\[CDATA\\[.*?\\]\\]>", Pattern.DOTALL);
+  private static final Pattern TAG_START = Pattern.compile("<([\\w.-]+:)?([\\w.-]+)[\\s/>]");
+  private static final Pattern REF = Pattern.compile("&(#x[0-9a-fA-F]+|#[0-9]+|[a-zA-Z]+);");
   private static final Pattern ATTR =
       Pattern.compile("([\\w:.-]+)\\s*=\\s*(\"([^\"]*)\"|'([^']*)')");
 
@@ -41,16 +40,30 @@ final class Scenarios {
     // Strip comments and CDATA sections first: a commented-out tag is not DI coverage, and a
     // tag mentioned inside CDATA (e.g. documentation showing example XML) is character data,
     // not a real element — the Rust loader's tokenizer treats both as text.
-    final String doc = CDATA.matcher(COMMENT.matcher(xml).replaceAll("")).replaceAll("");
+    // One lexical pass (the earliest marker wins), so a `<!--` inside a processing instruction
+    // or CDATA section cannot swallow real elements up to a later comment's end.
+    final StringBuilder text = new StringBuilder();
+    int from = 0;
+    for (final int[] r : Layout.opaqueRanges(xml)) {
+      text.append(xml, from, r[0]);
+      from = r[1];
+    }
+    final String doc = text.append(xml, from, xml.length()).toString();
     boolean plane = false;
     final Set<String> shapes = new TreeSet<>();
     final Set<String> edges = new TreeSet<>();
     final Set<String> needsShape = new TreeSet<>();
     final Set<String> needsEdge = new TreeSet<>();
+    final Set<String> ids = new TreeSet<>();
+    final Set<String> duplicates = new TreeSet<>();
     for (final String[] tag : startTags(doc)) {
       final String name = tag[0];
       final String id = tag[1];
       final String bpmnElement = tag[2];
+      // A repeated id makes every reference to it (bpmnElement, sourceRef, ...) ambiguous.
+      if (id != null && !ids.add(id)) {
+        duplicates.add(id);
+      }
       switch (name) {
         case "BPMNPlane" -> plane = true;
         case "BPMNShape" -> {
@@ -75,6 +88,10 @@ final class Scenarios {
           }
         }
       }
+    }
+    if (!duplicates.isEmpty()) {
+      throw new IllegalArgumentException(
+          scenario + ": process.bpmn has duplicate ids: " + duplicates);
     }
     final Set<String> missing = new TreeSet<>(needsShape);
     missing.removeAll(shapes);
@@ -110,7 +127,8 @@ final class Scenarios {
       final Matcher attrs = ATTR.matcher(xml.substring(m.end() - 1, end));
       while (attrs.find()) {
         final String key = attrs.group(1);
-        final String value = attrs.group(3) != null ? attrs.group(3) : attrs.group(4);
+        // Compare ids as an XML parser sees them: `a&#95;b` and `a_b` are the same id.
+        final String value = decode(attrs.group(3) != null ? attrs.group(3) : attrs.group(4));
         if ("id".equals(key)) {
           id = value;
         } else if ("bpmnElement".equals(key)) {
@@ -123,8 +141,41 @@ final class Scenarios {
     return out;
   }
 
+  /** Resolves character references and the predefined entities in an attribute value. */
+  static String decode(final String raw) {
+    final Matcher m = REF.matcher(raw);
+    final StringBuilder out = new StringBuilder();
+    while (m.find()) {
+      final String ref = m.group(1);
+      String rep;
+      try {
+        rep =
+            switch (ref) {
+              case "lt" -> "<";
+              case "gt" -> ">";
+              case "amp" -> "&";
+              case "quot" -> "\"";
+              case "apos" -> "'";
+              default -> {
+                if (ref.startsWith("#x")) {
+                  yield Character.toString(Integer.parseInt(ref.substring(2), 16));
+                } else if (ref.startsWith("#")) {
+                  yield Character.toString(Integer.parseInt(ref.substring(1)));
+                }
+                yield m.group();
+              }
+            };
+      } catch (IllegalArgumentException e) {
+        rep = m.group();
+      }
+      m.appendReplacement(out, Matcher.quoteReplacement(rep));
+    }
+    m.appendTail(out);
+    return out.toString();
+  }
+
   /** Index of the {@code >} closing the tag that starts before {@code from}, or -1 if unclosed. */
-  private static int tagEnd(final String xml, final int from) {
+  static int tagEnd(final String xml, final int from) {
     char quote = 0;
     for (int i = from; i < xml.length(); i++) {
       final char c = xml.charAt(i);
