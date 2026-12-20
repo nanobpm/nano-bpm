@@ -210,8 +210,9 @@ impl ServerImpl {
         }))
     }
 
-    /// `totalItems` of a layer search: an index-only `COUNT(*)` per shard when
-    /// every predicate is pushed down; otherwise the matcher runs over at most
+    /// `totalItems` of a layer search: an index-only `COUNT(*)` capped at
+    /// [`COUNT_SCAN_CAP`] per shard when every predicate is pushed down;
+    /// otherwise the matcher runs over at most
     /// [`COUNT_SCAN_CAP`] candidates per shard, and a capped count is reported
     /// as a lower bound (`hasMoreTotalItems`).
     fn layer_total(
@@ -237,7 +238,7 @@ impl ServerImpl {
         for (_, shard) in self.store.shards() {
             let n = shard.with_read_conn(|conn| {
                 if !residual {
-                    return Ok((ei_q::count(conn, &pushed)?, true));
+                    return ei_q::count_capped(conn, &pushed, COUNT_SCAN_CAP);
                 }
                 let q = rq::compile(&ei_q::ELEMENT_INSTANCES, &pushed, None, pushed.limit)?;
                 let mut stmt = conn.prepare(&q.sql)?;
@@ -491,7 +492,7 @@ use nanobpmn_read_model::query::{self as rq, resources::element_instances as ei_
 /// Row budget of one search page per shard (phase-1 rows the walk may scan).
 const SEARCH_ROW_BUDGET: usize = 50_000;
 /// Candidates the matcher may examine per shard to count a residual search.
-const COUNT_SCAN_CAP: usize = 10_000;
+const COUNT_SCAN_CAP: usize = ei_q::COUNT_SCAN_CAP;
 
 /// Sort fields the layer serves; the rest sort in memory (the fallback).
 const LAYER_SORT_FIELDS: &[&str] = &[

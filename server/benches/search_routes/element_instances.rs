@@ -13,9 +13,14 @@ use super::{
     PAGE, ProbeOutcome, SEARCH_BUDGET_MS, SearchRoute, fixture_keys, outcome, unbenchmarked,
 };
 
-/// The handler's unfiltered first page: a keyset key walk, then one
-/// primary-key read per returned row.
+/// The handler's unfiltered first page: the capped `totalItems` count, a
+/// keyset key walk, then one primary-key read per returned row.
 fn search_page(s: &ReadStore) -> ProbeOutcome {
+    let Ok((counted, _)) = s.with_read_conn(|conn| {
+        ei_q::count_capped(conn, &QuerySpec::default(), ei_q::COUNT_SCAN_CAP)
+    }) else {
+        return ProbeOutcome::default();
+    };
     let spec = QuerySpec {
         limit: PAGE as usize,
         ..QuerySpec::default()
@@ -32,7 +37,7 @@ fn search_page(s: &ReadStore) -> ProbeOutcome {
     let rows = s
         .with_read_conn(|conn| ei_q::fetch(conn, &page.items))
         .map_or(0, |r| r.len());
-    outcome(stats.rows_scanned as usize + rows, rows)
+    outcome(stats.rows_scanned as usize + counted as usize + rows, rows)
 }
 
 /// The handler's `GROUP BY` over one instance's covering index.

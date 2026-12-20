@@ -256,6 +256,42 @@ pub fn count_sql(select: &str) -> String {
     format!("SELECT COUNT(*){}", select.get(from..end).unwrap_or(""))
 }
 
+/// Candidates a search may examine per shard to compute `totalItems`; the
+/// single source for the handler and its benchmark probe.
+pub const COUNT_SCAN_CAP: usize = 10_000;
+
+/// [`count`] bounded to `cap`: SQLite stops after `cap + 1` matching index
+/// entries, so a broad pushed-down filter costs at most `cap + 1` steps.
+/// Returns `(min(n, cap), n <= cap)`; `false` means the total is a lower
+/// bound (`hasMoreTotalItems`).
+pub fn count_capped(
+    conn: &Connection,
+    spec: &QuerySpec,
+    cap: usize,
+) -> Result<(u64, bool), ReadModelError> {
+    let spec = QuerySpec {
+        cursor: None,
+        sort: None,
+        ..spec.clone()
+    };
+    let q = compile(&ELEMENT_INSTANCES, &spec, None, 0)?;
+    let params = q
+        .params
+        .get(..q.params.len().saturating_sub(1))
+        .unwrap_or(&[]);
+    let from = q.sql.find(" FROM ").unwrap_or(0);
+    let end = q.sql.rfind(" ORDER BY ").unwrap_or(q.sql.len());
+    let limit = i64::try_from(cap).unwrap_or(i64::MAX).saturating_add(1);
+    let sql = format!(
+        "SELECT COUNT(*) FROM (SELECT 1{} LIMIT {limit})",
+        q.sql.get(from..end).unwrap_or("")
+    );
+    let n: i64 = conn.query_row(&sql, params_from_iter(params.iter()), |r| r.get(0))?;
+    let n = u64::try_from(n).unwrap_or(0);
+    let cap = u64::try_from(cap).unwrap_or(u64::MAX);
+    Ok((n.min(cap), n <= cap))
+}
+
 /// Per-element counters of one process instance's element instances.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct ElementCounts {
@@ -636,6 +672,31 @@ mod tests {
                 }
             }
             assert_eq!(count(c, &QuerySpec::default()).unwrap(), rows.len() as u64);
+        });
+    }
+
+    /// `count_capped` agrees with `count` below the cap and reports a lower
+    /// bound (never more than `cap`) at or above it.
+    #[test]
+    fn count_capped_bounds_the_total() {
+        with_rows(|c, rows| {
+            let n = rows.len() as u64;
+            assert!(n >= 2, "fixture too small");
+            let spec = QuerySpec::default();
+            assert_eq!(count_capped(c, &spec, rows.len()).unwrap(), (n, true));
+            assert_eq!(count_capped(c, &spec, rows.len() + 5).unwrap(), (n, true));
+            assert_eq!(count_capped(c, &spec, 1).unwrap(), (1, false));
+            assert_eq!(count_capped(c, &spec, 0).unwrap(), (0, false));
+            for f in fields() {
+                for v in samples(f, rows) {
+                    let spec = QuerySpec {
+                        predicates: vec![Predicate::new(f.name, Op::Eq, vec![v])],
+                        ..QuerySpec::default()
+                    };
+                    let exact = count(c, &spec).unwrap();
+                    assert_eq!(count_capped(c, &spec, 10_000).unwrap(), (exact, true));
+                }
+            }
         });
     }
 
