@@ -143,5 +143,7 @@ test('check.sh retries the kani install and bundle download, not the proof (#291
   const sh = readFileSync(join(root, 'formal/kani/check.sh'), 'utf8');
   assert.match(sh, /net_retry \d+ \d+ cargo install --locked kani-verifier/);
   assert.match(sh, /net_retry \d+ \d+ cargo kani setup/);
+  // A failed version probe may leave a partial ~/.kani from an implicit setup: clear it.
+  assert.match(sh, /cargo kani --version[^\n]*\n(?:\s*#[^\n]*\n)*\s*rm -rf "\$HOME\/\.kani"/);
   assert.equal((sh.match(/net_retry \d/g) || []).length, 2, 'only the two network setup steps may retry');
 });

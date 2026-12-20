@@ -173,6 +173,10 @@ setup_failed() { # message
 command -v setsid >/dev/null || setup_failed "setsid (util-linux) not found; check.sh is Linux-only (memguard needs it)"
 cap_kb=$(( mem_total_kb * MAX_RSS_PCT / 100 ))
 if ! cargo kani --version 2>/dev/null | grep -q "$KANI_VERSION"; then
+  # `cargo kani --version` can itself trigger first-time setup; a failed
+  # download leaves a partial ~/.kani that the directory check below would
+  # trust. Clear it so the explicit, retried setup always runs (#2916).
+  rm -rf "$HOME/.kani"
   net_retry 4 5 cargo install --locked kani-verifier --version "$KANI_VERSION" || setup_failed "cargo install kani-verifier $KANI_VERSION failed"
 fi
 # Kani's backing Rust toolchain lives under ~/.rustup and is only symlinked
