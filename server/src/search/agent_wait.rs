@@ -94,6 +94,19 @@ impl ServerImpl {
         wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
         instance: Option<u64>,
     ) -> Vec<WaitState> {
+        self.collect_wait_states_counted(wants, instance).0
+    }
+
+    /// [`collect_wait_states`](Self::collect_wait_states) plus the number of
+    /// raw source rows read — counted **before** the projection drops rows
+    /// that are not a selected wait state (e.g. event waits of an unselected
+    /// kind, read because any event kind was selected), so a search's
+    /// scanned-row metric reports what was actually read (#3830).
+    pub(crate) fn collect_wait_states_counted(
+        &self,
+        wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
+        instance: Option<u64>,
+    ) -> (Vec<WaitState>, usize) {
         let kinds = wait_kinds(wants);
         let mut rows: Vec<readstore::OpenWait> = Vec::new();
         // Only open rows are read (the open-row partial indexes, #3634).
@@ -120,16 +133,20 @@ impl ServerImpl {
                     .map(readstore::OpenWait::UserTask),
             );
         }
+        // Event-wait rows with an unrecognised `wait_type` are dropped by the
+        // reader, so its raw-row count is carried separately (#3830 review).
+        let mut dropped_event_rows = 0usize;
         if kinds.timer || kinds.signal || kinds.condition {
-            let waits = match instance {
-                Some(k) => self.store.event_waits_of_instance(k),
-                None => self.store.event_waits(),
-            };
+            let (waits, raw) = self.store.event_waits_counted(instance);
+            dropped_event_rows = raw.saturating_sub(waits.len());
             rows.extend(waits.into_iter().map(readstore::OpenWait::Event));
         }
-        rows.into_iter()
+        let read = rows.len().saturating_add(dropped_event_rows);
+        let states = rows
+            .into_iter()
             .filter_map(|row| self.wait_state_of(row, kinds))
-            .collect()
+            .collect();
+        (states, read)
     }
 
     /// The wait state one open source row projects, or `None` when the row
@@ -327,6 +344,42 @@ impl ServerImpl {
     ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
         use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
 
+        // Per-route metrics + slow-query WARN (#3641, #3830): every source
+        // row read counts as scanned, the page items as returned. A rejected
+        // request (400) is observed too, with zero rows returned.
+        let started = std::time::Instant::now();
+        let scanned = std::sync::atomic::AtomicUsize::new(0);
+        let observe = |returned: usize| {
+            crate::search::observe_query(
+                "searchElementInstanceWaitStates",
+                &nanobpmn_read_model::query::QueryStats {
+                    rows_scanned: scanned.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                    rows_returned: returned as u64,
+                    ..Default::default()
+                },
+                started.elapsed(),
+            );
+        };
+        let response = self
+            .search_element_instance_wait_states_observed(body, &scanned)
+            .await;
+        let returned = match &response {
+            Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(r)) => r.items.len(),
+            _ => 0,
+        };
+        observe(returned);
+        response
+    }
+
+    /// The wait-states search body; adds every source row it reads to
+    /// `scanned` for the route's metrics.
+    async fn search_element_instance_wait_states_observed(
+        &self,
+        body: &Option<models::ElementInstanceWaitStateQuery>,
+        scanned: &std::sync::atomic::AtomicUsize,
+    ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
+        use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
 
         // Whether a wait-state source can contribute any row under the current
@@ -440,9 +493,9 @@ impl ServerImpl {
             // filter that rejects rows widens later chunks (bounded).
             let mut chunk = limit.saturating_add(1);
             loop {
-                let rows = self
+                let (rows, read) = self
                     .store
-                    .open_waits_page(&readstore::OpenWaitQuery {
+                    .open_waits_page_counted(&readstore::OpenWaitQuery {
                         instances,
                         kinds,
                         after: cursor,
@@ -450,6 +503,9 @@ impl ServerImpl {
                     })
                     .map_err(|_| ())?;
                 let exhausted = rows.len() < chunk;
+                // Rows read before the per-source and per-shard merges
+                // truncated them to the chunk (#3830).
+                scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
                 for row in rows {
                     cursor = Some(row.order_key());
                     let Some(ws) = self.wait_state_of(row, kinds) else {
@@ -506,13 +562,25 @@ impl ServerImpl {
         // trees') rows through the `instance_key` indexes instead of every
         // open wait state. The post-collection filter below still applies the
         // full predicate, so this only narrows what is read, never the result.
-        let states: Vec<WaitState> = match scope {
-            Some(instances) => instances
-                .into_iter()
-                .flat_map(|k| self.collect_wait_states(&wants, Some(k)))
-                .collect(),
-            None => self.collect_wait_states(&wants, None),
-        };
+        // Count the raw source rows read, before projection drops the rows
+        // that are not a selected wait state (#3830).
+        let mut states: Vec<WaitState> = Vec::new();
+        let mut read = 0usize;
+        match scope {
+            Some(instances) => {
+                for k in instances {
+                    let (s, n) = self.collect_wait_states_counted(&wants, Some(k));
+                    states.extend(s);
+                    read = read.saturating_add(n);
+                }
+            }
+            None => {
+                let (s, n) = self.collect_wait_states_counted(&wants, None);
+                states = s;
+                read = n;
+            }
+        }
+        scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
         let mut matched: Vec<WaitState> = states.into_iter().filter(|ws| matches(ws)).collect();
 
         // Sort by the requested fields (the shared search sort); the element
