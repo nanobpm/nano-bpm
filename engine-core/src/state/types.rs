@@ -4366,6 +4366,11 @@ pub struct State {
     /// snapshots load `Exporting`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub exporting_phase: crate::ExportingPhase,
+    /// The revision of the last applied exporting-phase request (#3427),
+    /// derived only from [`crate::Event::ExportingPhaseSet`]; an older
+    /// request is ignored. `serde(default)`: older snapshots load 0.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exporting_revision: u64,
     /// Retained child outputs of call-activity releases not yet consumed
     /// (#2118), keyed by the parent's call-activity element-instance key.
     /// A **replicated** record derived only from

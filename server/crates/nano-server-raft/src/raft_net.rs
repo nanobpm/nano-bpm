@@ -941,8 +941,8 @@ pub fn required_features_for_with(
         FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_EVENT_GATEWAY_RUNTIME,
-        FEATURE_EXPORTING_CONTROL, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
-        FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+        FEATURE_EXPORTING_CONTROL, FEATURE_EXPORTING_REVISION, FEATURE_FAIL_JOB_VARIABLES,
+        FEATURE_FANOUT_BOUNDS, FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
         FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
         FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_MESSAGE_CORRELATION_AUTHZ,
@@ -1177,6 +1177,13 @@ pub fn required_features_for_with(
             ) && !required.contains(&FEATURE_MESSAGE_CORRELATION_AUTHZ)
             {
                 required.push(FEATURE_MESSAGE_CORRELATION_AUTHZ);
+            }
+            // #3427: a legacy exporting-control peer discards the revision
+            // and would apply the command with different semantics.
+            if matches!(item.command, Command::SetExportingPhase { revision, .. } if revision != 0)
+                && !required.contains(&FEATURE_EXPORTING_REVISION)
+            {
+                required.push(FEATURE_EXPORTING_REVISION);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -1445,6 +1452,39 @@ mod codec_tests {
             vec![nano_falcon_protocol::cluster_join::FEATURE_STORED_VALUE_BOUNDS]
         );
         assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #3427: a revision-bearing exporting-phase entry never ships to a peer
+    /// that would discard the revision; a revision-0 (legacy) one needs only
+    /// exporting control.
+    #[test]
+    fn a_revisioned_exporting_phase_entry_requires_exporting_revision() {
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_EXPORTING_CONTROL as EC, FEATURE_EXPORTING_REVISION as ER,
+        };
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |revision| {
+            let item = crate::raft::ReplicatedCommand::new(
+                Command::SetExportingPhase {
+                    phase: ExportingPhase::Paused,
+                    revision,
+                },
+                0,
+            );
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        let with = required_features_for(&req(7));
+        assert!(with.contains(&ER) && with.contains(&EC), "{with:?}");
+        assert_eq!(required_features_for(&req(0)), vec![EC]);
     }
 
     /// #2750: a deploy or install entry carrying a model shape newer than a

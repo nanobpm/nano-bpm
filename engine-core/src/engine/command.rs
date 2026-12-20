@@ -5947,10 +5947,16 @@ impl Engine {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
                 }
             }
-            Command::SetExportingPhase { phase } => {
+            Command::SetExportingPhase { phase, revision } => {
                 // Idempotent (#3276): a repeat of the current phase is a no-op.
-                if exporting_phase::phase_changes(self.state.exporting_phase, phase) {
-                    self.emit(&mut log, Event::ExportingPhaseSet { phase });
+                // A stale revision is ignored (#3427).
+                if exporting_phase::applies(
+                    self.state.exporting_phase,
+                    self.state.exporting_revision,
+                    phase,
+                    revision,
+                ) {
+                    self.emit(&mut log, Event::ExportingPhaseSet { phase, revision });
                 }
             }
             Command::ActivateDeploymentInstallStaging {} => {

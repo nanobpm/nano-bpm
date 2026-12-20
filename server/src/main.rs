@@ -2843,7 +2843,9 @@ pub struct ServerImpl {
     cluster_variable_writes: Arc<tokio::sync::Mutex<()>>,
     /// Serializes this gateway's exporting pause/resume fan-outs (#3276), so
     /// two concurrent requests never interleave their per-partition writes.
-    exporting_phase_writes: Arc<tokio::sync::Mutex<()>>,
+    /// Holds the last revision this gateway issued (#3427), so its own
+    /// revisions are strictly increasing even when the clock steps back.
+    exporting_phase_writes: Arc<tokio::sync::Mutex<u64>>,
     /// The secret provider trusted `camunda.secrets.<name>` references resolve
     /// against at job activation (#1640, env-pointer store — ADR 0027 §5).
     /// `None` unless the operator opted in via
@@ -3586,7 +3588,7 @@ impl ServerImpl {
             deferred_history_cleanups_in_flight: Arc::default(),
             deferred_history_cleanup_retries: Arc::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
-            exporting_phase_writes: Arc::new(tokio::sync::Mutex::new(())),
+            exporting_phase_writes: Arc::new(tokio::sync::Mutex::new(0)),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
             usage_page_snapshot: Arc::default(),
@@ -35888,7 +35890,7 @@ impl ServerImpl {
         use nanobpmn_engine_core::AggregatedExportingPhase as A;
         let mut phases = Vec::new();
         for p in 0..self.engine.partition_count() as u64 {
-            match self.exporting_phase_on(p, None).await {
+            match self.exporting_phase_on(p, None, 0).await {
                 Ok(phase) => phases.push(phase),
                 // A `403` (no `EXPORTER:PAUSE`, #3276 review) stays FORBIDDEN
                 // and reveals no phase; anything else is unavailability.
@@ -35959,6 +35961,14 @@ impl ServerImpl {
     /// [`falcon::cluster_join::FEATURE_EXPORTING_CONTROL`] (rolling upgrade).
     /// Idempotent per partition, so an interrupted fan-out converges on retry
     /// (the status reads `MIXED` until it does).
+    ///
+    /// The mutex serializes fan-outs from THIS gateway only. Across gateways
+    /// (#3427) each request carries a revision ([`next_exporting_revision`]:
+    /// wall-clock milliseconds with this node's id in the low bits, so it is
+    /// strictly increasing per gateway and unique across gateways) and every
+    /// partition ignores a revision older than the one it last applied, so a
+    /// stale fan-out still in flight cannot overwrite a newer one: the
+    /// partitions converge on the request with the highest revision.
     async fn set_exporting_phase_everywhere(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
@@ -35968,7 +35978,7 @@ impl ServerImpl {
             legacy_journal_in_use(),
             self.engine.partition_count() as u64,
         )?;
-        let _serialized = self.exporting_phase_writes.lock().await;
+        let mut last_revision = self.exporting_phase_writes.lock().await;
         // Every cluster member, not just static partition owners: with one
         // partition at RF 3 the owner set is this node alone, yet every
         // replica applies the record.
@@ -35976,6 +35986,10 @@ impl ServerImpl {
             .peers
             .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_CONTROL)
             .await
+            || !self
+                .peers
+                .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_REVISION)
+                .await
         {
             return Err((
                 503,
@@ -35984,10 +35998,39 @@ impl ServerImpl {
                     .to_string(),
             ));
         }
-        for p in 0..self.engine.partition_count() as u64 {
-            self.exporting_phase_on(p, Some(phase)).await?;
+        // A partition that rejects the revision as stale (this gateway's
+        // in-memory counter restarted below a persisted revision, e.g. after a
+        // clock step back across a restart) reports its floor; re-mint above
+        // it and redo the fan-out (idempotent per partition). Bounded: each
+        // retry's revision exceeds every floor seen so far.
+        let node_id = u64::from(self.engine.topology().node_id);
+        let mut attempts = 0u32;
+        'fanout: loop {
+            let revision = next_exporting_revision(unix_millis_now(), *last_revision, node_id);
+            *last_revision = revision;
+            for p in 0..self.engine.partition_count() as u64 {
+                match self.exporting_phase_on(p, Some(phase), revision).await {
+                    Ok(_) => {}
+                    Err((409, detail)) => {
+                        let Some(floor) = parse_stale_exporting_revision(&detail) else {
+                            return Err((409, detail));
+                        };
+                        *last_revision = (*last_revision).max(floor);
+                        // Re-mint only while NO partition has been written in
+                        // this fan-out: once one has, a stale reply means a
+                        // newer request overtook this one mid-fan-out, and
+                        // re-minting would undo it (#3427 review). Stay fenced.
+                        if p != 0 || attempts >= EXPORTING_REVISION_REMINT_ATTEMPTS {
+                            return Err((409, detail));
+                        }
+                        attempts += 1;
+                        continue 'fanout;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
     /// Sets (`Some`) and/or reads the replicated exporting phase of global
@@ -35998,13 +36041,14 @@ impl ServerImpl {
         &self,
         p: u64,
         phase: Option<nanobpmn_engine_core::ExportingPhase>,
+        revision: u64,
     ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         let Some(node) = self.route_by_leader(key) else {
-            return self.exporting_phase_local(p, phase).await;
+            return self.exporting_phase_local(p, phase, revision).await;
         };
         let link = self.peer_link(node).await?;
-        match link.exporting_phase(p, phase).await {
+        match link.exporting_phase(p, phase, revision).await {
             Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
                 .map_err(|e| (502, format!("malformed exporting-phase reply: {e}"))),
             Ok(r) => Err((r.status, peer_detail(&r))),
@@ -36019,6 +36063,7 @@ impl ServerImpl {
         &self,
         p: u64,
         phase: Option<nanobpmn_engine_core::ExportingPhase>,
+        revision: u64,
     ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         if let Some(phase) = phase {
@@ -36029,14 +36074,45 @@ impl ServerImpl {
                 legacy_journal_in_use(),
                 self.engine.partition_count() as u64,
             )?;
-            let (_events, commit) = self
+            let (events, commit) = self
                 .apply_partition_command_durable_ref(
                     key,
-                    Command::SetExportingPhase { phase },
+                    Command::SetExportingPhase { phase, revision },
                     None,
                 )
                 .await?;
             commit.wait().await;
+            // Only the phase event proves the change applied: an ignored
+            // command can still emit unrelated events (protocol activation
+            // latches from `finish_drained_command`), #3427 review.
+            let applied = events
+                .iter()
+                .any(|e| matches!(e, nanobpmn_engine_core::Event::ExportingPhaseSet { .. }));
+            if !applied {
+                // Ignored: either a repeat of the current phase (success) or a
+                // stale revision (#3427 review) — e.g. the issuing gateway
+                // restarted and its clock stepped back. Never report a stale
+                // change as applied: return the partition's floor so the
+                // gateway can re-mint above it.
+                let current = match self.engine_handle_for(p) {
+                    Some(h) => {
+                        h.try_with(|j| {
+                            (
+                                j.engine().exporting_phase(),
+                                j.engine().exporting_revision(),
+                            )
+                        })
+                        .await
+                    }
+                    None => None,
+                };
+                if let Some((current_phase, floor)) = current
+                    && current_phase != phase
+                    && floor > revision
+                {
+                    return Err((409, stale_exporting_revision_detail(floor)));
+                }
+            }
             return Ok(phase);
         }
         // A former leader reached through stale routing must not serve a
@@ -41336,6 +41412,53 @@ fn check_cluster_variable_journal_mode(
         ));
     }
     Ok(())
+}
+
+/// Low bits of an exporting revision reserved for the issuing node's id.
+const EXPORTING_REVISION_NODE_BITS: u32 = 16;
+
+/// The revision of a new exporting pause/resume request (#3427): the
+/// wall-clock time in milliseconds in the high bits and the issuing node's id
+/// in the low [`EXPORTING_REVISION_NODE_BITS`], bumped past the last revision
+/// this gateway issued so its own requests are strictly increasing even if the
+/// clock steps back. The node id makes revisions from different gateways
+/// unique (totally ordered by clock, then node), so two concurrent requests in
+/// the same millisecond never tie: partitions ignore a revision older than
+/// the one they last applied, and every partition picks the same winner.
+fn next_exporting_revision(now_millis: u64, last: u64, node_id: u64) -> u64 {
+    let mask = (1u64 << EXPORTING_REVISION_NODE_BITS) - 1;
+    let node = node_id & mask;
+    let tick = now_millis.max((last >> EXPORTING_REVISION_NODE_BITS).saturating_add(1));
+    let tick = tick.min(u64::MAX >> EXPORTING_REVISION_NODE_BITS);
+    (tick << EXPORTING_REVISION_NODE_BITS) | node
+}
+
+/// How many times one pause/resume request re-mints its revision above a
+/// partition's stale-revision floor (#3427) before surfacing the 409.
+const EXPORTING_REVISION_REMINT_ATTEMPTS: u32 = 3;
+
+const STALE_EXPORTING_REVISION_PREFIX: &str = "stale exporting revision; partition floor=";
+
+/// The 409 detail a partition returns when it ignored an exporting-phase
+/// change as older than its persisted revision (#3427). Paired with
+/// [`parse_stale_exporting_revision`]: the one format, crossing peer frames.
+fn stale_exporting_revision_detail(floor: u64) -> String {
+    format!("{STALE_EXPORTING_REVISION_PREFIX}{floor}")
+}
+
+/// Inverse of [`stale_exporting_revision_detail`]; `None` for any other 409.
+fn parse_stale_exporting_revision(detail: &str) -> Option<u64> {
+    detail
+        .strip_prefix(STALE_EXPORTING_REVISION_PREFIX)?
+        .parse()
+        .ok()
+}
+
+fn unix_millis_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Admission check for a replicated exporting-phase change (#3276), run

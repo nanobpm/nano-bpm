@@ -13,6 +13,7 @@ fn set_exporting_phase_is_idempotent_and_survives_replay_and_snapshot() {
     let noop = engine
         .apply_command(Command::SetExportingPhase {
             phase: ExportingPhase::Exporting,
+            revision: 0,
         })
         .unwrap();
     assert!(noop.is_empty(), "{noop:?}");
@@ -21,12 +22,14 @@ fn set_exporting_phase_is_idempotent_and_survives_replay_and_snapshot() {
     let paused = engine
         .apply_command(Command::SetExportingPhase {
             phase: ExportingPhase::Paused,
+            revision: 0,
         })
         .unwrap();
     assert_eq!(
         paused,
         vec![Event::ExportingPhaseSet {
-            phase: ExportingPhase::Paused
+            phase: ExportingPhase::Paused,
+            revision: 0
         }]
     );
     journal.extend(paused.clone());
@@ -36,6 +39,7 @@ fn set_exporting_phase_is_idempotent_and_survives_replay_and_snapshot() {
     let repeat = engine
         .apply_command(Command::SetExportingPhase {
             phase: ExportingPhase::Paused,
+            revision: 0,
         })
         .unwrap();
     assert!(repeat.is_empty(), "{repeat:?}");
@@ -58,9 +62,12 @@ fn set_exporting_phase_is_idempotent_and_survives_replay_and_snapshot() {
     // Soft pause, then resume.
     for phase in [ExportingPhase::SoftPaused, ExportingPhase::Exporting] {
         let events = engine
-            .apply_command(Command::SetExportingPhase { phase })
+            .apply_command(Command::SetExportingPhase { phase, revision: 0 })
             .unwrap();
-        assert_eq!(events, vec![Event::ExportingPhaseSet { phase }]);
+        assert_eq!(
+            events,
+            vec![Event::ExportingPhaseSet { phase, revision: 0 }]
+        );
         journal.extend(events);
         assert_eq!(engine.exporting_phase(), phase);
     }
@@ -76,12 +83,15 @@ fn replicas_agree_on_the_exporting_phase() {
     let commands = [
         Command::SetExportingPhase {
             phase: ExportingPhase::SoftPaused,
+            revision: 0,
         },
         Command::SetExportingPhase {
             phase: ExportingPhase::SoftPaused,
+            revision: 0,
         },
         Command::SetExportingPhase {
             phase: ExportingPhase::Paused,
+            revision: 0,
         },
     ];
     let outcomes: Vec<Vec<_>> = (0..2)
@@ -97,4 +107,41 @@ fn replicas_agree_on_the_exporting_phase() {
         })
         .collect();
     assert_eq!(outcomes[0], outcomes[1]);
+}
+
+/// #3427: two concurrent fan-outs (a pause at revision 1, a resume at
+/// revision 2) reach the partitions in different orders. The stale pause
+/// arriving after the resume is ignored, so every partition converges on the
+/// newer request instead of the cluster staying `Mixed`.
+#[test]
+fn a_stale_revision_cannot_overwrite_a_newer_one() {
+    let pause = Command::SetExportingPhase {
+        phase: ExportingPhase::Paused,
+        revision: 1,
+    };
+    let resume = Command::SetExportingPhase {
+        phase: ExportingPhase::Exporting,
+        revision: 2,
+    };
+    // Partition 0: pause, then resume. Partition 1: resume, then the stale pause.
+    let mut p0 = Engine::new();
+    p0.apply_command(pause.clone()).unwrap();
+    p0.apply_command(resume.clone()).unwrap();
+    let mut p1 = Engine::new();
+    // The resume does not change the phase but still records its revision.
+    assert_eq!(
+        p1.apply_command(resume).unwrap(),
+        vec![Event::ExportingPhaseSet {
+            phase: ExportingPhase::Exporting,
+            revision: 2
+        }]
+    );
+    assert!(p1.apply_command(pause.clone()).unwrap().is_empty());
+    assert_eq!(
+        crate::aggregate_exporting_phases(&[p0.exporting_phase(), p1.exporting_phase()]),
+        crate::AggregatedExportingPhase::Exporting
+    );
+    // The fence survives a snapshot.
+    let mut restored = Engine::from_snapshot(p1.snapshot());
+    assert!(restored.apply_command(pause).unwrap().is_empty());
 }
