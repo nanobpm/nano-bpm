@@ -612,11 +612,18 @@ fn help_indicates_data(help: &str) -> bool {
 /// upgrade instruction rather than serving an unhardened datasource.
 pub(crate) const URBAN_DATA_MIN_VERSION: (u64, u64, u64) = (0, 107, 6);
 
-/// Pure predicate: is `version` (a `package.json` semver, pre-release/build
-/// suffixes ignored) at least `floor`? `None` when it does not parse.
+/// Pure predicate: is `version` (a `package.json` semver) at least `floor`?
+/// Build metadata (`+…`) is ignored; a pre-release (`-…`) ranks below its
+/// release per SemVer, so `0.107.6-rc.1` does not meet a `0.107.6` floor.
+/// `None` when it does not parse.
 pub(crate) fn version_meets_floor(version: &str, floor: (u64, u64, u64)) -> Option<bool> {
-    let core = version.trim().trim_start_matches('v');
-    let core = core.split(['-', '+']).next()?;
+    let v = version.trim().trim_start_matches('v');
+    let v = v.split('+').next()?;
+    let (core, pre) = match v.split_once('-') {
+        Some((c, p)) if !p.is_empty() => (c, true),
+        Some(_) => return None,
+        None => (v, false),
+    };
     let mut parts = core.split('.');
     let major = parts.next()?.parse::<u64>().ok()?;
     let minor = parts.next()?.parse::<u64>().ok()?;
@@ -624,29 +631,57 @@ pub(crate) fn version_meets_floor(version: &str, floor: (u64, u64, u64)) -> Opti
     if parts.next().is_some() {
         return None;
     }
-    Some((major, minor, patch) >= floor)
+    let triple = (major, minor, patch);
+    Some(if pre { triple > floor } else { triple >= floor })
+}
+
+/// What a resolved `urban` launcher's package says about its version.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum ToolkitVersion {
+    /// Not inside a resolvable `@nanobpm/urban` install (standalone launcher).
+    Standalone,
+    /// A resolved package whose `package.json` is unreadable, malformed, or
+    /// lacks a string `version` — fails closed.
+    Invalid,
+    /// The package's `version` string.
+    Version(String),
 }
 
 /// The `version` of the npm package a resolved `urban` launcher runs, read
-/// from the same package directory [`toolkit_identity`] stamps. `None` when
-/// the launcher is not inside a resolvable `@nanobpm/urban` install.
-pub(crate) fn urban_toolkit_version(urban: &Path) -> Option<String> {
-    let real = std::fs::canonicalize(urban).ok()?;
-    let dir = toolkit_package_dir(&real)?;
-    let bytes = std::fs::read(dir.join("package.json")).ok()?;
-    let v: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
-    v.get("version")?.as_str().map(str::to_owned)
+/// from the same package directory [`toolkit_identity`] stamps.
+pub(crate) fn urban_toolkit_version(urban: &Path) -> ToolkitVersion {
+    let Some(dir) = std::fs::canonicalize(urban)
+        .ok()
+        .and_then(|real| toolkit_package_dir(&real))
+    else {
+        return ToolkitVersion::Standalone;
+    };
+    let parsed = std::fs::read(dir.join("package.json"))
+        .ok()
+        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    match parsed
+        .as_ref()
+        .and_then(|v| v.get("version"))
+        .and_then(|v| v.as_str())
+    {
+        Some(v) => ToolkitVersion::Version(v.to_owned()),
+        None => ToolkitVersion::Invalid,
+    }
 }
 
 /// Whether the resolved toolkit is new enough for `urban data` (#3585). A
-/// resolvable package whose version is below [`URBAN_DATA_MIN_VERSION`], or is
-/// unparseable, fails. A launcher with no resolvable package manifest (a bare
+/// resolvable package whose version is below [`URBAN_DATA_MIN_VERSION`], is
+/// unparseable, or whose manifest is unreadable/malformed/missing a string
+/// `version`, fails. A launcher with no resolvable package manifest (a bare
 /// binary on `PATH`, `NANOBPMN_URBAN_BIN` pointing at a standalone script) has
 /// no version to check and relies on the `--serve` help gate alone.
 pub(crate) fn urban_meets_data_min_version(urban: &Path) -> bool {
     match urban_toolkit_version(urban) {
-        Some(v) => version_meets_floor(&v, URBAN_DATA_MIN_VERSION).unwrap_or(false),
-        None => true,
+        ToolkitVersion::Version(v) => {
+            version_meets_floor(&v, URBAN_DATA_MIN_VERSION).unwrap_or(false)
+        }
+        ToolkitVersion::Invalid => false,
+        ToolkitVersion::Standalone => true,
     }
 }
 
@@ -671,6 +706,9 @@ mod tests {
         assert_eq!(version_meets_floor("0.107.5", f), Some(false));
         assert_eq!(version_meets_floor("0.100.0", f), Some(false));
         assert_eq!(version_meets_floor("0.99.99", f), Some(false));
+        assert_eq!(version_meets_floor("0.107.6-rc.1", f), Some(false));
+        assert_eq!(version_meets_floor("0.107.6+build.5", f), Some(true));
+        assert_eq!(version_meets_floor("0.107.6-", f), None);
         assert_eq!(version_meets_floor("garbage", f), None);
         assert_eq!(version_meets_floor("0.107", f), None);
         assert_eq!(version_meets_floor("0.107.6.1", f), None);
@@ -695,6 +733,16 @@ mod tests {
         assert!(urban_meets_data_min_version(&shim));
         std::fs::write(pkg.join("package.json"), r#"{"version":"nope"}"#).unwrap();
         assert!(!urban_meets_data_min_version(&shim));
+        // Invalid metadata on a resolved package fails closed, never standalone.
+        for bad in [
+            "not json",
+            "{}",
+            r#"{"version":107}"#,
+            r#"{"version":null}"#,
+        ] {
+            std::fs::write(pkg.join("package.json"), bad).unwrap();
+            assert!(!urban_meets_data_min_version(&shim), "{bad}");
+        }
         let lone_dir = base.join("standalone");
         std::fs::create_dir_all(&lone_dir).unwrap();
         let lone = lone_dir.join("lone-urban");
