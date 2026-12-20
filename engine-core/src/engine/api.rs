@@ -235,6 +235,7 @@ impl Engine {
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
+            | Command::SetExportingPhase { .. }
             | Command::ActivateDeploymentInstallStaging {} => false,
         }
     }
@@ -326,6 +327,7 @@ impl Engine {
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
+            | Command::SetExportingPhase { .. }
             | Command::ActivateDeploymentInstallStaging {} => false,
         }
     }

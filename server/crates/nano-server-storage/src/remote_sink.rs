@@ -849,6 +849,19 @@ impl RemoteSink {
 }
 
 impl ProjectionSink for RemoteSink {
+    fn exporting_state(
+        &self,
+    ) -> anyhow::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        self.watermark.try_exporting_state().map_err(Into::into)
+    }
+
+    fn record_exporting_phase(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+    ) -> anyhow::Result<()> {
+        crate::readstore::record_store_exporting_phase(&self.watermark, phase)
+    }
+
     fn boot_redelivered(&self) {
         self.index.finish_boot();
     }
@@ -947,6 +960,19 @@ impl ProjectionSink for TeeSink {
         state: &nanobpmn_engine_core::State,
     ) -> anyhow::Result<i64> {
         self.local.reseed_from_adopted_state(state)
+    }
+
+    fn exporting_state(
+        &self,
+    ) -> anyhow::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        self.local.exporting_state()
+    }
+
+    fn record_exporting_phase(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+    ) -> anyhow::Result<()> {
+        self.local.record_exporting_phase(phase)
     }
 }
 

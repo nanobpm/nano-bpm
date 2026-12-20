@@ -353,6 +353,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("recently_terminated", FieldRule::KeyList),
     ("terminal_epoch", FieldRule::TerminalEpoch),
     ("lenient_completion", FieldRule::Exact),
+    ("exporting_phase", FieldRule::Exact),
     ("pending_call_releases", FieldRule::EntityMap),
 ];
 
@@ -1509,6 +1510,8 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // backing maps of the shared collections, which serialize as sequences;
     // listed so the map-field coverage guard stays a superset.
     include_str!("../../src/shared_map.rs"),
+    // `ExportingPhase` kernel decisions (#3276).
+    include_str!("../../src/engine/exporting_phase.rs"),
 ];
 
 /// The map field names (`name: BTreeMap<K, _>`, also `HashMap`/`IndexMap`,

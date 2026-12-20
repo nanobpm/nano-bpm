@@ -1,0 +1,100 @@
+//! Replicated exporting phase (#3276, Zeebe `pauseExporting` /
+//! `resumeExporting`).
+use super::*;
+use crate::ExportingPhase;
+
+#[test]
+fn set_exporting_phase_is_idempotent_and_survives_replay_and_snapshot() {
+    let mut engine = Engine::new();
+    assert_eq!(engine.exporting_phase(), ExportingPhase::Exporting);
+    let mut journal = Vec::new();
+
+    // Resuming an exporting partition is a no-op.
+    let noop = engine
+        .apply_command(Command::SetExportingPhase {
+            phase: ExportingPhase::Exporting,
+        })
+        .unwrap();
+    assert!(noop.is_empty(), "{noop:?}");
+
+    let before = engine.snapshot();
+    let paused = engine
+        .apply_command(Command::SetExportingPhase {
+            phase: ExportingPhase::Paused,
+        })
+        .unwrap();
+    assert_eq!(
+        paused,
+        vec![Event::ExportingPhaseSet {
+            phase: ExportingPhase::Paused
+        }]
+    );
+    journal.extend(paused.clone());
+    assert_eq!(engine.exporting_phase(), ExportingPhase::Paused);
+
+    // A re-proposal (lost ack) emits nothing.
+    let repeat = engine
+        .apply_command(Command::SetExportingPhase {
+            phase: ExportingPhase::Paused,
+        })
+        .unwrap();
+    assert!(repeat.is_empty(), "{repeat:?}");
+
+    assert_eq!(
+        Engine::replay_partition(0, journal.clone()).exporting_phase(),
+        ExportingPhase::Paused,
+        "full replay restores the phase"
+    );
+    let mut restored = Engine::from_snapshot(before);
+    assert_eq!(restored.exporting_phase(), ExportingPhase::Exporting);
+    restored.apply_replayed_events(paused);
+    assert_eq!(restored.exporting_phase(), ExportingPhase::Paused);
+    assert_eq!(
+        Engine::from_snapshot(engine.snapshot()).exporting_phase(),
+        ExportingPhase::Paused,
+        "a snapshot carries the phase"
+    );
+
+    // Soft pause, then resume.
+    for phase in [ExportingPhase::SoftPaused, ExportingPhase::Exporting] {
+        let events = engine
+            .apply_command(Command::SetExportingPhase { phase })
+            .unwrap();
+        assert_eq!(events, vec![Event::ExportingPhaseSet { phase }]);
+        journal.extend(events);
+        assert_eq!(engine.exporting_phase(), phase);
+    }
+    assert_eq!(
+        Engine::replay_partition(0, journal).exporting_phase(),
+        ExportingPhase::Exporting
+    );
+}
+
+/// Every replica changes phase at the same log index.
+#[test]
+fn replicas_agree_on_the_exporting_phase() {
+    let commands = [
+        Command::SetExportingPhase {
+            phase: ExportingPhase::SoftPaused,
+        },
+        Command::SetExportingPhase {
+            phase: ExportingPhase::SoftPaused,
+        },
+        Command::SetExportingPhase {
+            phase: ExportingPhase::Paused,
+        },
+    ];
+    let outcomes: Vec<Vec<_>> = (0..2)
+        .map(|_| {
+            let mut replica = Engine::new();
+            commands
+                .iter()
+                .map(|c| {
+                    let out = replica.apply_command(c.clone());
+                    (out, replica.exporting_phase())
+                })
+                .collect()
+        })
+        .collect();
+    assert_eq!(outcomes[0], outcomes[1]);
+}

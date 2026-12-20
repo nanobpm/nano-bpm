@@ -1602,6 +1602,7 @@ async fn handle_client_frame_body(
         ClientFrame::ForwardAgentInstance { .. } => "forward_agent_instance",
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
+        ClientFrame::ExportingPhase { .. } => "exporting_phase",
         ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
@@ -3105,6 +3106,27 @@ async fn handle_client_frame_body(
                 },
             };
             conn.send(reply);
+        }
+        ClientFrame::ExportingPhase {
+            corr,
+            partition,
+            phase,
+        } => {
+            let reply = match server.exporting_phase_local(partition, phase).await {
+                Ok(phase) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            // A committed phase change: wait for writer room, never drop the
+            // reply (a dropped one turns a successful pause into a 503).
+            conn.send_committed(reply).await;
         }
         ClientFrame::ApplyResourceDeletion {
             corr,
