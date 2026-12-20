@@ -828,6 +828,7 @@ fn message_start_stamps_the_message_business_id_on_the_new_instance() {
     let fired = engine
         .apply_command_at(
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "order-placed".into(),
                 correlation_key: String::new(),
                 variables: BTreeMap::new(),
@@ -867,6 +868,7 @@ fn message_start_stamps_the_message_business_id_on_the_new_instance() {
     let fired = engine
         .apply_command_at(
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "payment-received".into(),
                 correlation_key: "A".into(),
                 variables: BTreeMap::new(),
@@ -1956,6 +1958,7 @@ fn correlate_message_reuses_a_pre_minted_message_key() {
     let fired = engine
         .apply_command_at(
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "order-placed".into(),
                 correlation_key: String::new(),
                 variables: BTreeMap::new(),

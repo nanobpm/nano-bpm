@@ -42,11 +42,9 @@ impl ServerImpl {
             }
         };
 
-        let element_instances = self.store.element_instances();
-        let Some(root) = element_instances
-            .iter()
-            .find(|ei| ei.element_instance_key == root_key)
-        else {
+        // Point read of the root, then only its process instance's rows
+        // (an instance-scoped indexed read), never the whole table.
+        let Some(root) = self.store.element_instance(root_key) else {
             return Ok(
                 Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(rejection(
                     ProblemKind::NotFound,
@@ -58,18 +56,15 @@ impl ServerImpl {
         // Transitive scope-subtree closure rooted at `root_key`: an element
         // instance is contained if it *is* the root or its enclosing scope is
         // already contained. All descendants share the root's process instance,
-        // so only that instance's rows are considered. Build a scope→children
-        // adjacency once (restricted to the root's process instance) and walk it
-        // with a single BFS (O(n)), rather than rescanning to a fixpoint.
+        // so only that instance's rows are read. Build a scope→children
+        // adjacency once and walk it with a single BFS (O(n)).
         let mut children: std::collections::HashMap<u64, Vec<u64>> =
             std::collections::HashMap::new();
-        for ei in &element_instances {
-            if ei.instance_key == root.instance_key {
-                children
-                    .entry(ei.scope_key)
-                    .or_default()
-                    .push(ei.element_instance_key);
-            }
+        for ei in self.store.element_instances_of_instance(root.instance_key) {
+            children
+                .entry(ei.scope_key)
+                .or_default()
+                .push(ei.element_instance_key);
         }
         let mut contained: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut frontier = vec![root_key];
@@ -87,7 +82,10 @@ impl ServerImpl {
         Ok(Resp::Status200_TheElementInstanceIncidentSearchResult(
             page_or_400!(
                 nanobpmn_search::incident::search_incident_rows(
-                    &self.store.incidents(),
+                    &self.store.incidents_matching(&readstore::RowPushdown {
+                        instance_keys: Some(vec![root.instance_key]),
+                        ..readstore::RowPushdown::default()
+                    }),
                     Some(body),
                     |inc| contained.contains(&inc.element_instance_key),
                 ),
@@ -96,6 +94,13 @@ impl ServerImpl {
         ))
     }
 
+    /// `POST /v2/element-instances/search` on the ADR 0073 query layer: the
+    /// filter compiles to indexed SQL predicates, whatever SQL cannot express
+    /// runs as the shared in-memory matcher over the pushed-down candidates,
+    /// the page is a keyset walk (`LIMIT n+1`) and only the page's rows are
+    /// read in full (narrow-then-fetch). A request the layer cannot serve
+    /// (multi-field or non-indexed sort, an offset window, a blown row budget)
+    /// takes [`Self::search_element_instances_fallback`].
     pub(crate) async fn search_element_instances_impl(
         &self,
         body: &Option<models::ElementInstanceSearchQuery>,
@@ -103,13 +108,214 @@ impl ServerImpl {
         use apis::element_instance::SearchElementInstancesResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        // Indexed candidates (#1890); the shared matcher still runs over them.
-        let rows = match filter {
-            Some(f) => self.store.element_instances_matching(
-                &nanobpmn_search::pushdown::element_instance_pushdown(f),
-            ),
-            None => self.store.element_instances(),
+        let sort = query::sort_keys(
+            body.as_ref().and_then(|q| q.sort.as_ref()),
+            |r: &models::ElementInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
+        );
+        let page_req = body.as_ref().and_then(|q| q.page.as_ref());
+        let Some(plan) = layer_plan(filter, &sort, page_req) else {
+            return self.search_element_instances_fallback(body);
         };
+        let plan = match plan {
+            Ok(plan) => plan,
+            Err(e) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    invalid_cursor_problem(&e),
+                ));
+            }
+        };
+        let page = match self.layer_page(filter, plan) {
+            Ok(Ok(page)) => page,
+            Ok(Err(e)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    invalid_cursor_problem(&e),
+                ));
+            }
+            Err(e) => {
+                tracing::debug!(error = %e, "element-instance search: query layer fallback");
+                return self.search_element_instances_fallback(body);
+            }
+        };
+        let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
+        let items: Vec<models::ElementInstanceResult> = page
+            .items
+            .iter()
+            .map(|row| element_instance_result(row, &roots))
+            .collect();
+        Ok(Resp::Status200_TheElementInstanceSearchResult(
+            models::ElementInstanceSearchQueryResult::new(page.response, items),
+        ))
+    }
+
+    /// One page of the layer plan: phase 1 selects keys over every shard,
+    /// phase 2 reads the page's rows by key. The outer error is a layer
+    /// failure (fall back); the inner one a cursor the request cannot resume.
+    fn layer_page(
+        &self,
+        filter: Option<&models::ElementInstanceFilter>,
+        plan: LayerPlan,
+    ) -> Result<
+        Result<query::Page<readstore::ElementInstanceRow>, query::InvalidCursor>,
+        rq::ReadModelError,
+    > {
+        let mut spec = plan.spec;
+        if let Some((key, field, direction)) = plan.cursor {
+            // The cursor row must still exist and match the filter, exactly
+            // as the in-memory paginator requires its position to exist.
+            let row = self
+                .store
+                .element_instance(key)
+                .filter(|row| filter.is_none_or(|f| match_element_instance_filter(row, f)));
+            let Some(row) = row else {
+                return Ok(Err(query::InvalidCursor { field }));
+            };
+            let sort_field = spec
+                .sort
+                .as_ref()
+                .map_or("elementInstanceKey", |s| s.field.as_str());
+            spec.cursor = Some(rq::Cursor {
+                sort_value: ei_q::field_value(&row, sort_field),
+                key: key as i64,
+            });
+            spec.direction = direction;
+        }
+        let (mut total, mut complete) = self.layer_total(filter, &spec, plan.residual)?;
+        let mut rows = Vec::new();
+        if spec.limit > 0 {
+            let opts = rq::ReadOptions {
+                budget: rq::RowBudget(SEARCH_ROW_BUDGET),
+                explain: false,
+            };
+            let mut residual = residual_fn(filter);
+            // Keys and rows come from one per-shard snapshot: a row fetched
+            // after its shard's transaction closed could have changed state
+            // (no longer matching the filter) or vanished (a short page).
+            let (page, _stats) = self.store.select_rows(
+                &ei_q::ELEMENT_INSTANCES,
+                &spec,
+                opts,
+                &mut residual,
+                &ei_q::fetch,
+                |r: &readstore::ElementInstanceRow| r.element_instance_key as i64,
+            )?;
+            // An unpositioned walk that ran out of candidates saw every match:
+            // its size is the exact total, even when the capped count was not.
+            if spec.cursor.is_none() && !page.has_more {
+                total = i64::try_from(page.items.len()).unwrap_or(i64::MAX);
+                complete = true;
+            }
+            rows = page.items;
+        }
+        let mut response = query::page_response(
+            total,
+            rows.first()
+                .map(|r: &readstore::ElementInstanceRow| r.element_instance_key),
+            rows.last()
+                .map(|r: &readstore::ElementInstanceRow| r.element_instance_key),
+        );
+        response.has_more_total_items = !complete;
+        Ok(Ok(query::Page {
+            items: rows,
+            response,
+        }))
+    }
+
+    /// `totalItems` of a layer search: an index-only `COUNT(*)` capped at
+    /// [`COUNT_SCAN_CAP`] per shard when every predicate is pushed down;
+    /// otherwise the matcher runs over at most
+    /// [`COUNT_SCAN_CAP`] candidates per shard, and a capped count is reported
+    /// as a lower bound (`hasMoreTotalItems`).
+    fn layer_total(
+        &self,
+        filter: Option<&models::ElementInstanceFilter>,
+        spec: &rq::QuerySpec,
+        residual: bool,
+    ) -> Result<(i64, bool), rq::ReadModelError> {
+        let pushed = rq::QuerySpec {
+            predicates: spec
+                .predicates
+                .iter()
+                .filter(|p| p.field != ei_q::MATCHER_FIELD)
+                .cloned()
+                .collect(),
+            cursor: None,
+            sort: None,
+            direction: rq::PageDirection::After,
+            limit: COUNT_SCAN_CAP + 1,
+        };
+        let mut total: i64 = 0;
+        let mut complete = true;
+        for (_, shard) in self.store.shards() {
+            let n = shard.with_read_conn(|conn| {
+                if !residual {
+                    return ei_q::count_capped(conn, &pushed, COUNT_SCAN_CAP);
+                }
+                let q = rq::compile(&ei_q::ELEMENT_INSTANCES, &pushed, None, pushed.limit)?;
+                let mut stmt = conn.prepare(&q.sql)?;
+                let keys: Vec<i64> = stmt
+                    .query_map(rq::rusqlite::params_from_iter(q.params.iter()), |r| {
+                        r.get(0)
+                    })?
+                    .collect::<Result<_, _>>()?;
+                let scanned = keys.len();
+                let mut matched = 0u64;
+                for row in ei_q::fetch(conn, &keys[..scanned.min(COUNT_SCAN_CAP)])? {
+                    if filter.is_none_or(|f| match_element_instance_filter(&row, f)) {
+                        matched += 1;
+                    }
+                }
+                Ok((matched, scanned <= COUNT_SCAN_CAP))
+            })?;
+            total = total.saturating_add(i64::try_from(n.0).unwrap_or(i64::MAX));
+            complete &= n.1;
+        }
+        Ok((total, complete))
+    }
+
+    /// Per-element statistics of one locally owned process instance,
+    /// aggregated in SQL (`GROUP BY` over a covering index) on every shard.
+    fn local_instance_statistics(
+        &self,
+        key: u64,
+    ) -> Result<Vec<models::ProcessElementStatisticsResult>, rq::ReadModelError> {
+        let mut by_element: std::collections::BTreeMap<String, [i64; 4]> =
+            std::collections::BTreeMap::new();
+        for (_, shard) in self.store.shards() {
+            for c in shard.with_read_conn(|conn| ei_q::instance_statistics(conn, key as i64))? {
+                let e = by_element.entry(c.element_id).or_default();
+                e[0] += c.active;
+                e[1] += c.canceled;
+                e[2] += c.incidents;
+                e[3] += c.completed;
+            }
+        }
+        Ok(by_element
+            .into_iter()
+            .map(|(element_id, [active, canceled, incidents, completed])| {
+                models::ProcessElementStatisticsResult {
+                    element_id,
+                    active,
+                    canceled,
+                    incidents,
+                    completed,
+                }
+            })
+            .collect())
+    }
+
+    /// The in-memory path for requests the layer does not serve: the shared
+    /// matcher and sorter over the rows the indexed key/instance/definition
+    /// equalities narrow to.
+    fn search_element_instances_fallback(
+        &self,
+        body: &Option<models::ElementInstanceSearchQuery>,
+    ) -> Result<apis::element_instance::SearchElementInstancesResponse, ()> {
+        use apis::element_instance::SearchElementInstancesResponse as Resp;
+
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+        let rows = self
+            .store
+            .element_instances_matching(&fallback_pushdown(filter));
 
         let mut matched: Vec<&readstore::ElementInstanceRow> = rows
             .iter()
@@ -156,8 +362,6 @@ impl ServerImpl {
             query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
             Resp
         );
-        // One memoised root resolver spans the page so every element of the same
-        // process instance resolves that instance's root once, not per element.
         let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
         let items: Vec<models::ElementInstanceResult> = page
             .items
@@ -243,10 +447,18 @@ impl ServerImpl {
             )));
         };
         let Some(owner) = self.read_route(key) else {
-            let rows = self.store.element_instances_of_instance(key);
-            return Ok(Resp::Status200_TheProcessInstanceStatisticsResult(
-                models::ProcessInstanceElementStatisticsQueryResult::new(element_statistics(&rows)),
-            ));
+            return Ok(match self.local_instance_statistics(key) {
+                Ok(stats) => Resp::Status200_TheProcessInstanceStatisticsResult(
+                    models::ProcessInstanceElementStatisticsQueryResult::new(stats),
+                ),
+                Err(e) => {
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Process instance statistics unavailable",
+                        500,
+                        e.to_string(),
+                    ))
+                }
+            });
         };
         // A remote partition's element instances live only in its owner's
         // read model (#3206 review): ask the owner, and surface its failure
@@ -284,3 +496,225 @@ impl ServerImpl {
         })
     }
 }
+
+use nanobpmn_read_model::query::{self as rq, resources::element_instances as ei_q};
+
+/// Row budget of one search page per shard (phase-1 rows the walk may scan).
+const SEARCH_ROW_BUDGET: usize = 50_000;
+/// Candidates the matcher may examine per shard to count a residual search.
+const COUNT_SCAN_CAP: usize = ei_q::COUNT_SCAN_CAP;
+
+/// Sort fields the layer serves; the rest sort in memory (the fallback).
+const LAYER_SORT_FIELDS: &[&str] = &[
+    "elementInstanceKey",
+    "processInstanceKey",
+    "processDefinitionId",
+    "elementId",
+    "type",
+    "tenantId",
+    "startDate",
+];
+
+/// What a layer search runs: the spec (no cursor yet), whether the matcher
+/// must run as a residual, and the cursor key with its page field and
+/// direction.
+struct LayerPlan {
+    spec: rq::QuerySpec,
+    residual: bool,
+    cursor: Option<(u64, &'static str, rq::PageDirection)>,
+}
+
+/// The layer plan of a request, `None` when the layer cannot serve it, or an
+/// undecodable cursor.
+fn layer_plan(
+    filter: Option<&models::ElementInstanceFilter>,
+    sort: &[query::SortKey],
+    page: Option<&models::SearchQueryPageRequest>,
+) -> Option<Result<LayerPlan, query::InvalidCursor>> {
+    let sort = match sort {
+        [] => None,
+        [one] if LAYER_SORT_FIELDS.contains(&one.field.as_str()) => Some(rq::Sort {
+            field: one.field.clone(),
+            descending: one.descending,
+        }),
+        _ => return None,
+    };
+    let limit_of = |limit: Option<u16>| {
+        let window = query::positional_window(Some(
+            &models::SearchQueryPageRequest::LimitPagination(models::LimitPagination { limit }),
+        ));
+        window.map_or(0, |(_, l)| l)
+    };
+    let (limit, cursor) = match page {
+        Some(models::SearchQueryPageRequest::CursorForwardPagination(p)) => {
+            let key = match query::decode_page_cursor(
+                "after",
+                p.after.as_deref(),
+                query::decode_cursor,
+            ) {
+                Ok(k) => k,
+                Err(e) => return Some(Err(e)),
+            };
+            (
+                limit_of(p.limit),
+                key.map(|k| (k, "after", rq::PageDirection::After)),
+            )
+        }
+        Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
+            let key = match query::decode_page_cursor(
+                "before",
+                p.before.as_deref(),
+                query::decode_cursor,
+            ) {
+                Ok(k) => k,
+                Err(e) => return Some(Err(e)),
+            };
+            (
+                limit_of(p.limit),
+                key.map(|k| (k, "before", rq::PageDirection::Before)),
+            )
+        }
+        _ => match query::positional_window(page) {
+            Some((0, limit)) => (limit, None),
+            _ => return None,
+        },
+    };
+    let (predicates, residual) = filter_predicates(filter);
+    Some(Ok(LayerPlan {
+        spec: rq::QuerySpec {
+            predicates,
+            sort,
+            cursor: None,
+            direction: rq::PageDirection::After,
+            limit,
+        },
+        residual,
+        cursor,
+    }))
+}
+
+/// A predicate matching exactly the rows whose key renders as `raw` (the
+/// matcher compares decimal strings, so a non-canonical spelling matches
+/// nothing).
+fn key_predicate(field: &str, raw: &str) -> rq::Predicate {
+    match raw.parse::<u64>() {
+        Ok(k) if k.to_string() == raw => {
+            rq::Predicate::new(field, rq::Op::Eq, vec![rq::Value::Int(k as i64)])
+        }
+        _ => rq::Predicate::new(field, rq::Op::In, vec![]),
+    }
+}
+
+/// The SQL predicates equivalent to the filter's top-level equalities, plus
+/// the matcher pseudo-predicate whenever a part of the filter (element id or
+/// name patterns, state, flow scope, `$or`) has no exact SQL form. Pushed
+/// predicates only ever narrow to a superset of the matcher's result, and
+/// without the matcher they are exactly it.
+fn filter_predicates(filter: Option<&models::ElementInstanceFilter>) -> (Vec<rq::Predicate>, bool) {
+    let mut preds = Vec::new();
+    let Some(f) = filter else {
+        return (preds, false);
+    };
+    let text = |field: &str, v: &str| {
+        rq::Predicate::new(field, rq::Op::Eq, vec![rq::Value::Text(v.to_string())])
+    };
+    if let Some(k) = &f.element_instance_key {
+        preds.push(key_predicate("elementInstanceKey", &k.0));
+    }
+    if let Some(k) = &f.process_instance_key {
+        preds.push(key_predicate("processInstanceKey", &k.0));
+    }
+    if let Some(k) = &f.incident_key {
+        preds.push(key_predicate("incidentKey", &k.0));
+    }
+    if let Some(k) = &f.process_definition_key {
+        preds.push(text("processDefinitionKey", &k.0));
+    }
+    if let Some(v) = &f.process_definition_id {
+        preds.push(text("processDefinitionId", v));
+    }
+    if let Some(v) = &f.r_type {
+        preds.push(text("type", v));
+    }
+    if let Some(want) = f.has_incident {
+        preds.push(rq::Predicate::new(
+            "hasIncident",
+            rq::Op::Eq,
+            vec![rq::Value::Int(i64::from(want))],
+        ));
+    }
+    if let Some(t) = &f.tenant_id {
+        // The default tenant is stored as "" and rendered as `<default>`.
+        let stored = match t.as_str() {
+            "<default>" => vec![rq::Value::Text(String::new()), rq::Value::Text(t.clone())],
+            "" => vec![],
+            _ => vec![rq::Value::Text(t.clone())],
+        };
+        preds.push(rq::Predicate::new("tenantId", rq::Op::In, stored));
+    }
+    let residual = f.element_id.is_some()
+        || f.element_name.is_some()
+        || f.state.is_some()
+        || f.element_instance_scope_key.is_some()
+        || f.dollar_or.as_ref().is_some_and(|c| !c.is_empty());
+    if residual {
+        preds.push(rq::Predicate::new(
+            ei_q::MATCHER_FIELD,
+            rq::Op::Eq,
+            vec![rq::Value::Int(1)],
+        ));
+    }
+    (preds, residual)
+}
+
+/// The residual predicate of a layer search: the full matcher, plus any
+/// declared predicate SQL did not take, evaluated on the candidate row.
+fn residual_fn(
+    filter: Option<&models::ElementInstanceFilter>,
+) -> impl FnMut(&rq::rusqlite::Connection, i64, &[rq::Predicate]) -> Result<bool, rq::ReadModelError> + '_
+{
+    move |conn, key, preds| {
+        let Some(row) = ei_q::load(conn, key)? else {
+            return Ok(false);
+        };
+        for p in preds {
+            if p.field == ei_q::MATCHER_FIELD {
+                if !filter.is_none_or(|f| match_element_instance_filter(&row, f)) {
+                    return Ok(false);
+                }
+                continue;
+            }
+            let ty = ei_q::ELEMENT_INSTANCES
+                .field(&p.field)
+                .map_or(rq::ColumnType::Text, |d| d.ty);
+            if !rq::eval_predicate(ty, &ei_q::field_value(&row, &p.field), p) {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+}
+
+/// The indexed equalities the in-memory fallback narrows its rows to.
+fn fallback_pushdown(filter: Option<&models::ElementInstanceFilter>) -> readstore::RowPushdown {
+    let key = |k: &str| k.parse::<u64>().ok().filter(|v| v.to_string() == k);
+    let Some(f) = filter else {
+        return readstore::RowPushdown::default();
+    };
+    readstore::RowPushdown {
+        keys: f
+            .element_instance_key
+            .as_ref()
+            .map(|k| key(&k.0).into_iter().collect()),
+        instance_keys: f
+            .process_instance_key
+            .as_ref()
+            .map(|k| key(&k.0).into_iter().collect()),
+        definition_keys: f.process_definition_key.as_ref().map(|k| vec![k.0.clone()]),
+        states: None,
+    }
+}
+
+#[cfg(test)]
+#[path = "element_instances/tests.rs"]
+mod tests;
