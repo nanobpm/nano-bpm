@@ -373,6 +373,12 @@ impl ServerImpl {
             definitions.iter().map(|d| (d.key, d)).collect();
 
         let type_str = msg_sub_type_str;
+        // Every open subscription key, collected BEFORE the instance join drops
+        // rows whose instance is not yet visible: the settled-history exclusion
+        // must cover all open subscriptions, or an instance that becomes
+        // visible mid-read would surface a still-open one as `CORRELATED`.
+        let open_keys: std::collections::HashSet<u64> =
+            subs.iter().map(|s| s.subscription_key).collect();
 
         let mut entries: Vec<MsgSubEntry> = subs
             .into_iter()
@@ -417,7 +423,7 @@ impl ServerImpl {
                 )
             });
         if wants_history {
-            let history = self.settled_history(&pushed, &entries, &definitions, budget)?;
+            let history = self.settled_history(&pushed, &open_keys, &definitions, budget)?;
             entries.extend(history);
         }
 
@@ -550,12 +556,10 @@ impl ServerImpl {
     fn settled_history(
         &self,
         pushed: &Pushed,
-        open: &[MsgSubEntry],
+        open_keys: &std::collections::HashSet<u64>,
         definitions: &[readstore::ProcessDefinitionRow],
         budget: usize,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        let open_keys: std::collections::HashSet<u64> =
-            open.iter().map(|e| e.subscription_key).collect();
         let definition_ids: std::collections::HashMap<String, &str> = definitions
             .iter()
             .map(|d| (d.key.to_string(), d.process_id.as_str()))
