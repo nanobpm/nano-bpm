@@ -7147,6 +7147,17 @@ impl RaftPartition {
         self.recovering.load(Ordering::SeqCst)
     }
 
+    /// Whether this member's state is not yet authoritative because it still
+    /// awaits the leader's state (#3723): a recovery receiver, or a fresh
+    /// receiver ([`bootstrap_fresh_receiver`](Self::bootstrap_fresh_receiver))
+    /// that has applied nothing yet.
+    pub fn awaiting_leader_state(&self) -> bool {
+        awaiting_leader_state(
+            self.is_recovering(),
+            self.raft.metrics().borrow().last_applied.is_some(),
+        )
+    }
+
     /// The voter ids of the membership this member recovered and currently
     /// holds, read from the Raft core's own state. Not from `metrics()`: right
     /// after [`bootstrap_member`](Self::bootstrap_member) returns, the metrics
@@ -18945,5 +18956,25 @@ mod snapshot_ptr_format_compat_tests {
                 .unwrap_or_else(|e| panic!("golden no longer decodes: {e}\n{golden}"));
             assert_eq!(serde_json::to_string(&decoded).unwrap(), golden);
         }
+    }
+}
+
+/// A member awaits the leader's state while it is a recovery receiver or has
+/// applied nothing (a fresh receiver before its first snapshot/entries, #3723).
+fn awaiting_leader_state(recovering: bool, has_applied: bool) -> bool {
+    recovering || !has_applied
+}
+
+#[cfg(test)]
+mod awaiting_leader_state_tests {
+    use super::awaiting_leader_state;
+
+    #[test]
+    fn fresh_or_recovering_receivers_await_leader_state() {
+        // Fresh receiver, snapshot not yet delivered.
+        assert!(awaiting_leader_state(false, false));
+        assert!(awaiting_leader_state(true, false));
+        assert!(awaiting_leader_state(true, true));
+        assert!(!awaiting_leader_state(false, true));
     }
 }

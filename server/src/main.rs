@@ -5814,6 +5814,21 @@ fn boot_inflight_delta(apply_boot_delta: bool, delta: i64) -> i64 {
 /// delta) and by the reconciliation sweep (orphan retirement), which are
 /// concurrent writers of the same gauge; a compare-exchange loop lets both
 /// compose without losing an update, while still clamping at zero defensively.
+/// Runs `restore` and publishes its gauge delta immediately, in the same
+/// critical section (#3723): callers run it on the engine thread so no restored
+/// instance can complete (and decrement the gauge) before the increment lands.
+fn restore_then_publish(
+    gauge: &AtomicUsize,
+    adjusts_gauge: bool,
+    restore: impl FnOnce() -> usize,
+) -> usize {
+    let restored = restore();
+    if restored > 0 {
+        inflight_saturating_add_signed(gauge, restore_inflight_delta(adjusts_gauge, restored));
+    }
+    restored
+}
+
 fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
     let mut cur = gauge.load(Ordering::Relaxed);
     loop {
@@ -29393,9 +29408,11 @@ impl ServerImpl {
             // backlog, run on the engine thread: holding the single writer IS
             // the fence that keeps the live-set capture and the deletes atomic
             // against creates/spills on this partition.
+            // A dead engine actor answers `None`: skip it rather than panic.
             collected += handle
-                .with(|journal| journal.gc_offheap_orphans_locked())
-                .await;
+                .try_with(|journal| journal.gc_offheap_orphans_locked())
+                .await
+                .unwrap_or(0);
         }
         if collected > 0 {
             tracing::info!(
@@ -29447,13 +29464,13 @@ impl ServerImpl {
     }
 
     /// Whether partition `p`'s hosted state is authoritative for the read-model
-    /// reconcile: not a Raft recovery receiver still awaiting the leader's
-    /// snapshot (#3723), whose journal is known to be diverged.
+    /// reconcile: not a Raft receiver (recovery or fresh) still awaiting the
+    /// leader's state (#3723), whose live set is diverged or empty.
     fn partition_live_set_authoritative(&self, p: u64) -> bool {
         partition_reconcile_ready(
             self.raft_registry()
                 .get(p)
-                .is_some_and(|part| part.is_recovering()),
+                .is_some_and(|part| part.awaiting_leader_state()),
             false,
         )
     }
@@ -29482,22 +29499,27 @@ impl ServerImpl {
                 continue;
             }
             let store = Arc::clone(&self.store);
-            let restored = handle
-                .with(move |journal| {
-                    let mut live = std::collections::BTreeSet::new();
-                    journal.collect_live_instance_keys(&mut live);
-                    store.restore_live_completed(&live)
+            let inflight = Arc::clone(&self.inflight);
+            // The gauge delta is published inside the engine closure, before a
+            // restored instance can complete and its exporter decrement run.
+            let Some(restored) = handle
+                .try_with(move |journal| {
+                    restore_then_publish(&inflight, adjusts, || {
+                        let mut live = std::collections::BTreeSet::new();
+                        journal.collect_live_instance_keys(&mut live);
+                        store.restore_live_completed(&live)
+                    })
                 })
-                .await;
+                .await
+            else {
+                // Dead engine actor: leave the partition pending for a later pass.
+                continue;
+            };
             self.raft_repair_pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&p);
             if restored > 0 {
-                inflight_saturating_add_signed(
-                    &self.inflight,
-                    restore_inflight_delta(adjusts, restored),
-                );
                 tracing::info!(
                     partition = p,
                     restored,
@@ -29536,9 +29558,8 @@ impl ServerImpl {
             {
                 continue;
             }
-            collected.insert(p);
-            let (keys, held) = handle
-                .with(move |journal| {
+            let Some((keys, held)) = handle
+                .try_with(move |journal| {
                     let mut s = std::collections::BTreeSet::new();
                     journal.collect_live_instance_keys(&mut s);
                     let mut r = std::collections::BTreeSet::new();
@@ -29547,7 +29568,12 @@ impl ServerImpl {
                     }
                     (s, r)
                 })
-                .await;
+                .await
+            else {
+                // Dead engine actor: not collected, so none of its rows retire.
+                continue;
+            };
+            collected.insert(p);
             live.extend(keys);
             resident.extend(held);
         }

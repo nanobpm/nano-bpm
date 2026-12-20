@@ -49,3 +49,22 @@ fn recovering_or_repair_pending_partitions_are_not_reconciled() {
     assert!(!partition_reconcile_ready(true, true));
     assert!(partition_reconcile_ready(false, false));
 }
+
+#[test]
+fn restore_gauge_lands_before_a_later_completion_decrement() {
+    // Gauge at zero; a restore of one instance publishes +1 before the closure
+    // returns, so the instance's later completion decrement nets back to zero
+    // instead of saturating first and leaving a phantom count of one.
+    let gauge = AtomicUsize::new(0);
+    let restored = restore_then_publish(&gauge, true, || {
+        assert_eq!(gauge.load(Ordering::Relaxed), 0);
+        1
+    });
+    assert_eq!(restored, 1);
+    assert_eq!(gauge.load(Ordering::Relaxed), 1);
+    inflight_saturating_add_signed(&gauge, -1);
+    assert_eq!(gauge.load(Ordering::Relaxed), 0);
+    // Remote-owned gauge: no adjustment.
+    assert_eq!(restore_then_publish(&gauge, false, || 4), 4);
+    assert_eq!(gauge.load(Ordering::Relaxed), 0);
+}
