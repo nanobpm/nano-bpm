@@ -991,7 +991,7 @@ impl AppSessions {
         let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         let o = s.owners.get(&digest(browser))?;
         (o.session != *key
-            && o.console_origin != console_origin
+            && canonical_origin(&o.console_origin) != canonical_origin(console_origin)
             && self.console.lookup_key_at(&o.session, wall).is_some())
         .then(|| o.console_origin.clone())
     }

@@ -2578,7 +2578,20 @@ fn a_second_console_hostname_cannot_take_over_the_app_credential() {
     assert_ne!(next, cred);
     // A new session on the same console hostname (re-login) is not refused.
     let c = console.create_at(alice(), None, 1_003).unwrap().id;
-    assert!(handoff_from(&apps, &c, "https://two.example.com", Some(&next), 1_003).is_ok());
+    let again = handoff_from(&apps, &c, "https://two.example.com", Some(&next), 1_003).unwrap();
+    // Spellings of the same console origin (default port, host casing) are
+    // the same console, not a foreign one, while the other session is live.
+    for (i, alias) in ["https://two.example.com:443", "https://TWO.Example.com"]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 1_004 + i as u64;
+        let d = console.create_at(alice(), None, at).unwrap().id;
+        assert!(
+            handoff_from(&apps, &d, alias, Some(&again), at).is_ok(),
+            "{alias}"
+        );
+    }
 }
 
 /// #3747: a signed-out deep link carries its validated landing path through

@@ -6,6 +6,7 @@ import {
   appFrameOrigin,
   appFrameReferrerPolicy,
   appFrameSrc,
+  appDeepLink,
   appLandingSrc,
 } from "./appViewOrigin.ts";
 
@@ -78,4 +79,15 @@ test("a signed-out deep link's confined `next` wins over the manifest path (#374
   ]) {
     assert.equal(appLandingSrc("acme", manifest, q(bad), o), manifest, bad);
   }
+});
+
+test("an explicit `next` equal to the manifest path is a destination, not absent (#3747)", () => {
+  const o = "https://c.example";
+  const q = (n: string) => `?next=${encodeURIComponent(n)}`;
+  assert.equal(
+    appDeepLink("acme", q("/console/app-view/acme/dashboard"), o),
+    "/console/app-view/acme/dashboard",
+  );
+  assert.equal(appDeepLink("acme", "", o), null);
+  assert.equal(appDeepLink("acme", q("/console/app-view/other/x"), o), null);
 });

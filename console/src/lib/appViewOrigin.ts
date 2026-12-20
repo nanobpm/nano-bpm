@@ -48,8 +48,21 @@ export function appLandingSrc(
   search: string,
   origin: string,
 ): string {
+  return appDeepLink(name, search, origin) ?? appSrc;
+}
+
+/**
+ * The validated explicit deep link in `search`'s `next`, or `null` when it is
+ * missing or invalid. Distinct from {@link appLandingSrc} so a caller can tell
+ * a valid destination that equals the manifest path from no destination.
+ */
+export function appDeepLink(
+  name: string,
+  search: string,
+  origin: string,
+): string | null {
   const next = new URLSearchParams(search).get("next");
-  if (!next || next.length > 2048) return appSrc;
+  if (!next || next.length > 2048) return null;
   const base = `/console/app-view/${encodeURIComponent(name)}/`;
   const path = next.split(/[?#]/, 1)[0];
   const lower = path.toLowerCase();
@@ -62,16 +75,16 @@ export function appLandingSrc(
     // eslint-disable-next-line no-control-regex
     /[\u0000-\u001f\u007f]/.test(next)
   ) {
-    return appSrc;
+    return null;
   }
   try {
     const resolved = new URL(next, origin);
     if (resolved.origin !== origin || !resolved.pathname.startsWith(base)) {
-      return appSrc;
+      return null;
     }
     return resolved.pathname + resolved.search + resolved.hash;
   } catch {
-    return appSrc;
+    return null;
   }
 }
 

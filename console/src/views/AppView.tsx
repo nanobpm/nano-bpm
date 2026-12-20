@@ -23,7 +23,7 @@ import {
   appEmbedState,
   appFrameOrigin,
   appFrameSrc,
-  appLandingSrc,
+  appDeepLink,
   appFrameReferrerPolicy,
 } from "../lib/appViewOrigin";
 import { decideAppViewMessage, isOnAppRoute } from "../lib/appViewMessage";
@@ -548,13 +548,12 @@ export default function AppView({
   // route's query (or its absence) must never change this iframe's `src`,
   // which would remount it and discard the app's in-frame state.
   if (active) {
-    const candidate = appLandingSrc(
+    const candidate = appDeepLink(
       name,
-      appSrc,
       window.location.search,
       window.location.origin,
     );
-    if (candidate !== appSrc) deepLinkRef.current = candidate;
+    if (candidate !== null) deepLinkRef.current = candidate;
   }
   const landingSrc = deepLinkRef.current ?? appSrc;
   const frameSrc = appFrameSrc(name, landingSrc, appOrigin);
