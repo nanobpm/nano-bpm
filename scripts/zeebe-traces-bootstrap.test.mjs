@@ -60,3 +60,73 @@ test('maven-bootstrap.sh derives the closure and verifies it offline', () => {
   assert.match(sh, /cp "\$src\/\.mvn\/extensions\.xml"/);
   assert.match(sh, /verify\)\n[^\n]*mvnw[^\n]* -o -Dmaven\.repo\.local="\$dir" validate/);
 });
+
+// Behavioural tests: run the helper against a fake pinned checkout whose
+// `mvnw` succeeds only when the local repository holds a marker artifact.
+import { spawnSync } from 'node:child_process';
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+
+function fixture(t) {
+  const tmp = mkdtempSync(join(tmpdir(), 'maven-bootstrap-'));
+  t.after(() => rmSync(tmp, { recursive: true, force: true }));
+  const sha = JSON.parse(readFileSync(join(root, 'formal/parity/zeebe-pin.json'), 'utf8')).sha;
+  const cache = join(tmp, 'cache');
+  const src = join(cache, `camunda-${sha}`);
+  mkdirSync(join(src, '.mvn/wrapper'), { recursive: true });
+  writeFileSync(join(src, '.mvn/extensions.xml'), '<extensions/>');
+  writeFileSync(
+    join(src, 'mvnw'),
+    '#!/usr/bin/env bash\nfor a in "$@"; do case "$a" in -Dmaven.repo.local=*) r="${a#*=}";; esac; done\n' +
+      '[ -f "$r/closure.jar" ]\n',
+  );
+  chmodSync(join(src, 'mvnw'), 0o755);
+  const home = join(tmp, 'home');
+  mkdirSync(home);
+  const run = (...args) =>
+    spawnSync('bash', [join(root, 'formal/traces/maven-bootstrap.sh'), ...args], {
+      env: { ...process.env, HOME: home, NANO_TRACES_CACHE: cache },
+      encoding: 'utf8',
+    });
+  return { tmp, home, run };
+}
+
+test('verify succeeds on a complete closure', (t) => {
+  const { tmp, run } = fixture(t);
+  const dir = join(tmp, 'closure');
+  mkdirSync(dir);
+  writeFileSync(join(dir, 'closure.jar'), 'x');
+  const r = run('verify', dir);
+  assert.equal(r.status, 0, r.stderr);
+});
+
+test('verify fails with status 1 and the incomplete-closure diagnostic', (t) => {
+  const { tmp, run } = fixture(t);
+  const dir = join(tmp, 'closure');
+  mkdirSync(dir);
+  const r = run('verify', dir);
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /bootstrap closure in .* is incomplete \(offline resolution failed\)/);
+});
+
+test('install copies the closure without overwriting existing artifacts', (t) => {
+  const { tmp, home, run } = fixture(t);
+  const dir = join(tmp, 'closure');
+  mkdirSync(join(dir, 'g'), { recursive: true });
+  writeFileSync(join(dir, 'g/a.jar'), 'cached');
+  writeFileSync(join(dir, 'g/new.jar'), 'new');
+  const repo = join(home, '.m2/repository');
+  mkdirSync(join(repo, 'g'), { recursive: true });
+  writeFileSync(join(repo, 'g/a.jar'), 'existing');
+  const r = run('install', dir);
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(readFileSync(join(repo, 'g/a.jar'), 'utf8'), 'existing');
+  assert.equal(readFileSync(join(repo, 'g/new.jar'), 'utf8'), 'new');
+});
+
+test('install is a no-op when the closure was not restored', (t) => {
+  const { tmp, home, run } = fixture(t);
+  const r = run('install', join(tmp, 'absent'));
+  assert.equal(r.status, 0, r.stderr);
+  assert.ok(!existsSync(join(home, '.m2')));
+});
