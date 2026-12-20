@@ -1094,6 +1094,20 @@ impl ReadModel {
             .collect()
     }
 
+    /// The open event waits (of one instance, or all) across every shard plus
+    /// the raw rows read, counted before unrecognised wait types are dropped
+    /// (#3830 review).
+    pub fn event_waits_counted(&self, instance: Option<Key>) -> (Vec<EventWaitRow>, usize) {
+        let mut waits = Vec::new();
+        let mut read = 0usize;
+        for s in &self.shards {
+            let (w, n) = s.event_waits_counted(instance);
+            waits.extend(w);
+            read = read.saturating_add(n);
+        }
+        (waits, read)
+    }
+
     pub fn event_waits_of_instance(&self, key: Key) -> Vec<EventWaitRow> {
         self.shards
             .iter()
@@ -1108,11 +1122,24 @@ impl ReadModel {
         &self,
         q: &OpenWaitQuery<'_>,
     ) -> Result<Vec<OpenWait>, nanobpmn_read_model::query::ReadModelError> {
+        self.open_waits_page_counted(q).map(|(rows, _)| rows)
+    }
+
+    /// [`open_waits_page`](Self::open_waits_page) plus the source rows read
+    /// across every shard, summed **before** the shards' pages are merged
+    /// and truncated (#3830), so the count is the real read amplification.
+    pub fn open_waits_page_counted(
+        &self,
+        q: &OpenWaitQuery<'_>,
+    ) -> Result<(Vec<OpenWait>, usize), nanobpmn_read_model::query::ReadModelError> {
         let mut pages = Vec::with_capacity(self.shards.len());
+        let mut read = 0usize;
         for shard in &self.shards {
-            pages.push(shard.open_waits_page(q)?);
+            let (page, n) = shard.open_waits_page_counted(q)?;
+            read = read.saturating_add(n);
+            pages.push(page);
         }
-        Ok(merge_open_wait_pages(pages, q.limit))
+        Ok((merge_open_wait_pages(pages, q.limit), read))
     }
 
     /// How many open wait-state rows `instances` / `kinds` select across
@@ -1473,6 +1500,23 @@ impl ReadModel {
             .iter()
             .zip(candidates.per_shard.iter())
             .map(|(s, keys)| s.reconcile_orphaned_active(keys, live))
+            .sum()
+    }
+
+    /// #3707 boot repair: routes each engine-live key to its owning shard and
+    /// restores a `Completed` row the orphan sweep retired while the instance
+    /// was still running. See [`ReadStore::restore_live_completed`].
+    pub fn restore_live_completed(&self, live: &std::collections::BTreeSet<Key>) -> usize {
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); self.shards.len()];
+        for &k in live {
+            if let Some(&i) = self.slot_by_partition.get(&partition_of(k)) {
+                per_shard[i].push(k);
+            }
+        }
+        self.shards
+            .iter()
+            .zip(per_shard.iter())
+            .map(|(s, keys)| s.restore_live_completed(keys))
             .sum()
     }
 
@@ -1960,6 +2004,43 @@ mod tests {
         let live = std::collections::BTreeSet::from([11]);
         assert_eq!(model.reconcile_orphaned_active(&candidates, &live), 2);
         assert_eq!(model.active_instance_count(), 1);
+    }
+
+    #[test]
+    fn restore_live_completed_routes_live_keys_to_owning_shards() {
+        let created = |k: u64| Event::ProcessInstanceCreated {
+            instance_key: k,
+            process_id: "p".into(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let (s0, s1) = (shard(), shard());
+        s0.export(&[&created(10)]).unwrap();
+        // Key 20 carries partition 1, so routing must pick shard 1 (a
+        // hard-wired shard 0 would restore nothing).
+        let p1 = nanobpmn_engine_core::compose_key(1, 20);
+        s1.export(&[&created(p1)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, s0), (1, s1)]);
+        let candidates = model.active_instance_candidates();
+        // A sweep with an empty live set retires both.
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(model.reconcile_orphaned_active(&candidates, &none), 2);
+        assert_eq!(model.active_instance_count(), 0);
+        // The engine still holds the partition-1 key: only it is restored,
+        // on its owning shard; the partition-0 row stays Completed.
+        let live = std::collections::BTreeSet::from([p1]);
+        assert_eq!(model.restore_live_completed(&live), 1);
+        assert_eq!(model.active_instance_count(), 1);
+        assert_eq!(
+            model.active_instance_candidates().per_shard,
+            vec![Vec::<Key>::new(), vec![p1]]
+        );
     }
 
     #[test]

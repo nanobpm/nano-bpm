@@ -2,7 +2,7 @@
 //!
 //! Probes run the read(s) the handler issues today.
 
-use super::{SEARCH_BUDGET_MS, SearchRoute, outcome};
+use super::{PAGE, SEARCH_BUDGET_MS, SearchRoute, outcome};
 
 pub const ROUTES: &[SearchRoute] = &[
     SearchRoute {
@@ -40,18 +40,56 @@ pub const ROUTES: &[SearchRoute] = &[
         method: "POST",
         path: "/element-instances/wait-states/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        // The shared wait-state collector's JOB source: the open jobs (the
-        // open-row partial index), each resolved to its element instance by
-        // primary key. The subscription / user-task / timer sources are
-        // empty in the fixture.
+        // The default-order first page reads keyset pages of the open
+        // sources (#3756), so it is O(page), not O(open wait states). The
+        // bench also runs it as a background load for every other route.
+        expected_over_budget: false,
+        // The handler's unfiltered first page (#3756): one keyset chunk of
+        // the open sources (page plus its look-ahead row) through their
+        // wait-order indexes, each row resolved to its element instance by
+        // primary key, and the exact total from the narrow index counts.
         probe: |s| {
-            let jobs = s.open_jobs(None);
-            let resolved = jobs
-                .iter()
-                .filter(|j| s.element_instance(j.element_instance_key).is_some())
-                .count();
-            outcome(jobs.len() + resolved, jobs.len())
+            use nanobpmn_read_model::{OpenWaitKinds, OpenWaitQuery, RootResolver};
+            let limit = usize::try_from(PAGE).unwrap_or(usize::MAX);
+            // A failing read must fail the benchmark, never pass as "no rows".
+            // The counted read reports the source rows read before the
+            // per-source merge truncates them, as the handler records.
+            let (rows, read) = s
+                .open_waits_page_counted(&OpenWaitQuery {
+                    instances: None,
+                    kinds: OpenWaitKinds::ALL,
+                    after: None,
+                    limit: limit.saturating_add(1),
+                })
+                .expect("open wait-states page");
+            let _total = s
+                .count_open_waits(None, OpenWaitKinds::ALL)
+                .expect("open wait-states count");
+            // The handler's projection of the returned page: the element
+            // instance per row, then the owning process instance for
+            // `bpmnProcessId` and its memoised root resolution. Every
+            // auxiliary row read counts as scanned (the `outcome` contract).
+            let aux = std::cell::Cell::new(0usize);
+            let roots = RootResolver::new(|k| {
+                let pi = s.process_instance(k);
+                aux.set(aux.get() + usize::from(pi.is_some()));
+                pi
+            });
+            let mut returned = 0usize;
+            for row in rows.iter().take(limit) {
+                let Some(ei) = s.element_instance(row.order_key().0) else {
+                    continue;
+                };
+                aux.set(aux.get() + 1);
+                let pik = ei.instance_key;
+                let pi = s.process_instance(pik);
+                aux.set(aux.get() + usize::from(pi.is_some()));
+                let _bpmn_process_id = pi.map(|pi| pi.process_id).unwrap_or_default();
+                let _root = roots.root_process_instance_key(pik);
+                returned += 1;
+            }
+            drop(roots);
+            outcome(read.saturating_add(aux.get()), returned)
         },
     },
 ];
