@@ -73,7 +73,17 @@ export const TRAINS = [
     // from the SAME tag (#1871): `server vX.Y.Z` <=> `@nanobpm/engine-wasm X.Y.Z`.
     // There is no separate engine-wasm train or version source: the package
     // version is stamped from server/Cargo.toml (engine-wasm/scripts/stamp-pkg.mjs).
-    workflows: ["publish-c8ctl-binaries.yml", "publish-release-notes.yml", "release-bojtos-npm.yml"],
+    // release-engine-testkit-npm.yml publishes @nanobpm/engine-testkit at the
+    // same version from the same tag (#3833): it makes assertions over the
+    // engine-wasm read model, so it ships with the engine. Its package.json
+    // carries only ENGINE_TESTKIT_PLACEHOLDER_VERSION; the workflow stamps the
+    // real version from server/Cargo.toml.
+    workflows: [
+      "publish-c8ctl-binaries.yml",
+      "publish-release-notes.yml",
+      "release-bojtos-npm.yml",
+      "release-engine-testkit-npm.yml",
+    ],
   },
   {
     id: "nano-bernd-npm",
@@ -88,6 +98,13 @@ export const TRAINS = [
     workflows: ["release-nano-bernd-jvm.yml"],
   },
 ];
+
+/**
+ * The version clients/engine-testkit/package.json carries in the repo (#3833).
+ * The published version is the engine's, stamped at release, so the repo keeps
+ * no second version to drift from server/Cargo.toml.
+ */
+export const ENGINE_TESTKIT_PLACEHOLDER_VERSION = "0.0.0-engine";
 
 /** Trains that wrap the same wasm blob and must always be tagged together. */
 export const BERND_TRAINS = ["nano-bernd-npm", "nano-bernd-jvm"];
