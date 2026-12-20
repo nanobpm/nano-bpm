@@ -22775,13 +22775,7 @@ impl ServerImpl {
                     return Err((status, message, kind));
                 }
             };
-            // Only the phase event proves the change applied: an ignored
-            // command can still emit unrelated events (protocol activation
-            // latches from `finish_drained_command`), #3427 review.
-            let applied = events
-                .iter()
-                .any(|e| matches!(e, nanobpmn_engine_core::Event::ExportingPhaseSet { .. }));
-            if !applied {
+            if events.is_empty() {
                 return Ok(events);
             }
             if owner.deploys_through_raft() {
@@ -25616,13 +25610,7 @@ impl ServerImpl {
         let server = self.clone();
         tokio::spawn(async move {
             let (events, revision_required) = server.capture_peer_seed().await;
-            // Only the phase event proves the change applied: an ignored
-            // command can still emit unrelated events (protocol activation
-            // latches from `finish_drained_command`), #3427 review.
-            let applied = events
-                .iter()
-                .any(|e| matches!(e, nanobpmn_engine_core::Event::ExportingPhaseSet { .. }));
-            if !applied {
+            if events.is_empty() {
                 return;
             }
             // #2803 review: a seed carrying identity revisions must never be
