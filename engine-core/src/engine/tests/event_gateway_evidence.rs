@@ -51,6 +51,7 @@ fn two_messages(end_listener: bool) -> ProcessDefinition {
 /// A publish that buffers for `ttl` when nothing is waiting for it.
 fn publish(name: &str, key: &str, payload: i64, ttl: u64) -> Command {
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: name.into(),
         correlation_key: key.into(),
         variables: vars(&[("payload", Value::Int(payload))]),

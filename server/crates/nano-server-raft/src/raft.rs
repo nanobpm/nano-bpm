@@ -433,6 +433,7 @@ impl Serialize for ReplicatedCommand {
                 self.fanout_teardown_continuations,
                 self.deployment_reused_definition,
                 self.usage_assigned_at,
+                self.command.carries_synchronous_correlation(),
             ),
             entry_version: self.entry_version,
         }
@@ -589,7 +590,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -688,6 +689,19 @@ pub const CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS: u32 = 15;
 /// mark plus the cluster version it implies, an upper bound whatever other
 /// latch is also set.
 const FANOUT_TEARDOWN_CONTINUATIONS_FIELD_BYTES: u64 = 58;
+/// The cluster version of a synchronous message correlation (#3454, derived
+/// by `Command::carries_synchronous_correlation`). A binary supporting at most
+/// [`CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS`] ignores the unknown
+/// `synchronous_correlation` field and would authorize a committed-but-
+/// unapplied correlation as a publication (`MESSAGE:CREATE`) instead of
+/// against the matched process, executing a correlation upgraded replicas
+/// refuse. Stamping it past that release makes the old decoder fail closed on
+/// log reload; the outbound capability gate protects only replication.
+pub const CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ: u32 = 16;
+/// Serialized size of `,"cluster_version":16` (#3454): charged whenever an
+/// entry is a synchronous correlation, an upper bound whatever other latch is
+/// set.
+const MESSAGE_CORRELATION_AUTHZ_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// Serialized size of `,"adhoc_tool_boundaries":true,"cluster_version":8`
 /// (#632): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -752,8 +766,11 @@ pub fn cluster_version_for(
     fanout_teardown_continuations: bool,
     deployment_reused_definition: bool,
     usage_assigned_at: bool,
+    synchronous_correlation: bool,
 ) -> u32 {
-    if fanout_teardown_continuations {
+    if synchronous_correlation {
+        CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ
+    } else if fanout_teardown_continuations {
         CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS
     } else if usage_assigned_at {
         CLUSTER_VERSION_USAGE_ASSIGNED_AT
@@ -914,7 +931,13 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let sync_correlation = if self.command.carries_synchronous_correlation() {
+            MESSAGE_CORRELATION_AUTHZ_CLUSTER_VERSION_FIELD_BYTES
+        } else {
+            0
+        };
         self.command.approx_bytes()
+            + sync_correlation
             + teardown
             + reused_definition
             + usage_assigned_at
@@ -1246,6 +1269,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.fanout_teardown_continuations,
             wire.deployment_reused_definition,
             wire.usage_assigned_at,
+            legacy_command.command.carries_synchronous_correlation(),
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -14951,6 +14975,7 @@ mod tests {
         parts[0]
             .propose(
                 Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: "m".into(),
                     correlation_key: order.clone(),
                     variables: Default::default(),
@@ -17895,7 +17920,11 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS
+            CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ
+        );
+        assert_eq!(
+            CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ,
+            CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS + 1
         );
         assert_eq!(
             CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS,
@@ -17936,7 +17965,7 @@ mod tests {
         assert_eq!(
             cluster_version_for(
                 false, false, false, false, true, false, false, false, false, false, false, false,
-                false, false, false
+                false, false, false, false
             ),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
@@ -18015,6 +18044,66 @@ mod tests {
                 "{forged}"
             );
         }
+    }
+
+    /// #3454 previous-release decoder regression: a release supporting at
+    /// most `CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS` ignores the unknown
+    /// `synchronous_correlation` field and would authorize the entry as a
+    /// publication, so a synchronous correlation must be stamped
+    /// `CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ` (the old decoder refuses
+    /// it on log reload), its charge covers the stamp, and a stripped stamp
+    /// is refused. A publication keeps its previous shape.
+    #[test]
+    fn synchronous_correlation_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        let correlation = |synchronous_correlation| Command::CorrelateMessage {
+            synchronous_correlation,
+            message_name: "m".into(),
+            correlation_key: "k".into(),
+            variables: Default::default(),
+            business_id: None,
+            message_key: None,
+            time_to_live: None,
+            message_id: None,
+            deadline: None,
+        };
+        let plain = ReplicatedCommand::new(correlation(false), 1);
+        let plain_json = serde_json::to_string(&plain).unwrap();
+        assert!(cluster_version(&plain_json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        let command = correlation(true);
+        assert!(command.carries_synchronous_correlation());
+        let bare = ReplicatedCommand::new(command.clone(), 1);
+        let json = serde_json::to_string(&bare).unwrap();
+        assert_eq!(
+            cluster_version(&json),
+            CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ,
+            "{json}"
+        );
+        assert!(cluster_version(&json) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+        let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.command, command);
+        let forged = json.replace(
+            &format!(r#","cluster_version":{CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ}"#),
+            "",
+        );
+        assert_ne!(forged, json);
+        assert!(
+            MESSAGE_CORRELATION_AUTHZ_CLUSTER_VERSION_FIELD_BYTES
+                >= (json.len() - forged.len()) as u64
+        );
+        assert!(
+            bare.approx_bytes()
+                >= plain.approx_bytes() + MESSAGE_CORRELATION_AUTHZ_CLUSTER_VERSION_FIELD_BYTES
+        );
+        assert!(
+            serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+            "{forged}"
+        );
     }
 
     /// #632 previous-release decoder regression: a release supporting at most

@@ -2900,6 +2900,7 @@ impl Engine {
                 time_to_live,
                 message_id,
                 deadline,
+                synchronous_correlation: _,
             } => {
                 check_business_id(business_id.as_deref())?;
                 // Only the partition owning `hash(correlation_key)` buffers (and

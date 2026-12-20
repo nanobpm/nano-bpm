@@ -1025,6 +1025,7 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
     let correlated = engine
         .apply_command_at(
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "esp-msg".into(),
                 correlation_key: "7".into(),
                 variables: payload,
