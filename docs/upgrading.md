@@ -59,7 +59,8 @@ steps (#3597):
 
 - **Rolling transition (v0.24.1 compatible).** This release advertises both
   `authz-enforcement-policy-v2` (enforces the policy per command, as v0.24.1
-  does) and `-v3`. Until every voter advertises `-v3`, a policy-bearing entry
+  does), `-v3` and `authz-enforcement-policy-fence-v1`. Until the downgrade
+  fence below is applied, a policy-bearing entry
   keeps the stamp v0.24.1 reads, snapshots keep the format v0.24.1 reads
   (8, or 9 with identity revisions), and the policy command and the peer
   requirement need only `-v2`. So a cluster that already enforces the policy
@@ -68,11 +69,13 @@ steps (#3597):
   v0.24.0 advertise only `-v1`, so they still block the policy and cannot join
   a cluster that enforces it.
 - **Downgrade fence (one way).** Once the policy is in force and every voter
-  advertises `-v3`, the partition-0 leader commits
+  advertises `authz-enforcement-policy-fence-v1` (a #3455 release advertises
+  `-v3` but cannot decode the fence, so it does not count), the leader commits
   `Command::FenceEnforcementPolicy`. Every partition records the sticky
   `EnforcementPolicyFenced` event. From then on, policy-bearing entries are
-  stamped 17, snapshots are written at format 12, and every member must
-  advertise `-v3`. A single node records the fence inline with the first
+  stamped 17 (decided from the applied fence, so every leader stamps alike),
+  snapshots are written at format 12, and every member must advertise the
+  fence capability. A single node records the fence inline with the first
   policy write, or on start-up when the policy is already in force (#3569).
 - **The fence survives compaction.** v0.24.1 and earlier refuse format 12.
   Their fallback, the replay migrator, then meets the `EnforcementPolicyFenced`

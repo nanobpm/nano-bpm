@@ -938,8 +938,8 @@ pub fn required_features_for_with(
     use nano_falcon_protocol::cluster_join::{
         FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES,
         FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
-        FEATURE_BOUNDARY_CANCELING_LISTENERS, FEATURE_CALLER_ATTRIBUTION,
-        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE, FEATURE_BOUNDARY_CANCELING_LISTENERS,
+        FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_EVENT_GATEWAY_RUNTIME,
         FEATURE_EXPORTING_CONTROL, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
@@ -1137,18 +1137,25 @@ pub fn required_features_for_with(
             // #2827: the enforcement policy (command or installed record) is
             // undecodable on a peer without it, and #2828 misapplied by one
             // that does not enforce it (`-v2`). #3597: an entry stamped past
-            // v0.24.1 (the leader's fence stamp) and the replicated fence
-            // command additionally need a peer that reads them (`-v3`).
+            // v0.24.1 (the leader's fence stamp) additionally needs a peer
+            // that reads the stamp (`-v3`), and the replicated fence command
+            // a peer that decodes it: the distinct fence capability, which a
+            // #3455 `-v3` peer lacks.
             if item.command.carries_enforcement_policy()
                 && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE)
             {
                 required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE);
             }
-            if ((item.command.carries_enforcement_policy() && item.enforcement_policy_fenced)
-                || matches!(item.command, Command::FenceEnforcementPolicy))
+            if item.command.carries_enforcement_policy()
+                && item.enforcement_policy_fenced
                 && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY)
             {
                 required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY);
+            }
+            if matches!(item.command, Command::FenceEnforcementPolicy)
+                && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE)
+            {
+                required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE);
             }
             // #2803: identity revisions (a stamping command, or an install
             // carrying a stamped record) are dropped by a peer without them.
@@ -2605,6 +2612,7 @@ mod codec_tests {
                 use nano_falcon_protocol::cluster_join::{
                     FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
                     FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
+                    FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF,
                 };
                 let policy = nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
                     authorizations_enabled: true,
@@ -2646,10 +2654,12 @@ mod codec_tests {
                     }
                     assert_eq!(required_features_for(&req(vec![fenced])), vec![ID, EPE, EP]);
                 }
-                // The replicated downgrade fence itself needs `-v3`.
+                // The replicated downgrade fence itself needs the distinct
+                // fence capability: a #3455 peer reads `-v3` stamps but
+                // cannot decode the fence (#3597 review).
                 assert_eq!(
                     required_features_for(&req(vec![entry(Command::FenceEnforcementPolicy)])),
-                    vec![EP]
+                    vec![EPF]
                 );
                 assert!(
                     !required_features_for(&req(vec![entry(install(

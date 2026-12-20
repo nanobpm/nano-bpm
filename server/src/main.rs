@@ -29438,8 +29438,8 @@ impl ServerImpl {
     /// on `None`; best-effort syncs simply retry on the next tick.
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
-            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
+            FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF,
             FEATURE_BOUNDARY_CANCELING_LISTENERS as BCL, FEATURE_CLUSTER_VARIABLES as CV,
             FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
@@ -29462,7 +29462,7 @@ impl ServerImpl {
         // with its one-way state predicate (sticky once observed).
         const FEATURES: [&str; 25] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EPE, IR, AST,
-            RT, RDD, RDDH, GL, FTC, BCL, EP,
+            RT, RDD, RDDH, GL, FTC, BCL, EPF,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29572,8 +29572,10 @@ impl ServerImpl {
                         // would never resume; sticky.
                         engine.boundary_canceling_listeners_required(),
                         // #3597: past the enforcement-policy downgrade fence
-                        // the log and snapshot (format 12) are readable only
-                        // by a #3455 peer (`-v3`); sticky.
+                        // the log holds the fence record and the snapshot is
+                        // format 12: readable only by a fence-capable peer
+                        // (a #3455 `-v3` peer cannot decode the fence);
+                        // sticky.
                         engine.enforcement_policy_fenced(),
                     ];
                     (flags, engine.model_capabilities_required())
@@ -32282,7 +32284,7 @@ impl ServerImpl {
             let policy_fence = cluster_feature_gate(
                 self.engine.topology(),
                 &self.peers,
-                nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+                nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
             )
             .await;
             futures_util::future::join_all(self.engine.all().iter().map(|handle| async move {
@@ -32599,8 +32601,8 @@ impl ServerImpl {
             }
         }
         // #3597: the one-way enforcement-policy transition. Once every
-        // member of the group and the cluster advertises `-v3` (the same
-        // predicate the batcher stamps policy entries with), the leader
+        // member of the group and the cluster decodes the fence (the
+        // distinct fence capability: a #3455 `-v3` peer does not), the leader
         // proposes the replicated fence: snapshots move to format 12 and the
         // journal holds a record no pre-#3455 release replays, so a
         // downgrade fails closed even after compaction. Idempotent: a
@@ -32608,7 +32610,7 @@ impl ServerImpl {
         if fence_due
             && part
                 .capability_gate_open(
-                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
                 )
                 .await
             && let Ok(resp) = part

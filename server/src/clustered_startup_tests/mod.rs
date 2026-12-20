@@ -3109,7 +3109,8 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
 async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
-        FEATURE_IDENTITY as ID,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF, FEATURE_IDENTITY as ID, JoinRejection,
+        check_join, features_header_without, local_version_header,
     };
     for fenced in [false, true] {
         let mut events = vec![Event::IdentityChanged {
@@ -3148,16 +3149,50 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
         assert!(!server.peers.requires_feature(EPE), "precondition");
         let _transport = server.raft_transport_for_start().await;
         // #3597: an unfenced policy needs only `-v2` (v0.24.1 enforces it); the
-        // fence additionally needs `-v3`.
+        // fence additionally needs the distinct fence capability, which a
+        // #3455 peer (`-v3` only) lacks.
         assert!(server.peers.requires_feature(EPE));
         let expected = if fenced {
-            vec![ID, EPE, EP]
+            vec![ID, EPE, EPF]
         } else {
             vec![ID, EPE]
         };
+        let required = server
+            .required_cluster_features()
+            .await
+            .expect("requirements known");
+        assert_eq!(required, expected, "fenced={fenced}");
+        // Mixed-version admission after compaction: a #3455 peer advertises
+        // `-v3` but cannot decode the fence record, so a fenced partition
+        // refuses it; an unfenced one admits it.
+        let version = local_version_header();
+        let v3_without_fence = features_header_without(&[EPF]);
+        let admitted = check_join(
+            1,
+            Some("1"),
+            Some(&v3_without_fence),
+            &required,
+            &version,
+            Some(&version),
+        );
+        if fenced {
+            assert_eq!(admitted, Err(JoinRejection::MissingFeature(EPF)));
+        } else {
+            admitted.expect("an unfenced partition admits a #3455 peer");
+        }
+        // A v0.24.1 peer (no `-v3`, no fence) likewise only before the fence.
+        let v0_24_1 = features_header_without(&[EP, EPF]);
         assert_eq!(
-            server.required_cluster_features().await,
-            Some(expected),
+            check_join(
+                1,
+                Some("1"),
+                Some(&v0_24_1),
+                &required,
+                &version,
+                Some(&version),
+            )
+            .is_ok(),
+            !fenced,
             "fenced={fenced}"
         );
     }
@@ -3172,7 +3207,8 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
 async fn an_already_enforcing_cluster_rolls_with_v0_24_1_peers() {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
-        JoinRejection, check_join, features_header_without, local_features_header,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF, JoinRejection, check_join,
+        features_header_without, local_features_header,
     };
     // A partition whose v0.24.1 log already applied the policy.
     let journal = Journal::in_memory_from_events(
@@ -3221,7 +3257,7 @@ async fn an_already_enforcing_cluster_rolls_with_v0_24_1_peers() {
     )
     .expect("an upgraded peer is admitted");
     // A member still on v0.24.1 (`-v2`, no `-v3`) is admitted too.
-    let v0_24_1 = features_header_without(&[EP]);
+    let v0_24_1 = features_header_without(&[EP, EPF]);
     check_join(
         1,
         Some("1"),
@@ -3232,7 +3268,7 @@ async fn an_already_enforcing_cluster_rolls_with_v0_24_1_peers() {
     )
     .expect("a v0.24.1 peer is admitted before the fence");
     // A member that does not enforce the policy is not.
-    let previous = features_header_without(&[EP, EPE]);
+    let previous = features_header_without(&[EP, EPE, EPF]);
     assert_eq!(
         check_join(
             1,

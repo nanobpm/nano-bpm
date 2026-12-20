@@ -309,10 +309,10 @@ pub struct ReplicatedCommand {
     /// Whether a policy-bearing entry carries the #3455 policy stamp
     /// [`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`] (#3597). Not a wire
     /// field of its own: it IS the stamp, decided once by the proposing
-    /// leader — `true` only while every member of the group and the cluster
-    /// advertises
-    /// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY`](nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY)
-    /// (`-v3`) — and recovered from the stamp on decode. Until then a
+    /// leader — `true` only once the partition's replicated downgrade fence
+    /// (`EnforcementPolicyFenced`) is applied, which every member then
+    /// holds and which peer admission keys on a fence-capable (hence `-v3`)
+    /// peer — and recovered from the stamp on decode. Until then a
     /// policy-bearing entry keeps the stamp v0.24.1 reads, so a rolling
     /// upgrade of an enforcing cluster keeps its quorum. Meaningless (and
     /// ignored) on an entry without the policy.
@@ -815,8 +815,8 @@ impl ClusterVersionLatches {
             CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS
         } else if self.enforcement_policy && self.enforcement_policy_fenced {
             // #3455: past every release that does not read this stamp, so it
-            // refuses the entry on reload. #3597: only once every voter
-            // advertises `-v3`; until then the pre-#3455 stamp a v0.24.1
+            // refuses the entry on reload. #3597: only once the downgrade
+            // fence is applied; until then the pre-#3455 stamp a v0.24.1
             // voter reads, so a rolling upgrade keeps its quorum.
             CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2
         } else {
@@ -1300,8 +1300,8 @@ impl ReplicatedCommand {
     }
 
     /// Stamps a policy-bearing entry with the #3455 policy stamp (#3597):
-    /// called by the propose batcher only once every member advertises
-    /// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY`](nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY).
+    /// called by the propose batcher only once the partition's replicated
+    /// `EnforcementPolicyFenced` state is applied (#3597 review).
     fn enable_enforcement_policy_fenced(&mut self) {
         self.enforcement_policy_fenced = true;
     }
@@ -5813,6 +5813,9 @@ impl Batcher {
         let command_limit = bounds.command_limit_bytes;
         let gate_raft = raft.clone();
         let gate_transport = transport.clone();
+        // #3597 review: the policy stamp is derived from the replicated fence
+        // state, read from this replica's engine.
+        let fence_engine = engine.clone();
         tokio::spawn(async move {
             // Whether this batcher has committed a digest cutover (#1692)
             // since the rolling-upgrade gate last opened — and, if so, the
@@ -6157,18 +6160,23 @@ impl Batcher {
                         .for_each(ReplicatedCommand::enable_usage_assigned_at);
                 }
                 // #3597: a policy-bearing entry takes the #3455 policy stamp
-                // only once every member of this group and of the cluster
-                // reads it (`-v3`). Until then it keeps the stamp a v0.24.1
-                // voter reads, so an enforcing cluster rolls without losing
-                // quorum; the one-way downgrade fence is the separate
-                // replicated `FenceEnforcementPolicy` the leader tick
-                // proposes behind the same gate.
-                if cluster_capability_gate(
-                    &raft,
-                    transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
-                )
-                .await
+                // only once the partition's replicated downgrade fence is
+                // APPLIED (`EnforcementPolicyFenced` in engine state), never
+                // from current peer readiness. The fence committed before
+                // this entry is proposed, so every replica holds it and the
+                // stamp is the same whoever leads; a fence proposed but not
+                // yet applied leaves the entry on the v0.24.1 stamp (accepted
+                // on reload whatever its flag), and an unreachable voter after
+                // the fence no longer reverts the stamp. Peer readiness only
+                // admits the fence itself (the leader tick, keyed on the
+                // distinct fence capability). Read only for a policy-bearing
+                // batch, so other entries pay no engine round trip.
+                if items
+                    .iter()
+                    .any(|item| item.command.carries_enforcement_policy())
+                    && fence_engine
+                        .with(|journal| journal.engine().enforcement_policy_fenced())
+                        .await
                 {
                     items
                         .iter_mut()
@@ -15633,6 +15641,171 @@ mod tests {
             vec![(false, false); 3],
             "a legacy member outside the group keeps every replica local-only"
         );
+    }
+
+    /// A transport that records every policy-bearing item it replicates
+    /// (whether it carries the #3455 stamp) and whose cluster-wide and
+    /// per-peer capability answers can be flipped mid-test, modelling a
+    /// voter that becomes unreachable or rolls back to an older binary.
+    struct PolicyStampRecorder {
+        inner: crate::raft_net::LocalCluster,
+        peers_ready: Arc<AtomicBool>,
+        stamps: Arc<std::sync::Mutex<Vec<bool>>>,
+    }
+
+    impl RaftTransport for PolicyStampRecorder {
+        fn send<'a>(
+            &'a self,
+            target: NodeId,
+            partition: u64,
+            req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            // Only the replication to node 1 is recorded, so each entry is
+            // seen once (heartbeats and retries carry no new policy entry
+            // beyond a duplicate of the same stamp).
+            if target == 1
+                && let crate::raft_net::RaftRpcRequest::AppendEntries(ae) = &req
+            {
+                let mut stamps = self.stamps.lock().unwrap_or_else(|e| e.into_inner());
+                for entry in &ae.entries {
+                    if let EntryPayload::Normal(batch) = &entry.payload {
+                        for item in &batch.items {
+                            if item.command.carries_enforcement_policy() {
+                                stamps.push(item.enforcement_policy_fenced);
+                            }
+                        }
+                    }
+                }
+            }
+            self.inner.send(target, partition, req)
+        }
+
+        fn cluster_supports<'a>(
+            &'a self,
+            _feature: &'static str,
+        ) -> futures_util::future::BoxFuture<'a, bool> {
+            let ready = self.peers_ready.load(Ordering::SeqCst);
+            Box::pin(async move { ready })
+        }
+
+        fn peer_supports<'a>(
+            &'a self,
+            _target: NodeId,
+            _feature: &'static str,
+        ) -> futures_util::future::BoxFuture<'a, bool> {
+            let ready = self.peers_ready.load(Ordering::SeqCst);
+            Box::pin(async move { ready })
+        }
+    }
+
+    /// #3597 review: the #3455 policy stamp is derived from the replicated
+    /// fence STATE, never from current peer readiness. Mixed-version roll on
+    /// an RF3 group: (1) every peer advertises the capabilities but the fence
+    /// is not applied yet → the legacy stamp a v0.24.1 voter reads; (2) after
+    /// the fence applies → the #3455 stamp; (3) a voter then turns
+    /// unreachable/legacy (readiness closes) → the stamp stays, it does not
+    /// revert; and every replica applied the fence, so a new leader stamps
+    /// alike.
+    #[tokio::test]
+    async fn policy_stamp_follows_the_applied_fence_not_peer_readiness() {
+        use nanobpmn_engine_core::identity::{IdentityCommand, authz::AuthorizationPolicy};
+        let cluster = crate::raft_net::LocalCluster::default();
+        let peers_ready = Arc::new(AtomicBool::new(true));
+        let stamps = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let transport: Arc<dyn RaftTransport> = Arc::new(PolicyStampRecorder {
+            inner: cluster.clone(),
+            peers_ready: peers_ready.clone(),
+            stamps: stamps.clone(),
+        });
+        let mut parts = Vec::new();
+        let mut engines = Vec::new();
+        for id in 0u64..3 {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                engine.clone(),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+            engines.push(engine);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0u64..3 {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await
+        );
+        let policy = |enabled: bool| Command::Identity {
+            command: IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+                authorizations_enabled: enabled,
+                multi_tenancy_checks_enabled: false,
+            }),
+            local_users_enabled: false,
+            stamp_revisions: false,
+        };
+        let last_stamp = |stamps: &Arc<std::sync::Mutex<Vec<bool>>>| {
+            *stamps
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .last()
+                .expect("a policy entry was replicated")
+        };
+        // (1) Every peer ready, fence not applied: legacy stamp.
+        parts[0].propose(policy(true), 1_000).await.expect("policy");
+        assert!(
+            engines[0]
+                .with(|j| j.engine().enforcement_policy_required())
+                .await,
+            "precondition: the policy is in force"
+        );
+        assert!(
+            !last_stamp(&stamps),
+            "readiness alone must not select the #3455 stamp before the fence"
+        );
+        // (2) The fence applies on every replica; the next policy entry is
+        // stamped past v0.24.1.
+        parts[0]
+            .propose(Command::FenceEnforcementPolicy, 2_000)
+            .await
+            .expect("fence");
+        for engine in &engines {
+            let mut fenced = false;
+            for _ in 0..300 {
+                fenced = engine
+                    .with(|j| j.engine().enforcement_policy_fenced())
+                    .await;
+                if fenced {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+            }
+            assert!(fenced, "every replica applies the fence");
+        }
+        parts[0].propose(policy(true), 3_000).await.expect("policy");
+        assert!(last_stamp(&stamps), "fenced: the #3455 stamp");
+        // (3) A voter turns unreachable / legacy: the stamp does not revert.
+        peers_ready.store(false, Ordering::SeqCst);
+        parts[0].propose(policy(true), 4_000).await.expect("policy");
+        assert!(
+            last_stamp(&stamps),
+            "the stamp follows the committed fence, not current readiness"
+        );
+        for p in parts {
+            p.raft.shutdown().await.ok();
+        }
     }
 
     /// #1863: the `terminate_suspended` flag is additive on the wire — an

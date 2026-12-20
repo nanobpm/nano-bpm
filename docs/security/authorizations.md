@@ -209,18 +209,23 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   policy command needs every voter to advertise `authz-enforcement-policy-v2`
   (a binary that enforces the policy per command, #2828: v0.24.1 and later;
   v0.21-v0.24.0 advertise only `-v1`, so they block it). This binary
-  advertises `-v2` and `-v3`. Until the downgrade fence, a policy-bearing
+  advertises `-v2`, `-v3` and `authz-enforcement-policy-fence-v1`. Until the
+  downgrade fence, a policy-bearing
   entry (`Command::carries_enforcement_policy`) keeps the stamp v0.24.1
   reads, snapshots keep format 8 (`policy_control`, or 9 with identity
   revisions), and peers need only `-v2`, so an enforcing v0.24.1 cluster rolls
   node by node.
 - **Downgrade fence.** Once the policy is in force and every voter advertises
-  `-v3`, the partition-0 leader commits `Command::FenceEnforcementPolicy`
+  the fence capability `authz-enforcement-policy-fence-v1` (distinct from
+  `-v3`: a #3455 release reads stamp 17 but cannot decode the fence), the
+  leader commits `Command::FenceEnforcementPolicy`
   (`Event::EnforcementPolicyFenced`, sticky `State::enforcement_policy_fenced`;
   a single node records it inline). After the fence, policy-bearing entries
-  are stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` (17), snapshots
-  are written at `SNAPSHOT_FORMAT_VERSION` 12 (`enforcement_control`), and
-  every peer must advertise `-v3`. Earlier releases refuse stamp 17 and
+  are stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` (17), decided by
+  the leader from the applied fence state rather than peer readiness;
+  snapshots are written at `SNAPSHOT_FORMAT_VERSION` 12
+  (`enforcement_control`), and every peer must advertise the fence
+  capability. Earlier releases refuse stamp 17 and
   format 12, and their replay fallback refuses the fence record, so the fence
   holds after compaction. The host re-derives the peer requirement from the
   engine after a snapshot-only restart, so a fenced snapshot is never sent to

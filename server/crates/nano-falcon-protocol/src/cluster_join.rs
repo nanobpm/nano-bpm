@@ -484,15 +484,26 @@ pub const FEATURE_IDENTITY: &str = "identity-v1";
 /// gates exclude it too.
 ///
 /// #3597: this binary also still WRITES the v0.24.1 stamp and snapshot
-/// format until every voter advertises `-v3`, so it advertises `-v2`
+/// format until the partition's downgrade fence is applied, so it advertises `-v2`
 /// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE`]) as well: an enforcing
 /// v0.24.1 cluster rolls onto it without losing quorum. Policy content
-/// requires only `-v2`; the `-v3` gates guard the one-way transition (the
-/// #3455 stamp, the replicated `FenceEnforcementPolicy` and snapshot format
-/// 12) and, once a partition is fenced, peer admission. It never advertises
+/// requires only `-v2`; `-v3` guards the #3455 stamp, and the one-way fence
+/// (the replicated `FenceEnforcementPolicy`, snapshot format 12 and, once a
+/// partition is fenced, peer admission) is keyed on
+/// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE`]. It never advertises
 /// `-v1` ([`RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE`]): a v0.21–v0.24.0
 /// leader requiring it would accept the policy it does not enforce.
 pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY: &str = "authz-enforcement-policy-v3";
+
+/// The #3597 enforcement-policy downgrade fence: this binary decodes and
+/// applies the replicated `FenceEnforcementPolicy` command and its
+/// `EnforcementPolicyFenced` event. The #3455 release advertises `-v3`
+/// ([`FEATURE_AUTHZ_ENFORCEMENT_POLICY`]) but decodes neither, so `-v3`
+/// alone guards only the stamp and snapshot format: every fence gate (the
+/// leader's emission, the entry's replication requirement and peer
+/// admission once a partition is fenced) is keyed on this token instead. It
+/// implies `-v3` ([`parse_features`]).
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE: &str = "authz-enforcement-policy-fence-v1";
 
 /// The #2828 enforcement-policy token: the peer enforces the policy per
 /// command and reads the pre-#3455 policy stamp and snapshot format. What a
@@ -647,6 +658,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_CALLER_ATTRIBUTION,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
     FEATURE_LEADER_QUORUM_PROBE,
@@ -781,11 +793,18 @@ fn straddled_boundary(local_version: &str, peer_version: &str) -> Option<&'stati
 
 /// Features a token implies (#3597): a peer advertising the left one
 /// supports the right one too, even when an older binary did not advertise
-/// it (the #3455 release advertises only `-v3`).
-const IMPLIED_FEATURES: &[(&str, &str)] = &[(
-    FEATURE_AUTHZ_ENFORCEMENT_POLICY,
-    FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
-)];
+/// it (the #3455 release advertises only `-v3`). Applied in order, so a
+/// chain (fence ⇒ `-v3` ⇒ `-v2`) closes transitively.
+const IMPLIED_FEATURES: &[(&str, &str)] = &[
+    (
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+    ),
+    (
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+    ),
+];
 
 /// Parses a [`CLUSTER_FEATURES_HEADER`] value into its feature tokens, plus
 /// every token they imply ([`IMPLIED_FEATURES`]). An absent header (a
@@ -1083,6 +1102,32 @@ mod tests {
             ))
             .len(),
             2
+        );
+    }
+
+    /// #3597 review: the fence token is distinct from `-v3` (a #3455 peer
+    /// advertises `-v3` but cannot decode the fence) and implies the whole
+    /// chain, so a fence-capable peer passes every older policy gate.
+    #[test]
+    fn the_fence_token_is_distinct_and_implies_v3_and_v2() {
+        assert_ne!(
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY
+        );
+        assert!(LOCAL_CLUSTER_FEATURES.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE));
+        let fence_only = parse_features(Some(FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE));
+        for token in [
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        ] {
+            assert!(fence_only.iter().any(|f| f == token), "{token}");
+        }
+        let v3_only = parse_features(Some(FEATURE_AUTHZ_ENFORCEMENT_POLICY));
+        assert!(
+            !v3_only
+                .iter()
+                .any(|f| f == FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE),
+            "a #3455 peer must not pass a fence gate"
         );
     }
 
