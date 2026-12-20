@@ -17,7 +17,10 @@ import {
   useIsNarrow,
 } from "@nanobpm/process-explorer/ui";
 import { cssVar, TOKEN_KEYS } from "../theme/themes";
-import { loadConsoleSession } from "../lib/consoleSession";
+import {
+  checkSessionOnFrameLoad,
+  loadConsoleSession,
+} from "../lib/consoleSession";
 import {
   appEmbedPlaceholder,
   appEmbedState,
@@ -643,7 +646,12 @@ export default function AppView({
           ref={iframeRef}
           title={`${appUi?.label || displayName} UI`}
           src={frameSrc}
-          onLoad={postTheme}
+          onLoad={() => {
+            postTheme();
+            // An expired session loads the unframeable login page into the
+            // frame (blank pane): re-check it and sign in at the top (#3482).
+            void checkSessionOnFrameLoad();
+          }}
           className="min-h-0 flex-1 border-0 bg-app"
           sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-downloads"
           referrerPolicy={appFrameReferrerPolicy(appOrigin)}
