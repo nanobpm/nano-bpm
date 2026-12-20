@@ -95,7 +95,8 @@ pub(crate) struct ControlFrame {
         alias = "policy_control",
         alias = "revision_control",
         alias = "script_tools_control",
-        alias = "teardown_control"
+        alias = "teardown_control",
+        alias = "enforcement_control"
     )]
     control: EngineSnapshot,
     /// The rebase-floor identity this snapshot was stamped with (#1405), see
@@ -113,7 +114,9 @@ pub(crate) struct ControlFrame {
 /// once the state depends on identity revisions (#2803), `script_tools_control`
 /// once a script-task ad-hoc tool definition ever was (#2906),
 /// `teardown_control` once a forced teardown continuation ever was (#3558,
-/// whose `forced` flag a pre-#3049 reader would drop). A reader
+/// whose `forced` flag a pre-#3049 reader would drop), `enforcement_control`
+/// once the enforcement policy ever was (#3455, which supersedes
+/// `policy_control`: no longer written, still read). A reader
 /// predating a latch requires one of
 /// the keys it knows, so it REFUSES a post-latch snapshot (missing field)
 /// instead of silently dropping the latched state (pending dispatches and
@@ -148,6 +151,8 @@ impl serde::Serialize for KeyedControlFrame<'_> {
 fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     let version = state.snapshot_format_version();
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
+        "enforcement_control"
+    } else if version >= nanobpmn_engine_core::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION {
         "teardown_control"
     } else if version >= nanobpmn_engine_core::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION {
         "script_tools_control"
@@ -1456,7 +1461,8 @@ mod tests {
             )]
             control: EngineSnapshot,
         }
-        /// Byte-for-byte the pre-#3558 (#2906) control frame shape.
+        /// Byte-for-byte the pre-#3558 (#2906, v0.21 through v0.24.1)
+        /// control frame shape.
         #[derive(serde::Deserialize)]
         #[allow(dead_code, reason = "decode-only witness of the old reader")]
         struct PreTeardownControlFrame {
@@ -1467,6 +1473,22 @@ mod tests {
                 alias = "policy_control",
                 alias = "revision_control",
                 alias = "script_tools_control"
+            )]
+            control: EngineSnapshot,
+        }
+        /// Byte-for-byte the pre-#3455 (#3558) control frame shape: the
+        /// readers a node downgraded onto a policy-bearing snapshot would run.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreEnforcementV2ControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control"
             )]
             control: EngineSnapshot,
         }
@@ -1536,20 +1558,29 @@ mod tests {
             let pre_revision = serde_json::from_str::<PreRevisionControlFrame>(control_line);
             assert_eq!(
                 pre_revision.is_err(),
-                revision || script || teardown,
-                "a pre-#2803 reader must refuse iff revisions are held or the script-tool latch is set"
+                policy || revision || script || teardown,
+                "a pre-#2803 reader must refuse iff the policy, revisions, script-tool or teardown latch is set"
             );
             let pre_script = serde_json::from_str::<PreScriptToolsControlFrame>(control_line);
             assert_eq!(
                 pre_script.is_err(),
-                script || teardown,
-                "a pre-#2906 reader must refuse iff the script-tool latch is set"
+                policy || script || teardown,
+                "a pre-#2906 reader must refuse iff the policy, script-tool or teardown latch is set"
+            );
+            // #3455: a release that does not enforce the policy per command
+            // must never install a policy-bearing snapshot.
+            let pre_enforcement =
+                serde_json::from_str::<PreEnforcementV2ControlFrame>(control_line);
+            assert_eq!(
+                pre_enforcement.is_err(),
+                policy,
+                "a pre-#3455 reader must refuse iff the policy is latched"
             );
             let pre_teardown = serde_json::from_str::<PreTeardownControlFrame>(control_line);
             assert_eq!(
                 pre_teardown.is_err(),
-                teardown,
-                "a pre-#3558 reader must refuse iff the forced-teardown latch is set"
+                policy || teardown,
+                "a pre-#3558 reader must refuse iff the policy or forced-teardown latch is set"
             );
             let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
             assert_eq!(restored.state.start_dispatch_ack_latched, start_ack);
@@ -1559,6 +1590,26 @@ mod tests {
             assert_eq!(restored.state.enforcement_policy_required(), policy);
             assert_eq!(restored.state.identity_revision_required(), revision);
             assert_eq!(restored.state.instances.len(), 3);
+            // #3455: a format-8 snapshot keyed `policy_control` (written by a
+            // release before `enforcement_control` superseded it) must still
+            // restore its policy through the production streaming reader.
+            if policy {
+                let key = format!("\"{}\":", control_frame_key(&restored.state));
+                assert!(control_line.contains(&key), "frame keyed by {key}");
+                let legacy_line = control_line.replacen(&key, "\"policy_control\":", 1);
+                let legacy_text = text.replacen(control_line, &legacy_line, 1);
+                assert_ne!(legacy_text, text, "the legacy key was substituted");
+                let legacy_path = tmp_path(&format!(
+                    "legacy-policy-{start_ack}-{fanout}-{revision}-{script}-{teardown}"
+                ));
+                std::fs::write(&legacy_path, legacy_text).expect("write legacy");
+                let legacy = read_streaming_engine_snapshot(&legacy_path)
+                    .expect("this build reads the legacy policy_control key");
+                assert!(legacy.state.enforcement_policy_required());
+                assert!(legacy.state.identity.enforcement.authorizations_enabled);
+                assert_eq!(legacy.state.instances.len(), 3);
+                let _ = std::fs::remove_file(&legacy_path);
+            }
             let _ = std::fs::remove_file(&path);
         }
     }

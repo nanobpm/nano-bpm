@@ -3661,7 +3661,7 @@ fn instance_state_from(code: i64) -> ProcessInstanceState {
     }
 }
 
-const fn job_state_code(s: JobState) -> i64 {
+pub(crate) const fn job_state_code(s: JobState) -> i64 {
     match s {
         JobState::Created => 0,
         JobState::Activated => 1,
@@ -9602,7 +9602,7 @@ macro_rules! process_instances_select {
 /// Column list for `process_instances` selects (see [`process_instances_select`]).
 const PROCESS_INSTANCE_COLS: &str = process_instance_cols!();
 /// Column list for `jobs` selects, in the order `map_job` reads.
-const JOB_COLS: &str = "key, instance_key, element_instance_key, element_id, job_type, state, \
+pub(crate) const JOB_COLS: &str = "key, instance_key, element_instance_key, element_id, job_type, state, \
      retries, worker, deadline_ms, process_definition_id, process_definition_key, \
      job_kind, listener_event_type, created_at_ms, read_set, CAST(lease_token AS TEXT), \
      business_id, error_message, error_code, has_failed_with_retries_left, \
@@ -9705,7 +9705,7 @@ fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
     Ok(row)
 }
 
-fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
+pub(crate) fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
     Ok(JobRow {
         key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
