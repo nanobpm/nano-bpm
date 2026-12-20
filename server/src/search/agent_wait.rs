@@ -564,6 +564,29 @@ impl ServerImpl {
         // and a search whose client disconnects while queued never runs.
         static AGENT_SEARCH_PERMITS: tokio::sync::Semaphore =
             tokio::sync::Semaphore::const_new(AGENT_SEARCH_CONCURRENCY);
+        // The query layer (ADR 0073, #3641): every request whose filter, sort
+        // and page it can express exactly reads O(page) index entries and
+        // only the returned page's wide rows (#3398).
+        if let Some(plan) = agent_layer_plan(body.as_ref()) {
+            let permit = AGENT_SEARCH_PERMITS.acquire().await.map_err(|_| ())?;
+            let store = Arc::clone(&self.store);
+            let page = tokio::task::spawn_blocking(move || {
+                let _permit = permit;
+                agent_layer_page(&store, &plan)
+            })
+            .await
+            .map_err(|_| ())?;
+            return match page {
+                Ok(page) => match page.into_result() {
+                    Ok(result) => Ok(Resp::Status200_TheAgentInstanceSearchResult(result)),
+                    Err(_) => Err(()),
+                },
+                Err(AgentLayerError::InvalidCursor(e)) => Ok(
+                    Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(&e)),
+                ),
+                Err(AgentLayerError::Store) => Err(()),
+            };
+        }
         let body = body.clone();
         let result = Arc::clone(&self.store)
             .agent_search_cancellable(
@@ -599,6 +622,316 @@ impl ServerImpl {
         };
         Ok(Resp::Status200_TheAgentInstanceSearchResult(result))
     }
+}
+
+/// An agent-instance search the query layer serves exactly: the
+/// [`AGENT_INSTANCES`](nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES)
+/// predicates and sort, the page size and the decoded cursor.
+#[derive(Debug, Clone)]
+pub(crate) struct AgentLayerPlan {
+    filter: Option<models::AgentInstanceFilter>,
+    predicates: Vec<nanobpmn_read_model::query::Predicate>,
+    sort: Option<nanobpmn_read_model::query::Sort>,
+    limit: usize,
+    cursor: Option<(Key, nanobpmn_read_model::query::PageDirection)>,
+}
+
+pub(crate) enum AgentLayerError {
+    InvalidCursor(nanobpmn_search::query::InvalidCursor),
+    Store,
+}
+
+/// Filter fields the layer pushes down, with their REST JSON names.
+const AGENT_LAYER_FIELDS: &[&str] = &[
+    "agentInstanceKey",
+    "agentDefinitionKey",
+    "processInstanceKey",
+    "rootProcessInstanceKey",
+    "processDefinitionKey",
+    "status",
+    "processDefinitionId",
+    "tenantId",
+];
+
+/// Whether `v` is an equality form whose meaning the pushdown captures
+/// exactly: a bare string, or an object holding only `$eq` or only `$in`
+/// of strings. Key fields additionally need canonical decimal keys, which
+/// the pushdown parses without loss.
+fn agent_filter_value_is_exact(v: &serde_json::Value, key: bool) -> bool {
+    let ok = |s: &serde_json::Value| s.as_str().is_some_and(|s| !key || is_canonical_key(s));
+    match v {
+        serde_json::Value::String(_) => ok(v),
+        serde_json::Value::Object(m) if m.len() == 1 => match m.iter().next() {
+            Some((op, x)) if op == "$eq" => ok(x),
+            Some((op, serde_json::Value::Array(xs))) if op == "$in" => xs.iter().all(ok),
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+/// The layer plan for an agent-instance search, or `None` when some part of
+/// the request (a non-equality operator, an unpushed field, a multi-field or
+/// undeclared sort, an offset) needs the in-memory pipeline.
+pub(crate) fn agent_layer_plan(
+    body: Option<&models::AgentInstanceSearchQuery>,
+) -> Option<AgentLayerPlan> {
+    use nanobpmn_read_model::query::{Op, PageDirection, Predicate, Sort, Value};
+    let filter = body.and_then(|b| b.filter.clone());
+    let mut predicates = Vec::new();
+    if let Some(f) = filter.as_ref() {
+        let json = serde_json::to_value(f).ok()?;
+        for (name, v) in json.as_object()? {
+            if v.is_null() {
+                continue;
+            }
+            if !AGENT_LAYER_FIELDS.contains(&name.as_str()) {
+                return None;
+            }
+            let key = name.ends_with("Key");
+            if !agent_filter_value_is_exact(v, key) {
+                return None;
+            }
+        }
+        let p = nanobpmn_search::pushdown::agent_instance_pushdown(f);
+        let mut push_keys = |field: &str, given: bool, vals: &Option<Vec<Key>>| -> Option<()> {
+            if given {
+                let vals = vals.as_ref()?;
+                predicates.push(Predicate::new(
+                    field,
+                    Op::In,
+                    vals.iter().map(|k| Value::Int(*k as i64)).collect(),
+                ));
+            }
+            Some(())
+        };
+        push_keys("agentInstanceKey", f.agent_instance_key.is_some(), &p.keys)?;
+        push_keys(
+            "agentDefinitionKey",
+            f.agent_definition_key.is_some(),
+            &p.agent_definition_keys,
+        )?;
+        push_keys(
+            "processInstanceKey",
+            f.process_instance_key.is_some(),
+            &p.process_instance_keys,
+        )?;
+        push_keys(
+            "rootProcessInstanceKey",
+            f.root_process_instance_key.is_some(),
+            &p.root_process_instance_keys,
+        )?;
+        push_keys(
+            "processDefinitionKey",
+            f.process_definition_key.is_some(),
+            &p.process_definition_keys,
+        )?;
+        let mut push_text = |field: &str, given: bool, vals: &Option<Vec<String>>| -> Option<()> {
+            if given {
+                let vals = vals.as_ref()?;
+                predicates.push(Predicate::new(
+                    field,
+                    Op::In,
+                    vals.iter().map(|s| Value::Text(s.clone())).collect(),
+                ));
+            }
+            Some(())
+        };
+        push_text("status", f.status.is_some(), &p.statuses)?;
+        push_text(
+            "processDefinitionId",
+            f.process_definition_id.is_some(),
+            &p.process_definition_ids,
+        )?;
+        push_text("tenantId", f.tenant_id.is_some(), &p.tenant_ids)?;
+    }
+    let sorts = nanobpmn_search::query::sort_keys(body.and_then(|b| b.sort.as_ref()), |r| {
+        (r.field.clone(), r.order)
+    });
+    let sort = match sorts.as_slice() {
+        [] => None,
+        [s] if matches!(
+            s.field.as_str(),
+            "agentInstanceKey" | "creationDate" | "lastUpdatedDate"
+        ) =>
+        {
+            Some(Sort {
+                field: s.field.clone(),
+                descending: s.descending,
+            })
+        }
+        _ => return None,
+    };
+    let page = body.and_then(|b| b.page.as_ref());
+    let decode = |field, raw: Option<&str>| {
+        nanobpmn_search::query::decode_page_cursor(
+            field,
+            raw,
+            nanobpmn_search::query::decode_cursor,
+        )
+    };
+    let (limit, cursor) = match page {
+        Some(models::SearchQueryPageRequest::CursorBackwardPagination(p)) => {
+            // An undecodable cursor goes to the in-memory pipeline, which
+            // answers it with the same 400.
+            let before = decode("before", p.before.as_deref()).ok()?;
+            // The page size, clamped exactly as a forward page of that limit.
+            let forward = models::SearchQueryPageRequest::CursorForwardPagination(
+                models::CursorForwardPagination {
+                    after: None,
+                    limit: p.limit,
+                },
+            );
+            let (_, limit) =
+                nanobpmn_search::query::keyset_window::<u64>(Some(&forward)).ok()??;
+            (limit, before.map(|k| (k, PageDirection::Before)))
+        }
+        _ => {
+            let (after, limit) = nanobpmn_search::query::keyset_window::<u64>(page).ok()??;
+            (limit, after.map(|k| (k, PageDirection::After)))
+        }
+    };
+    if limit == 0 {
+        // A count-only page stays on the in-memory pipeline's envelope.
+        return None;
+    }
+    Some(AgentLayerPlan {
+        filter,
+        predicates,
+        sort,
+        limit,
+        cursor,
+    })
+}
+
+/// Runs an [`AgentLayerPlan`]: phase 1 selects the page's keys through the
+/// `qx_agent_instances_*` indexes on every shard, phase 2 reads only those
+/// rows' wide columns. The total is an indexed `COUNT(*)` per shard.
+pub(crate) fn agent_layer_page(
+    store: &ReadModel,
+    plan: &AgentLayerPlan,
+) -> Result<nanobpmn_search::agent::AgentInstanceSearchPage, AgentLayerError> {
+    use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
+    use nanobpmn_read_model::query::{Cursor, QuerySpec, ReadOptions, RowBudget, Value};
+    let cursor = match plan.cursor {
+        None => None,
+        Some((key, direction)) => {
+            let field = match direction {
+                nanobpmn_read_model::query::PageDirection::After => "after",
+                nanobpmn_read_model::query::PageDirection::Before => "before",
+            };
+            let sort_value = match plan.sort.as_ref().map(|s| s.field.as_str()) {
+                None | Some("agentInstanceKey") => Value::Int(key as i64),
+                Some(sort) => {
+                    // A date sort resumes from the cursor row's own value: a
+                    // vanished row cannot be placed, as in `paginate`.
+                    let row = store
+                        .try_agent_instance(key)
+                        .map_err(|_| AgentLayerError::Store)?
+                        .ok_or(AgentLayerError::InvalidCursor(
+                            nanobpmn_search::query::InvalidCursor { field },
+                        ))?;
+                    Value::Int(if sort == "creationDate" {
+                        row.creation_date_ms as i64
+                    } else {
+                        row.last_updated_date_ms as i64
+                    })
+                }
+            };
+            Some((
+                Cursor {
+                    sort_value,
+                    key: key as i64,
+                },
+                direction,
+            ))
+        }
+    };
+    let spec = QuerySpec {
+        predicates: plan.predicates.clone(),
+        sort: plan.sort.clone(),
+        direction: cursor.as_ref().map(|c| c.1).unwrap_or_default(),
+        cursor: cursor.map(|c| c.0),
+        limit: plan.limit,
+    };
+    // Every predicate is pushed (no residual), so phase 1 reads at most
+    // `limit + 1` index entries per shard.
+    let opts = ReadOptions {
+        budget: RowBudget(plan.limit.saturating_add(2)),
+        explain: false,
+    };
+    let (keys, _stats) = store
+        .select_keys(&AGENT_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))
+        .map_err(|_| AgentLayerError::Store)?;
+    let page_keys: Vec<Key> = keys.items.iter().map(|k| *k as Key).collect();
+    let mut full: std::collections::HashMap<Key, readstore::AgentInstanceRow> =
+        std::collections::HashMap::new();
+    if !page_keys.is_empty() {
+        for (_, shard) in store.shards() {
+            for row in shard
+                .try_agent_instances_by_keys(&page_keys)
+                .map_err(|_| AgentLayerError::Store)?
+            {
+                full.insert(row.agent_instance_key, row);
+            }
+        }
+    }
+    // A row changed between the phases no longer matching is dropped, as
+    // in the in-memory pipeline's consistency check.
+    let rows: Vec<readstore::AgentInstanceRow> = page_keys
+        .iter()
+        .filter_map(|k| full.remove(k))
+        .filter(|row| {
+            plan.filter
+                .as_ref()
+                .is_none_or(|f| nanobpmn_search::agent::match_agent_instance_filter(row, f))
+        })
+        .collect();
+    let mut total: i64 = 0;
+    for (_, shard) in store.shards() {
+        total += shard
+            .with_read_conn(|c| agent_count(c, &plan.predicates))
+            .map_err(|_| AgentLayerError::Store)?;
+    }
+    let response = nanobpmn_search::query::page_response(
+        total,
+        rows.first().map(|r| r.agent_instance_key),
+        rows.last().map(|r| r.agent_instance_key),
+    );
+    Ok(nanobpmn_search::agent::AgentInstanceSearchPage { response, rows })
+}
+
+/// `COUNT(*)` of the rows matching `predicates` (all `IN` lists over
+/// indexed columns, see [`agent_layer_plan`]).
+fn agent_count(
+    conn: &nanobpmn_read_model::query::rusqlite::Connection,
+    predicates: &[nanobpmn_read_model::query::Predicate],
+) -> Result<i64, nanobpmn_read_model::query::ReadModelError> {
+    use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
+    let mut sql = String::from("SELECT COUNT(*) FROM agent_instances WHERE 1");
+    let mut params: Vec<nanobpmn_read_model::query::Value> = Vec::new();
+    for p in predicates {
+        let Some(f) = AGENT_INSTANCES.field(&p.field) else {
+            return Err(nanobpmn_read_model::query::ReadModelError::UnknownField {
+                resource: AGENT_INSTANCES.name,
+                field: p.field.clone(),
+            });
+        };
+        if p.values.is_empty() {
+            return Ok(0);
+        }
+        sql.push_str(&format!(
+            " AND {} IN ({})",
+            f.column,
+            vec!["?"; p.values.len()].join(",")
+        ));
+        params.extend(p.values.iter().cloned());
+    }
+    Ok(conn.query_row(
+        &sql,
+        nanobpmn_read_model::query::rusqlite::params_from_iter(params.iter()),
+        |r| r.get(0),
+    )?)
 }
 
 #[cfg(test)]
