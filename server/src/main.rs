@@ -27539,13 +27539,15 @@ impl ServerImpl {
     ) {
         tracing::debug!(partition, incumbent_epoch, accepted, "hand-off ack");
         // Requester side of the durable reservation (#3479 review): record the
-        // identity the hand-off will name before we can inherit it. A failure
-        // is logged and retried on completion; the incumbent's own reservation
-        // fails the hand-off closed.
-        if accepted {
-            self.note_assigned_promotion_epoch(partition, incumbent_epoch.saturating_add(1))
-                .ok();
-        }
+        // identity the hand-off will name before we can inherit it.
+        // Fail closed: if the reservation cannot be made durable here, we do
+        // not join as a receiver, so the incumbent's catch-up cannot complete
+        // and the vote is never transferred to a node whose watermark a
+        // restart could lose.
+        let accepted = accepted
+            && self
+                .note_assigned_promotion_epoch(partition, incumbent_epoch.saturating_add(1))
+                .is_ok();
         if !accepted {
             self.handoff_pending
                 .lock()
@@ -44079,7 +44081,10 @@ fn record_assigned_promotion_epoch(
     let target = in_memory.unwrap_or(0).max(epoch).max(durable.unwrap_or(0));
     formed.insert(p, target);
     if durable.is_some_and(|f| f >= target) {
-        return Ok(());
+        // A readable marker is not proof of durability: an earlier attempt may
+        // have renamed it into place and then failed the directory sync. Re-run
+        // that sync before reporting success (#3479 review).
+        return sync_marker_parent_dir(marker.and_then(Path::parent));
     }
     match marker {
         Some(marker) => persist_promotion_formed_epoch(marker, target),

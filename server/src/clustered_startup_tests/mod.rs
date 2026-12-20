@@ -27703,6 +27703,33 @@ fn assigned_epoch_write_failure_is_persisted_on_healthy_retry() {
     );
 }
 
+/// #3479 review: a marker that is readable but whose directory sync failed
+/// after the rename is not durable; a same-epoch retry must re-run the
+/// directory sync and surface its failure instead of reporting success.
+#[cfg(unix)]
+#[test]
+fn assigned_epoch_retry_resyncs_parent_dir_of_readable_marker() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("p0");
+    let marker = promotion_formed_epoch_marker(&parent);
+    let mut formed = std::collections::HashMap::new();
+    record_assigned_promotion_epoch(&mut formed, 0, 2, Some(&marker)).unwrap();
+    let mdir = marker.parent().unwrap().to_path_buf();
+    // Write+search only: the marker stays readable, the directory cannot be
+    // opened for its fsync.
+    std::fs::set_permissions(&mdir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let root = std::fs::File::open(&mdir).is_ok(); // running as root bypasses permissions
+    let res = record_assigned_promotion_epoch(&mut formed, 0, 2, Some(&marker));
+    std::fs::set_permissions(&mdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if !root {
+        assert!(
+            res.is_err(),
+            "a failed directory sync must not report success"
+        );
+    }
+}
+
 /// #3479 review: after a failed higher-epoch write, a delayed lower-epoch
 /// record must persist the retained (higher) watermark, not its own epoch.
 #[test]
