@@ -18,6 +18,7 @@ providers = ["loopback", "oidc", "basic"]
 [security.console]
 session-ttl-secs = 28800        # upper bound on a session; default 8 h
 # app-origin = "https://apps.nano.example.com"  # serve app UIs from a separate origin
+# console-origin = "https://nano.example.com"   # the one console hostname allowed to open apps there
 
 [[security.oidc]]
 name = "corp"
