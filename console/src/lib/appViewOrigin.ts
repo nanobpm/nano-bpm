@@ -35,6 +35,60 @@ export function appFrameSrc(
 }
 
 /**
+ * The landing path for app `name`: the validated deep link the gateway
+ * carried through sign-in in the app view's `next` query parameter (issue
+ * #3747), else `appSrc` (the manifest landing path). The deep link is kept
+ * only when it stays within the app's own `/console/app-view/<name>/`
+ * namespace on this origin, with no dot segments or encoded separators, so
+ * a crafted console URL cannot point the frame anywhere else.
+ */
+export function appLandingSrc(
+  name: string,
+  appSrc: string,
+  search: string,
+  origin: string,
+): string {
+  return appDeepLink(name, search, origin) ?? appSrc;
+}
+
+/**
+ * The validated explicit deep link in `search`'s `next`, or `null` when it is
+ * missing or invalid. Distinct from {@link appLandingSrc} so a caller can tell
+ * a valid destination that equals the manifest path from no destination.
+ */
+export function appDeepLink(
+  name: string,
+  search: string,
+  origin: string,
+): string | null {
+  const next = new URLSearchParams(search).get("next");
+  if (!next || next.length > 2048) return null;
+  const base = `/console/app-view/${encodeURIComponent(name)}/`;
+  const path = next.split(/[?#]/, 1)[0];
+  const lower = path.toLowerCase();
+  if (
+    !path.startsWith(base) ||
+    path.includes("//") ||
+    path.includes("\\") ||
+    /%2e|%2f|%5c/.test(lower) ||
+    path.split("/").some((seg) => seg === "." || seg === "..") ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f]/.test(next)
+  ) {
+    return null;
+  }
+  try {
+    const resolved = new URL(next, origin);
+    if (resolved.origin !== origin || !resolved.pathname.startsWith(base)) {
+      return null;
+    }
+    return resolved.pathname + resolved.search + resolved.hash;
+  } catch {
+    return null;
+  }
+}
+
+/**
  * The iframe `referrerpolicy` for that `src`: `same-origin` only when the frame
  * starts at the console-origin handoff (whose provenance check reads the
  * referrer when a browser lacks Fetch Metadata); otherwise `no-referrer`, so a
