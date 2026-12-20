@@ -10,6 +10,8 @@ import static org.junit.Assert.assertTrue;
 
 import java.io.IOException;
 import java.nio.file.Path;
+import java.util.HashSet;
+import java.util.Set;
 import java.util.regex.Matcher;
 import java.util.regex.Pattern;
 import org.junit.Test;
@@ -192,6 +194,171 @@ public class LayoutTest {
     final String fake = model("") + "<!-- </bpmn:definitions> -->\n";
     final String laidFake = Layout.addDi(fake);
     assertTrue(laidFake.endsWith("</bpmn:definitions>\n<!-- </bpmn:definitions> -->\n"));
+  }
+
+  @Test
+  public void ignoresLookAlikeTagsInCommentsCdataAndProcessingInstructions() throws IOException {
+    final String[] wrappers = {
+      "<!-- %s -->", "<![CDATA[%s]]>", "<?nano %s?>",
+    };
+    final String[] lookAlikes = {
+      "</bpmn:definitions>",
+      "<bpmndi:BPMNDiagram id=\"fake\"><bpmndi:BPMNPlane bpmnElement=\"p\"/></bpmndi:BPMNDiagram>",
+    };
+    for (final String w : wrappers) {
+      for (final String look : lookAlikes) {
+        final String opaque = String.format(w, look);
+        // CDATA is only legal inside an element; comments and PIs also go before and after the root.
+        final String inside =
+            model("").replace("<bpmn:endEvent id=\"end\" />",
+                "<bpmn:endEvent id=\"end\"><bpmn:documentation>" + opaque
+                    + "</bpmn:documentation></bpmn:endEvent>");
+        assertKept(inside, opaque);
+        if (!w.startsWith("<![CDATA[")) {
+          final String before =
+              model("").replace("<bpmn:definitions ", opaque + "\n<bpmn:definitions ");
+          assertKept(before, opaque);
+          final String after = model("") + opaque + "\n";
+          assertKept(after, opaque);
+          assertTrue(Layout.addDi(after).endsWith("</bpmn:definitions>\n" + opaque + "\n"));
+        }
+      }
+    }
+  }
+
+  private static void assertKept(final String xml, final String opaque) throws IOException {
+    final String laid = Layout.addDi(Layout.addDi(xml));
+    Scenarios.requireDi(laid, DIR);
+    assertTrue("opaque text kept: " + opaque, laid.contains(opaque));
+    assertEquals(1, count(laid, "id=\"nano_harvest_diagram\""));
+    final int root = laid.lastIndexOf("</bpmn:definitions>\n");
+    assertTrue("diagram inside the root", laid.indexOf("id=\"nano_harvest_diagram\"") < root);
+  }
+
+  private static final String Q =
+      """
+        <bpmn:process id="q" isExecutable="true">
+          <bpmn:startEvent id="qStart" />
+          <bpmn:endEvent id="qEnd" />
+          <bpmn:sequenceFlow id="qf" sourceRef="qStart" targetRef="qEnd" />
+        </bpmn:process>
+      """;
+
+  @Test
+  public void emitsADiagramPerCollaboration() throws IOException {
+    final String collabs =
+        """
+          <bpmn:collaboration id="c1">
+            <bpmn:participant id="poolP" processRef="p" />
+            <bpmn:participant id="bb1" />
+            <bpmn:messageFlow id="m1" sourceRef="a" targetRef="bb1" />
+          </bpmn:collaboration>
+          <bpmn:collaboration id="c2">
+            <bpmn:participant id="poolQ" processRef="q" />
+            <bpmn:participant id="bb2" />
+            <bpmn:messageFlow id="m2" sourceRef="bb2" targetRef="qStart" />
+          </bpmn:collaboration>
+        """;
+    final String laid =
+        Layout.addDi(model(Q).replace("<bpmn:process id=\"p\"", collabs + "<bpmn:process id=\"p\""));
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    final int c1 = laid.indexOf("bpmnElement=\"c1\">");
+    final int c2 = laid.indexOf("bpmnElement=\"c2\">");
+    assertTrue("a plane per collaboration", c1 >= 0 && c2 > c1);
+    for (final String id : new String[] {"poolP", "bb1", "m1", "start", "f1"}) {
+      final int at = laid.indexOf("bpmnElement=\"" + id + "\"");
+      assertTrue(id + " in c1's plane", at > c1 && at < c2);
+    }
+    for (final String id : new String[] {"poolQ", "bb2", "m2", "qStart", "qf"}) {
+      assertTrue(id + " in c2's plane", laid.indexOf("bpmnElement=\"" + id + "\"") > c2);
+    }
+    assertFalse("no plane for a process drawn in a pool", laid.contains("bpmnElement=\"q\">"));
+    final int[] poolQ = bounds(laid, "poolQ");
+    final int[] qStart = bounds(laid, "qStart");
+    assertTrue(qStart[1] >= poolQ[1] && qStart[1] + qStart[3] <= poolQ[1] + poolQ[3]);
+    assertTrue("black box below its pool", bounds(laid, "bb2")[1] >= poolQ[1] + poolQ[3]);
+  }
+
+  @Test
+  public void drawsAProcessSharedByTwoCollaborationsInFullInEach() throws IOException {
+    final String collabs =
+        """
+          <bpmn:collaboration id="c1">
+            <bpmn:participant id="poolP1" processRef="p" />
+            <bpmn:participant id="bb1" />
+            <bpmn:messageFlow id="m1" sourceRef="bb1" targetRef="a" />
+          </bpmn:collaboration>
+          <bpmn:collaboration id="c2">
+            <bpmn:participant id="poolP2" processRef="p" />
+            <bpmn:participant id="bb2" />
+            <bpmn:messageFlow id="m2" sourceRef="bb2" targetRef="a" />
+          </bpmn:collaboration>
+        """;
+    final String laid =
+        Layout.addDi(model("").replace("<bpmn:process id=\"p\"", collabs + "<bpmn:process id=\"p\""));
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    assertFalse("no standalone plane for a pooled process", laid.contains("bpmnElement=\"p\">"));
+    final int c2 = laid.indexOf("bpmnElement=\"c2\">");
+    assertTrue(c2 > 0);
+    final String first = laid.substring(0, c2);
+    final String second = laid.substring(c2);
+    for (final String id : new String[] {"start", "a", "inner", "timer", "f1", "s1", "loop"}) {
+      assertEquals(id + " drawn once in c1", 1, count(first, "bpmnElement=\"" + id + "\""));
+      assertEquals(id + " drawn once in c2", 1, count(second, "bpmnElement=\"" + id + "\""));
+    }
+    final Matcher ids = Pattern.compile(" id=\"([^\"]+)\"").matcher(laid);
+    final Set<String> seen = new HashSet<>();
+    while (ids.find()) {
+      assertTrue("duplicate id " + ids.group(1), seen.add(ids.group(1)));
+    }
+  }
+
+  @Test
+  public void generatedDiIdsNeverCollideWithModelIds() throws IOException {
+    final String collabs =
+        """
+          <bpmn:collaboration id="c1">
+            <bpmn:participant id="poolP1" processRef="p" />
+          </bpmn:collaboration>
+          <bpmn:collaboration id="c2">
+            <bpmn:participant id="poolP2" processRef="p" />
+          </bpmn:collaboration>
+        """;
+    final String laid =
+        Layout.addDi(
+            model("")
+                .replace("<bpmn:process id=\"p\"", collabs + "<bpmn:process id=\"p\"")
+                .replace("\"inner\"", "\"start_di_2\"")
+                .replace("\"loop\"", "\"a_di\"")
+                .replace("\"f1\"", "\"nano_harvest_plane_2\""));
+    Scenarios.requireDi(laid, DIR);
+    final Matcher ids = Pattern.compile(" id=\"([^\"]+)\"").matcher(laid);
+    final Set<String> seen = new HashSet<>();
+    while (ids.find()) {
+      assertTrue("duplicate id " + ids.group(1), seen.add(ids.group(1)));
+    }
+  }
+
+  @Test
+  public void givesAProcessOutsideTheCollaborationItsOwnDiagram() throws IOException {
+    final String collab =
+        """
+          <bpmn:collaboration id="c">
+            <bpmn:participant id="poolP" processRef="p" />
+          </bpmn:collaboration>
+        """;
+    final String laid =
+        Layout.addDi(model(Q).replace("<bpmn:process id=\"p\"", collab + "<bpmn:process id=\"p\""));
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    final int c = laid.indexOf("bpmnElement=\"c\">");
+    final int q = laid.indexOf("bpmnElement=\"q\">");
+    assertTrue(c >= 0 && q > c);
+    assertTrue(laid.indexOf("bpmnElement=\"start\"") < q);
+    assertTrue(laid.indexOf("bpmnElement=\"qStart\"") > q);
+    assertTrue(laid.indexOf("bpmnElement=\"qf\"") > q);
   }
 
   @Test
