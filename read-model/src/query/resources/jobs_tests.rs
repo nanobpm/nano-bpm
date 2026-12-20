@@ -39,7 +39,11 @@ fn seed(c: &Connection) -> rusqlite::Result<()> {
             rusqlite::params![
                 key,
                 (next() % 5) as i64 + 100,
-                if i % 11 == 0 { -5 } else { (next() % 6) as i64 + 200 },
+                if i % 11 == 0 {
+                    -5
+                } else {
+                    (next() % 6) as i64 + 200
+                },
                 texts[next() % texts.len()],
                 texts[next() % texts.len()],
                 state_code(STATES[next() % STATES.len()]),
@@ -72,17 +76,19 @@ fn samples(field: &FieldDecl) -> Vec<Value> {
     let t = |s: &str| Value::Text(s.to_owned());
     match field.ty {
         ColumnType::Text => vec![t("a"), t("B"), t(""), t("07"), t("7")],
-        ColumnType::Key => vec![Value::Int(101), Value::Int(-5), Value::Int(4), Value::Int(-8)],
+        ColumnType::Key => vec![
+            Value::Int(101),
+            Value::Int(-5),
+            Value::Int(4),
+            Value::Int(-8),
+        ],
         ColumnType::Integer => vec![Value::Int(0), Value::Int(4), Value::Int(1)],
     }
 }
 
 fn all_rows(c: &Connection) -> Vec<JobRow> {
     let mut st = c
-        .prepare(&format!(
-            "SELECT {} FROM jobs",
-            crate::store::JOB_COLS
-        ))
+        .prepare(&format!("SELECT {} FROM jobs", crate::store::JOB_COLS))
         .unwrap();
     st.query_map([], crate::store::map_job)
         .unwrap()

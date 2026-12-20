@@ -1,0 +1,400 @@
+//! Differential tests for the query-layer `searchJobs` (#3641): every
+//! response must equal the in-memory reference (the pre-migration handler:
+//! load, match, sort, paginate) in items, order, cursors and — where the
+//! filter is exact in SQL — `totalItems`.
+
+use apis::job::SearchJobsResponse as Resp;
+
+use super::*;
+
+/// The pre-migration `searchJobs`: the reference the layer must reproduce.
+fn reference(
+    server: &ServerImpl,
+    q: &models::JobSearchQuery,
+) -> Result<(Vec<u64>, i64), query::InvalidCursor> {
+    let jobs = server.store.jobs();
+    let filter = q.filter.as_ref();
+    let mut matched: Vec<&readstore::JobRow> = jobs
+        .iter()
+        .filter(|job| filter.is_none_or(|f| job_matches_filter(f, job)))
+        .collect();
+    let sort = query::sort_keys(q.sort.as_ref(), |r: &models::JobSearchQuerySortRequest| {
+        (r.field.clone(), r.order)
+    });
+    query::sort_items(
+        &mut matched,
+        &sort,
+        |job, field| job_sort_val(job, field),
+        |job| job.key,
+    );
+    let sorted: Vec<(u64, &readstore::JobRow)> =
+        matched.into_iter().map(|job| (job.key, job)).collect();
+    let page = query::paginate(sorted, q.page.as_ref())?;
+    Ok((
+        page.items.iter().map(|j| j.key).collect(),
+        page.response.total_items,
+    ))
+}
+
+fn keys_of(r: &models::JobSearchQueryResult) -> Vec<u64> {
+    r.items
+        .iter()
+        .map(|j| j.job_key.0.parse().expect("numeric job key"))
+        .collect()
+}
+
+fn cursor_of(c: &types::Nullable<String>) -> Option<String> {
+    match c {
+        types::Nullable::Present(s) => Some(s.clone()),
+        types::Nullable::Null => None,
+    }
+}
+
+/// Runs `q` on the layer and the reference and asserts they agree; returns
+/// the layer's result (or `None` when both reject the cursor).
+async fn check(
+    server: &ServerImpl,
+    q: &models::JobSearchQuery,
+    exact: bool,
+) -> Option<models::JobSearchQueryResult> {
+    let got = server
+        .search_jobs_impl(&Some(q.clone()))
+        .await
+        .expect("runs");
+    let want = reference(server, q);
+    match (got, want) {
+        (Resp::Status200_TheJobSearchResult(r), Ok((keys, total))) => {
+            assert_eq!(keys_of(&r), keys, "items and order for {q:?}");
+            if exact {
+                assert_eq!(r.page.total_items, total, "totalItems for {q:?}");
+                assert!(!r.page.has_more_total_items);
+            } else {
+                assert!(r.page.total_items <= total, "lower bound for {q:?}");
+            }
+            Some(r)
+        }
+        (Resp::Status400_TheProvidedDataIsNotValid(_), Err(_)) => None,
+        (got, want) => panic!("layer {got:?} vs reference {want:?} for {q:?}"),
+    }
+}
+
+/// Seeds `n` demo instances, activates `failed + activated` of their jobs
+/// and fails the first `failed` with no retries left.
+async fn seeded(n: usize, failed: usize, activated: usize) -> ServerImpl {
+    let server = ServerImpl::default();
+    for _ in 0..n {
+        server
+            .create_for_stream(Some("demo".into()), None, Default::default())
+            .await
+            .expect("create a demo instance");
+    }
+    for _ in 0..500 {
+        if server.store.jobs().len() >= n {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert_eq!(server.store.jobs().len(), n, "every job projected");
+    let take = failed + activated;
+    let activated_now = server
+        .activate_for_stream("demo-work", "worker-a", take, 60_000, None)
+        .await;
+    assert_eq!(activated_now.len(), take, "activated");
+    let mut keys: Vec<u64> = activated_now
+        .iter()
+        .map(|j| j.job_key.0.parse().expect("numeric job key"))
+        .collect();
+    keys.sort_unstable();
+    for key in keys.into_iter().take(failed) {
+        let mut fail = models::JobFailRequest::new();
+        fail.retries = Some(0);
+        fail.error_message = Some("boom".into());
+        let failed_resp = server
+            .fail_job_impl(
+                &models::FailJobPathParams {
+                    job_key: key.to_string(),
+                },
+                &Some(fail),
+            )
+            .await
+            .expect("fail runs");
+        assert!(matches!(
+            failed_resp,
+            apis::job::FailJobResponse::Status204_TheJobIsFailed
+        ));
+    }
+    for _ in 0..500 {
+        let n_failed = server
+            .store
+            .jobs()
+            .iter()
+            .filter(|j| j.state == nanobpmn_engine_core::JobState::Failed)
+            .count();
+        if n_failed == failed {
+            return server;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("the {failed} failed jobs never projected");
+}
+
+fn sort(field: &str, desc: bool) -> Vec<models::JobSearchQuerySortRequest> {
+    let mut s = models::JobSearchQuerySortRequest::new(field.to_string());
+    s.order = Some(if desc {
+        models::SortOrderEnum::Desc
+    } else {
+        models::SortOrderEnum::Asc
+    });
+    vec![s]
+}
+
+/// The filters the differential runs, with whether SQL selects them exactly
+/// (so `totalItems` must equal the reference's).
+fn filters(server: &ServerImpl) -> Vec<(Option<models::JobFilter>, bool)> {
+    let jobs = server.store.jobs();
+    let a = &jobs[0];
+    let b = &jobs[1];
+    let mut out: Vec<(Option<models::JobFilter>, bool)> = vec![(None, true)];
+    let mut push = |f: models::JobFilter, exact: bool| out.push((Some(f), exact));
+
+    let mut f = models::JobFilter::new();
+    f.job_key = Some(models::JobKeyFilterProperty::JobKey(models::JobKey(
+        a.key.to_string(),
+    )));
+    push(f, true);
+    let mut adv = models::AdvancedJobKeyFilter::new();
+    adv.dollar_in = Some(vec![
+        models::JobKey(a.key.to_string()),
+        models::JobKey(b.key.to_string()),
+        models::JobKey("007".into()),
+    ]);
+    let mut f = models::JobFilter::new();
+    f.job_key = Some(models::JobKeyFilterProperty::AdvancedJobKeyFilter(adv));
+    push(f, true);
+    let mut adv = models::AdvancedJobKeyFilter::new();
+    adv.dollar_neq = Some(models::JobKey(a.key.to_string()));
+    adv.dollar_not_in = Some(vec![models::JobKey(b.key.to_string())]);
+    adv.dollar_exists = Some(true);
+    let mut f = models::JobFilter::new();
+    f.job_key = Some(models::JobKeyFilterProperty::AdvancedJobKeyFilter(adv));
+    push(f, true);
+    let mut adv = models::AdvancedJobKeyFilter::new();
+    adv.dollar_exists = Some(false);
+    let mut f = models::JobFilter::new();
+    f.job_key = Some(models::JobKeyFilterProperty::AdvancedJobKeyFilter(adv));
+    push(f, true);
+
+    let mut f = models::JobFilter::new();
+    f.process_instance_key = Some(
+        models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(models::ProcessInstanceKey(
+            a.instance_key.to_string(),
+        )),
+    );
+    push(f, true);
+    let mut f = models::JobFilter::new();
+    f.element_instance_key = Some(
+        models::ElementInstanceKeyFilterProperty::ElementInstanceKey(models::ElementInstanceKey(
+            b.element_instance_key.to_string(),
+        )),
+    );
+    push(f, true);
+    let mut f = models::JobFilter::new();
+    f.process_definition_key = Some(
+        models::ProcessDefinitionKeyFilterProperty::ProcessDefinitionKey(
+            models::ProcessDefinitionKey(a.process_definition_key.clone()),
+        ),
+    );
+    push(f, true);
+
+    for (ty, el) in [
+        ("demo-work", None),
+        ("nope", None),
+        ("demo-work", Some(a.element_id.clone())),
+    ] {
+        let mut f = models::JobFilter::new();
+        f.r_type = Some(models::StringFilterProperty::String(ty.into()));
+        f.element_id = el.map(models::StringFilterProperty::String);
+        push(f, true);
+    }
+    let mut adv = models::AdvancedStringFilter::new();
+    adv.dollar_like = Some("demo*".into());
+    let mut f = models::JobFilter::new();
+    f.r_type = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
+    push(f, false);
+    let mut adv = models::AdvancedStringFilter::new();
+    adv.dollar_neq = Some("demo-work".into());
+    let mut f = models::JobFilter::new();
+    f.r_type = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
+    push(f, true);
+
+    for st in [
+        models::JobStateEnum::Created,
+        models::JobStateEnum::Failed,
+        models::JobStateEnum::Completed,
+    ] {
+        let mut f = models::JobFilter::new();
+        f.state = Some(models::JobStateFilterProperty::JobStateEnum(st));
+        push(f, true);
+    }
+    let mut adv = models::AdvancedJobStateFilter::new();
+    adv.dollar_in = Some(vec![
+        models::JobStateEnum::Failed,
+        models::JobStateEnum::Created,
+    ]);
+    adv.dollar_neq = Some(models::JobStateEnum::Failed);
+    let mut f = models::JobFilter::new();
+    f.state = Some(models::JobStateFilterProperty::AdvancedJobStateFilter(adv));
+    push(f, true);
+
+    // Residual-only filters: the matcher runs over every candidate.
+    let mut f = models::JobFilter::new();
+    f.error_message = Some(models::StringFilterProperty::String("boom".into()));
+    push(f, false);
+    let mut f = models::JobFilter::new();
+    f.worker = Some(models::StringFilterProperty::String("worker-a".into()));
+    push(f, false);
+    out
+}
+
+/// Every filter × every indexed sort (and two fallback sorts) × first page,
+/// offset page, a full forward cursor walk and a backward walk equals the
+/// in-memory reference.
+#[tokio::test]
+async fn query_layer_job_search_matches_the_in_memory_reference() {
+    let server = seeded(9, 2, 3).await;
+    let sorts: Vec<Option<Vec<models::JobSearchQuerySortRequest>>> = vec![
+        None,
+        Some(sort("jobKey", true)),
+        Some(sort("processInstanceKey", false)),
+        Some(sort("elementInstanceKey", true)),
+        Some(sort("type", false)),
+        Some(sort("elementId", true)),
+        Some(sort("processDefinitionId", false)),
+        Some(sort("state", false)),
+        Some(sort("worker", true)),
+    ];
+    for (filter, exact) in filters(&server) {
+        for s in &sorts {
+            let base = |page: Option<models::SearchQueryPageRequest>| {
+                let mut q = models::JobSearchQuery::new();
+                q.filter = filter.clone();
+                q.sort = s.clone();
+                q.page = page;
+                q
+            };
+            check(&server, &base(None), exact).await;
+            let mut off = models::OffsetPagination::new();
+            off.from = Some(2);
+            off.limit = Some(3);
+            check(
+                &server,
+                &base(Some(models::SearchQueryPageRequest::OffsetPagination(off))),
+                exact,
+            )
+            .await;
+
+            // Forward walk, two rows a page, to the end.
+            let mut after: Option<String> = None;
+            let mut last_end = None;
+            for _ in 0..20 {
+                let mut p = models::CursorForwardPagination::new();
+                p.after = after.clone();
+                p.limit = Some(2);
+                let r = check(
+                    &server,
+                    &base(Some(
+                        models::SearchQueryPageRequest::CursorForwardPagination(p),
+                    )),
+                    exact,
+                )
+                .await
+                .expect("a cursor the search issued is accepted");
+                if r.items.is_empty() {
+                    break;
+                }
+                last_end = cursor_of(&r.page.end_cursor);
+                after = last_end.clone();
+            }
+            // Backward walk from the last row.
+            let mut before = last_end;
+            for _ in 0..20 {
+                let mut p = models::CursorBackwardPagination::new();
+                p.before = before.clone();
+                p.limit = Some(2);
+                let r = check(
+                    &server,
+                    &base(Some(
+                        models::SearchQueryPageRequest::CursorBackwardPagination(p),
+                    )),
+                    exact,
+                )
+                .await
+                .expect("a cursor the search issued is accepted");
+                if r.items.is_empty() || before.is_none() {
+                    break;
+                }
+                before = cursor_of(&r.page.start_cursor);
+            }
+        }
+    }
+}
+
+/// A cursor naming a job the search does not match (or no job) is rejected,
+/// as the reference rejects it.
+#[tokio::test]
+async fn a_foreign_cursor_is_rejected_like_the_reference() {
+    let server = seeded(3, 1, 1).await;
+    let failed = server
+        .store
+        .jobs()
+        .into_iter()
+        .find(|j| j.state == nanobpmn_engine_core::JobState::Failed)
+        .expect("a failed job");
+    let mut f = models::JobFilter::new();
+    f.state = Some(models::JobStateFilterProperty::JobStateEnum(
+        models::JobStateEnum::Created,
+    ));
+    for key in [failed.key, 424_242] {
+        let mut p = models::CursorForwardPagination::new();
+        p.after = Some(<u64 as query::CursorKey>::encode(key));
+        let mut q = models::JobSearchQuery::new();
+        q.filter = Some(f.clone());
+        q.page = Some(models::SearchQueryPageRequest::CursorForwardPagination(p));
+        assert!(check(&server, &q, true).await.is_none(), "rejected");
+    }
+}
+
+/// The filter → SQL mapping: exact fields push, residual ones flag, and a
+/// contradiction (`$exists: false`, a non-canonical key) matches nothing.
+#[test]
+fn job_pushdown_classifies_each_filter_field() {
+    let mut f = models::JobFilter::new();
+    f.r_type = Some(models::StringFilterProperty::String("t".into()));
+    let p = job_pushdown(&f).expect("satisfiable");
+    assert!(p.exact);
+    assert_eq!(p.predicates.len(), 1);
+
+    let mut f = models::JobFilter::new();
+    f.error_code = Some(models::StringFilterProperty::String("E".into()));
+    assert!(!job_pushdown(&f).expect("satisfiable").exact);
+
+    let mut f = models::JobFilter::new();
+    f.job_key = Some(models::JobKeyFilterProperty::JobKey(models::JobKey(
+        "01".into(),
+    )));
+    assert!(job_pushdown(&f).is_none(), "no stored key spells 01");
+
+    let mut adv = models::AdvancedStringFilter::new();
+    adv.dollar_exists = Some(false);
+    let mut f = models::JobFilter::new();
+    f.element_id = Some(models::StringFilterProperty::AdvancedStringFilter(adv));
+    assert!(job_pushdown(&f).is_none());
+}
+
+/// Every REST job state maps to at least one stored state code.
+#[test]
+fn every_rest_job_state_has_a_stored_code() {
+    for s in all_job_states() {
+        assert!(!state_values(&job_state_enum(s).to_string()).is_empty());
+    }
+}

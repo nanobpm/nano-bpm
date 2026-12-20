@@ -10,12 +10,11 @@
 //! `idx_jobs_instance`); every sortable field is a `NOT NULL` column whose
 //! SQLite order is the reference `sort_items` order.
 
+use nanobpmn_engine_core::JobState;
 use rusqlite::{Connection, OptionalExtension};
 
-use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ReadModelError, ResourceDecl};
-use nanobpmn_engine_core::JobState;
-
 use crate::JobRow;
+use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ReadModelError, ResourceDecl};
 
 /// Operators on an engine-key or exact-text field.
 const EXACT: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn];
@@ -171,7 +170,12 @@ pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_jobs_element_instance_order",
         table: "jobs",
-        columns: &["(element_instance_key < 0)", "element_instance_key", "(key < 0)", "key"],
+        columns: &[
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            "(key < 0)",
+            "key",
+        ],
         where_clause: None,
     },
 ];
