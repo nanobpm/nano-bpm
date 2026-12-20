@@ -977,11 +977,29 @@ impl PeerLink {
         partition: u64,
         incumbent_epoch: u64,
         accepted: bool,
+        incumbent_node: u64,
     ) -> Result<(), PeerError> {
         self.send_oneway(ClientFrame::HandoffAck {
             partition,
             incumbent_epoch,
             accepted,
+            incumbent_node: Some(incumbent_node),
+        })
+        .await
+    }
+
+    /// Fire-and-forget the owner's confirmation that it durably reserved the
+    /// hand-off epoch. See [`ClientFrame::HandoffReserved`].
+    pub async fn send_handoff_reserved(
+        &self,
+        partition: u64,
+        epoch: u64,
+        requester_node: u64,
+    ) -> Result<(), PeerError> {
+        self.send_oneway(ClientFrame::HandoffReserved {
+            partition,
+            epoch,
+            requester_node,
         })
         .await
     }

@@ -2635,6 +2635,14 @@ pub struct ServerImpl {
     /// zero lag; the deadline bounds that pause (`NANOBPMN_HANDOFF_WRITE_PAUSE_MS`).
     /// Empty otherwise — zero overhead on the hot path.
     handoff_gated: Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
+    /// Incumbent side (#3479 review): the hand-off reservations returning
+    /// owners confirmed via `HandoffReserved`, `partition -> (requester,
+    /// epoch)`. Cleared when a hand-off for the partition starts, so only a
+    /// confirmation for THIS attempt lets `perform_handoff` transfer the vote.
+    handoff_reserved: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    /// Test hook: make the requester's durable hand-off reservation fail.
+    #[cfg(test)]
+    fail_handoff_reservation: Arc<std::sync::atomic::AtomicBool>,
     /// Bounded ceiling (milliseconds) on the per-partition completion write-pause
     /// during a leadership hand-off catch-up (`NANOBPMN_HANDOFF_WRITE_PAUSE_MS`,
     /// default 2000; `0` disables the completion pause, leaving only the
@@ -3468,6 +3476,9 @@ impl ServerImpl {
                 .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
                 .unwrap_or(false),
             handoff_gated: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            handoff_reserved: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            #[cfg(test)]
+            fail_handoff_reservation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             handoff_write_pause_ms: Arc::new(std::sync::atomic::AtomicU64::new(
                 handoff_write_pause_from_env().as_millis() as u64,
             )),
@@ -27374,6 +27385,30 @@ impl ServerImpl {
                 .await;
             return;
         }
+        // #3479 review: the vote moves only once the requester confirms its
+        // durable epoch reservation. A requester that cannot send that
+        // confirmation (an older binary) is declined, never handed the vote
+        // unconfirmed: safety over availability.
+        if !self
+            .requester_confirms_handoff_reservation(requester_node)
+            .await
+        {
+            self.release_handoff_lease(partition);
+            let epoch = self.current_app_epoch(partition);
+            tracing::warn!(
+                partition,
+                requester_node,
+                "leadership hand-off declined: requester cannot confirm its epoch reservation"
+            );
+            self.reply_handoff_ack(requester_node, partition, epoch, false)
+                .await;
+            return;
+        }
+        // Only a confirmation sent for THIS attempt counts.
+        self.handoff_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&partition);
         let incumbent_epoch = self.current_app_epoch(partition);
         self.reply_handoff_ack(requester_node, partition, incumbent_epoch, true)
             .await;
@@ -27488,6 +27523,28 @@ impl ServerImpl {
             }
             tokio::time::sleep(HANDOFF_LAG_POLL).await;
         }
+        // #3479 review: require positive confirmation that the requester
+        // durably reserved `(incumbent + 1)` before changing membership. A
+        // caught-up receiver whose reservation failed never confirms, so the
+        // vote is never transferred to a node a restart could let reuse the
+        // hand-off lineage.
+        let reserved_epoch = incumbent_epoch.saturating_add(1);
+        let confirm_deadline = std::time::Instant::now() + self.handoff_catchup_ceiling();
+        loop {
+            if self.handoff_reservation_confirmed(partition, requester_node, reserved_epoch) {
+                break;
+            }
+            if !self.i_lead_raft(partition) {
+                return Err((false, "lost leadership awaiting reservation".to_string()));
+            }
+            if std::time::Instant::now() >= confirm_deadline {
+                return Err((
+                    false,
+                    "requester did not confirm its hand-off epoch reservation".to_string(),
+                ));
+            }
+            tokio::time::sleep(HANDOFF_LAG_POLL).await;
+        }
         // Durably reserve the hand-off identity `(incumbent + 1, requester)`
         // BEFORE it can become active (#3479 review): fail closed if the
         // formed-epoch watermark cannot be persisted, so no restart can let a
@@ -27536,6 +27593,7 @@ impl ServerImpl {
         partition: u64,
         incumbent_epoch: u64,
         accepted: bool,
+        incumbent_node: Option<u64>,
     ) {
         tracing::debug!(partition, incumbent_epoch, accepted, "hand-off ack");
         // Requester side of the durable reservation (#3479 review): record the
@@ -27544,9 +27602,10 @@ impl ServerImpl {
         // not join as a receiver, so the incumbent's catch-up cannot complete
         // and the vote is never transferred to a node whose watermark a
         // restart could lose.
+        let reserved_epoch = incumbent_epoch.saturating_add(1);
         let accepted = accepted
             && self
-                .note_assigned_promotion_epoch(partition, incumbent_epoch.saturating_add(1))
+                .reserve_handoff_epoch(partition, reserved_epoch)
                 .is_ok();
         if !accepted {
             self.handoff_pending
@@ -27580,6 +27639,79 @@ impl ServerImpl {
                 .map(|(_, leader)| *leader)
                 .unwrap_or(u64::MAX);
             self.rebuild_as_receiver(partition, incumbent).await;
+        }
+        // Confirm the durable reservation to the incumbent (#3479 review),
+        // which transfers the vote only after this arrives.
+        if let Some(incumbent) = incumbent_node
+            && let Ok(link) = self.peers.link(incumbent as u32).await
+        {
+            link.send_handoff_reserved(
+                partition,
+                reserved_epoch,
+                self.engine.topology().node_id as u64,
+            )
+            .await
+            .ok();
+        }
+    }
+
+    /// Requester side: durably reserve the hand-off promotion epoch (a test
+    /// hook can force the failure path).
+    fn reserve_handoff_epoch(&self, partition: u64, epoch: u64) -> std::io::Result<()> {
+        #[cfg(test)]
+        if self
+            .fail_handoff_reservation
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(std::io::Error::other("injected reservation failure"));
+        }
+        self.note_assigned_promotion_epoch(partition, epoch)
+    }
+
+    /// Incumbent side: the returning owner `requester_node` confirmed it
+    /// durably reserved hand-off epoch `epoch` of `partition` (#3479 review).
+    /// Recorded only while a hand-off of `partition` is in flight; the
+    /// hand-off checks requester and epoch before transferring the vote.
+    pub(crate) fn handle_handoff_reserved(&self, partition: u64, epoch: u64, requester_node: u64) {
+        if !self
+            .handoff_gated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&partition)
+        {
+            return;
+        }
+        self.handoff_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(partition, (requester_node, epoch));
+    }
+
+    /// Whether `requester_node` confirmed reserving exactly `epoch` for the
+    /// in-flight hand-off of `partition`.
+    fn handoff_reservation_confirmed(
+        &self,
+        partition: u64,
+        requester_node: u64,
+        epoch: u64,
+    ) -> bool {
+        self.handoff_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&partition)
+            .is_some_and(|&(r, e)| r == requester_node && e == epoch)
+    }
+
+    /// Whether `requester_node` advertises
+    /// [`FEATURE_HANDOFF_RESERVATION`](nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION),
+    /// i.e. it will confirm its durable epoch reservation. Unreachable or
+    /// older peers fail closed.
+    async fn requester_confirms_handoff_reservation(&self, requester_node: u64) -> bool {
+        match self.peers.link(requester_node as u32).await {
+            Ok(link) => {
+                link.supports(nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION)
+            }
+            Err(_) => false,
         }
     }
 
@@ -27740,6 +27872,10 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&partition);
+        self.handoff_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&partition);
     }
 
     /// Whether `partition` is currently create-write-gated by an in-flight
@@ -27770,7 +27906,8 @@ impl ServerImpl {
         accepted: bool,
     ) {
         if let Ok(link) = self.peers.link(to as u32).await {
-            link.send_handoff_ack(partition, incumbent_epoch, accepted)
+            let me = self.engine.topology().node_id as u64;
+            link.send_handoff_ack(partition, incumbent_epoch, accepted, me)
                 .await
                 .ok();
         }

@@ -490,6 +490,13 @@ pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
 /// read index before it lists `deleteHistory` history; a leader that does
 /// not advertise it is never asked, so the follower fails closed (503).
 pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
+/// Confirmed leadership hand-off (#3479 review): this binary, as the
+/// returning owner, sends the intra-cluster `HandoffReserved` frame once it
+/// has durably reserved the hand-off promotion epoch, and, as the incumbent,
+/// transfers the vote only after receiving it. An incumbent declines a
+/// hand-off to a requester that does not advertise this (safety over
+/// availability: the vote is never moved on an unconfirmed reservation).
+pub const FEATURE_HANDOFF_RESERVATION: &str = "handoff-reservation-v1";
 /// Sliced deployment installs (#3166): this binary reassembles the
 /// intra-cluster `InstallDeploymentSlice` frames of an `InstallDeployment`
 /// too large for one cluster WebSocket frame (the identity whole-state
@@ -594,6 +601,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
+    FEATURE_HANDOFF_RESERVATION,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

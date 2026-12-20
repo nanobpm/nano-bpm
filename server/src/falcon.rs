@@ -1622,6 +1622,7 @@ async fn handle_client_frame_body(
         ClientFrame::SolicitPromotions { .. } => "solicit_promotions",
         ClientFrame::RequestHandoff { .. } => "request_handoff",
         ClientFrame::HandoffAck { .. } => "handoff_ack",
+        ClientFrame::HandoffReserved { .. } => "handoff_reserved",
         ClientFrame::HandoffComplete { .. } => "handoff_complete",
         ClientFrame::HandoffFailed { .. } => "handoff_failed",
     };
@@ -3563,12 +3564,22 @@ async fn handle_client_frame_body(
             partition,
             incumbent_epoch,
             accepted,
+            incumbent_node,
         } => {
             // The incumbent acknowledged (or declined) our hand-off request.
             // (Requester side — Phase D.)
             server
-                .handle_handoff_ack(partition, incumbent_epoch, accepted)
+                .handle_handoff_ack(partition, incumbent_epoch, accepted, incumbent_node)
                 .await;
+        }
+        ClientFrame::HandoffReserved {
+            partition,
+            epoch,
+            requester_node,
+        } => {
+            // The owner durably reserved the hand-off epoch (#3479 review);
+            // the incumbent's hand-off may now transfer the vote.
+            server.handle_handoff_reserved(partition, epoch, requester_node);
         }
         ClientFrame::HandoffComplete {
             partition,

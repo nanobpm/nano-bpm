@@ -23105,6 +23105,114 @@ async fn leadership_handoff_transfers_a_partition_back_to_the_returning_owner() 
     }
 }
 
+/// Boots an RF=3 cluster where node 1 genuinely raft-leads partition 0 at
+/// epoch 1 and node 0 (the returning owner) hosts it as a caught-up receiver.
+async fn boot_handoff_incumbent() -> (
+    ServerImpl,
+    ServerImpl,
+    ServerImpl,
+    Vec<tokio::task::JoinHandle<()>>,
+    String,
+) {
+    let (node0, node1, node2, handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+    node1.set_handoff_catchup_ceiling_for_test(std::time::Duration::from_secs(2));
+    assert_eq!(node1.next_promotion_epoch(0), 1);
+    node1.promote_partition(0, 1).await;
+    let mut leads = false;
+    for _ in 0..300 {
+        if node1.i_lead_raft(0) {
+            leads = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(leads, "the incumbent genuinely raft-leads partition 0");
+    let owner_addr = node0
+        .engine
+        .topology()
+        .peer_addr(0)
+        .expect("node 0 has an address")
+        .to_string();
+    (node0, node1, node2, handles, owner_addr)
+}
+
+async fn assert_handoff_withheld_and_shutdown(
+    node0: ServerImpl,
+    node1: ServerImpl,
+    node2: ServerImpl,
+    mut handles: Vec<tokio::task::JoinHandle<()>>,
+    why: &str,
+) {
+    for _ in 0..25 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!node0.i_lead_raft(0), "{why}: the owner must not lead");
+    }
+    assert!(node1.i_lead_raft(0), "{why}: the incumbent keeps the vote");
+    assert_eq!(
+        node1.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((1, 1)),
+        "{why}: the incumbent fence is unchanged"
+    );
+    assert!(
+        !node1.handoff_write_gated(0),
+        "{why}: the hand-off lease is released"
+    );
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
+/// #3479 review: a caught-up receiver whose durable epoch reservation fails
+/// never confirms it, so the incumbent must not transfer the vote on
+/// replication lag alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_is_withheld_when_an_existing_receivers_reservation_fails() {
+    let (node0, node1, node2, handles, owner_addr) = boot_handoff_incumbent().await;
+    node0
+        .fail_handoff_reservation
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    node1.handle_handoff_request(0, 0, owner_addr).await;
+    assert_handoff_withheld_and_shutdown(
+        node0,
+        node1,
+        node2,
+        handles,
+        "an unconfirmed reservation",
+    )
+    .await;
+}
+
+/// #3479 review: a requester that does not advertise
+/// `FEATURE_HANDOFF_RESERVATION` (a mixed-version cluster) cannot confirm its
+/// reservation, so the incumbent declines the hand-off rather than fall back
+/// to the unconfirmed path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_is_declined_for_a_requester_without_the_reservation_capability() {
+    let (node0, node1, node2, handles, owner_addr) = boot_handoff_incumbent().await;
+    let features: Vec<&str> = nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION)
+        .collect();
+    node1.peers.seed_link_with_features(0, &features).await;
+    node1.handle_handoff_request(0, 0, owner_addr).await;
+    assert_handoff_withheld_and_shutdown(
+        node0,
+        node1,
+        node2,
+        handles,
+        "a requester without the capability",
+    )
+    .await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recovery_tick_hands_off_a_boot_deferred_partition_from_the_epoch_map() {
     // Phase E (boot-as-receiver): a rejoining owner that deferred forming its own
