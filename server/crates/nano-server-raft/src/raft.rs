@@ -6538,6 +6538,12 @@ pub struct RaftPartition {
     /// Shared with the state machine: whether this member is still a
     /// recovery-only receiver waiting for the leader's snapshot (#1701).
     recovering: Arc<AtomicBool>,
+    /// The highest leader commit index this member has been told of, plus one
+    /// (`0` = none yet), recorded from inbound AppendEntries (#3723).
+    leader_commit_seen: AtomicU64,
+    /// Latched once this member has applied through a leader-confirmed commit
+    /// position (#3723): its live set is then authoritative.
+    caught_up_with_leader: AtomicBool,
     /// Outbound replication gate shared with this member's
     /// [`PartitionNetwork`] (#2241): while `false` the member sends no RPC.
     outbound_open: Arc<AtomicBool>,
@@ -6629,6 +6635,8 @@ impl RaftPartition {
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
+            leader_commit_seen: AtomicU64::new(0),
+            caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
         })
@@ -6722,6 +6730,8 @@ impl RaftPartition {
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
+            leader_commit_seen: AtomicU64::new(0),
+            caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
         })
@@ -6962,6 +6972,8 @@ impl RaftPartition {
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
+            leader_commit_seen: AtomicU64::new(0),
+            caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
         })
@@ -7147,15 +7159,44 @@ impl RaftPartition {
         self.recovering.load(Ordering::SeqCst)
     }
 
+    /// Records the leader commit index carried by an inbound AppendEntries
+    /// (#3723), so [`awaiting_leader_state`](Self::awaiting_leader_state) can
+    /// require application through a leader-confirmed position.
+    pub fn observe_leader_commit(&self, req: &crate::raft_net::RaftRpcRequest) {
+        if let crate::raft_net::RaftRpcRequest::AppendEntries(r) = req
+            && let Some(c) = r.leader_commit
+        {
+            self.leader_commit_seen
+                .fetch_max(c.index.saturating_add(1), Ordering::SeqCst);
+        }
+    }
+
     /// Whether this member's state is not yet authoritative because it still
     /// awaits the leader's state (#3723): a recovery receiver, or a fresh
     /// receiver ([`bootstrap_fresh_receiver`](Self::bootstrap_fresh_receiver))
-    /// that has applied nothing yet.
+    /// that has not yet applied through a leader-confirmed commit position. A
+    /// receiver paused between catch-up batches has applied *something* (even
+    /// a blank or membership entry), so "applied anything" is not enough.
+    /// Once caught up the answer latches, so a healthy follower that lags the
+    /// leader by an in-flight batch is not excluded on every sweep.
     pub fn awaiting_leader_state(&self) -> bool {
-        awaiting_leader_state(
+        let applied = self
+            .raft
+            .metrics()
+            .borrow()
+            .last_applied
+            .map(|l| l.index.saturating_add(1))
+            .unwrap_or(0);
+        let awaiting = awaiting_leader_state(
             self.is_recovering(),
-            self.raft.metrics().borrow().last_applied.is_some(),
-        )
+            self.caught_up_with_leader.load(Ordering::SeqCst),
+            applied,
+            self.leader_commit_seen.load(Ordering::SeqCst),
+        );
+        if !awaiting {
+            self.caught_up_with_leader.store(true, Ordering::SeqCst);
+        }
+        awaiting
     }
 
     /// The voter ids of the membership this member recovered and currently
@@ -18959,10 +19000,25 @@ mod snapshot_ptr_format_compat_tests {
     }
 }
 
-/// A member awaits the leader's state while it is a recovery receiver or has
-/// applied nothing (a fresh receiver before its first snapshot/entries, #3723).
-fn awaiting_leader_state(recovering: bool, has_applied: bool) -> bool {
-    recovering || !has_applied
+/// A member awaits the leader's state (#3723) while it is a recovery receiver,
+/// or, until it has latched `caught_up`, while it has applied nothing or less
+/// than the highest leader commit it has been told of. `applied` and
+/// `leader_commit` are `index + 1` (`0` = none). With no leader commit
+/// observed (a leader, or a member with no inbound replication yet), having
+/// applied anything is the best local evidence.
+fn awaiting_leader_state(
+    recovering: bool,
+    caught_up: bool,
+    applied: u64,
+    leader_commit: u64,
+) -> bool {
+    if recovering {
+        return true;
+    }
+    if caught_up {
+        return false;
+    }
+    applied == 0 || applied < leader_commit
 }
 
 #[cfg(test)]
@@ -18972,9 +19028,23 @@ mod awaiting_leader_state_tests {
     #[test]
     fn fresh_or_recovering_receivers_await_leader_state() {
         // Fresh receiver, snapshot not yet delivered.
-        assert!(awaiting_leader_state(false, false));
-        assert!(awaiting_leader_state(true, false));
-        assert!(awaiting_leader_state(true, true));
-        assert!(!awaiting_leader_state(false, true));
+        assert!(awaiting_leader_state(false, false, 0, 0));
+        assert!(awaiting_leader_state(true, false, 0, 0));
+        assert!(awaiting_leader_state(true, true, 5, 5));
+        assert!(!awaiting_leader_state(false, false, 1, 0));
+    }
+
+    #[test]
+    fn receiver_paused_between_catch_up_batches_still_awaits() {
+        // Applied a blank/membership entry (index 0) but the leader has
+        // committed through index 9: later instance creations are missing.
+        assert!(awaiting_leader_state(false, false, 1, 10));
+        assert!(awaiting_leader_state(false, false, 9, 10));
+        assert!(!awaiting_leader_state(false, false, 10, 10));
+    }
+
+    #[test]
+    fn caught_up_latch_tolerates_normal_follower_lag() {
+        assert!(!awaiting_leader_state(false, true, 9, 10));
     }
 }

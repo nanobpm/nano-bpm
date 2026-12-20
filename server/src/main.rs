@@ -4735,6 +4735,9 @@ impl ServerImpl {
         for feature in inbound_requirements {
             self.peers.require_feature(feature).await;
         }
+        // #3723: remember the leader's commit so a fresh receiver joins the
+        // orphan sweep only once applied through it.
+        part.observe_leader_commit(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
             crate::raft_net::dispatch(&part.raft, req)
@@ -29624,7 +29627,13 @@ impl ServerImpl {
             0usize,
             |acc, ((index, queued), candidates)| {
                 let drained = exporter_queue_drained(queued.as_deref());
-                acc.saturating_add(index.retire_absent(candidates, &live, &resident, drained))
+                acc.saturating_add(index.retire_absent(
+                    candidates,
+                    &live,
+                    &resident,
+                    drained,
+                    &|k| orphan_candidate_in_collected(k, &collected),
+                ))
             },
         );
         if remote_retired > 0 {
