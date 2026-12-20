@@ -4733,10 +4733,18 @@ fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u6
 /// them would sum their chunks into one atomic frame past the limit, so
 /// each gets its own entry. Batching is a leader-local choice: followers
 /// apply whatever entries they receive, so this needs no version gate.
+///
+/// #3428: `Journal::commit_raft_entry` exports a whole Raft entry as one
+/// `ExportBatch`, and the exporter gate sees only the entry's final phase.
+/// A `SetExportingPhase` therefore always gets its own entry, so every phase
+/// boundary is a batch boundary (a pause never shares a batch with the
+/// business events before or after it).
 fn needs_own_entry(item: &ReplicatedCommand) -> bool {
     match &item.command {
         Command::InstallDeployment { stage, .. } => !stage.is_publish(),
-        Command::BroadcastSignal { .. } | Command::ContinueFanout { .. } => true,
+        Command::BroadcastSignal { .. }
+        | Command::ContinueFanout { .. }
+        | Command::SetExportingPhase { .. } => true,
         _ => false,
     }
 }
@@ -7881,6 +7889,23 @@ mod tests {
             },
             0,
         )));
+    }
+
+    /// #3428: a pause coalesced with later commands would be exported as one
+    /// batch under the last phase only, so every `SetExportingPhase` is
+    /// proposed alone — for every phase.
+    #[test]
+    fn exporting_phase_changes_are_proposed_alone() {
+        use nanobpmn_engine_core::ExportingPhase as P;
+        for phase in [P::Exporting, P::Paused, P::SoftPaused] {
+            assert!(
+                needs_own_entry(&ReplicatedCommand::new(
+                    Command::SetExportingPhase { phase },
+                    0,
+                )),
+                "{phase:?}"
+            );
+        }
     }
 
     /// #2302 review: a command over the cap-derived limit is rejected to its
