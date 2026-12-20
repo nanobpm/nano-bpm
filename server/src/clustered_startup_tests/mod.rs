@@ -16737,6 +16737,36 @@ fn exporting_revisions_are_strictly_increasing_per_gateway() {
     assert_eq!(next_exporting_revision(0, u64::MAX, 3) & 0xffff, 3);
 }
 
+/// #3427 review: a gateway restarted with its clock stepped back mints a
+/// revision below the one its partitions persisted. The partition reports its
+/// floor (never a silent 204), and the re-minted revision exceeds it and
+/// applies.
+#[test]
+fn restarted_gateway_with_clock_rollback_remints_above_partition_floor() {
+    use nanobpmn_engine_core::{ExportingPhase as P, exporting_phase_applies};
+    let persisted = next_exporting_revision(1_000, 0, 1);
+    // Restart: counter back to 0, clock now earlier.
+    let stale = next_exporting_revision(500, 0, 1);
+    assert!(!exporting_phase_applies(
+        P::Paused,
+        persisted,
+        P::Exporting,
+        stale
+    ));
+    let detail = stale_exporting_revision_detail(persisted);
+    assert_eq!(parse_stale_exporting_revision(&detail), Some(persisted));
+    assert_eq!(parse_stale_exporting_revision("some other conflict"), None);
+    assert_eq!(parse_stale_exporting_revision(&format!("{detail}x")), None);
+    let remint = next_exporting_revision(500, stale.max(persisted), 1);
+    assert!(remint > persisted);
+    assert!(exporting_phase_applies(
+        P::Paused,
+        persisted,
+        P::Exporting,
+        remint
+    ));
+}
+
 /// #3427 review: two gateways issuing in the same millisecond (each with no
 /// prior revision) never tie, so every partition picks the same winner and
 /// opposing requests cannot leave the cluster `MIXED`.

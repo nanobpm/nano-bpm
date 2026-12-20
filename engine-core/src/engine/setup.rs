@@ -714,6 +714,11 @@ impl Engine {
         self.state.exporting_phase
     }
 
+    /// The revision of the last applied exporting-phase change (#3427).
+    pub fn exporting_revision(&self) -> u64 {
+        self.state.exporting_revision
+    }
+
     /// Whether the REPLICATED lenient-completion flag has been committed (#1661).
     /// One-way: once `true` it stays `true` for the partition's life.
     pub fn replicated_lenient_completion(&self) -> bool {

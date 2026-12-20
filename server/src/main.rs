@@ -35415,16 +35415,32 @@ impl ServerImpl {
                     .to_string(),
             ));
         }
-        let revision = next_exporting_revision(
-            unix_millis_now(),
-            *last_revision,
-            u64::from(self.engine.topology().node_id),
-        );
-        *last_revision = revision;
-        for p in 0..self.engine.partition_count() as u64 {
-            self.exporting_phase_on(p, Some(phase), revision).await?;
+        // A partition that rejects the revision as stale (this gateway's
+        // in-memory counter restarted below a persisted revision, e.g. after a
+        // clock step back across a restart) reports its floor; re-mint above
+        // it and redo the fan-out (idempotent per partition). Bounded: each
+        // retry's revision exceeds every floor seen so far.
+        let node_id = u64::from(self.engine.topology().node_id);
+        let mut attempts = 0u32;
+        'fanout: loop {
+            let revision = next_exporting_revision(unix_millis_now(), *last_revision, node_id);
+            *last_revision = revision;
+            for p in 0..self.engine.partition_count() as u64 {
+                match self.exporting_phase_on(p, Some(phase), revision).await {
+                    Ok(_) => {}
+                    Err((409, detail)) if attempts < EXPORTING_REVISION_REMINT_ATTEMPTS => {
+                        let Some(floor) = parse_stale_exporting_revision(&detail) else {
+                            return Err((409, detail));
+                        };
+                        *last_revision = (*last_revision).max(floor);
+                        attempts += 1;
+                        continue 'fanout;
+                    }
+                    Err(e) => return Err(e),
+                }
+            }
+            return Ok(());
         }
-        Ok(())
     }
 
     /// Sets (`Some`) and/or reads the replicated exporting phase of global
@@ -35468,7 +35484,7 @@ impl ServerImpl {
                 legacy_journal_in_use(),
                 self.engine.partition_count() as u64,
             )?;
-            let (_events, commit) = self
+            let (events, commit) = self
                 .apply_partition_command_durable_ref(
                     key,
                     Command::SetExportingPhase { phase, revision },
@@ -35476,6 +35492,31 @@ impl ServerImpl {
                 )
                 .await?;
             commit.wait().await;
+            if events.is_empty() {
+                // Ignored: either a repeat of the current phase (success) or a
+                // stale revision (#3427 review) — e.g. the issuing gateway
+                // restarted and its clock stepped back. Never report a stale
+                // change as applied: return the partition's floor so the
+                // gateway can re-mint above it.
+                let current = match self.engine_handle_for(p) {
+                    Some(h) => {
+                        h.try_with(|j| {
+                            (
+                                j.engine().exporting_phase(),
+                                j.engine().exporting_revision(),
+                            )
+                        })
+                        .await
+                    }
+                    None => None,
+                };
+                if let Some((current_phase, floor)) = current
+                    && current_phase != phase
+                    && floor > revision
+                {
+                    return Err((409, stale_exporting_revision_detail(floor)));
+                }
+            }
             return Ok(phase);
         }
         // A former leader reached through stale routing must not serve a
@@ -40704,6 +40745,27 @@ fn next_exporting_revision(now_millis: u64, last: u64, node_id: u64) -> u64 {
     let tick = now_millis.max((last >> EXPORTING_REVISION_NODE_BITS).saturating_add(1));
     let tick = tick.min(u64::MAX >> EXPORTING_REVISION_NODE_BITS);
     (tick << EXPORTING_REVISION_NODE_BITS) | node
+}
+
+/// How many times one pause/resume request re-mints its revision above a
+/// partition's stale-revision floor (#3427) before surfacing the 409.
+const EXPORTING_REVISION_REMINT_ATTEMPTS: u32 = 3;
+
+const STALE_EXPORTING_REVISION_PREFIX: &str = "stale exporting revision; partition floor=";
+
+/// The 409 detail a partition returns when it ignored an exporting-phase
+/// change as older than its persisted revision (#3427). Paired with
+/// [`parse_stale_exporting_revision`]: the one format, crossing peer frames.
+fn stale_exporting_revision_detail(floor: u64) -> String {
+    format!("{STALE_EXPORTING_REVISION_PREFIX}{floor}")
+}
+
+/// Inverse of [`stale_exporting_revision_detail`]; `None` for any other 409.
+fn parse_stale_exporting_revision(detail: &str) -> Option<u64> {
+    detail
+        .strip_prefix(STALE_EXPORTING_REVISION_PREFIX)?
+        .parse()
+        .ok()
 }
 
 fn unix_millis_now() -> u64 {
