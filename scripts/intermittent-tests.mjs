@@ -2101,10 +2101,21 @@ export function suspectClassifier({ changed, ctxFor, repoFiles: listFiles, fileA
     if ("err" in r) throw r.err;
     return r.ok;
   };
+  // One closure per crate in this run, its failure included (#3605): an
+  // unknown closure is rethrown for every later suspect of that crate (still a
+  // real red via `failSafe`) rather than re-resolved per suspect.
   const closures = new Map();
   const closureOf = (crate) => {
-    if (!closures.has(crate)) closures.set(crate, rustPathDepDirs(crate, repoFiles, cachedFileAt));
-    return closures.get(crate);
+    if (!closures.has(crate)) {
+      try {
+        closures.set(crate, { ok: rustPathDepDirs(crate, repoFiles, cachedFileAt) });
+      } catch (e) {
+        closures.set(crate, { err: e });
+      }
+    }
+    const r = closures.get(crate);
+    if ("err" in r) throw r.err;
+    return r.ok;
   };
   return (t) => {
     const ctx = ctxFor(t);
