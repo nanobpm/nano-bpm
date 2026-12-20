@@ -197,7 +197,7 @@ fn main() {
     }
 
     // Heaviest first (stable, so ties keep registry order).
-    ranked.sort_by(|a, b| b.0.cmp(&a.0));
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
     let heaviest = ranked.first().copied();
 
     // Concurrent-load check: under the heaviest route, and under every
