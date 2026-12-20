@@ -572,9 +572,12 @@ impl DeepthiHandle {
     /// elapses OR when this future is dropped (caller aborted), so a queued
     /// closure never executes after the caller gave up. If the job already
     /// began when the bound elapses, it is waited for (it is running, not
-    /// stalled in the queue). `lease` is cloned into the job and held until
-    /// the closure returns, so running work keeps its lifecycle fence even if
-    /// the caller is aborted and drops its own handle to the lease.
+    /// stalled in the queue). While queued the job holds only a WEAK handle to
+    /// `lease`, so a cancelled job stuck behind a stalled actor never pins the
+    /// lifecycle lock (recovery can still take it exclusively). The job
+    /// upgrades it to a strong handle before the PENDING→RUNNING transition and
+    /// holds it until the closure returns, so running work keeps its lifecycle
+    /// fence even if the caller is aborted and drops its own handle.
     pub async fn try_with_within<R, F, L>(
         &self,
         bound: std::time::Duration,
@@ -606,9 +609,12 @@ impl DeepthiHandle {
         }
         let state = Arc::new(AtomicU8::new(PENDING));
         let job_state = Arc::clone(&state);
-        let job_lease = Arc::clone(lease);
+        let job_lease = Arc::downgrade(lease);
         let cancel = CancelOnDrop(state);
         let mut fut = Box::pin(self.try_with_priority(Priority::High, move |journal| {
+            // Upgrade BEFORE claiming RUNNING: if the caller is gone the lease
+            // may be gone too, and the job must not run unfenced.
+            let job_lease = job_lease.upgrade()?;
             let started = job_state
                 .compare_exchange(PENDING, RUNNING, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok();
@@ -955,8 +961,10 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let ran2 = Arc::clone(&ran);
         let h2 = h.clone();
+        let queued_lease = Arc::new(());
+        let queued_weak = Arc::downgrade(&queued_lease);
         let task = tokio::spawn(async move {
-            h2.try_with_within(Duration::from_secs(60), &Arc::new(()), move |_j| {
+            h2.try_with_within(Duration::from_secs(60), &queued_lease, move |_j| {
                 ran2.store(true, Ordering::SeqCst);
             })
             .await
@@ -964,6 +972,12 @@ mod tests {
         tokio::time::sleep(Duration::from_millis(50)).await;
         task.abort();
         let _ = task.await;
+        // The cancelled job is still queued behind the stalled actor, yet it
+        // must not pin the lease (recovery needs the exclusive lifecycle lock).
+        assert!(
+            queued_weak.upgrade().is_none(),
+            "a cancelled queued job must not hold the lease"
+        );
         gate_tx.send(()).expect("release gate");
         h.spawn_job(|_journal| {});
         wait_until(|| stats.jobs.load(Ordering::Relaxed) >= 3);
