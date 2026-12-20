@@ -44175,11 +44175,43 @@ fn restart_safe_formed_epoch(
                     format!("{}: {e}", path.display()),
                 )
             })?),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                legacy_formed_epoch_baseline(path)?
+            }
             Err(e) => return Err(e),
         },
     };
     Ok(in_memory.max(persisted))
+}
+
+/// The formed-epoch baseline assumed for a member whose watermark file is
+/// missing (#3479 review). Promotion epochs are per-promotion counters, so no
+/// deployment that predates the watermark file can have formed this many.
+const LEGACY_FORMED_EPOCH_BASELINE: u64 = 1 << 32;
+
+/// The watermark for a missing marker file (#3479 review). With no local
+/// member state beside it, the node never formed a log: `None`. With member
+/// state, the node may have promoted under a build that predates the file
+/// (an upgrade), so its last epoch is unknown: assume
+/// [`LEGACY_FORMED_EPOCH_BASELINE`], so a fresh log never reuses a lineage a
+/// surviving owner still holds. An unreadable member dir is an error.
+fn legacy_formed_epoch_baseline(marker: &Path) -> std::io::Result<Option<u64>> {
+    let Some(name) = marker
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".promotion-formed-epoch"))
+    else {
+        return Ok(None);
+    };
+    let member = marker.with_file_name(name);
+    match std::fs::read_dir(&member) {
+        Ok(mut entries) => Ok(entries
+            .next()
+            .is_some()
+            .then_some(LEGACY_FORMED_EPOCH_BASELINE)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
 }
 
 /// Raises the formed-epoch watermark of partition `p` to `epoch` (#3479

@@ -27758,6 +27758,42 @@ fn self_promotion_formed_epoch_survives_a_restart() {
     assert!(restart_safe_formed_epoch(None, Some(&marker)).is_err());
 }
 
+/// #3479 review: upgrading a node that promoted before the watermark file
+/// existed leaves member state but no marker. Its next fresh promotion must
+/// not restart at epoch 1 (a surviving owner may still hold `(1, promoter)`):
+/// the missing marker beside existing member state assumes the legacy
+/// baseline. With no member state the node never formed a log.
+#[test]
+fn self_promotion_after_upgrade_without_marker_steps_past_legacy_epochs() {
+    let none = crate::fence::NO_LEADER;
+    let dir = tempfile::tempdir().unwrap();
+    let member = dir.path().join("raft").join("p0");
+    let marker = promotion_formed_epoch_marker(&member);
+    // Fresh node: no member dir, nothing formed.
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        None
+    );
+    // Empty member dir: still nothing formed.
+    std::fs::create_dir_all(&member).unwrap();
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        None
+    );
+    // Pre-marker deployment: member state, no marker.
+    std::fs::write(member.join("log"), b"legacy").unwrap();
+    let prior = restart_safe_formed_epoch(None, Some(&marker)).unwrap();
+    assert_eq!(prior, Some(LEGACY_FORMED_EPOCH_BASELINE));
+    let epoch = self_promotion_epoch((0, none), 1, 0, prior).unwrap();
+    assert!(epoch > LEGACY_FORMED_EPOCH_BASELINE);
+    // Once persisted, the real watermark takes over.
+    persist_promotion_formed_epoch(&marker, epoch).unwrap();
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        Some(epoch)
+    );
+}
+
 /// #3479 review: a hand-off names the inherited log `(epoch, requester)`
 /// without a fresh promotion. A later fresh self-promotion by the requester
 /// must not reuse that identity, across a restart too.
