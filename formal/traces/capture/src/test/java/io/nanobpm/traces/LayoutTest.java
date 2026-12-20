@@ -184,6 +184,57 @@ public class LayoutTest {
   }
 
   @Test
+  public void generatedDiIdsNeverCollideWithModelIds() throws IOException {
+    // Distinct nodes `start` and `start_di`: a naive `<id>_di` scheme gives two DI elements the
+    // id `start_di` (one of them also colliding with the model node itself).
+    final String xml =
+        model("")
+            .replace(
+                "<bpmn:startEvent id=\"start\" />",
+                "<bpmn:startEvent id=\"start\" /><bpmn:endEvent id=\"start_di\" />"
+                    + "<bpmn:endEvent id=\"nano_harvest_plane\" />");
+    final String laid = Layout.addDi(xml);
+    Scenarios.requireDi(laid, DIR);
+    final Matcher m = Pattern.compile("\\sid=\"([^\"]*)\"").matcher(laid);
+    final java.util.Set<String> seen = new java.util.HashSet<>();
+    while (m.find()) {
+      assertTrue("duplicate id " + m.group(1), seen.add(m.group(1)));
+    }
+  }
+
+  @Test
+  public void drawsAnUnpooledProcessInItsOwnDiagram() throws IOException {
+    // A collaboration plus an independent (unpooled) process, e.g. a call-activity callee.
+    final String collab =
+        """
+          <bpmn:collaboration id="c">
+            <bpmn:participant id="poolP" processRef="p" />
+          </bpmn:collaboration>
+        """;
+    final String callee =
+        """
+          <bpmn:process id="q" isExecutable="true">
+            <bpmn:startEvent id="qStart" />
+            <bpmn:endEvent id="qEnd" />
+            <bpmn:sequenceFlow id="qf" sourceRef="qStart" targetRef="qEnd" />
+          </bpmn:process>
+        """;
+    final String xml =
+        model(callee).replace("<bpmn:process id=\"p\"", collab + "<bpmn:process id=\"p\"");
+    final String laid = Layout.addDi(xml);
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    final int cPlane = laid.indexOf("bpmnElement=\"c\">");
+    final int qPlane = laid.indexOf("bpmnElement=\"q\">");
+    assertTrue("a plane for the collaboration and for q", cPlane >= 0 && qPlane > cPlane);
+    assertTrue(laid.indexOf("bpmnElement=\"start\"") < qPlane);
+    assertTrue(laid.indexOf("bpmnElement=\"qStart\"") > qPlane);
+    assertTrue(laid.indexOf("bpmnElement=\"qf\"") > qPlane);
+    // The callee's plane starts at the origin, not below the collaboration's pools.
+    assertTrue(bounds(laid, "qStart")[1] < bounds(laid, "end")[1] + 200);
+  }
+
+  @Test
   public void keepsTrailingCommentsAndProcessingInstructions() throws IOException {
     final String tail = "<!-- generated model --><?nano keep?>\n";
     final String xml = model("") + tail;
@@ -194,6 +245,95 @@ public class LayoutTest {
     final String fake = model("") + "<!-- </bpmn:definitions> -->\n";
     final String laidFake = Layout.addDi(fake);
     assertTrue(laidFake.endsWith("</bpmn:definitions>\n<!-- </bpmn:definitions> -->\n"));
+    // Nor is one inside a trailing processing instruction.
+    final String pi = model("") + "<?nano </bpmn:definitions>?>\n";
+    final String laidPi = Layout.addDi(pi);
+    assertTrue(laidPi.endsWith("</bpmn:definitions>\n<?nano </bpmn:definitions>?>\n"));
+    assertTrue(laidPi.indexOf("<bpmndi:BPMNDiagram") < laidPi.indexOf("<?nano"));
+  }
+
+  @Test
+  public void emitsADiagramPerCollaboration() throws IOException {
+    final String collabs =
+        """
+          <bpmn:collaboration id="c">
+            <bpmn:participant id="poolP" processRef="p" />
+          </bpmn:collaboration>
+          <bpmn:collaboration id="c2">
+            <bpmn:participant id="poolQ" processRef="q" />
+          </bpmn:collaboration>
+        """;
+    final String other =
+        """
+          <bpmn:process id="q" isExecutable="true">
+            <bpmn:startEvent id="qStart" />
+            <bpmn:endEvent id="qEnd" />
+            <bpmn:sequenceFlow id="qf" sourceRef="qStart" targetRef="qEnd" />
+          </bpmn:process>
+        """;
+    final String xml =
+        model(other).replace("<bpmn:process id=\"p\"", collabs + "<bpmn:process id=\"p\"");
+    final String laid = Layout.addDi(xml);
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    final int c = laid.indexOf("bpmnElement=\"c\">");
+    final int c2 = laid.indexOf("bpmnElement=\"c2\">");
+    assertTrue("a plane per collaboration", c >= 0 && c2 > c);
+    assertTrue(laid.indexOf("bpmnElement=\"poolP\"") < c2);
+    assertTrue(laid.indexOf("bpmnElement=\"start\"") < c2);
+    assertTrue(laid.indexOf("bpmnElement=\"poolQ\"") > c2);
+    assertTrue(laid.indexOf("bpmnElement=\"qStart\"") > c2);
+    // The second collaboration's plane starts at its own origin.
+    assertTrue(bounds(laid, "qStart")[1] < bounds(laid, "end")[1] + 200);
+  }
+
+  @Test
+  public void drawsASharedProcessInEveryCollaborationThatReferencesIt() throws IOException {
+    final String collabs =
+        """
+          <bpmn:collaboration id="c">
+            <bpmn:participant id="poolA" processRef="p" />
+          </bpmn:collaboration>
+          <bpmn:collaboration id="c2">
+            <bpmn:participant id="poolB" processRef="p" />
+          </bpmn:collaboration>
+        """;
+    final String xml =
+        model("").replace("<bpmn:process id=\"p\"", collabs + "<bpmn:process id=\"p\"");
+    final String laid = Layout.addDi(xml);
+    Scenarios.requireDi(laid, DIR);
+    assertEquals(2, count(laid, "<bpmndi:BPMNDiagram"));
+    final String second = laid.substring(laid.indexOf("bpmnElement=\"c2\">"));
+    assertTrue("process shapes in the second plane", second.contains("bpmnElement=\"start\""));
+    assertTrue("flow edges in the second plane", second.contains("bpmnElement=\"f1\""));
+    assertEquals(2, count(laid, "bpmnElement=\"start\""));
+    assertEquals(2, count(laid, "bpmnElement=\"f1\""));
+    // poolB wraps the process, not a black-box pool below it.
+    assertEquals(bounds(laid, "poolA")[1], bounds(second, "poolB")[1]);
+  }
+
+  @Test
+  public void replacesPartialDiWithClosingTagTextInsideOpaqueContent() throws IOException {
+    for (final String opaque :
+        new String[] {
+          "<!-- example </bpmndi:BPMNDiagram> -->",
+          "<![CDATA[ </bpmndi:BPMNDiagram> ]]>",
+          "<?nano </bpmndi:BPMNDiagram> ?>"
+        }) {
+      final String partial =
+          "  <bpmndi:BPMNDiagram xmlns:bpmndi=\"http://www.omg.org/spec/BPMN/20100524/DI\""
+              + " id=\"old\">\n"
+              + "    "
+              + opaque
+              + "\n    <bpmndi:BPMNPlane id=\"oldPlane\" bpmnElement=\"p\">\n"
+              + "      <bpmndi:BPMNShape id=\"start_old\" bpmnElement=\"start\" />\n"
+              + "    </bpmndi:BPMNPlane>\n  </bpmndi:BPMNDiagram>\n";
+      final String laid = Layout.addDi(model(partial));
+      Scenarios.requireDi(laid, DIR);
+      assertFalse(opaque, laid.contains("start_old"));
+      assertFalse(opaque, laid.contains(opaque));
+      assertEquals(opaque, 1, count(laid, "<bpmndi:BPMNDiagram"));
+    }
   }
 
   @Test
@@ -245,7 +385,7 @@ public class LayoutTest {
       """;
 
   @Test
-  public void emitsADiagramPerCollaboration() throws IOException {
+  public void emitsADiagramPerCollaborationWithItsBlackBoxPools() throws IOException {
     final String collabs =
         """
           <bpmn:collaboration id="c1">
@@ -316,7 +456,7 @@ public class LayoutTest {
   }
 
   @Test
-  public void generatedDiIdsNeverCollideWithModelIds() throws IOException {
+  public void generatedDiIdsNeverCollideWithModelIdsInSharedPlanes() throws IOException {
     final String collabs =
         """
           <bpmn:collaboration id="c1">
@@ -393,5 +533,88 @@ public class LayoutTest {
       Integer.parseInt(m.group(3)),
       Integer.parseInt(m.group(4))
     };
+  }
+
+  @Test
+  public void keepsBpmnDiagramElementsOfOtherNamespaces() throws IOException {
+    final String vendor =
+        "<vendor:BPMNDiagram xmlns:vendor=\"http://example.com/vendor\" id=\"v\"/>";
+    final String prefixed =
+        "<bpmn:extensionElements>" + vendor + "</bpmn:extensionElements>";
+    final String defaulted =
+        "<bpmn:extensionElements><BPMNDiagram xmlns=\"http://example.com/vendor\" id=\"w\">"
+            + "<x/></BPMNDiagram></bpmn:extensionElements>";
+    final String xml =
+        model("").replace("<bpmn:startEvent id=\"start\" />",
+            "<bpmn:startEvent id=\"start\">" + prefixed + defaulted + "</bpmn:startEvent>");
+    final String laid = Layout.addDi(xml);
+    assertTrue(laid.contains(prefixed));
+    assertTrue(laid.contains(defaulted));
+    Scenarios.requireDi(laid, DIR);
+    // A real DI diagram declared on definitions is still replaced.
+    final String again = Layout.addDi(laid);
+    assertEquals(1, again.split("<bpmndi:BPMNDiagram", -1).length - 1);
+    assertTrue(again.contains(prefixed));
+    assertTrue(again.contains(defaulted));
+  }
+
+  @Test
+  public void keepsAVendorElementWhosePrefixIsBpmnDiagramUnderADefaultDiNamespace()
+      throws IOException {
+    // "BPMNDiagram" here is a vendor prefix, not a local name: the colon after it must not be
+    // read as the end of an unqualified BPMNDiagram element in the (BPMN DI) default namespace.
+    final String vendor =
+        "<bpmn:extensionElements xmlns=\"" + DI_NS + "\""
+            + " xmlns:BPMNDiagram=\"http://example.com/vendor\">"
+            + "<BPMNDiagram:metadata/></bpmn:extensionElements>";
+    final String xml =
+        model("").replace("<bpmn:startEvent id=\"start\" />",
+            "<bpmn:startEvent id=\"start\">" + vendor + "</bpmn:startEvent>");
+    final String laid = Layout.addDi(xml);
+    assertTrue(laid.contains(vendor));
+    assertTrue(Layout.addDi(laid).contains(vendor));
+  }
+
+  private static final String DI_NS = "http://www.omg.org/spec/BPMN/20100524/DI";
+
+  private static String withDiagram(final String diagram) {
+    return model("").replace("</bpmn:definitions>", diagram + "</bpmn:definitions>");
+  }
+
+  @Test
+  public void stripsADiagramWithANestedVendorBpmnDiagramRebindingThePrefix() throws IOException {
+    final String old =
+        "<bpmndi:BPMNDiagram xmlns:bpmndi=\"" + DI_NS + "\" id=\"old\">"
+            + "<di:extension xmlns:di=\"http://www.omg.org/spec/DD/20100524/DI\">"
+            + "<vendor:BPMNDiagram xmlns:vendor=\"http://example.com/vendor\"><x/></vendor:BPMNDiagram>"
+            + "<bpmndi:BPMNDiagram xmlns:bpmndi=\"http://example.com/vendor\"><y/></bpmndi:BPMNDiagram>"
+            + "</di:extension></bpmndi:BPMNDiagram>";
+    final String laid = Layout.addDi(withDiagram(old));
+    assertFalse(laid.contains("id=\"old\""));
+    assertFalse(laid.contains("example.com/vendor"));
+    assertEquals(1, count(laid, "<bpmndi:BPMNDiagram"));
+    Scenarios.requireDi(laid, DIR);
+  }
+
+  @Test
+  public void decodesReferencesInNamespaceDeclarations() throws IOException {
+    final String old =
+        "<bpmndi:BPMNDiagram xmlns:bpmndi=\"http://www.omg.org/spec/BPMN/20100524/D&#73;\""
+            + " id=\"old\"/>";
+    final String laid = Layout.addDi(withDiagram(old));
+    assertFalse(laid.contains("id=\"old\""));
+    assertEquals(1, count(laid, "<bpmndi:BPMNDiagram"));
+  }
+
+  @Test
+  public void ignoresNamespaceLookalikesInsideAttributeValues() throws IOException {
+    final String vendor =
+        "<vendor:BPMNDiagram xmlns:vendor=\"http://example.com/vendor\""
+            + " note=' xmlns:vendor=\"" + DI_NS + "\"' id=\"v\"/>";
+    final String xml =
+        model("").replace("<bpmn:startEvent id=\"start\" />",
+            "<bpmn:startEvent id=\"start\"><bpmn:extensionElements>" + vendor
+                + "</bpmn:extensionElements></bpmn:startEvent>");
+    assertTrue(Layout.addDi(xml).contains(vendor));
   }
 }

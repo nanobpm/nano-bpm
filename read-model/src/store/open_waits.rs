@@ -286,17 +286,30 @@ impl ReadStore {
     /// ascending unsigned `(element_instance_key, source key)` order (see the
     /// module docs). One read transaction on a pooled read connection.
     pub fn open_waits_page(&self, q: &OpenWaitQuery<'_>) -> Result<Vec<OpenWait>, ReadModelError> {
+        self.open_waits_page_counted(q).map(|(rows, _)| rows)
+    }
+
+    /// [`open_waits_page`](Self::open_waits_page) plus the number of source
+    /// rows actually read: the sum of the per-source pages **before** they
+    /// are merged and truncated to `q.limit`, so a search's scanned-row
+    /// metric reports the real read amplification (#3830).
+    pub fn open_waits_page_counted(
+        &self,
+        q: &OpenWaitQuery<'_>,
+    ) -> Result<(Vec<OpenWait>, usize), ReadModelError> {
         if q.limit == 0 || q.instances.is_some_and(<[Key]>::is_empty) {
-            return Ok(Vec::new());
+            return Ok((Vec::new(), 0));
         }
         self.with_read_conn(|conn| {
             let mut pages = Vec::new();
+            let mut read = 0usize;
             for (src, kind) in sources(q.kinds) {
                 let mut page = Vec::new();
                 read_source(conn, &src, kind, q, &mut page).map_err(ReadModelError::Sqlite)?;
+                read = read.saturating_add(page.len());
                 pages.push(page);
             }
-            Ok(merge_open_wait_pages(pages, q.limit))
+            Ok((merge_open_wait_pages(pages, q.limit), read))
         })
     }
 
@@ -583,6 +596,34 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The counted read reports every source row read before the per-source
+    /// pages are merged and truncated (#3830): with several populated
+    /// sources each reading up to `limit` rows, the count exceeds the page.
+    #[test]
+    fn counted_page_reports_rows_read_before_the_merge() {
+        let store = fixture();
+        let limit = 5;
+        let q = OpenWaitQuery {
+            instances: None,
+            kinds: OpenWaitKinds::ALL,
+            after: None,
+            limit,
+        };
+        let (rows, read) = store.open_waits_page_counted(&q).unwrap();
+        assert_eq!(rows.len(), limit);
+        let order: Vec<(Key, Key)> = rows.iter().map(OpenWait::order_key).collect();
+        assert_eq!(order, reference(&store, &q));
+        let mut per_source = 0usize;
+        for (src, kind) in sources(q.kinds) {
+            let mut page = Vec::new();
+            let conn = store.conn.lock().unwrap();
+            read_source(&conn, &src, kind, &q, &mut page).unwrap();
+            per_source += page.len();
+        }
+        assert_eq!(read, per_source);
+        assert!(read > limit, "several sources each read a page: {read}");
     }
 
     /// A cursor whose row is gone (or never existed) resumes at the next row,
