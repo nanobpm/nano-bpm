@@ -197,12 +197,18 @@ fn exact_where(
             reason: "the predicate has no exact SQL form",
         });
     }
-    let mut sql = String::from(" WHERE 1");
-    for c in clauses {
-        sql.push_str(" AND ");
-        sql.push_str(&c);
+    Ok((where_sql(&clauses), params))
+}
+
+/// ` WHERE a AND b ...`, or nothing at all when there are no clauses: an
+/// unfiltered query must carry no `WHERE` (not even `WHERE 1`), or SQLite
+/// loses its optimized `COUNT(*)` and walks the whole index per page.
+fn where_sql(clauses: &[String]) -> String {
+    if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
     }
-    Ok((sql, params))
 }
 
 /// `COUNT(*)` of `resource`'s rows matching every one of `predicates` (each
@@ -245,11 +251,16 @@ pub fn cursor_sort_value(
         }
     };
     let (filter, mut params) = exact_where(resource, predicates)?;
+    let key_clause = format!("{} = ?", resource.key_column);
+    let filter = if filter.is_empty() {
+        format!(" WHERE {key_clause}")
+    } else {
+        format!("{filter} AND {key_clause}")
+    };
     let sql = format!(
-        "SELECT {} FROM {}{filter} AND {} = ?",
+        "SELECT {} FROM {}{filter}",
         super::compiler::operand(column),
         resource.table,
-        resource.key_column
     );
     params.push(Value::Int(key));
     let mut stmt = conn.prepare_cached(&sql)?;
@@ -312,4 +323,22 @@ pub fn merge_key_pages(
         has_more,
     };
     (page, stats)
+}
+
+#[cfg(test)]
+mod where_sql_tests {
+    use super::where_sql;
+
+    #[test]
+    fn no_clauses_emit_no_where() {
+        assert_eq!(where_sql(&[]), "");
+    }
+
+    #[test]
+    fn clauses_join_with_and() {
+        assert_eq!(
+            where_sql(&["a = ?".into(), "b = ?".into()]),
+            " WHERE a = ? AND b = ?"
+        );
+    }
 }
