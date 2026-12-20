@@ -372,6 +372,10 @@ impl ServerImpl {
                 ProblemKind::AlreadyExists,
                 format!("A global listener with id '{}' already exists.", body.id),
             )),
+            Err((413, detail)) => Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            )),
             Err((503, detail)) => {
                 Resp::Status503_TheServiceIsCurrentlyUnavailable(unavailable(detail))
             }
@@ -433,6 +437,10 @@ impl ServerImpl {
                 Err((404, _)) => {
                     Resp::Status404_TheGlobalUserTaskListenerWasNotFound(not_found(&path_params.id))
                 }
+                Err((413, detail)) => Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                    ProblemKind::InvalidArgument,
+                    detail,
+                )),
                 Err((503, detail)) => {
                     Resp::Status503_TheServiceIsCurrentlyUnavailable(unavailable(detail))
                 }
