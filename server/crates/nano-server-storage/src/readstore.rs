@@ -457,7 +457,9 @@ impl ReadModel {
         }
     }
 
-    fn shard_for(&self, key: Key) -> Option<&ReadStore> {
+    /// The shard owning `key`'s partition, when this node holds it: where
+    /// `key`'s instance (and its correlation snapshots, #2045) project.
+    pub fn shard_for(&self, key: Key) -> Option<&ReadStore> {
         self.slot_by_partition
             .get(&partition_of(key))
             .map(|&i| self.shards[i].as_ref())

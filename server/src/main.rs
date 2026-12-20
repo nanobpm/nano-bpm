@@ -19129,8 +19129,12 @@ impl ServerImpl {
         use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows: Vec<(u64, String, Option<u64>)> = self
-            .matched_message_subscriptions(filter, SubscriptionHistory::Exclude)
+        let matched = match self.matched_message_subscriptions(filter, SubscriptionHistory::Exclude)
+        {
+            Ok(m) => m,
+            Err(n) => return Ok(search::message_subscriptions::narrow_response!(n, Resp)),
+        };
+        let rows: Vec<(u64, String, Option<u64>)> = matched
             .into_iter()
             // Only open subscriptions are active; a settled `CORRELATED` row
             // (#3211) is history.
@@ -19176,97 +19180,6 @@ impl ServerImpl {
                 ),
             ),
         )
-    }
-
-    /// The settled (`CORRELATED`) instance-scoped subscriptions (#3211),
-    /// derived from the correlation history: Camunda keeps a correlated
-    /// subscription searchable, while Nano's `message_subscriptions` table
-    /// holds only open ones. One row per subscription key that is no longer
-    /// open (a still-open one, such as a non-interrupting boundary that
-    /// correlated, stays `CREATED`), carrying its latest correlation.
-    /// Message-start correlations (no element instance) are skipped: their
-    /// subscription is the definition-scoped `START_EVENT` row, which stays
-    /// open. The definition is the one the instance ran when it consumed the
-    /// message (#2045), as `searchCorrelatedMessageSubscriptions` reports it.
-    /// A subscription deleted without correlating (`DELETED` in Camunda) is
-    /// not materialised.
-    fn correlated_message_subscription_entries(
-        &self,
-        open: &[MsgSubEntry],
-        by_instance: &std::collections::HashMap<u64, &readstore::ProcessInstanceRow>,
-        definitions: &[readstore::ProcessDefinitionRow],
-    ) -> Vec<MsgSubEntry> {
-        let open_keys: std::collections::HashSet<u64> =
-            open.iter().map(|e| e.subscription_key).collect();
-        let snapshots: std::collections::HashMap<(u64, u64), String> = self
-            .store
-            .message_correlation_definitions()
-            .into_iter()
-            .map(|(m, s, d)| ((m, s), d))
-            .collect();
-        let definition_ids: std::collections::HashMap<String, &str> = definitions
-            .iter()
-            .map(|d| (d.key.to_string(), d.process_id.as_str()))
-            .collect();
-        let versions: std::collections::HashMap<String, i32> = definitions
-            .iter()
-            .map(|d| (d.key.to_string(), d.version))
-            .collect();
-        let mut latest: std::collections::BTreeMap<
-            u64,
-            readstore::CorrelatedMessageSubscriptionRow,
-        > = std::collections::BTreeMap::new();
-        for row in self.store.correlated_message_subscriptions() {
-            if row.element_instance_key == 0 || open_keys.contains(&row.subscription_key) {
-                continue;
-            }
-            // Rows arrive in durable journal (projection) order: every
-            // correlation of one subscription is projected on that
-            // subscription's shard, and each shard returns its rows in insert
-            // order (`ORDER BY rowid`). So the last row seen is the latest
-            // correlation. Timestamps cannot order them (a projected batch
-            // shares one), nor can message keys (they encode the minting
-            // partition, not correlation order).
-            latest.insert(row.subscription_key, row);
-        }
-        latest
-            .into_values()
-            .filter_map(|row| {
-                let inst = by_instance.get(&row.instance_key)?;
-                let (process_definition_id, process_definition_key) =
-                    correlation_definition_attribution(
-                        snapshots.get(&(row.message_key, row.subscription_key)),
-                        &definition_ids,
-                        &inst.process_definition_id,
-                        &inst.process_definition_key,
-                    );
-                let process_definition_version = versions
-                    .get(&process_definition_key)
-                    .copied()
-                    .unwrap_or(inst.version);
-                Some(MsgSubEntry {
-                    subscription_key: row.subscription_key,
-                    process_definition_id,
-                    process_definition_key: Some(process_definition_key),
-                    process_instance_key: Some(row.instance_key),
-                    element_id: row.element_id,
-                    element_instance_key: Some(row.element_instance_key),
-                    last_updated_ms: row.correlation_time_ms,
-                    message_name: row.message_name,
-                    correlation_key: Some(row.correlation_key),
-                    process_definition_version: Some(process_definition_version),
-                    // The subscription's opening-time business ID (the
-                    // subscription contract), not the instance's value when the
-                    // message correlated; a pre-upgrade row that never captured
-                    // it falls back to the correlation-time value.
-                    business_id: row.subscription_business_id.unwrap_or(row.business_id),
-                    tool_name: None,
-                    tool_properties: std::collections::HashMap::new(),
-                    is_start_event: false,
-                    state: models::MessageSubscriptionStateEnum::Correlated,
-                })
-            })
-            .collect()
     }
 
     /// The CURRENT `businessId` of a process instance (Camunda 8.10). Test-only:
