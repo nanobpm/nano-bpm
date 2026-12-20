@@ -2268,6 +2268,46 @@ fn a_scope_of_only_call_activities_is_halted_while_its_callees_tear_down() {
         .filter(|e| matches!(e, Event::ProcessInstanceCompleted { .. }))
         .count();
     assert_eq!(completed, 1, "the parent leaves through its handler");
+    // Parent before child (#3612 review): each call activity's
+    // TERMINATING precedes its callee's, exactly once.
+    let callees: Vec<(Key, Key, Key)> = log
+        .iter()
+        .filter_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => {
+                engine.state().instances.get(instance_key).and_then(|i| {
+                    Some((
+                        i.parent_process_instance_key?,
+                        i.parent_element_instance_key?,
+                        *instance_key,
+                    ))
+                })
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(callees.len(), 2, "both callees seen");
+    for (parent, call, callee) in callees {
+        let call_terminating: Vec<usize> = log
+            .iter()
+            .enumerate()
+            .filter(|(_, e)| {
+                matches!(e, Event::ElementTerminating { instance_key, element_instance_key, .. }
+                    if *instance_key == parent && *element_instance_key == call)
+            })
+            .map(|(i, _)| i)
+            .collect();
+        let callee_terminating = log
+            .iter()
+            .position(|e| {
+                matches!(e, Event::ProcessInstanceTerminating { instance_key } if *instance_key == callee)
+            })
+            .expect("callee terminated");
+        assert_eq!(call_terminating.len(), 1, "one TERMINATING for {call}");
+        assert!(
+            call_terminating[0] < callee_terminating,
+            "call activity {call} TERMINATING precedes its callee {callee}'s"
+        );
+    }
     let replayed = Engine::replay(log.iter().cloned());
     assert_eq!(replayed.state().instances, engine.state().instances);
 }
@@ -2373,4 +2413,31 @@ fn a_merged_parked_join_group_is_reserved_whole() {
         e,
         Event::ElementCompleted { element_id, .. } if element_id == "esp_end"
     )));
+}
+
+/// #3612 review (PRRT_kwDOS5PLLs7Gdi3S): a scope containing a call activity
+/// whose whole teardown fits the budget is delivered in one command. The
+/// same-instance scope bytes must not charge the callee's teardown a second
+/// time on top of the call-activity teardown already counted.
+#[test]
+fn a_fitting_scope_with_a_call_activity_is_not_double_charged() {
+    for (shape, def) in [
+        ("boundary on the call activity", interrupted_call(false)),
+        ("boundary on a sub-process", interrupted_call(true)),
+        ("interrupting event sub-process", esp_interrupted_call()),
+    ] {
+        // Measure the one-command delivery under an unbounded budget.
+        let (_, unbounded, _) = drive_teardown(&def, 1, u64::MAX / 4, 4, true);
+        assert_eq!(unbounded.len(), 1, "{shape}: one command when unbounded");
+        let bytes = bytes_without_continuation(&unbounded[0]);
+        // Exactly that budget still fits it: no teardown continuation.
+        let (engine, commands, log) = drive_teardown(&def, 1, bytes, 4, true);
+        assert_eq!(
+            commands.len(),
+            1,
+            "{shape}: a fitting teardown ({bytes} bytes) must not be chunked"
+        );
+        assert_eq!(correlated(&log), 1, "{shape}");
+        assert!(engine.state().pending_fanouts.is_empty(), "{shape}");
+    }
 }

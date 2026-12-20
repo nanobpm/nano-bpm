@@ -2662,11 +2662,16 @@ impl FanoutContinuation {
     /// Whether this continuation depends on
     /// `fanout-teardown-continuations-v1` (#3558): a forced teardown (see
     /// [`Self::is_forced_teardown`]) or a [`Self::DeferredStartDrain`]
-    /// (#3645, r4988784874), a variant an older reader cannot decode. Either
-    /// latches `State::fanout_teardown_latched`, so the requirement survives
+    /// (#3645, r4988784874) or a [`Self::ScopeTeardown`] (#3559), variants
+    /// an older reader cannot decode. Any of them latches `State::fanout_teardown_latched`, so the requirement survives
     /// compaction and restart.
     pub fn requires_teardown_capability(&self) -> bool {
-        self.is_forced_teardown() || matches!(self, FanoutContinuation::DeferredStartDrain { .. })
+        self.is_forced_teardown()
+            || matches!(
+                self,
+                FanoutContinuation::DeferredStartDrain { .. }
+                    | FanoutContinuation::ScopeTeardown { .. }
+            )
     }
 }
 

@@ -2749,3 +2749,74 @@ fn restore_backfills_teardown_latch_from_pending_continuations() {
         crate::SNAPSHOT_FORMAT_VERSION
     );
 }
+
+/// #3612 review (PRRT_kwDOS5PLLs7GnDEX): a pending
+/// [`crate::state::FanoutContinuation::ScopeTeardown`] is a variant an older
+/// reader cannot decode, so recording it latches the one-way teardown fence,
+/// clearing it keeps the latch, and a restore without the field backfills it.
+#[test]
+fn scope_teardown_latches_the_teardown_fence() {
+    use crate::state::{apply, FanoutContinuation, State};
+    let scope_teardown = || FanoutContinuation::ScopeTeardown {
+        instance_key: 1,
+        scope_element_instance_key: 0,
+        subscription_key: 80,
+        signal_key: 0,
+        operation_reference: None,
+        announced: Vec::new(),
+    };
+    assert!(scope_teardown().requires_teardown_capability());
+    let mut state = State::default();
+    apply(
+        &mut state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 80,
+            continuation: scope_teardown(),
+        },
+    );
+    assert!(state.fanout_teardown_latched);
+    apply(
+        &mut state,
+        &Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 80,
+        },
+    );
+    assert!(state.fanout_teardown_latched, "the fence is one-way");
+    assert_eq!(
+        state.snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+}
+
+/// As [`scope_teardown_latches_the_teardown_fence`], across a snapshot
+/// restore that lacks the `fanout_teardown_latched` field.
+#[cfg(feature = "serde")]
+#[test]
+fn restore_backfills_teardown_latch_from_pending_scope_teardown() {
+    use crate::state::{apply, FanoutContinuation};
+    let mut engine = Engine::new();
+    apply(
+        &mut engine.state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 81,
+            continuation: FanoutContinuation::ScopeTeardown {
+                instance_key: 1,
+                scope_element_instance_key: 0,
+                subscription_key: 81,
+                signal_key: 0,
+                operation_reference: None,
+                announced: Vec::new(),
+            },
+        },
+    );
+    let mut value = serde_json::to_value(engine.snapshot()).unwrap();
+    value["state"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fanout_teardown_latched");
+    let restored = Engine::from_snapshot(serde_json::from_value(value).unwrap());
+    assert!(restored.state().fanout_teardown_latched);
+}

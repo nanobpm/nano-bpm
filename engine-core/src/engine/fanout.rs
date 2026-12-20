@@ -711,6 +711,7 @@ impl Engine {
                             &roots,
                             spent,
                             pending.delivered,
+                            subscription_key,
                         );
                     }
                     let next = Some(
@@ -866,9 +867,23 @@ impl Engine {
         roots: &[Key],
         spent: u64,
         delivered: usize,
+        scope_key: Key,
     ) {
         let mut spent = spent;
         let mut registered = 0usize;
+        // Parent before child (#3612 review): a call activity of a pending
+        // scope teardown (keyed `scope_key`) is announced together with its
+        // callee's registration — its `ElementTerminating` ahead of the
+        // callee's `ProcessInstanceTerminating` — and added to the
+        // continuation's `announced`, re-recorded once at the end, so no
+        // later site journals it again. Each admission is charged the
+        // re-record as it would be with that call added (record sizes only
+        // grow), so the last admission bounds what the chunk writes.
+        let mut scope = match self.state.pending_fanouts.get(&scope_key) {
+            Some(c @ state::FanoutContinuation::ScopeTeardown { .. }) => Some(c.clone()),
+            _ => None,
+        };
+        let mut rerecord = false;
         for root in roots {
             let startable = self.state.instances.get(root).is_some_and(|i| {
                 matches!(
@@ -879,10 +894,31 @@ impl Engine {
             if !startable || self.cancel_is_pending(*root) {
                 continue;
             }
-            let cost = self.emission_bytes(&Event::ProcessInstanceTerminating {
+            let call = self.unannounced_scope_call(scope.as_ref(), *root);
+            let mut cost = self.emission_bytes(&Event::ProcessInstanceTerminating {
                 instance_key: *root,
             }) + self.emission_bytes(&self.forced_teardown_fence(*root))
                 + self.emission_bytes(&self.cancel_continuation_record(*root, true));
+            let mut with_call = scope.clone();
+            if let Some((call_eik, terminating)) = &call {
+                if let Some(state::FanoutContinuation::ScopeTeardown { announced, .. }) =
+                    with_call.as_mut()
+                {
+                    announced.push(*call_eik);
+                }
+                cost = cost.saturating_add(self.emission_bytes(terminating));
+            }
+            if rerecord || call.is_some() {
+                if let Some(c) = &with_call {
+                    cost = cost.saturating_add(self.emission_bytes(
+                        &Event::FanoutContinuationRecorded {
+                            partition: self.partition_id,
+                            key: scope_key,
+                            continuation: c.clone(),
+                        },
+                    ));
+                }
+            }
             if !fanout_budget::admit_registration(
                 spent,
                 cost,
@@ -891,9 +927,14 @@ impl Engine {
                 delivered,
                 self.fanout_cap,
             ) {
-                return;
+                break;
             }
             let from = log.len();
+            if let Some((_, terminating)) = call {
+                self.emit(log, terminating);
+                scope = with_call;
+                rerecord = true;
+            }
             self.emit(
                 log,
                 Event::ProcessInstanceTerminating {
@@ -904,6 +945,48 @@ impl Engine {
             spent = spent.saturating_add(journal_bytes(log.get(from..).unwrap_or_default()));
             registered = registered.saturating_add(1);
         }
+        if let (true, Some(continuation)) = (rerecord, scope) {
+            self.emit(
+                log,
+                Event::FanoutContinuationRecorded {
+                    partition: self.partition_id,
+                    key: scope_key,
+                    continuation,
+                },
+            );
+        }
+    }
+
+    /// The call activity parking `callee`, when it is a member of the
+    /// pending scope teardown `scope` not yet announced (#3612 review): its
+    /// element instance and the `ElementTerminating` to journal.
+    fn unannounced_scope_call(
+        &self,
+        scope: Option<&state::FanoutContinuation>,
+        callee: Key,
+    ) -> Option<(Key, Event)> {
+        let Some(state::FanoutContinuation::ScopeTeardown {
+            instance_key,
+            announced,
+            ..
+        }) = scope
+        else {
+            return None;
+        };
+        let child = self.state.instances.get(&callee)?;
+        let call_eik = child.parent_element_instance_key?;
+        if child.parent_process_instance_key != Some(*instance_key)
+            || announced.contains(&call_eik)
+            || self.terminating_announced(*instance_key, call_eik)
+        {
+            return None;
+        }
+        let element_id = self
+            .element_id_of_instance(*instance_key, call_eik)
+            .unwrap_or_default();
+        let [terminating, _] =
+            super::boundary::termination_events(*instance_key, call_eik, element_id);
+        Some((call_eik, terminating))
     }
 
     /// The journal bytes [`Self::emit`] would write for `event` (#3589): the
@@ -1064,9 +1147,12 @@ impl Engine {
             .map(|m| self.scope_of(instance_key, *m))
             .collect();
         let member_set: BTreeSet<Key> = members.iter().copied().collect();
+        // The per-parent index, not a scan of every resident instance
+        // (#3612 review): this runs on every chunk and waiting retry.
         let calling: BTreeSet<Key> = self
-            .call_activity_children_of(&member_set)
+            .live_callees_of_instance(instance_key)
             .into_keys()
+            .filter(|k| member_set.contains(k))
             .collect();
         let mut leaves: Vec<Key> = members
             .iter()
@@ -1104,9 +1190,14 @@ impl Engine {
     }
 
     /// The journal bytes terminating `members` (a scope's members, nested
-    /// ones included) would emit (#3559).
+    /// ones included) would emit (#3559), counting only `instance_key`'s own
+    /// records: a live called instance's teardown, nested in its call
+    /// activity's, is already charged by `call_teardown_bytes_capped`
+    /// (#3612 review).
     fn scope_members_teardown_bytes(&self, instance_key: Key, members: &[Key]) -> u64 {
-        journal_bytes(&self.element_teardown_events(instance_key, members, None))
+        let mut events = self.element_teardown_events(instance_key, members, None);
+        events.retain(|e| e.instance_key().is_none_or(|k| k == instance_key));
+        journal_bytes(&events)
     }
 
     /// Halts `scope_eik` of `instance_key` for an interrupting signal
@@ -1258,6 +1349,8 @@ impl Engine {
     /// announced: that instance's teardown is registered within the chunk's
     /// byte budget across commands (#3589), so announcing every live call
     /// up front would put an unbounded record set in one command.
+    /// Each such call is announced instead with its callee's registration
+    /// (`start_call_teardown_continuations`, #3612 review).
     fn scope_teardown_announcements(
         &self,
         instance_key: Key,
