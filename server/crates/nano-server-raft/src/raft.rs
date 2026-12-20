@@ -8175,7 +8175,7 @@ mod tests {
         for phase in [P::Exporting, P::Paused, P::SoftPaused] {
             assert!(
                 needs_own_entry(&ReplicatedCommand::new(
-                    Command::SetExportingPhase { phase },
+                    Command::SetExportingPhase { phase, revision: 0 },
                     0,
                 )),
                 "{phase:?}"

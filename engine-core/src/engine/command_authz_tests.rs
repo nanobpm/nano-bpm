@@ -1293,7 +1293,7 @@ fn exporting_phase_changes_need_exporter_pause() {
         let msg = forbidden(as_user(
             &mut engine,
             "alice",
-            Command::SetExportingPhase { phase },
+            Command::SetExportingPhase { phase, revision: 0 },
         ));
         assert!(msg.contains("'EXPORTER'"), "{msg}");
     }
@@ -1310,6 +1310,7 @@ fn exporting_phase_changes_need_exporter_pause() {
         "alice",
         Command::SetExportingPhase {
             phase: ExportingPhase::Paused,
+            revision: 0,
         },
     )
     .expect("authorized pause");

@@ -619,6 +619,7 @@
     "deletion_release_outbox": {},
     "event_gateway_runtime_latched": true,
     "exporting_phase": "Exporting",
+    "exporting_revision": 0,
     "form_versions": {},
     "forms": {},
     "history_cleanup_intents": [],

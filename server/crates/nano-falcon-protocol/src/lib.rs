@@ -2266,6 +2266,11 @@ pub enum ClientFrame {
         partition: u64,
         #[schemars(with = "Option<String>")]
         phase: Option<nanobpmn_engine_core::ExportingPhase>,
+        /// The request revision (#3427) carried into
+        /// `Command::SetExportingPhase`; ignored for a read. `serde(default)`:
+        /// absent means 0.
+        #[serde(default)]
+        revision: u64,
     },
     /// **Intra-cluster only.** A gateway that does not lead the deploy
     /// partition (partition 0) forwards an identity command (#2702) to its
