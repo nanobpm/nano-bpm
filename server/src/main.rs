@@ -12519,9 +12519,7 @@ impl ServerImpl {
         // find the incident's parked job — the *decision* to grant was the engine's refusal above.
         let job_key = self
             .store
-            .incidents()
-            .into_iter()
-            .find(|i| i.key == incident_key)
+            .incident(incident_key)
             .filter(|i| matches!(i.kind, IncidentKind::JobNoRetries))
             .and_then(|i| i.job_key);
         let Some(job_key) = job_key else {
@@ -16557,17 +16555,12 @@ impl ServerImpl {
                 .store
                 .incident(key)
                 .map(|x| serde_json::to_value(incident_result(&x))),
-            ReadKind::UserTask => self
-                .store
-                .user_tasks()
-                .iter()
-                .find(|t| t.key == key)
-                .map(|t| {
-                    serde_json::to_value(user_task_result(
-                        t,
-                        &readstore::RootResolver::new(|k| self.store.process_instance(k)),
-                    ))
-                }),
+            ReadKind::UserTask => self.store.user_task(key).map(|t| {
+                serde_json::to_value(user_task_result(
+                    &t,
+                    &readstore::RootResolver::new(|k| self.store.process_instance(k)),
+                ))
+            }),
             ReadKind::Variable => self
                 .store
                 .variable(key)
@@ -20404,15 +20397,10 @@ impl ServerImpl {
             }
         };
 
-        match self
-            .store
-            .user_tasks()
-            .iter()
-            .find(|t| t.key == user_task_key)
-        {
+        match self.store.user_task(user_task_key) {
             Some(task) => Ok(Resp::Status200_TheUserTaskIsSuccessfullyReturned(
                 user_task_result(
-                    task,
+                    &task,
                     &readstore::RootResolver::new(|k| self.store.process_instance(k)),
                 ),
             )),
