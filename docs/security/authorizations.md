@@ -212,7 +212,7 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   log reload (downgrade refused). v0.21 through v0.24.0 do not enforce the
   policy per command, so refusing the stamp keeps them from applying
   attributed commands unchecked. v0.24.1 does enforce it per command, but it
-  supports at most cluster version 12 and so also rejects stamp 16 on reload.
+  supports at most cluster version 12 and so also rejects stamp 17 on reload.
   Entries committed under the original legacy stamp, `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), still reload. The
   command is refused 503 until every voter advertises
   `authz-enforcement-policy-v3` (`PeerSet::all_peers_support` skips
@@ -221,8 +221,8 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   does not. `-v2` marks a binary that enforces the policy per command
   (#2828) and `-v3` one that also reads the #3455 stamp and snapshot format;
   v0.21–v0.24.0 advertise only `-v1` (decode, no checks) and v0.24.1 `-v1` and
-  `-v2`, so enforcement cannot be enabled, nor a policy-bearing log
-  replicated, while one of them is a peer. This binary advertises **only**
+  `-v2`, so an older voter blocks activation and no older member, observers
+  included, receives a policy-bearing entry. This binary advertises **only**
   `-v3`: it no longer advertises the retired `-v1`/`-v2` tokens, so an older
   leader refuses to enable the policy mid-roll. A cluster that already enforces
   the policy on v0.24.1 must therefore upgrade with a coordinated full-cluster

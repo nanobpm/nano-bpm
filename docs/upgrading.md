@@ -69,8 +69,11 @@ cannot happen:
   written at format 12. A successful restart on this release does not by
   itself write either: a coordinated restart of a cluster that enforced the
   policy on v0.24.1 can keep running on its older entries (stamp 7) and
-  format-8 snapshots, which v0.24.1 still reloads. The fence engages only
-  once this release has written a version-17 entry or a format-12 snapshot.
+  format-8 snapshots, which v0.24.1 still reloads. The two fences differ:
+  an older binary refuses to read a format-12 snapshot, but that alone does
+  not block a downgrade, because recovery can still fall back to a
+  compatible engine journal. Only a version-17 entry still present in the
+  Raft log makes an older binary refuse the log on reload.
   A downgrade after compaction has removed every such entry, and a safe
   rolling transition for already-enforcing clusters, are tracked in
   https://github.com/nanobpm/nano-bpm/issues/3597.
