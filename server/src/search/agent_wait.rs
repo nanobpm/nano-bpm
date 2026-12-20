@@ -133,14 +133,15 @@ impl ServerImpl {
                     .map(readstore::OpenWait::UserTask),
             );
         }
+        // Event-wait rows with an unrecognised `wait_type` are dropped by the
+        // reader, so its raw-row count is carried separately (#3830 review).
+        let mut dropped_event_rows = 0usize;
         if kinds.timer || kinds.signal || kinds.condition {
-            let waits = match instance {
-                Some(k) => self.store.event_waits_of_instance(k),
-                None => self.store.event_waits(),
-            };
+            let (waits, raw) = self.store.event_waits_counted(instance);
+            dropped_event_rows = raw.saturating_sub(waits.len());
             rows.extend(waits.into_iter().map(readstore::OpenWait::Event));
         }
-        let read = rows.len();
+        let read = rows.len().saturating_add(dropped_event_rows);
         let states = rows
             .into_iter()
             .filter_map(|row| self.wait_state_of(row, kinds))
