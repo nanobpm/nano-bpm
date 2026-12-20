@@ -72,3 +72,54 @@ test("the real repository passes the guard", () => {
   const root = join(dirname(fileURLToPath(import.meta.url)), "..");
   assert.deepEqual(check(root), []);
 });
+
+test("a cfg(test) struct field strips only that field, not the following ones", () => {
+  const src = [
+    "struct S {",
+    "    #[cfg(test)]",
+    "    probe: u8,",
+    "    real: u8,",
+    "}",
+    "fn prod() { store.jobs(); }",
+  ].join("\n");
+  assert.deepEqual(findLoaderCalls(src), [{ loader: "jobs", line: 6 }]);
+});
+
+test("braces inside literals and comments do not unbalance a cfg(test) item", () => {
+  const src = [
+    "#[cfg(test)]",
+    'fn helper() -> &\'static str { let _c = \'{\'; /* { */ "{" }',
+    "fn prod() { store.jobs(); }",
+    'fn raw() -> &\'static str { r#"store.jobs() {"# }',
+  ].join("\n");
+  assert.deepEqual(findLoaderCalls(src), [{ loader: "jobs", line: 3 }]);
+});
+
+test("every full-table read-model loader is guarded, including the long tail", () => {
+  for (const l of ["audit_logs", "resources_meta", "decision_requirements", "message_start_subscriptions"]) {
+    assert.deepEqual(findLoaderCalls(`fn h() { store.${l}(); }`), [{ loader: l, line: 1 }]);
+  }
+});
+
+test("LOADERS covers every argument-less Vec-returning ReadModel API (no drift)", async () => {
+  const { LOADERS } = await import("./unbounded-loader-guard.mjs");
+  const { readdirSync, readFileSync, statSync } = await import("node:fs");
+  const root = join(dirname(fileURLToPath(import.meta.url)), "..", "read-model", "src");
+  const files = [];
+  const walk = (d) => {
+    for (const n of readdirSync(d)) {
+      const p = join(d, n);
+      if (statSync(p).isDirectory()) walk(p);
+      else if (n.endsWith(".rs") && !isTestPath(p)) files.push(p);
+    }
+  };
+  walk(root);
+  const missing = new Set();
+  for (const f of files) {
+    const src = stripCfgTest(readFileSync(f, "utf8"));
+    for (const m of src.matchAll(/pub fn ([a-z_][a-z0-9_]*)\(&self\)\s*->\s*(?:Result<)?Vec</g)) {
+      if (!LOADERS.includes(m[1])) missing.add(m[1]);
+    }
+  }
+  assert.deepEqual([...missing], []);
+});

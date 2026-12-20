@@ -32,6 +32,17 @@ export const LOADERS = [
   "incidents",
   "user_tasks",
   "variables",
+  "variable_rows",
+  "incident_rows",
+  "audit_logs",
+  "active_instance_candidates",
+  "suspended_process_instance_keys",
+  "message_start_subscriptions",
+  "event_waits",
+  "correlated_message_subscriptions",
+  "message_correlation_definitions",
+  "decision_requirements",
+  "resources_meta",
 ];
 
 /**
@@ -42,12 +53,13 @@ export const LOADERS = [
 export const BASELINE = {
   "server/src/instance_collection.rs": { process_instances: 3, incidents: 2, element_instances: 1 },
   "server/src/console_api.rs": { process_definitions: 2 },
-  "server/src/main.rs": { process_definitions: 1, jobs: 2, process_instances: 1 },
-  "server/src/mcp/processes_tools.rs": { process_definitions: 1 },
+  "server/src/main.rs": { process_definitions: 1, jobs: 2, process_instances: 1, active_instance_candidates: 2 },
+  "server/src/mcp/processes_tools.rs": { process_definitions: 1, message_start_subscriptions: 1 },
   "server/src/search/agent_wait.rs": { message_subscriptions: 1 },
-  "server/src/search/decisions.rs": { decision_instances: 1, decision_definitions: 1 },
-  "server/src/search/message_subscriptions.rs": { process_definitions: 2 },
+  "server/src/search/decisions.rs": { decision_instances: 1, decision_definitions: 1, decision_requirements: 1 },
+  "server/src/search/message_subscriptions.rs": { process_definitions: 2, message_start_subscriptions: 1 },
   "server/src/search/process.rs": { process_definitions: 1 },
+  "server/src/search/remaining.rs": { audit_logs: 1, resources_meta: 1 },
 };
 
 /** True when `rel` (posix path) is test-only code. */
@@ -58,30 +70,106 @@ export function isTestPath(rel) {
   return parts.slice(0, -1).some((d) => d === "tests" || d.endsWith("_tests"));
 }
 
-/** Blank out `#[cfg(test)]`-gated items (module or fn bodies), keeping line numbers. */
-export function stripCfgTest(src) {
-  const lines = src.split("\n");
-  for (let i = 0; i < lines.length; i++) {
-    if (!/^\s*#\[cfg\(test\)\]\s*$/.test(lines[i])) continue;
-    // Find the item's opening brace, then its matching close.
-    let depth = 0;
-    let opened = false;
-    let j = i;
-    for (; j < lines.length; j++) {
-      const code = lines[j].replace(/\/\/.*$/, "");
-      if (!opened && /;\s*$/.test(code) && !code.includes("{")) break; // `#[cfg(test)] use …;`
-      for (const ch of code) {
-        if (ch === "{") {
-          depth++;
-          opened = true;
-        } else if (ch === "}") depth--;
+/**
+ * Mask comments and string/char literals with spaces (newlines kept), so the
+ * scanners below see only Rust code tokens: a `"{"` or `// .jobs()` inside a
+ * literal or comment can neither unbalance a brace count nor count as a call.
+ */
+export function maskLiterals(src) {
+  const out = src.split("");
+  const blank = (a, b) => {
+    for (let k = a; k < b && k < out.length; k++) if (out[k] !== "\n") out[k] = " ";
+  };
+  let i = 0;
+  const n = src.length;
+  while (i < n) {
+    const c = src[i];
+    const next = src[i + 1];
+    if (c === "/" && next === "/") {
+      let j = i;
+      while (j < n && src[j] !== "\n") j++;
+      blank(i, j);
+      i = j;
+    } else if (c === "/" && next === "*") {
+      let depth = 1;
+      let j = i + 2;
+      while (j < n && depth > 0) {
+        if (src[j] === "/" && src[j + 1] === "*") (depth++, (j += 2));
+        else if (src[j] === "*" && src[j + 1] === "/") (depth--, (j += 2));
+        else j++;
       }
-      if (opened && depth <= 0) break;
-    }
-    for (let k = i; k <= j && k < lines.length; k++) lines[k] = "";
-    i = j;
+      blank(i, j);
+      i = j;
+    } else if (/[rb]/.test(c) && !/[A-Za-z0-9_]/.test(src[i - 1] ?? "")) {
+      // raw strings: r"..", r#".."#, br#".."#
+      const m = /^b?r(#*)"/.exec(src.slice(i, i + 260));
+      if (m) {
+        const close = '"' + m[1];
+        const k = src.indexOf(close, i + m[0].length);
+        const j = k < 0 ? n : k + close.length;
+        blank(i, j);
+        i = j;
+      } else if (c === "b" && (next === '"' || next === "'")) {
+        i++; // byte literal: handled as a plain literal next iteration
+      } else i++;
+    } else if (c === '"') {
+      let j = i + 1;
+      while (j < n && src[j] !== '"') j += src[j] === "\\" ? 2 : 1;
+      blank(i, j + 1);
+      i = j + 1;
+    } else if (c === "'") {
+      // char literal ('x', '\n', '\u{..}') vs lifetime ('a)
+      const m = /^'(?:\\(?:u\{[0-9A-Fa-f]+\}|x[0-9A-Fa-f]{2}|.)|[^\\'])'/su.exec(src.slice(i, i + 16));
+      if (m) {
+        blank(i, i + m[0].length);
+        i += m[0].length;
+      } else i++;
+    } else i++;
   }
-  return lines.join("\n");
+  return out.join("");
+}
+
+/**
+ * Blank out exactly the construct each `#[cfg(test)]` attribute gates,
+ * keeping line numbers. Token-aware over masked code: the item ends at its
+ * matching `}` (a block item), or at the first `;`/`,` outside brackets (a
+ * `use`, a struct field, a match arm), or before the enclosing `}`.
+ */
+export function stripCfgTest(src) {
+  const code = maskLiterals(src);
+  const out = src.split("");
+  const re = /#\[\s*cfg\s*\(\s*test\s*\)\s*\]/g;
+  let m;
+  while ((m = re.exec(code))) {
+    let j = m.index + m[0].length;
+    let depth = 0; // ( and [
+    let end = code.length;
+    for (; j < code.length; j++) {
+      const ch = code[j];
+      if (ch === "(" || ch === "[") depth++;
+      else if (ch === ")" || ch === "]") depth--;
+      else if (depth === 0 && (ch === ";" || ch === ",")) {
+        end = j + 1;
+        break;
+      } else if (depth === 0 && ch === "}") {
+        end = j; // enclosing scope closes: the gated construct ended
+        break;
+      } else if (depth === 0 && ch === "{") {
+        let b = 0;
+        let k = j;
+        for (; k < code.length; k++) {
+          if (code[k] === "{") b++;
+          else if (code[k] === "}" && --b === 0) break;
+        }
+        end = Math.min(k + 1, code.length);
+        // `#[cfg(test)] x: T = S { .. },` / `;` — take a trailing terminator too
+        break;
+      }
+    }
+    for (let k = m.index; k < end; k++) if (out[k] !== "\n") out[k] = " ";
+    re.lastIndex = end;
+  }
+  return out.join("");
 }
 
 /**
@@ -92,16 +180,17 @@ export const NON_READ_MODEL_RECEIVERS = ["journal"];
 
 /** `[{ loader, line }]` calls of an unbounded read-model loader in `src`. */
 export function findLoaderCalls(src) {
-  const code = stripCfgTest(src)
-    .split("\n")
-    .map((l) => l.replace(/\/\/.*$/, ""))
-    .join("\n");
-  const re = new RegExp(`([A-Za-z_][A-Za-z0-9_]*)?\\s*\\.(${LOADERS.join("|")})\\(\\)`, "g");
+  const code = maskLiterals(stripCfgTest(src));
+  const re = new RegExp(`\\.(${LOADERS.join("|")})\\(\\)`, "g");
   const out = [];
+  let line = 1;
+  let pos = 0;
   for (const m of code.matchAll(re)) {
-    if (NON_READ_MODEL_RECEIVERS.includes(m[1])) continue;
-    const line = code.slice(0, m.index + m[0].length).split("\n").length;
-    out.push({ loader: m[2], line });
+    const receiver = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(code.slice(Math.max(0, m.index - 200), m.index));
+    if (receiver && NON_READ_MODEL_RECEIVERS.includes(receiver[1])) continue;
+    const end = m.index + m[0].length;
+    for (; pos < end; pos++) if (code.charCodeAt(pos) === 10) line++;
+    out.push({ loader: m[1], line });
   }
   return out;
 }
