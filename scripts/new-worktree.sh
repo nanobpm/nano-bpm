@@ -162,8 +162,9 @@ seed_pid=$!
 make -C "$wt" generate
 
 # Mirror CI's "Stub console assets" step (console/dist and
-# console/dist-observe) through the single shared script.
-"$wt/scripts/stub-console-dist.sh" "$wt"
+# console/dist-observe) through the single shared script, resolved beside
+# this script so an older target checkout without the helper still works.
+"$(dirname "${BASH_SOURCE[0]}")/stub-console-dist.sh" "$wt"
 
 wait "$seed_pid"
 
