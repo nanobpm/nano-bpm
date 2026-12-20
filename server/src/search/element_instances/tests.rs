@@ -244,3 +244,54 @@ async fn every_differential_case_is_served_by_the_layer_not_the_fallback() {
         }
     }
 }
+
+/// Above the count cap, a residual filter (here `elementId`) that matches
+/// nothing leaves the capped count a lower bound; but a first page that walked
+/// every candidate saw every match, so the total is exact (`0`) and complete,
+/// never `hasMoreTotalItems: true` with no further matches to find.
+#[tokio::test]
+async fn an_exhausted_first_page_reports_an_exact_total_above_the_count_cap() {
+    let server = ServerImpl::default();
+    let shard = &server.store.shards()[0].1;
+    let n = u64::try_from(COUNT_SCAN_CAP).unwrap() + 1;
+    let mut events = vec![Event::ProcessInstanceCreated {
+        instance_key: 1,
+        process_id: "p".to_string(),
+        variables: std::collections::BTreeMap::new(),
+        created_at: 0,
+        tags: Vec::new(),
+        business_id: None,
+        process_definition_key: 0,
+        version: 0,
+        parent_process_instance_key: None,
+        parent_element_instance_key: None,
+    }];
+    for k in 0..n {
+        events.push(Event::ElementActivated {
+            instance_key: 1,
+            element_instance_key: 100 + k,
+            element_id: "task".into(),
+            scope: 0,
+        });
+    }
+    shard.export(&events.iter().collect::<Vec<_>>()).unwrap();
+    let q = Some(models::ElementInstanceSearchQuery {
+        filter: Some(models::ElementInstanceFilter {
+            element_id: Some(models::ElementIdFilterProperty::String("nope".into())),
+            ..models::ElementInstanceFilter::new()
+        }),
+        sort: None,
+        page: None,
+    });
+    let r = result_json(&server.search_element_instances_impl(&q).await.unwrap());
+    assert_eq!(
+        r.pointer("/page/totalItems"),
+        Some(&serde_json::json!(0)),
+        "{r}"
+    );
+    assert_eq!(
+        r.pointer("/page/hasMoreTotalItems"),
+        Some(&serde_json::json!(false)),
+        "{r}"
+    );
+}

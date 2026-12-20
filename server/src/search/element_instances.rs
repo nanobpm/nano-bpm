@@ -179,7 +179,7 @@ impl ServerImpl {
             });
             spec.direction = direction;
         }
-        let (total, complete) = self.layer_total(filter, &spec, plan.residual)?;
+        let (mut total, mut complete) = self.layer_total(filter, &spec, plan.residual)?;
         let mut rows = Vec::new();
         if spec.limit > 0 {
             let opts = rq::ReadOptions {
@@ -187,14 +187,24 @@ impl ServerImpl {
                 explain: false,
             };
             let mut residual = residual_fn(filter);
-            let (keys, _stats) =
-                self.store
-                    .select_keys(&ei_q::ELEMENT_INSTANCES, &spec, opts, &mut residual)?;
-            rows = keys
-                .items
-                .iter()
-                .filter_map(|&k| self.store.element_instance(k as u64))
-                .collect();
+            // Keys and rows come from one per-shard snapshot: a row fetched
+            // after its shard's transaction closed could have changed state
+            // (no longer matching the filter) or vanished (a short page).
+            let (page, _stats) = self.store.select_rows(
+                &ei_q::ELEMENT_INSTANCES,
+                &spec,
+                opts,
+                &mut residual,
+                &ei_q::fetch,
+                |r: &readstore::ElementInstanceRow| r.element_instance_key as i64,
+            )?;
+            // An unpositioned walk that ran out of candidates saw every match:
+            // its size is the exact total, even when the capped count was not.
+            if spec.cursor.is_none() && !page.has_more {
+                total = i64::try_from(page.items.len()).unwrap_or(i64::MAX);
+                complete = true;
+            }
+            rows = page.items;
         }
         let mut response = query::page_response(
             total,
