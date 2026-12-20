@@ -1379,3 +1379,43 @@ fn deferral_survives_serialized_snapshot_and_journal_recovery() {
         assert!(completed_via(&recovered, inst));
     }
 }
+
+/// The last-chain check reads the deferred-chain index (#3738): it holds
+/// exactly the chains still deferring the boundary, shrinks by one per
+/// drained chain, matches its derivation, and empties when the flow is taken.
+#[test]
+fn deferred_chain_index_tracks_every_drain() {
+    let (mut engine, mut journal) = engine_with(multi_instance_def(), true);
+    let vars = vars(&[("items", Value::List((0..6).map(Value::Int).collect()))]);
+    let created = engine
+        .apply_command_at(Command::create_instance_with("p", vars), 0)
+        .unwrap();
+    let inst = created.iter().find_map(|e| e.instance_key()).unwrap();
+    journal.extend(created);
+    engine.trigger_timers(10_000);
+    let indexed = |engine: &Engine| {
+        let state = engine.state();
+        assert_eq!(
+            state.element_resources.live.deferred_boundary_chains,
+            state
+                .derive_element_resource_index()
+                .live
+                .deferred_boundary_chains
+        );
+        state.element_resources.live.deferred_boundary_chains.len()
+    };
+    for remaining in (1..=6usize).rev() {
+        assert_eq!(indexed(&engine), remaining);
+        assert!(!completed_via(&engine, inst));
+        let job = engine
+            .activate_jobs("on-cancel", "test-worker", 1, 60_000, 0)
+            .into_iter()
+            .next()
+            .expect("canceling listener job");
+        engine
+            .apply_command(Command::complete_job(job.key))
+            .unwrap();
+    }
+    assert_eq!(indexed(&engine), 0);
+    assert!(completed_via(&engine, inst), "boundary flow taken");
+}
