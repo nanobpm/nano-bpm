@@ -568,19 +568,22 @@ impl ServerImpl {
         // and page it can express exactly reads O(page) index entries and
         // only the returned page's wide rows (#3398).
         if let Some(plan) = agent_layer_plan(body.as_ref()) {
-            let permit = AGENT_SEARCH_PERMITS.acquire().await.map_err(|_| ())?;
-            let store = Arc::clone(&self.store);
-            let page = tokio::task::spawn_blocking(move || {
-                let _permit = permit;
-                agent_layer_page(&store, &plan)
-            })
-            .await
-            .map_err(|_| ())?;
+            // The same cancellable, permit-bounded snapshot read as the
+            // in-memory path: a search whose client disconnected while queued
+            // never runs, and the REST projection runs on the blocking worker
+            // after the shard snapshots are released (#3657).
+            let page = Arc::clone(&self.store)
+                .agent_search_cancellable(
+                    &AGENT_SEARCH_PERMITS,
+                    move |snapshot| Ok(agent_layer_page(snapshot, &plan)),
+                    |page| page.map(|page| page.into_result()),
+                )
+                .await
+                .map_err(|_| ())?
+                .ok_or(())?;
             return match page {
-                Ok(page) => match page.into_result() {
-                    Ok(result) => Ok(Resp::Status200_TheAgentInstanceSearchResult(result)),
-                    Err(_) => Err(()),
-                },
+                Ok(Ok(result)) => Ok(Resp::Status200_TheAgentInstanceSearchResult(result)),
+                Ok(Err(_)) => Err(()),
                 Err(AgentLayerError::InvalidCursor(e)) => Ok(
                     Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(&e)),
                 ),
@@ -804,40 +807,49 @@ pub(crate) fn agent_layer_plan(
     })
 }
 
-/// Runs an [`AgentLayerPlan`]: phase 1 selects the page's keys through the
-/// `qx_agent_instances_*` indexes on every shard, phase 2 reads only those
-/// rows' wide columns. The total is an indexed `COUNT(*)` per shard.
+/// Runs an [`AgentLayerPlan`] inside one read snapshot per shard (#3398):
+/// the cursor check, phase 1 (the page's keys through the
+/// `qx_agent_instances_*` indexes), phase 2 (only those rows' wide columns)
+/// and the indexed `COUNT(*)` all read the same commit, so a row updated
+/// mid-search can never be returned out of order or counted twice.
 pub(crate) fn agent_layer_page(
-    store: &ReadModel,
+    snapshot: &readstore::AgentSearchSnapshot<'_, '_>,
     plan: &AgentLayerPlan,
 ) -> Result<nanobpmn_search::agent::AgentInstanceSearchPage, AgentLayerError> {
     use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
-    use nanobpmn_read_model::query::{Cursor, QuerySpec, ReadOptions, RowBudget, Value};
+    use nanobpmn_read_model::query::{
+        Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching,
+        cursor_sort_value, merge_key_pages, select_page, validate,
+    };
+    let store_err = |_| AgentLayerError::Store;
+    let conns = snapshot.connections().map_err(|_| AgentLayerError::Store)?;
     let cursor = match plan.cursor {
         None => None,
         Some((key, direction)) => {
             let field = match direction {
-                nanobpmn_read_model::query::PageDirection::After => "after",
-                nanobpmn_read_model::query::PageDirection::Before => "before",
+                PageDirection::After => "after",
+                PageDirection::Before => "before",
             };
-            let sort_value = match plan.sort.as_ref().map(|s| s.field.as_str()) {
-                None | Some("agentInstanceKey") => Value::Int(key as i64),
-                Some(sort) => {
-                    // A date sort resumes from the cursor row's own value: a
-                    // vanished row cannot be placed, as in `paginate`.
-                    let row = store
-                        .try_agent_instance(key)
-                        .map_err(|_| AgentLayerError::Store)?
-                        .ok_or(AgentLayerError::InvalidCursor(
-                            nanobpmn_search::query::InvalidCursor { field },
-                        ))?;
-                    Value::Int(if sort == "creationDate" {
-                        row.creation_date_ms as i64
-                    } else {
-                        row.last_updated_date_ms as i64
-                    })
+            // The cursor row must exist AND match the filter, as in
+            // `paginate`: a vanished or filtered-out row cannot be placed.
+            let sort_field = plan.sort.as_ref().map(|s| s.field.as_str());
+            let mut sort_value = None;
+            for conn in &conns {
+                sort_value = cursor_sort_value(
+                    conn,
+                    &AGENT_INSTANCES,
+                    &plan.predicates,
+                    key as i64,
+                    sort_field,
+                )
+                .map_err(store_err)?;
+                if sort_value.is_some() {
+                    break;
                 }
-            };
+            }
+            let sort_value = sort_value.ok_or(AgentLayerError::InvalidCursor(
+                nanobpmn_search::query::InvalidCursor { field },
+            ))?;
             Some((
                 Cursor {
                     sort_value,
@@ -854,30 +866,41 @@ pub(crate) fn agent_layer_page(
         cursor: cursor.map(|c| c.0),
         limit: plan.limit,
     };
+    validate(&AGENT_INSTANCES, &spec).map_err(store_err)?;
     // Every predicate is pushed (no residual), so phase 1 reads at most
     // `limit + 1` index entries per shard.
     let opts = ReadOptions {
         budget: RowBudget(plan.limit.saturating_add(2)),
         explain: false,
     };
-    let (keys, _stats) = store
-        .select_keys(&AGENT_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))
-        .map_err(|_| AgentLayerError::Store)?;
+    let mut pages = Vec::with_capacity(conns.len());
+    for conn in &conns {
+        pages.push(
+            select_page(
+                conn,
+                &AGENT_INSTANCES,
+                &spec,
+                opts,
+                |_, _, _| Ok(true),
+                |_, keys| Ok(keys.to_vec()),
+            )
+            .map_err(store_err)?,
+        );
+    }
+    let (keys, _stats) = merge_key_pages(&AGENT_INSTANCES, &spec, pages);
     let page_keys: Vec<Key> = keys.items.iter().map(|k| *k as Key).collect();
     let mut full: std::collections::HashMap<Key, readstore::AgentInstanceRow> =
         std::collections::HashMap::new();
     if !page_keys.is_empty() {
-        for (_, shard) in store.shards() {
-            for row in shard
-                .try_agent_instances_by_keys(&page_keys)
-                .map_err(|_| AgentLayerError::Store)?
-            {
-                full.insert(row.agent_instance_key, row);
-            }
+        for row in snapshot
+            .by_keys(&page_keys)
+            .map_err(|_| AgentLayerError::Store)?
+        {
+            full.insert(row.agent_instance_key, row);
         }
     }
-    // A row changed between the phases no longer matching is dropped, as
-    // in the in-memory pipeline's consistency check.
+    // Same snapshot as phase 1, so every selected key is present and still
+    // matches; the filter re-check is a guard, never a consistency repair.
     let rows: Vec<readstore::AgentInstanceRow> = page_keys
         .iter()
         .filter_map(|k| full.remove(k))
@@ -887,51 +910,18 @@ pub(crate) fn agent_layer_page(
                 .is_none_or(|f| nanobpmn_search::agent::match_agent_instance_filter(row, f))
         })
         .collect();
-    let mut total: i64 = 0;
-    for (_, shard) in store.shards() {
-        total += shard
-            .with_read_conn(|c| agent_count(c, &plan.predicates))
-            .map_err(|_| AgentLayerError::Store)?;
+    let mut total: u64 = 0;
+    for conn in &conns {
+        total = total.saturating_add(
+            count_matching(conn, &AGENT_INSTANCES, &plan.predicates).map_err(store_err)?,
+        );
     }
     let response = nanobpmn_search::query::page_response(
-        total,
+        i64::try_from(total).unwrap_or(i64::MAX),
         rows.first().map(|r| r.agent_instance_key),
         rows.last().map(|r| r.agent_instance_key),
     );
     Ok(nanobpmn_search::agent::AgentInstanceSearchPage { response, rows })
-}
-
-/// `COUNT(*)` of the rows matching `predicates` (all `IN` lists over
-/// indexed columns, see [`agent_layer_plan`]).
-fn agent_count(
-    conn: &nanobpmn_read_model::query::rusqlite::Connection,
-    predicates: &[nanobpmn_read_model::query::Predicate],
-) -> Result<i64, nanobpmn_read_model::query::ReadModelError> {
-    use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
-    let mut sql = String::from("SELECT COUNT(*) FROM agent_instances WHERE 1");
-    let mut params: Vec<nanobpmn_read_model::query::Value> = Vec::new();
-    for p in predicates {
-        let Some(f) = AGENT_INSTANCES.field(&p.field) else {
-            return Err(nanobpmn_read_model::query::ReadModelError::UnknownField {
-                resource: AGENT_INSTANCES.name,
-                field: p.field.clone(),
-            });
-        };
-        if p.values.is_empty() {
-            return Ok(0);
-        }
-        sql.push_str(&format!(
-            " AND {} IN ({})",
-            f.column,
-            vec!["?"; p.values.len()].join(",")
-        ));
-        params.extend(p.values.iter().cloned());
-    }
-    Ok(conn.query_row(
-        &sql,
-        nanobpmn_read_model::query::rusqlite::params_from_iter(params.iter()),
-        |r| r.get(0),
-    )?)
 }
 
 #[cfg(test)]
@@ -1089,17 +1079,18 @@ mod agent_layer_tests {
                     |k| snap.by_keys(k),
                 ))
             })
-            .expect("snapshot")
-            .ok()
-            .expect("reference page");
-        outcome(page)
+            .expect("snapshot");
+        match page {
+            Ok(page) => outcome(page),
+            Err(_) => panic!("reference page failed for {q:?}"),
+        }
     }
 
     fn layer(store: &ReadModel, q: &models::AgentInstanceSearchQuery) -> Outcome {
         let plan = agent_layer_plan(Some(q)).expect("layer-eligible query");
-        match agent_layer_page(store, &plan) {
-            Ok(page) => outcome(page),
-            Err(_) => panic!("layer page failed for {q:?}"),
+        match store.with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan))) {
+            Ok(Ok(page)) => outcome(page),
+            _ => panic!("layer page failed for {q:?}"),
         }
     }
 
@@ -1130,6 +1121,48 @@ mod agent_layer_tests {
                         assert_eq!(layer(&store, &q), want, "{q:?}");
                         before = want.1;
                     }
+                }
+            }
+        }
+    }
+
+    /// A cursor naming a row that does not exist, or one the filter
+    /// excludes, is a 400 on both paths, for every sort and direction.
+    #[test]
+    fn unplaceable_cursors_are_rejected_like_the_in_memory_pipeline() {
+        let store = model();
+        let encode = |k: u64| nanobpmn_search::query::encode_cursor(k);
+        // 1007 exists but is IDLE-excluded by `status: COMPLETED`; 999 never existed.
+        for (filter, key) in [
+            (json!(null), 999u64),
+            (json!({"status": "COMPLETED"}), 999),
+            (json!({"status": "COMPLETED"}), 1007),
+            (json!({"tenantId": {"$in": ["t1", "t3"]}}), 1007),
+        ] {
+            for sort in sorts() {
+                for dir in ["after", "before"] {
+                    let q = query(&filter, &sort, json!({"limit": 3, dir: encode(key)}));
+                    let want = store
+                        .with_agent_search_snapshot(|snap| {
+                            Ok(nanobpmn_search::agent::search_agent_instance_page(
+                                Some(&q),
+                                |p| snap.summaries(p),
+                                |k| snap.by_keys(k),
+                            ))
+                        })
+                        .expect("snapshot");
+                    assert!(
+                        matches!(want, Err(nanobpmn_search::SearchError::InvalidCursor(_))),
+                        "reference accepts {q:?}"
+                    );
+                    let plan = agent_layer_plan(Some(&q)).expect("layer-eligible query");
+                    let got = store
+                        .with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan)))
+                        .expect("snapshot");
+                    assert!(
+                        matches!(got, Err(super::AgentLayerError::InvalidCursor(_))),
+                        "layer accepts {q:?}"
+                    );
                 }
             }
         }

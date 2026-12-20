@@ -31,7 +31,20 @@ pub const ROUTES: &[SearchRoute] = &[
             let rows = s
                 .try_agent_instances_by_keys(&keys)
                 .expect("agent instance page");
-            outcome(stats.rows_scanned as usize + rows.len(), rows.len())
+            // The handler's `totalItems`: the same production count.
+            let total = s
+                .with_read_conn(|c| {
+                    nanobpmn_read_model::query::count_matching(
+                        c,
+                        &AGENT_INSTANCES,
+                        &spec.predicates,
+                    )
+                })
+                .expect("agent instance count");
+            outcome(
+                stats.rows_scanned as usize + rows.len() + total as usize,
+                rows.len(),
+            )
         },
     },
     SearchRoute {
@@ -42,7 +55,9 @@ pub const ROUTES: &[SearchRoute] = &[
         expected_over_budget: false,
         // The handler's keyset read of the open wait sources (#3756, #3634):
         // one chunk of the page plus its look-ahead row through the
-        // wait-order indexes, never every open job or element instance.
+        // wait-order indexes, never every open job or element instance;
+        // each candidate's element-instance resolution, the returned page's
+        // process / root-chain reads, and the exact `count_open_waits`.
         probe: |s| {
             use nanobpmn_read_model::{OpenWaitKinds, OpenWaitQuery};
             let rows = s
@@ -54,7 +69,25 @@ pub const ROUTES: &[SearchRoute] = &[
                 })
                 .expect("open wait page");
             let returned = rows.len().min(PAGE as usize);
-            outcome(rows.len(), returned)
+            let mut reads = 0usize;
+            for (i, row) in rows.iter().enumerate() {
+                let ei = s.element_instance(row.order_key().0);
+                reads += 1;
+                if i >= returned {
+                    continue;
+                }
+                // `bpmnProcessId` plus the root walk up the parent chain.
+                let mut pik = ei.map(|ei| ei.instance_key);
+                while let Some(k) = pik {
+                    let pi = s.process_instance(k);
+                    reads += 1;
+                    pik = pi.and_then(|pi| pi.parent_process_instance_key);
+                }
+            }
+            let total = s
+                .count_open_waits(None, OpenWaitKinds::ALL)
+                .expect("open wait count");
+            outcome(rows.len() + reads + total as usize, returned)
         },
     },
 ];

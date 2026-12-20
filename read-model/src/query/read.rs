@@ -9,7 +9,10 @@
 use rusqlite::Connection;
 
 use super::ReadModelError;
-use super::compiler::{Cursor, PageDirection, Predicate, QuerySpec, compile, row_order};
+use super::compiler::{
+    Cursor, PageDirection, Predicate, QuerySpec, WhereClauses, compile, predicate_clauses,
+    row_order,
+};
 use super::field::{ResourceDecl, Value};
 
 /// Candidate rows read per phase-1 chunk when residual predicates must be
@@ -175,6 +178,86 @@ pub fn select_page<T>(
         },
         stats,
     ))
+}
+
+/// The `WHERE` of a read that must select exactly what `predicates` select:
+/// a predicate the SQL cannot express fails closed instead of widening it.
+fn exact_where(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<(String, Vec<Value>), ReadModelError> {
+    let WhereClauses {
+        clauses,
+        params,
+        residual,
+    } = predicate_clauses(resource, predicates)?;
+    if let Some(p) = residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "the predicate has no exact SQL form",
+        });
+    }
+    let mut sql = String::from(" WHERE 1");
+    for c in clauses {
+        sql.push_str(" AND ");
+        sql.push_str(&c);
+    }
+    Ok((sql, params))
+}
+
+/// `COUNT(*)` of `resource`'s rows matching every one of `predicates` (each
+/// must have an exact SQL form). The one count both a search handler's
+/// `totalItems` and its benchmark probe run.
+pub fn count_matching(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<u64, ReadModelError> {
+    let (filter, params) = exact_where(resource, predicates)?;
+    let sql = format!("SELECT COUNT(*) FROM {}{filter}", resource.table);
+    let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
+        r.get(0)
+    })?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// The sort value of the row `key`, if that row exists AND matches every one
+/// of `predicates`: the check a cursor must pass before a page seeks from it
+/// (a cursor naming a vanished or filtered-out row cannot be placed). The
+/// value is `sort_field`'s column, or the key itself when there is no sort.
+pub fn cursor_sort_value(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    key: i64,
+    sort_field: Option<&str>,
+) -> Result<Option<Value>, ReadModelError> {
+    let column = match sort_field {
+        None => resource.key_column,
+        Some(name) => {
+            resource
+                .field(name)
+                .ok_or_else(|| ReadModelError::UnknownField {
+                    resource: resource.name,
+                    field: name.to_owned(),
+                })?
+                .column
+        }
+    };
+    let (filter, mut params) = exact_where(resource, predicates)?;
+    let sql = format!(
+        "SELECT {} FROM {}{filter} AND {} = ?",
+        super::compiler::operand(column),
+        resource.table,
+        resource.key_column
+    );
+    params.push(Value::Int(key));
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    match rows.next()? {
+        Some(r) => Ok(Some(Value::from_sql(r.get_ref(0)?, column)?)),
+        None => Ok(None),
+    }
 }
 
 /// Merges per-shard key pages of the same `spec` into one page, as if the
