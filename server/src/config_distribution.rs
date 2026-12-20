@@ -176,6 +176,7 @@ impl ServerImpl {
             // revision partition 0 could lose on restart.
             let partitions = self.engine.partition_count() as u64;
             let mut acknowledged = 0;
+            let mut drained = false;
             // Page by page (PR #3702 review): each actor turn copies at most
             // `DISTRIBUTION_PAGE` records; acknowledging a page clears it, so
             // the next read sees what is still pending.
@@ -197,6 +198,7 @@ impl ServerImpl {
                     ));
                 };
                 let Some(barrier) = barrier else {
+                    drained = true;
                     break;
                 };
                 let durable =
@@ -216,7 +218,7 @@ impl ServerImpl {
                     acknowledged += 1;
                 }
             }
-            Ok(acknowledged)
+            drain_outcome(drained, acknowledged)
         })
     }
 
@@ -339,9 +341,37 @@ impl ServerImpl {
     }
 }
 
+/// The result of a page-bounded drain (PR #3702 review). Success means the
+/// backlog is empty: a drain that stopped at `DISTRIBUTION_MAX_PAGES` with
+/// records still pending may not have reached the requesting write (it can
+/// sort after the drained pages), so it fails closed with 503 and the
+/// resumer finishes the rest, rather than reporting an undistributed write
+/// as done.
+fn drain_outcome(drained: bool, acknowledged: usize) -> Result<usize, (u16, String)> {
+    if drained {
+        Ok(acknowledged)
+    } else {
+        Err((
+            503,
+            format!(
+                "configuration distribution acknowledged {acknowledged} records but more \
+                 remain pending; the rest stays pending and will be resumed"
+            ),
+        ))
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn unfinished_drain_fails_closed() {
+        assert_eq!(drain_outcome(true, 3), Ok(3));
+        assert_eq!(drain_outcome(true, 0), Ok(0));
+        let err = drain_outcome(false, DISTRIBUTION_MAX_PAGES * DISTRIBUTION_PAGE);
+        assert!(matches!(err, Err((503, _))));
+    }
 
     /// A recipient that never answers must not hold the distribution lock
     /// forever: the step times out as a retryable 503.
