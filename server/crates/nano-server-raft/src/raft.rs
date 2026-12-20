@@ -150,6 +150,16 @@ pub struct ReplicatedCommand {
     /// `false` (the legacy behaviour), omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub event_gateway_runtime: bool,
+    /// Whether every member advertises
+    /// [`FEATURE_BOUNDARY_CANCELING_LISTENERS`](nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS)
+    /// (#3464), decided once by the proposing leader and applied identically
+    /// on every replica: the first interrupting timer boundary it lets defer
+    /// behind `canceling` task listeners records the replicated
+    /// `boundary-canceling-listeners-v1` latch, before which the boundary
+    /// interrupts synchronously everywhere. Additive: absent decodes as
+    /// `false` (the previous behaviour), omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub boundary_canceling_listeners: bool,
     /// Whether this command may record the one-way
     /// `message-correlation-ack-v2` latch (#2037). Decided once by the
     /// proposing leader — `true` only while every cluster member advertises
@@ -352,6 +362,8 @@ struct ReplicatedCommandWireOut<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     event_gateway_runtime: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    boundary_canceling_listeners: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     message_correlation_ack_v2: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     start_dispatch_ack: bool,
@@ -405,6 +417,7 @@ impl Serialize for ReplicatedCommand {
             terminal_deadlines: &self.terminal_deadlines,
             remote_buffered_delivery: self.remote_buffered_delivery,
             event_gateway_runtime: self.event_gateway_runtime,
+            boundary_canceling_listeners: self.boundary_canceling_listeners,
             message_correlation_ack_v2: self.message_correlation_ack_v2,
             start_dispatch_ack: self.start_dispatch_ack,
             stored_value_bounds: self.stored_value_bounds,
@@ -433,6 +446,7 @@ impl Serialize for ReplicatedCommand {
                 self.fanout_teardown_continuations,
                 self.deployment_reused_definition,
                 self.usage_assigned_at,
+                self.boundary_canceling_listeners,
             ),
             entry_version: self.entry_version,
         }
@@ -526,6 +540,10 @@ const REMOTE_BUFFERED_DELIVERY_FIELD_BYTES: u64 = 32;
 
 /// Serialized size of `,"event_gateway_runtime":true` (#2004).
 const EVENT_GATEWAY_RUNTIME_FIELD_BYTES: u64 = 29;
+/// Serialized size of `,"boundary_canceling_listeners":true,"cluster_version":16`
+/// (#3464): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+const BOUNDARY_CANCELING_LISTENERS_FIELD_BYTES: u64 = 57;
 /// Serialized size of `,"message_correlation_ack_v2":true` (#2037).
 const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
 /// Serialized size of `,"start_dispatch_ack":true,"cluster_version":1`
@@ -589,7 +607,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`cluster_version_for`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -654,6 +672,16 @@ pub const CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS: u32 = 12;
 /// fail closed on log reload; the outbound capability gate protects
 /// replication.
 pub const CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION: u32 = 13;
+/// The cluster version of an entry marked for the #3464 boundary
+/// `canceling`-listener deferral (`boundary_canceling_listeners`). A binary
+/// supporting at most [`CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS`]
+/// ignores the unknown flag and would interrupt a timer boundary
+/// synchronously where upgraded replicas defer it behind the resting user
+/// tasks' `canceling` listeners, so its journal would diverge after a
+/// rollback that reloads a locally persisted entry. Stamping it past that
+/// release makes the old decoder fail closed on log reload; the outbound
+/// capability gate protects replication only.
+pub const CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS: u32 = 16;
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
 /// (#3080): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -752,8 +780,11 @@ pub fn cluster_version_for(
     fanout_teardown_continuations: bool,
     deployment_reused_definition: bool,
     usage_assigned_at: bool,
+    boundary_canceling_listeners: bool,
 ) -> u32 {
-    if fanout_teardown_continuations {
+    if boundary_canceling_listeners {
+        CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS
+    } else if fanout_teardown_continuations {
         CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS
     } else if usage_assigned_at {
         CLUSTER_VERSION_USAGE_ASSIGNED_AT
@@ -816,6 +847,11 @@ impl ReplicatedCommand {
         };
         let gateway = if self.event_gateway_runtime {
             EVENT_GATEWAY_RUNTIME_FIELD_BYTES
+        } else {
+            0
+        };
+        let boundary_listeners = if self.boundary_canceling_listeners {
+            BOUNDARY_CANCELING_LISTENERS_FIELD_BYTES
         } else {
             0
         };
@@ -928,6 +964,7 @@ impl ReplicatedCommand {
             + stamps
             + remote
             + gateway
+            + boundary_listeners
             + ack_v2
             + start_ack
             + bounds
@@ -993,6 +1030,14 @@ impl ReplicatedCommand {
     /// [`FEATURE_EVENT_GATEWAY_RUNTIME`](nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME).
     fn enable_event_gateway_runtime(&mut self) {
         self.event_gateway_runtime = true;
+    }
+
+    /// Enables the #3464 boundary `canceling`-listener deferral for this
+    /// command: called by the propose batcher only once every member
+    /// advertises
+    /// [`FEATURE_BOUNDARY_CANCELING_LISTENERS`](nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS).
+    fn enable_boundary_canceling_listeners(&mut self) {
+        self.boundary_canceling_listeners = true;
     }
 
     /// Enables the `message-correlation-ack-v2` latch for this command
@@ -1134,6 +1179,8 @@ struct ReplicatedCommandWire {
     #[serde(default)]
     event_gateway_runtime: bool,
     #[serde(default)]
+    boundary_canceling_listeners: bool,
+    #[serde(default)]
     message_correlation_ack_v2: bool,
     #[serde(default)]
     start_dispatch_ack: bool,
@@ -1246,6 +1293,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             wire.fanout_teardown_continuations,
             wire.deployment_reused_definition,
             wire.usage_assigned_at,
+            wire.boundary_canceling_listeners,
         );
         if wire.cluster_version != expected_cluster_version {
             return Err(format!(
@@ -1273,6 +1321,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             terminal_deadlines: wire.terminal_deadlines,
             remote_buffered_delivery: wire.remote_buffered_delivery,
             event_gateway_runtime: wire.event_gateway_runtime,
+            boundary_canceling_listeners: wire.boundary_canceling_listeners,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             start_dispatch_ack: wire.start_dispatch_ack,
             stored_value_bounds: wire.stored_value_bounds,
@@ -1303,6 +1352,7 @@ impl ReplicatedCommand {
             terminal_deadlines: std::collections::BTreeMap::new(),
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
+            boundary_canceling_listeners: false,
             message_correlation_ack_v2: false,
             start_dispatch_ack: false,
             stored_value_bounds: false,
@@ -3839,6 +3889,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 terminal_deadlines,
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
+                                boundary_canceling_listeners,
                                 message_correlation_ack_v2,
                                 start_dispatch_ack,
                                 stored_value_bounds,
@@ -3919,6 +3970,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // whether this command may latch the
                                 // event-gateway runtime.
                                 journal.set_event_gateway_runtime(event_gateway_runtime);
+                                // #3464: the leader's replicated decision
+                                // whether this command may latch the boundary
+                                // `canceling`-listener deferral.
+                                journal
+                                    .set_boundary_canceling_listeners(boundary_canceling_listeners);
                                 journal.set_message_correlation_ack_v2(message_correlation_ack_v2);
                                 // #2404: the leader's replicated decision
                                 // whether this command may latch the
@@ -5710,6 +5766,23 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_event_gateway_runtime);
                 }
+                // Rolling-upgrade gate for the boundary `canceling`-listener
+                // deferral (#3464): a pre-#3464 member interrupts
+                // synchronously, so the leader lets a command record the
+                // `boundary-canceling-listeners-v1` latch — in the entry, for
+                // every replica — only once every member, of this group and
+                // of the cluster, advertises the capability.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_boundary_canceling_listeners);
+                }
                 // Rolling-upgrade gate for the v2 ack output (#2037): the
                 // same cluster-wide decision, for the v2 capability, so a v1
                 // member never receives an ack carrying the resolved element.
@@ -6065,6 +6138,8 @@ impl Batcher {
                 remote_buffered_delivery: false,
                 // Decided by the batcher at proposal time (#2004).
                 event_gateway_runtime: false,
+                // Decided by the batcher at proposal time (#3464).
+                boundary_canceling_listeners: false,
                 message_correlation_ack_v2: false,
                 start_dispatch_ack: false,
                 // Decided by the batcher at proposal time (#2390, #2608).
@@ -17895,7 +17970,11 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS
+            CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS
+        );
+        assert_eq!(
+            CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS,
+            CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS + 1
         );
         assert_eq!(
             CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS,
@@ -17936,7 +18015,7 @@ mod tests {
         assert_eq!(
             cluster_version_for(
                 false, false, false, false, true, false, false, false, false, false, false, false,
-                false, false, false
+                false, false, false, false
             ),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
@@ -18361,6 +18440,80 @@ mod tests {
             assert!(back.fanout_teardown_continuations);
             let forged = marked.replace(
                 &format!(r#","cluster_version":{CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS}"#),
+                "",
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+
+    /// #3464 previous-release decoder regression: a release supporting at most
+    /// `CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS` ignores the unknown
+    /// `boundary_canceling_listeners` flag (and would interrupt a timer
+    /// boundary synchronously on log reload after a rollback), so a marked
+    /// entry must carry `CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS`
+    /// whatever other latch is set. An unmarked entry keeps its previous
+    /// stamp and shape, the mark's charge covers its bytes, and a stripped
+    /// stamp is refused.
+    #[test]
+    fn boundary_canceling_listeners_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 =
+            CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..128 {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            if mask & 4 != 0 {
+                entry.enable_fanout_bounds();
+            }
+            if mask & 8 != 0 {
+                entry.enable_adhoc_tool_boundaries();
+            }
+            if mask & 16 != 0 {
+                entry.enable_adhoc_script_tools();
+            }
+            if mask & 32 != 0 {
+                entry.enable_deployment_reused_definition();
+            }
+            if mask & 64 != 0 {
+                entry.enable_fanout_teardown_continuations();
+            }
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                !unmarked.contains("boundary_canceling_listeners"),
+                "{unmarked}"
+            );
+            assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+            assert!(!back.boundary_canceling_listeners);
+            let unmarked_bytes = entry.approx_bytes();
+            entry.enable_boundary_canceling_listeners();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                marked.contains(r#""boundary_canceling_listeners":true"#),
+                "{marked}"
+            );
+            assert_eq!(
+                cluster_version(&marked),
+                CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS,
+                "{marked}"
+            );
+            assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            assert!(
+                entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                "{marked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.boundary_canceling_listeners);
+            let forged = marked.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS}"#),
                 "",
             );
             assert!(

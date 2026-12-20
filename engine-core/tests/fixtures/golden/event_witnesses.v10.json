@@ -328,6 +328,11 @@
     }
   },
   {
+    "BoundaryCancelingListenersActivated": {
+      "partition": 1
+    }
+  },
+  {
     "MessageCorrelationAckV2Activated": {
       "partition": 1
     }
