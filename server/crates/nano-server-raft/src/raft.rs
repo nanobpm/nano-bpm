@@ -15733,7 +15733,9 @@ mod tests {
     struct PolicyStampRecorder {
         inner: crate::raft_net::LocalCluster,
         peers_ready: Arc<AtomicBool>,
-        stamps: Arc<std::sync::Mutex<Vec<bool>>>,
+        /// One `(log index, stamp)` per policy entry, deduplicated by index
+        /// (a retried AppendEntries re-carries the same entry).
+        stamps: Arc<std::sync::Mutex<Vec<(u64, bool)>>>,
     }
 
     impl RaftTransport for PolicyStampRecorder {
@@ -15756,8 +15758,10 @@ mod tests {
                 for entry in &ae.entries {
                     if let EntryPayload::Normal(batch) = &entry.payload {
                         for item in &batch.items {
-                            if item.command.carries_enforcement_policy() {
-                                stamps.push(item.enforcement_policy_fenced);
+                            if item.command.carries_enforcement_policy()
+                                && !stamps.iter().any(|(i, _)| *i == entry.log_id.index)
+                            {
+                                stamps.push((entry.log_id.index, item.enforcement_policy_fenced));
                             }
                         }
                     }
@@ -15839,12 +15843,20 @@ mod tests {
             local_users_enabled: false,
             stamp_revisions: false,
         };
-        let last_stamp = |stamps: &Arc<std::sync::Mutex<Vec<bool>>>| {
-            *stamps
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .last()
-                .expect("a policy entry was replicated")
+        // `propose()` returns once a quorum commits, which in RF3 can be
+        // nodes 0 and 2 before node 1's replication is recorded: wait
+        // (bounded) for the `n`-th policy entry's record, never read the
+        // last observation, which may be the previous proposal's stamp.
+        let nth_stamp = |n: usize| {
+            let stamps = stamps.clone();
+            async move {
+                let recorded = wait_until(3_000, || {
+                    stamps.lock().unwrap_or_else(|e| e.into_inner()).len() >= n
+                })
+                .await;
+                assert!(recorded, "policy entry {n} was replicated to node 1");
+                stamps.lock().unwrap_or_else(|e| e.into_inner())[n - 1].1
+            }
         };
         // (1) Every peer ready, fence not applied: legacy stamp.
         parts[0].propose(policy(true), 1_000).await.expect("policy");
@@ -15855,7 +15867,7 @@ mod tests {
             "precondition: the policy is in force"
         );
         assert!(
-            !last_stamp(&stamps),
+            !nth_stamp(1).await,
             "readiness alone must not select the #3455 stamp before the fence"
         );
         // (2) The fence applies on every replica; the next policy entry is
@@ -15878,12 +15890,12 @@ mod tests {
             assert!(fenced, "every replica applies the fence");
         }
         parts[0].propose(policy(true), 3_000).await.expect("policy");
-        assert!(last_stamp(&stamps), "fenced: the #3455 stamp");
+        assert!(nth_stamp(2).await, "fenced: the #3455 stamp");
         // (3) A voter turns unreachable / legacy: the stamp does not revert.
         peers_ready.store(false, Ordering::SeqCst);
         parts[0].propose(policy(true), 4_000).await.expect("policy");
         assert!(
-            last_stamp(&stamps),
+            nth_stamp(3).await,
             "the stamp follows the committed fence, not current readiness"
         );
         for p in parts {
