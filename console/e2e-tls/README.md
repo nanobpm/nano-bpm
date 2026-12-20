@@ -21,6 +21,7 @@ What `app-handoff.spec.ts` checks (https://github.com/nanobpm/nano-bpm/issues/35
 - the `__Host-nano_app` cookie set inside the frame is stored host-only on the app host (`Secure; HttpOnly; SameSite=Lax`), never on the console host, and the frame is authenticated to the app;
 - the cookie survives: a second handoff in a new iframe keeps its value and stays authenticated, and the same request without it is refused;
 - two first-time handoffs started at once, with no app cookie yet, both land authenticated under one cookie.
+- a request the app frame makes to the console host's API carries the console session cookie (same-site, `SameSite=Lax`) and the gateway refuses it (401); the test reads the gateway's response from the network, not a browser CORS error (https://github.com/nanobpm/nano-bpm/issues/3648).
 
 ## Running it
 
