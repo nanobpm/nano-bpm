@@ -456,7 +456,7 @@ console-dev: ## Run the console frontend dev server (Vite); proxies /console/api
 
 .PHONY: run
 run: $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Run the stub server (PORT overrides the default 8080)
-	cd "$(PROJECT_ROOT)/server" && cargo run
+	cd "$(PROJECT_ROOT)/server" && cargo run --bin nanobpm-gateway-rest-server
 
 .PHONY: server-test
 server-test: $(GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Test the stub server (incl. journal-replay e2e tests)
@@ -536,6 +536,10 @@ out=$$(cd "$$d" && rustup run $(FMT_TOOLCHAIN) cargo fmt 2>&1); rc=$$?; \
 			echo "error: rustfmt ran as STABLE, not $(FMT_TOOLCHAIN) (cargo-fmt shim mis-resolved); see AGENTS.md Formatting" >&2; exit 1; fi; \
 		[ $$rc -eq 0 ] || exit 1; \
 	done'
+
+.PHONY: bench-search-routes
+bench-search-routes: ## nwf-scale search-route benchmark (#3641); NANOBPMN_BENCH_SCALE=smoke for a quick run
+	cd server && cargo bench --bench search_route_bench
 
 .PHONY: fmt-check
 fmt-check: ## Verify formatting with the pinned nightly rustfmt (CI gate; fails on drift)

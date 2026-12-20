@@ -1136,6 +1136,23 @@ pub const ARCHIVED_AT_HEADER: &str = "x-nano-archived-at-ms";
 /// moves its epoch past it before its next attempt.
 pub const ARCHIVE_GENERATION_HEADER: &str = "x-nano-archive-generation";
 
+/// Response header on `POST /archive/epoch` (#3621): the entry count of the
+/// partition's manifest, measured under the same partition lock that
+/// reserved the epoch, after the reservation fenced every earlier writer.
+/// No append of an older epoch (nor one without a generation) can land after
+/// it, so the count is a sound deletion-coverage boundary (#3046). An
+/// exporter that does not send it leaves the node's coverage pending.
+pub const ARCHIVE_MANIFEST_ENTRIES_HEADER: &str = "x-nano-archive-manifest-entries";
+
+/// Proof of the current reservation (#3621). On `POST /archive/epoch` the
+/// node sends it (any value) to declare it will prove the reservation; the
+/// exporter then admits, in that epoch, only appends carrying this header
+/// with the reserved epoch. A delayed request from a node that issues
+/// epochs locally (an older node) never carries it, so it cannot land past
+/// the reservation's boundary even when its local epoch equals the reserved
+/// one.
+pub const ARCHIVE_RESERVED_EPOCH_HEADER: &str = "x-nano-archive-reserved-epoch";
+
 /// A durable, strictly increasing per-partition archive generation (#2678).
 /// Ordered lexicographically by `(epoch, seq)`. The node takes a fresh one
 /// before **every** archive request ([`GenerationSource::issue`]) and never
@@ -1312,8 +1329,40 @@ pub struct ExporterArchive {
     generations: GenerationSource,
     fence: Fence,
     owner_check: Option<OwnerCheck>,
+    boundary_sink: Option<BoundarySink>,
+    /// When the boundary sink is still waiting for a count, the last time a
+    /// reservation was attempted to obtain one (#3621): `None` once a count
+    /// was reported (or no sink is set).
+    boundary_retry: Option<BoundaryRetry>,
     client: reqwest::Client,
     rt: tokio::runtime::Runtime,
+}
+
+/// Receives the partition's manifest entry count from each successful epoch
+/// reservation (#3621): the deletion-coverage boundary nano-exporter
+/// measured under the partition lock that fenced every earlier writer.
+/// Returns whether the boundary is settled (durably recorded, or no longer
+/// needed); `false` (e.g. a transient database error) keeps the writer
+/// retrying on [`BOUNDARY_RETRY_INTERVAL`].
+pub type BoundarySink = Box<dyn FnMut(u64) -> bool + Send>;
+
+/// How often a writer whose exporter reported no manifest entry count
+/// re-reserves to obtain one (#3621), so an exporter upgraded under a
+/// running node starts reporting the boundary without a node restart.
+pub const BOUNDARY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A pending deletion-coverage boundary acquisition (#3621).
+#[derive(Debug, Clone, Copy)]
+struct BoundaryRetry {
+    last_attempt: Option<std::time::Instant>,
+    interval: std::time::Duration,
+}
+
+impl BoundaryRetry {
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.last_attempt
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.interval)
+    }
 }
 
 /// Re-confirms that this node still owns (leads) the archive's partition
@@ -1400,6 +1449,8 @@ impl ExporterArchive {
             generations,
             fence: Fence::Unreserved,
             owner_check: None,
+            boundary_sink: None,
+            boundary_retry: None,
             client,
             rt,
         })
@@ -1419,6 +1470,27 @@ impl ExporterArchive {
     #[must_use]
     pub fn with_owner_check(mut self, check: OwnerCheck) -> Self {
         self.owner_check = Some(check);
+        self
+    }
+
+    /// Sets where each reservation's fenced manifest entry count goes
+    /// (#3621). An exporter that reports none (an older one, or one without
+    /// epochs) never calls it, so the node's deletion coverage stays pending.
+    #[must_use]
+    pub fn with_boundary_sink(mut self, sink: BoundarySink) -> Self {
+        self.boundary_sink = Some(sink);
+        self.boundary_retry = Some(BoundaryRetry {
+            last_attempt: None,
+            interval: BOUNDARY_RETRY_INTERVAL,
+        });
+        self
+    }
+
+    #[cfg(test)]
+    fn with_boundary_retry_interval(mut self, interval: std::time::Duration) -> Self {
+        if let Some(r) = self.boundary_retry.as_mut() {
+            r.interval = interval;
+        }
         self
     }
 
@@ -1448,9 +1520,50 @@ impl ExporterArchive {
     /// (nothing is sent unfenced).
     fn reserve(&mut self) -> io::Result<()> {
         match self.fence {
-            Fence::Reserved | Fence::Unsupported => return Ok(()),
+            Fence::Reserved | Fence::Unsupported => return self.retry_boundary(),
             Fence::Unreserved | Fence::Fenced => {}
         }
+        self.reserve_now()
+    }
+
+    /// #3621: a writer that holds its fence (or runs against an exporter
+    /// without epochs) but never obtained a manifest entry count re-reserves
+    /// at most once per [`BOUNDARY_RETRY_INTERVAL`], independently of
+    /// writer fencing, so an exporter upgraded under a running node starts
+    /// reporting the boundary. A failed retry keeps the previous fence
+    /// (writes go on as before) unless ownership was lost.
+    fn retry_boundary(&mut self) -> io::Result<()> {
+        let now = std::time::Instant::now();
+        let Some(retry) = self.boundary_retry.as_mut() else {
+            return Ok(());
+        };
+        if !retry.due(now) {
+            return Ok(());
+        }
+        retry.last_attempt = Some(now);
+        let previous = self.fence;
+        // Ownership is re-checked by the reservation; without an owner
+        // check only an unreserved writer may reserve.
+        self.fence = Fence::Unreserved;
+        match self.reserve_now() {
+            Ok(()) => Ok(()),
+            Err(e) if e.get_ref().is_some_and(|i| i.is::<ArchiveFenced>()) => {
+                self.fence = Fence::Fenced;
+                Err(e)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    partition = self.partition,
+                    "archive boundary re-reservation failed: {e}; \
+                     history deletion coverage stays pending"
+                );
+                self.fence = previous;
+                Ok(())
+            }
+        }
+    }
+
+    fn reserve_now(&mut self) -> io::Result<()> {
         // Every reservation (the first one, and every retry after a 409 or a
         // failed attempt) is gated on ownership: a restarted or first-use
         // follower must not out-fence the current leader. Without a check a
@@ -1470,6 +1583,7 @@ impl ExporterArchive {
             .post(url)
             .timeout(self.timeout)
             .header(PARTITION_HEADER, self.partition)
+            .header(ARCHIVE_RESERVED_EPOCH_HEADER, "prove")
             .header(
                 ARCHIVE_GENERATION_HEADER,
                 self.generations.current().to_string(),
@@ -1477,13 +1591,17 @@ impl ExporterArchive {
         if let Some(secret) = &self.secret {
             req = req.header(crate::remote_sink::EXPORTER_SECRET_HEADER, secret.as_str());
         }
-        let (status, text) = self
+        let (status, entries, text) = self
             .rt
             .block_on(async move {
                 let resp = req.send().await?;
                 let status = resp.status();
+                let entries = resp
+                    .headers()
+                    .get(ARCHIVE_MANIFEST_ENTRIES_HEADER)
+                    .map(|v| v.to_str().ok().and_then(|v| v.parse::<u64>().ok()));
                 let text = resp.text().await?;
-                Ok::<_, reqwest::Error>((status, text))
+                Ok::<_, reqwest::Error>((status, entries, text))
             })
             .map_err(|e| io::Error::other(e.without_url()))?;
         if status.is_success() {
@@ -1492,7 +1610,25 @@ impl ExporterArchive {
             })?;
             self.generations.adopt(epoch)?;
             self.fence = Fence::Reserved;
-            self.confirm_after_reservation()
+            self.confirm_after_reservation()?;
+            // #3621: the count is reported only once ownership is
+            // re-confirmed; a malformed one is ignored (coverage stays
+            // pending, fail closed).
+            match entries {
+                Some(Some(n)) => {
+                    let settled = self.boundary_sink.as_mut().is_none_or(|sink| sink(n));
+                    if settled {
+                        self.boundary_retry = None;
+                    }
+                }
+                Some(None) => tracing::warn!(
+                    partition = self.partition,
+                    "nano-exporter answered a malformed manifest entry count; \
+                     history deletion coverage stays pending"
+                ),
+                None => {}
+            }
+            Ok(())
         } else if matches!(
             status,
             reqwest::StatusCode::NOT_FOUND
@@ -1546,6 +1682,9 @@ impl ExporterArchive {
             .header(ARCHIVED_AT_HEADER, now_ms)
             .header(ARCHIVE_GENERATION_HEADER, generation.to_string())
             .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson");
+        if self.fence == Fence::Reserved {
+            req = req.header(ARCHIVE_RESERVED_EPOCH_HEADER, generation.epoch);
+        }
         if let Some(secret) = &self.secret {
             req = req.header(crate::remote_sink::EXPORTER_SECRET_HEADER, secret.as_str());
         }
@@ -3023,6 +3162,159 @@ mod tests {
         a.fence = Fence::Unreserved;
         assert!(a.append(&line, 0).is_err());
         assert_eq!(a.generations.current().epoch, 11);
+    }
+
+    /// #3621: each reservation hands the exporter's fenced manifest entry
+    /// count to the boundary sink; a malformed or missing count is not
+    /// reported (deletion coverage stays pending).
+    #[test]
+    fn a_reservation_reports_the_fenced_manifest_entry_count() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    (
+                        "HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 42",
+                        "7",
+                    ),
+                    (
+                        "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0",
+                        "",
+                    ),
+                    (
+                        "HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: bad",
+                        "11",
+                    ),
+                    (
+                        "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 12.0",
+                        "",
+                    ),
+                    ("HTTP/1.1 200 OK", "14"),
+                    ("HTTP/1.1 204 No Content", ""),
+                ],
+                &tx,
+            );
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("boundary"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| true))
+        .with_boundary_sink(Box::new(move |n| {
+            sink.lock().unwrap().push(n);
+            true
+        }));
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        assert!(a.append(&line, 0).is_err());
+        assert!(a.append(&line, 0).is_err());
+        a.append(&line, 0).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![42]);
+    }
+
+    /// #3621: an exporter upgraded under a running node (first no count,
+    /// then epochs without a count, then a count) is retried for the
+    /// boundary independently of writer fencing, and once a count arrives
+    /// no further re-reservation happens.
+    #[test]
+    fn an_exporter_upgrade_without_a_node_restart_obtains_the_boundary() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 501 Not Implemented", ""),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK", "7"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 5", "9"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 204 No Content", ""),
+                ],
+                &tx,
+            );
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("upgrade"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| true))
+        .with_boundary_sink(Box::new(move |n| {
+            sink.lock().unwrap().push(n);
+            true
+        }))
+        .with_boundary_retry_interval(std::time::Duration::ZERO);
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        for _ in 0..4 {
+            a.append(&line, 0).unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![5]);
+        assert_eq!(a.fence, Fence::Reserved);
+        let paths: Vec<String> = rx.try_iter().collect();
+        assert_eq!(paths.len(), 7, "{paths:?}");
+    }
+
+    /// #3621: a sink that fails to record the boundary (a transient
+    /// database error) keeps the writer retrying until a later count is
+    /// recorded; once one is, no further re-reservation happens.
+    #[test]
+    fn a_failed_boundary_recording_is_retried() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 3", "7"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 4", "8"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 204 No Content", ""),
+                ],
+                &tx,
+            );
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("retry-record"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| true))
+        .with_boundary_sink(Box::new(move |n| {
+            let mut seen = sink.lock().unwrap();
+            seen.push(n);
+            seen.len() > 1
+        }))
+        .with_boundary_retry_interval(std::time::Duration::ZERO);
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        for _ in 0..3 {
+            a.append(&line, 0).unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![3, 4]);
+        let paths: Vec<String> = rx.try_iter().collect();
+        assert_eq!(paths.len(), 5, "{paths:?}");
     }
 
     /// #3507: an old owner fenced by a 409 that has since lost leadership
