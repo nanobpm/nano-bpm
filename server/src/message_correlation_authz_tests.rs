@@ -362,3 +362,92 @@ async fn a_correlation_refused_after_a_dispatched_start_is_partial() {
     )));
     assert!(!peer_reply_correlated(None));
 }
+
+/// #3454 review (red-first): a correlation whose hash partition correlated an
+/// authorized catch while partition 0 then refused the unauthorized message
+/// start must not answer 200 with the earlier instance key (hiding the
+/// refusal), nor the 403 of a correlation that delivered nothing: one
+/// partition DID correlate, so the outcome is unknown (500).
+#[tokio::test]
+async fn a_correlation_refused_after_an_authorized_catch_is_an_unknown_outcome() {
+    let server = subscription_placement_tests::single_node_multi_partition();
+    server
+        .deploy_centralized(
+            vec![(
+                "await-payment.bpmn".into(),
+                subscription_placement_tests::MESSAGE_CATCH_BPMN.into(),
+            )],
+            "<default>".into(),
+        )
+        .await
+        .expect("the catch process deploys");
+    let starter = nanobpmn_engine_core::ProcessBuilder::new("starter")
+        .message_start_event("start", "payment-received")
+        .end_event("end")
+        .connect("start", "end")
+        .build()
+        .expect("valid model");
+    let mut names = std::collections::HashMap::new();
+    names.insert(starter.id.clone(), "starter.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![starter],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    // A parked catch whose subscription hashes to a partition other than 0,
+    // so the hash partition applies before partition 0's message start.
+    let order = (0..64)
+        .map(|i| format!("order-{i}"))
+        .find(|k| nanobpmn_engine_core::subscription_partition(k, 4) != 0)
+        .expect("some key hashes off partition 0");
+    let mut variables = std::collections::BTreeMap::new();
+    variables.insert("orderId".to_string(), Value::Str(order.clone()));
+    let (_, completed) = server
+        .create_for_stream(Some("await-payment".into()), None, variables)
+        .await
+        .expect("create succeeds");
+    assert!(!completed, "the instance parks at the message catch");
+
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    grant(
+        &server,
+        AuthorizationResourceType::ProcessDefinition,
+        // A wildcard: the catch's instance may live on another partition
+        // than its canonical subscription (see `command_authz_tests`).
+        ResourceMatcher::Any,
+        PermissionType::UpdateProcessInstance,
+    )
+    .await;
+
+    let mut body = models::MessageCorrelationRequest::new("payment-received".to_string());
+    body.correlation_key = Some(order);
+    let response = caller_scope::scope(alice(), server.correlate_message_impl(&body))
+        .await
+        .expect("handler answers");
+    assert!(
+        matches!(
+            response,
+            apis::message::CorrelateMessageResponse::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+        ),
+        "a partial correlation is an unknown outcome: {response:?}"
+    );
+}
+
+#[test]
+fn only_a_synchronous_correlation_reports_a_partial_outcome() {
+    assert!(!synchronous_correlation_partial(false, true, true));
+    assert!(!synchronous_correlation_partial(true, false, false));
+    assert!(synchronous_correlation_partial(true, true, false));
+    assert!(synchronous_correlation_partial(true, false, true));
+}

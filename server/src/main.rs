@@ -1488,6 +1488,12 @@ enum CorrelateError {
     /// before anything applied (#2609): its 4xx status and detail. Answered
     /// with that rejection, never as an unknown outcome or a retryable 503.
     Rejected(u16, String),
+    /// A synchronous correlation (#3454) whose targets did not all reach a
+    /// definite outcome: one partition may have correlated (or started an
+    /// instance) while another refused or failed. Neither a success nor a
+    /// definite rejection, and not blindly retryable (a retry could correlate
+    /// twice): an unknown outcome, answered as a 500.
+    PartialCorrelation,
 }
 
 /// The Zeebe message-buffering options of one publication (#1874, #1943):
@@ -1632,6 +1638,11 @@ impl std::fmt::Display for CorrelateError {
                 "a matching subscription open is still being routed; retry the publication",
             ),
             Self::Rejected(_, detail) => f.write_str(detail),
+            Self::PartialCorrelation => f.write_str(
+                "the message correlation has an unknown outcome: a partition may have \
+                 correlated it while another refused or failed; check the process \
+                 instances before retrying",
+            ),
         }
     }
 }
@@ -13861,6 +13872,9 @@ impl ServerImpl {
             };
         let mut message_key = pre_key.or(local_key);
         let mut instance = pre_instance.or(local_instance);
+        // Whether a peer send this publication made had an ambiguous outcome
+        // (a non-200 / failed reply after the frame left this node).
+        let mut remote_ambiguous = false;
 
         if self.peers.has_peers() {
             let topology = self.engine.topology();
@@ -13961,6 +13975,9 @@ impl ServerImpl {
                 // have exported records under a key it never returned, so a
                 // healthy peer must not mint a second one (PR #1786 review).
                 let mut ambiguous = local_failed;
+                // Recorded across attempts so a synchronous correlation can
+                // report a partial outcome (#3454 review).
+                let ambiguous_before = ambiguous;
                 for (node, partitions) in &sends {
                     if !publish_fanout_may_send(message_key, ambiguous) {
                         // An earlier send may have committed under a key we
@@ -14104,6 +14121,7 @@ impl ServerImpl {
                         }
                     }
                 }
+                remote_ambiguous |= ambiguous && !ambiguous_before;
                 // A partition this node writes itself was applied by the local
                 // correlate above; nothing is owed remotely for it.
                 let all_resolved = target_partitions.iter().all(|p| {
@@ -14149,6 +14167,20 @@ impl ServerImpl {
                 );
                 return Err(CorrelateError::SubscriptionOpenPending);
             }
+        }
+        // A synchronous correlation must not answer success (nor 404) while
+        // a target refused or failed: one partition may already have
+        // correlated, so the outcome is unknown (#3454 review).
+        if synchronous_correlation_partial(
+            buffering.synchronous_correlation,
+            local_failed,
+            remote_ambiguous,
+        ) {
+            tracing::warn!(
+                "message correlation: a target refused or failed after the correlation \
+                 was dispatched; answering an unknown outcome"
+            );
+            return Err(CorrelateError::PartialCorrelation);
         }
         Ok((message_key, instance))
     }
@@ -17692,6 +17724,17 @@ impl ServerImpl {
                     e.to_string(),
                 )));
             }
+            // A target refused or failed after another may have correlated
+            // (#3454 review): an unknown outcome, never a 200 or a 404.
+            Err(e @ CorrelateError::PartialCorrelation) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Unknown correlation outcome",
+                        500,
+                        e.to_string(),
+                    )),
+                );
+            }
             // An out-of-range businessId (the only engine correlation failure).
             Err(e @ CorrelateError::Engine(_)) => {
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
@@ -17909,6 +17952,17 @@ impl ServerImpl {
                     ProblemKind::Unavailable,
                     e.to_string(),
                 )));
+            }
+            // A target refused or failed after another may have correlated
+            // (#3454 review): an unknown outcome, never a 200 or a 404.
+            Err(e @ CorrelateError::PartialCorrelation) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Unknown correlation outcome",
+                        500,
+                        e.to_string(),
+                    )),
+                );
             }
             // An out-of-range businessId (the only engine correlation failure).
             Err(e @ CorrelateError::Engine(_)) => {
@@ -38609,6 +38663,18 @@ fn message_key_of(events: &[Event]) -> Option<u64> {
 
 /// Whether a peer's `PublishMessage` reply body reports delivery (#3454):
 /// a correlated instance key, or [`PEER_MESSAGE_CORRELATED_FIELD`].
+/// Whether a synchronous correlation (#3454) ended with a target that refused
+/// or failed (locally, or a peer's ambiguous reply) after nothing answered it
+/// definitively: an unknown outcome, never a 200 with an earlier instance key
+/// or a 404 (#3454 review). A publication keeps its existing semantics.
+fn synchronous_correlation_partial(
+    synchronous_correlation: bool,
+    local_failed: bool,
+    remote_ambiguous: bool,
+) -> bool {
+    synchronous_correlation && (local_failed || remote_ambiguous)
+}
+
 fn peer_reply_correlated(body: Option<&serde_json::Value>) -> bool {
     body.is_some_and(|b| {
         b.get("correlatedInstanceKey")
