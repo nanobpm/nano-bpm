@@ -29491,7 +29491,10 @@ impl ServerImpl {
     async fn lease_authoritative_partition(
         &self,
         p: u64,
-    ) -> Option<(DeepthiHandle, nano_server_runtime::deepthi::LifecycleShared)> {
+    ) -> Option<(
+        DeepthiHandle,
+        Arc<nano_server_runtime::deepthi::LifecycleShared>,
+    )> {
         let handle = self.engine_handle_for(p)?;
         let guard = tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
             .await
@@ -29502,7 +29505,7 @@ impl ServerImpl {
         if handle.is_poisoned() || !current || !self.partition_live_set_authoritative(p) {
             return None;
         }
-        Some((handle, guard))
+        Some((handle, Arc::new(guard)))
     }
 
     /// #3723: runs the deferred `restore_live_completed` repair for every
@@ -29523,7 +29526,7 @@ impl ServerImpl {
         let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
         for p in pending {
             // Held through the repair AND the pending removal (#3723 review).
-            let Some((handle, _lifecycle)) = self.lease_authoritative_partition(p).await else {
+            let Some((handle, lifecycle)) = self.lease_authoritative_partition(p).await else {
                 continue;
             };
             let store = Arc::clone(&self.store);
@@ -29534,7 +29537,7 @@ impl ServerImpl {
             // must not pin the lifecycle lease, and a timed-out repair never
             // runs later without it. The partition stays pending.
             let Some((restored, complete)) = handle
-                .try_with_within(ENGINE_HEALTH_PROBE_BOUND, move |journal| {
+                .try_with_within(ENGINE_HEALTH_PROBE_BOUND, &lifecycle, move |journal| {
                     let mut complete = true;
                     let restored = restore_then_publish(&inflight, adjusts, || {
                         let mut live = std::collections::BTreeSet::new();
@@ -29593,7 +29596,7 @@ impl ServerImpl {
         for p in 0..num {
             // Held through the capture (#3723 review): readiness and the
             // collected live set belong to the same engine generation.
-            let Some((handle, _lifecycle)) = self.lease_authoritative_partition(p).await else {
+            let Some((handle, lifecycle)) = self.lease_authoritative_partition(p).await else {
                 continue;
             };
             let repair_pending = self
@@ -29606,7 +29609,7 @@ impl ServerImpl {
             }
             // Bounded (#3723 review): a stalled actor leaves `p` uncollected.
             let Some((keys, held)) = handle
-                .try_with_within(ENGINE_HEALTH_PROBE_BOUND, move |journal| {
+                .try_with_within(ENGINE_HEALTH_PROBE_BOUND, &lifecycle, move |journal| {
                     let mut s = std::collections::BTreeSet::new();
                     journal.collect_live_instance_keys(&mut s);
                     let mut r = std::collections::BTreeSet::new();

@@ -568,34 +568,58 @@ impl DeepthiHandle {
 
     /// #3723 review: bounded [`try_with`](DeepthiHandle::try_with). Returns
     /// `None` when the actor is dead OR has not STARTED the job within
-    /// `bound`. On timeout the queued job is cancelled before it can run, so a
-    /// caller holding a lifecycle lease may release it knowing the closure
-    /// will never execute later without that fence. If the job already began
-    /// when the bound elapses, it is waited for (it is running, not stalled in
-    /// the queue) so its effects stay inside the caller's lease.
-    pub async fn try_with_within<R, F>(&self, bound: std::time::Duration, f: F) -> Option<R>
+    /// `bound`. The queued job is cancelled before it can run when the bound
+    /// elapses OR when this future is dropped (caller aborted), so a queued
+    /// closure never executes after the caller gave up. If the job already
+    /// began when the bound elapses, it is waited for (it is running, not
+    /// stalled in the queue). `lease` is cloned into the job and held until
+    /// the closure returns, so running work keeps its lifecycle fence even if
+    /// the caller is aborted and drops its own handle to the lease.
+    pub async fn try_with_within<R, F, L>(
+        &self,
+        bound: std::time::Duration,
+        lease: &Arc<L>,
+        f: F,
+    ) -> Option<R>
     where
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
+        L: Send + Sync + 'static,
     {
+        use std::sync::atomic::AtomicU8;
         const PENDING: u8 = 0;
         const RUNNING: u8 = 1;
         const CANCELLED: u8 = 2;
-        let state = Arc::new(std::sync::atomic::AtomicU8::new(PENDING));
+        /// Cancels a still-queued job when the awaiting future is dropped.
+        struct CancelOnDrop(Arc<AtomicU8>);
+        impl CancelOnDrop {
+            fn cancel(&self) -> bool {
+                self.0
+                    .compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+            }
+        }
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                let _ = self.cancel();
+            }
+        }
+        let state = Arc::new(AtomicU8::new(PENDING));
         let job_state = Arc::clone(&state);
+        let job_lease = Arc::clone(lease);
+        let cancel = CancelOnDrop(state);
         let mut fut = Box::pin(self.try_with_priority(Priority::High, move |journal| {
-            job_state
+            let started = job_state
                 .compare_exchange(PENDING, RUNNING, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-                .then(|| f(journal))
+                .is_ok();
+            let r = started.then(|| f(journal));
+            drop(job_lease);
+            r
         }));
         match tokio::time::timeout(bound, fut.as_mut()).await {
             Ok(r) => r.flatten(),
             Err(_) => {
-                if state
-                    .compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
+                if cancel.cancel() {
                     None
                 } else {
                     fut.await.flatten()
@@ -899,7 +923,7 @@ mod tests {
         let ran = Arc::new(AtomicBool::new(false));
         let ran2 = Arc::clone(&ran);
         let r = h
-            .try_with_within(Duration::from_millis(50), move |_j| {
+            .try_with_within(Duration::from_millis(50), &Arc::new(()), move |_j| {
                 ran2.store(true, Ordering::SeqCst);
             })
             .await;
@@ -912,9 +936,64 @@ mod tests {
             "cancelled job must not run late"
         );
         assert_eq!(
-            h.try_with_within(Duration::from_secs(5), |_j| 7).await,
+            h.try_with_within(Duration::from_secs(5), &Arc::new(()), |_j| 7)
+                .await,
             Some(7)
         );
+    }
+
+    /// #3723 review: aborting the caller while its job is queued behind a
+    /// stalled actor cancels the job, and a running job holds the lease.
+    #[tokio::test]
+    async fn try_with_within_aborted_caller_cancels_queued_job_and_running_job_holds_lease() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let stats = Arc::clone(h.stats());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = gate_rx.recv();
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran2 = Arc::clone(&ran);
+        let h2 = h.clone();
+        let task = tokio::spawn(async move {
+            h2.try_with_within(Duration::from_secs(60), &Arc::new(()), move |_j| {
+                ran2.store(true, Ordering::SeqCst);
+            })
+            .await
+        });
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        task.abort();
+        let _ = task.await;
+        gate_tx.send(()).expect("release gate");
+        h.spawn_job(|_journal| {});
+        wait_until(|| stats.jobs.load(Ordering::Relaxed) >= 3);
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "aborted caller's job must not run"
+        );
+
+        // Running job: the lease outlives the caller's own handle.
+        let lease = Arc::new(());
+        let weak = Arc::downgrade(&lease);
+        let (in_tx, in_rx) = std::sync::mpsc::channel::<()>();
+        let (go_tx, go_rx) = std::sync::mpsc::channel::<()>();
+        let h3 = h.clone();
+        let task = tokio::spawn(async move {
+            h3.try_with_within(Duration::from_secs(60), &lease, move |_j| {
+                let _ = in_tx.send(());
+                let _ = go_rx.recv();
+            })
+            .await
+        });
+        tokio::task::spawn_blocking(move || in_rx.recv())
+            .await
+            .expect("join")
+            .expect("job started");
+        task.abort();
+        let _ = task.await;
+        assert!(weak.upgrade().is_some(), "running job must hold the lease");
+        go_tx.send(()).expect("release job");
+        wait_until(|| weak.upgrade().is_none());
     }
 
     /// #1855: a caller cancelled before its reply is delivered must not let the
