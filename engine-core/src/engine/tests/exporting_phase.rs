@@ -12,7 +12,8 @@ fn set_exporting_phase_is_idempotent_and_survives_replay_and_snapshot() {
     // Resuming an exporting partition is a no-op.
     let noop = engine
         .apply_command(Command::SetExportingPhase {
-            phase: ExportingPhase::Exporting, revision: 0
+            phase: ExportingPhase::Exporting,
+            revision: 0,
         })
         .unwrap();
     assert!(noop.is_empty(), "{noop:?}");
@@ -20,13 +21,15 @@ fn set_exporting_phase_is_idempotent_and_survives_replay_and_snapshot() {
     let before = engine.snapshot();
     let paused = engine
         .apply_command(Command::SetExportingPhase {
-            phase: ExportingPhase::Paused, revision: 0
+            phase: ExportingPhase::Paused,
+            revision: 0,
         })
         .unwrap();
     assert_eq!(
         paused,
         vec![Event::ExportingPhaseSet {
-            phase: ExportingPhase::Paused, revision: 0
+            phase: ExportingPhase::Paused,
+            revision: 0
         }]
     );
     journal.extend(paused.clone());
@@ -35,7 +38,8 @@ fn set_exporting_phase_is_idempotent_and_survives_replay_and_snapshot() {
     // A re-proposal (lost ack) emits nothing.
     let repeat = engine
         .apply_command(Command::SetExportingPhase {
-            phase: ExportingPhase::Paused, revision: 0
+            phase: ExportingPhase::Paused,
+            revision: 0,
         })
         .unwrap();
     assert!(repeat.is_empty(), "{repeat:?}");
@@ -60,7 +64,10 @@ fn set_exporting_phase_is_idempotent_and_survives_replay_and_snapshot() {
         let events = engine
             .apply_command(Command::SetExportingPhase { phase, revision: 0 })
             .unwrap();
-        assert_eq!(events, vec![Event::ExportingPhaseSet { phase, revision: 0 }]);
+        assert_eq!(
+            events,
+            vec![Event::ExportingPhaseSet { phase, revision: 0 }]
+        );
         journal.extend(events);
         assert_eq!(engine.exporting_phase(), phase);
     }
@@ -75,13 +82,16 @@ fn set_exporting_phase_is_idempotent_and_survives_replay_and_snapshot() {
 fn replicas_agree_on_the_exporting_phase() {
     let commands = [
         Command::SetExportingPhase {
-            phase: ExportingPhase::SoftPaused, revision: 0
+            phase: ExportingPhase::SoftPaused,
+            revision: 0,
         },
         Command::SetExportingPhase {
-            phase: ExportingPhase::SoftPaused, revision: 0
+            phase: ExportingPhase::SoftPaused,
+            revision: 0,
         },
         Command::SetExportingPhase {
-            phase: ExportingPhase::Paused, revision: 0
+            phase: ExportingPhase::Paused,
+            revision: 0,
         },
     ];
     let outcomes: Vec<Vec<_>> = (0..2)

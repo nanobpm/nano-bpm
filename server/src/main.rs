@@ -2798,7 +2798,9 @@ pub struct ServerImpl {
     cluster_variable_writes: Arc<tokio::sync::Mutex<()>>,
     /// Serializes this gateway's exporting pause/resume fan-outs (#3276), so
     /// two concurrent requests never interleave their per-partition writes.
-    exporting_phase_writes: Arc<tokio::sync::Mutex<()>>,
+    /// Holds the last revision this gateway issued (#3427), so its own
+    /// revisions are strictly increasing even when the clock steps back.
+    exporting_phase_writes: Arc<tokio::sync::Mutex<u64>>,
     /// The secret provider trusted `camunda.secrets.<name>` references resolve
     /// against at job activation (#1640, env-pointer store — ADR 0027 §5).
     /// `None` unless the operator opted in via
@@ -3517,7 +3519,7 @@ impl ServerImpl {
             deferred_history_cleanups_in_flight: Arc::default(),
             deferred_history_cleanup_retries: Arc::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
-            exporting_phase_writes: Arc::new(tokio::sync::Mutex::new(())),
+            exporting_phase_writes: Arc::new(tokio::sync::Mutex::new(0)),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
             usage_page_snapshot: Arc::default(),
@@ -35305,7 +35307,7 @@ impl ServerImpl {
         use nanobpmn_engine_core::AggregatedExportingPhase as A;
         let mut phases = Vec::new();
         for p in 0..self.engine.partition_count() as u64 {
-            match self.exporting_phase_on(p, None).await {
+            match self.exporting_phase_on(p, None, 0).await {
                 Ok(phase) => phases.push(phase),
                 // A `403` (no `EXPORTER:PAUSE`, #3276 review) stays FORBIDDEN
                 // and reveals no phase; anything else is unavailability.
@@ -35376,6 +35378,13 @@ impl ServerImpl {
     /// [`falcon::cluster_join::FEATURE_EXPORTING_CONTROL`] (rolling upgrade).
     /// Idempotent per partition, so an interrupted fan-out converges on retry
     /// (the status reads `MIXED` until it does).
+    ///
+    /// The mutex serializes fan-outs from THIS gateway only. Across gateways
+    /// (#3427) each request carries a revision ([`next_exporting_revision`]:
+    /// wall-clock microseconds, strictly increasing per gateway) and every
+    /// partition ignores a revision older than the one it last applied, so a
+    /// stale fan-out still in flight cannot overwrite a newer one: the
+    /// partitions converge on the request with the highest revision.
     async fn set_exporting_phase_everywhere(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
@@ -35385,7 +35394,7 @@ impl ServerImpl {
             legacy_journal_in_use(),
             self.engine.partition_count() as u64,
         )?;
-        let _serialized = self.exporting_phase_writes.lock().await;
+        let mut last_revision = self.exporting_phase_writes.lock().await;
         // Every cluster member, not just static partition owners: with one
         // partition at RF 3 the owner set is this node alone, yet every
         // replica applies the record.
@@ -35401,8 +35410,10 @@ impl ServerImpl {
                     .to_string(),
             ));
         }
+        let revision = next_exporting_revision(unix_micros_now(), *last_revision);
+        *last_revision = revision;
         for p in 0..self.engine.partition_count() as u64 {
-            self.exporting_phase_on(p, Some(phase)).await?;
+            self.exporting_phase_on(p, Some(phase), revision).await?;
         }
         Ok(())
     }
@@ -35415,13 +35426,14 @@ impl ServerImpl {
         &self,
         p: u64,
         phase: Option<nanobpmn_engine_core::ExportingPhase>,
+        revision: u64,
     ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         let Some(node) = self.route_by_leader(key) else {
-            return self.exporting_phase_local(p, phase).await;
+            return self.exporting_phase_local(p, phase, revision).await;
         };
         let link = self.peer_link(node).await?;
-        match link.exporting_phase(p, phase).await {
+        match link.exporting_phase(p, phase, revision).await {
             Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
                 .map_err(|e| (502, format!("malformed exporting-phase reply: {e}"))),
             Ok(r) => Err((r.status, peer_detail(&r))),
@@ -35436,6 +35448,7 @@ impl ServerImpl {
         &self,
         p: u64,
         phase: Option<nanobpmn_engine_core::ExportingPhase>,
+        revision: u64,
     ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
         let key = nanobpmn_engine_core::compose_key(p, 0);
         if let Some(phase) = phase {
@@ -35449,7 +35462,7 @@ impl ServerImpl {
             let (_events, commit) = self
                 .apply_partition_command_durable_ref(
                     key,
-                    Command::SetExportingPhase { phase },
+                    Command::SetExportingPhase { phase, revision },
                     None,
                 )
                 .await?;
@@ -40663,6 +40676,22 @@ fn check_cluster_variable_journal_mode(
         ));
     }
     Ok(())
+}
+
+/// The revision of a new exporting pause/resume request (#3427): the
+/// wall-clock time in microseconds, bumped past the last revision this gateway
+/// issued so its own requests are strictly increasing even if the clock steps
+/// back. Across gateways the clock orders the requests (last writer wins);
+/// partitions ignore a revision older than the one they last applied.
+fn next_exporting_revision(now_micros: u64, last: u64) -> u64 {
+    now_micros.max(last.saturating_add(1))
+}
+
+fn unix_micros_now() -> u64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+        .unwrap_or(0)
 }
 
 /// Admission check for a replicated exporting-phase change (#3276), run

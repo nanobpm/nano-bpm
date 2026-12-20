@@ -16723,6 +16723,54 @@ fn exporting_phase_writes_refused_on_untagged_multi_partition_journal_and_soft_p
     }
 }
 
+/// #3427: a gateway's revisions are strictly increasing even when the clock
+/// stands still or steps back, and follow the clock otherwise.
+#[test]
+fn exporting_revisions_are_strictly_increasing_per_gateway() {
+    assert_eq!(next_exporting_revision(100, 0), 100);
+    assert_eq!(next_exporting_revision(100, 100), 101);
+    assert_eq!(next_exporting_revision(50, 100), 101);
+    assert_eq!(next_exporting_revision(0, u64::MAX), u64::MAX);
+}
+
+/// #3427: a stale fan-out reaching a partition after a newer one is ignored
+/// on the node that persists the record, so it cannot overwrite the newer
+/// phase (the cross-gateway race that left the cluster `MIXED`).
+#[tokio::test]
+async fn exporting_phase_local_ignores_a_stale_revision() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    // The newer resume lands first (a no-op phase change that still fences)...
+    server
+        .exporting_phase_local(0, Some(P::Exporting), 2)
+        .await
+        .expect("resume");
+    // ...then the stale pause from another gateway.
+    server
+        .exporting_phase_local(0, Some(P::Paused), 1)
+        .await
+        .expect("stale pause is accepted and ignored");
+    assert_eq!(
+        server
+            .exporting_phase_local(0, None, 0)
+            .await
+            .expect("read"),
+        P::Exporting
+    );
+    // A newer pause still applies.
+    server
+        .exporting_phase_local(0, Some(P::Paused), 3)
+        .await
+        .expect("pause");
+    assert_eq!(
+        server
+            .exporting_phase_local(0, None, 0)
+            .await
+            .expect("read"),
+        P::Paused
+    );
+}
+
 #[test]
 fn raft_refuses_unsegmented_journal() {
     // #1405: a Raft node on the legacy unsegmented journal fails at startup.
@@ -27395,13 +27443,13 @@ async fn rf3_exporting_status_read_requires_leadership_barrier() {
         boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
     let nodes = [&n0, &n1, &n2];
     rf3_transfer_leadership(nodes, 0, 0).await;
-    n0.exporting_phase_local(0, None)
+    n0.exporting_phase_local(0, None, 0)
         .await
         .expect("the confirmed leader serves the phase");
     n0.fail_reconcile_barrier_for_test
         .store(true, Ordering::SeqCst);
     let err = n0
-        .exporting_phase_local(0, None)
+        .exporting_phase_local(0, None, 0)
         .await
         .expect_err("an unconfirmed leader must not serve the phase");
     assert_eq!(err.0, 503, "retryable: {err:?}");
@@ -27409,7 +27457,7 @@ async fn rf3_exporting_status_read_requires_leadership_barrier() {
         .store(false, Ordering::SeqCst);
     // A follower that is not the leader fails the barrier on its own.
     let err = n1
-        .exporting_phase_local(0, None)
+        .exporting_phase_local(0, None, 0)
         .await
         .expect_err("a non-leader must not serve the phase locally");
     assert_eq!(err.0, 503, "{err:?}");

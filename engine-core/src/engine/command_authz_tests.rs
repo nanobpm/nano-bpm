@@ -1267,7 +1267,8 @@ fn exporting_phase_changes_need_exporter_pause() {
         &mut engine,
         "alice",
         Command::SetExportingPhase {
-            phase: ExportingPhase::Paused, revision: 0
+            phase: ExportingPhase::Paused,
+            revision: 0,
         },
     )
     .expect("authorized pause");

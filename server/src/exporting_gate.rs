@@ -39,7 +39,7 @@ use nanobpmn_engine_core::{Event, ExportingPhase};
 /// The last exporting-phase change carried by `events`, if any.
 pub(crate) fn phase_change(events: &[Event]) -> Option<ExportingPhase> {
     events.iter().rev().find_map(|e| match e {
-        Event::ExportingPhaseSet { phase } => Some(*phase),
+        Event::ExportingPhaseSet { phase, .. } => Some(*phase),
         _ => None,
     })
 }
@@ -175,7 +175,7 @@ impl ExportingGate {
         let mut now = Vec::new();
         for event in tail {
             let change = match &event {
-                Event::ExportingPhaseSet { phase } => Some(*phase),
+                Event::ExportingPhaseSet { phase, .. } => Some(*phase),
                 _ => None,
             };
             if self.paused {
@@ -345,7 +345,13 @@ mod tests {
     }
 
     fn phase(p: ExportingPhase) -> ExportBatch {
-        ExportBatch::events(Arc::new(vec![Event::ExportingPhaseSet { phase: p }]), 0)
+        ExportBatch::events(
+            Arc::new(vec![Event::ExportingPhaseSet {
+                phase: p,
+                revision: 0,
+            }]),
+            0,
+        )
     }
 
     fn marker(n: u64) -> Event {
@@ -363,7 +369,7 @@ mod tests {
         match item {
             GateItem::Boot(events) => format!("boot{}", events.len()),
             GateItem::Batch(b) => match b.events.first() {
-                Some(Event::ExportingPhaseSet { phase }) => format!("{phase:?}"),
+                Some(Event::ExportingPhaseSet { phase, .. }) => format!("{phase:?}"),
                 Some(Event::JobLockExpired { job_key, .. }) => format!("e{job_key}"),
                 _ => "?".into(),
             },
@@ -472,6 +478,7 @@ mod tests {
         let mut gate = ExportingGate::new(&sink);
         let mut tail = vec![Event::ExportingPhaseSet {
             phase: ExportingPhase::Paused,
+            revision: 0,
         }];
         let per = events_bytes(&[marker(0)]);
         let n = HELD_LOG_FLOOR / per + 1;
@@ -493,10 +500,12 @@ mod tests {
             vec![
                 Event::ExportingPhaseSet {
                     phase: ExportingPhase::Paused,
+                    revision: 0,
                 },
                 marker(1),
                 Event::ExportingPhaseSet {
                     phase: ExportingPhase::Exporting,
+                    revision: 0,
                 },
             ],
             &sink,
@@ -555,6 +564,7 @@ mod tests {
                 marker(1),
                 Event::ExportingPhaseSet {
                     phase: ExportingPhase::Paused,
+                    revision: 0,
                 },
                 marker(2),
             ],
@@ -576,10 +586,12 @@ mod tests {
             vec![
                 Event::ExportingPhaseSet {
                     phase: ExportingPhase::Paused,
+                    revision: 0,
                 },
                 marker(1),
                 Event::ExportingPhaseSet {
                     phase: ExportingPhase::Exporting,
+                    revision: 0,
                 },
             ],
             &sink,
@@ -596,6 +608,7 @@ mod tests {
             vec![
                 Event::ExportingPhaseSet {
                     phase: ExportingPhase::Paused,
+                    revision: 0,
                 },
                 marker(1),
             ],
