@@ -1,3 +1,16 @@
+## Fresh clone? Stub the console bundles first
+
+Before any `server/` build, `cargo clippy --all-features`, or a pr-review round
+in a fresh clone, create both console stubs (`console/dist` **and**
+`console/dist-observe`) exactly as CI does. Otherwise the build fails with
+``no associated function `get` found for struct `Assets` ``:
+
+```bash
+make stubs   # = scripts/stub-console-dist.sh; never clobbers a real bundle
+```
+
+`make bootstrap` and `scripts/new-worktree.sh` run it for you.
+
 ## No Such Thing as "Flaky Tests"
 
 Intermittently failing tests must always be root-caused and addressed as a product defect (code) or a production-line defect (test). We do not acknowledge the existence of such a thing as "flaky tests".
@@ -488,7 +501,7 @@ scripts/new-worktree.sh <name> [<branch>] [<base, default origin/main>]
 
 It puts the worktree in `~/workspace/nanobpmn-worktrees/<name>`, runs the code
 generation the build needs (`generated/`, `generated-console/`, `stub_impls.rs`,
-the response contract), stubs `console/dist` as CI does, and seeds
+the response contract), stubs `console/dist` and `console/dist-observe` as CI does, and seeds
 `server/target/debug` with a copy-on-write clone of the main checkout's, so
 crates.io dependencies arrive already compiled and only our path crates build.
 
@@ -549,7 +562,8 @@ clone fresh do not, and hit these traps:
   artifact, not a code error. Build the frontend
   (`cd console && npm install && npm run build`) or, when you only need
   check/clippy/test builds to compile, use the documented placeholder: `make
-  bootstrap` writes one when `console/dist/index.html` is missing, and
+  bootstrap` (or `make stubs`) writes both `console/dist` and
+  `console/dist-observe` placeholders when missing, and
   `scripts/with-codegen-stubs.sh` creates one for the duration of its command
   and removes it afterwards. A binary built against the placeholder serves a
   placeholder page instead of the console.
