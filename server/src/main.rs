@@ -36297,6 +36297,11 @@ impl ServerImpl {
                 .peers
                 .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_REVISION)
                 .await
+            || (phase == nanobpmn_engine_core::ExportingPhase::SoftPaused
+                && !self
+                    .peers
+                    .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_SOFT_PAUSE)
+                    .await)
         {
             return Err((
                 503,

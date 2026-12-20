@@ -4548,6 +4548,14 @@ pub fn restore_pending_reseeds_before_tail(
             shard.export(&surviving[lo..hi]).map_err(io::Error::other)?;
         }
         reseed_from_adopted_state(shard, &marker.state).map_err(io::Error::other)?;
+        // #3430 review: the adoption's phase never reaches the exporting gate
+        // when its marker is restored here (no snapshot batch is replayed and
+        // the phase events below the fence are skipped), so record it now,
+        // before the cursor passes the fence: a paused snapshot stays paused,
+        // holding compaction at the pre-fence cursor.
+        shard
+            .record_exporting_phase_at_cursor(marker.state.exporting_phase)
+            .map_err(io::Error::other)?;
         let cursor = shard.exported_position() as u64;
         let skip =
             usize::try_from(marker.fence.saturating_sub(cursor)).map_err(io::Error::other)?;
@@ -4658,6 +4666,19 @@ fn reseed_from_engine_state(
     // cursor is planted past the surviving tail WITHOUT exporting it, so every
     // surviving deletion is retracted from the live store and the archive.
     restore_terminal_archive_below_floor(shard, surviving)?;
+    // #3430: the reset wiped the recorded exporting phase and hold. Restore
+    // the phase from the authoritative engine state, so the exporter's gate
+    // starts in it (a paused engine stays paused), holding compaction at the
+    // journal floor: nothing above it was acknowledged by this exporter.
+    // Written BEFORE the cursor is planted (#3430 review): an interruption
+    // between the two leaves the cursor below the floor, so the next boot
+    // takes the CompactedGap reseed again instead of resuming unheld.
+    let phase = state.exporting_phase;
+    let floor = total.saturating_sub(surviving.len() as u64);
+    shard.record_exporting_state(
+        phase,
+        nanobpmn_engine_core::next_exporting_hold(phase, None, floor),
+    )?;
     if total > 0 {
         shard.advance_exported(total as usize)?;
     }
@@ -4665,16 +4686,6 @@ fn reseed_from_engine_state(
     // replay floor (#1347) is the planted cursor: a later re-delivery of any
     // event at or below it is held, exactly as for rows built by projection.
     shard.stamp_job_positions_to_cursor()?;
-    // #3430: the reset wiped the recorded exporting phase and hold. Restore
-    // the phase from the authoritative engine state, so the exporter's gate
-    // starts in it (a paused engine stays paused), holding compaction at the
-    // journal floor: nothing above it was acknowledged by this exporter.
-    let phase = state.exporting_phase;
-    let floor = total.saturating_sub(surviving.len() as u64);
-    shard.record_exporting_state(
-        phase,
-        nanobpmn_engine_core::next_exporting_hold(phase, None, floor),
-    )?;
     Ok(())
 }
 
@@ -8790,6 +8801,43 @@ mod tests {
                 _ => None,
             })
             .expect("a job was activated")
+    }
+
+    /// #3430 review: a pending adoption restored at boot records the adopted
+    /// exporting phase, holding compaction at the pre-fence cursor, so a
+    /// paused snapshot never resumes exporting unheld after a restart.
+    #[test]
+    fn boot_pending_adoption_restores_the_exporting_phase_and_hold() {
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+
+        use crate::readstore::ReadStore;
+
+        for phase in [ExportingPhase::Paused, ExportingPhase::SoftPaused] {
+            let dir = temp_dir("pending-reseed-phase-3430");
+            fs::create_dir_all(&dir).unwrap();
+            let mut leader = crate::journal::Journal::in_memory_partition(0);
+            let tail = journal_events(
+                &mut leader,
+                vec![
+                    Command::DeployProcess(demo()),
+                    Command::create_instance("demo"),
+                ],
+            );
+            let mut adopted = leader.engine_state().clone();
+            adopted.exporting_phase = phase;
+            let fence = tail.len() as u64;
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            confirm_reseed_based(&marker).unwrap();
+            let store = ReadStore::open(None).expect("read store");
+            let surviving: Vec<&Event> = tail.iter().collect();
+            restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+                .unwrap();
+            assert_eq!(store.exported_position() as u64, fence);
+            let (got, hold) = store.exporting_state();
+            assert_eq!(got, phase);
+            assert!(hold.is_some_and(|h| h <= fence), "{phase:?}: hold {hold:?}");
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #2589 review: a restart with a pending adoption whose pre-adoption
