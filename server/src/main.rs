@@ -12881,18 +12881,20 @@ impl ServerImpl {
     /// watermark (#3479 review; see [`record_assigned_promotion_epoch`]). A
     /// write failure leaves the in-memory watermark raised and is logged; a
     /// later record of the same epoch retries the write.
-    fn note_assigned_promotion_epoch(&self, p: u64, epoch: u64) {
+    fn note_assigned_promotion_epoch(&self, p: u64, epoch: u64) -> std::io::Result<()> {
         let mut formed = self
             .promotion_formed_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
         let marker = raft_log_dir_for(p).map(|d| promotion_formed_epoch_marker(&d));
-        if let Err(e) = record_assigned_promotion_epoch(&mut formed, p, epoch, marker.as_deref()) {
+        let res = record_assigned_promotion_epoch(&mut formed, p, epoch, marker.as_deref());
+        if let Err(e) = &res {
             tracing::error!(
                 partition = p,
                 "leader-durable: cannot record the hand-off promotion epoch {epoch}: {e}"
             );
         }
+        res
     }
 
     /// Re-validates and reserves a self-promotion of `p` claimed at `claimed`
@@ -12935,6 +12937,20 @@ impl ServerImpl {
         }
         map.insert(p, (epoch, me));
         formed.insert(p, epoch);
+        // Fence the reserved identity until its fresh log is installed
+        // (#3479 review): until `install_promoted_raft_group` binds it, the
+        // registered group (if any) is the OLD lineage now labelled with the
+        // NEW epoch, so read-index replies and solicitation answers must not
+        // expose it. Marked under the epoch lock like a peer adoption; the
+        // install (or a later adoption replacing the register) clears it.
+        let generation = self
+            .promotion_adoption_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, generation);
         Some(epoch)
     }
 
@@ -27311,9 +27327,13 @@ impl ServerImpl {
         };
         // Only re-announce partitions we STILL raft-lead (a demoted learner must
         // not advertise itself as leader).
+        // Nor a reserved self-promotion whose fresh log is not installed yet
+        // (#3479 review): the group we lead is still the OLD lineage, and a
+        // survivor adopting the new identity from it would later ignore the
+        // real fresh group's announcement as a duplicate.
         let led: Vec<(u64, u64)> = led
             .into_iter()
-            .filter(|(p, _)| self.i_lead_raft(*p))
+            .filter(|(p, _)| self.i_lead_raft(*p) && !self.promotion_adoption_pending(*p))
             .collect();
         if led.is_empty() {
             return;
@@ -27468,6 +27488,15 @@ impl ServerImpl {
             }
             tokio::time::sleep(HANDOFF_LAG_POLL).await;
         }
+        // Durably reserve the hand-off identity `(incumbent + 1, requester)`
+        // BEFORE it can become active (#3479 review): fail closed if the
+        // formed-epoch watermark cannot be persisted, so no restart can let a
+        // fresh self-promotion reuse the epoch the inherited log carries.
+        if let Err(e) =
+            self.note_assigned_promotion_epoch(partition, incumbent_epoch.saturating_add(1))
+        {
+            return Err((false, format!("persist hand-off promotion epoch: {e}")));
+        }
         // Transfer the vote to the requester. retain=true demotes us to a learner
         // and steps us down; the requester becomes the sole voter/leader.
         if let Err(e) = part.change_voters_to(vec![requester_node]).await {
@@ -27490,7 +27519,9 @@ impl ServerImpl {
                 map.insert(partition, (new_epoch, requester_node));
             }
         }
-        self.note_assigned_promotion_epoch(partition, new_epoch);
+        // Already durable (reserved above); this only re-raises it.
+        self.note_assigned_promotion_epoch(partition, new_epoch)
+            .ok();
         Ok(new_epoch)
     }
 
@@ -27507,6 +27538,14 @@ impl ServerImpl {
         accepted: bool,
     ) {
         tracing::debug!(partition, incumbent_epoch, accepted, "hand-off ack");
+        // Requester side of the durable reservation (#3479 review): record the
+        // identity the hand-off will name before we can inherit it. A failure
+        // is logged and retried on completion; the incumbent's own reservation
+        // fails the hand-off closed.
+        if accepted {
+            self.note_assigned_promotion_epoch(partition, incumbent_epoch.saturating_add(1))
+                .ok();
+        }
         if !accepted {
             self.handoff_pending
                 .lock()
@@ -27561,7 +27600,7 @@ impl ServerImpl {
                 map.insert(partition, (epoch, new_leader));
             }
         }
-        self.note_assigned_promotion_epoch(partition, epoch);
+        self.note_assigned_promotion_epoch(partition, epoch).ok();
         self.handoff_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())

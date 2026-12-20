@@ -27767,6 +27767,38 @@ async fn queued_self_promotion_superseded_by_peer_adoption_aborts() {
     }
 }
 
+/// #3479 review: a reserved self-promotion exposes its new identity in the
+/// register while the OLD group is still registered. Until the fresh log is
+/// installed, read-index replies and solicitation answers must be fenced
+/// (the adoption mark), and the install clears it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reserved_self_promotion_is_fenced_until_installed() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    assert!(!n0.promotion_adoption_pending(0));
+    let epoch = n0
+        .reserve_self_promotion_epoch(0, 9, 0)
+        .expect("an unopposed self-promotion reserves");
+    assert!(
+        n0.promotion_adoption_pending(0),
+        "the reserved identity must be fenced until its fresh log is installed"
+    );
+    let fenced = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("the old group must not answer for the reserved lineage");
+    assert_eq!(fenced.0, 503, "{fenced:?}");
+    let part = n0.raft.get(0).expect("partition 0 group");
+    assert!(n0.install_promoted_raft_group(0, part, epoch, 0));
+    assert!(
+        !n0.promotion_adoption_pending(0),
+        "installing the fresh log lifts the fence"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
 /// #3479 review: a shutdown recovery that resumes its durable log after a
 /// promotion was adopted keeps the OLD lineage, so it must not clear the
 /// adoption mark; only a fresh receiver binds the adopted epoch.
