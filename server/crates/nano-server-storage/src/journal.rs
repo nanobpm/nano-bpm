@@ -785,6 +785,9 @@ pub struct Journal {
     /// Pre-cutover legacy lenient-completion host flag (#1661), re-applied to
     /// every rebuilt engine (it is not in the snapshot body).
     legacy_lenient_completion: bool,
+    /// Inline enforcement-policy downgrade fence host flag (#3597), re-applied
+    /// to every rebuilt engine (it is not in the snapshot body).
+    enforcement_policy_fence_inline: bool,
     /// Divergence-recovery mode (#1608 review, #1701): set by the Raft layer
     /// while this journal belongs to a recovery-only receiver — a member
     /// booted over a crash-durable divergence marker whose local journal is
@@ -1976,6 +1979,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         }
     }
@@ -2029,6 +2033,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the replayed
@@ -2093,6 +2098,8 @@ impl Journal {
         let legacy = self.legacy_lenient_completion;
         self.engine = Engine::from_snapshot(snapshot);
         self.engine.set_legacy_lenient_completion(legacy);
+        self.engine
+            .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
         self.reset_spill_window();
         // A fresh engine starts with its default envelopes; on a replicated
         // journal they are Raft-entry decisions only (#2047 review).
@@ -2347,6 +2354,8 @@ impl Journal {
         self.engine = engine;
         self.engine
             .set_legacy_lenient_completion(self.legacy_lenient_completion);
+        self.engine
+            .set_enforcement_policy_fence_inline(self.enforcement_policy_fence_inline);
         self.reset_spill_window();
         // As in `restore_engine_from_snapshot` (#2047 review).
         self.disarm_capability_envelopes();
@@ -2462,6 +2471,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the durable
@@ -2524,6 +2534,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the surviving
@@ -2594,6 +2605,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the durable
@@ -2658,6 +2670,7 @@ impl Journal {
             spill_shed_resume: None,
             spill_last_shed: 0,
             legacy_lenient_completion: false,
+            enforcement_policy_fence_inline: false,
             divergence_recovery: false,
         };
         // #1608: re-park any still-open superseded orphan report the surviving
@@ -6751,6 +6764,18 @@ impl Journal {
     pub fn set_legacy_lenient_completion(&mut self, lenient: bool) {
         self.legacy_lenient_completion = lenient;
         self.engine.set_legacy_lenient_completion(lenient);
+    }
+
+    /// Sets whether this journal's engine records the enforcement-policy
+    /// downgrade fence inline (#3597; see
+    /// [`Engine::set_enforcement_policy_fence_inline`]). Host config for a
+    /// journal no other binary replicates (a single node); never armed on a
+    /// replicated journal, whose fence is a replicated Raft command. Kept
+    /// across snapshot restores / engine replacement.
+    pub fn set_enforcement_policy_fence_inline(&mut self, enabled: bool) {
+        let enabled = enabled && !self.replicated_apply;
+        self.enforcement_policy_fence_inline = enabled;
+        self.engine.set_enforcement_policy_fence_inline(enabled);
     }
 
     /// The currently-held activation leases `(job_key, deadline)` on the

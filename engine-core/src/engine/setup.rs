@@ -721,6 +721,13 @@ impl Engine {
         self.state.enforcement_policy_required()
     }
 
+    /// `authz-enforcement-policy-v3` (#3597): the enforcement-policy
+    /// downgrade fence was recorded here, so a snapshot is written at format
+    /// 12 and the journal holds a record only a #3455 peer reads. One-way.
+    pub fn enforcement_policy_fenced(&self) -> bool {
+        self.state.enforcement_policy_fenced
+    }
+
     /// `identity-revision-v1` (#2803): identity revisions were ever applied
     /// or staged here, so a snapshot carries them and a pre-#2803 peer
     /// would drop them. One-way.

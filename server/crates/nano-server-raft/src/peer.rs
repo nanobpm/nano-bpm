@@ -2391,7 +2391,10 @@ impl PeerSet {
             app_connected: Arc::new(AtomicBool::new(true)),
             raft_connected: Arc::new(AtomicBool::new(true)),
             app_tasks: Arc::new(std::sync::Mutex::new(Vec::new())),
-            remote_features: Arc::new(features.iter().map(|f| f.to_string()).collect()),
+            // Through the handshake parser, so implied tokens (#3597) apply.
+            remote_features: Arc::new(nano_falcon_protocol::cluster_join::parse_features(Some(
+                &features.join(","),
+            ))),
         };
         self.links.lock().await.insert(node_id, link);
     }

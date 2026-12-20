@@ -3018,6 +3018,10 @@ impl ServerImpl {
             // The same gate for the boundary `canceling`-listener deferral
             // (#3464).
             journal.set_boundary_canceling_listeners(topology.is_single_node());
+            // The same gate for the enforcement-policy downgrade fence
+            // (#3597): a single node records it inline with the first
+            // policy batch (or the next command after an upgrade).
+            journal.set_enforcement_policy_fence_inline(topology.is_single_node());
             // The same gate for the v2 ack output (#2037).
             journal.set_message_correlation_ack_v2(topology.is_single_node());
             // The same gate for the start-dispatch acknowledgement protocol
@@ -23218,14 +23222,16 @@ impl ServerImpl {
     /// because an older binary cannot deserialize `Command::Identity` in the
     /// log nor `IdentityChanged` in an install, and would diverge. Trivially
     /// ready on a single node. The enforcement-policy command (#2827)
-    /// additionally needs every peer to advertise
-    /// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY`](nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY).
+    /// additionally needs every peer to enforce it: advertise
+    /// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE`](nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE)
+    /// (`-v2`; a `-v3` peer implies it). Its entries keep the stamp a
+    /// v0.24.1 peer reads until the #3597 transition.
     pub(crate) async fn identity_cluster_ready(
         &self,
         command: &nanobpmn_engine_core::identity::IdentityCommand,
     ) -> Result<(), (u16, String)> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_IDENTITY,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE, FEATURE_IDENTITY,
         };
         if !self.peers.all_peers_support(FEATURE_IDENTITY).await {
             return Err((
@@ -23240,7 +23246,7 @@ impl ServerImpl {
             nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(_)
         ) && !self
             .peers
-            .all_peers_support(FEATURE_AUTHZ_ENFORCEMENT_POLICY)
+            .all_peers_support(FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE)
             .await
         {
             return Err((
@@ -29433,6 +29439,7 @@ impl ServerImpl {
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
             FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
             FEATURE_BOUNDARY_CANCELING_LISTENERS as BCL, FEATURE_CLUSTER_VARIABLES as CV,
             FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
@@ -29453,9 +29460,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 24] = [
-            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
-            RDD, RDDH, GL, FTC, BCL,
+        const FEATURES: [&str; 25] = [
+            LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EPE, IR, AST,
+            RT, RDD, RDDH, GL, FTC, BCL, EP,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29522,7 +29529,9 @@ impl ServerImpl {
                         // enforcement policy, applied or only staged, is
                         // refused or misread by a pre-#2827 peer; sticky, so
                         // a snapshot-only recovery (policy entries purged)
-                        // still requires it before Raft starts.
+                        // still requires it before Raft starts. #3597: a
+                        // peer that enforces it (`-v2`) reads it until the
+                        // partition is fenced (below).
                         engine.enforcement_policy_required(),
                         // #2803: a (possibly retained) snapshot holding
                         // identity revisions is dropped by a pre-#2803
@@ -29562,6 +29571,10 @@ impl ServerImpl {
                         // deferred boundary interruptions a pre-#3464 peer
                         // would never resume; sticky.
                         engine.boundary_canceling_listeners_required(),
+                        // #3597: past the enforcement-policy downgrade fence
+                        // the log and snapshot (format 12) are readable only
+                        // by a #3455 peer (`-v3`); sticky.
+                        engine.enforcement_policy_fenced(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
@@ -32264,6 +32277,14 @@ impl ServerImpl {
                 nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
             )
             .await;
+            // #3597: the enforcement-policy downgrade fence, recorded inline
+            // by the next command once every member reads it.
+            let policy_fence = cluster_feature_gate(
+                self.engine.topology(),
+                &self.peers,
+                nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            )
+            .await;
             futures_util::future::join_all(self.engine.all().iter().map(|handle| async move {
                 let (mut produced, routable) = handle.with(move |journal| {
                     // #2447: a fenced journal's partition is OUT OF SERVICE
@@ -32281,6 +32302,8 @@ impl ServerImpl {
                     journal.set_event_gateway_runtime(gateway_runtime);
                     // The cluster-wide #3464 capability gate.
                     journal.set_boundary_canceling_listeners(boundary_listeners);
+                    // The cluster-wide #3597 capability gate.
+                    journal.set_enforcement_policy_fence_inline(policy_fence);
                     journal.set_message_correlation_ack_v2(ack_v2);
                     // The cluster-wide #2404 capability gate.
                     journal.set_start_dispatch_ack(start_ack);
@@ -32436,7 +32459,7 @@ impl ServerImpl {
         // #2277: while the start-admission shed is active, held start timers
         // alone do not warrant a (re-holding, empty) `TriggerTimers` entry.
         let start_timers_held = part.start_admission_shed_active().await;
-        let (timers_due, jobs_due, lenient_now, stranded, latches, fanouts) = handle
+        let (timers_due, jobs_due, lenient_now, stranded, latches, fanouts, fence_due) = handle
             .with(move |journal| {
                 // The tick pre-check gate runs on the single-writer engine actor
                 // every tick per led partition; profiled here to attribute its
@@ -32484,6 +32507,10 @@ impl ServerImpl {
                     .into_iter()
                     .map(|key| (key, journal.engine().fanout_operation_reference(key)))
                     .collect();
+                // #3597: the policy is in force but its one-way downgrade
+                // fence is not yet recorded.
+                let fence_due = journal.engine().enforcement_policy_required()
+                    && !journal.engine().enforcement_policy_fenced();
                 cmd_profile::finish(timer, "tick_precheck");
                 (
                     timers_due,
@@ -32492,6 +32519,7 @@ impl ServerImpl {
                     stranded,
                     latches,
                     fanouts,
+                    fence_due,
                 )
             })
             .await;
@@ -32569,6 +32597,27 @@ impl ServerImpl {
                     push_routable_batch(&mut batches, &resp.events, operation_reference);
                 }
             }
+        }
+        // #3597: the one-way enforcement-policy transition. Once every
+        // member of the group and the cluster advertises `-v3` (the same
+        // predicate the batcher stamps policy entries with), the leader
+        // proposes the replicated fence: snapshots move to format 12 and the
+        // journal holds a record no pre-#3455 release replays, so a
+        // downgrade fails closed even after compaction. Idempotent: a
+        // duplicate finds the fence recorded and is a no-op.
+        if fence_due
+            && part
+                .capability_gate_open(
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+                )
+                .await
+            && let Ok(resp) = part
+                .propose_result(Command::FenceEnforcementPolicy, now)
+                .await
+            && resp.error.is_none()
+            && !resp.events.is_empty()
+        {
+            produced = true;
         }
         if (timers_due || activation_due)
             && let Ok(resp) = part

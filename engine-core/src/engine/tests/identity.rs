@@ -1796,9 +1796,7 @@ mod enforcement_policy {
         assert!(!fresh.enforcement_policy_required());
         assert!(fresh.state().snapshot_format_version() < UNFENCED);
         // The newest format a release before #3455 reads.
-        const {
-            assert!(crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION < FENCED)
-        };
+        const { assert!(crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION < FENCED) };
 
         let mut applied = Engine::new();
         ok(&mut applied, set(AUTHZ));
@@ -1865,7 +1863,10 @@ mod enforcement_policy {
         assert!(!engine.state().enforcement_policy_fenced);
 
         let mut journal = ok(&mut engine, set(AUTHZ));
-        assert!(!engine.state().enforcement_policy_fenced, "rolling: unfenced");
+        assert!(
+            !engine.state().enforcement_policy_fenced,
+            "rolling: unfenced"
+        );
         let fence = engine
             .apply_command(Command::FenceEnforcementPolicy)
             .expect("the fence is never rejected");

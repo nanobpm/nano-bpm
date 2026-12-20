@@ -306,6 +306,18 @@ pub struct ReplicatedCommand {
     /// log reload. Additive: absent decodes as `false`; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_assigned_at: bool,
+    /// Whether a policy-bearing entry carries the #3455 policy stamp
+    /// [`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`] (#3597). Not a wire
+    /// field of its own: it IS the stamp, decided once by the proposing
+    /// leader — `true` only while every member of the group and the cluster
+    /// advertises
+    /// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY`](nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY)
+    /// (`-v3`) — and recovered from the stamp on decode. Until then a
+    /// policy-bearing entry keeps the stamp v0.24.1 reads, so a rolling
+    /// upgrade of an enforcing cluster keeps its quorum. Meaningless (and
+    /// ignored) on an entry without the policy.
+    #[serde(skip)]
+    pub enforcement_policy_fenced: bool,
     /// Replicated entry format version (#2284), DERIVED from the command by
     /// [`entry_version_for`] — never chosen by a caller. `1` (absent on the
     /// wire) is the legacy format, byte-identical to pre-#2284 entries.
@@ -788,6 +800,7 @@ pub struct ClusterVersionLatches {
     pub usage_assigned_at: bool,
     pub synchronous_correlation: bool,
     pub boundary_canceling_listeners: bool,
+    pub enforcement_policy_fenced: bool,
 }
 
 impl ClusterVersionLatches {
@@ -800,27 +813,47 @@ impl ClusterVersionLatches {
             // enforces the policy but predates the boundary deferral still
             // refuses a marked entry, policy-bearing or not.
             CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS
-        } else if self.enforcement_policy {
-            // #3455: the newest stamp, so every release that does not enforce
-            // the policy (or predates this stamp) refuses the entry on reload.
+        } else if self.enforcement_policy && self.enforcement_policy_fenced {
+            // #3455: past every release that does not read this stamp, so it
+            // refuses the entry on reload. #3597: only once every voter
+            // advertises `-v3`; until then the pre-#3455 stamp a v0.24.1
+            // voter reads, so a rolling upgrade keeps its quorum.
             CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2
         } else {
             self.pre_enforcement_stamp()
         }
     }
 
-    /// The stamp releases before #3455 wrote for a policy-bearing entry,
-    /// still accepted on reload so a log committed before the upgrade keeps
-    /// loading; `None` when the entry carries no policy.
+    /// The stamp releases before #3455 wrote for a policy-bearing entry
+    /// (and this one writes until the #3597 transition), accepted on reload
+    /// whatever the entry's fence flag; `None` when the entry carries no
+    /// policy (or is stamped past the policy by a newer latch).
     pub fn legacy_stamp(&self) -> Option<u32> {
         (self.enforcement_policy && !self.boundary_canceling_listeners)
             .then(|| self.pre_enforcement_stamp())
     }
 
+    /// The #3455 stamp of a policy-bearing entry, accepted on reload whatever
+    /// the entry's fence flag (a #3455 release writes it unconditionally);
+    /// `None` when the entry carries no policy (or a newer latch stamps it).
+    pub fn fenced_stamp(&self) -> Option<u32> {
+        (self.enforcement_policy && !self.boundary_canceling_listeners)
+            .then_some(CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2)
+    }
+
     /// Whether a decoded entry's `found` stamp is legal for these latches:
-    /// [`Self::stamp`] or [`Self::legacy_stamp`]. The single validation rule.
+    /// [`Self::stamp`], [`Self::legacy_stamp`] or [`Self::fenced_stamp`].
+    /// The single validation rule.
     pub fn accepts(&self, found: u32) -> bool {
-        found == self.stamp() || self.legacy_stamp() == Some(found)
+        found == self.stamp()
+            || self.legacy_stamp() == Some(found)
+            || self.fenced_stamp() == Some(found)
+    }
+
+    /// Whether a decoded entry's `found` stamp records the #3597 fence: the
+    /// inverse of [`Self::stamp`] for the fence flag.
+    pub fn stamp_records_fence(&self, found: u32) -> bool {
+        self.fenced_stamp() == Some(found)
     }
 
     /// The stamp releases before #3455 wrote: the policy ranks between the
@@ -884,6 +917,7 @@ pub struct EnvelopeLatchFlags {
     pub deployment_reused_definition: bool,
     pub usage_assigned_at: bool,
     pub boundary_canceling_listeners: bool,
+    pub enforcement_policy_fenced: bool,
 }
 
 impl ClusterVersionLatches {
@@ -906,6 +940,7 @@ impl ClusterVersionLatches {
             deployment_reused_definition,
             usage_assigned_at,
             boundary_canceling_listeners,
+            enforcement_policy_fenced,
         } = flags;
         ClusterVersionLatches {
             start_dispatch_ack,
@@ -921,6 +956,7 @@ impl ClusterVersionLatches {
             deployment_reused_definition,
             usage_assigned_at,
             boundary_canceling_listeners,
+            enforcement_policy_fenced,
             enforcement_policy: command.carries_enforcement_policy(),
             identity_revision: command.carries_identity_revision(),
             receive_task: command.carries_receive_task(),
@@ -962,6 +998,7 @@ impl ReplicatedCommand {
             deployment_reused_definition: self.deployment_reused_definition,
             usage_assigned_at: self.usage_assigned_at,
             boundary_canceling_listeners: self.boundary_canceling_listeners,
+            enforcement_policy_fenced: self.enforcement_policy_fenced,
         }
     }
 
@@ -1262,6 +1299,13 @@ impl ReplicatedCommand {
         self.usage_assigned_at = true;
     }
 
+    /// Stamps a policy-bearing entry with the #3455 policy stamp (#3597):
+    /// called by the propose batcher only once every member advertises
+    /// [`FEATURE_AUTHZ_ENFORCEMENT_POLICY`](nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY).
+    fn enable_enforcement_policy_fenced(&mut self) {
+        self.enforcement_policy_fenced = true;
+    }
+
     /// The engine fan-out emitted-bytes budget this entry is applied under
     /// (#2584): the single mapping from the wire mark, used by every apply
     /// path.
@@ -1433,6 +1477,8 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 deployment_reused_definition: wire.deployment_reused_definition,
                 usage_assigned_at: wire.usage_assigned_at,
                 boundary_canceling_listeners: wire.boundary_canceling_listeners,
+                // Recovered from the stamp below, so it does not decide it.
+                enforcement_policy_fenced: false,
             },
         );
         if !latches.accepts(wire.cluster_version) {
@@ -1443,6 +1489,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 wire.cluster_version
             ));
         }
+        let enforcement_policy_fenced = latches.stamp_records_fence(wire.cluster_version);
         let nested_reference = legacy_command.nested_reference;
         let command = legacy_command.command;
         let expected = entry_version_for(&command);
@@ -1475,6 +1522,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             fanout_teardown_continuations: wire.fanout_teardown_continuations,
             deployment_reused_definition: wire.deployment_reused_definition,
             usage_assigned_at: wire.usage_assigned_at,
+            enforcement_policy_fenced,
             entry_version: wire.entry_version,
             budget_semantics,
         })
@@ -1506,6 +1554,7 @@ impl ReplicatedCommand {
             fanout_teardown_continuations: false,
             deployment_reused_definition: false,
             usage_assigned_at: false,
+            enforcement_policy_fenced: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
     }
@@ -4043,6 +4092,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 fanout_teardown_continuations,
                                 deployment_reused_definition,
                                 usage_assigned_at,
+                                // #3597: only the entry's stamp; apply is
+                                // identical either way (the fence itself is
+                                // the replicated `FenceEnforcementPolicy`).
+                                enforcement_policy_fenced: _,
                                 // Validated against the command at decode.
                                 entry_version: _,
                                 budget_semantics,
@@ -6103,6 +6156,24 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_usage_assigned_at);
                 }
+                // #3597: a policy-bearing entry takes the #3455 policy stamp
+                // only once every member of this group and of the cluster
+                // reads it (`-v3`). Until then it keeps the stamp a v0.24.1
+                // voter reads, so an enforcing cluster rolls without losing
+                // quorum; the one-way downgrade fence is the separate
+                // replicated `FenceEnforcementPolicy` the leader tick
+                // proposes behind the same gate.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_enforcement_policy_fenced);
+                }
                 // #2700: a caller is replicated only once every member of
                 // this group journals its `CallerAttributed` lead record. An
                 // older replica would ignore it and journal none, so its
@@ -6310,6 +6381,8 @@ impl Batcher {
                 deployment_reused_definition: false,
                 // Decided by the batcher at proposal time (#3278).
                 usage_assigned_at: false,
+                // Decided by the batcher at proposal time (#3597).
+                enforcement_policy_fenced: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
             },
             resp,
@@ -17994,6 +18067,22 @@ mod tests {
         for command in carriers {
             for mask in 0u16..4096 {
                 let mut entry = ReplicatedCommand::new(command.clone(), 1);
+                // #3597: before the transition every member reads, the entry
+                // keeps the pre-#3455 stamp and decodes unfenced.
+                {
+                    let mut unfenced = entry.clone();
+                    unfenced.start_dispatch_ack = mask & 1 != 0;
+                    let json = serde_json::to_string(&unfenced).unwrap();
+                    assert_eq!(
+                        Some(cluster_version(&json)),
+                        unfenced.cluster_version_latches().legacy_stamp(),
+                        "{json}"
+                    );
+                    let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+                    assert!(!back.enforcement_policy_fenced, "{json}");
+                }
+                // The transition (every member advertises `-v3`): stamp 17.
+                entry.enable_enforcement_policy_fenced();
                 entry.start_dispatch_ack = mask & 1 != 0;
                 entry.stored_value_bounds = mask & 2 != 0;
                 entry.start_admission_shed = mask & 4 != 0;
@@ -18043,6 +18132,7 @@ mod tests {
                 );
                 let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
                 assert_eq!(back.command, entry.command);
+                assert!(back.enforcement_policy_fenced, "{json}");
                 assert_eq!(
                     back.deployment_reused_definition, entry.deployment_reused_definition,
                     "{json}"
@@ -18165,6 +18255,17 @@ mod tests {
         ];
         for (command, script_tools, legacy) in fixtures {
             let mut entry = ReplicatedCommand::new(command.clone(), 1);
+            // #3597: and this build, before the transition, writes exactly
+            // the stamp v0.24.1 wrote.
+            {
+                let mut unfenced = entry.clone();
+                if script_tools {
+                    unfenced.enable_adhoc_script_tools();
+                }
+                let json = serde_json::to_string(&unfenced).unwrap();
+                assert!(json.contains(legacy), "{json}");
+            }
+            entry.enable_enforcement_policy_fenced();
             if script_tools {
                 entry.enable_adhoc_script_tools();
             }
@@ -18214,7 +18315,13 @@ mod tests {
         };
         assert!(command.carries_receive_task());
         assert!(command.carries_enforcement_policy());
-        let entry = ReplicatedCommand::new(command.clone(), 1);
+        let mut entry = ReplicatedCommand::new(command.clone(), 1);
+        assert_eq!(
+            entry.cluster_version_latches().stamp(),
+            CLUSTER_VERSION_RECEIVE_TASK,
+            "#3597: unfenced, the stamp a previous release wrote"
+        );
+        entry.enable_enforcement_policy_fenced();
         let latches = entry.cluster_version_latches();
         assert_eq!(latches.stamp(), CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2);
         assert_eq!(latches.legacy_stamp(), Some(CLUSTER_VERSION_RECEIVE_TASK));
@@ -18642,6 +18749,8 @@ mod tests {
         for command in commands {
             for mask in 0u8..64 {
                 let mut entry = ReplicatedCommand::new(command.clone(), 1);
+                // #3597: the fully upgraded batcher stamps the policy too.
+                entry.enable_enforcement_policy_fenced();
                 entry.start_dispatch_ack = mask & 1 != 0;
                 entry.stored_value_bounds = mask & 2 != 0;
                 entry.start_admission_shed = mask & 4 != 0;
