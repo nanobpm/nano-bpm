@@ -17,8 +17,10 @@
 //!    only appears when several heavy searches contend is caught too.
 //!
 //! Besides each route's unfiltered first page, the realistic request shapes
-//! (`request_shapes.rs`: filters plus a `searchAfter` second page) are
-//! budgeted alone and re-checked under every load.
+//! (`request_shapes/`: filters plus a `searchAfter` second page) are
+//! budgeted alone and re-checked under every load. Shapes are required: a
+//! read error, empty result or missed second page on any timed invocation
+//! fails the run.
 //!
 //! Bounded for CI: a fixed iteration count, no retries, and a wall-clock
 //! deadline (`NANOBPMN_BENCH_DEADLINE_S`, default 1800), enforced by a
@@ -35,6 +37,7 @@
     reason = "non-production target (benchmark)"
 )]
 
+#[path = "request_shapes/mod.rs"]
 mod request_shapes;
 #[path = "search_routes/mod.rs"]
 mod search_routes;
@@ -44,7 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nanobpmn_read_model::ReadStore;
-use request_shapes::SHAPES;
+use request_shapes::{RequestShape, SHAPES};
 use search_routes::{FAMILIES, ProbeOutcome, SearchRoute, fixture};
 
 /// Probe runs per route; the median is compared with the budget.
@@ -87,6 +90,23 @@ fn median_of(probe: fn(&ReadStore) -> ProbeOutcome, store: &ReadStore) -> (Durat
     }
     times.sort();
     (times[ITERATIONS / 2], outcome)
+}
+
+/// Median of a required request shape. Every timed invocation must succeed:
+/// an `Err` (read error, empty result, missed continuation) is a failure.
+fn shape_median(
+    shape: &RequestShape,
+    store: &ReadStore,
+) -> Result<(Duration, ProbeOutcome), String> {
+    let mut times = Vec::with_capacity(ITERATIONS);
+    let mut outcome = ProbeOutcome::default();
+    for _ in 0..ITERATIONS {
+        let t = Instant::now();
+        outcome = (shape.probe)(store).map_err(|e| format!("{}: {e}", shape.name))?;
+        times.push(t.elapsed());
+    }
+    times.sort();
+    Ok((times[ITERATIONS / 2], outcome))
 }
 
 /// A keyed point read through the request-path accessor
@@ -165,19 +185,15 @@ fn main() {
     }
 
     // Realistic request shapes, alone.
-    let mut shapes_checked: Vec<&'static str> = Vec::new();
     for shape in SHAPES {
-        let (med, out) = median_of(shape.probe, &store);
-        if !out.is_benchmarked() {
-            println!(
-                "{:<61} {:>10} {:>8}  unbenchmarked (no fixture rows)",
-                shape.name,
-                med.as_millis(),
-                shape.budget_ms
-            );
-            continue;
-        }
-        shapes_checked.push(shape.name);
+        let (med, out) = match shape_median(shape, &store) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("{:<61} FAILED: {e}", shape.name);
+                failures.push(e);
+                continue;
+            }
+        };
         let over = med > Duration::from_millis(shape.budget_ms);
         if over {
             failures.push(format!(
@@ -213,24 +229,12 @@ fn main() {
         }
     }
     for heavy in loads {
-        under_load(
-            &[heavy],
-            &store,
-            &unbenchmarked,
-            &shapes_checked,
-            &mut failures,
-        );
+        under_load(&[heavy], &store, &unbenchmarked, &mut failures);
     }
     // Mixed concurrent load: the heaviest routes contend together.
     let mixed: Vec<SearchRoute> = ranked.iter().take(MIXED_LOAD).map(|(_, r)| *r).collect();
     if mixed.len() > 1 {
-        under_load(
-            &mixed,
-            &store,
-            &unbenchmarked,
-            &shapes_checked,
-            &mut failures,
-        );
+        under_load(&mixed, &store, &unbenchmarked, &mut failures);
     }
     if !unbenchmarked.is_empty() {
         println!(
@@ -265,7 +269,6 @@ fn under_load(
     heavy: &[SearchRoute],
     store: &Arc<ReadStore>,
     unbenchmarked: &[&'static str],
-    shapes: &[&'static str],
     failures: &mut Vec<String>,
 ) {
     let label = heavy
@@ -325,8 +328,14 @@ fn under_load(
             ));
         }
     }
-    for shape in SHAPES.iter().filter(|s| shapes.contains(&s.name)) {
-        let (med, _) = median_of(shape.probe, store);
+    for shape in SHAPES {
+        let med = match shape_median(shape, store) {
+            Ok((med, _)) => med,
+            Err(e) => {
+                failures.push(format!("under load from {label}: {e}"));
+                continue;
+            }
+        };
         checked += 1;
         if med > Duration::from_millis(shape.budget_ms) {
             failures.push(format!(
