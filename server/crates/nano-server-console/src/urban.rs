@@ -306,15 +306,6 @@ fn npm_shim_targets(launcher: &Path) -> Vec<std::path::PathBuf> {
     shim_targets
 }
 
-/// Whether an npm `@nanobpm/urban` install is present for the shim at
-/// `launcher`, independent of whether its manifest still exists: a deleted
-/// `package.json` must fail closed, not demote the install to standalone.
-fn npm_shim_install_present(launcher: &Path) -> bool {
-    npm_shim_targets(launcher)
-        .iter()
-        .any(|d| std::fs::symlink_metadata(d).is_ok())
-}
-
 /// Whether the resolved toolkit's `urban data` gateway has the long-lived
 /// `--serve` mode (#1836). The version floor is [`urban_meets_data_min_version`]. A `data`-capable toolkit
 /// without it is rejected with an upgrade instruction (no fallback).
@@ -672,69 +663,73 @@ pub(crate) enum ToolkitVersion {
 /// The `version` of the npm package a resolved `urban` launcher runs, read
 /// from the same package directory [`toolkit_identity`] stamps.
 pub(crate) fn urban_toolkit_version(urban: &Path) -> ToolkitVersion {
-    let Some(dir) = std::fs::canonicalize(urban)
-        .ok()
-        .and_then(|real| toolkit_package_dir(&real))
-    else {
-        // An npm install whose manifest is missing is still the toolkit: its
-        // version is unknowable, so it fails closed (#3585).
-        if launcher_is_npm_toolkit(urban) {
-            return ToolkitVersion::Invalid;
-        }
-        return ToolkitVersion::Standalone;
+    let read_version = |dir: &Path| {
+        std::fs::read(dir.join("package.json"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
     };
-    let parsed = std::fs::read(dir.join("package.json"))
-        .ok()
-        .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
-    // Only the toolkit's own package carries its version: a shim-resolved
-    // `node_modules/@nanobpm/urban` dir is recognized by path (and fails
-    // closed on bad metadata); an enclosing-manifest fallback counts only if
-    // it names itself `@nanobpm/urban`, so a wrapper script inside an app does
-    // not inherit the app's version.
-    let by_path =
-        dir.ends_with(Path::new("@nanobpm").join("urban")) || launcher_is_npm_toolkit(urban);
-    let by_name = parsed
-        .as_ref()
-        .and_then(|v| v.get("name"))
-        .and_then(|v| v.as_str())
-        == Some(URBAN_PACKAGE_NAME);
-    if !by_path && !by_name {
-        return ToolkitVersion::Standalone;
-    }
-    match parsed
+    let version_of = |parsed: Option<serde_json::Value>| match parsed
         .as_ref()
         .and_then(|v| v.get("version"))
         .and_then(|v| v.as_str())
     {
         Some(v) => ToolkitVersion::Version(v.to_owned()),
         None => ToolkitVersion::Invalid,
+    };
+    // An npm-installed (or `npm link`ed) toolkit is versioned ONLY by the
+    // manifest at its own package boundary: a missing or bad manifest there
+    // fails closed and never falls back to an enclosing workspace's (#3585).
+    if let Some(root) = npm_toolkit_root(urban) {
+        return version_of(read_version(&root));
     }
+    let Some(dir) = std::fs::canonicalize(urban)
+        .ok()
+        .and_then(|real| toolkit_package_dir(&real))
+    else {
+        return ToolkitVersion::Standalone;
+    };
+    let parsed = read_version(&dir);
+    // Outside an npm install, an enclosing manifest counts only if it names
+    // itself `@nanobpm/urban`, so a wrapper script inside an app does not
+    // inherit the app's version.
+    let by_name = parsed
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(|v| v.as_str())
+        == Some(URBAN_PACKAGE_NAME);
+    if !by_name {
+        return ToolkitVersion::Standalone;
+    }
+    version_of(parsed)
 }
 
-/// Whether the launcher was reached through an npm `@nanobpm/urban` install
-/// before canonicalization: an `npm link`ed toolkit canonicalizes into a
-/// checkout (e.g. `packages/urban`) whose path no longer names the package, so
-/// recognition must also consider the original launcher and every symlink hop
-/// (#3585). Bounded hop count guards against symlink loops.
-fn launcher_is_npm_toolkit(urban: &Path) -> bool {
+/// The package boundary of the npm `@nanobpm/urban` install the launcher was
+/// reached through, canonicalized. An `npm link`ed toolkit canonicalizes into
+/// a checkout (e.g. `packages/urban`) whose path no longer names the package,
+/// so recognition considers the original launcher and every symlink hop; the
+/// boundary is the `node_modules/@nanobpm/urban` entry itself, never the
+/// nearest enclosing manifest (#3585). Bounded hop count guards symlink loops.
+fn npm_toolkit_root(urban: &Path) -> Option<std::path::PathBuf> {
     let pkg = Path::new("@nanobpm").join("urban");
+    let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
     let mut cur = urban.to_path_buf();
     for _ in 0..16 {
-        if cur.ancestors().any(|a| a.ends_with(&pkg))
-            || toolkit_package_dir(&cur).is_some_and(|d| d.ends_with(&pkg))
-            || npm_shim_install_present(&cur)
-        {
-            return true;
+        if let Some(a) = cur.ancestors().find(|a| a.ends_with(&pkg)) {
+            return Some(canon(a));
         }
-        let Ok(target) = std::fs::read_link(&cur) else {
-            return false;
-        };
+        if let Some(d) = npm_shim_targets(&cur)
+            .into_iter()
+            .find(|d| std::fs::symlink_metadata(d).is_ok())
+        {
+            return Some(canon(&d));
+        }
+        let target = std::fs::read_link(&cur).ok()?;
         cur = match cur.parent() {
             Some(parent) if target.is_relative() => parent.join(target),
             _ => target,
         };
     }
-    false
+    None
 }
 
 /// Whether the resolved toolkit is new enough for `urban data` (#3585). A
@@ -859,6 +854,14 @@ mod tests {
         // A deleted manifest never demotes an install to standalone: both the
         // symlinked (linked) and the regular-file shim fail closed.
         std::fs::remove_file(checkout.join("package.json")).unwrap();
+        assert!(!urban_meets_data_min_version(&linked_shim));
+        // ...even when an enclosing workspace manifest carries a passing
+        // version: the toolkit's own package boundary is authoritative.
+        std::fs::write(
+            base.join("checkout").join("package.json"),
+            r#"{"name":"@nanobpm/urban","version":"1.0.0"}"#,
+        )
+        .unwrap();
         assert!(!urban_meets_data_min_version(&linked_shim));
         std::fs::remove_file(pkg.join("package.json")).unwrap();
         assert!(!urban_meets_data_min_version(&shim));
