@@ -13,6 +13,18 @@ use nanobpmn_read_model::query::{Op, Predicate, ReadModelError, Value};
 )]
 use crate::*;
 
+/// The response a [`NarrowFilter`] answers on a route whose response enum
+/// is `$resp`: the 400 asking to narrow the filter, or a generic 500.
+macro_rules! narrow_response {
+    ($n:expr, $resp:ident) => {
+        match $n.into_problem() {
+            Ok(p) => $resp::Status400_TheProvidedDataIsNotValid(p),
+            Err(p) => $resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p),
+        }
+    };
+}
+pub(crate) use narrow_response;
+
 /// The most candidate rows one shard may return for a message-subscription
 /// search (ADR 0073). The equality filters are pushed into SQL; a search
 /// whose pushed filter still admits more rows fails closed with a 400 asking
@@ -60,7 +72,12 @@ impl Pushed {
             subscription_key: subscription_key_candidates(&f.message_subscription_key),
             process_instance_key: query::process_instance_key_candidates(&f.process_instance_key),
             element_instance_key: query::element_instance_key_candidates(&f.element_instance_key),
-            element_id: query::string_candidates(&f.element_id),
+            // Never pushed: a migration can re-point a subscription's
+            // `elementId` without changing its key, so pinning it would hide
+            // a still-open subscription from the open-membership check (and
+            // pick a stale correlation) in [`ServerImpl::settled_history`].
+            // The in-memory matcher applies it after both decisions.
+            element_id: None,
             message_name: query::string_candidates(&f.message_name),
             correlation_key: query::string_candidates(&f.correlation_key),
         }
@@ -92,11 +109,10 @@ impl Pushed {
         let mut out = Vec::new();
         let keys = |field: &str, c: &Option<Vec<String>>, out: &mut Vec<Predicate>| {
             if let Some(keys) = query::key_candidates(c.clone()) {
-                let vals: Vec<Value> = keys
-                    .into_iter()
-                    .filter(|k| i64::try_from(*k).is_ok())
-                    .map(|k| Value::Int(k as i64))
-                    .collect();
+                // Engine keys are `u64` stored as their `i64` bits (the
+                // store's `key as i64`): a high-partition key is a negative
+                // column value and must be pushed with the same cast.
+                let vals: Vec<Value> = keys.into_iter().map(stored_key).collect();
                 if vals.is_empty() {
                     return false;
                 }
@@ -128,36 +144,111 @@ impl Pushed {
     }
 }
 
-/// A shard read that failed or exceeded [`CANDIDATE_BUDGET`].
-pub(crate) struct NarrowFilter(String);
+/// The `i64` column value an engine key is stored as (its bits).
+fn stored_key(k: u64) -> Value {
+    Value::Int(k as i64)
+}
+
+/// A shard read that exceeded its row budget, or failed.
+#[derive(Debug)]
+pub(crate) enum NarrowFilter {
+    /// The pushed filter admits more than `budget` rows on one shard: the
+    /// caller must narrow it (HTTP 400).
+    Budget(usize),
+    /// The read model could not be read (HTTP 500, detail logged only).
+    Read(ReadModelError),
+}
 
 fn narrow(e: ReadModelError) -> NarrowFilter {
-    NarrowFilter(match e {
-        ReadModelError::RowBudgetExceeded { budget } => format!(
-            "The message subscription filter matches more than {budget} rows; \
-             narrow it with an equality filter (e.g. processInstanceKey or messageName)"
-        ),
-        other => format!("message subscription search failed: {other}"),
-    })
-}
-
-/// The 400 a search answers when [`NarrowFilter`] fires.
-fn narrow_problem(n: NarrowFilter) -> models::ProblemDetail {
-    rejection(ProblemKind::InvalidArgument, n.0)
-}
-
-/// Owning-instance rows looked up by key, once each (replaces the full
-/// `process_instances()` load the joins used before ADR 0073).
-#[derive(Default)]
-struct InstanceCache(std::collections::HashMap<u64, Option<readstore::ProcessInstanceRow>>);
-
-impl InstanceCache {
-    fn get(&mut self, server: &ServerImpl, key: u64) -> Option<&readstore::ProcessInstanceRow> {
-        self.0
-            .entry(key)
-            .or_insert_with(|| server.store.process_instance(key))
-            .as_ref()
+    match e {
+        ReadModelError::RowBudgetExceeded { budget } => NarrowFilter::Budget(budget),
+        other => NarrowFilter::Read(other),
     }
+}
+
+impl NarrowFilter {
+    /// The response problem: `Ok` = the 400 asking to narrow the filter,
+    /// `Err` = a generic 500 (the underlying failure is logged here, never
+    /// echoed to the caller).
+    pub(crate) fn into_problem(self) -> Result<models::ProblemDetail, models::ProblemDetail> {
+        match self {
+            Self::Budget(budget) => Ok(rejection(
+                ProblemKind::InvalidArgument,
+                format!(
+                    "The message subscription filter matches more than {budget} rows; \
+                     narrow it with an equality filter (e.g. processInstanceKey or messageName)"
+                ),
+            )),
+            Self::Read(e) => {
+                tracing::error!(error = %e, "message subscription read failed");
+                Err(problem(
+                    "Message subscription read failed",
+                    500,
+                    "The message subscription read model could not be read.".to_string(),
+                ))
+            }
+        }
+    }
+}
+
+/// Groups `items` by the read-model shard owning `key_of(item)`; items whose
+/// key no local shard owns are dropped (the per-key lookups they replace
+/// answered `None` for them too).
+fn by_owning_shard<T>(
+    store: &readstore::ReadModel,
+    items: impl IntoIterator<Item = T>,
+    key_of: impl Fn(&T) -> u64,
+) -> Vec<(&ReadStore, Vec<T>)> {
+    let mut groups: Vec<(&ReadStore, Vec<T>)> = Vec::new();
+    for item in items {
+        let Some(shard) = store.shard_for(key_of(&item)) else {
+            continue;
+        };
+        match groups.iter_mut().find(|(s, _)| std::ptr::eq(*s, shard)) {
+            Some((_, v)) => v.push(item),
+            None => groups.push((shard, vec![item])),
+        }
+    }
+    groups
+}
+
+/// The live owning-instance rows of `keys`, read in bounded keyed batches
+/// on each owning shard's read connection (no writer lock, no per-key
+/// statement). A key whose instance is not projected is absent.
+fn instances_by_key(
+    store: &readstore::ReadModel,
+    keys: impl IntoIterator<Item = u64>,
+) -> Result<std::collections::HashMap<u64, readstore::ProcessInstanceRow>, NarrowFilter> {
+    let unique: std::collections::BTreeSet<u64> = keys.into_iter().collect();
+    let mut out = std::collections::HashMap::with_capacity(unique.len());
+    for (shard, keys) in by_owning_shard(store, unique, |k| *k) {
+        let rows = shard
+            .with_read_conn(|c| layer::process_instances_by_keys(c, &keys))
+            .map_err(narrow)?;
+        out.extend(rows.into_iter().map(|r| (r.key, r)));
+    }
+    Ok(out)
+}
+
+/// The consumption-time definition snapshots (#2045) of `correlations`
+/// (`(instance_key, message_key, subscription_key)`), read in bounded
+/// batches on the shard owning each instance, where the snapshot is written
+/// (`snapshot_correlation_definition`). A legacy correlation without one is
+/// absent and falls back to the instance's current definition.
+fn correlation_snapshots(
+    store: &readstore::ReadModel,
+    correlations: impl IntoIterator<Item = (u64, u64, u64)>,
+) -> Result<std::collections::HashMap<(u64, u64), String>, NarrowFilter> {
+    let mut out = std::collections::HashMap::new();
+    for (shard, group) in by_owning_shard(store, correlations, |c| c.0) {
+        let pairs: Vec<(u64, u64)> = group.iter().map(|&(_, m, s)| (m, s)).collect();
+        out.extend(
+            shard
+                .with_read_conn(|c| layer::correlation_definitions(c, &pairs))
+                .map_err(narrow)?,
+        );
+    }
+    Ok(out)
 }
 
 impl ServerImpl {
@@ -176,12 +267,8 @@ impl ServerImpl {
         &self,
         filter: Option<&models::MessageSubscriptionFilter>,
         history: SubscriptionHistory,
-    ) -> Vec<MsgSubEntry> {
-        self.matched_message_subscriptions_within(filter, history, 1 << 40)
-            .unwrap_or_else(|e| {
-                tracing::warn!(detail = %e.0, "message subscription statistics read failed");
-                Vec::new()
-            })
+    ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
+        self.matched_message_subscriptions_within(filter, history, usize::MAX)
     }
 
     /// [`Self::matched_message_subscriptions`] under an explicit per-shard
@@ -195,7 +282,22 @@ impl ServerImpl {
         budget: usize,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
         let pushed = Pushed::open(filter);
-        let subs = match pushed.predicates("messageSubscriptionKey", false) {
+        // A type filter that excludes a source skips its reads entirely, so
+        // an over-budget source the filter can never return cannot fail the
+        // search (the same matcher the row filter below applies).
+        let wants_type = |t: models::MessageSubscriptionTypeEnum| {
+            filter.is_none_or(|f| {
+                query::match_message_subscription_type(&f.message_subscription_type, &t.to_string())
+            })
+        };
+        let wants_process_events = wants_type(models::MessageSubscriptionTypeEnum::ProcessEvent);
+        let wants_start_events = wants_type(models::MessageSubscriptionTypeEnum::StartEvent);
+        let pinned = if wants_process_events {
+            pushed.predicates("messageSubscriptionKey", false)
+        } else {
+            None
+        };
+        let subs = match pinned {
             None => Vec::new(),
             Some(preds) => {
                 let mut subs = Vec::new();
@@ -209,12 +311,16 @@ impl ServerImpl {
                 subs
             }
         };
-        let start_subs = self.store.message_start_subscriptions();
+        let start_subs = if wants_start_events {
+            self.store.message_start_subscriptions()
+        } else {
+            Vec::new()
+        };
 
         // Resolve process-definition attributes by joining to the owning instance
         // (PROCESS_EVENT rows, looked up by key) or directly to the deployed
         // definition (START_EVENT rows).
-        let mut instances = InstanceCache::default();
+        let instances = instances_by_key(&self.store, subs.iter().map(|s| s.instance_key))?;
         let definitions = self.store.process_definitions();
         let by_definition_key: std::collections::HashMap<u64, &readstore::ProcessDefinitionRow> =
             definitions.iter().map(|d| (d.key, d)).collect();
@@ -231,7 +337,7 @@ impl ServerImpl {
                 // once its instance join resolves keeps definition attributes and
                 // the subscription atomic, so a partially-populated row can never
                 // escape.
-                let inst = instances.get(self, sub.instance_key)?;
+                let inst = instances.get(&sub.instance_key)?;
                 Some(MsgSubEntry {
                     subscription_key: sub.subscription_key,
                     process_definition_id: inst.process_definition_id.clone(),
@@ -256,6 +362,7 @@ impl ServerImpl {
         // predicate the row filter below applies, so skipping is exact). The
         // history scan reads every correlation and definition snapshot.
         let wants_history = history == SubscriptionHistory::Include
+            && wants_process_events
             && filter.is_none_or(|f| {
                 query::match_message_subscription_state(
                     &f.message_subscription_state,
@@ -373,24 +480,6 @@ impl ServerImpl {
         Ok(rows)
     }
 
-    /// The consumption-time definition snapshot of one correlation (#2045),
-    /// by primary key on whichever shard holds it.
-    fn correlation_snapshot(
-        &self,
-        message_key: u64,
-        subscription_key: u64,
-    ) -> Result<Option<String>, NarrowFilter> {
-        for (_, shard) in self.store.shards() {
-            let found = shard
-                .with_read_conn(|c| layer::correlation_definition(c, message_key, subscription_key))
-                .map_err(narrow)?;
-            if found.is_some() {
-                return Ok(found);
-            }
-        }
-        Ok(None)
-    }
-
     /// The settled (`CORRELATED`) instance-scoped subscriptions (#3211),
     /// derived from the correlation history: Camunda keeps a correlated
     /// subscription searchable, while Nano's `message_subscriptions` table
@@ -404,9 +493,10 @@ impl ServerImpl {
     /// materialised.
     ///
     /// `pushed` pins only attributes that are constant per subscription
-    /// (subscription, instance, element instance, element, message name,
-    /// correlation key), and the same pins narrowed `open`, so narrowing the
-    /// history before picking each subscription's latest row is exact.
+    /// (subscription, instance, element instance, message name, correlation
+    /// key; never `elementId`, which a migration can re-point), and the same
+    /// pins narrowed `open`, so narrowing the history before checking open
+    /// membership and picking each subscription's latest row is exact.
     fn settled_history(
         &self,
         pushed: &Pushed,
@@ -440,16 +530,22 @@ impl ServerImpl {
             // can message keys (they encode the minting partition).
             latest.insert(row.subscription_key, row);
         }
-        let mut instances = InstanceCache::default();
+        let instances = instances_by_key(&self.store, latest.values().map(|r| r.instance_key))?;
+        let snapshots = correlation_snapshots(
+            &self.store,
+            latest
+                .values()
+                .map(|r| (r.instance_key, r.message_key, r.subscription_key)),
+        )?;
         let mut out = Vec::with_capacity(latest.len());
         for row in latest.into_values() {
-            let Some(inst) = instances.get(self, row.instance_key) else {
+            let Some(inst) = instances.get(&row.instance_key) else {
                 continue;
             };
-            let snapshot = self.correlation_snapshot(row.message_key, row.subscription_key)?;
+            let snapshot = snapshots.get(&(row.message_key, row.subscription_key));
             let (process_definition_id, process_definition_key) =
                 correlation_definition_attribution(
-                    snapshot.as_ref(),
+                    snapshot,
                     &definition_ids,
                     &inst.process_definition_id,
                     &inst.process_definition_key,
@@ -515,7 +611,7 @@ impl ServerImpl {
             CANDIDATE_BUDGET,
         ) {
             Ok(m) => m,
-            Err(n) => return Ok(Resp::Status400_TheProvidedDataIsNotValid(narrow_problem(n))),
+            Err(n) => return Ok(narrow_response!(n, Resp)),
         };
 
         let sort = query::sort_keys(
@@ -657,9 +753,22 @@ impl ServerImpl {
         let rows = match self.correlation_rows(&Pushed::correlated(filter), true, CANDIDATE_BUDGET)
         {
             Ok(rows) => rows,
-            Err(n) => return Ok(Resp::Status400_TheProvidedDataIsNotValid(narrow_problem(n))),
+            Err(n) => return Ok(narrow_response!(n, Resp)),
         };
-        let mut instances = InstanceCache::default();
+        let lookups = instances_by_key(&self.store, rows.iter().map(|r| r.instance_key)).and_then(
+            |instances| {
+                correlation_snapshots(
+                    &self.store,
+                    rows.iter()
+                        .map(|r| (r.instance_key, r.message_key, r.subscription_key)),
+                )
+                .map(|snapshots| (instances, snapshots))
+            },
+        );
+        let (instances, snapshots) = match lookups {
+            Ok(l) => l,
+            Err(n) => return Ok(narrow_response!(n, Resp)),
+        };
         let definitions = self.store.process_definitions();
         let definition_ids: std::collections::HashMap<String, &str> = definitions
             .iter()
@@ -690,19 +799,16 @@ impl ServerImpl {
             // row surfaces only once its instance join resolves. The instance
             // join also gates visibility on its own (retention eviction hides
             // the row) independent of definition attribution.
-            let Some(inst) = instances.get(self, row.instance_key) else {
+            let Some(inst) = instances.get(&row.instance_key) else {
                 continue;
             };
             // The definition the instance ran when it CONSUMED the message
             // (#2045); the current-instance join is only the fallback for
             // rows projected before the snapshot existed.
-            let snapshot = match self.correlation_snapshot(row.message_key, row.subscription_key) {
-                Ok(s) => s,
-                Err(n) => return Ok(Resp::Status400_TheProvidedDataIsNotValid(narrow_problem(n))),
-            };
+            let snapshot = snapshots.get(&(row.message_key, row.subscription_key));
             let (process_definition_id, process_definition_key) =
                 correlation_definition_attribution(
-                    snapshot.as_ref(),
+                    snapshot,
                     &definition_ids,
                     &inst.process_definition_id,
                     &inst.process_definition_key,
@@ -856,5 +962,79 @@ impl ServerImpl {
                 models::CorrelatedMessageSubscriptionSearchQueryResult::new(page.response, items),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn open_filter(json: serde_json::Value) -> models::MessageSubscriptionFilter {
+        serde_json::from_value(json).unwrap()
+    }
+
+    fn pushed_values(preds: &[Predicate], field: &str) -> Option<Vec<Value>> {
+        preds
+            .iter()
+            .find(|p| p.field == field)
+            .map(|p| p.values.clone())
+    }
+
+    /// Partition 4096+ keys are stored as negative `i64`s; `$eq` and `$in`
+    /// must push their stored bits, never drop them (a dropped key would
+    /// either match nothing or, with one key, push no predicate at all).
+    #[test]
+    fn high_partition_keys_are_pushed_with_their_stored_bits() {
+        let high: u64 = (5000u64 << 51) | 7;
+        for json in [
+            serde_json::json!({ "messageSubscriptionKey": high.to_string() }),
+            serde_json::json!({ "messageSubscriptionKey": { "$in": [high.to_string(), "5"] } }),
+            serde_json::json!({ "processInstanceKey": high.to_string() }),
+            serde_json::json!({ "elementInstanceKey": { "$in": [high.to_string()] } }),
+        ] {
+            let f = open_filter(json.clone());
+            let preds = Pushed::open(Some(&f))
+                .predicates("messageSubscriptionKey", false)
+                .unwrap_or_else(|| panic!("{json}: nothing can match"));
+            let pushed: Vec<Value> = preds.iter().flat_map(|p| p.values.clone()).collect();
+            assert!(
+                pushed.contains(&Value::Int(high as i64)),
+                "{json}: {preds:?}"
+            );
+        }
+    }
+
+    /// `elementId` is never pushed into the open / settled reads: a
+    /// migration can re-point it without changing the subscription key, so
+    /// it is applied only after open membership and the latest correlation
+    /// are decided.
+    #[test]
+    fn element_id_is_not_pushed_into_the_open_and_settled_reads() {
+        let f = open_filter(serde_json::json!({ "elementId": "catch", "messageName": "m" }));
+        let preds = Pushed::open(Some(&f))
+            .predicates("messageSubscriptionKey", false)
+            .unwrap();
+        assert_eq!(pushed_values(&preds, "elementId"), None);
+        assert_eq!(
+            pushed_values(&preds, "messageName"),
+            Some(vec![Value::Text("m".into())])
+        );
+    }
+
+    /// A budget overrun is the caller's 400; any other read failure is a
+    /// generic 500 that does not echo the database diagnostic.
+    #[test]
+    fn read_failures_are_500s_and_budget_overruns_400s() {
+        assert!(
+            narrow(ReadModelError::RowBudgetExceeded { budget: 3 })
+                .into_problem()
+                .is_ok()
+        );
+        let secret = "no such table: secret_diagnostic";
+        let p = narrow(ReadModelError::Sqlite(rusqlite::Error::InvalidQuery))
+            .into_problem()
+            .unwrap_err();
+        assert!(!format!("{p:?}").contains(secret));
+        assert!(!format!("{p:?}").contains("InvalidQuery"));
     }
 }

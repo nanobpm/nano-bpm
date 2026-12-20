@@ -18,17 +18,17 @@
 //! admits more rows fails closed with [`ReadModelError::RowBudgetExceeded`],
 //! never a silent full scan. Wide rows are fetched only for selected keys.
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 
 use crate::query::{
-    ColumnType, FieldDecl, IndexDecl, Op, Predicate, QuerySpec, ReadModelError, ReadOptions,
-    ResourceDecl, RowBudget, select_page,
+    ColumnType, FieldDecl, IndexDecl, Op, Predicate, QuerySpec, ReadModelError, ResourceDecl,
+    Value, compile,
 };
 use crate::store::{
-    CORRELATED_MESSAGE_SUBSCRIPTION_COLS, MESSAGE_SUBSCRIPTION_COLS,
-    map_correlated_message_subscription, map_message_subscription,
+    CORRELATED_MESSAGE_SUBSCRIPTION_COLS, MESSAGE_SUBSCRIPTION_COLS, PROCESS_INSTANCES_SQL,
+    map_correlated_message_subscription, map_instance, map_message_subscription,
 };
-use crate::{CorrelatedMessageSubscriptionRow, MessageSubscriptionRow};
+use crate::{CorrelatedMessageSubscriptionRow, MessageSubscriptionRow, ProcessInstanceRow};
 
 /// Operators pushed into SQL for the family's fields: the equality set the
 /// gateway extracts from a Camunda filter (`$eq` / `$in`).
@@ -153,31 +153,59 @@ const fn index(
 /// Bound on `?` parameters per keyed fetch statement.
 const FETCH_CHUNK: usize = 500;
 
-/// Every row of `resource` matching `predicates` (all pushed into SQL), in
-/// key order, under `budget`: more than `budget - 1` matches fail with
-/// [`ReadModelError::RowBudgetExceeded`]. Phase 2 (`fetch`) reads the wide
-/// rows of the selected keys only.
-fn candidates<T>(
+/// The phase-1 key-selection statement for `resource` under `predicates`:
+/// the compiled `WHERE` (every predicate pushed; a residual is an error) in
+/// the table's **native** key order, `LIMIT ?` = `budget + 1` (the last
+/// bound parameter). Native order keeps an unfiltered read off a temporary
+/// sort: `rowid` (history, projection order, never negative) and the open
+/// table's `INTEGER PRIMARY KEY` are both read in storage order. The open
+/// read's signed order is not the API order; the gateway sorts in memory.
+pub(crate) fn candidate_sql(
+    resource: &ResourceDecl,
+    predicates: Vec<Predicate>,
+    budget: usize,
+) -> Result<(String, Vec<Value>), ReadModelError> {
+    let spec = QuerySpec {
+        predicates,
+        ..QuerySpec::default()
+    };
+    let q = compile(resource, &spec, None, budget.saturating_add(1))?;
+    if let Some(p) = q.residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "candidate reads push every predicate into SQL",
+        });
+    }
+    let head = q
+        .sql
+        .rfind(" ORDER BY ")
+        .map_or(q.sql.as_str(), |at| &q.sql[..at]);
+    let sql = format!("{head} ORDER BY {} LIMIT ?", resource.key_column);
+    // `compile` already bound the LIMIT (`budget + 1`) as the last parameter.
+    Ok((sql, q.params))
+}
+
+/// The keys of every row of `resource` matching `predicates`, under
+/// `budget`: up to `budget` matches are returned, more fail with
+/// [`ReadModelError::RowBudgetExceeded`] after reading at most
+/// `budget + 1` narrow keys (no wide row is read for an oversized search).
+fn candidate_keys(
     conn: &Connection,
     resource: &ResourceDecl,
     predicates: Vec<Predicate>,
     budget: usize,
-    fetch: impl FnOnce(&Connection, &[i64]) -> Result<Vec<T>, ReadModelError>,
-) -> Result<Vec<T>, ReadModelError> {
-    let spec = QuerySpec {
-        predicates,
-        limit: budget.saturating_sub(1),
-        ..QuerySpec::default()
-    };
-    let opts = ReadOptions {
-        budget: RowBudget(budget),
-        explain: false,
-    };
-    let (page, _) = select_page(conn, resource, &spec, opts, |_, _, _| Ok(true), fetch)?;
-    if page.has_more {
-        return Err(ReadModelError::RowBudgetExceeded { budget });
+) -> Result<Vec<i64>, ReadModelError> {
+    let (sql, params) = candidate_sql(resource, predicates, budget)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    let mut keys = Vec::new();
+    while let Some(r) = rows.next()? {
+        if keys.len() == budget {
+            return Err(ReadModelError::RowBudgetExceeded { budget });
+        }
+        keys.push(r.get::<_, i64>(0)?);
     }
-    Ok(page.items)
+    Ok(keys)
 }
 
 /// Runs `SELECT {cols}, {key} FROM {table} WHERE {key} IN (…)` over `keys`
@@ -211,71 +239,91 @@ fn col_count(cols: &str) -> usize {
     cols.split(',').count()
 }
 
-/// The open subscriptions matching `predicates`, in subscription-key order,
-/// under `budget` (see the module docs).
+/// The open subscriptions matching `predicates`, in storage (signed
+/// subscription-key) order, under `budget` (see [`candidate_keys`]).
 pub fn open_subscriptions(
     conn: &Connection,
     predicates: Vec<Predicate>,
     budget: usize,
 ) -> Result<Vec<MessageSubscriptionRow>, ReadModelError> {
-    candidates(
+    let keys = candidate_keys(conn, &MESSAGE_SUBSCRIPTIONS, predicates, budget)?;
+    fetch_by_keys(
         conn,
-        &MESSAGE_SUBSCRIPTIONS,
-        predicates,
-        budget,
-        |c, keys| {
-            fetch_by_keys(
-                c,
-                &format!("SELECT {MESSAGE_SUBSCRIPTION_COLS}, subscription_key FROM {OPEN}"),
-                "subscription_key",
-                col_count(MESSAGE_SUBSCRIPTION_COLS),
-                keys,
-                map_message_subscription,
-            )
-        },
+        &format!("SELECT {MESSAGE_SUBSCRIPTION_COLS}, subscription_key FROM {OPEN}"),
+        "subscription_key",
+        col_count(MESSAGE_SUBSCRIPTION_COLS),
+        &keys,
+        map_message_subscription,
     )
 }
 
 /// The correlations matching `predicates`, in projection (`rowid`) order,
-/// under `budget` (see the module docs).
+/// under `budget` (see [`candidate_keys`]).
 pub fn correlations(
     conn: &Connection,
     predicates: Vec<Predicate>,
     budget: usize,
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
-    candidates(
+    let keys = candidate_keys(conn, &CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates, budget)?;
+    fetch_by_keys(
         conn,
-        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
-        predicates,
-        budget,
-        |c, keys| {
-            fetch_by_keys(
-                c,
-                &format!("SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS}, rowid FROM {HIST}"),
-                "rowid",
-                col_count(CORRELATED_MESSAGE_SUBSCRIPTION_COLS),
-                keys,
-                map_correlated_message_subscription,
-            )
-        },
+        &format!("SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS}, rowid FROM {HIST}"),
+        "rowid",
+        col_count(CORRELATED_MESSAGE_SUBSCRIPTION_COLS),
+        &keys,
+        map_correlated_message_subscription,
     )
 }
 
-/// The consumption-time definition snapshot of one correlation (#2045), by
-/// its primary key.
-pub fn correlation_definition(
+/// The process instances among `keys` projected on this shard, in chunked
+/// keyed reads on `conn` (no per-key statement, no writer lock). Absent keys
+/// are simply missing from the result.
+pub fn process_instances_by_keys(
     conn: &Connection,
-    message_key: u64,
-    subscription_key: u64,
-) -> Result<Option<String>, ReadModelError> {
-    Ok(conn
-        .query_row(
-            "SELECT process_definition_key FROM message_correlation_definitions \
-             WHERE message_key = ?1 AND subscription_key = ?2",
-            [message_key as i64, subscription_key as i64],
-            |r| r.get(0),
-        )
-        .optional()?)
+    keys: &[u64],
+) -> Result<Vec<ProcessInstanceRow>, ReadModelError> {
+    let keys: Vec<i64> = keys.iter().map(|&k| k as i64).collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(FETCH_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let mut stmt = conn.prepare(&format!("{PROCESS_INSTANCES_SQL} WHERE key IN ({marks})"))?;
+        for row in stmt.query_map(rusqlite::params_from_iter(chunk.iter()), map_instance)? {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+/// The consumption-time definition snapshots (#2045) of the correlations
+/// `(message_key, subscription_key)` in `pairs` held on this shard, read by
+/// primary key in chunks. A pair without a snapshot is absent.
+pub fn correlation_definitions(
+    conn: &Connection,
+    pairs: &[(u64, u64)],
+) -> Result<std::collections::HashMap<(u64, u64), String>, ReadModelError> {
+    let mut out = std::collections::HashMap::with_capacity(pairs.len());
+    for chunk in pairs.chunks(FETCH_CHUNK / 2) {
+        let marks = vec!["(message_key = ? AND subscription_key = ?)"; chunk.len()].join(" OR ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT message_key, subscription_key, process_definition_key \
+             FROM message_correlation_definitions WHERE {marks}"
+        ))?;
+        let params: Vec<i64> = chunk
+            .iter()
+            .flat_map(|&(m, s)| [m as i64, s as i64])
+            .collect();
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            Ok((
+                (r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64),
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+    }
+    Ok(out)
 }
 
 #[cfg(test)]

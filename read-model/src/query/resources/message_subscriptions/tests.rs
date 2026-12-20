@@ -3,7 +3,7 @@
 
 use super::*;
 use crate::ReadStore;
-use crate::query::testing::{differential_walk, explain_spec, plan_scans, spec_matches};
+use crate::query::testing::{differential_walk, plan_scans, spec_matches};
 use crate::query::{ALL_OPS, Value};
 
 const N: i64 = 60;
@@ -232,12 +232,8 @@ fn every_declared_filter_is_served_by_an_index_never_a_table_scan() {
         c.execute_batch("ANALYZE")?;
         for resource in RESOURCES {
             for p in predicates(resource) {
-                let spec = QuerySpec {
-                    predicates: vec![p.clone()],
-                    limit: 10,
-                    ..QuerySpec::default()
-                };
-                let plan = explain_spec(c, resource, &spec)?;
+                let (sql, params) = candidate_sql(resource, vec![p.clone()], 10)?;
+                let plan = crate::query::read::explain(c, &sql, &params)?;
                 assert!(
                     !plan_scans(&plan, resource.table),
                     "{} {p:?} scans: {plan:?}",
@@ -266,11 +262,60 @@ fn a_filter_wider_than_the_budget_fails_closed() {
             correlations(c, vec![], 10),
             Err(ReadModelError::RowBudgetExceeded { budget: 10 })
         ));
-        assert_eq!(
-            open_subscriptions(c, vec![], N as usize + 1)?.len(),
-            N as usize
-        );
-        assert_eq!(correlations(c, vec![], N as usize + 1)?.len(), N as usize);
+        // One match over the budget fails closed ...
+        assert!(matches!(
+            open_subscriptions(c, vec![], N as usize - 1),
+            Err(ReadModelError::RowBudgetExceeded { .. })
+        ));
+        assert!(matches!(
+            correlations(c, vec![], N as usize - 1),
+            Err(ReadModelError::RowBudgetExceeded { .. })
+        ));
+        // ... while exactly `budget` matches fit.
+        assert_eq!(open_subscriptions(c, vec![], N as usize)?.len(), N as usize);
+        assert_eq!(correlations(c, vec![], N as usize)?.len(), N as usize);
+        Ok(())
+    });
+}
+
+#[test]
+fn unfiltered_candidate_reads_need_no_temporary_sort() {
+    with_seeded(|c| {
+        c.execute_batch("ANALYZE")?;
+        for resource in RESOURCES {
+            let (sql, params) = candidate_sql(resource, vec![], 10)?;
+            let plan = crate::query::read::explain(c, &sql, &params)?;
+            assert!(
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{} sorts: {plan:?}",
+                resource.name
+            );
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn high_partition_keys_are_matched_by_their_stored_bits() {
+    with_seeded(|c| {
+        let high: u64 = (5000u64 << 51) | 7;
+        c.execute(
+            "INSERT INTO message_subscriptions (subscription_key, instance_key, \
+             element_instance_key, element_id, message_name, correlation_key, created_at_ms) \
+             VALUES (?1, ?1, ?1, 'e', 'm', 'c', 0)",
+            [high as i64],
+        )?;
+        let got = open_subscriptions(
+            c,
+            vec![Predicate::new(
+                "messageSubscriptionKey",
+                Op::In,
+                vec![Value::Int(high as i64)],
+            )],
+            10,
+        )?;
+        assert_eq!(got.len(), 1);
+        assert_eq!(got[0].subscription_key, high);
         Ok(())
     });
 }
@@ -292,14 +337,30 @@ fn only_equality_operators_are_pushed() {
 }
 
 #[test]
-fn correlation_definition_reads_the_snapshot_by_primary_key() {
+fn correlation_definitions_read_the_snapshots_by_primary_key() {
     with_seeded(|c| {
         c.execute(
-            "INSERT INTO message_correlation_definitions VALUES (7, 8, 9, '42')",
+            "INSERT INTO message_correlation_definitions VALUES (7, 8, 9, '42'), (7, 10, 9, '43')",
             [],
         )?;
-        assert_eq!(correlation_definition(c, 7, 8)?, Some("42".into()));
-        assert_eq!(correlation_definition(c, 7, 9)?, None);
+        let got = correlation_definitions(c, &[(7, 8), (7, 9), (7, 10)])?;
+        assert_eq!(got.len(), 2);
+        assert_eq!(got.get(&(7, 8)).map(String::as_str), Some("42"));
+        assert_eq!(got.get(&(7, 10)).map(String::as_str), Some("43"));
+        // More pairs than one chunk binds.
+        let many: Vec<(u64, u64)> = (0..(FETCH_CHUNK as u64)).map(|i| (7, i)).collect();
+        assert_eq!(correlation_definitions(c, &many)?.len(), 2);
         Ok(())
     });
+}
+
+#[test]
+fn process_instances_by_keys_returns_only_present_keys() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            assert!(process_instances_by_keys(c, &[1, 2, 3])?.is_empty());
+            Ok::<_, ReadModelError>(())
+        })
+        .unwrap();
 }

@@ -9343,7 +9343,7 @@ fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefiniti
     })
 }
 
-const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
+pub(crate) const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
 /// Newest-first bounded page (`?1` = LIMIT, `?2` = OFFSET).
 const NEWEST_NEGATIVE_KEY_INSTANCES_SQL: &str = concat!(
     process_instances_select!(),
@@ -9381,7 +9381,7 @@ const SUSPENDED_PROCESS_INSTANCES_SQL: &str = concat!(
     " WHERE suspended_date_ms IS NOT NULL"
 );
 
-fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
+pub(crate) fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
     let tags_str: String = r.get(8)?;
     let tags = if tags_str.is_empty() {
         Vec::new()

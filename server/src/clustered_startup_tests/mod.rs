@@ -9719,6 +9719,32 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(items.len(), 1, "one open subscription is projected");
+    // A START_EVENT-only filter never reads the instance-scoped sources, so
+    // their row budget cannot fail it; the same budget fails a search that
+    // can return PROCESS_EVENT rows.
+    let type_filter = |t: &str| -> models::MessageSubscriptionFilter {
+        serde_json::from_value(serde_json::json!({ "messageSubscriptionType": t })).unwrap()
+    };
+    assert!(
+        server
+            .matched_message_subscriptions_within(
+                Some(&type_filter("START_EVENT")),
+                SubscriptionHistory::Include,
+                0,
+            )
+            .is_ok_and(|rows| rows.is_empty()),
+        "a start-only search skips the over-budget process-event reads"
+    );
+    assert!(
+        server
+            .matched_message_subscriptions_within(
+                Some(&type_filter("PROCESS_EVENT")),
+                SubscriptionHistory::Include,
+                0,
+            )
+            .is_err(),
+        "a process-event search reads the over-budget source"
+    );
     let sub = &items[0];
     assert_eq!(sub.element_id, "await");
     assert_eq!(sub.message_name, "OrderPlaced");

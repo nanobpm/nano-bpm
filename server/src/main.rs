@@ -18651,8 +18651,12 @@ impl ServerImpl {
         use apis::process_definition::GetProcessDefinitionMessageSubscriptionStatisticsResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows: Vec<(u64, String, Option<u64>)> = self
-            .matched_message_subscriptions(filter, SubscriptionHistory::Exclude)
+        let matched = match self.matched_message_subscriptions(filter, SubscriptionHistory::Exclude)
+        {
+            Ok(m) => m,
+            Err(n) => return Ok(search::message_subscriptions::narrow_response!(n, Resp)),
+        };
+        let rows: Vec<(u64, String, Option<u64>)> = matched
             .into_iter()
             // Only open subscriptions are active; a settled `CORRELATED` row
             // (#3211) is history.
