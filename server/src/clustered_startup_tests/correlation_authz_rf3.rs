@@ -24,8 +24,6 @@ const START_MSG: &str = "authz-rf3-start";
 const STARTER: &str = "authz-rf3-starter";
 const CATCH_MSG: &str = "authz-rf3-catch";
 const CATCHER: &str = "authz-rf3-catcher";
-/// Bound on polling for replicated identity state to reach the deciding node.
-const ROUNDS: usize = 200;
 
 fn starter() -> ProcessDefinition {
     ProcessBuilder::new(STARTER)
@@ -147,33 +145,30 @@ fn correlated(resp: &apis::message::CorrelateMessageResponse) -> bool {
     )
 }
 
-/// Polls `correlate` until `done` holds: identity state replicates
-/// asynchronously to the gateway, so the first attempts may still see the
-/// previous policy. Panics with the last answer after `ROUNDS`.
-async fn correlate_until(
+/// Correlates exactly once and asserts that first answer. The caller first
+/// waits, read-only, for every replica to apply the identity commands
+/// (`applied_barrier`), so the authorization under test is never retried:
+/// a retry would hide an earlier wrong answer and resubmit a
+/// non-idempotent write.
+async fn correlate_once(
+    nodes: &[&ServerImpl],
     gateway: &ServerImpl,
     name: &str,
     key: Option<&str>,
     what: &str,
-    done: impl Fn(&apis::message::CorrelateMessageResponse) -> bool,
+    expect: impl Fn(&apis::message::CorrelateMessageResponse) -> bool,
 ) {
-    let mut last = None;
-    for _ in 0..ROUNDS {
-        let resp = correlate(gateway, name, key).await;
-        if done(&resp) {
-            return;
-        }
-        last = Some(resp);
-        tokio::time::sleep(Duration::from_millis(25)).await;
-    }
-    panic!("{what}: last answer {last:?}");
+    applied_barrier(nodes).await;
+    let resp = correlate(gateway, name, key).await;
+    assert!(expect(&resp), "{what}: answer {resp:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn rf3_remote_message_start_is_authorized_on_the_matched_process() {
     let (n0, n1, n2, handles) = boot().await;
     enforce(&n1).await;
-    correlate_until(
+    correlate_once(
+        &[&n0, &n1, &n2],
         &n1,
         START_MSG,
         None,
@@ -188,7 +183,8 @@ async fn rf3_remote_message_start_is_authorized_on_the_matched_process() {
         PermissionType::CreateProcessInstance,
     )
     .await;
-    correlate_until(
+    correlate_once(
+        &[&n0, &n1, &n2],
         &n1,
         START_MSG,
         None,
@@ -219,7 +215,8 @@ async fn rf3_remote_subscription_is_authorized_on_the_matched_process() {
     };
     applied_barrier(&[&n0, &n1, &n2]).await;
     enforce(&n1).await;
-    correlate_until(
+    correlate_once(
+        &[&n0, &n1, &n2],
         &n1,
         CATCH_MSG,
         Some(&key),
@@ -234,7 +231,8 @@ async fn rf3_remote_subscription_is_authorized_on_the_matched_process() {
         PermissionType::UpdateProcessInstance,
     )
     .await;
-    correlate_until(
+    correlate_once(
+        &[&n0, &n1, &n2],
         &n1,
         CATCH_MSG,
         Some(&key),
