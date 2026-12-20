@@ -360,6 +360,11 @@ impl Engine {
                 P::DeleteDecisionInstance,
             )),
             Command::Identity { command, .. } => identity_requirement(command),
+            // Exporting pause / soft pause / resume (#3276,
+            // `spec/exporting.yaml`): `EXPORTER:PAUSE` on any exporter.
+            Command::SetExportingPhase { .. } => {
+                Req::Single(RequiredAuthorization::any(R::Exporter, P::Pause))
+            }
             // Engine/cluster-generated commands, distributed copies, and
             // Nano-only surfaces with no Camunda permission (documented in
             // docs/camunda-compatibility.md).
@@ -379,6 +384,20 @@ impl Engine {
         caller: Option<&crate::CallerClaims>,
     ) -> Result<(), EngineError> {
         self.authorize_command(command, caller, self.now)
+    }
+
+    /// The exporting phase as `caller` may read it (#3276 review): reading
+    /// the phase needs the same `EXPORTER:PAUSE` as changing it
+    /// (`spec/exporting.yaml`), derived from the
+    /// [`Command::SetExportingPhase`] requirement so the two cannot drift. A
+    /// refused caller gets the `FORBIDDEN` rejection and no phase.
+    pub fn authorized_exporting_phase(
+        &self,
+        caller: Option<&crate::CallerClaims>,
+    ) -> Result<crate::ExportingPhase, EngineError> {
+        let current = self.exporting_phase();
+        self.preflight_authorization(&Command::SetExportingPhase { phase: current }, caller)?;
+        Ok(current)
     }
 
     /// Runs the per-command authorization check for a client command

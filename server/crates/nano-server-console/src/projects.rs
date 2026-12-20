@@ -5336,8 +5336,7 @@ pub async fn run_data_op(
 
 /// The error an Urban app's data op returns when its toolkit has `urban data`
 /// but not `--serve` (#1836): the console has no single-shot fallback.
-const UPGRADE_URBAN_FOR_SERVE: &str =
-    "this console requires @nanobpm/urban >= 0.100.0 (`urban data --serve`); upgrade urban";
+const UPGRADE_URBAN_FOR_SERVE: &str = "this console requires @nanobpm/urban >= 0.107.6 (`urban data --serve` with the hardened SQLite datasource); upgrade urban";
 
 async fn run_data_op_inner(
     project: &str,
@@ -5504,13 +5503,16 @@ async fn run_data_op_inner(
                         .to_string(),
                 )
             })?;
-            // #1836: the console requires @nanobpm/urban >= 0.100.0, whose
+            // #1836/#3585: the console requires @nanobpm/urban >= 0.107.6
+            // (URBAN_DATA_MIN_VERSION: hardened SQLite datasource), whose
             // `urban data --serve` answers every op from the project's one
             // long-lived worker (NDJSON over stdin/stdout, CWD = the project
             // dir), so a warm worker starts no new Node process. There is no
             // spawn-per-op fallback: a `data`-capable toolkit that predates
             // `--serve` is rejected with an upgrade instruction.
-            if !super::urban::urban_supports_data_serve(&urban).await {
+            if !super::urban::urban_meets_data_min_version(&urban)
+                || !super::urban::urban_supports_data_serve(&urban).await
+            {
                 return Err(DataError::Gateway(UPGRADE_URBAN_FOR_SERVE.to_string()));
             }
             // A second probe is another async gap (#1881): revalidate.

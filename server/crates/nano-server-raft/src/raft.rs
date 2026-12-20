@@ -7123,6 +7123,24 @@ impl RaftPartition {
         self.recovering.load(Ordering::SeqCst)
     }
 
+    /// The voter ids of the membership this member recovered and currently
+    /// holds, read from the Raft core's own state. Not from `metrics()`: right
+    /// after [`bootstrap_member`](Self::bootstrap_member) returns, the metrics
+    /// may still be the initial, EMPTY snapshot until the core publishes, so a
+    /// guard reading them could see no voters at all (#3719).
+    pub async fn effective_voter_ids(&self) -> anyhow::Result<Vec<NodeId>> {
+        Ok(self
+            .raft
+            .with_raft_state(|s| {
+                s.membership_state
+                    .effective()
+                    .membership()
+                    .voter_ids()
+                    .collect()
+            })
+            .await?)
+    }
+
     /// Fails unless this member's Raft state is that of a fresh receiver: no log,
     /// a default vote, and nothing committed, applied or snapshotted.
     pub async fn ensure_fresh_receiver_state(&self) -> anyhow::Result<()> {

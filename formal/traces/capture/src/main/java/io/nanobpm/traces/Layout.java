@@ -9,6 +9,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -43,9 +44,9 @@ final class Layout {
   private static final Pattern DIAGRAM =
       Pattern.compile(
           "<([\\w.-]+:)?BPMNDiagram\\b(?:[^>]*/>|[\\s\\S]*?</\\1?BPMNDiagram\\s*>)\\s*");
-  /** CDATA sections and comments: their text is content, never markup. */
+  /** CDATA sections, comments and processing instructions: their text is never markup. */
   private static final Pattern OPAQUE =
-      Pattern.compile("<!\\[CDATA\\[[\\s\\S]*?(?:]]>|$)|<!--[\\s\\S]*?(?:-->|$)");
+      Pattern.compile("(?s)<!\\[CDATA\\[.*?]]>|<!--.*?-->|<\\?.*?\\?>");
   private static final Pattern DEFINITIONS_END =
       Pattern.compile("</([\\w.-]+:)?definitions\\s*>");
 
@@ -104,125 +105,150 @@ final class Layout {
   }
 
   /**
-   * Returns {@code xml} with complete BPMN DI covering every flow node and flow: one diagram for
-   * a collaboration, otherwise one diagram per process (each process keeps its own plane).
+   * Returns {@code xml} with complete BPMN DI covering every flow node and flow: one diagram per
+   * collaboration (its pools around the processes its participants reference, black-box pools
+   * below, and its message flows), then one diagram per process no participant references.
    */
   static String addDi(final String xml) throws IOException {
     final Document doc = parse(xml);
-    final Map<String, Box> boxes = new HashMap<>();
-    int planeY = 0;
     final List<Element> processes = children(doc.getDocumentElement(), Set.of("process"));
     if (processes.isEmpty()) {
       throw new IOException("no bpmn:process to lay out");
     }
-    final List<StringBuilder> shapes = new ArrayList<>();
-    final List<List<Element>> flows = new ArrayList<>();
-    final List<Box> roots = new ArrayList<>();
+    final Map<String, Element> byId = new LinkedHashMap<>();
     for (final Element process : processes) {
+      byId.put(process.getAttribute("id"), process);
+    }
+    final Set<String> pooled = new HashSet<>();
+    final StringBuilder di = new StringBuilder();
+    int diagrams = 0;
+    for (final Element c : children(doc.getDocumentElement(), Set.of("collaboration"))) {
+      final StringBuilder shapes = new StringBuilder();
+      final StringBuilder edges = new StringBuilder();
+      collaboration(c, byId, pooled, shapes, edges);
+      diagram(di, suffix(diagrams++), c.getAttribute("id"), shapes, edges);
+    }
+    for (final Element process : processes) {
+      if (pooled.contains(process.getAttribute("id"))) {
+        continue;
+      }
+      final Map<String, Box> boxes = new HashMap<>();
       final List<Element> own = new ArrayList<>();
       final Box root = layoutContainer(process, boxes, own);
-      root.offset(PAD, PAD + planeY);
-      roots.add(root);
-      planeY += root.h + GAP_Y;
-      final StringBuilder sb = new StringBuilder();
-      for (final Box c : root.children) {
-        emitShapes(c, sb);
-      }
-      shapes.add(sb);
-      flows.add(own);
-    }
-    final List<StringBuilder> edges = new ArrayList<>();
-    for (final List<Element> own : flows) {
-      final StringBuilder sb = new StringBuilder();
-      for (final Element f : own) {
-        final Box s = boxes.get(f.getAttribute("sourceRef"));
-        final Box t = boxes.get(f.getAttribute("targetRef"));
-        if (s == null || t == null) {
-          throw new IOException(
-              "sequence flow " + f.getAttribute("id") + " joins an element that is not laid out");
-        }
-        sb.append(edge(f.getAttribute("id"), s, t));
-      }
-      edges.add(sb);
-    }
-    final StringBuilder di = new StringBuilder();
-    final List<Element> collaborations =
-        children(doc.getDocumentElement(), Set.of("collaboration"));
-    if (!collaborations.isEmpty()) {
-      final StringBuilder allShapes = new StringBuilder();
-      final StringBuilder allEdges = new StringBuilder();
-      collaboration(collaborations, processes, roots, boxes, planeY, allShapes, allEdges);
-      for (int i = 0; i < shapes.size(); i++) {
-        allShapes.append(shapes.get(i));
-        allEdges.append(edges.get(i));
-      }
-      diagram(di, "", collaborations.get(0).getAttribute("id"), allShapes, allEdges);
-    } else {
-      for (int i = 0; i < processes.size(); i++) {
-        diagram(
-            di,
-            i == 0 ? "" : "_" + (i + 1),
-            processes.get(i).getAttribute("id"),
-            shapes.get(i),
-            edges.get(i));
-      }
+      root.offset(PAD, PAD);
+      final StringBuilder shapes = new StringBuilder();
+      final StringBuilder edges = new StringBuilder();
+      processDi(root, own, boxes, shapes, edges);
+      diagram(di, suffix(diagrams++), root.id, shapes, edges);
     }
     final String stripped = stripDiagrams(xml);
     final int end = closingDefinitions(stripped);
     if (end < 0) {
       throw new IOException("no closing definitions tag");
     }
-    return stripped.substring(0, end) + di + stripped.substring(end);
+    return stripped.substring(0, end)
+        + uniqueIds(di, modelIds(stripped))
+        + stripped.substring(end);
+  }
+
+  private static final Pattern ID_ATTR = Pattern.compile("(\\sid=\")([^\"]*)(\")");
+
+  /** Every {@code id} attribute value in the model that keeps its place (diagrams stripped). */
+  private static Set<String> modelIds(final String stripped) throws IOException {
+    final Set<String> ids = new HashSet<>();
+    final org.w3c.dom.NodeList all = parse(stripped).getElementsByTagName("*");
+    for (int i = 0; i < all.getLength(); i++) {
+      final String id = ((Element) all.item(i)).getAttribute("id");
+      if (!id.isEmpty()) {
+        ids.add(id);
+      }
+    }
+    return ids;
   }
 
   /**
-   * Emits a pool per participant (around its process's layout, or below everything for a
-   * black-box pool) and an edge per message flow, for every collaboration in the model.
+   * Gives every generated DI element (diagram, plane, shape, edge) a document-unique id: an id
+   * already taken by the model or by an earlier generated element gets the first free
+   * {@code _N} suffix (N from 2), so an element drawn in several planes, or a model id that happens
+   * to look like a generated one, never yields duplicate XML ids.
    */
-  private static void collaboration(
-      final List<Element> collaborations,
-      final List<Element> processes,
-      final List<Box> roots,
+  static String uniqueIds(final CharSequence di, final Set<String> reserved) {
+    final Set<String> used = new HashSet<>(reserved);
+    final Matcher m = ID_ATTR.matcher(di);
+    final StringBuilder out = new StringBuilder();
+    while (m.find()) {
+      String id = m.group(2);
+      for (int n = 2; !used.add(id); n++) {
+        id = m.group(2) + "_" + n;
+      }
+      m.appendReplacement(out, Matcher.quoteReplacement(m.group(1) + id + m.group(3)));
+    }
+    m.appendTail(out);
+    return out.toString();
+  }
+
+  private static String suffix(final int n) {
+    return n == 0 ? "" : "_" + (n + 1);
+  }
+
+  /** The shapes and sequence-flow edges of a laid-out process, already at its final offset. */
+  private static void processDi(
+      final Box root,
+      final List<Element> own,
       final Map<String, Box> boxes,
-      final int startY,
       final StringBuilder shapes,
       final StringBuilder edges)
       throws IOException {
-    final Map<String, Box> byProcess = new HashMap<>();
-    for (int i = 0; i < processes.size(); i++) {
-      byProcess.put(processes.get(i).getAttribute("id"), roots.get(i));
+    for (final Box c : root.children) {
+      emitShapes(c, shapes);
     }
-    int y = startY;
-    final List<Element> messageFlows = new ArrayList<>();
-    for (final Element c : collaborations) {
-      for (final Element p : children(c, Set.of("participant"))) {
-        final Box root = byProcess.remove(p.getAttribute("processRef"));
-        final Box pool = new Box(p.getAttribute("id"), "participant");
-        if (root != null) {
-          pool.x = root.x - POOL_LABEL;
-          pool.y = root.y;
-          pool.w = root.w + POOL_LABEL;
-          pool.h = root.h;
-        } else {
-          pool.x = PAD - POOL_LABEL;
-          pool.y = PAD + y;
-          pool.w = 600;
-          pool.h = 60;
-          y += pool.h + GAP_Y;
-        }
-        boxes.put(pool.id, pool);
-        shapes
-            .append("      <bpmndi:BPMNShape id=\"")
-            .append(pool.id)
-            .append("_di\" bpmnElement=\"")
-            .append(pool.id)
-            .append("\" isHorizontal=\"true\">\n        ")
-            .append(bounds(pool.x, pool.y, pool.w, pool.h))
-            .append("\n      </bpmndi:BPMNShape>\n");
+    for (final Element f : own) {
+      final Box s = boxes.get(f.getAttribute("sourceRef"));
+      final Box t = boxes.get(f.getAttribute("targetRef"));
+      if (s == null || t == null) {
+        throw new IOException(
+            "sequence flow " + f.getAttribute("id") + " joins an element that is not laid out");
       }
-      messageFlows.addAll(children(c, Set.of("messageFlow")));
+      edges.append(edge(f.getAttribute("id"), s, t));
     }
-    for (final Element f : messageFlows) {
+  }
+
+  /**
+   * Emits one collaboration's diagram content: a pool around each referenced process, laid out
+   * afresh for this plane (so a process two collaborations share is drawn completely in both, and
+   * recorded in {@code pooled} so it gets no standalone diagram), a black-box pool below them for
+   * each participant without a process, and an edge per message flow.
+   */
+  private static void collaboration(
+      final Element c,
+      final Map<String, Element> processes,
+      final Set<String> pooled,
+      final StringBuilder shapes,
+      final StringBuilder edges)
+      throws IOException {
+    final Map<String, Box> boxes = new HashMap<>();
+    final List<Element> participants = children(c, Set.of("participant"));
+    final List<Element> blackBoxes = new ArrayList<>();
+    int y = 0;
+    for (final Element p : participants) {
+      final Element process = processes.get(p.getAttribute("processRef"));
+      if (process == null) {
+        blackBoxes.add(p);
+        continue;
+      }
+      pooled.add(process.getAttribute("id"));
+      final List<Element> own = new ArrayList<>();
+      final Box root = layoutContainer(process, boxes, own);
+      root.offset(PAD, PAD + y);
+      y += root.h + GAP_Y;
+      pool(p, root.x - POOL_LABEL, root.y, root.w + POOL_LABEL, root.h, boxes, shapes);
+      processDi(root, own, boxes, shapes, edges);
+    }
+    for (final Element p : blackBoxes) {
+      pool(p, PAD - POOL_LABEL, PAD + y, 600, 60, boxes, shapes);
+      y += 60 + GAP_Y;
+    }
+    for (final Element f : children(c, Set.of("messageFlow"))) {
       final Box s = boxes.get(f.getAttribute("sourceRef"));
       final Box t = boxes.get(f.getAttribute("targetRef"));
       if (s == null || t == null) {
@@ -231,6 +257,30 @@ final class Layout {
       }
       edges.append(messageEdge(f.getAttribute("id"), s, t));
     }
+  }
+
+  private static void pool(
+      final Element p,
+      final int x,
+      final int y,
+      final int w,
+      final int h,
+      final Map<String, Box> boxes,
+      final StringBuilder shapes) {
+    final Box pool = new Box(p.getAttribute("id"), "participant");
+    pool.x = x;
+    pool.y = y;
+    pool.w = w;
+    pool.h = h;
+    boxes.put(pool.id, pool);
+    shapes
+        .append("      <bpmndi:BPMNShape id=\"")
+        .append(pool.id)
+        .append("_di\" bpmnElement=\"")
+        .append(pool.id)
+        .append("\" isHorizontal=\"true\">\n        ")
+        .append(bounds(pool.x, pool.y, pool.w, pool.h))
+        .append("\n      </bpmndi:BPMNShape>\n");
   }
 
   /** A vertical message-flow edge between two shapes in different pools. */
