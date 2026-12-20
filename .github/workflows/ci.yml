@@ -537,6 +537,14 @@ jobs:
         uses: ./.github/actions/build-tools
         with:
           mold: 'true'
+      - name: Use bash >= 4.4 on macOS (#3847)
+        # macOS ships bash 3.2; determinism-ci.sh requires >= 4.4 for
+        # inherit_errexit and refuses older bash. $GITHUB_PATH prepends, so the
+        # script's `#!/usr/bin/env bash` resolves to Homebrew's bash.
+        if: runner.os == 'macOS'
+        run: |
+          brew list bash > /dev/null 2>&1 || brew install bash
+          echo "$(brew --prefix)/bin" >> "$GITHUB_PATH"
       - name: Seed/restart cell
         run: scripts/determinism-ci.sh cell "$RUNNER_TEMP/det" ${{ matrix.profile }}
       - name: Name the cell digest
