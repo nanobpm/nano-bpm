@@ -1570,8 +1570,16 @@ impl ExporterArchive {
     /// rate-limited like the append path to [`BOUNDARY_RETRY_INTERVAL`]. A
     /// fenced writer is left alone: only the append path, under the owner
     /// check, may re-reserve after a 409.
+    ///
+    /// Ownership is checked before anything else: a follower's idle tick
+    /// (archive workers run on every replica) must neither reserve nor
+    /// change the fence state, or a shard that later becomes leader while
+    /// still idle would never retry its boundary.
     pub fn retry_pending_boundary(&mut self) {
         if self.fence == Fence::Fenced {
+            return;
+        }
+        if self.owner_check.is_some() && !self.still_owned() {
             return;
         }
         if let Err(e) = self.retry_boundary() {
@@ -3402,6 +3410,33 @@ mod tests {
         assert_eq!(paths.len(), 5, "{paths:?}");
     }
 
+    /// #3840: an idle tick on a non-owner (a follower) neither reserves nor
+    /// fences, so the shard retries its boundary once it becomes leader.
+    #[test]
+    fn an_idle_follower_tick_does_not_fence_the_writer() {
+        let owned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let check = std::sync::Arc::clone(&owned);
+        let mut a = ExporterArchive::new(
+            "http://127.0.0.1:9/archive".to_string(),
+            None,
+            4,
+            std::time::Duration::from_secs(1),
+            gens("idle-follower"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(move || {
+            check.load(std::sync::atomic::Ordering::SeqCst)
+        }))
+        .with_boundary_sink(Box::new(|_| true))
+        .with_boundary_retry_interval(std::time::Duration::ZERO);
+        a.retry_pending_boundary();
+        assert!(
+            a.fence != Fence::Fenced,
+            "a follower tick fenced the writer"
+        );
+        assert!(a.boundary_pending());
+    }
+
     /// #3840: a sink that fails once and is followed by no further appends
     /// still settles the boundary: the idle worker retries it.
     #[test]
@@ -3419,6 +3454,14 @@ mod tests {
                 ],
                 &tx,
             );
+            // Keep accepting and counting, so a re-reservation after the
+            // boundary settled is observed rather than refused.
+            while let Ok((mut sock, _)) = listener.accept() {
+                let _ = sock.write_all(
+                    b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+                let _ = tx.send(String::new());
+            }
         });
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
         let sink = std::sync::Arc::clone(&seen);
@@ -3436,7 +3479,10 @@ mod tests {
             seen.push(n);
             seen.len() > 1
         }))
-        .with_boundary_retry_interval(std::time::Duration::ZERO);
+        // A 1 s retry interval (not zero) makes the request order independent
+        // of whether the first idle tick or the append reserves first: either
+        // way the second reservation waits for the interval, after the post.
+        .with_boundary_retry_interval(std::time::Duration::from_secs(1));
         let mut b = BoundedArchive::exporter_ticking(
             a,
             std::time::Duration::from_secs(5),
@@ -3455,8 +3501,8 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(10));
         }
         assert_eq!(*seen.lock().unwrap(), vec![3, 4]);
-        // Settled: no further re-reservation.
-        std::thread::sleep(std::time::Duration::from_millis(100));
+        // Settled: no further re-reservation, even past a retry interval.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
         assert_eq!(rx.try_iter().count(), 3);
     }
 
