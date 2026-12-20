@@ -712,23 +712,44 @@ pub(crate) fn urban_toolkit_version(urban: &Path) -> ToolkitVersion {
 fn npm_toolkit_root(urban: &Path) -> Option<std::path::PathBuf> {
     let pkg = Path::new("@nanobpm").join("urban");
     let canon = |p: &Path| std::fs::canonicalize(p).unwrap_or_else(|_| p.to_path_buf());
+    // The file that actually executes. Every candidate boundary must contain
+    // it, so neither a stale sibling install nor an ancestor whose launcher
+    // links onward to a different toolkit can version it (#3585).
+    let real = std::fs::canonicalize(urban).ok()?;
+    let contains_real = |d: &Path| real.starts_with(canon(d));
+    // Hop paths are also viewed through a canonical parent, so a launcher
+    // reached via a symlinked parent directory is still recognised.
+    let views = |p: &Path| {
+        let mut v = vec![p.to_path_buf()];
+        if let (Some(parent), Some(name)) = (p.parent(), p.file_name())
+            && let Ok(cp) = std::fs::canonicalize(parent)
+        {
+            v.push(cp.join(name));
+        }
+        v
+    };
     let mut cur = urban.to_path_buf();
     for _ in 0..16 {
-        if let Some(a) = cur.ancestors().find(|a| a.ends_with(&pkg)) {
-            return Some(canon(a));
-        }
-        // A symlink launcher runs its target, so a guessed adjacent package
-        // counts only if it contains that target; otherwise follow the link
-        // (a stale sibling install must not version a different toolkit).
+        // A regular-file shim runs no link target, so its adjacent package
+        // guess stands; a symlink hop's guess must contain what it runs.
         let is_link = std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink());
-        let real = std::fs::canonicalize(&cur).ok();
-        if let Some(d) = npm_shim_targets(&cur).into_iter().find(|d| {
-            std::fs::symlink_metadata(d).is_ok()
-                && (!is_link || real.as_ref().is_some_and(|r| r.starts_with(canon(d))))
-        }) {
-            return Some(canon(&d));
+        for view in views(&cur).iter().chain(std::iter::once(&real)) {
+            if let Some(a) = view
+                .ancestors()
+                .find(|a| a.ends_with(&pkg) && contains_real(a))
+            {
+                return Some(canon(a));
+            }
+            if let Some(d) = npm_shim_targets(view)
+                .into_iter()
+                .find(|d| std::fs::symlink_metadata(d).is_ok() && (!is_link || contains_real(d)))
+            {
+                return Some(canon(&d));
+            }
         }
-        let target = std::fs::read_link(&cur).ok()?;
+        let Ok(target) = std::fs::read_link(&cur) else {
+            return None;
+        };
         cur = match cur.parent() {
             Some(parent) if target.is_relative() => parent.join(target),
             _ => target,
@@ -893,6 +914,31 @@ mod tests {
         let link_launcher = two.join("urban");
         std::os::unix::fs::symlink(old_pkg.join("dist").join("cli.js"), &link_launcher).unwrap();
         assert!(!urban_meets_data_min_version(&link_launcher));
+        // Two hops: `.bin/urban` -> a 0.107.6 package's `dist/cli.js`, which
+        // itself links to the 0.107.5 install that actually runs.
+        let hop = base.join("hop").join("node_modules");
+        let hop_pkg = hop.join("@nanobpm").join("urban");
+        std::fs::create_dir_all(hop_pkg.join("dist")).unwrap();
+        std::fs::create_dir_all(hop.join(".bin")).unwrap();
+        std::fs::write(hop_pkg.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
+        std::os::unix::fs::symlink(
+            old_pkg.join("dist").join("cli.js"),
+            hop_pkg.join("dist").join("cli.js"),
+        )
+        .unwrap();
+        let hop_shim = hop.join(".bin").join("urban");
+        std::os::unix::fs::symlink("../@nanobpm/urban/dist/cli.js", &hop_shim).unwrap();
+        assert!(!urban_meets_data_min_version(&hop_shim));
+        // A non-symlink launcher reached through a symlinked parent directory
+        // is still versioned by the npm package it lives in.
+        let alias = base.join("alias");
+        std::os::unix::fs::symlink(&old_pkg, &alias).unwrap();
+        let via_alias = alias.join("dist").join("cli.js");
+        assert!(!urban_meets_data_min_version(&via_alias));
+        std::fs::write(old_pkg.join("package.json"), "not json").unwrap();
+        assert!(!urban_meets_data_min_version(&via_alias));
+        std::fs::remove_file(old_pkg.join("package.json")).unwrap();
+        assert!(!urban_meets_data_min_version(&via_alias));
         let _ = std::fs::remove_dir_all(&base);
     }
 
