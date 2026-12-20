@@ -17,7 +17,7 @@ use crate::{
 pub fn search_user_tasks<S: ReadSource + ?Sized>(
     store: &S,
     body: Option<&models::UserTaskSearchQuery>,
-) -> models::UserTaskSearchQueryResult {
+) -> Result<models::UserTaskSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     let tasks = store.user_tasks();
     // Variable-store join for `processInstanceVariables` / `localVariables`
@@ -44,7 +44,7 @@ pub fn search_user_tasks<S: ReadSource + ?Sized>(
 
     let sorted: Vec<(u64, &readstore::UserTaskRow)> =
         matched.into_iter().map(|task| (task.key, task)).collect();
-    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()));
+    let page = query::paginate(sorted, body.and_then(|q| q.page.as_ref()))?;
     // One resolver spans the whole page so tasks sharing a parent chain walk
     // it once (mirrors the process-instance search; issue #1095).
     let roots = readstore::RootResolver::new(|k| store.process_instance(k));
@@ -53,7 +53,7 @@ pub fn search_user_tasks<S: ReadSource + ?Sized>(
         .into_iter()
         .map(|task| user_task_result(task, &roots))
         .collect();
-    models::UserTaskSearchQueryResult::new(page.response, items)
+    Ok(models::UserTaskSearchQueryResult::new(page.response, items))
 }
 
 /// The `searchUserTasks` sort projection.
@@ -686,7 +686,7 @@ mod completion_date_tests {
                 "sort": [{"field": "completionDate", "order": order}]
             }))
             .unwrap();
-            let res = super::search_user_tasks(&store, Some(&body));
+            let res = super::search_user_tasks(&store, Some(&body)).unwrap();
             let got: Vec<_> = res.items.iter().map(|t| t.completion_date).collect();
             let keys: Vec<_> = res
                 .items

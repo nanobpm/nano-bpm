@@ -263,7 +263,7 @@ macro_rules! searches {
         impl ServerImpl {$(
             pub(crate) async fn $name(&self, _claims: &RestCaller, q: &Option<models::$query>) -> Answer<models::$out> {
                 let q = q.clone();
-                Ok(self.identity_read(move |s| search::$search(s, q.as_ref())).await)
+                shared(self.identity_read(move |s| search::$search(s, q.as_ref())).await)
             }
         )*}
     };
@@ -497,9 +497,12 @@ impl ServerImpl {
         q: &Option<models::AuthorizationSearchQuery>,
     ) -> Answer<models::OwnAuthorizationSearchResult> {
         let (caller, q) = (claims.clone(), q.clone());
-        Ok(self
-            .identity_read(move |s| me::search_own_authorizations(s, caller.as_ref(), q.as_ref()))
-            .await)
+        shared(
+            self.identity_read(move |s| {
+                me::search_own_authorizations(s, caller.as_ref(), q.as_ref())
+            })
+            .await,
+        )
     }
 }
 

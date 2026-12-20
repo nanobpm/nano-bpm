@@ -10,6 +10,7 @@ mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
+mod usage_metrics_rf3;
 
 // Generous poll budget for cluster-test *preconditions* that gate on
 // background raft replication shipping a leader-durable create to a
@@ -1051,6 +1052,74 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
     let _transport = server.raft_transport_for_start().await;
     assert!(server.peers.requires_feature(F));
     assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+}
+
+/// #3558 review: a node whose recovered state EVER recorded a forced
+/// teardown continuation (#3049) requires `fanout-teardown-continuations-v1`
+/// of every peer before Raft starts, even once the continuation was cleared
+/// and the stamped log entries compacted away: its snapshot carries a
+/// `forced` flag a pre-#3049 peer would drop, running the torn-down
+/// descendants' cancellation listeners instead of discarding them. An
+/// unforced cancel continuation places no such requirement.
+#[tokio::test]
+async fn recovered_forced_teardown_requires_the_capability_before_raft_starts() {
+    use nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS as F;
+    use nanobpmn_engine_core::{Event, FanoutContinuation};
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let recorded = |forced: bool| {
+        vec![
+            Event::FanoutContinuationRecorded {
+                partition: 0,
+                key: 9,
+                continuation: FanoutContinuation::CancelInstance {
+                    instance_key: 9,
+                    operation_reference: None,
+                    forced,
+                },
+            },
+            Event::FanoutContinuationCleared {
+                partition: 0,
+                key: 9,
+            },
+        ]
+    };
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, recorded(true))],
+        topology(),
+    );
+    assert!(!server.peers.requires_feature(F), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(F));
+    assert!(
+        server
+            .required_cluster_features()
+            .await
+            .expect("probed")
+            .contains(&F)
+    );
+
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, recorded(false))],
+        topology(),
+    );
+    let _transport = server.raft_transport_for_start().await;
+    assert!(!server.peers.requires_feature(F));
+    assert!(
+        !server
+            .required_cluster_features()
+            .await
+            .expect("probed")
+            .contains(&F)
+    );
 }
 
 /// PR #1944 review: a node whose recovered state has EVER buffered a
@@ -18158,8 +18227,9 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // #2037 v2 ack output, the #2004 event-gateway runtime, the #2387
     // staged deployment install, the #2404 start-dispatch
     // acknowledgement protocol, the #2660 sticky fan-out bounds
-    // latch, the #2906 ad-hoc script tools latch and the boundary
-    // canceling-listeners latch, so all are required too.
+    // latch, the #2906 ad-hoc script tools latch, the #3049 fan-out
+    // teardown continuations latch and the boundary canceling-listeners
+    // latch, so all are required too.
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
@@ -18171,6 +18241,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
+            nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
             nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
         ])
     );

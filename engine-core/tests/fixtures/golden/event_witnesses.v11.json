@@ -328,11 +328,6 @@
     }
   },
   {
-    "BoundaryCancelingListenersActivated": {
-      "partition": 1
-    }
-  },
-  {
     "MessageCorrelationAckV2Activated": {
       "partition": 1
     }
@@ -457,6 +452,12 @@
   {
     "FanoutContinuationCleared": {
       "key": 40,
+      "partition": 0
+    }
+  },
+  {
+    "FanoutTeardownForced": {
+      "key": 41,
       "partition": 0
     }
   },

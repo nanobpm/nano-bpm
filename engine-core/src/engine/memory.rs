@@ -58,6 +58,18 @@ impl Engine {
         if !snapshot.state.pending_fanouts.is_empty() {
             snapshot.state.fanout_continuations_latched = true;
         }
+        // #3558 review: likewise a v10 snapshot can carry a pending
+        // teardown-capable continuation (forced `CancelInstance`,
+        // `DeferredStartDrain`) without `fanout_teardown_latched`; latch
+        // it from the evidence before a clear can erase it.
+        if snapshot
+            .state
+            .pending_fanouts
+            .values()
+            .any(|c| c.requires_teardown_capability())
+        {
+            snapshot.state.fanout_teardown_latched = true;
+        }
         for deployed in snapshot
             .state
             .processes
@@ -180,6 +192,7 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
@@ -1618,23 +1631,41 @@ impl Engine {
 /// fail closed) rather than fail mid-decode. Before any script tool the
 /// snapshot keeps the version the earlier latches pick.
 ///
-/// Version `11` is written once the partition has recorded the
+/// Version `11` is written once the partition has recorded a forced
+/// teardown continuation (`State::fanout_teardown_latched`, #3558). A
+/// pre-#3049 build silently drops the unknown `forced` flag of a
+/// `CancelInstance` continuation and would run the torn-down descendants'
+/// `canceling` listeners; writing v11 makes it refuse the snapshot as a
+/// typed `FormatMismatch` instead. Its migrate-by-replay fallback is fenced
+/// too: the journal carries an [`crate::Event::FanoutTeardownForced`] before
+/// the first forced record, a variant such a build rejects as
+/// `UnknownVariant` (fail closed). Before any forced teardown the snapshot
+/// keeps the version the earlier latches pick.
+///
+/// Version `12` is written once the partition has recorded the
 /// `boundary-canceling-listeners-v1` latch
 /// (`State::boundary_canceling_listeners_latched`, #3464). The payload then
 /// may carry a user task's `PendingUserTaskTransition::interrupting_boundary`,
 /// which a pre-#3464 build would silently drop (with the latch), so
 /// completing a restored canceling listener would cancel the task without
-/// ever taking the boundary's flow. Writing v11 makes such a build refuse the
+/// ever taking the boundary's flow. Writing v12 makes such a build refuse the
 /// snapshot as `FormatMismatch` and fall back to replay, which rejects the
 /// unknown `BoundaryCancelingListenersActivated` variant (fail closed). Before
 /// the latch the snapshot keeps the version the earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 11;
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 12;
 
 /// The snapshot format version written once a script-task ad-hoc tool was
-/// deployed or staged but the boundary `canceling`-listener latch was never
+/// deployed or staged, or a forced teardown continuation was recorded
+/// (#3558), but the boundary `canceling`-listener latch was never
 /// recorded (#3464): the newest format a pre-#3464 build reads. See
 /// [`SNAPSHOT_FORMAT_VERSION`].
-pub const PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION: u32 = 10;
+pub const PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION: u32 = 11;
+
+/// The snapshot format version written once a script-task ad-hoc tool was
+/// deployed or staged but no forced teardown continuation was ever recorded
+/// (#3558): the newest format a pre-#3049 build reads. See
+/// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION: u32 = 10;
 
 /// The snapshot format version written once identity revisions were
 /// depended on but no script-task ad-hoc tool ever was (#2906): the newest
@@ -1665,7 +1696,9 @@ pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 /// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the
 /// `boundary-canceling-listeners-v1` latch is recorded (#3464), else
 /// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`] once a
-/// script-task ad-hoc tool was ever deployed or staged (#2906), else
+/// forced teardown continuation was ever recorded (#3558), else
+/// [`PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION`] once a script-task
+/// ad-hoc tool was ever deployed or staged (#2906), else
 /// [`PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION`] once the state depends
 /// on identity revisions (#2803), else
 /// [`PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION`] once the enforcement
@@ -1685,12 +1718,15 @@ pub const fn snapshot_format_version(
     enforcement_policy_latched: bool,
     identity_revision_latched: bool,
     adhoc_script_tools_latched: bool,
+    fanout_teardown_latched: bool,
     boundary_canceling_listeners_latched: bool,
 ) -> u32 {
     if boundary_canceling_listeners_latched {
         SNAPSHOT_FORMAT_VERSION
-    } else if adhoc_script_tools_latched {
+    } else if fanout_teardown_latched {
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+    } else if adhoc_script_tools_latched {
+        PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
     } else if identity_revision_latched {
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
     } else if enforcement_policy_latched {
@@ -1715,6 +1751,7 @@ impl State {
             self.enforcement_policy_required(),
             self.identity_revision_required(),
             self.adhoc_script_tools_latched,
+            self.fanout_teardown_latched,
             self.boundary_canceling_listeners_latched,
         )
     }

@@ -7631,7 +7631,7 @@ fn script_tool_deploy_requires_the_script_tools_mark() {
         assert!(engine.adhoc_script_tools_required(), "the latch is set");
         assert_eq!(
             engine.state().snapshot_format_version(),
-            crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+            crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
         );
     }
     let plain_cmd = Command::DeployProcess(plain);
@@ -7642,7 +7642,7 @@ fn script_tool_deploy_requires_the_script_tools_mark() {
     assert!(!engine.adhoc_script_tools_required());
     assert!(
         engine.state().snapshot_format_version()
-            < crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+            < crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
     );
 }
 
@@ -7870,7 +7870,7 @@ fn adhoc_seeded_service_only_activation_latches_the_fence() {
     engine.apply_command(Command::DeployProcess(def)).unwrap();
     create_instance_key(&mut engine, "p");
     let before = engine.state().snapshot_format_version();
-    assert!(before < crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION);
+    assert!(before < crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION);
     assert!(!engine.adhoc_script_tools_required());
     let agent = engine
         .activate_jobs("agent", "W", 10, 1_000, 0)
@@ -7903,7 +7903,7 @@ fn adhoc_seeded_service_only_activation_latches_the_fence() {
     assert!(engine.adhoc_script_tools_required(), "seeded state latches");
     assert_eq!(
         engine.state().snapshot_format_version(),
-        crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+        crate::PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
     );
     // An empty seed (unmarked engine, legacy record) does not latch.
     let empty = Event::AdHocToolActivated {
