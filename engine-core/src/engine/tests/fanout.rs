@@ -2794,7 +2794,7 @@ fn scope_teardown_latches_the_teardown_fence() {
     assert!(state.fanout_teardown_latched, "the fence is one-way");
     assert_eq!(
         state.snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
     );
 }
 
