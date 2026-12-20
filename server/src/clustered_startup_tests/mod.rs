@@ -27765,3 +27765,37 @@ async fn queued_promotion_retry_does_not_retire_a_receiver_installed_meanwhile()
     );
     parity_shutdown(nodes, serve).await;
 }
+
+/// #3479 review: the INITIAL adoption's receiver rebuild, queued behind a
+/// recovery holding the partition rebuild lock that installs a receiver and
+/// clears the adoption mark, must not retire that receiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_initial_adoption_does_not_retire_a_receiver_installed_meanwhile() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    let held = n0.partition_rebuild_lock(0).lock_owned().await;
+    let adoption = {
+        let server = n0.clone();
+        tokio::spawn(async move { server.handle_promotion(0, 50, 1).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !adoption.is_finished(),
+        "the adoption's rebuild must queue on the rebuild lock"
+    );
+    assert!(n0.promotion_adoption_pending(0));
+    // The lock holder (a recovery) installs a group, clearing the mark.
+    let installed = n0.raft.get(0).expect("partition 0 group");
+    let token = n0.promotion_adoption_token(0);
+    n0.install_raft_group(0, installed.clone(), token);
+    assert!(!n0.promotion_adoption_pending(0));
+    drop(held);
+    adoption.await.expect("adoption task");
+    let live = n0.raft.get(0).expect("partition 0 group");
+    assert!(
+        std::sync::Arc::ptr_eq(&installed, &live),
+        "the queued initial adoption must not retire the receiver installed meanwhile"
+    );
+    parity_shutdown(nodes, serve).await;
+}

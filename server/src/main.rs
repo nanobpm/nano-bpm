@@ -27879,7 +27879,7 @@ impl ServerImpl {
         // Fence decision under the lock: wins(epoch, leader) iff strictly newer, or
         // same epoch with a lower node id. `cur_leader` defaults to u64::MAX so any
         // real promotion at epoch >= 1 beats the implicit (0, _) incumbent state.
-        let (adopt, i_lead_here) = {
+        let (adopt, i_lead_here, adopted_generation) = {
             let mut map = self
                 .promotion_epoch
                 .lock()
@@ -27889,6 +27889,7 @@ impl ServerImpl {
             let wins = crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node);
             if wins {
                 map.insert(p, (epoch, leader_node));
+                let mut adopted_generation = 0;
                 if leader_node != me {
                     // Marked under the epoch lock, so no fence can read the
                     // new epoch on the old group without seeing the mark.
@@ -27900,10 +27901,11 @@ impl ServerImpl {
                         .lock()
                         .unwrap_or_else(|e| e.into_inner())
                         .insert(p, generation);
+                    adopted_generation = generation;
                 }
-                (true, false)
+                (true, false, adopted_generation)
             } else {
-                (false, cur_epoch == epoch && cur_leader == me)
+                (false, cur_epoch == epoch && cur_leader == me, 0)
             }
         };
 
@@ -27965,8 +27967,14 @@ impl ServerImpl {
         }
         // Rebuild our member for `p` as a fresh receiver so the new leader can
         // replicate to us (a learner of the OLD group would reject the new leader's
-        // lower-term, fresh log). No initialize: we only receive.
-        if self.rebuild_as_receiver(p, leader_node).await {
+        // lower-term, fresh log). No initialize: we only receive. Pinned to
+        // THIS adoption (#3479 review): a recovery that takes the rebuild lock
+        // first may install a receiver and clear the mark; this rebuild must
+        // then not retire it.
+        if self
+            .rebuild_as_receiver_for(p, leader_node, Some((epoch, adopted_generation)))
+            .await
+        {
             tracing::info!(
                 "leader-durable: node {me} rejoined partition {p} as a learner of node {leader_node} (epoch {epoch})"
             );
