@@ -2099,17 +2099,20 @@ impl Engine {
         element_id: &str,
         boundary_element_id: &str,
     ) -> Option<Vec<Event>> {
+        // Neither latched nor enabled: the gate is synchronous whatever the
+        // chain count, so skip the collectors entirely (#3464 review).
+        if !self.state.boundary_canceling_listeners_latched
+            && !self.boundary_canceling_listeners_envelope
+        {
+            return None;
+        }
         // Collector: the resting tasks under the element and their first
-        // `canceling` listener.
+        // `canceling` listener, walked from the instance-scoped live index so
+        // the cost follows the instance's live work, not partition history.
         let resting: Vec<(Key, Key, String)> = self
             .state
-            .user_tasks
-            .values()
-            .filter(|t| {
-                t.instance_key == instance_key
-                    && t.state == state::UserTaskState::Created
-                    && t.pending.is_none()
-            })
+            .live_user_tasks_of(instance_key)
+            .filter(|t| t.pending.is_none())
             .map(|t| (t.key, t.element_instance_key, t.element_id.clone()))
             .collect();
         let mut starts = Vec::new();
@@ -2139,9 +2142,7 @@ impl Engine {
         // outer interruption tears the inner element down anyway.
         let adopted: Vec<(Key, state::PendingUserTaskTransition)> = self
             .state
-            .user_tasks
-            .values()
-            .filter(|t| t.instance_key == instance_key)
+            .canceling_user_tasks_of(instance_key)
             .filter_map(|t| {
                 let p = t.pending.as_ref()?;
                 (p.event_type == crate::model::TaskListenerEventType::Canceling
@@ -2216,6 +2217,23 @@ impl Engine {
             ));
         }
         Some(events)
+    }
+
+    /// Whether `job` is ordinary work frozen by a deferred interrupting
+    /// boundary (#3464): it sits in the boundary's frozen scope and is not a
+    /// `canceling` task-listener job (the only work that may advance there).
+    /// The single eligibility rule shared by job selection
+    /// (`select_activatable_job_keys`) and the replicated activation apply,
+    /// so a worker never leases interrupted work whose completion would be
+    /// rejected.
+    pub(crate) fn job_frozen_by_deferred_boundary(&self, job: &crate::state::Job) -> bool {
+        !matches!(
+            job.kind,
+            crate::state::JobKind::TaskListener {
+                event_type: crate::model::TaskListenerEventType::Canceling,
+                ..
+            }
+        ) && self.in_deferred_boundary_scope(job.instance_key, job.element_instance_key)
     }
 
     /// Rejects an externally-driven command that would advance ordinary work

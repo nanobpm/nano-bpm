@@ -7960,6 +7960,11 @@ impl Engine {
             if self.element_is_halted(instance_key, job.element_instance_key) {
                 continue;
             }
+            // Interrupted work under a deferred boundary is never leased
+            // (#3464); the same rule as selection.
+            if self.job_frozen_by_deferred_boundary(job) {
+                continue;
+            }
             // Consuming replicated keys makes issuance deterministic. Replay
             // restores this reservation through Event::max_key.
             let lease_token = options

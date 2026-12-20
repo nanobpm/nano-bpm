@@ -873,6 +873,25 @@ fn ordinary_job_outcomes_during_deferral_are_rejected() {
     }
 }
 
+/// Review of #3464: a sibling ordinary job still `Created` when the boundary
+/// defers must not be leased while the canceling chains run — a worker would
+/// execute interrupted work whose completion is then rejected. The canceling
+/// listener jobs themselves stay activatable.
+#[test]
+fn ordinary_job_in_deferred_scope_is_not_activatable() {
+    let (mut engine, mut journal) = engine_with(nested_error_def(), true);
+    let inst = start(&mut engine, &mut journal);
+    let fired = engine.trigger_timers(6_000);
+    assert_eq!(listener_jobs(&fired), 2, "{fired:?}");
+    let leased = engine.activate_jobs("work", "test-worker", 10, 60_000, 6_000);
+    assert!(leased.is_empty(), "{leased:?}");
+    let jobs = listener_jobs_by_element(&mut engine);
+    complete(&mut engine, &jobs, "a");
+    let done = complete(&mut engine, &jobs, "b");
+    assert!(activated(&done, "te"), "{done:?}");
+    assert!(completed_via(&engine, inst));
+}
+
 /// Review of #3464: a canceling listener job may only *complete* during the
 /// deferral. Throwing an error from it could be caught by a nested error
 /// boundary and tear the scope down without advancing the chain, losing the
