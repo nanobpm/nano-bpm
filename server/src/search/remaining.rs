@@ -463,7 +463,7 @@ pub(crate) mod incidents_layer {
     /// Upper bound on page-selection reads per search (the first plus
     /// refills after revalidation drops rows), so a stream of concurrent
     /// resolutions cannot make one request loop unboundedly.
-    const MAX_REFILLS: usize = 4;
+    pub(crate) const MAX_REFILLS: usize = 4;
 
     #[derive(Debug)]
     pub(crate) enum LayerError {
@@ -695,7 +695,12 @@ pub(crate) mod incidents_layer {
         let mut rows: Vec<IncidentRow> = Vec::new();
         let mut cursor = cursor;
         let mut refills = 0usize;
-        while limit > 0 && rows.len() < limit && refills < MAX_REFILLS {
+        // The refill cap bounds reads for a short page, but never applies to
+        // an empty one: a page that ends empty has no row to carry the end
+        // cursor (a cursor must name a live matching row), so the client
+        // would stop paging while matching rows remain. Each refill resumes
+        // strictly after the previous selection, so this always terminates.
+        while limit > 0 && rows.len() < limit && (refills < MAX_REFILLS || rows.is_empty()) {
             refills += 1;
             let want = limit - rows.len();
             let spec = QuerySpec {
@@ -958,6 +963,9 @@ mod incidents_layer_tests {
         /// same moment, so its selected rows vanish before the fetch.
         delete_instance: Option<u64>,
         calls: std::cell::Cell<usize>,
+        /// Page selections (after the count) whose every selected incident
+        /// is resolved before the fetch.
+        resolve_selected: usize,
     }
 
     /// The view the `ReadSource` impl delegates to: every read goes to the
@@ -989,6 +997,23 @@ mod incidents_layer_tests {
             let this = self.0;
             let out = this.store.select_keys(resource, spec, opts, residual);
             this.calls.set(this.calls.get() + 1);
+            if this.calls.get() >= 2
+                && this.calls.get() < 2 + this.resolve_selected
+                && let Ok((page, _)) = &out
+            {
+                for &k in &page.items {
+                    let k = k as u64;
+                    this.store
+                        .export(&[&Event::IncidentResolved {
+                            incident_key: k,
+                            instance_key: 100 + k % 4,
+                            job_key: None,
+                            resolved_at: 99_999,
+                            operation_reference: None,
+                        }])
+                        .unwrap();
+                }
+            }
             if this.calls.get() == 2 {
                 this.store
                     .export(&[&Event::IncidentResolved {
@@ -1020,6 +1045,7 @@ mod incidents_layer_tests {
             incident: 1,
             delete_instance: None,
             calls: std::cell::Cell::new(0),
+            resolve_selected: 0,
         };
         let q = body(
             &json!({ "state": "ACTIVE" }),
@@ -1046,6 +1072,7 @@ mod incidents_layer_tests {
             incident: 1,
             delete_instance: None,
             calls: std::cell::Cell::new(0),
+            resolve_selected: 0,
         };
         let q = body(
             &json!({ "state": "ACTIVE" }),
@@ -1072,6 +1099,7 @@ mod incidents_layer_tests {
             incident: 1,
             delete_instance: Some(102),
             calls: std::cell::Cell::new(0),
+            resolve_selected: 0,
         };
         let q = body(
             &json!({ "state": "ACTIVE" }),
@@ -1099,6 +1127,7 @@ mod incidents_layer_tests {
             incident: 3,
             delete_instance: Some(101),
             calls: std::cell::Cell::new(0),
+            resolve_selected: 0,
         };
         let q = body(
             &json!({ "state": "ACTIVE" }),
@@ -1111,6 +1140,31 @@ mod incidents_layer_tests {
         assert_eq!(items.len(), 1, "{v}");
         assert_eq!(items[0]["state"], "ACTIVE", "{v}");
         assert_ne!(items[0]["incidentKey"], "1", "{v}");
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
+    }
+
+    /// Every selection of more refills than the cap is resolved before the
+    /// fetch: the page still never ends empty with a null cursor while
+    /// ACTIVE incidents remain.
+    #[test]
+    fn active_page_never_ends_empty_when_every_refill_is_dropped() {
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 0,
+            delete_instance: None,
+            calls: std::cell::Cell::new(0),
+            resolve_selected: incidents_layer::MAX_REFILLS + 1,
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 1 }),
+        );
+        let (res, _) = incidents_layer::search(&racy, Some(&q)).unwrap().unwrap();
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{v}");
+        assert_eq!(items[0]["state"], "ACTIVE", "{v}");
         assert!(!v["page"]["endCursor"].is_null(), "{v}");
     }
 }
