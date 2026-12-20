@@ -9905,6 +9905,32 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     assert_eq!(items.len(), 1, "one open subscription is projected");
+    // A START_EVENT-only filter never reads the instance-scoped sources, so
+    // their row budget cannot fail it; the same budget fails a search that
+    // can return PROCESS_EVENT rows.
+    let type_filter = |t: &str| -> models::MessageSubscriptionFilter {
+        serde_json::from_value(serde_json::json!({ "messageSubscriptionType": t })).unwrap()
+    };
+    assert!(
+        server
+            .matched_message_subscriptions_within(
+                Some(&type_filter("START_EVENT")),
+                SubscriptionHistory::Include,
+                0,
+            )
+            .is_ok_and(|rows| rows.is_empty()),
+        "a start-only search skips the over-budget process-event reads"
+    );
+    assert!(
+        server
+            .matched_message_subscriptions_within(
+                Some(&type_filter("PROCESS_EVENT")),
+                SubscriptionHistory::Include,
+                0,
+            )
+            .is_err(),
+        "a process-event search reads the over-budget source"
+    );
     let sub = &items[0];
     assert_eq!(sub.element_id, "await");
     assert_eq!(sub.message_name, "OrderPlaced");
@@ -9964,6 +9990,34 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
         panic!("expected a 200 result");
     };
     assert!(result.items.is_empty());
+
+    // A `messageName.$in` that fills the per-statement parameter bound
+    // (999 values, leaving no slot for `LIMIT`): the unbudgeted statistics
+    // read falls back to the in-memory matcher and still answers exactly,
+    // while the budgeted search route rejects it (400).
+    let mut names: Vec<String> = (0..998).map(|i| format!("other-{i}")).collect();
+    names.push("OrderPlaced".to_string());
+    let wide = models::MessageSubscriptionFilter {
+        message_name: Some(models::StringFilterProperty::AdvancedStringFilter(
+            models::AdvancedStringFilter {
+                dollar_in: Some(names),
+                ..models::AdvancedStringFilter::new()
+            },
+        )),
+        ..models::MessageSubscriptionFilter::new()
+    };
+    let matched = server
+        .matched_message_subscriptions(Some(&wide), SubscriptionHistory::Exclude)
+        .unwrap_or_else(|_| panic!("the statistics read must not reject a 999-value filter"));
+    assert_eq!(
+        matched.iter().filter(|e| !e.is_start_event).count(),
+        1,
+        "the in-memory matcher still applies the whole filter"
+    );
+    assert!(matches!(
+        server.matched_message_subscriptions_within(Some(&wide), SubscriptionHistory::Exclude, 100),
+        Err(crate::search::message_subscriptions::NarrowFilter::TooManyValues(_))
+    ));
 
     // Helper: run one filter and return how many rows it matches.
     async fn count(server: &ServerImpl, filter: models::MessageSubscriptionFilter) -> usize {
