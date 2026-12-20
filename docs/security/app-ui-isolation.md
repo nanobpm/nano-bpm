@@ -89,6 +89,21 @@ Set `[security.console] app-origin`. The gateway then:
   same console session; any other value is ignored and a new one is set at
   redemption. The proxy never forwards `__Host-nano_app`,
   `__Host-nano_app_boot` or `nano_app` to the app.
+- **One console hostname per browser at a time.** The app origin holds one
+  credential cookie per browser, shared by every console hostname the gateway
+  serves. While that credential's grants belong to a live console session on
+  one console hostname, opening an app from a console on another hostname is
+  refused (`409`, a page asking the user to sign out of the first console), so
+  an app frame still open in the first console can never act as the second
+  console's account.
+- **Deadlines on a monotonic clock.** Handoffs (60 s) and first-time
+  credentials expire on elapsed time, not the wall clock, so a gateway clock
+  stepped backward never keeps an unused handoff valid. The console session's
+  own expiry stays wall-clock.
+- **Signed-out deep links.** Opening a bookmarked app deep link while signed
+  out offers sign-in, then returns to the console's app view with the
+  validated landing path (`/console/apps/<name>?next=…`), so the app opens at
+  the bookmarked page rather than its default page.
 - **Moves browsers off the console origin.** A browser request (one with a
   `Sec-Fetch-*` header or the console session cookie) to
   `/console/app-view/…` on the console origin is redirected (`GET`, `303`) into

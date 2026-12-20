@@ -23,6 +23,7 @@ import {
   appEmbedState,
   appFrameOrigin,
   appFrameSrc,
+  appLandingSrc,
   appFrameReferrerPolicy,
 } from "../lib/appViewOrigin";
 import { decideAppViewMessage, isOnAppRoute } from "../lib/appViewMessage";
@@ -537,7 +538,15 @@ export default function AppView({
     }
     return appViewBase;
   })();
-  const frameSrc = appFrameSrc(name, appSrc, appOrigin);
+  // A signed-out deep link returns here with its landing path in `next`
+  // (issue #3747); it wins over the manifest landing path when confined.
+  const landingSrc = appLandingSrc(
+    name,
+    appSrc,
+    window.location.search,
+    window.location.origin,
+  );
+  const frameSrc = appFrameSrc(name, landingSrc, appOrigin);
   // An app-shipped image icon is served path-guarded from the icon route;
   // bundled glyph names are a rail-only concern. Classification + themed
   // rendering are shared with the rail via `isAssetIcon` / `AppIcon` (single

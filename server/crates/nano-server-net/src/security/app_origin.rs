@@ -108,6 +108,43 @@ pub const MAX_APP_SESSIONS_PER_SESSION: usize = 32;
 /// At most this many app sessions: every console session's budget fits.
 pub const MAX_APP_SESSIONS: usize = super::session::MAX_SESSIONS * MAX_APP_SESSIONS_PER_SESSION;
 
+/// The two clocks a handoff step reads (#3747). `wall` (seconds since the
+/// epoch) checks the console session, whose expiry is wall-clock; `mono`
+/// (seconds on a monotonic clock) times the handoff and first-time
+/// credential deadlines, so a wall clock stepped backward can never keep an
+/// unused handoff valid past its TTL.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Now {
+    /// Seconds since the epoch.
+    pub wall: u64,
+    /// Seconds on the process's monotonic clock.
+    pub mono: u64,
+}
+
+impl Now {
+    /// Both clocks, read now.
+    pub fn current() -> Self {
+        Self {
+            wall: now_secs(),
+            mono: mono_secs(),
+        }
+    }
+
+    /// Both clocks at `t` (tests: wall and elapsed time move together).
+    #[cfg(test)]
+    pub(crate) fn same(t: u64) -> Self {
+        Self { wall: t, mono: t }
+    }
+}
+
+/// Seconds elapsed on a monotonic clock since its first read in this process.
+fn mono_secs() -> u64 {
+    static BASE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    BASE.get_or_init(std::time::Instant::now)
+        .elapsed()
+        .as_secs()
+}
+
 /// The configured app origin: `scheme://host[:port]`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AppOrigin {
@@ -278,6 +315,7 @@ struct Handoff {
     /// The console session it was minted from (its key, never its cookie).
     session: SessionKey,
     app: String,
+    /// Monotonic deadline (see [`Now`]).
     expires_at: u64,
     /// `scheme://host` of the console that started it (`begin` returns there).
     console_origin: String,
@@ -317,6 +355,9 @@ struct Handoffs {
     /// Each reuse extends it by the TTL, so it outlives every handoff bound
     /// to it.
     fresh: HashMap<SessionKey, Fresh>,
+    /// The latest monotonic reading seen under the lock (see
+    /// [`Handoffs::tick`]).
+    mono: u64,
 }
 
 /// One console session's first-time credentials.
@@ -330,7 +371,7 @@ struct Fresh {
     /// later redemptions bound to `boot` reuse it. Never handed out by
     /// `begin`.
     cred: Option<String>,
-    /// When it lapses.
+    /// When it lapses (monotonic, see [`Now`]).
     until: u64,
 }
 
@@ -342,11 +383,20 @@ impl std::fmt::Debug for Handoffs {
             .field("by_session", &self.by_session.len())
             .field("expiry", &self.expiry.len())
             .field("fresh", &self.fresh.len())
+            .field("mono", &self.mono)
             .finish()
     }
 }
 
 impl Handoffs {
+    /// The monotonic time of a step that reads `mono`, taken under the lock:
+    /// never earlier than any step before it, so deadlines enter the expiry
+    /// queue in order even when two callers read the clock out of order.
+    fn tick(&mut self, mono: u64) -> u64 {
+        self.mono = self.mono.max(mono);
+        self.mono
+    }
+
     fn insert(&mut self, slot: [u8; 32], mut h: Handoff) {
         h.handle = slot;
         self.handles.insert(slot, slot);
@@ -467,6 +517,19 @@ struct AppSession {
     /// it lives only as long.
     session: SessionKey,
     app: String,
+    /// The digest of the browser credential holding it.
+    cred: [u8; 32],
+}
+
+/// Who holds a browser credential's grants: one console session, at one
+/// console origin (a credential only ever gains grants of the session it was
+/// minted for, see [`AppSessions::bind_begin`]).
+#[derive(Debug)]
+struct Owner {
+    session: SessionKey,
+    console_origin: String,
+    /// How many grants it holds.
+    grants: usize,
 }
 
 /// App sessions, indexed by console session so the per-session and per-app
@@ -477,11 +540,61 @@ struct Apps {
     /// Each console session's app credentials, oldest first (at most
     /// [`MAX_APP_SESSIONS_PER_SESSION`]).
     by_session: HashMap<SessionKey, VecDeque<([u8; 32], String)>>,
+    /// Credential digest -> the console session holding its grants
+    /// (#3747: one browser signed in to two console hostnames).
+    owners: HashMap<[u8; 32], Owner>,
 }
 
 impl Apps {
+    /// Drops grant `id` from `by_id` and its credential's owner count.
+    fn drop_id(&mut self, id: &[u8; 32]) -> Option<AppSession> {
+        let e = self.by_id.remove(id)?;
+        if let Some(o) = self.owners.get_mut(&e.cred) {
+            o.grants = o.grants.saturating_sub(1);
+            if o.grants == 0 {
+                self.owners.remove(&e.cred);
+            }
+        }
+        Some(e)
+    }
+
+    /// Records grant `id` of credential digest `cred` for `app`, minted from
+    /// console session `session` at `console_origin`.
+    fn add(
+        &mut self,
+        id: [u8; 32],
+        cred: [u8; 32],
+        session: SessionKey,
+        console_origin: &str,
+        app: &str,
+    ) {
+        // A credential only ever gains grants of one console session: `begin`
+        // reuses it only for the session holding its grants, and a bootstrap
+        // redemption always mints a new one.
+        let o = self.owners.entry(cred).or_insert_with(|| Owner {
+            session,
+            console_origin: console_origin.to_string(),
+            grants: 0,
+        });
+        o.session = session;
+        o.console_origin = console_origin.to_string();
+        o.grants = o.grants.saturating_add(1);
+        self.by_id.insert(
+            id,
+            AppSession {
+                session,
+                app: app.to_string(),
+                cred,
+            },
+        );
+        self.by_session
+            .entry(session)
+            .or_default()
+            .push_back((id, app.to_string()));
+    }
+
     fn remove(&mut self, id: &[u8; 32]) {
-        let Some(e) = self.by_id.remove(id) else {
+        let Some(e) = self.drop_id(id) else {
             return;
         };
         if let Some(q) = self.by_session.get_mut(&e.session) {
@@ -495,7 +608,7 @@ impl Apps {
     /// Drops every credential of console session `key`.
     fn remove_session(&mut self, key: &SessionKey) {
         for (id, _) in self.by_session.remove(key).unwrap_or_default() {
-            self.by_id.remove(&id);
+            self.drop_id(&id);
         }
     }
 
@@ -525,7 +638,7 @@ impl Apps {
             self.by_session.remove(key);
         }
         for id in dropped {
-            self.by_id.remove(&id);
+            self.drop_id(&id);
         }
     }
 }
@@ -558,18 +671,21 @@ impl AppSessions {
     /// Step 1: records a handoff for console session `session_id`, app `app`
     /// and the console at `console_origin`, and returns its `begin` handle,
     /// or `None` when the session is not live or too many are in flight.
-    pub fn mint_at(
+    pub fn mint(
         &self,
         session_id: &str,
         app: &str,
         console_origin: &str,
-        now: u64,
+        now: Now,
     ) -> Option<String> {
         let key = SessionKey::of(session_id);
-        self.console.lookup_key_at(&key, now)?;
+        self.console.lookup_key_at(&key, now.wall)?;
         let token = random_token(32)?;
         let mut h = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
-        h.sweep(now);
+        // The deadline is assigned under the lock, from a reading no earlier
+        // than any before it, so the expiry queue stays in deadline order.
+        let mono = h.tick(now.mono);
+        h.sweep(mono);
         // Drop this session's oldest beyond its budget.
         while h
             .by_session
@@ -589,7 +705,7 @@ impl AppSessions {
             let dead: Vec<SessionKey> = h
                 .by_session
                 .keys()
-                .filter(|k| console.lookup_key_at(k, now).is_none())
+                .filter(|k| console.lookup_key_at(k, now.wall).is_none())
                 .copied()
                 .collect();
             for k in &dead {
@@ -606,7 +722,7 @@ impl AppSessions {
             Handoff {
                 session: key,
                 app: app.to_string(),
-                expires_at: now.saturating_add(HANDOFF_TTL_SECS),
+                expires_at: mono.saturating_add(HANDOFF_TTL_SECS),
                 console_origin: console_origin.to_string(),
                 stage: Stage::Begun,
                 browser: None,
@@ -620,16 +736,16 @@ impl AppSessions {
     /// Consumes the handoff keyed by `handle` (even on mismatch) and returns
     /// it when it is at `stage`, for `app`, unexpired and its console session
     /// is live.
-    fn take(&self, handle: &str, stage: Stage, app: &str, now: u64) -> Option<Handoff> {
-        let h = self
-            .handoffs
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove_handle(&digest(handle))?;
-        if h.stage != stage || h.expires_at <= now || h.app != app {
+    fn take(&self, handle: &str, stage: Stage, app: &str, now: Now) -> Option<Handoff> {
+        let (h, mono) = {
+            let mut t = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
+            let mono = t.tick(now.mono);
+            (t.remove_handle(&digest(handle))?, mono)
+        };
+        if h.stage != stage || h.expires_at <= mono || h.app != app {
             return None;
         }
-        self.console.lookup_key_at(&h.session, now)?;
+        self.console.lookup_key_at(&h.session, now.wall)?;
         Some(h)
     }
 
@@ -644,17 +760,18 @@ impl AppSessions {
         from: Stage,
         to: Stage,
         app: &str,
-        now: u64,
+        now: Now,
         check: impl FnOnce(&mut Handoff) -> bool,
     ) -> Option<(String, String)> {
         let next = random_token(32)?;
         let old = digest(handle);
         let mut t = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
+        let mono = t.tick(now.mono);
         let ok = t.get_handle(&old).is_some_and(|h| {
             h.stage == from
-                && h.expires_at > now
+                && h.expires_at > mono
                 && h.app == app
-                && self.console.lookup_key_at(&h.session, now).is_some()
+                && self.console.lookup_key_at(&h.session, now.wall).is_some()
         });
         let mut advanced = None;
         if ok
@@ -685,10 +802,17 @@ impl AppSessions {
         now: u64,
     ) -> Option<(String, String)> {
         let bound = digest(browser);
-        self.advance(handle, Stage::Begun, Stage::Bound, app, now, |h| {
-            h.browser = Some(bound);
-            true
-        })
+        self.advance(
+            handle,
+            Stage::Begun,
+            Stage::Bound,
+            app,
+            Now::same(now),
+            |h| {
+                h.browser = Some(bound);
+                true
+            },
+        )
     }
 
     /// [`Self::bind_begin_at`] for a browser holding no credential (tests).
@@ -699,7 +823,8 @@ impl AppSessions {
         app: &str,
         now: u64,
     ) -> Option<(String, String, String)> {
-        self.bind_begin_at(handle, app, None, now)
+        self.bind_begin(handle, app, None, Now::same(now))
+            .ok()
             .map(|(back, origin, cred, _)| (back, origin, cred))
     }
 
@@ -718,41 +843,74 @@ impl AppSessions {
     /// browser holds the console session. One lock covers the lookup, the
     /// choice and the bind, so overlapping first-time `begin`s of one console
     /// session always get the same bootstrap.
-    pub fn bind_begin_at(
+    ///
+    /// The app origin holds one credential cookie per browser, shared by
+    /// every console hostname the gateway serves. When `existing` holds the
+    /// grants of another live console session started at a different console
+    /// origin, the handoff is refused ([`BindRefusal::OtherConsole`]):
+    /// replacing the cookie would make an app frame still open in that
+    /// console act as this session's account (#3747).
+    pub fn bind_begin(
         &self,
         handle: &str,
         app: &str,
         existing: Option<&str>,
-        now: u64,
-    ) -> Option<(String, String, String, bool)> {
-        let next = random_token(32)?;
-        let candidate = random_token(32)?;
+        now: Now,
+    ) -> Result<(String, String, String, bool), BindRefusal> {
+        let next = random_token(32).ok_or(BindRefusal::Invalid)?;
+        let candidate = random_token(32).ok_or(BindRefusal::Invalid)?;
         let old = digest(handle);
         let mut t = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
-        let key = t
+        let mono = t.tick(now.mono);
+        let found = t
             .get_handle(&old)
             .filter(|h| {
                 h.stage == Stage::Begun
-                    && h.expires_at > now
+                    && h.expires_at > mono
                     && h.app == app
-                    && self.console.lookup_key_at(&h.session, now).is_some()
+                    && self.console.lookup_key_at(&h.session, now.wall).is_some()
             })
-            .map(|h| h.session);
-        let Some(key) = key else {
+            .map(|h| (h.session, h.console_origin.clone()));
+        let Some((key, console_origin)) = found else {
             t.remove_handle(&old);
-            return None;
+            return Err(BindRefusal::Invalid);
         };
         let owned = existing.filter(|b| self.holds_grant_of(b, &key));
+        if owned.is_none()
+            && let Some(other) =
+                existing.and_then(|b| self.foreign_owner(b, &key, &console_origin, now.wall))
+        {
+            t.remove_handle(&old);
+            return Err(BindRefusal::OtherConsole(other));
+        }
         let (cred, boot) = match owned {
             Some(b) => (b.to_string(), false),
-            None => (t.fresh_boot(key, candidate, now), true),
+            None => (t.fresh_boot(key, candidate, mono), true),
         };
-        let h = t.rekey(&old, digest(&next))?;
+        let h = t.rekey(&old, digest(&next)).ok_or(BindRefusal::Invalid)?;
         h.browser = Some(digest(&cred));
         h.boot = boot;
         h.stage = Stage::Bound;
         let origin = h.console_origin.clone();
-        Some((next, origin, cred, boot))
+        Ok((next, origin, cred, boot))
+    }
+
+    /// The console origin of the live console session other than `key`, at a
+    /// console origin other than `console_origin`, that holds browser
+    /// credential `browser`'s grants. Lock order: handoffs, then sessions.
+    fn foreign_owner(
+        &self,
+        browser: &str,
+        key: &SessionKey,
+        console_origin: &str,
+        wall: u64,
+    ) -> Option<String> {
+        let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
+        let o = s.owners.get(&digest(browser))?;
+        (o.session != *key
+            && o.console_origin != console_origin
+            && self.console.lookup_key_at(&o.session, wall).is_some())
+        .then(|| o.console_origin.clone())
     }
 
     /// Whether browser credential `browser` holds a grant of console session
@@ -767,7 +925,7 @@ impl AppSessions {
 
     /// Step 3 (console origin): mints the redemption token for return handle
     /// `handle`, only for the console session that started the handoff.
-    pub fn issue_at(&self, handle: &str, session_id: &str, app: &str, now: u64) -> Option<String> {
+    pub fn issue(&self, handle: &str, session_id: &str, app: &str, now: Now) -> Option<String> {
         let key = SessionKey::of(session_id);
         self.advance(handle, Stage::Bound, Stage::Issued, app, now, |h| {
             h.session == key
@@ -779,7 +937,7 @@ impl AppSessions {
     /// its app and its bootstrap credential (tests).
     #[cfg(test)]
     pub(crate) fn redeem_at(&self, token: &str, app: &str, browser: &str, now: u64) -> Option<()> {
-        self.redeem_with_at(token, app, Some(browser), Some(browser), now)
+        self.redeem_with(token, app, Some(browser), Some(browser), Now::same(now))
             .map(|_| ())
     }
 
@@ -792,13 +950,13 @@ impl AppSessions {
     /// whether it is new, or `None` when the token is unknown, expired, for
     /// another app, bound to another browser, or its console session has
     /// ended.
-    pub fn redeem_with_at(
+    pub fn redeem_with(
         &self,
         token: &str,
         app: &str,
         existing: Option<&str>,
         boot: Option<&str>,
-        now: u64,
+        now: Now,
     ) -> Option<(String, bool)> {
         let candidate = random_token(32)?;
         let handoff = self.take(token, Stage::Issued, app, now)?;
@@ -808,10 +966,11 @@ impl AppSessions {
             return None;
         }
         let key = handoff.session;
-        self.console.lookup_key_at(&key, now)?;
+        self.console.lookup_key_at(&key, now.wall)?;
         let (cred, set) = if handoff.boot {
             let mut t = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
-            (t.fresh_app_credential(&key, &bound, candidate, now), true)
+            let mono = t.tick(now.mono);
+            (t.fresh_app_credential(&key, &bound, candidate, mono), true)
         } else {
             (presented.to_string(), false)
         };
@@ -828,7 +987,7 @@ impl AppSessions {
             let dead: Vec<SessionKey> = s
                 .by_session
                 .keys()
-                .filter(|k| console.lookup_key_at(k, now).is_none())
+                .filter(|k| console.lookup_key_at(k, now.wall).is_none())
                 .copied()
                 .collect();
             for k in &dead {
@@ -838,17 +997,7 @@ impl AppSessions {
                 return None;
             }
         }
-        s.by_id.insert(
-            d,
-            AppSession {
-                session: key,
-                app: app.to_string(),
-            },
-        );
-        s.by_session
-            .entry(key)
-            .or_default()
-            .push_back((d, app.to_string()));
+        s.add(d, digest(&cred), key, &handoff.console_origin, app);
         drop(s);
         Some((cred, set))
     }
@@ -907,6 +1056,42 @@ impl AppSessions {
         self.lookup_request(headers, app).map(|(_, key)| key)
     }
 
+    /// [`Self::mint`] with wall and elapsed time both at `now` (tests).
+    #[cfg(test)]
+    pub(crate) fn mint_at(
+        &self,
+        session_id: &str,
+        app: &str,
+        console_origin: &str,
+        now: u64,
+    ) -> Option<String> {
+        self.mint(session_id, app, console_origin, Now::same(now))
+    }
+
+    /// [`Self::bind_begin`] with both clocks at `now` (tests).
+    #[cfg(test)]
+    pub(crate) fn bind_begin_at(
+        &self,
+        handle: &str,
+        app: &str,
+        existing: Option<&str>,
+        now: u64,
+    ) -> Option<(String, String, String, bool)> {
+        self.bind_begin(handle, app, existing, Now::same(now)).ok()
+    }
+
+    /// [`Self::issue`] with both clocks at `now` (tests).
+    #[cfg(test)]
+    pub(crate) fn issue_at(
+        &self,
+        handle: &str,
+        session_id: &str,
+        app: &str,
+        now: u64,
+    ) -> Option<String> {
+        self.issue(handle, session_id, app, Now::same(now))
+    }
+
     /// Pending handoffs and app sessions (tests).
     #[cfg(test)]
     fn sizes(&self) -> (usize, usize) {
@@ -914,6 +1099,16 @@ impl AppSessions {
         let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         (h.by_token.len(), s.by_id.len())
     }
+}
+
+/// Why `begin` refused to bind a handoff (see [`AppSessions::bind_begin`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum BindRefusal {
+    /// Unknown, expired, for another app, or its console session ended.
+    Invalid,
+    /// The browser's app credential belongs to a live console session at
+    /// this other console origin.
+    OtherConsole(String),
 }
 
 /// Admits a request carrying a live app session cookie — only on the app
@@ -1088,7 +1283,7 @@ async fn handoff_start(
         // origin makes this `same-site`, and the handle (known only to the
         // browser that ran `begin`) plus the starting console session are
         // what is checked.
-        let Some(token) = sid.and_then(|sid| apps.issue_at(back, sid, &name, now_secs())) else {
+        let Some(token) = sid.and_then(|sid| apps.issue(back, sid, &name, Now::current())) else {
             return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff");
         };
         return redeem_form(&apps.origin.origin, &name, &token, &next);
@@ -1104,9 +1299,9 @@ async fn handoff_start(
             super::console_login::query_encode(&next)
         ));
     }
-    let Some(handle) = sid.and_then(|sid| apps.mint_at(sid, &name, &console_origin, now_secs()))
+    let Some(handle) = sid.and_then(|sid| apps.mint(sid, &name, &console_origin, Now::current()))
     else {
-        return sign_in_page(&name);
+        return sign_in_page(&name, &next);
     };
     see_other(&format!(
         "{}{HANDOFF_PREFIX}{name}/begin?h={}&next={}",
@@ -1141,11 +1336,16 @@ async fn handoff_begin(
     // `Handoffs::fresh`), which authorizes nothing until `redeem`, so
     // overlapping first-time handoffs never change its cookie mid-flight.
     let existing = single_app_cookie(&headers);
-    let Some((back, console, browser, boot)) =
-        q.h.as_deref()
-            .and_then(|h| apps.bind_begin_at(h, &name, existing, now_secs()))
-    else {
-        return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff");
+    let bound = match q.h.as_deref() {
+        Some(h) => apps.bind_begin(h, &name, existing, Now::current()),
+        None => Err(BindRefusal::Invalid),
+    };
+    let (back, console, browser, boot) = match bound {
+        Ok(b) => b,
+        Err(BindRefusal::Invalid) => {
+            return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff");
+        }
+        Err(BindRefusal::OtherConsole(other)) => return other_console_page(&other),
     };
     let next = sanitize_next(&name, q.next.as_deref());
     let mut resp = see_other(&format!(
@@ -1187,12 +1387,12 @@ async fn handoff_redeem(
     // every redemption bound to the same bootstrap gets the same one, so
     // overlapping first-time handoffs write the same cookie. Without a
     // credential the token is still consumed.
-    let Some((cred, set)) = apps.redeem_with_at(
+    let Some((cred, set)) = apps.redeem_with(
         token,
         &name,
         single_app_cookie(&headers),
         single_cookie(&headers, BOOT_COOKIE),
-        now_secs(),
+        Now::current(),
     ) else {
         return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff token");
     };
@@ -1393,14 +1593,13 @@ fn confirm_page(to: &str) -> Response {
 /// redirect there it is a console-origin page (frameable by the console only)
 /// whose link opens sign-in in a new tab (the console's app-frame sandbox
 /// allows popups but not top-level navigation) and returns to the console's
-/// app view of `name` (`/console/apps/{name}`).
-fn sign_in_page(name: &str) -> Response {
+/// app view of `name`, carrying the validated landing path `next` (see
+/// [`signed_out_return`]).
+fn sign_in_page(name: &str, next: &str) -> Response {
     let login = format!(
         "{}?return={}",
         super::console_login::LOGIN_PATH,
-        super::console_login::query_encode(&super::console_login::sanitize_return(Some(&format!(
-            "/console/apps/{name}"
-        ))))
+        super::console_login::query_encode(&signed_out_return(name, next))
     );
     let esc = html_escape(&login);
     let body = format!(
@@ -1425,6 +1624,59 @@ fn sign_in_page(name: &str) -> Response {
         HeaderValue::from_static("SAMEORIGIN"),
     );
     no_store(resp)
+}
+
+/// `begin`'s answer when this browser's app-origin credential belongs to a
+/// live console session at console origin `other` (see
+/// [`AppSessions::bind_begin`]): apps open from one console hostname per
+/// browser at a time, so the user is asked to sign out there first.
+fn other_console_page(other: &str) -> Response {
+    let body = format!(
+        "<!doctype html><meta charset=\"utf-8\">\
+         <p>This browser already has apps open from the console at {}. \
+         Sign out of that console, or open the app from it.</p>",
+        html_escape(other)
+    );
+    let mut resp = (StatusCode::CONFLICT, body).into_response();
+    let h = resp.headers_mut();
+    h.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("text/html; charset=utf-8"),
+    );
+    h.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; base-uri 'none'; form-action 'none'"),
+    );
+    no_store(resp)
+}
+
+/// The console return path after a signed-out handoff of app `name` to
+/// landing path `next`: the SPA's app view (`/console/apps/{name}`), with
+/// `next` (re-confined by [`sanitize_next`]) in its `next` query parameter
+/// when it is not the app root, so a bookmarked deep link lands where it
+/// pointed (#3747). The result still passes the generic login-return check
+/// ([`super::console_login::sanitize_return`]), which keeps auth and proxy
+/// paths out of the return path itself.
+pub fn signed_out_return(name: &str, next: &str) -> String {
+    let base = format!("/console/apps/{name}");
+    let next = sanitize_next(name, Some(next));
+    let ret = if next == format!("{APP_VIEW_PREFIX}{name}/") {
+        base
+    } else {
+        // Every byte outside the unreserved set is escaped (`/` too), so
+        // `next` can carry neither `//` nor a query or fragment delimiter
+        // into the return path.
+        let mut enc = String::with_capacity(next.len());
+        for b in next.bytes() {
+            if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~') {
+                enc.push(char::from(b));
+            } else {
+                enc.push_str(&format!("%{b:02X}"));
+            }
+        }
+        format!("{base}?next={enc}")
+    };
+    super::console_login::sanitize_return(Some(&ret))
 }
 
 /// A frameable app-origin page that navigates to `to` (an app-origin path).

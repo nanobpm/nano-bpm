@@ -35,6 +35,47 @@ export function appFrameSrc(
 }
 
 /**
+ * The landing path for app `name`: the validated deep link the gateway
+ * carried through sign-in in the app view's `next` query parameter (issue
+ * #3747), else `appSrc` (the manifest landing path). The deep link is kept
+ * only when it stays within the app's own `/console/app-view/<name>/`
+ * namespace on this origin, with no dot segments or encoded separators, so
+ * a crafted console URL cannot point the frame anywhere else.
+ */
+export function appLandingSrc(
+  name: string,
+  appSrc: string,
+  search: string,
+  origin: string,
+): string {
+  const next = new URLSearchParams(search).get("next");
+  if (!next || next.length > 2048) return appSrc;
+  const base = `/console/app-view/${encodeURIComponent(name)}/`;
+  const path = next.split(/[?#]/, 1)[0];
+  const lower = path.toLowerCase();
+  if (
+    !path.startsWith(base) ||
+    path.includes("//") ||
+    path.includes("\\") ||
+    /%2e|%2f|%5c/.test(lower) ||
+    path.split("/").some((seg) => seg === "." || seg === "..") ||
+    // eslint-disable-next-line no-control-regex
+    /[\u0000-\u001f\u007f]/.test(next)
+  ) {
+    return appSrc;
+  }
+  try {
+    const resolved = new URL(next, origin);
+    if (resolved.origin !== origin || !resolved.pathname.startsWith(base)) {
+      return appSrc;
+    }
+    return resolved.pathname + resolved.search + resolved.hash;
+  } catch {
+    return appSrc;
+  }
+}
+
+/**
  * The iframe `referrerpolicy` for that `src`: `same-origin` only when the frame
  * starts at the console-origin handoff (whose provenance check reads the
  * referrer when a browser lacks Fetch Metadata); otherwise `no-referrer`, so a
