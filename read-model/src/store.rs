@@ -16331,6 +16331,13 @@ impl AgentSearchSnapshot<'_, '_> {
         out
     }
 
+    /// Every shard's connection, each inside this snapshot's read
+    /// transaction: reads issued on them (a query-layer key page, a count, a
+    /// cursor lookup) see the same commit as [`Self::by_keys`].
+    pub fn connections(&self) -> rusqlite::Result<Vec<&Connection>> {
+        self.guards.iter().map(|g| g.conn()).collect()
+    }
+
     /// Phase one over every shard: the candidate summary rows (unordered).
     pub fn summaries(
         &self,

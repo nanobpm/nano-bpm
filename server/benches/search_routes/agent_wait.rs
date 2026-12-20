@@ -1,6 +1,6 @@
 //! `agent_wait` family routes (handlers in `server/src/search/agent_wait.rs`); see `mod.rs`.
 //!
-//! Probes run the read(s) the handler issues today.
+//! Probes run the query-layer reads the handlers issue (epic #3641).
 
 use super::{PAGE, SEARCH_BUDGET_MS, SearchRoute, outcome};
 
@@ -10,29 +10,41 @@ pub const ROUTES: &[SearchRoute] = &[
         method: "POST",
         path: "/agent-instances/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        // The handler's two-phase page read (narrow summaries, then the
-        // page's full rows by key) inside one search snapshot.
+        expected_over_budget: false,
+        // The query layer's two phases (ADR 0073): a page of keys through the
+        // agent-instance key index, then only that page's wide rows (#3398).
         probe: |s| {
-            let mut scanned = 0usize;
-            let page = s.with_agent_search_snapshot(|snap| {
-                Ok(nanobpmn_search::agent::search_agent_instance_page(
-                    None,
-                    |pushdown| {
-                        let rows = snap.summaries(pushdown)?;
-                        scanned += rows.len();
-                        Ok(rows)
-                    },
-                    |keys| snap.by_keys(keys),
-                ))
-            });
-            // A failing read must fail the benchmark, never pass as "no rows".
-            let returned = page
-                .expect("agent search snapshot")
-                .expect("agent instance page")
-                .rows
-                .len();
-            outcome(scanned, returned)
+            use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
+            use nanobpmn_read_model::query::{QuerySpec, ReadOptions, RowBudget};
+            let spec = QuerySpec {
+                limit: PAGE as usize,
+                ..QuerySpec::default()
+            };
+            let opts = ReadOptions {
+                budget: RowBudget(PAGE as usize + 2),
+                explain: false,
+            };
+            let (keys, stats) = s
+                .select_keys(&AGENT_INSTANCES, &spec, opts, &mut |_, _, _| Ok(true))
+                .expect("agent instance keys");
+            let keys: Vec<u64> = keys.items.iter().map(|k| *k as u64).collect();
+            let rows = s
+                .try_agent_instances_by_keys(&keys)
+                .expect("agent instance page");
+            // The handler's `totalItems`: the same production count.
+            let total = s
+                .with_read_conn(|c| {
+                    nanobpmn_read_model::query::count_matching(
+                        c,
+                        &AGENT_INSTANCES,
+                        &spec.predicates,
+                    )
+                })
+                .expect("agent instance count");
+            outcome(
+                stats.rows_scanned as usize + rows.len() + total as usize,
+                rows.len(),
+            )
         },
     },
     SearchRoute {

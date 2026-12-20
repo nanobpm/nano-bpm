@@ -129,7 +129,7 @@ fn check_cursor_value(f: &FieldDecl, v: &Value) -> Result<(), ReadModelError> {
 /// A declared column may be a SQL expression (`n = 1 OR n = 2`): wrap
 /// anything but a plain identifier in parentheses before an operator is
 /// applied to it, so operator precedence can never change its meaning.
-fn operand(column: &str) -> String {
+pub(crate) fn operand(column: &str) -> String {
     let plain = !column.is_empty()
         && column
             .chars()
@@ -157,21 +157,26 @@ pub fn validate(resource: &ResourceDecl, spec: &QuerySpec) -> Result<(), ReadMod
     compile(resource, spec, None, 0).map(|_| ())
 }
 
-/// Compiles `spec` into the phase-1 key query, positioned at `cursor` (which
-/// overrides `spec.cursor`, so the read API can advance through candidate
-/// chunks) and fetching at most `fetch` rows.
-pub fn compile(
+/// The SQL `WHERE` terms of `predicates` (ANDed), their bound parameters and
+/// the predicates the SQL cannot express (left for the in-memory matcher).
+pub struct WhereClauses {
+    pub clauses: Vec<String>,
+    pub params: Vec<Value>,
+    pub residual: Vec<Predicate>,
+}
+
+/// Compiles `predicates` into [`WhereClauses`]: the one predicate compiler
+/// behind [`compile`] and the layer's count and membership reads, so they
+/// can never disagree on what a predicate selects.
+pub fn predicate_clauses(
     resource: &ResourceDecl,
-    spec: &QuerySpec,
-    cursor: Option<&Cursor>,
-    fetch: usize,
-) -> Result<CompiledQuery, ReadModelError> {
-    let key = resource.key_column;
+    predicates: &[Predicate],
+) -> Result<WhereClauses, ReadModelError> {
     let mut clauses: Vec<String> = Vec::new();
     let mut params: Vec<Value> = Vec::new();
     let mut residual = Vec::new();
 
-    for p in &spec.predicates {
+    for p in predicates {
         let f = resource
             .field(&p.field)
             .ok_or_else(|| ReadModelError::UnknownField {
@@ -222,6 +227,28 @@ pub fn compile(
             _ => params.extend(p.values.iter().cloned()),
         }
     }
+    Ok(WhereClauses {
+        clauses,
+        params,
+        residual,
+    })
+}
+
+/// Compiles `spec` into the phase-1 key query, positioned at `cursor` (which
+/// overrides `spec.cursor`, so the read API can advance through candidate
+/// chunks) and fetching at most `fetch` rows.
+pub fn compile(
+    resource: &ResourceDecl,
+    spec: &QuerySpec,
+    cursor: Option<&Cursor>,
+    fetch: usize,
+) -> Result<CompiledQuery, ReadModelError> {
+    let key = resource.key_column;
+    let WhereClauses {
+        mut clauses,
+        mut params,
+        residual,
+    } = predicate_clauses(resource, &spec.predicates)?;
 
     let sort_field = match &spec.sort {
         None => None,
