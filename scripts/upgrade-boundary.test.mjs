@@ -108,7 +108,7 @@ function harnessFixture({ bigFeatureFile = false } = {}) {
   git("config", "commit.gpgsign", "false");
   git("config", "tag.gpgsign", "false");
   mkdirSync(resolve(dir, "scripts"));
-  for (const f of ["upgrade-harness.sh", "upgrade-boundary.mjs", "allowlist-version.mjs", "lib-cargo-target-dir.sh"]) {
+  for (const f of ["upgrade-harness.sh", "upgrade-boundary.mjs", "allowlist-version.mjs", "lib-cargo-target-dir.sh", "lib-require-bash.sh"]) {
     copyFileSync(resolve(root, "scripts", f), resolve(dir, "scripts", f));
   }
   const ledgerFile = resolve(dir, "engine-core/examples/determinism/upgrade-boundaries.json");

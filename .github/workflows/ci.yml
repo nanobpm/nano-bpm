@@ -660,6 +660,9 @@ jobs:
         # A failing emit/replay inside a `cell` command substitution must fail
         # the cell, not be masked by the digest printf.
         run: node --test scripts/determinism-ci.test.mjs
+      - name: Scripts require bash >= 4.4 explicitly (#3847)
+        # No silent inherit_errexit fallback; the gate rejects old bash.
+        run: node --test scripts/require-bash.test.mjs
       - name: deploy.sh validates node preconditions before the wipe (#2299)
         # A missing/short API token or missing cluster secret must exit before
         # any ssh stop+wipe, never after every node's journal is gone.
