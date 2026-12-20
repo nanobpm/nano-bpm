@@ -247,3 +247,32 @@ fn every_job_state_has_a_distinct_code() {
     codes.dedup();
     assert_eq!(codes.len(), STATES.len());
 }
+
+/// `jobs_on` reads every requested row, in request order, when the keys span
+/// several `PUSHDOWN_MAX_IN` chunks (a page above the bind/IN limit must
+/// neither fail nor widen to the whole table).
+#[test]
+fn jobs_on_reads_every_key_across_the_chunk_boundary() {
+    let store = ReadStore::open(None).unwrap();
+    let n = crate::PUSHDOWN_MAX_IN as i64 * 2 + 1;
+    store
+        .with_read_conn(|c| {
+            for key in 1..=n + 10 {
+                c.execute(
+                    "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                     job_type, state, retries, process_definition_id, process_definition_key, \
+                     created_at_ms) VALUES (?1, 1, 2, 'e', 't', 0, 3, 'p', '7', 0)",
+                    [key],
+                )?;
+            }
+            // Descending, with one absent key: order follows the request.
+            let mut keys: Vec<i64> = (1..=n).rev().collect();
+            keys.insert(3, n + 1_000);
+            let rows = jobs_on(c, &keys)?;
+            let got: Vec<i64> = rows.iter().map(|r| r.key as i64).collect();
+            let want: Vec<i64> = (1..=n).rev().collect();
+            assert_eq!(got, want);
+            Ok(())
+        })
+        .unwrap();
+}

@@ -7,11 +7,14 @@ use apis::job::SearchJobsResponse as Resp;
 
 use super::*;
 
+/// The reference page: keys, `totalItems`, start and end cursors.
+type RefPage = (Vec<u64>, i64, Option<String>, Option<String>);
+
 /// The pre-migration `searchJobs`: the reference the layer must reproduce.
 fn reference(
     server: &ServerImpl,
     q: &models::JobSearchQuery,
-) -> Result<(Vec<u64>, i64), query::InvalidCursor> {
+) -> Result<RefPage, query::InvalidCursor> {
     let jobs = server.store.jobs();
     let filter = q.filter.as_ref();
     let mut matched: Vec<&readstore::JobRow> = jobs
@@ -33,6 +36,8 @@ fn reference(
     Ok((
         page.items.iter().map(|j| j.key).collect(),
         page.response.total_items,
+        cursor_of(&page.response.start_cursor),
+        cursor_of(&page.response.end_cursor),
     ))
 }
 
@@ -63,8 +68,16 @@ async fn check(
         .expect("runs");
     let want = reference(server, q);
     match (got, want) {
-        (Resp::Status200_TheJobSearchResult(r), Ok((keys, total))) => {
+        (Resp::Status200_TheJobSearchResult(r), Ok((keys, total, start, end))) => {
             assert_eq!(keys_of(&r), keys, "items and order for {q:?}");
+            // A handler that issued no (or a stale) cursor would let a walk
+            // repeat a page and still pass on items alone.
+            assert_eq!(
+                cursor_of(&r.page.start_cursor),
+                start,
+                "startCursor for {q:?}"
+            );
+            assert_eq!(cursor_of(&r.page.end_cursor), end, "endCursor for {q:?}");
             if exact {
                 assert_eq!(r.page.total_items, total, "totalItems for {q:?}");
                 assert!(!r.page.has_more_total_items);
@@ -397,4 +410,47 @@ fn every_rest_job_state_has_a_stored_code() {
     for s in all_job_states() {
         assert!(!state_values(&job_state_enum(s).to_string()).is_empty());
     }
+}
+
+/// With a lookahead match beyond the page, `totalItems` is the matches seen
+/// and `hasMoreTotalItems` promises strictly more (spec/search-models.yaml).
+#[test]
+fn a_residual_lookahead_reports_only_the_matches_seen() {
+    assert_eq!(residual_page_total(3, true, false), (3, true));
+    assert_eq!(residual_page_total(3, false, false), (3, false));
+    assert_eq!(residual_page_total(3, false, true), (3, true));
+}
+
+/// Filter lists whose values together exceed the bind cap leave the largest
+/// lists to the residual matcher, so SQL never binds more than the cap.
+#[test]
+fn combined_filter_lists_over_the_bind_cap_go_residual() {
+    let keys = |n: usize, base: u64| -> Vec<String> {
+        (0..n as u64).map(|i| (base + i).to_string()).collect()
+    };
+    let third = MAX_FILTER_PARAMS / 3 + 1;
+    let mut f = models::JobFilter::new();
+    let mut jk = models::AdvancedJobKeyFilter::new();
+    jk.dollar_in = Some(keys(third, 1).into_iter().map(models::JobKey).collect());
+    f.job_key = Some(models::JobKeyFilterProperty::AdvancedJobKeyFilter(jk));
+    let mut pi = models::AdvancedProcessInstanceKeyFilter::new();
+    pi.dollar_not_in = Some(
+        keys(third, 1)
+            .into_iter()
+            .map(models::ProcessInstanceKey)
+            .collect(),
+    );
+    f.process_instance_key =
+        Some(models::ProcessInstanceKeyFilterProperty::AdvancedProcessInstanceKeyFilter(pi));
+    let mut ty = models::AdvancedStringFilter::new();
+    ty.dollar_in = Some(keys(third, 1));
+    f.r_type = Some(models::StringFilterProperty::AdvancedStringFilter(ty));
+    let p = job_pushdown(&f).expect("satisfiable");
+    let bound: usize = p.predicates.iter().map(|p| p.values.len()).sum();
+    assert!(bound <= MAX_FILTER_PARAMS, "{bound} bound values");
+    assert!(
+        !p.exact,
+        "dropped lists are decided by the residual matcher"
+    );
+    assert_eq!(p.predicates.len(), 2);
 }

@@ -16,15 +16,20 @@
 //!   each pushed-down candidate on the read connection, so the result is the
 //!   matcher's by construction; the SQL predicates only ever narrow.
 //! * **Phase 2 (fetch).** Wide rows are read only for the returned page.
+//!   Key selection, the exact count and the row fetch of one shard run in
+//!   one read snapshot ([`ServerImpl::read_jobs`]), so a job that changes
+//!   state mid-request cannot appear in a page it no longer matches, and
+//!   keys bind in bounded chunks (never a whole-table read).
 //!
 //! A sort no index orders (several keys, or a computed field) is the bounded
 //! fallback: the matching rows, at most [`FALLBACK_MAX_ROWS`], are sorted and
 //! paged in memory with the shared `nano-search` pipeline.
 
-use nanobpmn_read_model::query::resources::jobs::{JOBS, job_on, state_code};
+use nanobpmn_read_model::query::resources::jobs::{JOBS, job_on, jobs_on, state_code};
+use nanobpmn_read_model::query::rusqlite::Connection;
 use nanobpmn_read_model::query::{
-    Cursor, Op, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
-    RowBudget, Sort, Value,
+    Cursor, Op, Page, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
+    RowBudget, Sort, Value, merge_key_pages, select_page, validate,
 };
 
 #[allow(
@@ -282,6 +287,7 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
             }
         }
     }
+    cap_bind_params(&mut out, MAX_FILTER_PARAMS);
     // The rest of what the matcher checks stays residual.
     if f.error_message.is_some()
         || f.error_code.is_some()
@@ -296,6 +302,30 @@ pub(crate) fn job_pushdown(f: &models::JobFilter) -> Option<JobPushdown> {
     Some(out)
 }
 
+/// Filter values one job search binds as SQL parameters, leaving ample room
+/// under SQLite's bind limit (32766) for the cursor, the limit and the
+/// per-key comparisons the compiler adds.
+pub(crate) const MAX_FILTER_PARAMS: usize = 16_000;
+
+/// Keeps the pushed-down predicates' combined values within `cap` by
+/// dropping the largest lists to the residual matcher (dropping a predicate
+/// only widens SQL's candidate set; the matcher decides the rest exactly).
+fn cap_bind_params(out: &mut JobPushdown, cap: usize) {
+    let mut total: usize = out.predicates.iter().map(|p| p.values.len()).sum();
+    while total > cap {
+        let Some((i, _)) = out
+            .predicates
+            .iter()
+            .enumerate()
+            .max_by_key(|(_, p)| p.values.len())
+        else {
+            break;
+        };
+        total = total.saturating_sub(out.predicates.remove(i).values.len());
+        out.exact = false;
+    }
+}
+
 /// A predicate every job satisfies that the compiler cannot push down
 /// (`creationTime` declares no SQL operators): it makes the layer hand each
 /// candidate to the residual callback, which runs the full matcher.
@@ -304,11 +334,37 @@ fn force_residual() -> Predicate {
 }
 
 /// `(totalItems, hasMoreTotalItems)` of a residual-filtered page: the
-/// matches seen are a lower bound when rows lie beyond the page (`more`) or
-/// before it (`before`: earlier pages were not counted).
+/// matches seen are a lower bound when rows lie beyond the page (`more`: the
+/// lookahead row proves the total is strictly greater than `seen`, as
+/// `hasMoreTotalItems` promises) or before it (`before`: earlier pages were
+/// not counted).
 fn residual_page_total(seen: usize, more: bool, before: bool) -> (i64, bool) {
-    let seen = i64::try_from(seen).unwrap_or(i64::MAX);
-    (seen.saturating_add(i64::from(more)), more || before)
+    (i64::try_from(seen).unwrap_or(i64::MAX), more || before)
+}
+
+/// `COUNT(*)` of the jobs `predicates` select, on one shard's snapshot.
+fn count_on(conn: &Connection, predicates: &[Predicate]) -> Result<u64, ReadModelError> {
+    let spec = QuerySpec {
+        predicates: predicates.to_vec(),
+        ..Default::default()
+    };
+    let q = nanobpmn_read_model::query::compile(&JOBS, &spec, None, i64::MAX as usize)?;
+    let sql = format!("SELECT COUNT(*) FROM ({})", q.sql);
+    let n: i64 = conn.query_row(
+        &sql,
+        nanobpmn_read_model::query::rusqlite::params_from_iter(q.params.iter()),
+        |r| r.get(0),
+    )?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// One search read over every shard: the merged key page, its stats, the
+/// page's rows and (when asked) the exact count.
+struct JobsRead {
+    page: Page<i64>,
+    stats: QueryStats,
+    rows: std::collections::HashMap<u64, readstore::JobRow>,
+    total: u64,
 }
 
 /// The page a request asks for, in keyset terms.
@@ -383,40 +439,59 @@ fn indexed_sort(sort: &[query::SortKey]) -> Option<Option<Sort>> {
 }
 
 impl ServerImpl {
-    /// The job rows for `keys`, in `keys` order (phase 2).
-    fn jobs_by_keys(&self, keys: &[u64]) -> Vec<readstore::JobRow> {
-        if keys.is_empty() {
-            return Vec::new();
+    /// The job rows for `keys`, in `keys` order, read in bounded chunks.
+    fn jobs_by_keys(&self, keys: &[u64]) -> Result<Vec<readstore::JobRow>, ReadModelError> {
+        let keys: Vec<i64> = keys.iter().map(|k| *k as i64).collect();
+        let mut by_key = std::collections::HashMap::new();
+        for (_, shard) in self.store.shards() {
+            for row in shard.with_read_conn(|c| jobs_on(c, &keys))? {
+                by_key.insert(row.key, row);
+            }
         }
-        let rows = self.store.jobs_matching(&readstore::RowPushdown {
-            keys: Some(keys.to_vec()),
-            ..Default::default()
-        });
-        let mut by_key: std::collections::HashMap<u64, readstore::JobRow> =
-            rows.into_iter().map(|r| (r.key, r)).collect();
-        keys.iter().filter_map(|k| by_key.remove(k)).collect()
+        Ok(keys
+            .iter()
+            .filter_map(|k| by_key.remove(&(*k as u64)))
+            .collect())
     }
 
-    /// `COUNT(*)` of the jobs `predicates` select, summed over the shards.
-    fn count_jobs(&self, predicates: &[Predicate]) -> Result<u64, ReadModelError> {
-        let spec = QuerySpec {
-            predicates: predicates.to_vec(),
-            ..Default::default()
-        };
-        let q = nanobpmn_read_model::query::compile(&JOBS, &spec, None, i64::MAX as usize)?;
-        let sql = format!("SELECT COUNT(*) FROM ({})", q.sql);
+    /// Phases 1 and 2 of `spec` over every shard. Each shard selects its
+    /// keys, counts (`count`) and fetches its page rows inside ONE read
+    /// snapshot, so the rows, the selection and the total agree.
+    fn read_jobs(
+        &self,
+        spec: &QuerySpec,
+        opts: ReadOptions,
+        residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        count: Option<&[Predicate]>,
+    ) -> Result<JobsRead, ReadModelError> {
+        // Validate independent of the shard count (an observer has none).
+        validate(&JOBS, spec)?;
+        let mut pages = Vec::new();
+        let mut rows = std::collections::HashMap::new();
         let mut total = 0u64;
         for (_, shard) in self.store.shards() {
-            let n: i64 = shard.with_read_conn(|c| {
-                Ok(c.query_row(
-                    &sql,
-                    nanobpmn_read_model::query::rusqlite::params_from_iter(q.params.iter()),
-                    |r| r.get(0),
-                )?)
+            let (page, shard_rows, n) = shard.with_read_conn(|conn| {
+                let page = select_page(conn, &JOBS, spec, opts, &mut *residual, |_, k| {
+                    Ok(k.to_vec())
+                })?;
+                let shard_rows = jobs_on(conn, &page.0.items)?;
+                let n = match count {
+                    Some(p) => count_on(conn, p)?,
+                    None => 0,
+                };
+                Ok((page, shard_rows, n))
             })?;
-            total = total.saturating_add(u64::try_from(n).unwrap_or(0));
+            pages.push(page);
+            rows.extend(shard_rows.into_iter().map(|r| (r.key, r)));
+            total = total.saturating_add(n);
         }
-        Ok(total)
+        let (page, stats) = merge_key_pages(&JOBS, spec, pages);
+        Ok(JobsRead {
+            page,
+            stats,
+            rows,
+            total,
+        })
     }
 
     pub(crate) async fn search_jobs_impl(
@@ -491,9 +566,13 @@ impl ServerImpl {
                 limit: FALLBACK_MAX_ROWS,
                 ..Default::default()
             };
-            let (keys, stats) = self
-                .store
-                .select_keys(&JOBS, &spec, opts, &mut residual)
+            let JobsRead {
+                page: keys,
+                stats,
+                rows: mut by_key,
+                ..
+            } = self
+                .read_jobs(&spec, opts, &mut residual, None)
                 .map_err(|_| ())?;
             if keys.has_more {
                 observe(&stats);
@@ -508,8 +587,11 @@ impl ServerImpl {
                     ),
                 )));
             }
-            let keys: Vec<u64> = keys.items.iter().map(|k| *k as u64).collect();
-            let rows = self.jobs_by_keys(&keys);
+            let rows: Vec<readstore::JobRow> = keys
+                .items
+                .iter()
+                .filter_map(|k| by_key.remove(&(*k as u64)))
+                .collect();
             let mut matched: Vec<&readstore::JobRow> = rows.iter().collect();
             query::sort_items(
                 &mut matched,
@@ -548,7 +630,13 @@ impl ServerImpl {
         let mut cursor = None;
         let mut direction = PageDirection::After;
         if let Some((key, dir)) = window.cursor {
-            let row = self.jobs_by_keys(&[key]).into_iter().next();
+            // A job's sort values never change, so the cursor position read
+            // here is the one the snapshot below sees.
+            let row = self
+                .jobs_by_keys(&[key])
+                .map_err(|_| ())?
+                .into_iter()
+                .next();
             let Some(row) = row.filter(|r| matches(r)) else {
                 observe(&QueryStats::default());
                 return Ok(bad_cursor(dir));
@@ -566,24 +654,27 @@ impl ServerImpl {
             direction,
             limit: window.skip.saturating_add(window.limit),
         };
-        let (page, stats) = self
-            .store
-            .select_keys(&JOBS, &spec, opts, &mut residual)
+        let count = pushdown.exact.then_some(predicates.as_slice());
+        let JobsRead {
+            page,
+            stats,
+            rows: mut by_key,
+            total,
+        } = self
+            .read_jobs(&spec, opts, &mut residual, count)
             .map_err(|_| ())?;
-        let keys: Vec<u64> = page
+        let rows: Vec<readstore::JobRow> = page
             .items
             .iter()
             .skip(window.skip)
-            .map(|k| *k as u64)
+            .filter_map(|k| by_key.remove(&(*k as u64)))
             .collect();
         let (total, has_more_total) = if pushdown.exact {
-            let total = self.count_jobs(&predicates).map_err(|_| ())?;
             (i64::try_from(total).unwrap_or(i64::MAX), false)
         } else {
             let before = window.cursor.is_some();
             residual_page_total(page.items.len(), page.has_more, before)
         };
-        let rows = self.jobs_by_keys(&keys);
         let mut response = query::page_response(
             total,
             rows.first().map(|r| r.key),

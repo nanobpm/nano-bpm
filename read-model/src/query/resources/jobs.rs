@@ -194,6 +194,32 @@ pub fn job_on(conn: &Connection, key: i64) -> Result<Option<JobRow>, ReadModelEr
         .optional()?)
 }
 
+/// The job rows for `keys` read through `conn`, in `keys` order (absent keys
+/// are skipped). Keys bind in chunks of at most [`crate::PUSHDOWN_MAX_IN`], so
+/// every statement stays key-constrained and under SQLite's bind-parameter
+/// limit however many keys a page carries.
+pub fn jobs_on(conn: &Connection, keys: &[i64]) -> Result<Vec<JobRow>, ReadModelError> {
+    let mut by_key: std::collections::HashMap<i64, JobRow> =
+        std::collections::HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(crate::PUSHDOWN_MAX_IN) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT {} FROM jobs WHERE key IN ({marks})",
+            crate::store::JOB_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter()),
+            crate::store::map_job,
+        )?;
+        for row in rows {
+            let row = row?;
+            by_key.insert(row.key as i64, row);
+        }
+    }
+    Ok(keys.iter().filter_map(|k| by_key.remove(k)).collect())
+}
+
 #[cfg(test)]
 #[path = "jobs_tests.rs"]
 mod tests;
