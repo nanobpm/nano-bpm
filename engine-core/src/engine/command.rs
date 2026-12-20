@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
-    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, fanout,
-    fanout_budget, gate_activated, install_stage, limit_error_message, message_start_lock,
+    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, exporting_phase,
+    fanout, fanout_budget, gate_activated, install_stage, limit_error_message, message_start_lock,
     migration, opens_start_chain, publication_decision, resource_deletion, start_admission,
     start_dispatch, start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
     RunToCompletion, Step, StepDriver,
@@ -262,6 +262,7 @@ impl Engine {
         self.buffer_candidates.clear();
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
+        self.announced_terminating.clear();
     }
 
     /// Translates `command` into the initial `(log, queue)` the fixpoint loop
@@ -1605,7 +1606,7 @@ impl Engine {
                             && t.due_at <= now
                             // A suspended instance makes no progress: its timers
                             // do not fire until it is resumed (Camunda parity).
-                            && !self.instance_is_halted(t.instance_key)
+                            && !self.element_is_halted(t.instance_key, t.element_instance_key)
                             // Held by the host (#2104): stays armed, retried
                             // on a later tick.
                             && !holds.contains(&t.instance_key)
@@ -2900,6 +2901,7 @@ impl Engine {
                 time_to_live,
                 message_id,
                 deadline,
+                synchronous_correlation: _,
             } => {
                 check_business_id(business_id.as_deref())?;
                 // Only the partition owning `hash(correlation_key)` buffers (and
@@ -3102,7 +3104,7 @@ impl Engine {
                         // subscription stays `Open` for a future message but this
                         // one does not re-correlate on resume. Drop-on-suspend is
                         // the documented suspension semantics for messages.
-                        if self.instance_is_halted(instance_key) {
+                        if self.element_is_halted(instance_key, element_instance_key) {
                             continue;
                         }
                         // The instance lives on this partition: correlate and
@@ -3526,6 +3528,7 @@ impl Engine {
                     .is_some_and(|s| {
                         s.state == state::MessageSubscriptionState::Opening
                             && !s.correlated_message_keys.contains(&message_key)
+                            && !self.scope_teardown_halts(instance_key, s.element_instance_key)
                     })
                     && !self.instance_is_halted(instance_key);
                 if advance {
@@ -5893,6 +5896,12 @@ impl Engine {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
                 }
             }
+            Command::SetExportingPhase { phase } => {
+                // Idempotent (#3276): a repeat of the current phase is a no-op.
+                if exporting_phase::phase_changes(self.state.exporting_phase, phase) {
+                    self.emit(&mut log, Event::ExportingPhaseSet { phase });
+                }
+            }
             Command::ActivateDeploymentInstallStaging {} => {
                 // One-way (#2387): the latch is recorded once; a repeat is a
                 // no-op, so a re-proposal after a lost ack is harmless.
@@ -6363,6 +6372,9 @@ impl Engine {
                 debug_assert_eq!(got, full, "#3075: targeted drain sweep diverged");
             }
         }
+        // #3559: a scope halted by a pending teardown is torn down by its
+        // chunks and then its trigger; it must not complete in between.
+        drained.retain(|(instance_key, eik, _)| !self.scope_teardown_halts(*instance_key, *eik));
         drained.sort();
 
         let mut followups = Vec::new();
@@ -7523,6 +7535,22 @@ impl Engine {
     }
 
     pub(super) fn emit(&mut self, log: &mut Vec<Event>, event: Event) {
+        // A scope teardown chunked across commands journals the
+        // `ElementTerminating` of each container it halts up front, parent
+        // first (#3559 review). Every termination site (a chunk, the
+        // trigger, a cancel or terminate end reaching the halted scope)
+        // routes through here, so the duplicate is dropped at this one
+        // choke point rather than at each site.
+        if let Event::ElementTerminating {
+            instance_key,
+            element_instance_key,
+            ..
+        } = &event
+        {
+            if self.terminating_announced(*instance_key, *element_instance_key) {
+                return;
+            }
+        }
         // Terminal-deadline stamping (#1440) is centralized HERE — the engine's
         // single event choke point — so every emission site (completion, scope
         // teardown, instance discard, boundary cascade, …) stamps the job's
@@ -7801,7 +7829,7 @@ impl Engine {
             let instance_key = job.instance_key;
             // A suspended instance makes no progress: none of its jobs activate
             // until it is resumed (Camunda parity).
-            if self.instance_is_halted(instance_key) {
+            if self.element_is_halted(instance_key, job.element_instance_key) {
                 continue;
             }
             // Consuming replicated keys makes issuance deterministic. Replay

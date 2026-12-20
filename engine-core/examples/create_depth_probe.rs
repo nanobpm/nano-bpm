@@ -54,6 +54,7 @@ fn main() {
                     time_to_live: Some(u64::MAX / 4),
                     message_id: Some(format!("m-{i}")),
                     deadline: None,
+                    synchronous_correlation: false,
                 },
                 1_000,
             )

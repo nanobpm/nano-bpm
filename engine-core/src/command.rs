@@ -715,6 +715,19 @@ pub enum Command {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         deadline: Option<u64>,
+        /// The publication came from the synchronous `POST /messages/correlation`
+        /// endpoint (#3454), not `POST /messages/publication`. Changes only
+        /// the per-command authorization: a publication needs `MESSAGE:CREATE`,
+        /// a correlation needs `UPDATE_PROCESS_INSTANCE` on the process of each
+        /// subscription it matches (or `CREATE_PROCESS_INSTANCE` on each
+        /// definition it would start). `false` (and every command serialized
+        /// before the field existed) is a publication; omitted when `false`,
+        /// so a publication serializes byte-identically.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_false")
+        )]
+        synchronous_correlation: bool,
     },
     /// Broadcast a signal and correlate it to **every** open subscription whose
     /// signal name matches, across all instances. A signal intermediate catch
@@ -1377,6 +1390,13 @@ pub enum Command {
     /// a no-op — lenience can never be cleared, so no replica can strand a
     /// leader-local activation its peers never saw.
     SetLenientCompletion { lenient: bool },
+    /// Set this partition's exporting phase (#3276, Zeebe `pauseExporting` /
+    /// `resumeExporting`): see [`crate::ExportingPhase`]. Proposed through
+    /// every partition's own replicated log, so every replica changes phase at
+    /// the same log index. Idempotent: emits
+    /// [`crate::Event::ExportingPhaseSet`] only when the phase changes. Never
+    /// rejected. Additive brand-new variant.
+    SetExportingPhase { phase: crate::ExportingPhase },
     /// Record on the DEPLOYMENT partition (0) that this cluster has crossed
     /// the staged-deployment-install upgrade boundary (#2387). Proposed by
     /// partition 0's leader the first time it stages an install unit, so the
@@ -1690,6 +1710,21 @@ impl Command {
             }
             _ => false,
         }
+    }
+
+    /// Whether this is a synchronous message correlation (#3454): a
+    /// [`Command::CorrelateMessage`] marked `synchronous_correlation`, whose
+    /// authorization a release without the flag would read as a plain
+    /// publication. The Raft layer stamps such an entry with its own cluster
+    /// version so an older binary refuses it on log reload.
+    pub fn carries_synchronous_correlation(&self) -> bool {
+        matches!(
+            self,
+            Command::CorrelateMessage {
+                synchronous_correlation: true,
+                ..
+            }
+        )
     }
 
     /// Whether this command carries a process definition holding an
@@ -2238,6 +2273,11 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
+            Command::SetExportingPhase { phase } => h.str(match phase {
+                crate::ExportingPhase::Exporting => "exporting",
+                crate::ExportingPhase::Paused => "paused",
+                crate::ExportingPhase::SoftPaused => "soft_paused",
+            }),
             Command::ActivateDeploymentInstallStaging {} => {}
             Command::RecoverStrandedCompletions {
                 instance_keys,
@@ -2405,6 +2445,7 @@ impl Command {
             Command::QuarantineOffheapOrphan { .. } => "quarantine_offheap_orphan",
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
+            Command::SetExportingPhase { .. } => "set_exporting_phase",
             Command::ActivateDeploymentInstallStaging {} => "activate_deployment_install_staging",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
         }
@@ -2534,6 +2575,7 @@ impl Command {
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
+            | Command::SetExportingPhase { .. }
             | Command::ActivateDeploymentInstallStaging { .. }
             | Command::RecoverStrandedCompletions { .. }
             | Command::ContinueFanout { .. } => {}
@@ -3125,6 +3167,7 @@ impl Command {
         correlation_key: impl Into<String>,
     ) -> Self {
         Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.into(),
             correlation_key: correlation_key.into(),
             variables: BTreeMap::new(),
@@ -3144,6 +3187,7 @@ impl Command {
         variables: BTreeMap<String, Value>,
     ) -> Self {
         Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.into(),
             correlation_key: correlation_key.into(),
             variables,

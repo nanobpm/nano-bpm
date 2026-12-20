@@ -145,6 +145,45 @@ pub trait ProjectionSink: Send + Sync {
     /// Called after the exporter added an export's outcome to the in-flight
     /// gauge (#2634 review). A no-op for sinks with no in-flight index.
     fn outcome_published(&self) {}
+
+    /// The exporting phase and compaction hold this sink's watermark keeper
+    /// last recorded (#3276), persisted so a restart resumes in that phase.
+    /// `(Exporting, None)` for a sink that keeps no watermark.
+    ///
+    /// A read error is returned, never replaced by a guess: the caller (the
+    /// exporting gate) retries until the real phase is known, so a transient
+    /// failure can neither unpause a paused shard nor leave an exporting one
+    /// stuck behind a synthetic pause that no phase event would ever lift.
+    fn exporting_state(
+        &self,
+    ) -> anyhow::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        Ok((nanobpmn_engine_core::ExportingPhase::Exporting, None))
+    }
+
+    /// Records that the exporter entered `phase` (#3276), setting or lifting
+    /// the compaction hold per [`nanobpmn_engine_core::next_exporting_hold`].
+    /// A no-op for a sink that keeps no watermark.
+    fn record_exporting_phase(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+    ) -> anyhow::Result<()> {
+        let _ = phase;
+        Ok(())
+    }
+}
+
+/// [`ProjectionSink::record_exporting_phase`] for a watermark-keeping
+/// [`ReadStore`] (#3276): the single implementation every sink delegates to.
+pub fn record_store_exporting_phase(
+    store: &ReadStore,
+    phase: nanobpmn_engine_core::ExportingPhase,
+) -> anyhow::Result<()> {
+    // Fallible read: a failure is retried by the caller instead of computing
+    // the new hold from the fail-closed placeholder.
+    let (_, hold) = store.try_exporting_state()?;
+    let hold =
+        nanobpmn_engine_core::next_exporting_hold(phase, hold, store.exported_position() as u64);
+    Ok(store.record_exporting_state(phase, hold)?)
 }
 
 impl ProjectionSink for ReadStore {
@@ -171,6 +210,19 @@ impl ProjectionSink for ReadStore {
         state: &nanobpmn_engine_core::State,
     ) -> anyhow::Result<i64> {
         Ok(crate::seglog::reseed_from_adopted_state(self, state)?)
+    }
+
+    fn exporting_state(
+        &self,
+    ) -> anyhow::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        Ok(ReadStore::try_exporting_state(self)?)
+    }
+
+    fn record_exporting_phase(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+    ) -> anyhow::Result<()> {
+        record_store_exporting_phase(self, phase)
     }
 }
 
@@ -213,6 +265,10 @@ pub struct ReadModel {
     /// when this model owns no shard; `None` on every owning node.
     definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
 }
+
+/// Fetches the rows for a page's keys on the connection that selected them.
+pub type RowFetchFn<'a, T> = dyn Fn(&rusqlite::Connection, &[i64]) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError>
+    + 'a;
 
 impl ReadModel {
     /// Builds a read model from `(global_partition_id, shard)` pairs. Empty
@@ -1042,11 +1098,66 @@ impl ReadModel {
             .collect()
     }
 
+    /// The open event waits (of one instance, or all) across every shard plus
+    /// the raw rows read, counted before unrecognised wait types are dropped
+    /// (#3830 review).
+    pub fn event_waits_counted(&self, instance: Option<Key>) -> (Vec<EventWaitRow>, usize) {
+        let mut waits = Vec::new();
+        let mut read = 0usize;
+        for s in &self.shards {
+            let (w, n) = s.event_waits_counted(instance);
+            waits.extend(w);
+            read = read.saturating_add(n);
+        }
+        (waits, read)
+    }
+
     pub fn event_waits_of_instance(&self, key: Key) -> Vec<EventWaitRow> {
         self.shards
             .iter()
             .flat_map(|s| s.event_waits_of_instance(key))
             .collect()
+    }
+
+    /// The first `q.limit` open wait-state rows after `q.after` across every
+    /// shard (#3756): each shard's keyset page (O(page) index entries, on
+    /// its pooled read connection), merged in the shared page order.
+    pub fn open_waits_page(
+        &self,
+        q: &OpenWaitQuery<'_>,
+    ) -> Result<Vec<OpenWait>, nanobpmn_read_model::query::ReadModelError> {
+        self.open_waits_page_counted(q).map(|(rows, _)| rows)
+    }
+
+    /// [`open_waits_page`](Self::open_waits_page) plus the source rows read
+    /// across every shard, summed **before** the shards' pages are merged
+    /// and truncated (#3830), so the count is the real read amplification.
+    pub fn open_waits_page_counted(
+        &self,
+        q: &OpenWaitQuery<'_>,
+    ) -> Result<(Vec<OpenWait>, usize), nanobpmn_read_model::query::ReadModelError> {
+        let mut pages = Vec::with_capacity(self.shards.len());
+        let mut read = 0usize;
+        for shard in &self.shards {
+            let (page, n) = shard.open_waits_page_counted(q)?;
+            read = read.saturating_add(n);
+            pages.push(page);
+        }
+        Ok((merge_open_wait_pages(pages, q.limit), read))
+    }
+
+    /// How many open wait-state rows `instances` / `kinds` select across
+    /// every shard (#3756).
+    pub fn count_open_waits(
+        &self,
+        instances: Option<&[Key]>,
+        kinds: OpenWaitKinds,
+    ) -> Result<u64, nanobpmn_read_model::query::ReadModelError> {
+        let mut total = 0u64;
+        for shard in &self.shards {
+            total = total.saturating_add(shard.count_open_waits(instances, kinds)?);
+        }
+        Ok(total)
     }
 
     /// Every correlated (historical) message subscription across all shards.
@@ -1308,6 +1419,68 @@ impl ReadModel {
         ))
     }
 
+    /// Both phases of a declarative search (ADR 0073) over every shard: each
+    /// shard selects its page's keys AND fetches their rows inside one read
+    /// transaction, so a row is read from the same snapshot that matched it
+    /// (a concurrent update cannot leak a row that no longer matches, nor a
+    /// delete shorten the page). The pages then merge exactly like
+    /// [`Self::select_keys`]. `fetch` must return the rows for the given keys;
+    /// `key_of` names a row's key so the merged order maps back to rows.
+    pub fn select_rows<T>(
+        &self,
+        resource: &nanobpmn_read_model::query::ResourceDecl,
+        spec: &nanobpmn_read_model::query::QuerySpec,
+        opts: nanobpmn_read_model::query::ReadOptions,
+        residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        fetch: &RowFetchFn<'_, T>,
+        key_of: impl Fn(&T) -> i64,
+    ) -> Result<
+        (
+            nanobpmn_read_model::query::Page<T>,
+            nanobpmn_read_model::query::QueryStats,
+        ),
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        use nanobpmn_read_model::query as q;
+        q::validate(resource, spec)?;
+        let mut by_key = std::collections::BTreeMap::new();
+        let mut pages = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            let (page, stats) = shard.with_read_conn(|conn| {
+                q::select_page(conn, resource, spec, opts, &mut *residual, |c, keys| {
+                    fetch(c, keys)
+                })
+            })?;
+            let key_page = q::Page {
+                items: page.rows.iter().map(|c| c.key).collect(),
+                rows: page.rows,
+                has_more: page.has_more,
+                first: page.first,
+                last: page.last,
+            };
+            for row in page.items {
+                by_key.entry(key_of(&row)).or_insert(row);
+            }
+            pages.push((key_page, stats));
+        }
+        let (merged, stats) = q::merge_key_pages(resource, spec, pages);
+        let items = merged
+            .items
+            .iter()
+            .filter_map(|k| by_key.remove(k))
+            .collect();
+        Ok((
+            q::Page {
+                items,
+                rows: merged.rows,
+                has_more: merged.has_more,
+                first: merged.first,
+                last: merged.last,
+            },
+            stats,
+        ))
+    }
+
     // --- counts: sum across shards ---
 
     /// Total process instances across every shard (`COUNT(*)` per shard).
@@ -1396,6 +1569,23 @@ impl ReadModel {
             .sum()
     }
 
+    /// #3707 boot repair: routes each engine-live key to its owning shard and
+    /// restores a `Completed` row the orphan sweep retired while the instance
+    /// was still running. See [`ReadStore::restore_live_completed`].
+    pub fn restore_live_completed(&self, live: &std::collections::BTreeSet<Key>) -> usize {
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); self.shards.len()];
+        for &k in live {
+            if let Some(&i) = self.slot_by_partition.get(&partition_of(k)) {
+                per_shard[i].push(k);
+            }
+        }
+        self.shards
+            .iter()
+            .zip(per_shard.iter())
+            .map(|(s, keys)| s.restore_live_completed(keys))
+            .sum()
+    }
+
     /// Every shard's `Active` row keys, grouped by owning shard — the retire
     /// candidates for [`Self::reconcile_orphaned_active`]; capture BEFORE the
     /// live set (#3106).
@@ -1419,16 +1609,37 @@ impl ReadModel {
     }
 
     /// Per-partition exported watermarks indexed by global partition id (length
-    /// `num_partitions`; non-owned partitions stay 0). Feeds
-    /// [`crate::seglog::compact_multi`]'s per-partition export gate.
+    /// `num_partitions`; non-owned partitions stay 0), each capped by its
+    /// exporting-pause hold (#3276) so neither a hard nor a soft pause lets the
+    /// journal compact past the position acknowledged when it took effect.
+    /// Feeds [`crate::seglog::compact_multi`]'s per-partition export gate.
     pub fn exported_watermarks(&self, num_partitions: usize) -> Vec<u64> {
         let mut v = vec![0u64; num_partitions];
         for (&pid, &idx) in &self.slot_by_partition {
             if (pid as usize) < num_partitions {
-                v[pid as usize] = self.shards[idx].exported_position() as u64;
+                let shard = &self.shards[idx];
+                v[pid as usize] = nanobpmn_engine_core::exporting_compaction_watermark(
+                    shard.exported_position() as u64,
+                    shard.exporting_state().1,
+                );
             }
         }
         v
+    }
+
+    /// Sum of every shard's compaction watermark (#3276): each shard's
+    /// `exported_position` capped by its exporting-pause hold. The single
+    /// value the single-partition compaction tick gates on.
+    pub fn compaction_watermark(&self) -> u64 {
+        self.shards
+            .iter()
+            .map(|s| {
+                nanobpmn_engine_core::exporting_compaction_watermark(
+                    s.exported_position() as u64,
+                    s.exporting_state().1,
+                )
+            })
+            .sum()
     }
 }
 
@@ -1537,6 +1748,96 @@ fn globalise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `select_rows` reads each shard's rows in the transaction that selected
+    /// their keys: a lifecycle update committed between the key walk and the
+    /// row fetch is invisible, so a row is never returned in a state the key
+    /// walk did not match (nor dropped by a delete, shortening the page).
+    #[test]
+    fn select_rows_fetches_rows_from_the_key_walk_snapshot() {
+        use nanobpmn_read_model::query as q;
+        use nanobpmn_read_model::query::resources::element_instances as ei_q;
+        let dir = std::env::temp_dir().join(format!(
+            "nano-3864-snap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard = Arc::new(ReadStore::open(Some(&dir.join("p0.sqlite"))).unwrap());
+        shard
+            .export(&[
+                &Event::ProcessInstanceCreated {
+                    instance_key: 1,
+                    process_id: "p".to_string(),
+                    variables: BTreeMap::new(),
+                    created_at: 0,
+                    tags: Vec::new(),
+                    business_id: None,
+                    process_definition_key: 0,
+                    version: 0,
+                    parent_process_instance_key: None,
+                    parent_element_instance_key: None,
+                },
+                &Event::ElementActivated {
+                    instance_key: 1,
+                    element_instance_key: 11,
+                    element_id: "a".into(),
+                    scope: 0,
+                },
+            ])
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, shard.clone())]);
+        let spec = q::QuerySpec {
+            predicates: Vec::new(),
+            sort: None,
+            cursor: None,
+            direction: q::PageDirection::After,
+            limit: 10,
+        };
+        let opts = q::ReadOptions {
+            budget: q::RowBudget(1000),
+            explain: false,
+        };
+        let writer = shard.clone();
+        // Commit the completion after the keys were selected, before the rows
+        // are read: the old two-transaction path would see it.
+        let fetch = move |c: &rusqlite::Connection, keys: &[i64]| {
+            writer
+                .export(&[&Event::ElementCompleted {
+                    instance_key: 1,
+                    element_instance_key: 11,
+                    element_id: "a".into(),
+                }])
+                .unwrap();
+            ei_q::fetch(c, keys)
+        };
+        let mut residual = |_: &rusqlite::Connection, _: i64, _: &[q::Predicate]| Ok(true);
+        let (page, _) = model
+            .select_rows(
+                &ei_q::ELEMENT_INSTANCES,
+                &spec,
+                opts,
+                &mut residual,
+                &fetch,
+                |r| r.element_instance_key as i64,
+            )
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].state,
+            nanobpmn_read_model::ElementInstanceState::Active,
+            "the row comes from the key walk's snapshot"
+        );
+        // The write did land: a fresh read sees it.
+        assert_eq!(
+            model.element_instance(11).unwrap().state,
+            nanobpmn_read_model::ElementInstanceState::Completed
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// An observer's empty read model must reject an invalid search spec
     /// exactly like a `ReadStore` does, never answer it with an empty page:
@@ -1775,6 +2076,50 @@ mod tests {
         );
     }
 
+    /// #3276: `record_store_exporting_phase` persists the phase and hold
+    /// durably — a pause at N survives a reopen and keeps capping the
+    /// compaction watermark after the cursor advances; a resume, reopened,
+    /// is `Exporting` with the hold removed.
+    #[test]
+    fn record_store_exporting_phase_is_durable_across_reopen() {
+        use nanobpmn_engine_core::{ExportingPhase, exporting_compaction_watermark};
+        let path = std::env::temp_dir().join(format!(
+            "nano-sink-phase-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .expect("clock")
+                .as_nanos()
+        ));
+        {
+            let s = ReadStore::open(Some(&path)).expect("open");
+            s.advance_exported(4).expect("advance");
+            record_store_exporting_phase(&s, ExportingPhase::Paused).expect("pause");
+        }
+        {
+            let s = ReadStore::open(Some(&path)).expect("reopen");
+            assert_eq!(s.exporting_state(), (ExportingPhase::Paused, Some(4)));
+            s.advance_exported(6).expect("advance");
+            assert_eq!(
+                exporting_compaction_watermark(s.exported_position() as u64, s.exporting_state().1),
+                4
+            );
+            record_store_exporting_phase(&s, ExportingPhase::Exporting).expect("resume");
+        }
+        let s = ReadStore::open(Some(&path)).expect("reopen");
+        assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+        assert_eq!(
+            exporting_compaction_watermark(s.exported_position() as u64, s.exporting_state().1),
+            10
+        );
+        drop(s);
+        for suffix in ["", "-wal", "-shm"] {
+            let mut p = path.clone().into_os_string();
+            p.push(suffix);
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
     /// #2634: boot-staged redelivery tails are per partition, accumulate in
     /// order, and are handed out exactly once.
     #[test]
@@ -1815,6 +2160,43 @@ mod tests {
         let live = std::collections::BTreeSet::from([11]);
         assert_eq!(model.reconcile_orphaned_active(&candidates, &live), 2);
         assert_eq!(model.active_instance_count(), 1);
+    }
+
+    #[test]
+    fn restore_live_completed_routes_live_keys_to_owning_shards() {
+        let created = |k: u64| Event::ProcessInstanceCreated {
+            instance_key: k,
+            process_id: "p".into(),
+            variables: std::collections::BTreeMap::new(),
+            created_at: 0,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: 0,
+            version: 0,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        };
+        let (s0, s1) = (shard(), shard());
+        s0.export(&[&created(10)]).unwrap();
+        // Key 20 carries partition 1, so routing must pick shard 1 (a
+        // hard-wired shard 0 would restore nothing).
+        let p1 = nanobpmn_engine_core::compose_key(1, 20);
+        s1.export(&[&created(p1)]).unwrap();
+        let model = ReadModel::from_shards(vec![(0, s0), (1, s1)]);
+        let candidates = model.active_instance_candidates();
+        // A sweep with an empty live set retires both.
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(model.reconcile_orphaned_active(&candidates, &none), 2);
+        assert_eq!(model.active_instance_count(), 0);
+        // The engine still holds the partition-1 key: only it is restored,
+        // on its owning shard; the partition-0 row stays Completed.
+        let live = std::collections::BTreeSet::from([p1]);
+        assert_eq!(model.restore_live_completed(&live), 1);
+        assert_eq!(model.active_instance_count(), 1);
+        assert_eq!(
+            model.active_instance_candidates().per_shard,
+            vec![Vec::<Key>::new(), vec![p1]]
+        );
     }
 
     #[test]

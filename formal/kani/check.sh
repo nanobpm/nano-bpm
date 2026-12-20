@@ -46,6 +46,8 @@ ALL_HARNESSES=(
   definition_suspension_step_total_and_exact
   definition_suspension_revision_monotonic
   definition_suspension_seed_never_drops_state
+  exporting_phase_watermark_respects_hold
+  exporting_phase_aggregate_is_unanimous
   install_stage_step_total_and_exact
   install_stage_staged_total_fits_exact
   install_stage_fragment_step_never_publishes_partial
@@ -74,6 +76,7 @@ ALL_HARNESSES=(
   fanout_byte_cap_fits_the_budget
   recipient_teardown_never_exceeds_the_budget
   teardown_admission_is_bounded_and_progresses
+  scope_teardown_chunk_fits_the_budget
   fanout_capped_charge_matches_full_count
   tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root

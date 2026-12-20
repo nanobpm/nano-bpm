@@ -431,6 +431,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::HandoffComplete { .. }
         | F::HandoffFailed { .. }
         | F::ApplyClusterVariable { .. }
+        | F::ExportingPhase { .. }
         | F::ApplyIdentityCommand { .. }
         | F::ApplyResourceDeletion { .. }
         | F::ApplyResourceDeletionFence { .. } => (Action::ClusterPeer, R::System),

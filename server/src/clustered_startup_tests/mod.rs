@@ -1,5 +1,6 @@
 use super::*;
 
+mod correlation_authz_rf3;
 mod deferred_history_failover_rf3;
 mod instance_less_forward_rf3;
 mod legacy_member_gates_rf3;
@@ -10,6 +11,7 @@ mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
+mod usage_metrics_rf3;
 
 // Generous poll budget for cluster-test *preconditions* that gate on
 // background raft replication shipping a leader-durable create to a
@@ -1132,6 +1134,7 @@ async fn raft_start_requires_message_buffering_from_recovered_state() {
     journal
         .apply_command_at(
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "m".into(),
                 correlation_key: "k".into(),
                 variables: Default::default(),
@@ -1787,7 +1790,7 @@ async fn identity_gates_on_peer_capability() {
                 node,
                 &[
                     F,
-                    nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                    nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
                 ],
             )
             .await;
@@ -1796,6 +1799,27 @@ async fn identity_gates_on_peer_capability() {
         .identity_cluster_ready(&policy)
         .await
         .expect_err("decode-only (pre-enforcement) peers must refuse the policy");
+    assert_eq!(err.0, 503, "{err:?}");
+    // #3455: a v0.24.1 peer enforces (`-v2`) but cannot read the policy
+    // stamp or snapshot format this build writes, so it must refuse too.
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(
+                node,
+                &[
+                    F,
+                    nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                    nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+                ],
+            )
+            .await;
+    }
+    let err = server
+        .identity_cluster_ready(&policy)
+        .await
+        .expect_err("v0.24.1 peers must refuse the policy");
     assert_eq!(err.0, 503, "{err:?}");
     let server = build_server_in_memory(vec![Journal::in_memory()], topology());
     for node in [1, 2] {
@@ -1811,6 +1835,89 @@ async fn identity_gates_on_peer_capability() {
             .await;
     }
     assert!(server.identity_cluster_ready(&policy).await.is_ok());
+    // #3455 review: a MIXED roll — one peer upgraded (`-v3`), one still on
+    // v0.24.1 (`-v2` only) — must refuse until every peer advertises `-v3`.
+    // Three members (this node plus nodes 1 and 2), so both kinds of peer
+    // are in the topology.
+    let three = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+            "http://127.0.0.1:3".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 3,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], three);
+    assert_eq!(server.engine.topology().num_nodes(), 3, "precondition");
+    server
+        .peers
+        .seed_link_with_features(
+            1,
+            &[
+                F,
+                nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            ],
+        )
+        .await;
+    server
+        .peers
+        .seed_link_with_features(
+            2,
+            &[
+                F,
+                nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+                nano_falcon_protocol::cluster_join::RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+            ],
+        )
+        .await;
+    let err = server
+        .identity_cluster_ready(&policy)
+        .await
+        .expect_err("a mixed cluster with one v0.24.1 peer must refuse the policy");
+    assert_eq!(err.0, 503, "{err:?}");
+    // The lagging peer finishes its upgrade: every peer now advertises
+    // `-v3`, so the same leader accepts the policy.
+    server
+        .peers
+        .seed_link_with_features(
+            2,
+            &[
+                F,
+                nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY,
+            ],
+        )
+        .await;
+    assert!(
+        server.identity_cluster_ready(&policy).await.is_ok(),
+        "a fully upgraded cluster must accept the policy"
+    );
+}
+
+/// #3455 review: the reverse direction of a mixed roll. A v0.24.1 (or
+/// earlier) LEADER accepts the policy once every peer advertises its own
+/// token (`-v2`, or `-v1` before v0.24.1). This build advertises neither, so
+/// such a leader, seeing an upgraded peer, refuses the policy until the
+/// whole cluster runs this build — it cannot accept it before every peer
+/// advertises `-v3`.
+#[test]
+fn an_older_leaders_policy_gate_refuses_while_an_upgraded_peer_is_present() {
+    use nano_falcon_protocol::cluster_join::{
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE, local_features_header, parse_features,
+    };
+    let upgraded = parse_features(Some(&local_features_header()));
+    for older_leader_requires in [
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
+        RETIRED_FEATURE_AUTHZ_ENFORCEMENT_POLICY_DECODE,
+    ] {
+        assert!(
+            !upgraded.iter().any(|f| f == older_leader_requires),
+            "an older leader requiring {older_leader_requires} would accept the policy mid-roll"
+        );
+    }
 }
 
 /// #2805: without Raft, an identity change a peer missed (its link failed
@@ -2991,7 +3098,7 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
 
 /// #2827 review: a node restarted from a snapshot whose policy-bearing
 /// entries were compacted away re-establishes the sticky
-/// `authz-enforcement-policy-v1` requirement (from the policy in the
+/// `authz-enforcement-policy` requirement (from the policy in the
 /// recovered state) before Raft start / peer admission, so an older
 /// identity-capable peer is never admitted and handed a snapshot whose
 /// enforcement policy it would silently drop.
@@ -3036,6 +3143,76 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
     let _transport = server.raft_transport_for_start().await;
     assert!(server.peers.requires_feature(EP));
     assert_eq!(server.required_cluster_features().await, Some(vec![ID, EP]));
+}
+
+/// #3455 review: a cluster that already enforces the policy under v0.24.1
+/// upgrades by a coordinated full-cluster restart (docs/upgrading.md). Each
+/// restarted node recovers the policy from its pre-upgrade log and requires
+/// `authz-enforcement-policy-v3` before Raft start, so a mixed roll cannot
+/// keep quorum; once every node runs this build, every peer advertises the
+/// requirement and the restarted members admit one another again, while a
+/// v0.24.1-shaped member stays refused.
+#[tokio::test]
+async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, JoinRejection, check_join, features_header_without,
+        local_features_header,
+    };
+    // A partition whose v0.24.1 log already applied the policy.
+    let journal = Journal::in_memory_from_events(
+        0,
+        vec![Event::IdentityChanged {
+            revision: 0,
+            record: nanobpmn_engine_core::identity::IdentityRecord::EnforcementPolicySet(
+                nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                    authorizations_enabled: true,
+                    multi_tenancy_checks_enabled: false,
+                },
+            ),
+        }],
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![journal], topology);
+    let _transport = server.raft_transport_for_start().await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("requirements known");
+    assert!(required.contains(&EP), "{required:?}");
+    let version = nano_falcon_protocol::cluster_join::local_version_header();
+    // Every member restarted on this build is admitted.
+    let upgraded = local_features_header();
+    check_join(
+        1,
+        Some("1"),
+        Some(&upgraded),
+        &required,
+        &version,
+        Some(&version),
+    )
+    .expect("an upgraded peer rejoins after the coordinated restart");
+    // A member still on v0.24.1 (no `-v3`) is not.
+    let previous = features_header_without(&[EP]);
+    assert_eq!(
+        check_join(
+            1,
+            Some("1"),
+            Some(&previous),
+            &required,
+            &version,
+            Some(&version),
+        ),
+        Err(JoinRejection::MissingFeature(EP))
+    );
 }
 
 /// #1661 review finding: the requirement probe runs on the partition-recovery
@@ -5074,6 +5251,7 @@ async fn duplicate_message_id_with_remote_hash_partition_has_no_local_side_effec
         .await
         .expect("deploy message-start process on the partition-0 owner");
     let buffering = MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(60_000),
         message_id: Some("dup-1".into()),
         deadline: None,
@@ -5196,6 +5374,7 @@ async fn ttl_only_publication_with_unsupported_hash_writer_has_no_local_side_eff
             None,
             None,
             MessageBuffering {
+                synchronous_correlation: false,
                 time_to_live: Some(60_000),
                 message_id: None,
                 deadline: None,
@@ -5285,6 +5464,7 @@ async fn buffered_publication_with_unsupported_partition_zero_writer_applies_not
             None,
             None,
             MessageBuffering {
+                synchronous_correlation: false,
                 time_to_live: Some(60_000),
                 message_id: Some("m-1".into()),
                 deadline: None,
@@ -5347,6 +5527,7 @@ async fn buffered_publication_on_single_node_raft_checks_local_readiness() {
             None,
             None,
             MessageBuffering {
+                synchronous_correlation: false,
                 time_to_live: Some(60_000),
                 message_id: Some("m-1".into()),
                 deadline: None,
@@ -5429,6 +5610,7 @@ async fn buffered_preflight_on_non_replica_gateway_fails_over_to_another_replica
             None,
             None,
             MessageBuffering {
+                synchronous_correlation: false,
                 time_to_live: Some(60_000),
                 message_id: Some("m-1".into()),
                 deadline: None,
@@ -5526,6 +5708,7 @@ async fn buffered_publication_with_unready_remote_partition_zero_is_retryable() 
                 None,
                 None,
                 MessageBuffering {
+                    synchronous_correlation: false,
                     time_to_live: Some(60_000),
                     message_id: Some("m-1".into()),
                     deadline: None,
@@ -5569,6 +5752,7 @@ fn successful_preflight_deadline_reaches_the_partition_zero_delivery() {
     assert_eq!(buffered_deadline_of(&events), Some(1_500));
     assert_eq!(buffered_deadline_of(&[]), None);
     let buffering = MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(500),
         message_id: Some("m-1".into()),
         deadline: None,
@@ -5600,6 +5784,7 @@ fn applied_expired_keyed_delivery_keeps_the_supplied_key() {
 #[test]
 fn resumed_delivery_carries_the_original_absolute_deadline() {
     let buffering = MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(60_000),
         message_id: Some("m-1".into()),
         deadline: None,
@@ -5638,6 +5823,7 @@ fn resumed_delivery_carries_the_original_absolute_deadline() {
 #[test]
 fn already_exists_with_unknown_deadline_never_reads_as_expired() {
     let buffering = MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(60_000),
         message_id: Some("m-1".into()),
         deadline: None,
@@ -5671,6 +5857,7 @@ async fn buffered_publication_retry_through_another_gateway_completes_delivery_o
         .find(|n| nanobpmn_engine_core::subscription_partition("", *n) % 2 == 1)
         .expect("a partition count placing the empty key on node 1");
     let buffering = || MessageBuffering {
+        synchronous_correlation: false,
         time_to_live: Some(60_000),
         message_id: Some("m-1".into()),
         deadline: None,
@@ -16512,6 +16699,28 @@ fn cluster_variable_writes_refused_on_untagged_multi_partition_journal() {
     assert!(msg.contains("single-partition"), "{msg}");
     check_cluster_variable_journal_mode(true, 1).expect("single-partition legacy ok");
     check_cluster_variable_journal_mode(false, 3).expect("segmented / in-memory ok");
+}
+
+/// #3276: exporting-phase writes fail closed on the untagged multi-partition
+/// legacy journal (`ExportingPhaseSet` has no partition key, so recovery would
+/// route every phase to partition 0), and soft pause is refused everywhere.
+#[test]
+fn exporting_phase_writes_refused_on_untagged_multi_partition_journal_and_soft_pause() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    for phase in [P::Paused, P::Exporting] {
+        let (status, msg) = check_exporting_phase_request(phase, true, 3)
+            .expect_err("untagged multi-partition refused");
+        assert_eq!(status, 503);
+        assert!(msg.contains("NANOBPMN_JOURNAL_SEGMENTED=0"), "{msg}");
+        check_exporting_phase_request(phase, true, 1).expect("single-partition legacy ok");
+        check_exporting_phase_request(phase, false, 3).expect("segmented / in-memory ok");
+    }
+    for (legacy, partitions) in [(false, 1), (false, 3), (true, 1), (true, 3)] {
+        let (status, msg) = check_exporting_phase_request(P::SoftPaused, legacy, partitions)
+            .expect_err("soft pause refused");
+        assert_eq!(status, 503);
+        assert!(msg.contains("soft pause"), "{msg}");
+    }
 }
 
 #[test]
@@ -27618,6 +27827,67 @@ async fn an_incomplete_seed_merge_is_not_acknowledged_until_refreshed() {
     }
 }
 
+/// #3276 review: the exporting-control rolling-upgrade gate checks EVERY
+/// cluster member, not just static partition owners: with one partition at
+/// RF 3 this node owns it alone, yet a replica lacking the feature still
+/// applies the record, so the write is refused (503).
+#[tokio::test]
+async fn exporting_control_gate_checks_every_replica_not_just_owners() {
+    use nano_falcon_protocol::cluster_join::FEATURE_EXPORTING_CONTROL as F;
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+            "http://127.0.0.1:3".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 3,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    server.peers.seed_link_with_features(1, &[F]).await;
+    server.peers.seed_link_with_features(2, &[]).await;
+    let err = server
+        .set_exporting_phase_everywhere(P::Paused)
+        .await
+        .expect_err("a non-owner replica lacking the feature must refuse");
+    assert_eq!(err.0, 503, "{err:?}");
+}
+
+/// #3276 review: `GET /v2/exporting` confirms leadership (a bounded Raft
+/// read barrier) before reading the phase, so a former leader reached
+/// through stale routing cannot serve a phase its successor changed. An
+/// unconfirmed barrier fails closed with a retryable 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_exporting_status_read_requires_leadership_barrier() {
+    use std::sync::atomic::Ordering;
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    n0.exporting_phase_local(0, None)
+        .await
+        .expect("the confirmed leader serves the phase");
+    n0.fail_reconcile_barrier_for_test
+        .store(true, Ordering::SeqCst);
+    let err = n0
+        .exporting_phase_local(0, None)
+        .await
+        .expect_err("an unconfirmed leader must not serve the phase");
+    assert_eq!(err.0, 503, "retryable: {err:?}");
+    n0.fail_reconcile_barrier_for_test
+        .store(false, Ordering::SeqCst);
+    // A follower that is not the leader fails the barrier on its own.
+    let err = n1
+        .exporting_phase_local(0, None)
+        .await
+        .expect_err("a non-leader must not serve the phase locally");
+    assert_eq!(err.0, 503, "{err:?}");
+    parity_shutdown(nodes, serve).await;
+}
+
 /// #3634 differential: pushing `processInstanceKey` / `elementInstanceKey`
 /// into the read (scoped collection) returns exactly what the full-scan path
 /// returned — the unscoped result filtered by the same key matchers — in the
@@ -27763,6 +28033,161 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
             assert_eq!(paged, want, "paged filter {f}");
         }
     }
+}
+
+/// #3756 differential: the keyset read (default order, first or forward
+/// cursor page) returns exactly the in-memory path's rows in the same order
+/// — the in-memory path forced by an explicit `elementInstanceKey ASC` sort,
+/// whose order is the same — for every filter shape, paged at several sizes;
+/// and its `totalItems` is exact whenever the filter is SQL-exact.
+#[tokio::test]
+async fn keyset_wait_state_search_matches_the_in_memory_path() {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+    let server = ServerImpl::default();
+    let proc = ProcessBuilder::new("guarded")
+        .start_event("s")
+        .service_task("work", "w")
+        .timer_boundary_event("deadline", "work", 3_600_000)
+        .end_event("e")
+        .end_event("late")
+        .connect("s", "work")
+        .connect("work", "e")
+        .connect("deadline", "late")
+        .build()
+        .expect("valid boundary-timer process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("guarded".to_string(), "guarded.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let mut pis = Vec::new();
+    for _ in 0..4 {
+        let (k, _) = server
+            .create_for_stream(Some("guarded".into()), None, Default::default())
+            .await
+            .expect("create instance");
+        pis.push(k.to_string());
+    }
+    let all = loop_until_wait_states(&server, None, 8).await;
+    assert_eq!(all.len(), 8, "a JOB and a TIMER per instance: {all:?}");
+    let eis: Vec<String> = all
+        .iter()
+        .map(|w| w.element_instance_key.0.clone())
+        .collect();
+
+    let search = |q: serde_json::Value| {
+        let q: models::ElementInstanceWaitStateQuery =
+            serde_json::from_value(q).expect("valid query");
+        let server = &server;
+        async move {
+            let Resp::Status200_TheElementInstanceWaitStateSearchResult(r) = server
+                .search_element_instance_wait_states_impl(&Some(q))
+                .await
+                .expect("wait-state search returns")
+            else {
+                panic!("expected 200");
+            };
+            r
+        }
+    };
+    let id = |w: &models::ElementInstanceWaitStateResult| {
+        (w.element_instance_key.0.clone(), ws_type(w).to_string())
+    };
+    let in_memory = serde_json::json!([{"field": "elementInstanceKey", "order": "ASC"}]);
+
+    // (filter, whether its keyset total is exact)
+    let filters = vec![
+        (serde_json::json!(null), true),
+        (serde_json::json!({}), true),
+        (serde_json::json!({"processInstanceKey": pis[1]}), true),
+        (serde_json::json!({"processInstanceKey": "12345"}), true),
+        (serde_json::json!({"waitStateType": "JOB"}), true),
+        (
+            serde_json::json!({"waitStateType": "TIMER", "processInstanceKey": pis[2]}),
+            true,
+        ),
+        (
+            serde_json::json!({"waitStateType": {"$in": ["TIMER", "MESSAGE"]}}),
+            false,
+        ),
+        (
+            serde_json::json!({"waitStateType": {"$neq": "TIMER"}}),
+            false,
+        ),
+        (
+            serde_json::json!({"processInstanceKey": {"$in": [pis[0], pis[3]]}}),
+            false,
+        ),
+        (
+            serde_json::json!({"processInstanceKey": {"$neq": pis[0]}}),
+            false,
+        ),
+        (serde_json::json!({"elementInstanceKey": eis[2]}), false),
+        (serde_json::json!({"rootProcessInstanceKey": pis[3]}), false),
+        (serde_json::json!({"elementId": "work"}), false),
+        (serde_json::json!({"elementId": "nope"}), false),
+        (
+            serde_json::json!({"elementType": "SERVICE_TASK", "waitStateType": "JOB"}),
+            false,
+        ),
+    ];
+    for (f, exact) in filters {
+        let want = search(serde_json::json!({"filter": f, "sort": in_memory})).await;
+        let want_ids: Vec<_> = want.items.iter().map(id).collect();
+        let got = search(serde_json::json!({"filter": f})).await;
+        assert_eq!(
+            got.items.iter().map(id).collect::<Vec<_>>(),
+            want_ids,
+            "filter {f}"
+        );
+        if exact {
+            assert_eq!(got.page.total_items, want.page.total_items, "filter {f}");
+            assert!(!got.page.has_more_total_items, "filter {f}");
+        }
+        for limit in [1, 2, 3] {
+            let mut paged = Vec::new();
+            let mut after: Option<String> = None;
+            for _ in 0..20 {
+                let mut page = serde_json::json!({"limit": limit});
+                if let Some(a) = &after {
+                    page["after"] = serde_json::json!(a);
+                }
+                let r = search(serde_json::json!({"filter": f, "page": page})).await;
+                if exact {
+                    assert_eq!(r.page.total_items, want.page.total_items, "filter {f}");
+                } else {
+                    // A lower bound, flagged while more rows may match.
+                    assert!(r.page.total_items >= r.items.len() as i64, "filter {f}");
+                }
+                if r.items.is_empty() {
+                    break;
+                }
+                paged.extend(r.items.iter().map(id));
+                after = match r.page.end_cursor {
+                    types::Nullable::Present(c) => Some(c),
+                    types::Nullable::Null => break,
+                };
+            }
+            assert_eq!(paged, want_ids, "paged filter {f} limit {limit}");
+        }
+    }
+    // A cursor this search never issued is still a 400.
+    let q: models::ElementInstanceWaitStateQuery =
+        serde_json::from_value(serde_json::json!({"page": {"after": "bm90LWEtY3Vyc29y"}}))
+            .expect("valid query");
+    assert!(matches!(
+        server
+            .search_element_instance_wait_states_impl(&Some(q))
+            .await,
+        Ok(Resp::Status400_TheProvidedDataIsNotValid(_))
+    ));
 }
 
 /// #3620 review: the observer definition mirror carries every deletion

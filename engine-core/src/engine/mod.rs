@@ -40,6 +40,7 @@ pub(crate) mod drain_watch;
 pub(crate) mod equal_write;
 mod event_gateway_trigger;
 mod event_subprocess;
+pub mod exporting_phase;
 mod expression;
 mod fanout;
 mod fanout_budget;
@@ -112,6 +113,7 @@ pub use memory::EngineSnapshot;
 pub use memory::{
     snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+    PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
     PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
     SNAPSHOT_FORMAT_VERSION,
@@ -348,6 +350,12 @@ pub struct Engine {
     /// recipient at quiescence while the command's measured output is below
     /// the budget. Per-command scratch: cleared by every `plan_command_at`.
     pending_signal_delivery: Option<Box<fanout::PendingSignalDelivery>>,
+    /// `(instance_key, element_instance_key)` of the containers whose
+    /// `ElementTerminating` a scope-teardown continuation cleared during
+    /// this command had already journaled (#3559 review), so the trigger it
+    /// clears for does not journal it twice. Per-command scratch: cleared
+    /// by every `clear_command_scratch`.
+    announced_terminating: BTreeSet<(Key, Key)>,
     /// Open conditional subscriptions grouped by instance, built lazily while a
     /// byte-bounded signal chunk drains (r4908279999), so each recipient's
     /// conditional re-evaluation visits only its own instance's subscriptions

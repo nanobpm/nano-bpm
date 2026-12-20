@@ -1,3 +1,16 @@
+## Fresh clone? Stub the console bundles first
+
+Before any `server/` build, `cargo clippy --all-features`, or a pr-review round
+in a fresh clone, create both console stubs (`console/dist` **and**
+`console/dist-observe`) exactly as CI does. Otherwise the build fails with
+``no associated function `get` found for struct `Assets` ``:
+
+```bash
+make stubs   # = scripts/stub-console-dist.sh; never clobbers a real bundle
+```
+
+`make bootstrap` and `scripts/new-worktree.sh` run it for you.
+
 ## No Such Thing as "Flaky Tests"
 
 Intermittently failing tests must always be root-caused and addressed as a product defect (code) or a production-line defect (test). We do not acknowledge the existence of such a thing as "flaky tests".
@@ -243,10 +256,58 @@ or a full `cargo nextest run` can each exceed the command limit. Therefore:
 - **Never background a job and `sleep` on it.** Patterns like
   `cmd > /tmp/x.log 2>&1 & sleep 600; tail /tmp/x.log` are silent for the whole
   sleep, so the idle watchdog kills the run (#1664 lost a 156-minute run this
-  way, #1705). Run long commands in the **foreground** with the log-file pattern
-  above. If a step genuinely outlasts the command limit, split or scope it rather
-  than waiting on it in the background. Benchmarks are long commands too: run
-  them in the foreground, scoped, with a bounded iteration count.
+  way, #1705). Benchmarks are long commands too: run them scoped, with a
+  bounded iteration count.
+- **Scope tests to the changed crate and test:** `cargo test -p <crate> <filter>`
+  (or `cargo nextest run -p <crate> <filter>`), from the right workspace
+  directory (see the crate table below). Exact package names matter — a guessed
+  name fails with `package ID specification … did not match any packages`.
+- **Anything that may outlast the bash timeout (e.g. nano-coder's 1800 s) goes
+  through the harness `process` tool, not one blocking bash call.** That covers
+  any full-workspace build or test (`cargo test --workspace`, a cold `server`
+  build, a full `cargo nextest run`). Start it with `process` `start`
+  (`cd server && cargo test --workspace > /tmp/test.log 2>&1`), then poll with
+  `wait_for` (a short `interval`, e.g. `until` on the exit) or `process` `tail`
+  — each poll produces output, so the idle watchdog stays fed, unlike a bare
+  `sleep`. Read the log file at the end.
+
+### Workspace crates: exact package and bin names
+
+There is no root workspace; run cargo from the directory listed.
+
+| Directory (run cargo here) | Package (`-p`) | Bin targets |
+|---|---|---|
+| `engine-core/` | `nanobpmn-engine-core` | — |
+| `read-model/` | `nanobpmn-read-model` (tests need `--all-features`) | — |
+| `engine-wasm/` | `nanobpmn-engine-wasm` | — |
+| `server/` (the server binary) | `nanobpm-gateway-rest-server` | `nanobpm-gateway-rest-server`, `nano-exporter` |
+| `server/crates/nano-agent-command` | `nanobpmn-agent-command` | — |
+| `server/crates/nano-data-envelope` | `nano-data-envelope` | — |
+| `server/crates/nano-document-store` | `nanobpmn-document-store` | — |
+| `server/crates/nano-falcon-protocol` | `nano-falcon-protocol` | — |
+| `server/crates/nano-provisioning-advisor` | `nano-provisioning-advisor` | — |
+| `server/crates/nano-request-diagnostics` | `nanobpmn-request-diagnostics` | — |
+| `server/crates/nano-search` | `nanobpmn-search` | — |
+| `server/crates/nano-secret-eq` | `nanobpmn-secret-eq` | — |
+| `server/crates/nano-server-console` | `nano-server-console` | — |
+| `server/crates/nano-server-net` | `nano-server-net` | — |
+| `server/crates/nano-server-raft` | `nano-server-raft` | — |
+| `server/crates/nano-server-runtime` | `nano-server-runtime` | — |
+| `server/crates/nano-server-storage` | `nano-server-storage` | — |
+| `server/crates/nano-tls` | `nano-tls` | — |
+| `server/crates/nano-trace-store` | `nano-trace-store` | — |
+| `server/crates/nano-version-stamp` | `nano-version-stamp` | — |
+
+`server/crates/*` are members of the `server/` workspace: run them from `server/`
+with `-p`. There is no `nano-server`, `nano-bpm-server` or `nanobpmn-server`.
+
+Canonical server commands (after `make bootstrap`):
+
+- Build: `cd server && cargo build -p nanobpm-gateway-rest-server`
+- Test one crate: `cd server && cargo test -p <package> <filter>`
+- Test all (long — use `process`): `make server-test`
+- Run: `make run` (or `cd server && cargo run --bin nanobpm-gateway-rest-server`;
+  `PORT` overrides the default 8080)
 
 ## BPMN Models need DI
 
@@ -440,7 +501,7 @@ scripts/new-worktree.sh <name> [<branch>] [<base, default origin/main>]
 
 It puts the worktree in `~/workspace/nanobpmn-worktrees/<name>`, runs the code
 generation the build needs (`generated/`, `generated-console/`, `stub_impls.rs`,
-the response contract), stubs `console/dist` as CI does, and seeds
+the response contract), stubs `console/dist` and `console/dist-observe` as CI does, and seeds
 `server/target/debug` with a copy-on-write clone of the main checkout's, so
 crates.io dependencies arrive already compiled and only our path crates build.
 
@@ -501,7 +562,8 @@ clone fresh do not, and hit these traps:
   artifact, not a code error. Build the frontend
   (`cd console && npm install && npm run build`) or, when you only need
   check/clippy/test builds to compile, use the documented placeholder: `make
-  bootstrap` writes one when `console/dist/index.html` is missing, and
+  bootstrap` (or `make stubs`) writes both `console/dist` and
+  `console/dist-observe` placeholders when missing, and
   `scripts/with-codegen-stubs.sh` creates one for the duration of its command
   and removes it afterwards. A binary built against the placeholder serves a
   placeholder page instead of the console.
@@ -532,6 +594,7 @@ the `nanobpm-gateway-rest-server` binary crate (`server/` itself),
 
 ### Host footguns
 
+- **The scripts need bash >= 4.4** (`scripts/lib-require-bash.sh` enforces it). macOS ships bash 3.2 in `/bin`: `brew install bash` and put its bin directory ahead of `/bin` in PATH.
 - **Quota-capped `/tmp`.** On hosts where `/tmp` is a small tmpfs, builds fail
   with `Disk quota exceeded (os error 122)` / `EDQUOT` /
   `Unknown system error -122`. Point `CARGO_TARGET_DIR` at a directory under

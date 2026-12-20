@@ -149,8 +149,12 @@ setup: check-deps ## Verify the toolchain, provision the Python build env (uv sy
 	@echo "Setup complete. Build everything with: make all"
 
 .PHONY: bootstrap
-bootstrap: setup ## Minimal fresh-clone setup: `make setup` (codegen; needs Java + uv) plus a console/dist stub if the frontend is unbuilt
-	@[ -f "$(PROJECT_ROOT)/console/dist/index.html" ] || { mkdir -p "$(PROJECT_ROOT)/console/dist" && echo stub > "$(PROJECT_ROOT)/console/dist/index.html" && echo "  stubbed console/dist (build the real console with: cd console && npm install && npm run build)"; }
+bootstrap: setup ## Minimal fresh-clone setup: `make setup` (codegen; needs Java + uv) plus console/dist + console/dist-observe stubs if the frontend is unbuilt
+	@"$(PROJECT_ROOT)/scripts/stub-console-dist.sh" "$(PROJECT_ROOT)"
+
+.PHONY: stubs
+stubs: ## Stub console/dist and console/dist-observe as CI does (needed for server build, clippy --all-features, pr-review rounds)
+	@"$(PROJECT_ROOT)/scripts/stub-console-dist.sh" "$(PROJECT_ROOT)"
 
 .PHONY: check-deps
 check-deps: ## Check that the required toolchain is installed (rust, uv, java) and report optional tools
@@ -456,7 +460,7 @@ console-dev: ## Run the console frontend dev server (Vite); proxies /console/api
 
 .PHONY: run
 run: $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Run the stub server (PORT overrides the default 8080)
-	cd "$(PROJECT_ROOT)/server" && cargo run
+	cd "$(PROJECT_ROOT)/server" && cargo run --bin nanobpm-gateway-rest-server
 
 .PHONY: server-test
 server-test: $(GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Test the stub server (incl. journal-replay e2e tests)
@@ -536,6 +540,10 @@ out=$$(cd "$$d" && rustup run $(FMT_TOOLCHAIN) cargo fmt 2>&1); rc=$$?; \
 			echo "error: rustfmt ran as STABLE, not $(FMT_TOOLCHAIN) (cargo-fmt shim mis-resolved); see AGENTS.md Formatting" >&2; exit 1; fi; \
 		[ $$rc -eq 0 ] || exit 1; \
 	done'
+
+.PHONY: bench-search-routes
+bench-search-routes: ## nwf-scale search-route benchmark (#3641); NANOBPMN_BENCH_SCALE=smoke for a quick run
+	cd server && cargo bench --bench search_route_bench
 
 .PHONY: fmt-check
 fmt-check: ## Verify formatting with the pinned nightly rustfmt (CI gate; fails on drift)

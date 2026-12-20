@@ -110,9 +110,9 @@ pub fn search_agent_instance_page<E>(
             .map(|row| (row.agent_instance_key, row))
             .collect();
         let unchanged = |key: &Key, row: &readstore::AgentInstanceRow| {
-            matched
-                .get(key)
-                .is_some_and(|summary| row.search_summary() == **summary)
+            matched.get(key).is_some_and(|summary| {
+                row.search_summary(pushdown.element_instance_keys) == **summary
+            })
         };
         let consistent = page_keys
             .iter()

@@ -4010,6 +4010,15 @@ pub struct LegacyCatchUp {
     pub redeliver: Vec<Event>,
 }
 
+/// Whether boot catch-up must leave `tail` to the exporter's exporting-phase
+/// gate (#3276) instead of projecting it directly.
+fn tail_is_phase_gated(shard: &crate::readstore::ReadStore, tail: &[&Event]) -> bool {
+    shard.exporting_state().0 == nanobpmn_engine_core::ExportingPhase::Paused
+        || tail
+            .iter()
+            .any(|e| matches!(e, Event::ExportingPhaseSet { .. }))
+}
+
 /// The single canonical routing of a `Resume` tail: project locally, or return
 /// an owned copy for redelivery through the sink.
 fn route_tail(
@@ -4018,6 +4027,13 @@ fn route_tail(
     route: TailRoute,
 ) -> rusqlite::Result<Vec<Event>> {
     match route {
+        // #3276: a tail the exporting phase may gate — the shard is paused, or
+        // the tail crosses a phase change — is handed to the exporter thread,
+        // whose gate holds everything after a hard pause, never projected at
+        // boot behind the pause's back.
+        TailRoute::Local if tail_is_phase_gated(shard, tail) => {
+            Ok(tail.iter().map(|e| (*e).clone()).collect())
+        }
         TailRoute::Local => {
             shard.export(tail)?;
             Ok(Vec::new())
@@ -4706,6 +4722,7 @@ mod tests {
     use nanobpmn_engine_core::{
         Command, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
+        PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
@@ -9534,7 +9551,11 @@ mod tests {
     #[test]
     fn latched_snapshot_is_written_at_the_format_its_latch_requires() {
         const {
-            assert!(SNAPSHOT_FORMAT_VERSION > PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION);
+            assert!(SNAPSHOT_FORMAT_VERSION > PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION);
+            assert!(
+                PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
+                    > PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
+            );
             assert!(
                 PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
                     > PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
@@ -9557,7 +9578,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 9] = [
+        let cases: [(&str, Latch, u32); 10] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -9576,18 +9597,19 @@ mod tests {
                 },
                 PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
             ),
-            // #2827: the enforcement policy (latched, or merely in force as
-            // after a snapshot-only recovery) selects the current format,
-            // which a pre-#2827 build refuses instead of dropping it.
+            // #2827 / #3455: the enforcement policy (latched, or merely in
+            // force as after a snapshot-only recovery) selects the current
+            // format, which every pre-enforcement build (v0.21 through
+            // v0.24.1) refuses instead of applying commands unchecked.
             (
                 "policy-latch",
                 |s| s.state.enforcement_policy_latched = true,
-                PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+                SNAPSHOT_FORMAT_VERSION,
             ),
             (
                 "policy-in-force",
                 |s| s.state.identity.enforcement.multi_tenancy_checks_enabled = true,
-                PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+                SNAPSHOT_FORMAT_VERSION,
             ),
             // #2803: identity revisions (latched, or merely held as after a
             // snapshot-only recovery once the stamped log was compacted)
@@ -9604,7 +9626,7 @@ mod tests {
                 PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
             ),
             // #2906: a script-task ad-hoc tool definition ever deployed or
-            // staged selects the current format, which a pre-#2906 build
+            // staged selects the pre-#3455 format, which a pre-#2906 build
             // refuses instead of failing to decode the tool kind.
             (
                 "script-tools",
@@ -9612,11 +9634,21 @@ mod tests {
                 PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
             ),
             // #3558: a forced teardown continuation ever recorded selects
-            // the current format, which a pre-#3049 build refuses instead of
+            // the pre-#3455 format, which a pre-#3049 build refuses instead of
             // dropping the `forced` flag.
             (
                 "fanout-teardown",
                 |s| s.state.fanout_teardown_latched = true,
+                PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #3455: the policy dominates every other latch.
+            (
+                "policy-and-script-tools",
+                |s| {
+                    s.state.adhoc_script_tools_latched = true;
+                    s.state.fanout_teardown_latched = true;
+                    s.state.enforcement_policy_latched = true;
+                },
                 SNAPSHOT_FORMAT_VERSION,
             ),
         ];
