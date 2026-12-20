@@ -957,3 +957,198 @@ mod tests {
         assert_eq!(residual_page_total(2, false, false), (2, false));
     }
 }
+
+#[cfg(test)]
+mod agent_layer_tests {
+    //! The query-layer agent-instance search (#3641, #3398) against the
+    //! in-memory pipeline it replaces: identical totals, cursors, rows and
+    //! row order for every pushed operator, sort, direction and page walk.
+
+    use std::sync::Arc;
+
+    use nanobpmn_read_model::ReadStore;
+    use serde_json::json;
+
+    use super::{agent_layer_page, agent_layer_plan};
+    use crate::readstore::ReadModel;
+    use crate::*;
+
+    const STATUSES: &[&str] = &[
+        "IDLE",
+        "THINKING",
+        "COMPLETED",
+        "TOOL_DISCOVERY",
+        "TOOL_CALLING",
+    ];
+
+    fn shard(range: std::ops::Range<i64>) -> Arc<ReadStore> {
+        let store = ReadStore::open(None).expect("store");
+        store
+            .with_read_conn(|c| {
+                for i in range {
+                    c.execute(
+                        "INSERT INTO agent_instances (agent_instance_key, agent_definition_key, \
+                         element_instance_key, element_id, process_instance_key, \
+                         root_process_instance_key, process_definition_key, \
+                         process_definition_id, tenant_id, status, agent_type, system_prompt, \
+                         creation_date_ms, last_updated_date_ms) \
+                         VALUES (?, ?, 1, 'agent', ?, ?, ?, ?, ?, ?, 'llm', 'p', ?, ?)",
+                        nanobpmn_read_model::query::rusqlite::params![
+                            1000 + i * 7,
+                            i % 3,
+                            10 + i % 5,
+                            10 + i % 2,
+                            20 + i % 4,
+                            ["a", "b"][(i % 2) as usize],
+                            ["t1", "t2", "t3"][(i % 3) as usize],
+                            STATUSES[(i % 5) as usize],
+                            (i * 7) % 11,
+                            (i * 5) % 13
+                        ],
+                    )?;
+                }
+                Ok(())
+            })
+            .expect("insert");
+        Arc::new(store)
+    }
+
+    fn model() -> ReadModel {
+        ReadModel::from_shards(vec![(1, shard(0..23)), (2, shard(23..41))])
+    }
+
+    fn filters() -> Vec<serde_json::Value> {
+        vec![
+            json!(null),
+            json!({"agentInstanceKey": "1007"}),
+            json!({"agentInstanceKey": {"$eq": "1014"}}),
+            json!({"agentInstanceKey": {"$in": ["1000", "1021", "9"]}}),
+            json!({"agentDefinitionKey": "1"}),
+            json!({"agentDefinitionKey": {"$in": ["0", "2"]}}),
+            json!({"processInstanceKey": {"$eq": "12"}}),
+            json!({"processInstanceKey": {"$in": ["11", "14", "99"]}}),
+            json!({"rootProcessInstanceKey": "11"}),
+            json!({"processDefinitionKey": {"$in": ["21", "23"]}}),
+            json!({"status": "IDLE"}),
+            json!({"status": {"$in": ["TOOL_DISCOVERY", "THINKING"]}}),
+            json!({"status": {"$eq": "COMPLETED"}}),
+            json!({"tenantId": "t2"}),
+            json!({"tenantId": {"$in": ["t1", "t3"]}}),
+            json!({"status": "IDLE", "tenantId": {"$eq": "t1"}}),
+            json!({"processInstanceKey": "99"}),
+        ]
+    }
+
+    fn sorts() -> Vec<serde_json::Value> {
+        let mut out = vec![json!(null)];
+        for f in ["agentInstanceKey", "creationDate", "lastUpdatedDate"] {
+            for o in ["ASC", "DESC"] {
+                out.push(json!([{"field": f, "order": o}]));
+            }
+        }
+        out
+    }
+
+    fn query(
+        filter: &serde_json::Value,
+        sort: &serde_json::Value,
+        page: serde_json::Value,
+    ) -> models::AgentInstanceSearchQuery {
+        let mut q = serde_json::Map::new();
+        if !filter.is_null() {
+            q.insert("filter".into(), filter.clone());
+        }
+        if !sort.is_null() {
+            q.insert("sort".into(), sort.clone());
+        }
+        q.insert("page".into(), page);
+        serde_json::from_value(serde_json::Value::Object(q)).expect("query")
+    }
+
+    type Outcome = (i64, Option<String>, Option<String>, Vec<u64>);
+
+    fn outcome(page: nanobpmn_search::agent::AgentInstanceSearchPage) -> Outcome {
+        let cursor = |c: types::Nullable<String>| match c {
+            types::Nullable::Present(s) => Some(s),
+            types::Nullable::Null => None,
+        };
+        (
+            page.response.total_items,
+            cursor(page.response.start_cursor),
+            cursor(page.response.end_cursor),
+            page.rows.iter().map(|r| r.agent_instance_key).collect(),
+        )
+    }
+
+    fn reference(store: &ReadModel, q: &models::AgentInstanceSearchQuery) -> Outcome {
+        let page = store
+            .with_agent_search_snapshot(|snap| {
+                Ok(nanobpmn_search::agent::search_agent_instance_page(
+                    Some(q),
+                    |p| snap.summaries(p),
+                    |k| snap.by_keys(k),
+                ))
+            })
+            .expect("snapshot")
+            .ok()
+            .expect("reference page");
+        outcome(page)
+    }
+
+    fn layer(store: &ReadModel, q: &models::AgentInstanceSearchQuery) -> Outcome {
+        let plan = agent_layer_plan(Some(q)).expect("layer-eligible query");
+        match agent_layer_page(store, &plan) {
+            Ok(page) => outcome(page),
+            Err(_) => panic!("layer page failed for {q:?}"),
+        }
+    }
+
+    #[test]
+    fn layer_matches_the_in_memory_pipeline() {
+        let store = model();
+        for filter in filters() {
+            for sort in sorts() {
+                for limit in [1u16, 3, 100] {
+                    // Walk forward to the end, then back from the last page.
+                    let mut page = json!({"limit": limit});
+                    let mut last_start = None;
+                    for _ in 0..50 {
+                        let q = query(&filter, &sort, page.clone());
+                        let want = reference(&store, &q);
+                        assert_eq!(layer(&store, &q), want, "{q:?}");
+                        if want.3.is_empty() {
+                            break;
+                        }
+                        last_start = want.1.clone();
+                        page = json!({"limit": limit, "after": want.2});
+                    }
+                    let mut before = last_start;
+                    for _ in 0..50 {
+                        let Some(b) = before else { break };
+                        let q = query(&filter, &sort, json!({"limit": limit, "before": b}));
+                        let want = reference(&store, &q);
+                        assert_eq!(layer(&store, &q), want, "{q:?}");
+                        before = want.1;
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn unexpressible_requests_stay_on_the_in_memory_pipeline() {
+        for q in [
+            json!({"filter": {"elementId": "agent"}}),
+            json!({"filter": {"agentInstanceKey": {"$neq": "1"}}}),
+            json!({"filter": {"agentInstanceKey": "007"}}),
+            json!({"filter": {"status": "INITIALIZING"}}),
+            json!({"sort": [{"field": "status"}]}),
+            json!({"sort": [{"field": "creationDate"}, {"field": "agentInstanceKey"}]}),
+            json!({"page": {"from": 2, "limit": 3}}),
+            json!({"page": {"limit": 0}}),
+        ] {
+            let q: models::AgentInstanceSearchQuery = serde_json::from_value(q).expect("query");
+            assert!(agent_layer_plan(Some(&q)).is_none(), "{q:?}");
+        }
+    }
+}
