@@ -15003,6 +15003,7 @@ mod tests {
                     kind: MessageSubscriptionKind::IntermediateCatch,
                     delivery_key: compose_key(1, 13),
                     start_message_key: None,
+                    process_id: None,
                 },
                 2_000,
             )

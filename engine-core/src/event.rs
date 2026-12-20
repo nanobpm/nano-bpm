@@ -1946,6 +1946,17 @@ pub enum Event {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         start_message_key: Option<Key>,
+        /// The subscribing instance's BPMN process id (#3595), so the message
+        /// partition can authorize a synchronous correlation against it while
+        /// the instance lives on another partition. `None` on a record written
+        /// before #3595 or routed while a peer lacked the capability (the
+        /// check then fails closed to a wildcard grant). Additive
+        /// (`serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        process_id: Option<String>,
     },
     /// The **instance** partition parked a token on a message catch element whose
     /// canonical subscription lives on another partition (`hash(correlation_key)`,
@@ -1985,6 +1996,17 @@ pub enum Event {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         start_message_key: Option<Key>,
+        /// The subscribing instance's BPMN process id (#3595), so the message
+        /// partition can authorize a synchronous correlation against it while
+        /// the instance lives on another partition. `None` on a record written
+        /// before #3595 or routed while a peer lacked the capability (the
+        /// check then fails closed to a wildcard grant). Additive
+        /// (`serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        process_id: Option<String>,
     },
     /// A published message correlated to an open subscription. For an
     /// intermediate catch event its token is released along the event's outgoing

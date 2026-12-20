@@ -3398,6 +3398,7 @@ impl Engine {
                 kind,
                 delivery_key,
                 start_message_key,
+                process_id,
             } => {
                 // At-least-once ⇒ exactly-once (#1497): a re-delivered open whose
                 // `delivery_key` this partition already recorded is acknowledged
@@ -3431,6 +3432,7 @@ impl Engine {
                             correlation_key,
                             kind,
                             start_message_key,
+                            process_id,
                         },
                     );
                 }

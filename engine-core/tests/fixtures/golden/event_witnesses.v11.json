@@ -33,6 +33,7 @@
       "instance_key": 51,
       "kind": "IntermediateCatch",
       "message_name": "kick",
+      "process_id": "order-process",
       "start_message_key": 53,
       "subscription_key": 50
     }

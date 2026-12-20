@@ -1291,6 +1291,7 @@ fn build_event_witnesses() -> Vec<Event> {
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 50,
             start_message_key: Some(53),
+            process_id: Some("order-process".into()),
         },
         // The #1661 replicated lenient-completion flip (ADR 0066 slice 2).
         Event::LenientCompletionSet { lenient: true },

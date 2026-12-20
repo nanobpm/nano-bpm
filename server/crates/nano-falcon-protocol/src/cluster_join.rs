@@ -552,6 +552,16 @@ pub const FEATURE_PAGED_INSTANCE_FACTS: &str = "paged-instance-facts-v1";
 /// this, and the gateway sets it only while every peer does.
 pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v1";
 
+/// Canonical message-subscription process id (#3595): this binary records
+/// `OpenMessageSubscription::process_id` on the canonical subscription and
+/// authorizes a synchronous correlation matching it against that process. An
+/// older binary drops the field, so its replica of the message partition
+/// would fail closed to a wildcard grant where an upgraded one accepts a
+/// process-scoped grant and diverge: the routing host carries the id only
+/// while every peer advertises this, and an entry carrying it never ships to
+/// a peer that does not.
+pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -613,6 +623,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
+    FEATURE_SUBSCRIPTION_PROCESS_ID,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

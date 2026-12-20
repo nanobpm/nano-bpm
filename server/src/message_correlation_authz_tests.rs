@@ -444,6 +444,168 @@ async fn a_correlation_refused_after_an_authorized_catch_is_an_unknown_outcome()
     );
 }
 
+/// #3595 (red-first): a catch whose canonical subscription lives on another
+/// partition than its instance is authorized against the subscribing
+/// process, so a grant on that process alone correlates it whatever the
+/// placement, while a grant on another process is refused.
+#[tokio::test]
+async fn a_process_scoped_grant_correlates_a_cross_partition_catch() {
+    let server = subscription_placement_tests::single_node_multi_partition();
+    server
+        .deploy_centralized(
+            vec![(
+                "await-payment.bpmn".into(),
+                subscription_placement_tests::MESSAGE_CATCH_BPMN.into(),
+            )],
+            "<default>".into(),
+        )
+        .await
+        .expect("the catch process deploys");
+    // Park instances until one's canonical subscription is placed off its
+    // instance's partition.
+    let mut order = None;
+    for i in 0..64 {
+        let key = format!("order-{i}");
+        let mut variables = std::collections::BTreeMap::new();
+        variables.insert("orderId".to_string(), Value::Str(key.clone()));
+        let (instance, completed) = server
+            .create_for_stream(Some("await-payment".into()), None, variables)
+            .await
+            .expect("create succeeds");
+        assert!(!completed, "the instance parks at the message catch");
+        if nanobpmn_engine_core::subscription_partition(&key, 4)
+            != nanobpmn_engine_core::partition_of(instance)
+        {
+            order = Some(key);
+            break;
+        }
+    }
+    let order = order.expect("some catch is placed off its instance's partition");
+
+    server
+        .apply_identity_command(IdentityCommand::SetEnforcementPolicy(AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: false,
+        }))
+        .await
+        .expect("policy applies");
+    let mut body = models::MessageCorrelationRequest::new("payment-received".to_string());
+    body.correlation_key = Some(order);
+
+    // bob holds a grant on another process only: refused.
+    server
+        .apply_identity_command(IdentityCommand::CreateAuthorization(AuthorizationSpec {
+            owner_type: OwnerType::User,
+            owner_id: "bob".into(),
+            resource_type: AuthorizationResourceType::ProcessDefinition,
+            resource: ResourceMatcher::Id("another-process".into()),
+            permissions: [PermissionType::UpdateProcessInstance]
+                .into_iter()
+                .collect(),
+        }))
+        .await
+        .expect("grant applies");
+    let response = caller_scope::scope(
+        Some(CallerClaims::user("bob")),
+        server.correlate_message_impl(&body),
+    )
+    .await
+    .expect("handler answers");
+    assert!(
+        matches!(
+            response,
+            apis::message::CorrelateMessageResponse::Status403_Forbidden(_)
+        ),
+        "a grant on another process does not authorize it: {response:?}"
+    );
+
+    // alice holds a grant on the matched process only: accepted.
+    grant(
+        &server,
+        AuthorizationResourceType::ProcessDefinition,
+        ResourceMatcher::Id("await-payment".into()),
+        PermissionType::UpdateProcessInstance,
+    )
+    .await;
+    let response = caller_scope::scope(alice(), server.correlate_message_impl(&body))
+        .await
+        .expect("handler answers");
+    assert!(
+        matches!(
+            response,
+            apis::message::CorrelateMessageResponse::Status200_TheMessageIsCorrelatedToOneOrMoreProcessInstances(_)
+        ),
+        "a grant on the subscribing process authorizes it on any partition: {response:?}"
+    );
+}
+
+/// #3595 rolling upgrade: the canonical subscription's process id rides on a
+/// routed open only while every peer records it.
+#[tokio::test]
+async fn the_subscription_process_id_waits_for_every_peer() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_SUBSCRIPTION_PROCESS_ID, LOCAL_CLUSTER_FEATURES,
+    };
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 2,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let correlation_key = (0..64)
+        .map(|i| format!("k{i}"))
+        .find(|k| nanobpmn_engine_core::subscription_partition(k, 2) == 1)
+        .expect("some key hashes to partition 1");
+    let opening = Event::MessageSubscriptionOpening {
+        subscription_key: nanobpmn_engine_core::compose_key(0, 10),
+        instance_key: nanobpmn_engine_core::compose_key(0, 11),
+        element_instance_key: nanobpmn_engine_core::compose_key(0, 12),
+        element_id: "catch".into(),
+        message_name: "m".into(),
+        correlation_key,
+        kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+        delivery_key: nanobpmn_engine_core::compose_key(0, 13),
+        start_message_key: None,
+        process_id: Some("waiter".into()),
+    };
+    let routed_process_id = |routed: Option<(u64, Command)>| match routed {
+        Some((1, Command::OpenMessageSubscription { process_id, .. })) => process_id,
+        other => panic!("a routed open to partition 1: {other:?}"),
+    };
+
+    let legacy: Vec<&str> = LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != FEATURE_SUBSCRIPTION_PROCESS_ID)
+        .collect();
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    server.peers.seed_link_with_features(1, &legacy).await;
+    server
+        .peers
+        .seed_link_with_features(2, LOCAL_CLUSTER_FEATURES)
+        .await;
+    assert_eq!(
+        routed_process_id(server.route_event_gated(&opening, 2).await),
+        None
+    );
+
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    for node in [1, 2] {
+        server
+            .peers
+            .seed_link_with_features(node, LOCAL_CLUSTER_FEATURES)
+            .await;
+    }
+    assert_eq!(
+        routed_process_id(server.route_event_gated(&opening, 2).await),
+        Some("waiter".to_string())
+    );
+}
+
 #[test]
 fn only_a_synchronous_correlation_reports_a_partial_outcome() {
     use SyncCorrelationVerdict::{Settled, Unknown};

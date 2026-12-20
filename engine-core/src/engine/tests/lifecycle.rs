@@ -1384,6 +1384,7 @@ fn close_before_open_leaves_the_subscription_closed() {
             kind,
             delivery_key: open_delivery,
             start_message_key: None,
+            process_id: None,
         })
         .unwrap();
     assert!(
@@ -1461,6 +1462,7 @@ fn redriven_open_after_a_lost_ack_is_applied_exactly_once() {
         kind,
         delivery_key: delivery,
         start_message_key: None,
+        process_id: None,
     };
 
     // First delivery applies and records the ledger entry.
@@ -1607,6 +1609,7 @@ fn redriven_non_interrupting_boundary_correlation_fires_exactly_once() {
             },
             delivery_key: delivery_open,
             start_message_key: None,
+            process_id: None,
         })
         .unwrap();
 

@@ -952,7 +952,7 @@ pub fn required_features_for_with(
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
         FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
-        FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
+        FEATURE_SUBSCRIPTION_PROCESS_ID, FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -1170,6 +1170,18 @@ pub fn required_features_for_with(
             ) && !required.contains(&FEATURE_MESSAGE_CORRELATION_AUTHZ)
             {
                 required.push(FEATURE_MESSAGE_CORRELATION_AUTHZ);
+            }
+            // #3595: a legacy peer drops the canonical subscription's process
+            // id and would authorize a correlation matching it differently.
+            if matches!(
+                item.command,
+                Command::OpenMessageSubscription {
+                    process_id: Some(_),
+                    ..
+                }
+            ) && !required.contains(&FEATURE_SUBSCRIPTION_PROCESS_ID)
+            {
+                required.push(FEATURE_SUBSCRIPTION_PROCESS_ID);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,

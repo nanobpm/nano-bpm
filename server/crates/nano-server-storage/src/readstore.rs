@@ -2386,6 +2386,7 @@ mod tests {
                     message_name: "m".to_string(),
                     correlation_key: "k".to_string(),
                     kind: kind.clone(),
+                    process_id: None,
                 },
                 Event::RemoteMessageCorrelation {
                     subscription_key: sub,
