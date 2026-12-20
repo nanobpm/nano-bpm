@@ -6632,6 +6632,7 @@ async fn bound_job_proposal<T>(
     proposal: tokio::task::JoinHandle<Result<T, (u16, String)>>,
     limit: std::time::Duration,
 ) -> Result<T, (u16, String)> {
+    let started = std::time::Instant::now();
     match tokio::time::timeout(limit, proposal).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(join)) => Err((
@@ -6643,7 +6644,7 @@ async fn bound_job_proposal<T>(
             crate::falcon::note_job_ack_timeout(
                 crate::falcon::JobAckStage::RaftProposal,
                 limit,
-                limit,
+                started.elapsed(),
                 std::time::Duration::ZERO,
             )
             .to_string(),
@@ -6677,6 +6678,7 @@ async fn bound_direct_job_round_trip(
     // (request cancelled after the owner's send, before the receive): it must
     // never drop a Pending `Commit` (#1855).
     let mut rx = DirectOutcomeReceiver(rx);
+    let started = std::time::Instant::now();
     match tokio::time::timeout(limit, &mut rx.0).await {
         Ok(Ok(outcome)) => Ok(outcome),
         Ok(Err(_)) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
@@ -6689,7 +6691,7 @@ async fn bound_direct_job_round_trip(
                 Err(_) => Err(crate::falcon::note_job_ack_timeout(
                     crate::falcon::JobAckStage::ActorRoundTrip,
                     limit,
-                    limit,
+                    started.elapsed(),
                     std::time::Duration::ZERO,
                 )),
             }
