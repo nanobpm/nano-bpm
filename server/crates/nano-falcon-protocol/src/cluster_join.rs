@@ -137,6 +137,15 @@ pub const FEATURE_MESSAGE_CORRELATION_ACK: &str = "message-correlation-ack-v1";
 /// while every member advertises this, and an entry carrying it never ships
 /// to a peer that does not.
 pub const FEATURE_EVENT_GATEWAY_RUNTIME: &str = "event-gateway-runtime-v1";
+/// Interrupting timer boundaries run `canceling` task listeners (#3464): this
+/// binary defers an interrupting timer boundary that fires on resting user
+/// tasks (the task itself, or ones nested in a sub-process / multi-instance
+/// body) behind their `canceling` listener chains, and records the
+/// `BoundaryCancelingListenersActivated` latch. A pre-#3464 binary interrupts
+/// synchronously, so the leader enables the new behaviour — in the entry, for
+/// every replica — only while every member advertises this, and an entry
+/// carrying it never ships to a peer that does not.
+pub const FEATURE_BOUNDARY_CANCELING_LISTENERS: &str = "boundary-canceling-listeners-v1";
 /// Resolved consumption metadata on ack-paced acknowledgements (#2037): the
 /// ack carries the element the delivery was actually consumed at (after a
 /// migration between reservation and consumption). A v1 binary would drop the
@@ -580,6 +589,16 @@ pub const FEATURE_PAGED_INSTANCE_FACTS: &str = "paged-instance-facts-v1";
 /// this, and the gateway sets it only while every peer does.
 pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v1";
 
+/// Canonical message-subscription process id (#3595): this binary records
+/// `OpenMessageSubscription::process_id` on the canonical subscription and
+/// authorizes a synchronous correlation matching it against that process. An
+/// older binary drops the field, so its replica of the message partition
+/// would fail closed to a wildcard grant where an upgraded one accepts a
+/// process-scoped grant and diverge: the routing host carries the id only
+/// while every peer advertises this, and an entry carrying it never ships to
+/// a peer that does not.
+pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -600,6 +619,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_DECISION_INSTANCE_DELETION_FORWARD,
     FEATURE_FENCED_DECISION_KEY_RESOLUTION,
     FEATURE_EVENT_GATEWAY_RUNTIME,
+    FEATURE_BOUNDARY_CANCELING_LISTENERS,
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,
     FEATURE_RESOURCE_DELETION,
@@ -641,6 +661,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
     FEATURE_HANDOFF_RESERVATION,
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
+    FEATURE_SUBSCRIPTION_PROCESS_ID,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

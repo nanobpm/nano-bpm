@@ -1291,6 +1291,7 @@ fn build_event_witnesses() -> Vec<Event> {
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 50,
             start_message_key: Some(53),
+            process_id: Some("order-process".into()),
         },
         // The #1661 replicated lenient-completion flip (ADR 0066 slice 2).
         Event::LenientCompletionSet { lenient: true },
@@ -1535,6 +1536,8 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::RemoteBufferedDeliveryActivated { partition: 1 },
         // #2004 event-gateway-runtime-v1 latch record (additive variant).
         Event::EventGatewayRuntimeActivated { partition: 1 },
+        // #3464 boundary-canceling-listeners-v1 latch record (additive variant).
+        Event::BoundaryCancelingListenersActivated { partition: 1 },
         Event::MessageCorrelationAckV2Activated { partition: 1 },
         // #2387 staged-deployment-install latch record (additive variant).
         Event::DeploymentInstallStagingActivated { partition: 0 },

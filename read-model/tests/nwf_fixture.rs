@@ -31,6 +31,7 @@ fn digest(store: &nanobpmn_read_model::ReadStore) -> Vec<(String, i64, i64)> {
                 ("agent_instances", "agent_instance_key"),
                 ("agent_history", "agent_history_key"),
                 ("audit_logs", "key"),
+                ("incidents", "key"),
                 ("message_subscriptions", "subscription_key"),
                 ("correlated_message_subscriptions", "message_key"),
             ] {
@@ -63,6 +64,7 @@ fn smoke_fixture_has_the_nwf_shape_and_is_deterministic() {
             s.agent_instances as i64,
             (s.agent_instances * s.history_turns) as i64,
             s.audit_logs as i64,
+            s.incidents as i64,
             s.message_subscriptions as i64,
             s.correlated_message_subscriptions as i64,
         ]
@@ -82,6 +84,17 @@ fn smoke_fixture_has_the_nwf_shape_and_is_deterministic() {
         })
         .unwrap();
     assert_eq!(open_jobs, s.open_jobs as i64);
+    let open_incidents: i64 = a
+        .with_read_conn(|c| {
+            Ok::<_, ReadModelError>(c.query_row(
+                "SELECT COUNT(*) FROM incidents WHERE state = ?1",
+                [nanobpmn_read_model::query::resources::remaining::INCIDENT_STATE_ACTIVE],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert_eq!(open_incidents, s.open_incidents as i64);
+    assert_eq!(a.incidents().len() as u64, s.incidents);
     // The search-route benchmark probes read these through the store, not SQL.
     assert_eq!(
         a.message_subscriptions().len() as u64,

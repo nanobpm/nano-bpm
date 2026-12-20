@@ -138,6 +138,45 @@ pub struct LiveResourceIndex {
     /// cancel streams the running chains lazily in key order instead of
     /// collecting and sorting them (#3583 review).
     pub canceling_user_task_keys: SharedSet<(Key, Key)>,
+    /// `(instance_key, deferred element_instance_key, user task key)` of
+    /// every user task running a `canceling` chain an interrupting boundary
+    /// waits on ([`deferred_boundary_chain`]), so the last-chain check of a
+    /// deferred boundary interruption is `O(log n)` per drained chain
+    /// instead of a scan of every user task (#3738).
+    pub deferred_boundary_chains: SharedSet<(Key, Key, Key)>,
+    /// The same entries keyed by task first (`(task, instance, deferred
+    /// element instance)`), so a task whose deferral changes or clears is
+    /// re-indexed without knowing its previous deferral.
+    pub deferred_boundary_chains_by_task: SharedSet<(Key, Key, Key)>,
+}
+
+/// The `(instance_key, deferred element_instance_key)` of the interrupting
+/// boundary user task `t`'s running `canceling` chain defers (#3464), if
+/// any: the single definition shared by
+/// [`LiveResourceIndex::deferred_boundary_chains`] and its derivation.
+pub fn deferred_boundary_chain(t: &UserTask) -> Option<(Key, Key)> {
+    let p = t.pending.as_ref()?;
+    if p.event_type != crate::model::TaskListenerEventType::Canceling {
+        return None;
+    }
+    p.interrupting_boundary
+        .as_ref()
+        .map(|d| (t.instance_key, d.element_instance_key))
+}
+
+/// Drops every [`LiveResourceIndex::deferred_boundary_chains`] entry of task
+/// `key`.
+fn forget_deferred_chain(live: &mut LiveResourceIndex, key: Key) {
+    let entries: Vec<(Key, Key, Key)> = live
+        .deferred_boundary_chains_by_task
+        .range((key, Key::MIN, Key::MIN)..=(key, Key::MAX, Key::MAX))
+        .copied()
+        .collect();
+    for (task, ik, eik) in entries {
+        live.deferred_boundary_chains_by_task
+            .remove(&(task, ik, eik));
+        live.deferred_boundary_chains.remove(&(ik, eik, task));
+    }
 }
 
 /// Whether `t` is a live user task running a `canceling` listener chain:
@@ -591,6 +630,7 @@ impl State {
             live.canceling_user_tasks.remove(&canceling_triple(old));
             live.canceling_user_task_keys.remove(&old.live_pair());
             forget_slots(live, &old.live_pair());
+            forget_deferred_chain(live, key);
             self.element_resources
                 .user_tasks
                 .remove(&(old.instance_key, old.key));
@@ -662,7 +702,13 @@ impl State {
         let triple = canceling_triple(t);
         let defers = defers_canceling(t);
         let slot = self.cancel_slot(t);
+        let deferred = deferred_boundary_chain(t);
         let live = &mut self.element_resources.live;
+        forget_deferred_chain(live, key);
+        if let Some((ik, eik)) = deferred {
+            live.deferred_boundary_chains.insert((ik, eik, key));
+            live.deferred_boundary_chains_by_task.insert((key, ik, eik));
+        }
         if defers {
             live.canceling_user_tasks.insert(triple);
             live.canceling_user_task_keys.insert(pair);
@@ -844,6 +890,28 @@ impl State {
             .next()
             .is_some()
     }
+    /// Whether a user task of instance `ik` other than `except` still runs a
+    /// `canceling` chain deferring the interrupting boundary on element
+    /// instance `eik`, in `O(log n)` (#3738): at most two index entries are
+    /// visited whatever the number of chains.
+    pub fn other_deferred_boundary_chain(&self, ik: Key, eik: Key, except: Key) -> bool {
+        self.element_resources
+            .live
+            .deferred_boundary_chains
+            .range((ik, eik, Key::MIN)..=(ik, eik, Key::MAX))
+            .take(2)
+            .any(|&(_, _, task)| task != except)
+    }
+    /// The live user tasks of instance `ik` running a `canceling` listener
+    /// chain, ascending by key, walked from the live index so a lookup on an
+    /// instance with none costs `O(log n)` (#3464 review).
+    pub fn canceling_user_tasks_of(&self, ik: Key) -> impl Iterator<Item = &UserTask> + '_ {
+        live_of(
+            &self.user_tasks,
+            &self.element_resources.live.canceling_user_task_keys,
+            ik,
+        )
+    }
     /// Re-reads incident `key`'s liveness into the live index (#2821).
     pub fn resync_live_incident(&mut self, key: Key) {
         resync_live(
@@ -1012,6 +1080,7 @@ impl State {
         for t in removed.user_tasks {
             ix.live.canceling_user_tasks.remove(&canceling_triple(t));
             ix.live.canceling_user_task_keys.remove(&t.live_pair());
+            forget_deferred_chain(&mut ix.live, t.key);
         }
         forget_live(&mut ix.live.incidents, removed.incidents);
         for v in removed.user_tasks {
@@ -1082,6 +1151,16 @@ impl State {
                     .values()
                     .filter(|t| defers_canceling(t))
                     .map(LiveOwned::live_pair)
+                    .collect(),
+                deferred_boundary_chains: self
+                    .user_tasks
+                    .values()
+                    .filter_map(|t| deferred_boundary_chain(t).map(|(ik, eik)| (ik, eik, t.key)))
+                    .collect(),
+                deferred_boundary_chains_by_task: self
+                    .user_tasks
+                    .values()
+                    .filter_map(|t| deferred_boundary_chain(t).map(|(ik, eik)| (t.key, ik, eik)))
                     .collect(),
             },
             user_tasks: self
