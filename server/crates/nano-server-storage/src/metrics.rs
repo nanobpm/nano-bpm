@@ -214,6 +214,8 @@ struct Metrics {
     raft_log_entry_bytes_max: IntGauge,
     /// Resident read-model export backlog bytes (forwarded but not yet projected).
     exporter_queue_bytes: IntGauge,
+    /// Export batch bytes held in memory by a hard exporting pause (#3276).
+    exporting_paused_held_bytes: IntGauge,
     /// Approx resident instance variable-payload bytes (burst-balloon attribution).
     resident_var_bytes: IntGauge,
     /// Serialized event bytes queued to the journal writer but not yet fsynced+acked.
@@ -920,6 +922,12 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     )
     .expect("valid gauge");
 
+    let exporting_paused_held_bytes = IntGauge::new(
+        "nanobpm_exporting_paused_held_bytes",
+        "Export batch bytes held in memory by a hard exporting pause, awaiting resume (all partitions).",
+    )
+    .expect("valid gauge");
+
     let resident_var_bytes = IntGauge::new(
         "nanobpm_resident_var_bytes",
         "Approx resident instance variable-payload bytes across all local partitions (burst-balloon attribution).",
@@ -1294,6 +1302,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(raft_log_entry_bytes.clone())))
         .and(registry.register(Box::new(raft_log_entry_bytes_max.clone())))
         .and(registry.register(Box::new(exporter_queue_bytes.clone())))
+        .and(registry.register(Box::new(exporting_paused_held_bytes.clone())))
         .and(registry.register(Box::new(resident_var_bytes.clone())))
         .and(registry.register(Box::new(journal_inflight_bytes.clone())))
         .and(registry.register(Box::new(raft_live_batches.clone())))
@@ -1396,6 +1405,7 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         raft_log_entry_bytes,
         raft_log_entry_bytes_max,
         exporter_queue_bytes,
+        exporting_paused_held_bytes,
         resident_var_bytes,
         journal_inflight_bytes,
         raft_live_batches,
@@ -1639,6 +1649,17 @@ pub fn raft_log_entry_appended(len: usize) {
 /// share of the RSS balloon.
 pub fn set_exporter_queue_bytes(bytes: u64) {
     METRICS.exporter_queue_bytes.set(bytes as i64);
+}
+
+/// Adjusts the aggregate hard-pause held-bytes gauge by `delta` (each
+/// partition's exporting gate adds what it holds and subtracts what it releases).
+pub fn add_exporting_paused_held_bytes(delta: i64) {
+    METRICS.exporting_paused_held_bytes.add(delta);
+}
+
+/// Current value of the hard-pause held-bytes gauge.
+pub fn exporting_paused_held_bytes() -> i64 {
+    METRICS.exporting_paused_held_bytes.get()
 }
 
 /// Publishes the aggregate resident instance variable-payload byte gauge (summed
