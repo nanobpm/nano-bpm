@@ -850,6 +850,32 @@ pub struct PendingUserTaskTransition {
         serde(default, skip_serializing_if = "Vec::is_empty")
     )]
     pub chain: Vec<crate::model::TaskListener>,
+    /// The interrupting timer boundary whose firing started this `Canceling`
+    /// chain (#3464): when the last chain the boundary deferred on drains,
+    /// the boundary interrupts its element and takes its outgoing flow, like
+    /// every other cancellation path that runs `canceling` listeners first.
+    /// `None` for every other transition (and on older records). Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub interrupting_boundary: Option<BoundaryInterruptDeferral>,
+}
+
+/// An interrupting timer boundary interruption deferred behind the
+/// `canceling` task-listener chains of the resting user tasks it interrupts
+/// (#3464): the task's own element, or a sub-process / multi-instance body
+/// the task is nested in.
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct BoundaryInterruptDeferral {
+    /// The interrupting boundary event whose flow is taken.
+    pub boundary_element_id: ElementId,
+    /// The element instance the boundary is attached to (the interrupted
+    /// activity, or the multi-instance body).
+    pub element_instance_key: Key,
+    /// That element's id.
+    pub element_id: ElementId,
 }
 
 /// The normalised update payload captured on a deferred `Updating` transition
@@ -3892,6 +3918,17 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub event_gateway_runtime_latched: bool,
+    /// Whether the `boundary-canceling-listeners-v1` latch (#3464) is
+    /// recorded on this partition: set only by applying
+    /// [`crate::Event::BoundaryCancelingListenersActivated`], so a snapshot
+    /// and a journal replay agree. One-way. After it, an interrupting timer
+    /// boundary runs the `canceling` task listeners of the resting user tasks
+    /// it interrupts before taking its flow. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub boundary_canceling_listeners_latched: bool,
     /// Whether a replicated envelope has EVER enabled
     /// `message-correlation-ack-v2` on this partition (#2037): from then on
     /// the ack output carries the resolved consumption element. One-way and

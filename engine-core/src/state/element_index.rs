@@ -844,6 +844,16 @@ impl State {
             .next()
             .is_some()
     }
+    /// The live user tasks of instance `ik` running a `canceling` listener
+    /// chain, ascending by key, walked from the live index so a lookup on an
+    /// instance with none costs `O(log n)` (#3464 review).
+    pub fn canceling_user_tasks_of(&self, ik: Key) -> impl Iterator<Item = &UserTask> + '_ {
+        live_of(
+            &self.user_tasks,
+            &self.element_resources.live.canceling_user_task_keys,
+            ik,
+        )
+    }
     /// Re-reads incident `key`'s liveness into the live index (#2821).
     pub fn resync_live_incident(&mut self, key: Key) {
         resync_live(
