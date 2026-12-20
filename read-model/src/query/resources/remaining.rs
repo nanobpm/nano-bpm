@@ -2,12 +2,197 @@
 //!
 //! The family's migration task owns this file: it declares the family's
 //! searchable resources (fields, operators, sortability) and, next to them,
-//! the indexes that serve them. Stub until that migration lands.
+//! the indexes that serve them.
+//!
+//! Migrated so far: `searchIncidents` ([`INCIDENTS`]).
 
-use crate::query::{IndexDecl, ResourceDecl};
+use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
+
+/// Stored `incidents.state` code of an active incident (the projection's
+/// `incident_state_code`; pinned by `incident_state_codes_match_the_projection`).
+pub const INCIDENT_STATE_ACTIVE: i64 = 0;
+/// Stored `incidents.state` code of a resolved incident.
+pub const INCIDENT_STATE_RESOLVED: i64 = 1;
+
+const KEY_OPS: &[Op] = &[Op::Eq, Op::In];
+const RANGE_OPS: &[Op] = &[Op::Eq, Op::Gt, Op::Gte, Op::Lt, Op::Lte];
+
+/// `POST /v2/incidents/search`.
+///
+/// Every sortable column is `NOT NULL`, and each sort orders exactly as the
+/// in-memory projection (`nanobpmn_search::incident::incident_sort_val`):
+/// keys numerically (unsigned), `creationTime` by its epoch milliseconds.
+pub const INCIDENTS: ResourceDecl = ResourceDecl {
+    name: "incidents",
+    table: "incidents",
+    key_column: "key",
+    fields: &[
+        FieldDecl {
+            name: "incidentKey",
+            column: "key",
+            ty: ColumnType::Key,
+            ops: KEY_OPS,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "processInstanceKey",
+            column: "instance_key",
+            ty: ColumnType::Key,
+            ops: KEY_OPS,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "elementInstanceKey",
+            column: "element_instance_key",
+            ty: ColumnType::Key,
+            ops: KEY_OPS,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "state",
+            column: "state",
+            ty: ColumnType::Integer,
+            ops: &[Op::Eq, Op::In],
+            sortable: false,
+        },
+        FieldDecl {
+            name: "creationTime",
+            column: "created_at_ms",
+            ty: ColumnType::Integer,
+            ops: RANGE_OPS,
+            sortable: true,
+        },
+    ],
+};
 
 /// The family's searchable resources.
-pub const RESOURCES: &[ResourceDecl] = &[];
+pub const RESOURCES: &[ResourceDecl] = &[INCIDENTS];
 
 /// Indexes the family's fields need; applied idempotently at store open.
-pub const INDEXES: &[IndexDecl] = &[];
+/// `processInstanceKey` is served by the schema's `idx_incidents_instance`.
+pub const INDEXES: &[IndexDecl] = &[
+    IndexDecl {
+        name: "qx_incidents_state_key",
+        table: "incidents",
+        columns: &["state", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance",
+        table: "incidents",
+        columns: &["element_instance_key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_created_key",
+        table: "incidents",
+        columns: &["created_at_ms", "key"],
+        where_clause: None,
+    },
+];
+
+#[cfg(test)]
+mod tests {
+    use nanobpmn_engine_core::{Event, IncidentKind};
+
+    use super::*;
+    use crate::ReadStore;
+    use crate::query::testing::{explain_spec, plan_scans, plan_uses_index};
+    use crate::query::{Predicate, QuerySpec, Sort, Value};
+
+    fn raised(key: u64, instance: u64, eik: u64, at: u64) -> Event {
+        Event::IncidentRaised {
+            incident_key: key,
+            instance_key: instance,
+            element_instance_key: eik,
+            element_id: "t".into(),
+            kind: IncidentKind::JobNoRetries,
+            redrive: None,
+            reason: "boom".into(),
+            job_key: None,
+            created_at: at,
+        }
+    }
+
+    fn store() -> ReadStore {
+        let s = ReadStore::open(None).unwrap();
+        for k in 1..=40u64 {
+            s.export(&[&raised(k, 100 + k % 3, 1000 + k, 10 * k)])
+                .unwrap();
+        }
+        s.export(&[&Event::IncidentResolved {
+            incident_key: 7,
+            instance_key: 101,
+            job_key: None,
+            resolved_at: 99,
+            operation_reference: None,
+        }])
+        .unwrap();
+        s
+    }
+
+    #[test]
+    fn incident_state_codes_match_the_projection() {
+        let s = store();
+        let states: Vec<(i64, i64)> = s
+            .with_read_conn(|c| {
+                let mut st = c.prepare("SELECT key, state FROM incidents WHERE key IN (6, 7)")?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        assert!(states.contains(&(6, INCIDENT_STATE_ACTIVE)));
+        assert!(states.contains(&(7, INCIDENT_STATE_RESOLVED)));
+    }
+
+    /// Every declared filter (and sort) is served by an index, never a scan.
+    #[test]
+    fn every_incident_filter_uses_an_index() {
+        let s = store();
+        let cases: &[(Predicate, Option<&str>, &str)] = &[
+            (
+                Predicate::new("incidentKey", Op::Eq, vec![Value::Int(3)]),
+                None,
+                "",
+            ),
+            (
+                Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
+                None,
+                "idx_incidents_instance",
+            ),
+            (
+                Predicate::new("elementInstanceKey", Op::Eq, vec![Value::Int(1003)]),
+                None,
+                "qx_incidents_element_instance",
+            ),
+            (
+                Predicate::new("state", Op::Eq, vec![Value::Int(INCIDENT_STATE_ACTIVE)]),
+                None,
+                "qx_incidents_state_key",
+            ),
+            (
+                Predicate::new("creationTime", Op::Gte, vec![Value::Int(100)]),
+                Some("creationTime"),
+                "qx_incidents_created_key",
+            ),
+        ];
+        for (p, sort, index) in cases {
+            let spec = QuerySpec {
+                predicates: vec![p.clone()],
+                sort: sort.map(|f| Sort {
+                    field: f.into(),
+                    descending: false,
+                }),
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &INCIDENTS, &spec))
+                .unwrap();
+            assert!(!plan_scans(&plan, "incidents"), "{}: {plan:?}", p.field);
+            if !index.is_empty() {
+                assert!(plan_uses_index(&plan, index), "{}: {plan:?}", p.field);
+            }
+        }
+    }
+}

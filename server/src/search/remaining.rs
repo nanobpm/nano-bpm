@@ -131,10 +131,24 @@ impl ServerImpl {
     ) -> Result<apis::incident::SearchIncidentsResponse, ()> {
         use apis::incident::SearchIncidentsResponse as Resp;
 
-        Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
-            nanobpmn_search::incident::search_incidents(&self.read_source(), body.as_ref()),
-            Resp
-        )))
+        let started = std::time::Instant::now();
+        match incidents_layer::search(&self.read_source(), body.as_ref()) {
+            Ok(Some((result, stats))) => {
+                super::observe_query("searchIncidents", &stats, started.elapsed());
+                Ok(Resp::Status200_TheIncidentSearchResult(result))
+            }
+            Ok(None) => Ok(Resp::Status200_TheIncidentSearchResult(page_or_400!(
+                nanobpmn_search::incident::search_incidents(&self.read_source(), body.as_ref()),
+                Resp
+            ))),
+            Err(incidents_layer::LayerError::Cursor(e)) => Ok(
+                Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(&e)),
+            ),
+            Err(incidents_layer::LayerError::Read(e)) => {
+                tracing::error!(route = "searchIncidents", "incident search failed: {e}");
+                Err(())
+            }
+        }
     }
 
     pub(crate) async fn search_resources_impl(
@@ -416,5 +430,484 @@ impl ServerImpl {
         Ok(Resp::Status200_TheBatchOperationSearchResult(
             models::BatchOperationItemSearchQueryResult::new(page.response, page.items),
         ))
+    }
+}
+
+/// `searchIncidents` on the read-model query layer (epic #3641): the filter is
+/// compiled to SQL (`WHERE` / `ORDER BY` / keyset `LIMIT n+1`) over the
+/// declared [`INCIDENTS`](nanobpmn_read_model::query::resources::remaining::INCIDENTS)
+/// fields, keys are narrowed first and only the returned page's rows are
+/// fetched. A request the layer cannot answer exactly (a filter operator or
+/// sort it does not declare, an offset past the first page) yields `None`, and
+/// the handler keeps the in-memory pipeline for it, so every response matches
+/// that pipeline (pinned by the differential tests below).
+pub(crate) mod incidents_layer {
+    use nanobpmn_read_model::query::resources::remaining::{
+        INCIDENT_STATE_ACTIVE, INCIDENT_STATE_RESOLVED, INCIDENTS,
+    };
+    use nanobpmn_read_model::query::{
+        Cursor, Op, PageDirection, Predicate, QuerySpec, QueryStats, ReadModelError, ReadOptions,
+        RowBudget, Sort, Value,
+    };
+    use nanobpmn_read_model::{IncidentRow, RowPushdown};
+    use nanobpmn_search::source::ReadSource;
+    use nanobpmn_search::{incident, models, query};
+
+    /// `totalItems` is counted exactly up to this many matches; past it the
+    /// response reports the cap with `hasMoreTotalItems` (Camunda's semantics
+    /// for a capped total), so a count never scans the whole table.
+    pub(crate) const TOTAL_CAP: usize = 10_000;
+
+    /// Most keys fetched per statement (inside the pushdown `$in` limit).
+    const FETCH_CHUNK: usize = 500;
+
+    #[derive(Debug)]
+    pub(crate) enum LayerError {
+        Cursor(query::InvalidCursor),
+        Read(ReadModelError),
+    }
+
+    impl From<ReadModelError> for LayerError {
+        fn from(e: ReadModelError) -> Self {
+            Self::Read(e)
+        }
+    }
+
+    /// The canonical decimal key a string names, if any. A non-canonical
+    /// spelling can never equal a projected key, so it is left to the matcher.
+    fn canonical_key(s: &str) -> Option<i64> {
+        let k: u64 = s.parse().ok()?;
+        (k.to_string() == s).then_some(k as i64)
+    }
+
+    fn eq(field: &str, v: i64) -> Predicate {
+        Predicate::new(field, Op::Eq, vec![Value::Int(v)])
+    }
+
+    /// The filter as layer predicates, or `None` when some part of it is not
+    /// exactly expressible (the in-memory matcher then answers the request).
+    /// Destructured without `..`: a new filter field must be classified here.
+    pub(crate) fn predicates(f: &models::IncidentFilter) -> Option<Vec<Predicate>> {
+        let models::IncidentFilter {
+            process_definition_id,
+            error_type,
+            error_message,
+            element_id,
+            creation_time,
+            state,
+            tenant_id,
+            incident_key,
+            process_definition_key,
+            process_instance_key,
+            element_instance_key,
+            job_key,
+        } = f;
+        if process_definition_id.is_some()
+            || error_type.is_some()
+            || error_message.is_some()
+            || element_id.is_some()
+            || creation_time.is_some()
+            || process_definition_key.is_some()
+            || job_key.is_some()
+        {
+            return None;
+        }
+        let mut preds = Vec::new();
+        match tenant_id {
+            None => {}
+            Some(models::StringFilterProperty::String(t)) if t == "<default>" => {}
+            Some(_) => return None,
+        }
+        match incident_key {
+            None => {}
+            Some(models::BasicStringFilterProperty::String(s)) => {
+                preds.push(eq("incidentKey", canonical_key(s)?))
+            }
+            Some(_) => return None,
+        }
+        match process_instance_key {
+            None => {}
+            Some(models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(k)) => {
+                preds.push(eq("processInstanceKey", canonical_key(&k.0)?))
+            }
+            Some(_) => return None,
+        }
+        match element_instance_key {
+            None => {}
+            Some(models::ElementInstanceKeyFilterProperty::ElementInstanceKey(k)) => {
+                preds.push(eq("elementInstanceKey", canonical_key(&k.0)?))
+            }
+            Some(_) => return None,
+        }
+        match state {
+            None => {}
+            Some(models::IncidentStateFilterProperty::IncidentStateEnum(e)) => {
+                let code = match e {
+                    models::IncidentStateEnum::Active => INCIDENT_STATE_ACTIVE,
+                    models::IncidentStateEnum::Resolved => INCIDENT_STATE_RESOLVED,
+                    _ => return None,
+                };
+                preds.push(eq("state", code));
+            }
+            Some(_) => return None,
+        }
+        Some(preds)
+    }
+
+    /// The single sort, if the layer serves it exactly. No sort (and
+    /// `incidentKey` ascending) is key order.
+    fn sort(body: Option<&models::IncidentSearchQuery>) -> Option<Option<Sort>> {
+        let keys = query::sort_keys(
+            body.and_then(|q| q.sort.as_ref()),
+            |r: &models::IncidentSearchQuerySortRequest| (r.field.clone(), r.order),
+        );
+        match keys.as_slice() {
+            [] => Some(None),
+            [k] => match k.field.as_str() {
+                "incidentKey" if !k.descending => Some(None),
+                "incidentKey" | "processInstanceKey" | "elementInstanceKey" | "creationTime" => {
+                    Some(Some(Sort {
+                        field: k.field.clone(),
+                        descending: k.descending,
+                    }))
+                }
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    fn sort_value(row: &IncidentRow, sort: &Option<Sort>) -> Value {
+        let v = match sort.as_ref().map(|s| s.field.as_str()) {
+            Some("processInstanceKey") => row.instance_key,
+            Some("elementInstanceKey") => row.element_instance_key,
+            Some("creationTime") => row.created_at_ms,
+            _ => row.key,
+        };
+        Value::Int(v as i64)
+    }
+
+    /// The rows of `keys`, in `keys` order (a key whose row vanished since
+    /// the narrow phase is skipped).
+    fn fetch<S: ReadSource + ?Sized>(store: &S, keys: &[u64]) -> Vec<IncidentRow> {
+        let mut out = Vec::with_capacity(keys.len());
+        for chunk in keys.chunks(FETCH_CHUNK) {
+            let mut rows: std::collections::HashMap<u64, IncidentRow> = store
+                .incidents_matching(&RowPushdown {
+                    keys: Some(chunk.to_vec()),
+                    ..RowPushdown::default()
+                })
+                .into_iter()
+                .map(|r| (r.key, r))
+                .collect();
+            out.extend(chunk.iter().filter_map(|k| rows.remove(k)));
+        }
+        out
+    }
+
+    fn no_residual(
+        _: &nanobpmn_read_model::query::rusqlite::Connection,
+        _: i64,
+        _: &[Predicate],
+    ) -> Result<bool, ReadModelError> {
+        // Every predicate built by `predicates` is declared, so the compiler
+        // pushes all of them to SQL and never asks for a residual check.
+        Ok(true)
+    }
+
+    /// Runs the search on the layer, or `None` for the in-memory pipeline.
+    pub(crate) fn search<S: ReadSource + ?Sized>(
+        store: &S,
+        body: Option<&models::IncidentSearchQuery>,
+    ) -> Result<Option<(models::IncidentSearchQueryResult, QueryStats)>, LayerError> {
+        let filter = body.and_then(|q| q.filter.as_ref());
+        let Some(predicates) = filter.map_or(Some(Vec::new()), predicates) else {
+            return Ok(None);
+        };
+        let Some(sort) = sort(body) else {
+            return Ok(None);
+        };
+        // Forward keyset paging (and the first positional page); backward or
+        // offset paging stays on the in-memory pipeline.
+        let Some((after, limit)) = query::keyset_window::<u64>(body.and_then(|q| q.page.as_ref()))
+            .map_err(LayerError::Cursor)?
+        else {
+            return Ok(None);
+        };
+        let cursor_key = after.map(|k| (k, "after"));
+        let direction = PageDirection::After;
+
+        // A cursor resumes from its row's sort position; a cursor whose row is
+        // gone, or outside the filter, is rejected (as the in-memory paging).
+        let cursor = match cursor_key {
+            None => None,
+            Some((k, field)) => {
+                let row = fetch(store, &[k])
+                    .pop()
+                    .filter(|r| filter.is_none_or(|f| incident::match_incident_filter(r, f)));
+                let Some(row) = row else {
+                    return Err(LayerError::Cursor(query::InvalidCursor { field }));
+                };
+                Some(Cursor {
+                    sort_value: sort_value(&row, &sort),
+                    key: row.key as i64,
+                })
+            }
+        };
+
+        // Count: key-only, capped.
+        let count_spec = QuerySpec {
+            predicates: predicates.clone(),
+            limit: TOTAL_CAP,
+            ..QuerySpec::default()
+        };
+        let (counted, mut stats) = store.select_keys(
+            &INCIDENTS,
+            &count_spec,
+            ReadOptions {
+                budget: RowBudget(TOTAL_CAP + 2),
+                explain: false,
+            },
+            &mut no_residual,
+        )?;
+
+        // Narrow: the page's keys, then fetch only their rows.
+        let keys: Vec<u64> = if limit == 0 {
+            Vec::new()
+        } else {
+            let spec = QuerySpec {
+                predicates,
+                sort,
+                cursor,
+                direction,
+                limit,
+            };
+            let (page, page_stats) = store.select_keys(
+                &INCIDENTS,
+                &spec,
+                ReadOptions {
+                    budget: RowBudget(limit + 2),
+                    explain: false,
+                },
+                &mut no_residual,
+            )?;
+            stats.rows_scanned += page_stats.rows_scanned;
+            stats.statements += page_stats.statements;
+            page.items.into_iter().map(|k| k as u64).collect()
+        };
+        let rows = fetch(store, &keys);
+        stats.rows_scanned += rows.len() as u64;
+        stats.rows_returned = rows.len() as u64;
+
+        let mut response = query::page_response(
+            counted.items.len() as i64,
+            rows.first().map(|r| r.key),
+            rows.last().map(|r| r.key),
+        );
+        response.has_more_total_items = counted.has_more;
+        let items = rows.iter().map(incident::incident_result).collect();
+        Ok(Some((
+            models::IncidentSearchQueryResult::new(response, items),
+            stats,
+        )))
+    }
+}
+
+#[cfg(test)]
+mod incidents_layer_tests {
+    use nanobpmn_engine_core::{Event, IncidentKind};
+    use nanobpmn_read_model::ReadStore;
+    use nanobpmn_search::models;
+    use serde_json::{Value, json};
+
+    use super::incidents_layer;
+
+    fn store() -> ReadStore {
+        let s = ReadStore::open(None).unwrap();
+        for k in 1..=30u64 {
+            s.export(&[&Event::IncidentRaised {
+                incident_key: k,
+                instance_key: 100 + k % 4,
+                element_instance_key: 1000 + k % 7,
+                element_id: "t".into(),
+                kind: IncidentKind::JobNoRetries,
+                redrive: None,
+                reason: "boom".into(),
+                job_key: None,
+                created_at: 1_000 * (k / 3),
+            }])
+            .unwrap();
+        }
+        for k in [3u64, 8, 9, 21] {
+            s.export(&[&Event::IncidentResolved {
+                incident_key: k,
+                instance_key: 100 + k % 4,
+                job_key: None,
+                resolved_at: 99_999,
+                operation_reference: None,
+            }])
+            .unwrap();
+        }
+        s
+    }
+
+    fn body(filter: &Value, sort: &Value, page: Value) -> models::IncidentSearchQuery {
+        let mut q = json!({ "page": page });
+        if !filter.is_null() {
+            q["filter"] = filter.clone();
+        }
+        if !sort.is_null() {
+            q["sort"] = sort.clone();
+        }
+        serde_json::from_value(q).unwrap()
+    }
+
+    /// Layer answer and in-memory answer as JSON, or `None` when the layer
+    /// defers to the in-memory pipeline.
+    fn both(s: &ReadStore, q: &models::IncidentSearchQuery) -> Option<(Value, Value)> {
+        let legacy = nanobpmn_search::incident::search_incidents(s, Some(q));
+        let layer = incidents_layer::search(s, Some(q));
+        match (layer, legacy) {
+            (Ok(None), _) => None,
+            (Ok(Some((l, _))), Ok(r)) => Some((
+                serde_json::to_value(l).unwrap(),
+                serde_json::to_value(r).unwrap(),
+            )),
+            (Err(incidents_layer::LayerError::Cursor(a)), Err(b)) => {
+                assert_eq!(a.field, b.field);
+                Some((Value::Null, Value::Null))
+            }
+            (l, r) => panic!("layer {l:?} vs in-memory {:?}", r.map(|_| ())),
+        }
+    }
+
+    fn filters() -> Vec<Value> {
+        vec![
+            Value::Null,
+            json!({}),
+            json!({ "incidentKey": "5" }),
+            json!({ "incidentKey": "999" }),
+            json!({ "processInstanceKey": "101" }),
+            json!({ "elementInstanceKey": "1003" }),
+            json!({ "state": "ACTIVE" }),
+            json!({ "state": "RESOLVED" }),
+            json!({ "tenantId": "<default>" }),
+            json!({ "state": "ACTIVE", "processInstanceKey": "102" }),
+            json!({ "state": "RESOLVED", "elementInstanceKey": "1001", "tenantId": "<default>" }),
+        ]
+    }
+
+    fn sorts() -> Vec<Value> {
+        let mut out = vec![Value::Null];
+        for f in [
+            "incidentKey",
+            "processInstanceKey",
+            "elementInstanceKey",
+            "creationTime",
+        ] {
+            for o in ["ASC", "DESC"] {
+                out.push(json!([{ "field": f, "order": o }]));
+            }
+        }
+        out
+    }
+
+    /// Every declared operator, sort and page size: identical results, order
+    /// and pagination (cursors, totals) to the in-memory pipeline.
+    #[test]
+    fn layer_matches_the_in_memory_pipeline() {
+        let s = store();
+        for filter in filters() {
+            for sort in sorts() {
+                for limit in [1u64, 4, 7, 100] {
+                    let first = body(&filter, &sort, json!({ "limit": limit }));
+                    let (l, r) = both(&s, &first)
+                        .unwrap_or_else(|| panic!("layer deferred {filter} {sort}"));
+                    assert_eq!(l, r, "{filter} {sort} limit {limit}");
+                    let mut end = l["page"]["endCursor"].clone();
+                    let mut pages = 0;
+                    while let Some(after) = end.as_str().map(str::to_owned) {
+                        let q = body(&filter, &sort, json!({ "limit": limit, "after": after }));
+                        let (l, r) = both(&s, &q).expect("cursor page deferred");
+                        assert_eq!(l, r, "{filter} {sort} limit {limit} after {after}");
+                        end = l["page"]["endCursor"].clone();
+                        pages += 1;
+                        assert!(pages <= 31, "paging does not terminate");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_cursor_outside_the_result_is_rejected_like_the_in_memory_pipeline() {
+        let s = store();
+        // Key 999 does not exist; key 3 is resolved, outside an ACTIVE filter.
+        for (filter, key) in [(json!({}), 999u64), (json!({ "state": "ACTIVE" }), 3)] {
+            let after = nanobpmn_search::query::encode_cursor(key);
+            let q = body(&filter, &Value::Null, json!({ "limit": 2, "after": after }));
+            assert_eq!(both(&s, &q), Some((Value::Null, Value::Null)));
+        }
+    }
+
+    /// What the layer cannot express exactly defers to the in-memory pipeline.
+    #[test]
+    fn inexpressible_requests_defer() {
+        let s = store();
+        for q in [
+            body(
+                &json!({ "incidentKey": "05" }),
+                &Value::Null,
+                json!({ "limit": 2 }),
+            ),
+            body(
+                &json!({ "state": "PENDING" }),
+                &Value::Null,
+                json!({ "limit": 2 }),
+            ),
+            body(
+                &json!({ "errorType": "JOB_NO_RETRIES" }),
+                &Value::Null,
+                json!({ "limit": 2 }),
+            ),
+            body(
+                &json!({ "tenantId": "other" }),
+                &Value::Null,
+                json!({ "limit": 2 }),
+            ),
+            body(
+                &Value::Null,
+                &json!([{ "field": "state" }]),
+                json!({ "limit": 2 }),
+            ),
+            body(&Value::Null, &Value::Null, json!({ "from": 2, "limit": 2 })),
+        ] {
+            assert!(matches!(incidents_layer::search(&s, Some(&q)), Ok(None)));
+        }
+    }
+
+    #[test]
+    fn total_is_capped_with_has_more_total_items() {
+        let s = ReadStore::open(None).unwrap();
+        let n = incidents_layer::TOTAL_CAP as u64 + 3;
+        for k in 1..=n {
+            s.export(&[&Event::IncidentRaised {
+                incident_key: k,
+                instance_key: 7,
+                element_instance_key: k,
+                element_id: "t".into(),
+                kind: IncidentKind::JobNoRetries,
+                redrive: None,
+                reason: "boom".into(),
+                job_key: None,
+                created_at: k,
+            }])
+            .unwrap();
+        }
+        let q = body(&Value::Null, &Value::Null, json!({ "limit": 1 }));
+        let (r, stats) = incidents_layer::search(&s, Some(&q)).unwrap().unwrap();
+        assert_eq!(r.page.total_items, incidents_layer::TOTAL_CAP as i64);
+        assert!(r.page.has_more_total_items);
+        assert_eq!(stats.rows_returned, 1);
     }
 }
