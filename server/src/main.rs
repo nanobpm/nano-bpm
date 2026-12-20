@@ -983,6 +983,13 @@ impl ServerImpl {
             return self.apply_cluster_variable_local(p, command).await;
         };
         let link = self.peer_link(node).await?;
+        if crate::config_distribution::requires_distribution_capability(&command) {
+            crate::config_distribution::distribution_capability(
+                p,
+                node,
+                link.supports(falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION),
+            )?;
+        }
         let deadline = crate::config_distribution::forward_deadline(p, &command);
         match link
             .apply_cluster_variable_within(p, command, deadline)

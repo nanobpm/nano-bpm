@@ -129,6 +129,23 @@ pub(crate) async fn supervised_attempt<T>(
     }
 }
 
+/// Whether forwarding `command` to a remote partition leader requires that
+/// leader to advertise
+/// [`crate::falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION`]: a
+/// revisioned distributed copy does, because a previous-release binary
+/// answers 200 but discards the revision and tombstone. Checked on the EXACT
+/// link the copy is sent on (PR #3702 review), so a recipient that reconnects
+/// on an older binary between a separate check and the send cannot slip in.
+pub(crate) fn requires_distribution_capability(command: &Command) -> bool {
+    match command {
+        Command::CreateClusterVariable { distributed, .. }
+        | Command::DeleteClusterVariable { distributed, .. }
+        | Command::CreateGlobalTaskListener { distributed, .. }
+        | Command::DeleteGlobalTaskListener { distributed, .. } => *distributed,
+        _ => false,
+    }
+}
+
 /// Whether `command` is an AUTHORITATIVE partition-0 configuration write —
 /// one that records a pending distribution which must then be drained.
 /// Distributed copies and acknowledgements are not.
@@ -246,13 +263,11 @@ impl ServerImpl {
             Command::CreateGlobalTaskListener { .. } | Command::DeleteGlobalTaskListener { .. }
         );
         for p in 1..partitions {
-            // A remote recipient must understand revisioned copies: a
-            // previous-release binary answers 200 but discards the revision
-            // and tombstone, so acknowledging after it would clear a record
-            // no partition holds correctly (PR #3702 review). The write path
-            // checks this up front; the resumer reaches here directly, so the
-            // check lives where every copy is sent. The record stays pending.
-            self.require_distribution_capable(p).await?;
+            // A remote recipient must understand revisioned copies: the
+            // forward (`apply_*_on`) checks the capability on the exact link
+            // it sends the copy on (`requires_distribution_capability`), so
+            // an incompatible recipient fails this step and the record stays
+            // pending (PR #3702 review).
             let copy = distribution.copy.clone();
             let applied = bounded_step(DISTRIBUTION_STEP_BOUND, "the copy", async {
                 if is_listener {
@@ -293,23 +308,6 @@ impl ServerImpl {
             },
         )
         .await
-    }
-
-    /// `Err(503)` unless partition `p` is local, or its leader advertises
-    /// [`falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION`].
-    ///
-    /// [`falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION`]: crate::falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION
-    async fn require_distribution_capable(&self, p: u64) -> Result<(), (u16, String)> {
-        let key = nanobpmn_engine_core::compose_key(p, 0);
-        let Some(node) = self.route_by_leader(key) else {
-            return Ok(());
-        };
-        let link = self.peer_link(node).await?;
-        distribution_capability(
-            p,
-            node,
-            link.supports(crate::falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION),
-        )
     }
 
     /// Re-drives partition 0's pending distributions in the background on
@@ -507,6 +505,31 @@ mod tests {
             authoritative_forward_deadline(std::time::Duration::MAX),
             std::time::Duration::MAX
         );
+    }
+
+    /// PR #3702 review: every distributed copy (create and delete, for both
+    /// configuration kinds) is gated on the recipient's capability at the
+    /// forward itself; authoritative writes are not copies and are not gated.
+    #[test]
+    fn distributed_copies_require_the_capability_on_the_send_link() {
+        for distributed in [false, true] {
+            let commands = [
+                Command::DeleteClusterVariable {
+                    tenant_id: None,
+                    name: "a".into(),
+                    distributed,
+                    revision: 1,
+                },
+                Command::DeleteGlobalTaskListener {
+                    id: "l".into(),
+                    distributed,
+                    revision: 1,
+                },
+            ];
+            for c in &commands {
+                assert_eq!(requires_distribution_capability(c), distributed, "{c:?}");
+            }
+        }
     }
 
     #[tokio::test]
