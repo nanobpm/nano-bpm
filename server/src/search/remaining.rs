@@ -464,6 +464,13 @@ pub(crate) mod incidents_layer {
     /// refills after revalidation drops rows), so a stream of concurrent
     /// resolutions cannot make one request loop unboundedly.
     pub(crate) const MAX_REFILLS: usize = 4;
+    /// Hard, request-wide bound on page-selection reads, including the
+    /// refills an *empty* page may take past [`MAX_REFILLS`]. When it expires
+    /// with the page still empty while the selection reports more rows, the
+    /// search fails with a read-budget error instead of looping (a stream of
+    /// new-then-resolved incidents could otherwise keep it going forever) or
+    /// ending with a null cursor that silently stops the client's paging.
+    pub(crate) const MAX_SELECTIONS: usize = 16;
 
     #[derive(Debug)]
     pub(crate) enum LayerError {
@@ -700,7 +707,12 @@ pub(crate) mod incidents_layer {
         // cursor (a cursor must name a live matching row), so the client
         // would stop paging while matching rows remain. Each refill resumes
         // strictly after the previous selection, so this always terminates.
+        let mut exhausted = false;
         while limit > 0 && rows.len() < limit && (refills < MAX_REFILLS || rows.is_empty()) {
+            if refills >= MAX_SELECTIONS {
+                exhausted = true;
+                break;
+            }
             refills += 1;
             let want = limit - rows.len();
             let spec = QuerySpec {
@@ -739,6 +751,11 @@ pub(crate) mod incidents_layer {
             }
             cursor = next;
         }
+        if exhausted && rows.is_empty() {
+            return Err(LayerError::Read(ReadModelError::RowBudgetExceeded {
+                budget: MAX_SELECTIONS,
+            }));
+        }
         stats.rows_returned = rows.len() as u64;
 
         let mut response = query::page_response(
@@ -759,6 +776,7 @@ pub(crate) mod incidents_layer {
 mod incidents_layer_tests {
     use nanobpmn_engine_core::{Event, IncidentKind};
     use nanobpmn_read_model::ReadStore;
+    use nanobpmn_read_model::query::ReadModelError;
     use nanobpmn_search::models;
     use serde_json::{Value, json};
 
@@ -1166,5 +1184,39 @@ mod incidents_layer_tests {
         assert_eq!(items.len(), 1, "{v}");
         assert_eq!(items[0]["state"], "ACTIVE", "{v}");
         assert!(!v["page"]["endCursor"].is_null(), "{v}");
+    }
+
+    /// A request whose every selection is dropped before the fetch stops at
+    /// the request-wide selection budget with a read-budget error: it never
+    /// loops unboundedly and never ends empty with a null cursor.
+    #[test]
+    fn active_page_fails_closed_when_the_selection_budget_expires() {
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 0,
+            delete_instance: None,
+            calls: std::cell::Cell::new(0),
+            resolve_selected: usize::MAX / 2,
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 1 }),
+        );
+        let err = incidents_layer::search(&racy, Some(&q)).unwrap_err();
+        assert!(
+            matches!(
+                err,
+                incidents_layer::LayerError::Read(ReadModelError::RowBudgetExceeded {
+                    budget: incidents_layer::MAX_SELECTIONS
+                })
+            ),
+            "{err:?}"
+        );
+        assert!(
+            racy.calls.get() <= incidents_layer::MAX_SELECTIONS + 2,
+            "{}",
+            racy.calls.get()
+        );
     }
 }
