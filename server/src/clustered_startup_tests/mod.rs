@@ -27726,3 +27726,42 @@ async fn duplicate_promotion_announcement_retries_a_failed_receiver_rebuild() {
     );
     parity_shutdown(nodes, serve).await;
 }
+
+/// #3479 review: a duplicate-announcement retry that queues behind another
+/// operation holding the partition rebuild lock must not retire the receiver
+/// that operation installed (which cleared the adoption mark).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_promotion_retry_does_not_retire_a_receiver_installed_meanwhile() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    n0.fail_receiver_rebuild_for_test
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    n0.handle_promotion(0, 50, 1).await;
+    assert!(n0.promotion_adoption_pending(0));
+    n0.fail_receiver_rebuild_for_test
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let held = n0.partition_rebuild_lock(0).lock_owned().await;
+    let retry = {
+        let server = n0.clone();
+        tokio::spawn(async move { server.handle_promotion(0, 50, 1).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !retry.is_finished(),
+        "the retry must queue on the rebuild lock"
+    );
+    // The lock holder installs a group for the adoption, clearing the mark.
+    let installed = n0.raft.get(0).expect("partition 0 group");
+    let token = n0.promotion_adoption_token(0);
+    n0.install_raft_group(0, installed.clone(), token);
+    assert!(!n0.promotion_adoption_pending(0));
+    drop(held);
+    retry.await.expect("retry task");
+    let live = n0.raft.get(0).expect("partition 0 group");
+    assert!(
+        std::sync::Arc::ptr_eq(&installed, &live),
+        "the queued retry must not retire the receiver installed meanwhile"
+    );
+    parity_shutdown(nodes, serve).await;
+}

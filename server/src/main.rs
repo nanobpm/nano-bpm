@@ -27917,7 +27917,18 @@ impl ServerImpl {
             && self.promotion_epoch_is(p, epoch, leader_node)
             && self.promotion_adoption_pending(p);
         if retry_adoption {
-            if self.rebuild_as_receiver(p, leader_node).await {
+            // Pin the retry to THIS adoption (#3479 review): a concurrent
+            // rebuild/recovery holding the rebuild lock may install a fresh
+            // receiver and clear the mark while we queue; the retry must then
+            // not retire that receiver.
+            let expected = self.promotion_adoption_token(p);
+            if expected == 0 {
+                return;
+            }
+            if self
+                .rebuild_as_receiver_for(p, leader_node, Some((epoch, expected)))
+                .await
+            {
                 tracing::info!(
                     "leader-durable: node {me} rejoined partition {p} as a learner of node {leader_node} (epoch {epoch}) on a re-announcement"
                 );
@@ -28432,12 +28443,32 @@ impl ServerImpl {
     /// our member down and rebuild it clean so replication resumes. Returns whether
     /// the rebuild succeeded.
     async fn rebuild_as_receiver(&self, p: u64, leader_node: u64) -> bool {
+        self.rebuild_as_receiver_for(p, leader_node, None).await
+    }
+
+    /// [`Self::rebuild_as_receiver`], optionally pinned to an adoption
+    /// (#3479 review): with `expected = Some((epoch, generation))` the rebuild
+    /// re-checks under the rebuild lock that `p` still has exactly that
+    /// adoption pending for `(epoch, leader_node)`; if another operation
+    /// already installed a group for it (or a newer adoption superseded it),
+    /// it returns `false` without retiring the live member.
+    async fn rebuild_as_receiver_for(
+        &self,
+        p: u64,
+        leader_node: u64,
+        expected: Option<(u64, u64)>,
+    ) -> bool {
         use crate::raft::RaftPartition;
         // Serialize the rebuild against any concurrent promote/recover of the SAME
         // partition: the old core is fully shut down and awaited, then the new core
         // is built and registered — never two live cores for one partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
         let adoption_token = self.promotion_adoption_token(p);
+        if let Some((epoch, generation)) = expected
+            && (adoption_token != generation || !self.promotion_epoch_is(p, epoch, leader_node))
+        {
+            return false;
+        }
         // Test-only overlap probe: entering the critical section increments the
         // depth, leaving it decrements. The rebuild lock keeps this at most 1; a
         // concurrent rebuild that slipped past the lock would push it to 2.
