@@ -5282,6 +5282,15 @@ fn prune_oldest_terminal(
     )
 }
 
+/// Backs `POST /v2/process-definitions/search`: every deployed version with
+/// its `is_latest` flag. The window's `PARTITION BY process_id` is served in
+/// order by `idx_process_definitions_id_version` (no temp sort), pinned by
+/// `process_definitions_search_plan_uses_the_id_version_index` (#3822).
+const PROCESS_DEFINITIONS_SEARCH_SQL: &str = "SELECT key, process_id, version, name, \
+     (version = MAX(version) OVER (PARTITION BY process_id)) AS is_latest, \
+     suspended \
+     FROM process_definitions";
+
 /// The read model. Wraps a single SQLite connection behind a mutex: SQLite
 /// serializes writes anyway, and this keeps the projection (exporter thread) and
 /// the queries (request handlers) on one shared database — including for the
@@ -8742,12 +8751,7 @@ impl ReadStore {
         // by-key lookups resolve superseded versions). `is_latest` marks the
         // highest version per id for callers that want only the current one.
         let mut stmt = conn
-            .prepare(
-                "SELECT key, process_id, version, name, \
-                 (version = MAX(version) OVER (PARTITION BY process_id)) AS is_latest, \
-                 suspended \
-                 FROM process_definitions",
-            )
+            .prepare(PROCESS_DEFINITIONS_SEARCH_SQL)
             .or_corrupt("prepare process_definitions");
         let rows = stmt
             .query_map([], |r| {
@@ -37553,5 +37557,35 @@ mod open_wait_rows_tests {
                 keys(want)
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod process_definitions_search_plan_tests {
+    use super::*;
+
+    /// #3822: the process-definition search reads through the
+    /// `(process_id, version)` index rather than scanning the table and
+    /// sorting it into a temp B-tree for the `PARTITION BY` window.
+    #[test]
+    fn process_definitions_search_plan_uses_the_id_version_index() {
+        let store = ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn
+            .prepare(&format!(
+                "EXPLAIN QUERY PLAN {PROCESS_DEFINITIONS_SEARCH_SQL}"
+            ))
+            .unwrap();
+        let plan = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("idx_process_definitions_id_version"),
+            "{plan}"
+        );
+        assert!(!plan.contains("TEMP B-TREE"), "{plan}");
     }
 }
