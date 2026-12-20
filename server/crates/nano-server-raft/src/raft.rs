@@ -6738,6 +6738,12 @@ pub struct RaftPartition {
     /// Shared with the state machine: whether this member is still a
     /// recovery-only receiver waiting for the leader's snapshot (#1701).
     recovering: Arc<AtomicBool>,
+    /// The highest leader commit index this member has been told of, plus one
+    /// (`0` = none yet), recorded from inbound AppendEntries (#3723).
+    leader_commit_seen: AtomicU64,
+    /// Latched once this member has applied through a leader-confirmed commit
+    /// position (#3723): its live set is then authoritative.
+    caught_up_with_leader: AtomicBool,
     /// Outbound replication gate shared with this member's
     /// [`PartitionNetwork`] (#2241): while `false` the member sends no RPC.
     outbound_open: Arc<AtomicBool>,
@@ -6829,6 +6835,8 @@ impl RaftPartition {
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
+            leader_commit_seen: AtomicU64::new(0),
+            caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
         })
@@ -6922,6 +6930,8 @@ impl RaftPartition {
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
+            leader_commit_seen: AtomicU64::new(0),
+            caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
         })
@@ -7162,6 +7172,8 @@ impl RaftPartition {
             orphan_tasks: [orphan_watcher, orphan_drainer],
             digest,
             recovering: recovering_flag,
+            leader_commit_seen: AtomicU64::new(0),
+            caught_up_with_leader: AtomicBool::new(false),
             outbound_open,
             published_builds,
         })
@@ -7345,6 +7357,77 @@ impl RaftPartition {
     /// [`bootstrap_recovery_receiver`](Self::bootstrap_recovery_receiver).
     pub fn is_recovering(&self) -> bool {
         self.recovering.load(Ordering::SeqCst)
+    }
+
+    /// The leader commit index (`index + 1`) an inbound AppendEntries carries,
+    /// read before dispatch consumes the request (#3723). Pass it to
+    /// [`observe_leader_commit`](Self::observe_leader_commit) with the response.
+    pub fn leader_commit_of(req: &crate::raft_net::RaftRpcRequest) -> Option<u64> {
+        match req {
+            crate::raft_net::RaftRpcRequest::AppendEntries(r) => {
+                r.leader_commit.map(|c| c.index.saturating_add(1))
+            }
+            _ => None,
+        }
+    }
+
+    /// Records the leader commit carried by an inbound AppendEntries (#3723),
+    /// but only when Raft ACCEPTED the request, so a stale AppendEntries from
+    /// a superseded leader or lineage (rejected with `HigherVote`, or a log
+    /// `Conflict`) can never raise the irreversible maximum that
+    /// [`awaiting_leader_state`](Self::awaiting_leader_state) waits on.
+    pub fn observe_leader_commit(
+        &self,
+        leader_commit: Option<u64>,
+        resp: &crate::raft_net::RaftRpcResponse,
+    ) {
+        if let Some(c) = accepted_leader_commit(leader_commit, resp) {
+            self.leader_commit_seen.fetch_max(c, Ordering::SeqCst);
+        }
+    }
+
+    /// Whether this member's state is not yet authoritative because it still
+    /// awaits the leader's state (#3723): a recovery receiver, or a fresh
+    /// receiver ([`bootstrap_fresh_receiver`](Self::bootstrap_fresh_receiver))
+    /// that has not yet applied through a leader-confirmed commit position. A
+    /// receiver paused between catch-up batches, or one holding restored or
+    /// snapshot-delivered state with no accepted AppendEntries yet, has
+    /// applied *something*, so "applied anything" is not enough. A leader is
+    /// confirmed once it has applied an entry of its own term (Raft applies
+    /// that only after every earlier committed entry). Once caught up the
+    /// answer latches, so a healthy follower that lags the leader by an
+    /// in-flight batch is not excluded on every sweep.
+    pub fn awaiting_leader_state(&self) -> bool {
+        let (applied, leader_applied_own_term) = {
+            let m = self.raft.metrics().borrow().clone();
+            let applied = m
+                .last_applied
+                .map(|l| l.index.saturating_add(1))
+                .unwrap_or(0);
+            let own_term = m.state == openraft::ServerState::Leader
+                && m.last_applied.is_some_and(|l| {
+                    l.leader_id.term == m.vote.leader_id().term
+                        && l.leader_id.node_id == self.node_id
+                });
+            (applied, own_term)
+        };
+        // A shutdown or divergence-latched member (e.g. a predecessor left
+        // registered while `retire_and_resolve_engine` rebuilds its receiver)
+        // no longer tracks the leader, so it is never authoritative,
+        // whatever it latched before (#3723 review).
+        let defunct = self.is_shutdown() || self.divergence().is_some();
+        let awaiting = awaiting_leader_state(
+            defunct,
+            self.is_recovering(),
+            self.caught_up_with_leader.load(Ordering::SeqCst),
+            leader_applied_own_term,
+            applied,
+            self.leader_commit_seen.load(Ordering::SeqCst),
+        );
+        if !awaiting && !defunct {
+            self.caught_up_with_leader.store(true, Ordering::SeqCst);
+        }
+        awaiting
     }
 
     /// The voter ids of the membership this member recovered and currently
@@ -19525,5 +19608,119 @@ mod snapshot_ptr_format_compat_tests {
                 .unwrap_or_else(|e| panic!("golden no longer decodes: {e}\n{golden}"));
             assert_eq!(serde_json::to_string(&decoded).unwrap(), golden);
         }
+    }
+}
+
+/// The leader commit an AppendEntries proves (#3723): only one Raft accepted
+/// (`Success`/`PartialSuccess`). A rejected request (`HigherVote` from a stale
+/// leader or superseded lineage, or a log `Conflict`) proves nothing.
+fn accepted_leader_commit(
+    leader_commit: Option<u64>,
+    resp: &crate::raft_net::RaftRpcResponse,
+) -> Option<u64> {
+    match resp {
+        crate::raft_net::RaftRpcResponse::AppendEntries(
+            openraft::raft::AppendEntriesResponse::Success
+            | openraft::raft::AppendEntriesResponse::PartialSuccess(_),
+        ) => leader_commit,
+        _ => None,
+    }
+}
+
+/// A member awaits the leader's state (#3723) while it is a recovery receiver,
+/// or, until it has latched `caught_up`: a leader until it has applied an
+/// entry of its own term; any other member until it has seen an accepted
+/// leader commit and applied through it. `applied` and `leader_commit` are
+/// `index + 1` (`0` = none). Restored or snapshot-first state with no accepted
+/// AppendEntries yet (`leader_commit == 0`) is NOT authoritative. A `defunct`
+/// member (Raft `Shutdown`, or divergence-latched) always awaits, even past
+/// the catch-up latch: it no longer applies the leader's log.
+fn awaiting_leader_state(
+    defunct: bool,
+    recovering: bool,
+    caught_up: bool,
+    leader_applied_own_term: bool,
+    applied: u64,
+    leader_commit: u64,
+) -> bool {
+    if defunct || recovering {
+        return true;
+    }
+    if caught_up || leader_applied_own_term {
+        return false;
+    }
+    leader_commit == 0 || applied < leader_commit
+}
+
+#[cfg(test)]
+mod awaiting_leader_state_tests {
+    use openraft::raft::AppendEntriesResponse;
+
+    use super::{accepted_leader_commit, awaiting_leader_state};
+    use crate::raft_net::RaftRpcResponse;
+
+    #[test]
+    fn fresh_or_recovering_receivers_await_leader_state() {
+        assert!(awaiting_leader_state(false, false, false, false, 0, 0));
+        assert!(awaiting_leader_state(false, true, false, false, 0, 0));
+        assert!(awaiting_leader_state(false, true, true, true, 5, 5));
+    }
+
+    #[test]
+    fn restored_or_snapshot_first_follower_awaits_a_leader_commit() {
+        // Restart before any RPC, or a snapshot delivered before the first
+        // AppendEntries: applied > 0 but no leader commit accepted yet.
+        assert!(awaiting_leader_state(false, false, false, false, 1, 0));
+        assert!(awaiting_leader_state(false, false, false, false, 500, 0));
+    }
+
+    #[test]
+    fn leader_is_confirmed_by_applying_its_own_term() {
+        assert!(!awaiting_leader_state(false, false, false, true, 7, 0));
+        assert!(awaiting_leader_state(false, false, false, false, 7, 0));
+    }
+
+    #[test]
+    fn receiver_paused_between_catch_up_batches_still_awaits() {
+        assert!(awaiting_leader_state(false, false, false, false, 1, 10));
+        assert!(awaiting_leader_state(false, false, false, false, 9, 10));
+        assert!(!awaiting_leader_state(false, false, false, false, 10, 10));
+    }
+
+    #[test]
+    fn defunct_member_awaits_even_after_catch_up_latch() {
+        // Shutdown or divergence-latched: never authoritative, latched or not.
+        assert!(awaiting_leader_state(true, false, true, false, 10, 10));
+        assert!(awaiting_leader_state(true, false, false, true, 10, 10));
+        assert!(awaiting_leader_state(true, false, true, true, 7, 0));
+    }
+
+    #[test]
+    fn caught_up_latch_tolerates_normal_follower_lag() {
+        assert!(!awaiting_leader_state(false, false, true, false, 9, 10));
+    }
+
+    #[test]
+    fn only_accepted_append_entries_record_commit_evidence() {
+        let ae = |r| RaftRpcResponse::AppendEntries(r);
+        assert_eq!(
+            accepted_leader_commit(Some(9), &ae(AppendEntriesResponse::Success)),
+            Some(9)
+        );
+        assert_eq!(
+            accepted_leader_commit(Some(9), &ae(AppendEntriesResponse::PartialSuccess(None))),
+            Some(9)
+        );
+        assert_eq!(
+            accepted_leader_commit(Some(9), &ae(AppendEntriesResponse::Conflict(None))),
+            None
+        );
+        assert_eq!(
+            accepted_leader_commit(
+                Some(9),
+                &ae(AppendEntriesResponse::HigherVote(openraft::Vote::default()))
+            ),
+            None
+        );
     }
 }
