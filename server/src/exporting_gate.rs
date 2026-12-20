@@ -44,6 +44,16 @@ pub(crate) fn phase_change(events: &[Event]) -> Option<ExportingPhase> {
     })
 }
 
+/// The exporting-phase change `batch` carries, if any (#3430): the last
+/// phase event in its events or, for a snapshot-adoption marker (which carries
+/// no events), the phase in the adopted engine state. A follower that adopts a
+/// leader's snapshot skips the log entries that set the phase, so the adopted
+/// state is the only place it can learn of a pause or resume; missing it would
+/// hold a paused shard forever, or keep exporting past a pause.
+pub(crate) fn batch_phase_change(batch: &ExportBatch) -> Option<ExportingPhase> {
+    phase_change(&batch.events).or_else(|| batch.adopted_state.as_ref().map(|s| s.exporting_phase))
+}
+
 /// Encoded (JSON) size of `events`, measured without allocating.
 ///
 /// Held bytes are measured from the payload itself, never from
@@ -200,7 +210,7 @@ impl ExportingGate {
 
     /// Admits one batch from the channel.
     pub(crate) fn intake(&mut self, batch: ExportBatch, sink: &dyn ProjectionSink) {
-        let change = phase_change(&batch.events);
+        let change = batch_phase_change(&batch);
         if self.paused {
             self.hold(batch);
         } else {
@@ -538,6 +548,47 @@ mod tests {
         assert_eq!(drain(&mut gate), ["SoftPaused", "Paused"]);
         gate.intake(phase(ExportingPhase::SoftPaused), &sink);
         assert_eq!(drain(&mut gate), ["e1", "SoftPaused"]);
+    }
+
+    fn adopted(p: ExportingPhase) -> ExportBatch {
+        let state = nanobpmn_engine_core::State {
+            exporting_phase: p,
+            ..Default::default()
+        };
+        ExportBatch::snapshot_adopted(Arc::new(state), None)
+    }
+
+    /// #3430: a snapshot-adoption marker carries no events; the phase in its
+    /// adopted state is a phase change like an `ExportingPhaseSet` event, so a
+    /// follower that adopts a paused leader's snapshot pauses, and one that
+    /// adopts a resumed leader's snapshot releases what it held.
+    #[test]
+    fn snapshot_adoption_applies_the_adopted_phase() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        gate.intake(adopted(ExportingPhase::Paused), &sink);
+        assert!(gate.is_paused());
+        gate.intake(plain(1), &sink);
+        let first: Vec<String> = std::iter::from_fn(|| gate.pop())
+            .map(|item| match item {
+                GateItem::Batch(b) if b.adopted_state.is_some() => "adopt".to_string(),
+                other => label(other),
+            })
+            .collect();
+        assert_eq!(first, ["adopt"]);
+        gate.intake(adopted(ExportingPhase::Exporting), &sink);
+        assert!(!gate.is_paused());
+        let released: Vec<String> = std::iter::from_fn(|| gate.pop())
+            .map(|item| match item {
+                GateItem::Batch(b) if b.adopted_state.is_some() => "adopt".to_string(),
+                other => label(other),
+            })
+            .collect();
+        assert_eq!(released, ["e1", "adopt"]);
+        assert_eq!(
+            *sink.phases.lock().unwrap_or_else(|e| e.into_inner()),
+            [ExportingPhase::Paused, ExportingPhase::Exporting]
+        );
     }
 
     #[test]

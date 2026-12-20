@@ -178,12 +178,11 @@ pub fn record_store_exporting_phase(
     store: &ReadStore,
     phase: nanobpmn_engine_core::ExportingPhase,
 ) -> anyhow::Result<()> {
-    // Fallible read: a failure is retried by the caller instead of computing
-    // the new hold from the fail-closed placeholder.
-    let (_, hold) = store.try_exporting_state()?;
-    let hold =
-        nanobpmn_engine_core::next_exporting_hold(phase, hold, store.exported_position() as u64);
-    Ok(store.record_exporting_state(phase, hold)?)
+    // One transaction under the store's write lock (#3430): the hold is
+    // installed atomically with the cursor read it is computed from, so an ack
+    // plus a compaction cannot slip between them.
+    store.record_exporting_phase_at_cursor(phase)?;
+    Ok(())
 }
 
 impl ProjectionSink for ReadStore {

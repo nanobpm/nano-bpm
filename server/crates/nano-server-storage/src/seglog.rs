@@ -4665,6 +4665,16 @@ fn reseed_from_engine_state(
     // replay floor (#1347) is the planted cursor: a later re-delivery of any
     // event at or below it is held, exactly as for rows built by projection.
     shard.stamp_job_positions_to_cursor()?;
+    // #3430: the reset wiped the recorded exporting phase and hold. Restore
+    // the phase from the authoritative engine state, so the exporter's gate
+    // starts in it (a paused engine stays paused), holding compaction at the
+    // journal floor: nothing above it was acknowledged by this exporter.
+    let phase = state.exporting_phase;
+    let floor = total.saturating_sub(surviving.len() as u64);
+    shard.record_exporting_state(
+        phase,
+        nanobpmn_engine_core::next_exporting_hold(phase, None, floor),
+    )?;
     Ok(())
 }
 
@@ -7590,6 +7600,67 @@ mod tests {
     /// journal's compaction floor is **refused** (default) rather than silently
     /// resumed into a partial/empty projection; with the opt-in escape hatch it
     /// rebuilds loudly from the surviving tail.
+    /// #3430: reprojecting a wiped shard from the engine snapshot
+    /// (`CompactedGap`) restores the engine's exporting phase, so a paused
+    /// engine's exporter gate starts paused, with compaction held at the
+    /// journal floor; an exporting engine records no hold.
+    #[test]
+    fn compacted_gap_reseed_restores_the_engine_exporting_phase() {
+        use nanobpmn_engine_core::ExportingPhase as P;
+
+        use crate::readstore::ReadStore;
+        for (phase, hold) in [
+            (P::Paused, Some(5)),
+            (P::SoftPaused, Some(5)),
+            (P::Exporting, None),
+        ] {
+            let store = ReadStore::open(None).expect("fresh in-memory read store");
+            let state = nanobpmn_engine_core::State {
+                exporting_phase: phase,
+                ..Default::default()
+            };
+            assert!(matches!(
+                plan_catch_up(0, 5, 0),
+                CatchUpPlan::CompactedGap { .. }
+            ));
+            catch_up_shard(&store, 5, &[], Some(&state), TailRoute::Local).expect("reseed");
+            assert_eq!(store.exported_position(), 5);
+            assert_eq!(
+                store.try_exporting_state().expect("read"),
+                (phase, hold),
+                "{phase:?}"
+            );
+        }
+    }
+
+    /// #3430: entering a pause installs the hold at the cursor in the same
+    /// transaction that reads it; a later pause keeps the earlier hold, and
+    /// resuming lifts it.
+    #[test]
+    fn recording_a_pause_holds_at_the_cursor_and_keeps_an_existing_hold() {
+        use nanobpmn_engine_core::ExportingPhase as P;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+        let store = ReadStore::open(None).expect("store");
+        store.advance_exported(7).expect("advance");
+        ProjectionSink::record_exporting_phase(&store, P::SoftPaused).expect("soft");
+        assert_eq!(
+            store.try_exporting_state().expect("read"),
+            (P::SoftPaused, Some(7))
+        );
+        store.advance_exported(3).expect("advance");
+        ProjectionSink::record_exporting_phase(&store, P::Paused).expect("hard");
+        assert_eq!(
+            store.try_exporting_state().expect("read"),
+            (P::Paused, Some(7))
+        );
+        ProjectionSink::record_exporting_phase(&store, P::Exporting).expect("resume");
+        assert_eq!(
+            store.try_exporting_state().expect("read"),
+            (P::Exporting, None)
+        );
+    }
+
     #[test]
     fn wiped_read_model_over_compacted_journal_is_refused() {
         use nanobpmn_engine_core::Command;

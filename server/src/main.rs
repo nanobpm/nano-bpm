@@ -36282,7 +36282,6 @@ impl ServerImpl {
         phase: nanobpmn_engine_core::ExportingPhase,
     ) -> Result<(), (u16, String)> {
         check_exporting_phase_request(
-            phase,
             legacy_journal_in_use(),
             self.engine.partition_count() as u64,
         )?;
@@ -36378,7 +36377,6 @@ impl ServerImpl {
             // Re-checked on the node that PERSISTS the record: a forwarded
             // `ExportingPhase` frame lands here too (single funnel).
             check_exporting_phase_request(
-                phase,
                 legacy_journal_in_use(),
                 self.engine.partition_count() as u64,
             )?;
@@ -41801,26 +41799,17 @@ fn unix_millis_now() -> u64 {
 }
 
 /// Admission check for a replicated exporting-phase change (#3276), run
-/// before any partition is written and again on the persisting node.
+/// before any partition is written and again on the persisting node. It
+/// applies to every phase alike (soft pause is served since #3430).
 ///
-/// - Soft pause is refused: its "export but do not acknowledge" semantics are
-///   not yet safe against compaction and snapshot recovery (follow-ups linked
-///   from the PR), so it is a hard 503 rather than a half-working mode.
-/// - A legacy unsegmented multi-partition journal is refused, for the same
-///   reason as [`check_cluster_variable_journal_mode`]: `ExportingPhaseSet`
-///   carries no partition key, so `demux_legacy_shared_log` would route every
-///   partition's phase to partition 0 on restart.
+/// A legacy unsegmented multi-partition journal is refused, for the same
+/// reason as [`check_cluster_variable_journal_mode`]: `ExportingPhaseSet`
+/// carries no partition key, so `demux_legacy_shared_log` would route every
+/// partition's phase to partition 0 on restart.
 fn check_exporting_phase_request(
-    phase: nanobpmn_engine_core::ExportingPhase,
     legacy_journal: bool,
     partitions: u64,
 ) -> Result<(), (u16, String)> {
-    if phase == nanobpmn_engine_core::ExportingPhase::SoftPaused {
-        return Err((
-            503,
-            "soft pause (soft=true) is not supported yet: use a hard pause".to_string(),
-        ));
-    }
     if legacy_journal && partitions > 1 {
         return Err((
             503,
