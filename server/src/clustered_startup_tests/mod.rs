@@ -28783,3 +28783,33 @@ async fn queued_initial_adoption_does_not_retire_a_receiver_installed_meanwhile(
     );
     parity_shutdown(nodes, serve).await;
 }
+
+/// #3597 review: an already-latched `authz-enforcement-policy-v3`
+/// requirement (the transport latches it for any stamp-17 policy entry,
+/// including historical unfenced ones) survives into `/cluster` admission
+/// on an unfenced partition, so inbound admission never accepts a peer
+/// outbound replication rejects.
+#[tokio::test]
+async fn latched_enforcement_policy_v3_survives_unfenced_admission() {
+    use nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, Vec::new())],
+        topology,
+    );
+    server.peers.require_feature(EP).await;
+    let required = server
+        .required_cluster_features()
+        .await
+        .expect("engine answered");
+    assert!(required.contains(&EP), "latched -v3 dropped: {required:?}");
+}

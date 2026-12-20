@@ -29438,7 +29438,8 @@ impl ServerImpl {
     /// on `None`; best-effort syncs simply retry on the next tick.
     async fn required_cluster_features(&self) -> Option<Vec<&'static str>> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
+            FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
             FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE as EPF,
             FEATURE_BOUNDARY_CANCELING_LISTENERS as BCL, FEATURE_CLUSTER_VARIABLES as CV,
             FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
@@ -29468,6 +29469,14 @@ impl ServerImpl {
             .into_iter()
             .filter(|f| self.peers.requires_feature(f))
             .collect();
+        // #3597: `-v3` has no engine-state predicate here (the fence is keyed
+        // on its own capability), but the transport latches it for any
+        // stamp-17 policy entry it replicates — including historical,
+        // unfenced ones. Preserve an already-latched `-v3` so `/cluster`
+        // admission never accepts a peer the outbound transport rejects.
+        if self.peers.requires_feature(EP) {
+            required.push(EP);
+        }
         // #2750: no early return once every fixed feature is required — the
         // model-shape capabilities of the retained state (definitions a
         // snapshot holds after their deploy entry is compacted, staged
