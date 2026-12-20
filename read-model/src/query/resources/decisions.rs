@@ -25,7 +25,8 @@ const ORD_OPS: &[Op] = &[
     Op::Lt,
     Op::Lte,
 ];
-/// Text columns additionally push wildcard `$like` down.
+/// Text columns additionally accept wildcard `$like`, which the layer
+/// evaluates as a residual over index-narrowed candidates.
 const TEXT_OPS: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn, Op::Like];
 
 const fn field(
@@ -194,8 +195,9 @@ pub const INDEXES: &[IndexDecl] = &[
 mod tests {
     use super::*;
     use crate::ReadStore;
+    use crate::query::testing::{differential_walk, spec_matches};
     use crate::query::testing::{explain_spec, plan_scans, plan_uses_index};
-    use crate::query::{Predicate, QuerySpec, Value};
+    use crate::query::{Predicate, QuerySpec, Sort, Value};
 
     fn sample(ty: ColumnType) -> Value {
         match ty {
@@ -236,6 +238,178 @@ mod tests {
                     res.name,
                     f.name
                 );
+            }
+        }
+    }
+
+    /// A seeded row of either resource: `(key, field values by name)`.
+    struct Row {
+        key: i64,
+        vals: Vec<(&'static str, Value)>,
+    }
+
+    fn value_of(row: &Row, field: &str) -> Value {
+        row.vals
+            .iter()
+            .find(|(n, _)| *n == field)
+            .map(|(_, v)| v.clone())
+            .unwrap_or(Value::Null)
+    }
+
+    /// Seeds both tables with rows whose values repeat (so equality,
+    /// ranges and `$in` select several rows and sort ties exercise the key
+    /// tie-break) and returns them in insertion order.
+    fn seed(store: &ReadStore) -> (Vec<Row>, Vec<Row>) {
+        let conn = store.conn.lock().unwrap();
+        let mut defs = Vec::new();
+        let mut drgs = Vec::new();
+        for i in 0..23i64 {
+            // Keys deliberately not in id order.
+            let key = 1_000 + (i * 7) % 23;
+            let drg_key = 500 + i % 4;
+            let name = format!("name-{}", i % 5);
+            let drg_id = format!("drg-{}", i % 4);
+            let drg_name = format!("drg name {}", i % 3);
+            conn.execute(
+                "INSERT INTO decision_definitions (decision_id, decision_key, name, version, \
+                 decision_requirements_key, decision_requirements_id, \
+                 decision_requirements_name, decision_requirements_version) \
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                rusqlite::params![
+                    format!("dec-{i:02}"),
+                    key,
+                    name,
+                    i % 3 + 1,
+                    drg_key,
+                    drg_id,
+                    drg_name,
+                    i % 2 + 1
+                ],
+            )
+            .unwrap();
+            defs.push(Row {
+                key,
+                vals: vec![
+                    ("decisionDefinitionKey", Value::Int(key)),
+                    ("decisionDefinitionId", Value::Text(format!("dec-{i:02}"))),
+                    ("name", Value::Text(name)),
+                    ("version", Value::Int(i % 3 + 1)),
+                    ("decisionRequirementsKey", Value::Int(drg_key)),
+                    ("decisionRequirementsId", Value::Text(drg_id)),
+                    ("decisionRequirementsName", Value::Text(drg_name)),
+                    ("decisionRequirementsVersion", Value::Int(i % 2 + 1)),
+                ],
+            });
+        }
+        for i in 0..17i64 {
+            let key = 2_000 + (i * 5) % 17;
+            let name = format!("drg name {}", i % 3);
+            let resource = format!("r{}.dmn", i % 4);
+            conn.execute(
+                "INSERT INTO decision_requirements (drg_id, drg_key, name, version, resource_name) \
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                rusqlite::params![format!("drg-{i:02}"), key, name, i % 3 + 1, resource],
+            )
+            .unwrap();
+            drgs.push(Row {
+                key,
+                vals: vec![
+                    ("decisionRequirementsKey", Value::Int(key)),
+                    ("decisionRequirementsId", Value::Text(format!("drg-{i:02}"))),
+                    ("decisionRequirementsName", Value::Text(name)),
+                    ("version", Value::Int(i % 3 + 1)),
+                    ("resourceName", Value::Text(resource)),
+                ],
+            });
+        }
+        (defs, drgs)
+    }
+
+    /// Operand(s) for `op` on `field`, taken from the seeded rows so every
+    /// operator selects a non-trivial subset.
+    fn operands(rows: &[Row], field: &str, op: Op) -> Vec<Value> {
+        let a = value_of(&rows[1], field);
+        let b = value_of(&rows[2], field);
+        match op {
+            Op::In | Op::NotIn => vec![a, b],
+            Op::Like => match a {
+                Value::Text(t) => vec![Value::Text(format!("{}*", &t[..t.len() - 1]))],
+                other => vec![other],
+            },
+            _ => vec![a],
+        }
+    }
+
+    /// Differential (ADR 0073): for every declared field, every declared
+    /// operator, and the default order plus an ascending and a descending
+    /// sort on each field, every page walked forwards and backwards through
+    /// the layer equals the in-memory reference (results, order, has_more).
+    #[test]
+    fn layer_matches_in_memory_reference_for_every_operator_sort_and_page() {
+        let store = ReadStore::open(None).unwrap();
+        let (defs, drgs) = seed(&store);
+        for (res, rows) in [
+            (&DECISION_DEFINITIONS, &defs),
+            (&DECISION_REQUIREMENTS, &drgs),
+        ] {
+            let mut sorts: Vec<Option<Sort>> = vec![None];
+            for f in res.fields.iter().filter(|f| f.sortable) {
+                for descending in [false, true] {
+                    sorts.push(Some(Sort {
+                        field: f.name.to_string(),
+                        descending,
+                    }));
+                }
+            }
+            let mut filters: Vec<Vec<Predicate>> = vec![Vec::new()];
+            for f in res.fields {
+                for op in f.ops {
+                    filters.push(vec![Predicate::new(
+                        f.name,
+                        *op,
+                        operands(rows, f.name, *op),
+                    )]);
+                }
+            }
+            for preds in &filters {
+                for sort in &sorts {
+                    for limit in [1, 4, 50] {
+                        let spec = QuerySpec {
+                            predicates: preds.clone(),
+                            sort: sort.clone(),
+                            limit,
+                            ..QuerySpec::default()
+                        };
+                        let sort_field = sort.as_ref().map(|s| s.field.clone());
+                        let outcome = store
+                            .with_read_conn(|c| {
+                                Ok(differential_walk(
+                                    c,
+                                    res,
+                                    &spec,
+                                    rows,
+                                    |r| r.key,
+                                    |r| {
+                                        sort_field
+                                            .as_deref()
+                                            .map_or(Value::Int(r.key), |f| value_of(r, f))
+                                    },
+                                    |r| spec_matches(res, r, preds, value_of),
+                                    // `$like` is residual (ADR 0073): the
+                                    // matcher decides it for the candidate.
+                                    |_, key, residual| {
+                                        Ok(rows.iter().any(|r| {
+                                            r.key == key && spec_matches(res, r, residual, value_of)
+                                        }))
+                                    },
+                                ))
+                            })
+                            .unwrap();
+                        if let Err(e) = outcome {
+                            panic!("{} {preds:?} {sort:?} limit {limit}: {e}", res.name);
+                        }
+                    }
+                }
             }
         }
     }
