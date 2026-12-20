@@ -22775,7 +22775,13 @@ impl ServerImpl {
                     return Err((status, message, kind));
                 }
             };
-            if events.is_empty() {
+            // Only the phase event proves the change applied: an ignored
+            // command can still emit unrelated events (protocol activation
+            // latches from `finish_drained_command`), #3427 review.
+            let applied = events
+                .iter()
+                .any(|e| matches!(e, nanobpmn_engine_core::Event::ExportingPhaseSet { .. }));
+            if !applied {
                 return Ok(events);
             }
             if owner.deploys_through_raft() {
@@ -25610,7 +25616,13 @@ impl ServerImpl {
         let server = self.clone();
         tokio::spawn(async move {
             let (events, revision_required) = server.capture_peer_seed().await;
-            if events.is_empty() {
+            // Only the phase event proves the change applied: an ignored
+            // command can still emit unrelated events (protocol activation
+            // latches from `finish_drained_command`), #3427 review.
+            let applied = events
+                .iter()
+                .any(|e| matches!(e, nanobpmn_engine_core::Event::ExportingPhaseSet { .. }));
+            if !applied {
                 return;
             }
             // #2803 review: a seed carrying identity revisions must never be
@@ -35428,11 +35440,18 @@ impl ServerImpl {
             for p in 0..self.engine.partition_count() as u64 {
                 match self.exporting_phase_on(p, Some(phase), revision).await {
                     Ok(_) => {}
-                    Err((409, detail)) if attempts < EXPORTING_REVISION_REMINT_ATTEMPTS => {
+                    Err((409, detail)) => {
                         let Some(floor) = parse_stale_exporting_revision(&detail) else {
                             return Err((409, detail));
                         };
                         *last_revision = (*last_revision).max(floor);
+                        // Re-mint only while NO partition has been written in
+                        // this fan-out: once one has, a stale reply means a
+                        // newer request overtook this one mid-fan-out, and
+                        // re-minting would undo it (#3427 review). Stay fenced.
+                        if p != 0 || attempts >= EXPORTING_REVISION_REMINT_ATTEMPTS {
+                            return Err((409, detail));
+                        }
                         attempts += 1;
                         continue 'fanout;
                     }
@@ -35492,7 +35511,13 @@ impl ServerImpl {
                 )
                 .await?;
             commit.wait().await;
-            if events.is_empty() {
+            // Only the phase event proves the change applied: an ignored
+            // command can still emit unrelated events (protocol activation
+            // latches from `finish_drained_command`), #3427 review.
+            let applied = events
+                .iter()
+                .any(|e| matches!(e, nanobpmn_engine_core::Event::ExportingPhaseSet { .. }));
+            if !applied {
                 // Ignored: either a repeat of the current phase (success) or a
                 // stale revision (#3427 review) — e.g. the issuing gateway
                 // restarted and its clock stepped back. Never report a stale

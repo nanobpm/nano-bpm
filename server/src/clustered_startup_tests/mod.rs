@@ -16805,10 +16805,12 @@ async fn exporting_phase_local_ignores_a_stale_revision() {
         .await
         .expect("resume");
     // ...then the stale pause from another gateway.
-    server
+    let (status, detail) = server
         .exporting_phase_local(0, Some(P::Paused), 1)
         .await
-        .expect("stale pause is accepted and ignored");
+        .expect_err("stale pause is refused with the partition's floor");
+    assert_eq!(status, 409, "{detail}");
+    assert_eq!(parse_stale_exporting_revision(&detail), Some(2), "{detail}");
     assert_eq!(
         server
             .exporting_phase_local(0, None, 0)
