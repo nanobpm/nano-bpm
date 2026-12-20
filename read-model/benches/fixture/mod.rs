@@ -20,6 +20,9 @@
 use std::path::Path;
 
 use nanobpmn_read_model::ReadStore;
+use nanobpmn_read_model::query::resources::remaining::{
+    INCIDENT_STATE_ACTIVE, INCIDENT_STATE_RESOLVED,
+};
 use nanobpmn_read_model::query::rusqlite::{self, Connection, params};
 
 /// Row counts of one fixture.
@@ -39,6 +42,10 @@ pub struct Scale {
     pub audit_logs: u64,
     /// Distinct user-task keys the audit-log rows belong to.
     pub audited_user_tasks: u64,
+    /// Incidents; the rest of the history is resolved.
+    pub incidents: u64,
+    /// Incidents left `ACTIVE`, spread evenly through the key range.
+    pub open_incidents: u64,
 }
 
 impl Scale {
@@ -54,6 +61,8 @@ impl Scale {
         history_turns: 5,
         audit_logs: 200_000,
         audited_user_tasks: 20_000,
+        incidents: 50_000,
+        open_incidents: 500,
     };
 
     /// A tiny shape with the same proportions, for tests.
@@ -67,6 +76,8 @@ impl Scale {
         history_turns: 5,
         audit_logs: 200,
         audited_user_tasks: 20,
+        incidents: 50,
+        open_incidents: 5,
     };
 
     /// `NANOBPMN_BENCH_SCALE=smoke` selects [`Scale::SMOKE`]; anything else
@@ -89,6 +100,7 @@ pub const AUDIT_BASE: i64 = 6 << 40;
 /// User-task keys the audit-log rows reference (no `user_tasks` rows: the
 /// task-scoped audit-log read is keyed on `audit_logs.user_task_key` only).
 pub const USER_TASK_BASE: i64 = 7 << 40;
+pub const INCIDENT_BASE: i64 = 8 << 40;
 
 /// Fixed epoch for every timestamp (2026-01-01T00:00:00Z).
 pub const T0_MS: i64 = 1_767_225_600_000;
@@ -245,6 +257,33 @@ pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
                 AUDIT_BASE + i as i64,
                 T0_MS + i as i64 * 50,
                 USER_TASK_BASE + (i % scale.audited_user_tasks.max(1)) as i64,
+            ])?;
+        }
+        // Open incidents are spread like the open jobs.
+        let mut incident = tx.prepare(
+            "INSERT INTO incidents (key, instance_key, element_instance_key, element_id, kind, \
+             state, reason, job_key, created_at_ms, process_definition_id, \
+             process_definition_key) VALUES (?1, ?2, ?3, ?4, 0, ?5, 'boom', ?6, ?7, ?8, ?9)",
+        )?;
+        let stride = (scale.incidents / scale.open_incidents.max(1)).max(1);
+        for i in 0..scale.incidents {
+            let pi_key = instance_of(i, scale);
+            let def = definition_of((pi_key - PI_BASE) as u64);
+            let open = i % stride == 0 && i / stride < scale.open_incidents;
+            incident.execute(params![
+                INCIDENT_BASE + i as i64,
+                pi_key,
+                EI_BASE + (i % scale.element_instances.max(1)) as i64,
+                format!("task-{}", i % 12),
+                if open {
+                    INCIDENT_STATE_ACTIVE
+                } else {
+                    INCIDENT_STATE_RESOLVED
+                },
+                JOB_BASE + (i % scale.jobs.max(1)) as i64,
+                T0_MS + i as i64 * 30,
+                format!("process-{def}"),
+                (1_000 + def).to_string(),
             ])?;
         }
     }

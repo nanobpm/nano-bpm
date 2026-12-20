@@ -69,12 +69,24 @@ pub const INCIDENTS: ResourceDecl = ResourceDecl {
 pub const RESOURCES: &[ResourceDecl] = &[INCIDENTS];
 
 /// Indexes the family's fields need; applied idempotently at store open.
-/// `processInstanceKey` is served by the schema's `idx_incidents_instance`.
+/// `processInstanceKey` equality is served by the schema's
+/// `idx_incidents_instance`.
+///
+/// The compiler orders in unsigned key order (`(key < 0), key`, with the same
+/// sign term on key-valued sorts), so every ordering index leads with those
+/// expressions: SQLite then reads `ORDER BY … LIMIT` straight off the index
+/// and stops at the limit instead of sorting the whole history.
 pub const INDEXES: &[IndexDecl] = &[
+    IndexDecl {
+        name: "qx_incidents_key_order",
+        table: "incidents",
+        columns: &["(key < 0)", "key"],
+        where_clause: None,
+    },
     IndexDecl {
         name: "qx_incidents_state_key",
         table: "incidents",
-        columns: &["state", "key"],
+        columns: &["state", "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
@@ -84,9 +96,56 @@ pub const INDEXES: &[IndexDecl] = &[
         where_clause: None,
     },
     IndexDecl {
+        name: "qx_incidents_instance_order",
+        table: "incidents",
+        columns: &["(instance_key < 0)", "instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_order",
+        table: "incidents",
+        columns: &[
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
         name: "qx_incidents_created_key",
         table: "incidents",
-        columns: &["created_at_ms", "key"],
+        columns: &["created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // Descending sorts still break ties by ascending key, so they need the
+    // mixed-direction twins (a backward scan would reverse the tie-break).
+    IndexDecl {
+        name: "qx_incidents_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_created_key_desc",
+        table: "incidents",
+        columns: &["created_at_ms DESC", "(key < 0)", "key"],
         where_clause: None,
     },
 ];
@@ -143,6 +202,55 @@ mod tests {
             .unwrap();
         assert!(states.contains(&(6, INCIDENT_STATE_ACTIVE)));
         assert!(states.contains(&(7, INCIDENT_STATE_RESOLVED)));
+    }
+
+    /// The compiled order is unsigned (`(key < 0), key`, and the same sign
+    /// terms on key-valued sorts), so an index on the bare columns cannot
+    /// feed `ORDER BY … LIMIT`: SQLite would scan and sort the whole history.
+    /// The default page, the capped count, the state filter and every
+    /// supported sort (both directions) must read in index order, with no
+    /// temporary sort.
+    #[test]
+    fn default_count_and_sorted_pages_need_no_temp_sort() {
+        let s = store();
+        let active = || Predicate::new("state", Op::Eq, vec![Value::Int(INCIDENT_STATE_ACTIVE)]);
+        let mut cases: Vec<(&str, Vec<Predicate>, Option<Sort>)> = vec![
+            ("default page", vec![], None),
+            ("active page/count", vec![active()], None),
+        ];
+        for field in [
+            "incidentKey",
+            "processInstanceKey",
+            "elementInstanceKey",
+            "creationTime",
+        ] {
+            for descending in [false, true] {
+                cases.push((
+                    field,
+                    vec![],
+                    Some(Sort {
+                        field: field.into(),
+                        descending,
+                    }),
+                ));
+            }
+        }
+        for (name, predicates, sort) in cases {
+            let spec = QuerySpec {
+                predicates,
+                sort: sort.clone(),
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &INCIDENTS, &spec))
+                .unwrap();
+            assert!(
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{name} {sort:?}: {plan:?}"
+            );
+            assert!(!plan_scans(&plan, "incidents"), "{name} {sort:?}: {plan:?}");
+        }
     }
 
     /// Every declared filter (and sort) is served by an index, never a scan.

@@ -695,7 +695,14 @@ pub(crate) mod incidents_layer {
             stats.statements += page_stats.statements;
             page.items.into_iter().map(|k| k as u64).collect()
         };
-        let rows = fetch(store, &keys);
+        // Key selection and this fetch are separate reads, so a row can change
+        // in between (an `ACTIVE` incident resolved meanwhile). Re-check every
+        // fetched row against the request's filter: a row that no longer
+        // matches is dropped, never served in a state the filter excludes.
+        let rows: Vec<IncidentRow> = fetch(store, &keys)
+            .into_iter()
+            .filter(|r| filter.is_none_or(|f| incident::match_incident_filter(r, f)))
+            .collect();
         stats.rows_scanned += rows.len() as u64;
         stats.rows_returned = rows.len() as u64;
 
@@ -909,5 +916,85 @@ mod incidents_layer_tests {
         assert_eq!(r.page.total_items, incidents_layer::TOTAL_CAP as i64);
         assert!(r.page.has_more_total_items);
         assert_eq!(stats.rows_returned, 1);
+    }
+
+    /// A store that resolves `incident` right after the page's key selection
+    /// (the second `select_keys`, after the count), i.e. between selection
+    /// and the row fetch.
+    struct ResolveAfterSelect {
+        store: ReadStore,
+        incident: u64,
+        calls: std::cell::Cell<usize>,
+    }
+
+    /// The view the `ReadSource` impl delegates to: every read goes to the
+    /// store (through `Deref`) except `select_keys`, which is hooked. It is a
+    /// separate type so the delegation never resolves back to the trait impl.
+    struct Hooked<'a>(&'a ResolveAfterSelect);
+
+    impl std::ops::Deref for Hooked<'_> {
+        type Target = ReadStore;
+        fn deref(&self) -> &ReadStore {
+            &self.0.store
+        }
+    }
+
+    impl Hooked<'_> {
+        fn select_keys(
+            &self,
+            resource: &nanobpmn_read_model::query::ResourceDecl,
+            spec: &nanobpmn_read_model::query::QuerySpec,
+            opts: nanobpmn_read_model::query::ReadOptions,
+            residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        ) -> Result<
+            (
+                nanobpmn_read_model::query::Page<i64>,
+                nanobpmn_read_model::query::QueryStats,
+            ),
+            nanobpmn_read_model::query::ReadModelError,
+        > {
+            let this = self.0;
+            let out = this.store.select_keys(resource, spec, opts, residual);
+            this.calls.set(this.calls.get() + 1);
+            if this.calls.get() == 2 {
+                this.store
+                    .export(&[&Event::IncidentResolved {
+                        incident_key: this.incident,
+                        instance_key: 100 + this.incident % 4,
+                        job_key: None,
+                        resolved_at: 99_999,
+                        operation_reference: None,
+                    }])
+                    .unwrap();
+            }
+            out
+        }
+    }
+
+    nanobpmn_search::impl_read_source!(ResolveAfterSelect, |s| Hooked(s));
+
+    /// An incident resolved between key selection and the row fetch is never
+    /// served by an `ACTIVE` search as `RESOLVED`.
+    #[test]
+    fn active_search_never_serves_a_row_resolved_after_selection() {
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 1,
+            calls: std::cell::Cell::new(0),
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 5 }),
+        );
+        let (res, _) = incidents_layer::search(&racy, Some(&q)).unwrap().unwrap();
+        assert_eq!(racy.calls.get(), 2, "count + page selection");
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert!(!items.is_empty());
+        for it in items {
+            assert_eq!(it["state"], "ACTIVE", "{it}");
+            assert_ne!(it["incidentKey"], "1", "{it}");
+        }
     }
 }
