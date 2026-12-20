@@ -12891,7 +12891,30 @@ impl ServerImpl {
             .promotion_formed_epoch
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        let epoch = self_promotion_epoch(register, claimed, me, formed.get(&p).copied())?;
+        // The formed-epoch watermark survives a restart (#3479 review): an
+        // empty in-memory map after a reboot must not let a fresh log reuse
+        // a lineage a surviving owner still holds.
+        let marker = raft_log_dir_for(p).map(|d| promotion_formed_epoch_marker(&d));
+        let prior = match restart_safe_formed_epoch(formed.get(&p).copied(), marker.as_deref()) {
+            Ok(prior) => prior,
+            Err(e) => {
+                tracing::error!(
+                    partition = p,
+                    "leader-durable: cannot read the formed promotion epoch: {e}"
+                );
+                return None;
+            }
+        };
+        let epoch = self_promotion_epoch(register, claimed, me, prior)?;
+        if let Some(marker) = marker.as_deref()
+            && let Err(e) = persist_promotion_formed_epoch(marker, epoch)
+        {
+            tracing::error!(
+                partition = p,
+                "leader-durable: cannot persist the formed promotion epoch {epoch}: {e}"
+            );
+            return None;
+        }
         map.insert(p, (epoch, me));
         formed.insert(p, epoch);
         Some(epoch)
@@ -43923,6 +43946,61 @@ fn raft_log_dir_for(partition: u64) -> Option<PathBuf> {
     let (journal, _) = resolve_data_paths();
     let root = journal?.parent()?.to_path_buf();
     Some(root.join("raft").join(format!("p{partition}")))
+}
+
+/// The file that persists the highest promotion epoch at which this node
+/// formed a fresh Raft log for a partition (#3479 review): a sibling of the
+/// member directory (`<data_dir>/raft/p<N>.promotion-formed-epoch`).
+fn promotion_formed_epoch_marker(dir: &Path) -> PathBuf {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "p".to_string());
+    dir.with_file_name(format!("{name}.promotion-formed-epoch"))
+}
+
+/// The formed-epoch watermark to enforce (#3479 review): the larger of the
+/// in-memory value and the persisted one, so a restart (which empties the
+/// in-memory map) never lets a fresh log reuse an epoch an earlier
+/// incarnation formed. A missing file is "never formed"; an unreadable or
+/// torn one is an error (the caller fails closed).
+fn restart_safe_formed_epoch(
+    in_memory: Option<u64>,
+    marker: Option<&Path>,
+) -> std::io::Result<Option<u64>> {
+    let persisted = match marker {
+        None => None,
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(text) => Some(text.trim().parse::<u64>().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: {e}", path.display()),
+                )
+            })?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => return Err(e),
+        },
+    };
+    Ok(in_memory.max(persisted))
+}
+
+/// Durably records `epoch` as the formed-epoch watermark (#3479 review):
+/// temp write + fsync + atomic rename + directory fsync.
+fn persist_promotion_formed_epoch(marker: &Path, epoch: u64) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp_name = marker.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(format!("{epoch}\n").as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, marker)?;
+    sync_marker_parent_dir(marker.parent())
 }
 
 /// The marker file that records a partition-0 Raft member directory as

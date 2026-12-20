@@ -27620,6 +27620,36 @@ fn self_promotion_epoch_aborts_when_superseded_and_never_reuses_a_lineage() {
     );
 }
 
+/// #3479 review: the formed-epoch watermark survives a restart. A
+/// promoter that formed a fresh log at epoch 1, restarted (empty in-memory
+/// maps) and self-promotes again while peers are unreachable must not reuse
+/// `(epoch 1, promoter)`: a surviving owner would treat the new log as the
+/// old lineage and trust its larger applied index.
+#[test]
+fn self_promotion_formed_epoch_survives_a_restart() {
+    let none = crate::fence::NO_LEADER;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = promotion_formed_epoch_marker(&dir.path().join("raft").join("p0"));
+    // First incarnation: nothing formed yet, forms at epoch 1 and persists it.
+    let prior = restart_safe_formed_epoch(None, Some(&marker)).unwrap();
+    assert_eq!(prior, None);
+    let first = self_promotion_epoch((0, none), 1, 0, prior).unwrap();
+    assert_eq!(first, 1);
+    persist_promotion_formed_epoch(&marker, first).unwrap();
+    // Restart: the in-memory maps are empty, the claim is epoch 1 again.
+    let prior = restart_safe_formed_epoch(None, Some(&marker)).unwrap();
+    assert_eq!(prior, Some(1));
+    assert_eq!(self_promotion_epoch((0, none), 1, 0, prior), Some(2));
+    // The larger of in-memory and persisted wins.
+    assert_eq!(
+        restart_safe_formed_epoch(Some(4), Some(&marker)).unwrap(),
+        Some(4)
+    );
+    // A torn watermark fails closed.
+    std::fs::write(&marker, b"not-an-epoch").unwrap();
+    assert!(restart_safe_formed_epoch(None, Some(&marker)).is_err());
+}
+
 /// #3479 review: a peer promotion adopted before a queued self-promotion
 /// takes the rebuild lock aborts it — the registered group is not replaced
 /// and the peer's register and adoption mark stand.
