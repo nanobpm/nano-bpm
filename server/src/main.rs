@@ -2505,6 +2505,16 @@ pub struct ServerImpl {
     /// over the clustered fact-collection wait is pinned.
     #[cfg(test)]
     owned_partitions_raft_fence_stall: Arc<std::sync::atomic::AtomicBool>,
+    /// Test seam (#3479 review): added to the leader-confirmed read index a
+    /// follower owner waits for, modelling an owner whose apply is held
+    /// behind the confirmed position, so the fence's apply wait is pinned.
+    #[cfg(test)]
+    owned_partitions_raft_fence_read_index_lead: Arc<std::sync::atomic::AtomicU64>,
+    /// Test seam (#3479 review): when set, the follower fence adopts a
+    /// higher promotion epoch while its leader probe is in flight, modelling
+    /// a rebuild of the partition during the probe.
+    #[cfg(test)]
+    owned_partitions_raft_fence_promote_during_probe: Arc<std::sync::atomic::AtomicBool>,
     /// Whether this node's `/cluster` handshake response advertises its
     /// release version (#1702). Always `true` in production; a test clears it
     /// to model a pre-#1702 binary. Separate from
@@ -2619,6 +2629,23 @@ pub struct ServerImpl {
     /// a single leader. Empty (epoch 0 implied) unless leader-durable recovery has
     /// fired. Soft state, never journaled.
     promotion_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    /// Partitions whose newly adopted promotion epoch (#3479 review) is not
+    /// yet bound to an installed group: `handle_promotion` marks `p` under the
+    /// `promotion_epoch` lock when it adopts another leader's epoch, and only
+    /// a successful install of a rebuilt group for `p` clears it. While marked,
+    /// the registered group is still the OLD lineage labelled with the NEW
+    /// epoch, so every read-index fence on `p` fails closed. The value is the
+    /// adoption generation: an install clears the mark only when it observed
+    /// that generation after taking the rebuild lock, so a rebuild that began
+    /// before a newer adoption (an in-flight recovery) cannot clear it.
+    promotion_adoption_pending: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
+    /// Monotonic source of adoption generations for `promotion_adoption_pending`.
+    promotion_adoption_generation: Arc<std::sync::atomic::AtomicU64>,
+    /// The highest promotion epoch at which THIS node formed a fresh Raft log
+    /// for each partition (#3479 review). A fresh log restarts terms and
+    /// indices, so it must never reuse an epoch an earlier fresh log already
+    /// carried: see [`self_promotion_epoch`].
+    promotion_formed_epoch: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
     /// Opt-in (`NANOBPMN_RECLAIM_HANDOFF=1`): on rejoin, reclaim a statically-owned
     /// partition led by a reachable failover incumbent by REQUESTING an openraft
     /// leadership hand-off (the incumbent adds us as a learner, catches us up, then
@@ -2638,6 +2665,20 @@ pub struct ServerImpl {
     /// zero lag; the deadline bounds that pause (`NANOBPMN_HANDOFF_WRITE_PAUSE_MS`).
     /// Empty otherwise — zero overhead on the hot path.
     handoff_gated: Arc<std::sync::Mutex<std::collections::HashMap<u64, std::time::Instant>>>,
+    /// Incumbent side (#3479 review): the hand-off reservations returning
+    /// owners confirmed via `HandoffReserved`, `partition -> (requester,
+    /// epoch)`. Cleared when a hand-off for the partition starts, so only a
+    /// confirmation for THIS attempt lets `perform_handoff` transfer the vote.
+    handoff_reserved: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    /// Requester side (#3479 review): the hand-off epoch this node last
+    /// reserved per partition, keyed by the hand-off it belongs to (see
+    /// [`HandoffReservation`]), so a retry of the SAME unfinished hand-off
+    /// reuses it instead of stepping past its own reservation. Retired when
+    /// the hand-off completes or cleanly fails.
+    handoff_reservation: Arc<std::sync::Mutex<std::collections::HashMap<u64, HandoffReservation>>>,
+    /// Test hook: make the requester's durable hand-off reservation fail.
+    #[cfg(test)]
+    fail_handoff_reservation: Arc<std::sync::atomic::AtomicBool>,
     /// Bounded ceiling (milliseconds) on the per-partition completion write-pause
     /// during a leadership hand-off catch-up (`NANOBPMN_HANDOFF_WRITE_PAUSE_MS`,
     /// default 2000; `0` disables the completion pause, leaving only the
@@ -2708,6 +2749,10 @@ pub struct ServerImpl {
     /// reconcile cannot run (#2252 review).
     #[cfg(test)]
     fail_reconcile_barrier_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: makes `rebuild_as_receiver` fail, modelling a transient
+    /// receiver rebuild failure after a promotion was adopted (#3479 review).
+    #[cfg(test)]
+    fail_receiver_rebuild_for_test: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only: rejects every deployment install into partition N (`0`
     /// disables), so a reconcile pass can get past its barrier and still
     /// defer one partition's install (#2252 review).
@@ -3440,6 +3485,14 @@ impl ServerImpl {
             owned_partitions_raft_fence_fault: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             owned_partitions_raft_fence_stall: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            owned_partitions_raft_fence_read_index_lead: Arc::new(
+                std::sync::atomic::AtomicU64::new(0),
+            ),
+            #[cfg(test)]
+            owned_partitions_raft_fence_promote_during_probe: Arc::new(
+                std::sync::atomic::AtomicBool::new(false),
+            ),
             advertise_cluster_version: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             drain_guard: Arc::new(crate::drain_guard::DrainGuard::new(
                 crate::drain_guard::DrainGuardCfg::from_env(),
@@ -3458,12 +3511,23 @@ impl ServerImpl {
             history_cold: nano_server_storage::history_cold::ColdSource::Off,
             replication_mode,
             promotion_epoch: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            promotion_adoption_pending: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
+            promotion_adoption_generation: Arc::new(std::sync::atomic::AtomicU64::new(0)),
+            promotion_formed_epoch: Arc::new(std::sync::Mutex::new(
+                std::collections::HashMap::new(),
+            )),
             reclaim_via_handoff: std::env::var("NANOBPMN_RECLAIM_HANDOFF")
                 .ok()
                 .as_deref()
                 .map(|v| matches!(v.trim(), "1" | "true" | "on" | "yes"))
                 .unwrap_or(false),
             handoff_gated: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            handoff_reserved: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            handoff_reservation: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            #[cfg(test)]
+            fail_handoff_reservation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             handoff_write_pause_ms: Arc::new(std::sync::atomic::AtomicU64::new(
                 handoff_write_pause_from_env().as_millis() as u64,
             )),
@@ -3489,6 +3553,8 @@ impl ServerImpl {
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_receiver_rebuild_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             install_transfers: Arc::new(std::sync::Mutex::new(
                 nano_falcon_protocol::install_transfer::Reassembly::new(
                     usize::try_from(nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES)
@@ -12928,6 +12994,185 @@ impl ServerImpl {
         )
     }
 
+    /// Registers a rebuilt group for partition `p` and binds the adopted
+    /// promotion epoch to it (#3479 review): from here the epoch labels the
+    /// group it was adopted for, so the adoption mark is cleared — but only
+    /// when `observed` (from [`Self::promotion_adoption_token`], read after the
+    /// rebuild lock was taken) is still the pending adoption. A rebuild that
+    /// started before a newer adoption leaves that adoption marked.
+    fn install_raft_group(&self, p: u64, part: Arc<crate::raft::RaftPartition>, observed: u64) {
+        self.raft.insert(part);
+        let mut pending = self
+            .promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if pending.get(&p).is_some_and(|g| *g == observed) {
+            pending.remove(&p);
+        }
+    }
+
+    /// Records a hand-off-assigned promotion epoch of `p` in the formed-epoch
+    /// watermark (#3479 review; see [`record_assigned_promotion_epoch`]). A
+    /// write failure leaves the in-memory watermark raised and is logged; a
+    /// later record of the same epoch retries the write.
+    fn note_assigned_promotion_epoch(&self, p: u64, epoch: u64) -> std::io::Result<()> {
+        let mut formed = self
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let marker = raft_log_dir_for(p).map(|d| promotion_formed_epoch_marker(&d));
+        let res = record_assigned_promotion_epoch(&mut formed, p, epoch, marker.as_deref());
+        if let Err(e) = &res {
+            tracing::error!(
+                partition = p,
+                "leader-durable: cannot record the hand-off promotion epoch {epoch}: {e}"
+            );
+        }
+        res
+    }
+
+    /// Re-validates and reserves a self-promotion of `p` claimed at `claimed`
+    /// (#3479 review), atomically under the `promotion_epoch` lock: `None`
+    /// when a peer's promotion now holds the register, else the epoch the
+    /// fresh log carries (recorded as the register and as formed).
+    fn reserve_self_promotion_epoch(&self, p: u64, claimed: u64, me: u64) -> Option<u64> {
+        let mut map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let register = map.get(&p).copied().unwrap_or((0, crate::fence::NO_LEADER));
+        let mut formed = self
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // The formed-epoch watermark survives a restart (#3479 review): an
+        // empty in-memory map after a reboot must not let a fresh log reuse
+        // a lineage a surviving owner still holds.
+        let marker = raft_log_dir_for(p).map(|d| promotion_formed_epoch_marker(&d));
+        let prior = match restart_safe_formed_epoch(formed.get(&p).copied(), marker.as_deref()) {
+            Ok(prior) => prior,
+            Err(e) => {
+                tracing::error!(
+                    partition = p,
+                    "leader-durable: cannot read the formed promotion epoch: {e}"
+                );
+                return None;
+            }
+        };
+        let epoch = self_promotion_epoch(register, claimed, me, prior)?;
+        if let Some(marker) = marker.as_deref()
+            && let Err(e) = persist_promotion_formed_epoch(marker, epoch)
+        {
+            tracing::error!(
+                partition = p,
+                "leader-durable: cannot persist the formed promotion epoch {epoch}: {e}"
+            );
+            return None;
+        }
+        map.insert(p, (epoch, me));
+        formed.insert(p, epoch);
+        // Fence the reserved identity until its fresh log is installed
+        // (#3479 review): until `install_promoted_raft_group` binds it, the
+        // registered group (if any) is the OLD lineage now labelled with the
+        // NEW epoch, so read-index replies and solicitation answers must not
+        // expose it. Marked under the epoch lock like a peer adoption; the
+        // install (or a later adoption replacing the register) clears it.
+        let generation = self
+            .promotion_adoption_generation
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            .saturating_add(1);
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(p, generation);
+        Some(epoch)
+    }
+
+    /// Registers a self-promoted group for `p` (#3479 review) only if the
+    /// register still names this node at `epoch`, checked atomically with
+    /// the install under the `promotion_epoch` lock. The group then IS the
+    /// partition's lineage, so any older adoption mark is cleared (an
+    /// adoption after the reservation would have replaced the register).
+    fn install_promoted_raft_group(
+        &self,
+        p: u64,
+        part: Arc<crate::raft::RaftPartition>,
+        epoch: u64,
+        me: u64,
+    ) -> bool {
+        let map = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        if map.get(&p).copied() != Some((epoch, me)) {
+            return false;
+        }
+        self.raft.insert(part);
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&p);
+        true
+    }
+
+    /// The adoption generation pending for `p` (0 when none). Read it AFTER
+    /// taking `p`'s rebuild lock and pass it to [`Self::install_raft_group`].
+    fn promotion_adoption_token(&self, p: u64) -> u64 {
+        let _epochs = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied()
+            .unwrap_or(0)
+    }
+
+    /// Whether `p`'s adopted promotion register is exactly `(epoch, leader_node)`.
+    fn promotion_epoch_is(&self, p: u64, epoch: u64, leader_node: u64) -> bool {
+        self.promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied()
+            == Some((epoch, leader_node))
+    }
+
+    /// Whether partition `p` adopted a promotion epoch whose rebuilt group is
+    /// not installed yet (#3479 review). Read under the `promotion_epoch`
+    /// lock so it is consistent with the epoch `local_read_lineage` reports.
+    fn promotion_adoption_pending(&self, p: u64) -> bool {
+        let _epochs = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        self.promotion_adoption_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&p)
+    }
+
+    /// This node's view of partition `p`'s read lineage (#3479 review): its
+    /// local Raft group's current term and the adopted promotion epoch (0
+    /// when the partition was never app-promoted).
+    fn local_read_lineage(&self, part: &crate::raft::RaftPartition, p: u64) -> ReadLineage {
+        let term = part.raft.metrics().borrow().current_term;
+        let epoch = self
+            .promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied()
+            .unwrap_or((0, 0));
+        ReadLineage {
+            term,
+            epoch: epoch.0,
+            promoter: epoch.1,
+        }
+    }
+
     /// Whether this node leads Raft `partition` and a quorum round-trip
     /// (`ensure_linearizable`) confirms a live majority within `budget`. The
     /// local half of `getStatus` and the answer to the `ConfirmLeaderQuorum`
@@ -21613,8 +21858,30 @@ impl ServerImpl {
             let me = u64::from(self.engine.topology().node_id);
             let leader = live_current_leader(&part.raft.metrics().borrow());
             if leader == Some(me) {
+                let before = self.local_read_lineage(&part, p);
+                let adopting_before = self.promotion_adoption_pending(p);
                 match tokio::time::timeout(timeout, part.raft.ensure_linearizable()).await {
-                    Ok(Ok(_)) => continue,
+                    Ok(Ok(_)) => {
+                        // #3479 review: the barrier only proves this group's
+                        // own log. A promotion adopted (or a rebuild) around
+                        // it means that log is no longer the partition's.
+                        let same_live_group =
+                            self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
+                                && live_current_leader(&part.raft.metrics().borrow()) == Some(me)
+                                && !adopting_before
+                                && !self.promotion_adoption_pending(p);
+                        let after = self.local_read_lineage(&part, p);
+                        if !follower_fence_lineage_holds(before, before, after, same_live_group) {
+                            return Err((
+                                503,
+                                format!(
+                                    "partition {p}'s Raft lineage changed during the fence; \
+                                     nothing was deleted, retry later"
+                                ),
+                            ));
+                        }
+                        continue;
+                    }
                     Ok(Err(e)) => {
                         return Err((
                             503,
@@ -21642,6 +21909,8 @@ impl ServerImpl {
             // applied through it, so history listing stays live without
             // moving leadership back.
             let deadline = tokio::time::Instant::now() + timeout;
+            let before = self.local_read_lineage(&part, p);
+            let adopting_before = self.promotion_adoption_pending(p);
             let read_index = match leader {
                 None => Err("it has no live leader".to_string()),
                 // Boxed: polled inline, the peer round-trip's debug-build poll
@@ -21650,7 +21919,7 @@ impl ServerImpl {
                 // tokio-worker stack (stack overflow in CI, #3533).
                 Some(l) => Box::pin(self.remote_leader_read_index(p, l, deadline)).await,
             };
-            let read_index = read_index.map_err(|why| {
+            let (read_index, leader_lineage) = read_index.map_err(|why| {
                 (
                     503,
                     format!(
@@ -21659,6 +21928,26 @@ impl ServerImpl {
                     ),
                 )
             })?;
+            #[cfg(test)]
+            if self
+                .owned_partitions_raft_fence_promote_during_probe
+                .load(std::sync::atomic::Ordering::SeqCst)
+            {
+                // Models a promotion adopted while the read-index request ran.
+                let mut map = self
+                    .promotion_epoch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                let entry = map.entry(p).or_insert((0, leader.unwrap_or(me)));
+                entry.0 = entry.0.saturating_add(1);
+            }
+            #[cfg(test)]
+            let read_index = read_index.map(|i| {
+                i.saturating_add(
+                    self.owned_partitions_raft_fence_read_index_lead
+                        .load(std::sync::atomic::Ordering::SeqCst),
+                )
+            });
             let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
             if part
                 .raft
@@ -21673,6 +21962,25 @@ impl ServerImpl {
                         "partition {p} did not apply through a leader-confirmed position \
                          within {} ms; nothing was deleted, retry later",
                         timeout.as_millis()
+                    ),
+                ));
+            }
+            // The local group must still be the registered, live one, led by
+            // the leader that gave the read index, on an unchanged lineage
+            // (#3479 review): a promotion restarts indices.
+            let same_live_group = self.raft.get(p).is_some_and(|now| Arc::ptr_eq(&now, &part))
+                && live_current_leader(&part.raft.metrics().borrow()) == leader;
+            let after = self.local_read_lineage(&part, p);
+            // A promotion adopted but not yet installed labels the OLD group
+            // with the NEW epoch, so the lineages alone could still match.
+            let same_live_group =
+                same_live_group && !adopting_before && !self.promotion_adoption_pending(p);
+            if !follower_fence_lineage_holds(before, leader_lineage, after, same_live_group) {
+                return Err((
+                    503,
+                    format!(
+                        "partition {p}'s Raft lineage changed during the fence; \
+                         nothing was deleted, retry later"
                     ),
                 ));
             }
@@ -21691,7 +21999,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<(Option<u64>, ReadLineage), String> {
         // The WHOLE remote call (connect, admission, response) is bounded by
         // `deadline`: neither a stalled dial nor the transport margin may hold
         // history enumeration past the fence's timeout.
@@ -21713,7 +22021,7 @@ impl ServerImpl {
         partition: u64,
         leader: u64,
         deadline: tokio::time::Instant,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<(Option<u64>, ReadLineage), String> {
         let node = u32::try_from(leader).map_err(|_| format!("leader {leader} is out of range"))?;
         // The Raft lane (#3529 review): see `PeerLink::raft_read_index`.
         let link = self
@@ -21750,7 +22058,7 @@ impl ServerImpl {
         &self,
         partition: u64,
         budget: std::time::Duration,
-    ) -> Result<Option<u64>, String> {
+    ) -> Result<(Option<u64>, ReadLineage), String> {
         let Some(part) = self.raft.get(partition) else {
             return Err(format!("this node does not host partition {partition}"));
         };
@@ -21759,7 +22067,27 @@ impl ServerImpl {
             return Err(format!("this node does not lead partition {partition}"));
         }
         match tokio::time::timeout(budget, part.raft.get_read_log_id()).await {
-            Ok(Ok((read_log_id, _applied))) => Ok(read_log_id.map(|l| l.index)),
+            Ok(Ok((read_log_id, _applied))) => {
+                // The lineage the index belongs to (#3479 review): the
+                // asking follower compares it with its own, so an index from
+                // a rebuilt log is never matched against an old applied one.
+                let lineage = self.local_read_lineage(&part, partition);
+                if self.promotion_adoption_pending(partition) {
+                    return Err(format!(
+                        "partition {partition}'s Raft lineage is being rebuilt (a promotion \
+                         is adopted but not yet installed)"
+                    ));
+                }
+                if live_current_leader(&part.raft.metrics().borrow()) != Some(me)
+                    || !self
+                        .raft
+                        .get(partition)
+                        .is_some_and(|now| Arc::ptr_eq(&now, &part))
+                {
+                    return Err(format!("this node no longer leads partition {partition}"));
+                }
+                Ok((read_log_id.map(|l| l.index), lineage))
+            }
             Ok(Err(e)) => Err(format!(
                 "partition {partition} leadership not confirmed: {e}"
             )),
@@ -27054,6 +27382,17 @@ impl ServerImpl {
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
         let topology = self.engine.topology().clone();
         let me = topology.node_id as u64;
+        // #3479 review: re-validate the claim now that the rebuild lock is
+        // held. A peer promotion adopted while this one queued supersedes it
+        // (abort), and a fresh log never reuses an epoch an earlier fresh log
+        // of ours carried (the epoch is bumped past it).
+        let Some(epoch) = self.reserve_self_promotion_epoch(p, epoch, me) else {
+            tracing::warn!(
+                "leader-durable: promote partition {p} (epoch {epoch}) aborted: a peer's \
+                 promotion superseded it before the rebuild started"
+            );
+            return;
+        };
 
         // Tear down the stale group (a learner of the dead leader) before
         // replacing it, so its openraft task and sockets are released. This also
@@ -27103,7 +27442,14 @@ impl ServerImpl {
             tracing::error!("leader-durable: promote partition {p} failed to initialize: {e}");
             return;
         }
-        self.raft.insert(part.clone());
+        if !self.install_promoted_raft_group(p, part.clone(), epoch, me) {
+            tracing::warn!(
+                "leader-durable: promote partition {p} (epoch {epoch}) aborted: a peer's \
+                 promotion superseded it during the rebuild"
+            );
+            part.raft.shutdown().await.ok();
+            return;
+        }
         metrics::record_promote(p);
         // Block until this fresh single-voter group has actually elected itself
         // (its `current_leader` metric reads `me`) before returning. A sole voter
@@ -27289,9 +27635,13 @@ impl ServerImpl {
         };
         // Only re-announce partitions we STILL raft-lead (a demoted learner must
         // not advertise itself as leader).
+        // Nor a reserved self-promotion whose fresh log is not installed yet
+        // (#3479 review): the group we lead is still the OLD lineage, and a
+        // survivor adopting the new identity from it would later ignore the
+        // real fresh group's announcement as a duplicate.
         let led: Vec<(u64, u64)> = led
             .into_iter()
-            .filter(|(p, _)| self.i_lead_raft(*p))
+            .filter(|(p, _)| self.i_lead_raft(*p) && !self.promotion_adoption_pending(*p))
             .collect();
         if led.is_empty() {
             return;
@@ -27332,6 +27682,30 @@ impl ServerImpl {
                 .await;
             return;
         }
+        // #3479 review: the vote moves only once the requester confirms its
+        // durable epoch reservation. A requester that cannot send that
+        // confirmation (an older binary) is declined, never handed the vote
+        // unconfirmed: safety over availability.
+        if !self
+            .requester_confirms_handoff_reservation(requester_node)
+            .await
+        {
+            self.release_handoff_lease(partition);
+            let epoch = self.current_app_epoch(partition);
+            tracing::warn!(
+                partition,
+                requester_node,
+                "leadership hand-off declined: requester cannot confirm its epoch reservation"
+            );
+            self.reply_handoff_ack(requester_node, partition, epoch, false)
+                .await;
+            return;
+        }
+        // Only a confirmation sent for THIS attempt counts.
+        self.handoff_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&partition);
         let incumbent_epoch = self.current_app_epoch(partition);
         self.reply_handoff_ack(requester_node, partition, incumbent_epoch, true)
             .await;
@@ -27446,6 +27820,40 @@ impl ServerImpl {
             }
             tokio::time::sleep(HANDOFF_LAG_POLL).await;
         }
+        // #3479 review: require positive confirmation that the requester
+        // durably reserved `(incumbent + 1)` before changing membership. A
+        // caught-up receiver whose reservation failed never confirms, so the
+        // vote is never transferred to a node a restart could let reuse the
+        // hand-off lineage.
+        // The requester may reserve ABOVE `incumbent + 1` when it already
+        // formed that lineage itself (a fresh promotion before a restart): the
+        // hand-off then names the requester's higher epoch, never a reused one.
+        let min_epoch = incumbent_epoch.saturating_add(1);
+        let confirm_deadline = std::time::Instant::now() + self.handoff_catchup_ceiling();
+        let new_epoch = loop {
+            if let Some(e) =
+                self.handoff_reservation_confirmed(partition, requester_node, min_epoch)
+            {
+                break e;
+            }
+            if !self.i_lead_raft(partition) {
+                return Err((false, "lost leadership awaiting reservation".to_string()));
+            }
+            if std::time::Instant::now() >= confirm_deadline {
+                return Err((
+                    false,
+                    "requester did not confirm its hand-off epoch reservation".to_string(),
+                ));
+            }
+            tokio::time::sleep(HANDOFF_LAG_POLL).await;
+        };
+        // Durably reserve the hand-off identity `(new_epoch, requester)`
+        // BEFORE it can become active (#3479 review): fail closed if the
+        // formed-epoch watermark cannot be persisted, so no restart can let a
+        // fresh self-promotion reuse the epoch the inherited log carries.
+        if let Err(e) = self.note_assigned_promotion_epoch(partition, new_epoch) {
+            return Err((false, format!("persist hand-off promotion epoch: {e}")));
+        }
         // Transfer the vote to the requester. retain=true demotes us to a learner
         // and steps us down; the requester becomes the sole voter/leader.
         if let Err(e) = part.change_voters_to(vec![requester_node]).await {
@@ -27455,9 +27863,8 @@ impl ServerImpl {
             let joint = part.in_joint_config();
             return Err((joint, format!("change_membership: {e}")));
         }
-        // Advance our fence to (incumbent + 1, requester) so a later stale
+        // Advance our fence to (new_epoch, requester) so a later stale
         // Promote/SolicitPromotions naming us can't re-adopt and undo the transfer.
-        let new_epoch = incumbent_epoch + 1;
         {
             let mut map = self
                 .promotion_epoch
@@ -27468,6 +27875,9 @@ impl ServerImpl {
                 map.insert(partition, (new_epoch, requester_node));
             }
         }
+        // Already durable (reserved above); this only re-raises it.
+        self.note_assigned_promotion_epoch(partition, new_epoch)
+            .ok();
         Ok(new_epoch)
     }
 
@@ -27482,15 +27892,28 @@ impl ServerImpl {
         partition: u64,
         incumbent_epoch: u64,
         accepted: bool,
+        incumbent_node: Option<u64>,
     ) {
         tracing::debug!(partition, incumbent_epoch, accepted, "hand-off ack");
-        if !accepted {
+        // Requester side of the durable reservation (#3479 review): record the
+        // identity the hand-off will name before we can inherit it.
+        // Fail closed: if the reservation cannot be made durable here, we do
+        // not join as a receiver, so the incumbent's catch-up cannot complete
+        // and the vote is never transferred to a node whose watermark a
+        // restart could lose.
+        let reserved_epoch = if accepted {
+            self.reserve_handoff_epoch(partition, incumbent_epoch.saturating_add(1), incumbent_node)
+                .ok()
+        } else {
+            None
+        };
+        let Some(reserved_epoch) = reserved_epoch else {
             self.handoff_pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&partition);
             return;
-        }
+        };
         // Rebuild as a receiver ONLY when we don't already have a receiver in
         // place: either we hold no member for the partition, or we still lead a
         // competing group (which would reject the incumbent's log). If we are
@@ -27517,6 +27940,106 @@ impl ServerImpl {
                 .unwrap_or(u64::MAX);
             self.rebuild_as_receiver(partition, incumbent).await;
         }
+        // Confirm the durable reservation to the incumbent (#3479 review),
+        // which transfers the vote only after this arrives.
+        if let Some(incumbent) = incumbent_node
+            && let Ok(link) = self.peers.link(incumbent as u32).await
+        {
+            link.send_handoff_reserved(
+                partition,
+                reserved_epoch,
+                self.engine.topology().node_id as u64,
+            )
+            .await
+            .ok();
+        }
+    }
+
+    /// Requester side: durably reserve the hand-off promotion epoch, at least
+    /// `offered` but above any lineage this node already formed (#3479 review;
+    /// see [`handoff_reservation_epoch`]), and return it (a test hook can force
+    /// the failure path).
+    fn reserve_handoff_epoch(
+        &self,
+        partition: u64,
+        offered: u64,
+        incumbent_node: Option<u64>,
+    ) -> std::io::Result<u64> {
+        #[cfg(test)]
+        if self
+            .fail_handoff_reservation
+            .load(std::sync::atomic::Ordering::Relaxed)
+        {
+            return Err(std::io::Error::other("injected reservation failure"));
+        }
+        let mut prior = self
+            .handoff_reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut formed = self
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let marker = raft_log_dir_for(partition).map(|d| promotion_formed_epoch_marker(&d));
+        let retained =
+            restart_safe_formed_epoch(formed.get(&partition).copied(), marker.as_deref())?;
+        let key = HandoffReservation {
+            offered,
+            incumbent_node,
+            epoch: 0,
+        };
+        let own = same_handoff_reservation(prior.get(&partition).copied(), key);
+        let epoch = handoff_reservation_epoch(offered, retained, own);
+        record_assigned_promotion_epoch(&mut formed, partition, epoch, marker.as_deref())?;
+        prior.insert(partition, HandoffReservation { epoch, ..key });
+        Ok(epoch)
+    }
+
+    /// Incumbent side: the returning owner `requester_node` confirmed it
+    /// durably reserved hand-off epoch `epoch` of `partition` (#3479 review).
+    /// Recorded only while a hand-off of `partition` is in flight; the
+    /// hand-off checks requester and epoch before transferring the vote.
+    pub(crate) fn handle_handoff_reserved(&self, partition: u64, epoch: u64, requester_node: u64) {
+        if !self
+            .handoff_gated
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains_key(&partition)
+        {
+            return;
+        }
+        self.handoff_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(partition, (requester_node, epoch));
+    }
+
+    /// The epoch `requester_node` confirmed reserving for the in-flight
+    /// hand-off of `partition`, if it is at least `min_epoch`.
+    fn handoff_reservation_confirmed(
+        &self,
+        partition: u64,
+        requester_node: u64,
+        min_epoch: u64,
+    ) -> Option<u64> {
+        self.handoff_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&partition)
+            .and_then(|&(r, e)| (r == requester_node && e >= min_epoch).then_some(e))
+    }
+
+    /// Whether `requester_node` advertises
+    /// [`FEATURE_HANDOFF_RESERVATION`](nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION),
+    /// i.e. it will confirm its durable epoch reservation. Unreachable or
+    /// older peers fail closed.
+    async fn requester_confirms_handoff_reservation(&self, requester_node: u64) -> bool {
+        match self.peers.link(requester_node as u32).await {
+            Ok(link) => {
+                link.supports(nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION)
+            }
+            Err(_) => false,
+        }
     }
 
     /// Requester side: the incumbent completed the hand-off — we are now the sole
@@ -27538,6 +28061,14 @@ impl ServerImpl {
                 map.insert(partition, (epoch, new_leader));
             }
         }
+        self.note_assigned_promotion_epoch(partition, epoch).ok();
+        // The hand-off finished: retire its reservation, so a LATER hand-off
+        // (possibly from a different incumbent offering the same epoch) never
+        // reuses this one's `(epoch, requester)` identity (#3479 review).
+        self.handoff_reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&partition);
         self.handoff_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -27582,6 +28113,12 @@ impl ServerImpl {
             }
         } else {
             pending.remove(&partition);
+            // A clean failure ends this hand-off: a later attempt is a new
+            // hand-off and must not reuse its reservation (#3479 review).
+            self.handoff_reservation
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&partition);
         }
     }
 
@@ -27675,6 +28212,10 @@ impl ServerImpl {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&partition);
+        self.handoff_reserved
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&partition);
     }
 
     /// Whether `partition` is currently create-write-gated by an in-flight
@@ -27705,7 +28246,8 @@ impl ServerImpl {
         accepted: bool,
     ) {
         if let Ok(link) = self.peers.link(to as u32).await {
-            link.send_handoff_ack(partition, incumbent_epoch, accepted)
+            let me = self.engine.topology().node_id as u64;
+            link.send_handoff_ack(partition, incumbent_epoch, accepted, me)
                 .await
                 .ok();
         }
@@ -27792,10 +28334,27 @@ impl ServerImpl {
                 .peer_addr(me as u32)
                 .unwrap_or("")
                 .to_string();
-            if let Ok(link) = self.peers.link(incumbent).await {
+            if let Some(link) = self.handoff_request_link(incumbent).await {
                 link.send_request_handoff(partition, me, addr).await.ok();
             }
         }
+    }
+
+    /// The link to send a `RequestHandoff` to `incumbent` on, only if the
+    /// incumbent advertises
+    /// [`FEATURE_HANDOFF_RESERVATION`](nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION).
+    /// A legacy incumbent ignores the requester's epoch reservation and would
+    /// complete at `its epoch + 1`, which can reuse an `(epoch, requester)` pair
+    /// the requester already formed (#3479 review). So fail closed: an
+    /// unreachable or legacy incumbent gets no request and keeps leading until
+    /// it is upgraded.
+    pub(crate) async fn handoff_request_link(
+        &self,
+        incumbent: u32,
+    ) -> Option<crate::peer::PeerLink> {
+        let link = self.peers.link(incumbent).await.ok()?;
+        link.supports(nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION)
+            .then_some(link)
     }
 
     /// Switch the runtime SLA mode from an operator action on THIS node (the
@@ -27898,7 +28457,7 @@ impl ServerImpl {
         // Fence decision under the lock: wins(epoch, leader) iff strictly newer, or
         // same epoch with a lower node id. `cur_leader` defaults to u64::MAX so any
         // real promotion at epoch >= 1 beats the implicit (0, _) incumbent state.
-        let (adopt, i_lead_here) = {
+        let (adopt, i_lead_here, adopted_generation) = {
             let mut map = self
                 .promotion_epoch
                 .lock()
@@ -27908,11 +28467,58 @@ impl ServerImpl {
             let wins = crate::fence::wins(cur_epoch, cur_leader, epoch, leader_node);
             if wins {
                 map.insert(p, (epoch, leader_node));
-                (true, false)
+                let mut adopted_generation = 0;
+                if leader_node != me {
+                    // Marked under the epoch lock, so no fence can read the
+                    // new epoch on the old group without seeing the mark.
+                    let generation = self
+                        .promotion_adoption_generation
+                        .fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                        .saturating_add(1);
+                    self.promotion_adoption_pending
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner())
+                        .insert(p, generation);
+                    adopted_generation = generation;
+                }
+                (true, false, adopted_generation)
             } else {
-                (false, cur_epoch == epoch && cur_leader == me)
+                (false, cur_epoch == epoch && cur_leader == me, 0)
             }
         };
+
+        // #3479 review: a duplicate announcement of the promotion we already
+        // adopted, whose receiver rebuild has not been installed yet (an
+        // earlier rebuild failed transiently), retries the rebuild. Without
+        // this the adoption mark would stay set forever and every owned-
+        // partition fence would answer 503 until a restart.
+        let retry_adoption = !adopt
+            && leader_node != me
+            && self.promotion_epoch_is(p, epoch, leader_node)
+            && self.promotion_adoption_pending(p);
+        if retry_adoption {
+            // Pin the retry to THIS adoption (#3479 review): a concurrent
+            // rebuild/recovery holding the rebuild lock may install a fresh
+            // receiver and clear the mark while we queue; the retry must then
+            // not retire that receiver.
+            let expected = self.promotion_adoption_token(p);
+            if expected == 0 {
+                return;
+            }
+            if self
+                .rebuild_as_receiver_for(p, leader_node, Some((epoch, expected)))
+                .await
+            {
+                tracing::info!(
+                    "leader-durable: node {me} rejoined partition {p} as a learner of node {leader_node} (epoch {epoch}) on a re-announcement"
+                );
+            } else {
+                tracing::error!(
+                    "leader-durable: node {me} failed again to rejoin partition {p} after promotion"
+                );
+            }
+            return;
+        }
 
         if !adopt {
             // We did not adopt. If we are the standing leader for `p` at this epoch
@@ -27939,8 +28545,14 @@ impl ServerImpl {
         }
         // Rebuild our member for `p` as a fresh receiver so the new leader can
         // replicate to us (a learner of the OLD group would reject the new leader's
-        // lower-term, fresh log). No initialize: we only receive.
-        if self.rebuild_as_receiver(p, leader_node).await {
+        // lower-term, fresh log). No initialize: we only receive. Pinned to
+        // THIS adoption (#3479 review): a recovery that takes the rebuild lock
+        // first may install a receiver and clear the mark; this rebuild must
+        // then not retire it.
+        if self
+            .rebuild_as_receiver_for(p, leader_node, Some((epoch, adopted_generation)))
+            .await
+        {
             tracing::info!(
                 "leader-durable: node {me} rejoined partition {p} as a learner of node {leader_node} (epoch {epoch})"
             );
@@ -28417,16 +29029,44 @@ impl ServerImpl {
     /// our member down and rebuild it clean so replication resumes. Returns whether
     /// the rebuild succeeded.
     async fn rebuild_as_receiver(&self, p: u64, leader_node: u64) -> bool {
+        self.rebuild_as_receiver_for(p, leader_node, None).await
+    }
+
+    /// [`Self::rebuild_as_receiver`], optionally pinned to an adoption
+    /// (#3479 review): with `expected = Some((epoch, generation))` the rebuild
+    /// re-checks under the rebuild lock that `p` still has exactly that
+    /// adoption pending for `(epoch, leader_node)`; if another operation
+    /// already installed a group for it (or a newer adoption superseded it),
+    /// it returns `false` without retiring the live member.
+    async fn rebuild_as_receiver_for(
+        &self,
+        p: u64,
+        leader_node: u64,
+        expected: Option<(u64, u64)>,
+    ) -> bool {
         use crate::raft::RaftPartition;
         // Serialize the rebuild against any concurrent promote/recover of the SAME
         // partition: the old core is fully shut down and awaited, then the new core
         // is built and registered — never two live cores for one partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let adoption_token = self.promotion_adoption_token(p);
+        if let Some((epoch, generation)) = expected
+            && (adoption_token != generation || !self.promotion_epoch_is(p, epoch, leader_node))
+        {
+            return false;
+        }
         // Test-only overlap probe: entering the critical section increments the
         // depth, leaving it decrements. The rebuild lock keeps this at most 1; a
         // concurrent rebuild that slipped past the lock would push it to 2.
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
+        #[cfg(test)]
+        if self
+            .fail_receiver_rebuild_for_test
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
         let me = self.engine.topology().node_id as u64;
         // Fully retire the predecessor (#1473) and take its engine only while it
         // is alive and unfenced; a dead/fenced predecessor engine is
@@ -28452,7 +29092,7 @@ impl ServerImpl {
             .await
         {
             Ok(part) => {
-                self.raft.insert(Arc::new(part));
+                self.install_raft_group(p, Arc::new(part), adoption_token);
                 let _ = leader_node;
                 true
             }
@@ -28501,6 +29141,7 @@ impl ServerImpl {
         // Serialize against a concurrent promote / rebuild-as-receiver of the
         // SAME partition (#1455): never two live cores for one partition.
         let _rebuild_guard = self.partition_rebuild_lock(p).lock_owned().await;
+        let adoption_token = self.promotion_adoption_token(p);
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
         // Re-check under the lock: a recovery that queued behind a concurrent
@@ -28662,7 +29303,11 @@ impl ServerImpl {
         };
         match rebuilt {
             Ok(part) => {
-                self.raft.insert(Arc::new(part));
+                // A resumed durable log is the OLD lineage: it must not bind a
+                // promotion adopted before this recovery took the lock (#3479
+                // review), so only a fresh receiver may clear the mark.
+                let observed = recovery_install_adoption_token(rebuilt_fresh, adoption_token);
+                self.install_raft_group(p, Arc::new(part), observed);
                 tracing::info!(
                     "raft: node {me} auto-recovered shutdown partition {p} ({})",
                     if divergence.is_some() {
@@ -38584,20 +39229,110 @@ pub(crate) use nanobpmn_read_model::json_to_value;
 /// keeps a single source of truth with the projection.
 pub(crate) use nanobpmn_read_model::value_to_json;
 
+/// The Raft lineage a leader-confirmed read index belongs to (#3479 review):
+/// the leader's Raft term and the partition's leader-durable promotion
+/// epoch. `promote_partition` restarts a fresh log (indices restart), so a
+/// read index is only comparable with a replica's applied index on the SAME
+/// lineage.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ReadLineage {
+    pub(crate) term: u64,
+    pub(crate) epoch: u64,
+    /// The node whose promotion formed this lineage's fresh log (0 when the
+    /// partition was never app-promoted). Different promoters can form fresh
+    /// logs at the same epoch and term, so epoch alone does not name a log.
+    pub(crate) promoter: u64,
+}
+
+/// Pure decision (#3479 review): may a follower owner that waited until it
+/// applied through the leader's `RaftReadIndex` answer trust its local state?
+/// Only if the local group it waited on is still the registered, live one,
+/// led by the leader it asked (`same_live_group`), and its lineage is the
+/// same before the read-index request and after the apply wait. A rebuild,
+/// retirement or promotion in between fails closed.
+/// Pure decision (#3479 review): the adoption token a shutdown recovery
+/// passes to `install_raft_group`. Only a FRESH receiver joins the adopted
+/// lineage; a resumed durable log is the old one, so it passes 0 (no
+/// generation) and leaves any pending adoption marked.
+fn recovery_install_adoption_token(rebuilt_fresh: bool, observed: u64) -> u64 {
+    if rebuilt_fresh { observed } else { 0 }
+}
+
+/// Pure decision (#3479 review): the epoch a self-promotion of a partition
+/// may form its fresh log at, given the promotion register `(epoch, leader)`
+/// read under its lock, the `claimed` epoch, this node `me`, and the highest
+/// epoch this node already formed a fresh log at (`formed`). `None` when a
+/// peer's promotion holds the register and beats the claim (the promotion was
+/// superseded while it queued). A fresh log restarts terms and indices, so it
+/// never reuses a formed epoch: it moves strictly past it (`None` on the
+/// unreachable u64 exhaustion, failing closed).
+fn self_promotion_epoch(
+    register: (u64, u64),
+    claimed: u64,
+    me: u64,
+    formed: Option<u64>,
+) -> Option<u64> {
+    let (cur_epoch, cur_leader) = register;
+    let base = if cur_leader == me {
+        if cur_epoch > claimed {
+            cur_epoch
+        } else {
+            claimed
+        }
+    } else if crate::fence::wins(cur_epoch, cur_leader, claimed, me) {
+        claimed
+    } else {
+        return None;
+    };
+    match formed {
+        Some(f) if f >= base => f.checked_add(1),
+        _ => Some(base),
+    }
+}
+
+fn follower_fence_lineage_holds(
+    local_before: ReadLineage,
+    leader: ReadLineage,
+    local_after: ReadLineage,
+    same_live_group: bool,
+) -> bool {
+    same_live_group && local_before == local_after && leader == local_before
+}
+
 /// The leader a hosted Raft group's metrics vouch for *right now*: `None` when
 /// the core has shut down or its main loop failed, because a stopped core keeps
 /// its last `current_leader` (openraft's shutdown path updates only `state` and
 /// `running_state`), so reading `current_leader` alone would report a dead
 /// group as led (#2925 review).
-/// The read index of a `RaftReadIndex` answer body (#3529):
-/// `{"readIndex": n}` or `{"readIndex": null}` (nothing committed yet).
-/// `None` for any other shape, so a malformed answer fails closed.
-fn parse_read_index_body(body: Option<&serde_json::Value>) -> Option<Option<u64>> {
-    let v = body?.get("readIndex")?;
-    if v.is_null() {
-        return Some(None);
-    }
-    v.as_u64().map(Some)
+/// The read index and the answering leader's lineage of a `RaftReadIndex`
+/// answer body (#3529, #3479 review): `{"readIndex": n | null, "term": t,
+/// "epoch": e, "promoter": p}`. `None` for any other shape (including a missing lineage),
+/// so a malformed answer fails closed.
+fn parse_read_index_body(body: Option<&serde_json::Value>) -> Option<(Option<u64>, ReadLineage)> {
+    let body = body?;
+    let v = body.get("readIndex")?;
+    let index = if v.is_null() { None } else { Some(v.as_u64()?) };
+    let term = body.get("term")?.as_u64()?;
+    let epoch = body.get("epoch")?.as_u64()?;
+    let promoter = body.get("promoter")?.as_u64()?;
+    Some((
+        index,
+        ReadLineage {
+            term,
+            epoch,
+            promoter,
+        },
+    ))
+}
+
+/// The `RaftReadIndex` answer body [`parse_read_index_body`] decodes.
+pub(crate) fn read_index_body(index: Option<u64>, lineage: ReadLineage) -> serde_json::Value {
+    serde_json::json!({
+        "readIndex": index,
+        "term": lineage.term,
+        "epoch": lineage.epoch,
+        "promoter": lineage.promoter,
+    })
 }
 
 fn live_current_leader(m: &openraft::RaftMetrics<u64, openraft::BasicNode>) -> Option<u64> {
@@ -44102,6 +44837,188 @@ fn raft_log_dir_for(partition: u64) -> Option<PathBuf> {
     let (journal, _) = resolve_data_paths();
     let root = journal?.parent()?.to_path_buf();
     Some(root.join("raft").join(format!("p{partition}")))
+}
+
+/// The file that persists the highest promotion epoch at which this node
+/// formed a fresh Raft log for a partition (#3479 review): a sibling of the
+/// member directory (`<data_dir>/raft/p<N>.promotion-formed-epoch`).
+fn promotion_formed_epoch_marker(dir: &Path) -> PathBuf {
+    let name = dir
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "p".to_string());
+    dir.with_file_name(format!("{name}.promotion-formed-epoch"))
+}
+
+/// The formed-epoch watermark to enforce (#3479 review): the larger of the
+/// in-memory value and the persisted one, so a restart (which empties the
+/// in-memory map) never lets a fresh log reuse an epoch an earlier
+/// incarnation formed. A missing file is "never formed"; an unreadable or
+/// torn one is an error (the caller fails closed).
+fn restart_safe_formed_epoch(
+    in_memory: Option<u64>,
+    marker: Option<&Path>,
+) -> std::io::Result<Option<u64>> {
+    let persisted = match marker {
+        None => None,
+        Some(path) => match std::fs::read_to_string(path) {
+            Ok(text) => Some(text.trim().parse::<u64>().map_err(|e| {
+                std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    format!("{}: {e}", path.display()),
+                )
+            })?),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                legacy_formed_epoch_baseline(path)?
+            }
+            Err(e) => return Err(e),
+        },
+    };
+    Ok(in_memory.max(persisted))
+}
+
+/// The formed-epoch baseline assumed for a member whose watermark file is
+/// missing (#3479 review). Promotion epochs are per-promotion counters, so no
+/// deployment that predates the watermark file can have formed this many.
+const LEGACY_FORMED_EPOCH_BASELINE: u64 = 1 << 32;
+
+/// The watermark for a missing marker file (#3479 review). With no local
+/// member state beside it, the node never formed a log: `None`. With member
+/// state, the node may have promoted under a build that predates the file
+/// (an upgrade), so its last epoch is unknown: assume
+/// [`LEGACY_FORMED_EPOCH_BASELINE`], so a fresh log never reuses a lineage a
+/// surviving owner still holds. An unreadable member dir is an error.
+fn legacy_formed_epoch_baseline(marker: &Path) -> std::io::Result<Option<u64>> {
+    let Some(name) = marker
+        .file_name()
+        .and_then(|n| n.to_str())
+        .and_then(|n| n.strip_suffix(".promotion-formed-epoch"))
+    else {
+        return Ok(None);
+    };
+    let member = marker.with_file_name(name);
+    match std::fs::read_dir(&member) {
+        Ok(mut entries) => Ok(entries
+            .next()
+            .is_some()
+            .then_some(LEGACY_FORMED_EPOCH_BASELINE)),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// Raises the formed-epoch watermark of partition `p` to `epoch` (#3479
+/// review) when an epoch is assigned to an installed group WITHOUT a fresh
+/// promotion: a leadership hand-off names the inherited log
+/// `(epoch, requester)`. A later fresh self-promotion must then step past it,
+/// or it reuses that identity and a survivor that ignores the duplicate
+/// announcement compares its old applied index with the fresh log's smaller
+/// read index. Persisted (restart-safe) whenever the durable marker is below
+/// `epoch`, so a retry after a failed write persists it.
+fn record_assigned_promotion_epoch(
+    formed: &mut std::collections::HashMap<u64, u64>,
+    p: u64,
+    epoch: u64,
+    marker: Option<&Path>,
+) -> std::io::Result<()> {
+    // The skip decision keys on DURABLE progress only: the in-memory value
+    // may have been raised by an earlier attempt whose write failed, and
+    // skipping on it would leave the marker stale across a restart.
+    // Raise the in-memory watermark first, so it holds even when the marker
+    // cannot be read or written.
+    let in_memory = formed.get(&p).copied();
+    let durable = match marker {
+        Some(_) => match restart_safe_formed_epoch(None, marker) {
+            Ok(d) => d,
+            Err(e) => {
+                formed.insert(p, in_memory.unwrap_or(0).max(epoch));
+                return Err(e);
+            }
+        },
+        None => in_memory,
+    };
+    // Persist the HIGHEST retained watermark, never just `epoch`: a stale
+    // lower-epoch record after a failed higher-epoch write must not leave
+    // the marker below the in-memory value (#3479 review).
+    let target = in_memory.unwrap_or(0).max(epoch).max(durable.unwrap_or(0));
+    formed.insert(p, target);
+    if durable.is_some_and(|f| f >= target) {
+        // A readable marker is not proof of durability: an earlier attempt may
+        // have renamed it into place and then failed the directory sync. Re-run
+        // that sync before reporting success (#3479 review).
+        return sync_marker_parent_dir(marker.and_then(Path::parent));
+    }
+    match marker {
+        Some(marker) => persist_promotion_formed_epoch(marker, target),
+        None => Ok(()),
+    }
+}
+
+/// The hand-off epoch a requester reserves (#3479 review): the incumbent's
+/// `offered` epoch (`incumbent + 1`), unless the requester's retained
+/// formed-epoch watermark already reaches it. Then the requester formed that
+/// lineage itself (a fresh promotion before a restart), so it steps past it,
+/// except when the watermark is its own earlier reservation for this hand-off
+/// (an idempotent retry reuses it).
+fn handoff_reservation_epoch(offered: u64, retained: Option<u64>, prior: Option<u64>) -> u64 {
+    match retained {
+        Some(w) if w >= offered => {
+            if prior == Some(w) {
+                w
+            } else {
+                w.saturating_add(1)
+            }
+        }
+        _ => offered,
+    }
+}
+
+/// A requester's durable hand-off reservation (#3479 review), tagged with the
+/// hand-off it belongs to: the incumbent's `offered` epoch and node.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct HandoffReservation {
+    offered: u64,
+    incumbent_node: Option<u64>,
+    epoch: u64,
+}
+
+/// The epoch of `prior` if it was reserved for the SAME hand-off as `current`
+/// (same offer from the same incumbent), else `None` (#3479 review). Only an
+/// idempotent retry may reuse a reservation; a different incumbent offering
+/// the same epoch is a different inherited log and must step past it.
+fn same_handoff_reservation(
+    prior: Option<HandoffReservation>,
+    current: HandoffReservation,
+) -> Option<u64> {
+    match prior {
+        Some(p)
+            if p.offered == current.offered
+                && p.incumbent_node.is_some()
+                && p.incumbent_node == current.incumbent_node =>
+        {
+            Some(p.epoch)
+        }
+        _ => None,
+    }
+}
+
+/// Durably records `epoch` as the formed-epoch watermark (#3479 review):
+/// temp write + fsync + atomic rename + directory fsync.
+fn persist_promotion_formed_epoch(marker: &Path, epoch: u64) -> std::io::Result<()> {
+    use std::io::Write as _;
+    if let Some(parent) = marker.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut tmp_name = marker.as_os_str().to_owned();
+    tmp_name.push(".tmp");
+    let tmp = PathBuf::from(tmp_name);
+    {
+        let mut file = std::fs::File::create(&tmp)?;
+        file.write_all(format!("{epoch}\n").as_bytes())?;
+        file.sync_all()?;
+    }
+    std::fs::rename(&tmp, marker)?;
+    sync_marker_parent_dir(marker.parent())
 }
 
 /// The marker file that records a partition-0 Raft member directory as

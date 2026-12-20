@@ -19446,21 +19446,254 @@ async fn rf3_owned_partition_fence_passes_on_a_follower_router_owner() {
 #[test]
 fn raft_read_index_body_decodes_only_its_exact_shape() {
     use serde_json::json;
+    let l = ReadLineage {
+        term: 3,
+        epoch: 1,
+        promoter: 2,
+    };
     assert_eq!(
-        parse_read_index_body(Some(&json!({"readIndex": 42}))),
-        Some(Some(42))
+        parse_read_index_body(Some(&read_index_body(Some(42), l))),
+        Some((Some(42), l))
     );
     assert_eq!(
-        parse_read_index_body(Some(&json!({"readIndex": null}))),
-        Some(None)
+        parse_read_index_body(Some(&read_index_body(None, l))),
+        Some((None, l))
     );
     assert_eq!(parse_read_index_body(None), None);
     assert_eq!(parse_read_index_body(Some(&json!({}))), None);
-    assert_eq!(parse_read_index_body(Some(&json!({"readIndex": -1}))), None);
+    // #3479 review: an answer without the leader's lineage fails closed.
+    assert_eq!(parse_read_index_body(Some(&json!({"readIndex": 42}))), None);
     assert_eq!(
-        parse_read_index_body(Some(&json!({"readIndex": "7"}))),
+        parse_read_index_body(Some(&json!({"readIndex": 42, "term": 3}))),
         None
     );
+    assert_eq!(
+        parse_read_index_body(Some(&json!({"readIndex": 42, "term": 3, "epoch": 1}))),
+        None
+    );
+    assert_eq!(
+        parse_read_index_body(Some(
+            &json!({"readIndex": -1, "term": 3, "epoch": 1, "promoter": 2})
+        )),
+        None
+    );
+    assert_eq!(
+        parse_read_index_body(Some(
+            &json!({"readIndex": "7", "term": 3, "epoch": 1, "promoter": 2})
+        )),
+        None
+    );
+}
+
+/// #3479: after partition 0's leadership moves off its static projection
+/// owner, the owner (now a follower) must still pass the owned-partition Raft
+/// fence: it takes the live leader's read index (`RaftReadIndex`) and waits for its own apply to catch up, instead of requiring local
+/// leadership (which failed every history-deletion reconciliation pass 503).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_passes_on_a_follower_owner_after_leadership_transfer() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    assert_eq!(
+        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await,
+        Ok(()),
+        "the leading owner passes"
+    );
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    // Commit through the new leader so the follower owner has to catch up to
+    // a position past its own last leadership term.
+    rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+    let leader_applied = n1
+        .raft_registry()
+        .get(0)
+        .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index));
+    assert_eq!(
+        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await,
+        Ok(()),
+        "the follower owner confirms the leader's position and catches up"
+    );
+    let owner_applied = n0
+        .raft_registry()
+        .get(0)
+        .and_then(|p| p.raft.metrics().borrow().last_applied.map(|l| l.index));
+    assert!(
+        owner_applied >= leader_applied,
+        "after the fence the owner applied through the leader's position \
+         ({owner_applied:?} < {leader_applied:?})"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479 review: the follower owner's apply wait is load-bearing. Holding
+/// the owner's apply behind the leader-confirmed read index (the leader and
+/// the other replica keep quorum and commit) must fail the fence 503 on its
+/// timeout rather than enumerate history from stale state; releasing it lets
+/// the fence pass. This passes the fence if the apply wait is removed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_fails_closed_while_follower_owner_apply_is_held() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+    n0.owned_partitions_raft_fence_read_index_lead
+        .store(1_000_000, std::sync::atomic::Ordering::SeqCst);
+    let held = n0
+        .owned_partitions_raft_fence(std::time::Duration::from_millis(500))
+        .await
+        .expect_err("an owner held behind the confirmed index must fail closed");
+    assert_eq!(held.0, 503, "{held:?}");
+    n0.owned_partitions_raft_fence_read_index_lead
+        .store(0, std::sync::atomic::Ordering::SeqCst);
+    assert_eq!(
+        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await,
+        Ok(()),
+        "released, the owner applies through the confirmed index"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479 review: a promotion adopted while the follower owner's read-index
+/// request is in flight changes the partition's lineage (a fresh log restarts
+/// indices), so the fence fails closed instead of comparing the old log's
+/// applied index with the rebuilt leader's read index. Without the lineage
+/// check the fence returns Ok and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_fails_closed_on_a_rebuild_during_the_probe() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+    n0.owned_partitions_raft_fence_promote_during_probe
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let rebuilt = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("a lineage change during the probe must fail closed");
+    assert_eq!(rebuilt.0, 503, "{rebuilt:?}");
+    assert!(rebuilt.1.contains("lineage"), "{rebuilt:?}");
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479 review: the answering leader rebuilt its log (a promotion it
+/// adopted) before the owner adopted that promotion. The owner's own lineage
+/// is unchanged across the probe, so only comparing the leader's lineage in
+/// the `RaftReadIndex` answer catches that the read index belongs to a
+/// different log. Without it the fence returns Ok and this fails.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_fails_closed_on_a_remote_rebuild_not_yet_adopted() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+    {
+        let mut map = n1.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = map.entry(0).or_insert((0, 1));
+        entry.0 = entry.0.saturating_add(1);
+    }
+    let rebuilt = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("a read index from a rebuilt leader log must fail closed");
+    assert_eq!(rebuilt.0, 503, "{rebuilt:?}");
+    assert!(rebuilt.1.contains("lineage"), "{rebuilt:?}");
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479 review: `handle_promotion` adopts a new epoch BEFORE
+/// `rebuild_as_receiver` retires the old group. A fence that starts in that
+/// window sees the old group labelled with the new epoch; when the rebuilt
+/// leader keeps the same term the lineages still match, so only the
+/// adoption mark makes it fail closed. Models the window by adopting on the
+/// owner exactly as `handle_promotion` does (epoch + mark) and giving the
+/// leader the same epoch; without the mark check the fence returns Ok.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_fails_closed_between_epoch_adoption_and_retirement() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 1).await;
+    rf3_deploy(&n1, vec![rf3_callee()], Vec::new()).await;
+    for n in [&n0, &n1] {
+        let mut map = n.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(0, (7, 1));
+    }
+    // An in-flight recovery read its adoption token under the rebuild lock
+    // BEFORE this adoption landed.
+    let stale_token = n0.promotion_adoption_token(0);
+    n0.promotion_adoption_pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, 42);
+    let window = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("a fence on an adopted but not yet installed epoch must fail closed");
+    assert_eq!(window.0, 503, "{window:?}");
+    assert!(window.1.contains("lineage"), "{window:?}");
+    // The overlapping recovery installs its (older-lineage) group: it did not
+    // observe this adoption, so it must not clear the mark.
+    let part = n0.raft_registry().get(0).expect("partition 0");
+    n0.install_raft_group(0, part.clone(), stale_token);
+    let overlap = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("a recovery that predates the adoption must not clear its mark");
+    assert_eq!(overlap.0, 503, "{overlap:?}");
+    // The promotion's own rebuild observed the adoption: its install binds the
+    // epoch and clears the mark.
+    let token = n0.promotion_adoption_token(0);
+    assert_eq!(token, 42);
+    n0.install_raft_group(0, part, token);
+    assert_eq!(
+        n0.owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+            .await,
+        Ok(()),
+        "once the group is installed the fence passes"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479 review: the pure lineage decision rejects a replaced or retired
+/// local group and any term or epoch mismatch, before or after the wait.
+#[test]
+fn follower_fence_lineage_holds_only_on_one_live_lineage() {
+    let l = ReadLineage {
+        term: 3,
+        epoch: 1,
+        promoter: 2,
+    };
+    assert!(follower_fence_lineage_holds(l, l, l, true));
+    assert!(!follower_fence_lineage_holds(l, l, l, false));
+    let other_term = ReadLineage {
+        term: 4,
+        epoch: 1,
+        promoter: 2,
+    };
+    let other_epoch = ReadLineage {
+        term: 3,
+        epoch: 2,
+        promoter: 2,
+    };
+    // Equal epoch and term, different promoter: a losing promotion's fresh
+    // log is a different lineage from the winner's.
+    let other_promoter = ReadLineage {
+        term: 3,
+        epoch: 1,
+        promoter: 3,
+    };
+    for x in [other_term, other_epoch, other_promoter] {
+        assert!(!follower_fence_lineage_holds(l, l, x, true));
+        assert!(!follower_fence_lineage_holds(x, l, l, true));
+        // The answering leader's lineage differs from the owner's.
+        assert!(!follower_fence_lineage_holds(l, x, l, true));
+    }
 }
 
 /// Whether every replica of partitions 1 and 2 lacks `process_id`.
@@ -23079,6 +23312,245 @@ async fn leadership_handoff_transfers_a_partition_back_to_the_returning_owner() 
     for h in handles.drain(..) {
         h.abort();
     }
+}
+
+/// Boots an RF=3 cluster where node 1 genuinely raft-leads partition 0 at
+/// epoch 1 and node 0 (the returning owner) hosts it as a caught-up receiver.
+async fn boot_handoff_incumbent() -> (
+    ServerImpl,
+    ServerImpl,
+    ServerImpl,
+    Vec<tokio::task::JoinHandle<()>>,
+    String,
+) {
+    let (node0, node1, node2, handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+    node1.set_handoff_catchup_ceiling_for_test(std::time::Duration::from_secs(2));
+    assert_eq!(node1.next_promotion_epoch(0), 1);
+    node1.promote_partition(0, 1).await;
+    let mut leads = false;
+    for _ in 0..300 {
+        if node1.i_lead_raft(0) {
+            leads = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(leads, "the incumbent genuinely raft-leads partition 0");
+    let owner_addr = node0
+        .engine
+        .topology()
+        .peer_addr(0)
+        .expect("node 0 has an address")
+        .to_string();
+    (node0, node1, node2, handles, owner_addr)
+}
+
+async fn assert_handoff_withheld_and_shutdown(
+    node0: ServerImpl,
+    node1: ServerImpl,
+    node2: ServerImpl,
+    mut handles: Vec<tokio::task::JoinHandle<()>>,
+    why: &str,
+) {
+    for _ in 0..25 {
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        assert!(!node0.i_lead_raft(0), "{why}: the owner must not lead");
+    }
+    assert!(node1.i_lead_raft(0), "{why}: the incumbent keeps the vote");
+    assert_eq!(
+        node1.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((1, 1)),
+        "{why}: the incumbent fence is unchanged"
+    );
+    assert!(
+        !node1.handoff_write_gated(0),
+        "{why}: the hand-off lease is released"
+    );
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
+/// #3479 review: a caught-up receiver whose durable epoch reservation fails
+/// never confirms it, so the incumbent must not transfer the vote on
+/// replication lag alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_is_withheld_when_an_existing_receivers_reservation_fails() {
+    let (node0, node1, node2, handles, owner_addr) = boot_handoff_incumbent().await;
+    node0
+        .fail_handoff_reservation
+        .store(true, std::sync::atomic::Ordering::Relaxed);
+    node1.handle_handoff_request(0, 0, owner_addr).await;
+    assert_handoff_withheld_and_shutdown(
+        node0,
+        node1,
+        node2,
+        handles,
+        "an unconfirmed reservation",
+    )
+    .await;
+}
+
+/// #3479 review: a returning owner that already formed epoch 2 itself (a
+/// fresh promotion before a restart) must not inherit the incumbent's
+/// epoch-1 group as `(2, owner)` again: it reserves past its own watermark,
+/// and the hand-off names that higher epoch on both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
+    let (node0, node1, node2, mut handles, owner_addr) = boot_handoff_incumbent().await;
+    node0.promotion_formed_epoch.lock().unwrap().insert(0, 2);
+    node1.handle_handoff_request(0, 0, owner_addr).await;
+    let mut leads = false;
+    for _ in 0..300 {
+        if node0.i_lead_raft(0) {
+            leads = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(leads, "the returning owner inherits the group");
+    assert_eq!(
+        node1.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((3, 0)),
+        "the incumbent fences the hand-off above the owner's formed epoch"
+    );
+    assert_eq!(
+        node0.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((3, 0)),
+        "the owner adopts the higher hand-off epoch"
+    );
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
+#[test]
+fn handoff_reservation_epoch_steps_past_formed_and_reuses_own_reservation() {
+    // Nothing formed, or formed below the offer: take the offer.
+    assert_eq!(crate::handoff_reservation_epoch(2, None, None), 2);
+    assert_eq!(crate::handoff_reservation_epoch(2, Some(1), None), 2);
+    // Formed at or above the offer (fresh promotion, then restart): step past.
+    assert_eq!(crate::handoff_reservation_epoch(2, Some(2), None), 3);
+    assert_eq!(crate::handoff_reservation_epoch(2, Some(5), Some(4)), 6);
+    // An idempotent retry of our own reservation reuses it.
+    assert_eq!(crate::handoff_reservation_epoch(2, Some(3), Some(3)), 3);
+    assert_eq!(
+        crate::handoff_reservation_epoch(2, Some(u64::MAX), None),
+        u64::MAX
+    );
+}
+
+#[test]
+fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
+    use crate::{HandoffReservation as R, same_handoff_reservation as same};
+    let cur = |inc| R {
+        offered: 3,
+        incumbent_node: inc,
+        epoch: 0,
+    };
+    let prior = R {
+        offered: 3,
+        incumbent_node: Some(1),
+        epoch: 3,
+    };
+    // Retry of the same hand-off reuses it.
+    assert_eq!(same(Some(prior), cur(Some(1))), Some(3));
+    // A different incumbent offering the same epoch does not.
+    assert_eq!(same(Some(prior), cur(Some(2))), None);
+    // A different offer does not; an unknown incumbent never matches.
+    assert_eq!(
+        same(
+            Some(R {
+                offered: 2,
+                ..prior
+            }),
+            cur(Some(1))
+        ),
+        None
+    );
+    assert_eq!(
+        same(
+            Some(R {
+                incumbent_node: None,
+                ..prior
+            }),
+            cur(None)
+        ),
+        None
+    );
+    assert_eq!(same(None, cur(Some(1))), None);
+    // Successive hand-offs from different incumbents: the second steps past.
+    let own = same(Some(prior), cur(Some(2)));
+    assert_eq!(crate::handoff_reservation_epoch(3, Some(3), own), 4);
+}
+
+/// #3479 review: a requester that does not advertise
+/// `FEATURE_HANDOFF_RESERVATION` (a mixed-version cluster) cannot confirm its
+/// reservation, so the incumbent declines the hand-off rather than fall back
+/// to the unconfirmed path.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_is_declined_for_a_requester_without_the_reservation_capability() {
+    let (node0, node1, node2, handles, owner_addr) = boot_handoff_incumbent().await;
+    let features: Vec<&str> = nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION)
+        .collect();
+    node1.peers.seed_link_with_features(0, &features).await;
+    node1.handle_handoff_request(0, 0, owner_addr).await;
+    assert_handoff_withheld_and_shutdown(
+        node0,
+        node1,
+        node2,
+        handles,
+        "a requester without the capability",
+    )
+    .await;
+}
+
+/// #3479 review: an upgraded requester must not send `RequestHandoff` to a
+/// legacy incumbent (no `FEATURE_HANDOFF_RESERVATION`): it would ignore the
+/// requester's epoch reservation and could reuse an already-formed
+/// `(epoch, requester)` pair. Only a capable incumbent gets the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_request_is_withheld_from_a_legacy_incumbent() {
+    let (node0, node1, node2, handles, _owner_addr) = boot_handoff_incumbent().await;
+    let legacy: Vec<&str> = nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION)
+        .collect();
+    node0.peers.seed_link_with_features(1, &legacy).await;
+    assert!(
+        node0.handoff_request_link(1).await.is_none(),
+        "a legacy incumbent gets no hand-off request"
+    );
+    node0
+        .peers
+        .seed_link_with_features(
+            1,
+            nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES,
+        )
+        .await;
+    assert!(
+        node0.handoff_request_link(1).await.is_some(),
+        "a capable incumbent does get the hand-off request"
+    );
+    assert_handoff_withheld_and_shutdown(node0, node1, node2, handles, "a legacy incumbent").await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -27782,4 +28254,409 @@ fn observer_definition_mirror_token_tracks_every_mirror_input() {
         assert!(!seen.contains(&t), "mutation did not move the token");
         seen.push(t);
     }
+}
+
+/// #3479 review: a self-promotion re-validates its claim under the rebuild
+/// lock. A peer's promotion adopted while it queued supersedes it, and a
+/// fresh log never reuses an epoch an earlier fresh log of ours carried.
+#[test]
+fn self_promotion_epoch_aborts_when_superseded_and_never_reuses_a_lineage() {
+    let none = crate::fence::NO_LEADER;
+    // Fresh claim over an empty register.
+    assert_eq!(self_promotion_epoch((0, none), 1, 0, None), Some(1));
+    // Our own register: re-asserting keeps the epoch for the first fresh log.
+    assert_eq!(self_promotion_epoch((1, 0), 1, 0, None), Some(1));
+    // A peer at a newer epoch adopted before the lock: superseded.
+    assert_eq!(self_promotion_epoch((2, 1), 1, 0, None), None);
+    // A tie-winning peer (lower node id) at the same epoch: superseded.
+    assert_eq!(self_promotion_epoch((1, 0), 1, 2, None), None);
+    // A tie-losing peer at the same epoch, or an older peer: we win.
+    assert_eq!(self_promotion_epoch((1, 3), 1, 2, None), Some(1));
+    assert_eq!(self_promotion_epoch((1, 3), 2, 2, None), Some(2));
+    // A repeated fresh log at an epoch we already formed moves past it.
+    assert_eq!(self_promotion_epoch((1, 0), 1, 0, Some(1)), Some(2));
+    assert_eq!(self_promotion_epoch((1, 0), 1, 0, Some(5)), Some(6));
+    assert_eq!(self_promotion_epoch((3, 0), 3, 0, Some(1)), Some(3));
+    // Exhaustion fails closed instead of wrapping.
+    assert_eq!(
+        self_promotion_epoch((u64::MAX, 0), u64::MAX, 0, Some(u64::MAX)),
+        None
+    );
+}
+
+/// #3479 review: the formed-epoch watermark survives a restart. A
+/// promoter that formed a fresh log at epoch 1, restarted (empty in-memory
+/// maps) and self-promotes again while peers are unreachable must not reuse
+/// `(epoch 1, promoter)`: a surviving owner would treat the new log as the
+/// old lineage and trust its larger applied index.
+#[test]
+fn self_promotion_formed_epoch_survives_a_restart() {
+    let none = crate::fence::NO_LEADER;
+    let dir = tempfile::tempdir().unwrap();
+    let marker = promotion_formed_epoch_marker(&dir.path().join("raft").join("p0"));
+    // First incarnation: nothing formed yet, forms at epoch 1 and persists it.
+    let prior = restart_safe_formed_epoch(None, Some(&marker)).unwrap();
+    assert_eq!(prior, None);
+    let first = self_promotion_epoch((0, none), 1, 0, prior).unwrap();
+    assert_eq!(first, 1);
+    persist_promotion_formed_epoch(&marker, first).unwrap();
+    // Restart: the in-memory maps are empty, the claim is epoch 1 again.
+    let prior = restart_safe_formed_epoch(None, Some(&marker)).unwrap();
+    assert_eq!(prior, Some(1));
+    assert_eq!(self_promotion_epoch((0, none), 1, 0, prior), Some(2));
+    // The larger of in-memory and persisted wins.
+    assert_eq!(
+        restart_safe_formed_epoch(Some(4), Some(&marker)).unwrap(),
+        Some(4)
+    );
+    // A torn watermark fails closed.
+    std::fs::write(&marker, b"not-an-epoch").unwrap();
+    assert!(restart_safe_formed_epoch(None, Some(&marker)).is_err());
+}
+
+/// #3479 review: upgrading a node that promoted before the watermark file
+/// existed leaves member state but no marker. Its next fresh promotion must
+/// not restart at epoch 1 (a surviving owner may still hold `(1, promoter)`):
+/// the missing marker beside existing member state assumes the legacy
+/// baseline. With no member state the node never formed a log.
+#[test]
+fn self_promotion_after_upgrade_without_marker_steps_past_legacy_epochs() {
+    let none = crate::fence::NO_LEADER;
+    let dir = tempfile::tempdir().unwrap();
+    let member = dir.path().join("raft").join("p0");
+    let marker = promotion_formed_epoch_marker(&member);
+    // Fresh node: no member dir, nothing formed.
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        None
+    );
+    // Empty member dir: still nothing formed.
+    std::fs::create_dir_all(&member).unwrap();
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        None
+    );
+    // Pre-marker deployment: member state, no marker.
+    std::fs::write(member.join("log"), b"legacy").unwrap();
+    let prior = restart_safe_formed_epoch(None, Some(&marker)).unwrap();
+    assert_eq!(prior, Some(LEGACY_FORMED_EPOCH_BASELINE));
+    let epoch = self_promotion_epoch((0, none), 1, 0, prior).unwrap();
+    assert!(epoch > LEGACY_FORMED_EPOCH_BASELINE);
+    // Once persisted, the real watermark takes over.
+    persist_promotion_formed_epoch(&marker, epoch).unwrap();
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        Some(epoch)
+    );
+}
+
+/// #3479 review: a hand-off names the inherited log `(epoch, requester)`
+/// without a fresh promotion. A later fresh self-promotion by the requester
+/// must not reuse that identity, across a restart too.
+#[test]
+fn fresh_promotion_after_handoff_steps_past_the_handoff_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = promotion_formed_epoch_marker(&dir.path().join("raft").join("p0"));
+    let me = 1;
+    let mut formed = std::collections::HashMap::new();
+    // Hand-off to this node at epoch 2 (register (2, me), nothing formed).
+    record_assigned_promotion_epoch(&mut formed, 0, 2, Some(&marker)).unwrap();
+    let prior = restart_safe_formed_epoch(formed.get(&0).copied(), Some(&marker)).unwrap();
+    assert_eq!(self_promotion_epoch((2, me), 2, me, prior), Some(3));
+    // Also after a restart (empty in-memory map), and with a lower formed value.
+    let prior = restart_safe_formed_epoch(Some(1), Some(&marker)).unwrap();
+    assert_eq!(self_promotion_epoch((2, me), 2, me, prior), Some(3));
+    // A lower assigned epoch never lowers the watermark.
+    record_assigned_promotion_epoch(&mut formed, 0, 1, Some(&marker)).unwrap();
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        Some(2)
+    );
+    assert_eq!(formed.get(&0), Some(&2));
+    // No marker directory: the in-memory watermark still rises.
+    let mut mem = std::collections::HashMap::new();
+    record_assigned_promotion_epoch(&mut mem, 0, 4, None).unwrap();
+    assert_eq!(mem.get(&0), Some(&4));
+}
+
+/// #3479 review: a failed watermark write must not be masked by the raised
+/// in-memory value. A same-epoch retry after the disk recovers persists it,
+/// so a restart still steps past the hand-off epoch.
+#[test]
+fn assigned_epoch_write_failure_is_persisted_on_healthy_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("raft");
+    // A regular file where the marker's parent directory belongs: the write fails.
+    std::fs::write(&blocker, b"").unwrap();
+    let marker = promotion_formed_epoch_marker(&blocker.join("p0"));
+    let mut formed = std::collections::HashMap::new();
+    assert!(record_assigned_promotion_epoch(&mut formed, 0, 2, Some(&marker)).is_err());
+    // In-memory stays raised (fail-safe within this incarnation).
+    assert_eq!(formed.get(&0), Some(&2));
+    // The disk recovers; the same-epoch retry must persist, not skip.
+    std::fs::remove_file(&blocker).unwrap();
+    record_assigned_promotion_epoch(&mut formed, 0, 2, Some(&marker)).unwrap();
+    // Restart: empty in-memory map, the marker alone carries the watermark.
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        Some(2)
+    );
+}
+
+/// #3479 review: a marker that is readable but whose directory sync failed
+/// after the rename is not durable; a same-epoch retry must re-run the
+/// directory sync and surface its failure instead of reporting success.
+#[cfg(unix)]
+#[test]
+fn assigned_epoch_retry_resyncs_parent_dir_of_readable_marker() {
+    use std::os::unix::fs::PermissionsExt as _;
+    let dir = tempfile::tempdir().unwrap();
+    let parent = dir.path().join("p0");
+    let marker = promotion_formed_epoch_marker(&parent);
+    let mut formed = std::collections::HashMap::new();
+    record_assigned_promotion_epoch(&mut formed, 0, 2, Some(&marker)).unwrap();
+    let mdir = marker.parent().unwrap().to_path_buf();
+    // Write+search only: the marker stays readable, the directory cannot be
+    // opened for its fsync.
+    std::fs::set_permissions(&mdir, std::fs::Permissions::from_mode(0o300)).unwrap();
+    let root = std::fs::File::open(&mdir).is_ok(); // running as root bypasses permissions
+    let res = record_assigned_promotion_epoch(&mut formed, 0, 2, Some(&marker));
+    std::fs::set_permissions(&mdir, std::fs::Permissions::from_mode(0o700)).unwrap();
+    if !root {
+        assert!(
+            res.is_err(),
+            "a failed directory sync must not report success"
+        );
+    }
+}
+
+/// #3479 review: after a failed higher-epoch write, a delayed lower-epoch
+/// record must persist the retained (higher) watermark, not its own epoch.
+#[test]
+fn lower_epoch_record_after_failed_write_persists_highest_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("raft");
+    std::fs::write(&blocker, b"").unwrap();
+    let marker = promotion_formed_epoch_marker(&blocker.join("p0"));
+    let mut formed = std::collections::HashMap::new();
+    assert!(record_assigned_promotion_epoch(&mut formed, 0, 4, Some(&marker)).is_err());
+    std::fs::remove_file(&blocker).unwrap();
+    record_assigned_promotion_epoch(&mut formed, 0, 3, Some(&marker)).unwrap();
+    assert_eq!(formed.get(&0), Some(&4));
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        Some(4)
+    );
+}
+
+/// #3479 review: a peer promotion adopted before a queued self-promotion
+/// takes the rebuild lock aborts it — the registered group is not replaced
+/// and the peer's register and adoption mark stand.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_self_promotion_superseded_by_peer_adoption_aborts() {
+    let (node0, node1, node2, mut handles) = boot_rf3_intake_cluster_cfg2(false, true).await;
+    let original = node0
+        .raft_registry()
+        .get(0)
+        .expect("partition 0 is hosted at boot");
+    node0.promotion_epoch.lock().unwrap().insert(0, (2, 1));
+    node0
+        .promotion_adoption_pending
+        .lock()
+        .unwrap()
+        .insert(0, 7);
+
+    node0.promote_partition(0, 1).await;
+
+    let cur = node0.raft_registry().get(0).expect("still registered");
+    assert!(
+        Arc::ptr_eq(&cur, &original),
+        "a superseded promotion must not rebuild"
+    );
+    assert_eq!(
+        node0.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((2, 1))
+    );
+    assert!(
+        node0.promotion_adoption_pending(0),
+        "the peer adoption stays marked"
+    );
+
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
+/// #3479 review: a reserved self-promotion exposes its new identity in the
+/// register while the OLD group is still registered. Until the fresh log is
+/// installed, read-index replies and solicitation answers must be fenced
+/// (the adoption mark), and the install clears it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn reserved_self_promotion_is_fenced_until_installed() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    assert!(!n0.promotion_adoption_pending(0));
+    let epoch = n0
+        .reserve_self_promotion_epoch(0, 9, 0)
+        .expect("an unopposed self-promotion reserves");
+    assert!(
+        n0.promotion_adoption_pending(0),
+        "the reserved identity must be fenced until its fresh log is installed"
+    );
+    let fenced = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("the old group must not answer for the reserved lineage");
+    assert_eq!(fenced.0, 503, "{fenced:?}");
+    let part = n0.raft.get(0).expect("partition 0 group");
+    assert!(n0.install_promoted_raft_group(0, part, epoch, 0));
+    assert!(
+        !n0.promotion_adoption_pending(0),
+        "installing the fresh log lifts the fence"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479 review: a shutdown recovery that resumes its durable log after a
+/// promotion was adopted keeps the OLD lineage, so it must not clear the
+/// adoption mark; only a fresh receiver binds the adopted epoch.
+#[test]
+fn recovery_resuming_a_durable_log_keeps_the_adoption_mark() {
+    assert_eq!(recovery_install_adoption_token(false, 42), 0);
+    assert_eq!(recovery_install_adoption_token(true, 42), 42);
+    assert_eq!(recovery_install_adoption_token(true, 0), 0);
+}
+
+/// #3479 review: a peer's promotion adopted while this owner still LEADS its
+/// old group must fail the local-leader fence too: `ensure_linearizable` only
+/// proves the obsolete log. Without the adoption check this returns Ok.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn owned_partitions_raft_fence_fails_closed_on_adoption_while_leading() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    {
+        let mut map = n0.promotion_epoch.lock().unwrap_or_else(|e| e.into_inner());
+        map.insert(0, (7, 1));
+    }
+    n0.promotion_adoption_pending
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(0, 42);
+    let adopted = n0
+        .owned_partitions_raft_fence(DELETE_HISTORY_PROJECTION_TIMEOUT)
+        .await
+        .expect_err("a leader whose partition adopted a newer promotion must fail closed");
+    assert_eq!(adopted.0, 503, "{adopted:?}");
+    assert!(adopted.1.contains("lineage"), "{adopted:?}");
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479 review: a transient `rebuild_as_receiver` failure after adopting a
+/// promotion must not leave the adoption pending forever. A duplicate
+/// announcement of the same (epoch, leader) retries the rebuild and clears
+/// the mark, so the owner's fences stop answering 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_promotion_announcement_retries_a_failed_receiver_rebuild() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    n0.fail_receiver_rebuild_for_test
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    n0.handle_promotion(0, 50, 1).await;
+    assert!(
+        n0.promotion_adoption_pending(0),
+        "a failed rebuild leaves the adoption pending"
+    );
+    n0.fail_receiver_rebuild_for_test
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    n0.handle_promotion(0, 50, 1).await;
+    assert!(
+        !n0.promotion_adoption_pending(0),
+        "a re-announcement must retry the rebuild and install it"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479 review: a duplicate-announcement retry that queues behind another
+/// operation holding the partition rebuild lock must not retire the receiver
+/// that operation installed (which cleared the adoption mark).
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_promotion_retry_does_not_retire_a_receiver_installed_meanwhile() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    n0.fail_receiver_rebuild_for_test
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    n0.handle_promotion(0, 50, 1).await;
+    assert!(n0.promotion_adoption_pending(0));
+    n0.fail_receiver_rebuild_for_test
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    let held = n0.partition_rebuild_lock(0).lock_owned().await;
+    let retry = {
+        let server = n0.clone();
+        tokio::spawn(async move { server.handle_promotion(0, 50, 1).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !retry.is_finished(),
+        "the retry must queue on the rebuild lock"
+    );
+    // The lock holder installs a group for the adoption, clearing the mark.
+    let installed = n0.raft.get(0).expect("partition 0 group");
+    let token = n0.promotion_adoption_token(0);
+    n0.install_raft_group(0, installed.clone(), token);
+    assert!(!n0.promotion_adoption_pending(0));
+    drop(held);
+    retry.await.expect("retry task");
+    let live = n0.raft.get(0).expect("partition 0 group");
+    assert!(
+        std::sync::Arc::ptr_eq(&installed, &live),
+        "the queued retry must not retire the receiver installed meanwhile"
+    );
+    parity_shutdown(nodes, serve).await;
+}
+
+/// #3479 review: the INITIAL adoption's receiver rebuild, queued behind a
+/// recovery holding the partition rebuild lock that installs a receiver and
+/// clears the adoption mark, must not retire that receiver.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn queued_initial_adoption_does_not_retire_a_receiver_installed_meanwhile() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    let held = n0.partition_rebuild_lock(0).lock_owned().await;
+    let adoption = {
+        let server = n0.clone();
+        tokio::spawn(async move { server.handle_promotion(0, 50, 1).await })
+    };
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    assert!(
+        !adoption.is_finished(),
+        "the adoption's rebuild must queue on the rebuild lock"
+    );
+    assert!(n0.promotion_adoption_pending(0));
+    // The lock holder (a recovery) installs a group, clearing the mark.
+    let installed = n0.raft.get(0).expect("partition 0 group");
+    let token = n0.promotion_adoption_token(0);
+    n0.install_raft_group(0, installed.clone(), token);
+    assert!(!n0.promotion_adoption_pending(0));
+    drop(held);
+    adoption.await.expect("adoption task");
+    let live = n0.raft.get(0).expect("partition 0 group");
+    assert!(
+        std::sync::Arc::ptr_eq(&installed, &live),
+        "the queued initial adoption must not retire the receiver installed meanwhile"
+    );
+    parity_shutdown(nodes, serve).await;
 }
