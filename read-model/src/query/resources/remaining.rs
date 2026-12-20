@@ -92,7 +92,7 @@ pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_incidents_element_instance",
         table: "incidents",
-        columns: &["element_instance_key"],
+        columns: &["element_instance_key", "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
@@ -220,6 +220,44 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["created_at_ms DESC", "(key < 0)", "key"],
         where_clause: None,
     },
+    // Equality on one instance/element key, then key order or creation
+    // time: the default page, the capped count and the creation-time sorts
+    // read straight off the index instead of sorting that scope's history.
+    IndexDecl {
+        name: "qx_incidents_instance_key",
+        table: "incidents",
+        columns: &["instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_created_key",
+        table: "incidents",
+        columns: &["instance_key", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_created_key_desc",
+        table: "incidents",
+        columns: &["instance_key", "created_at_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_created_key",
+        table: "incidents",
+        columns: &["element_instance_key", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_created_key_desc",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "created_at_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
 ];
 
 #[cfg(test)]
@@ -315,6 +353,20 @@ mod tests {
             vec![instance(), active()],
             None,
         ));
+        let element = || Predicate::new("elementInstanceKey", Op::Eq, vec![Value::Int(1003)]);
+        for scope in [instance(), element()] {
+            cases.push(("scoped page/count", vec![scope.clone()], None));
+            for descending in [false, true] {
+                cases.push((
+                    "scoped creationTime",
+                    vec![scope.clone()],
+                    Some(Sort {
+                        field: "creationTime".into(),
+                        descending,
+                    }),
+                ));
+            }
+        }
         for (name, predicates, sort) in cases {
             let spec = QuerySpec {
                 predicates,
@@ -346,7 +398,7 @@ mod tests {
             (
                 Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
                 None,
-                "idx_incidents_instance",
+                "qx_incidents_instance_key",
             ),
             (
                 Predicate::new("elementInstanceKey", Op::Eq, vec![Value::Int(1003)]),
@@ -382,5 +434,25 @@ mod tests {
                 assert!(plan_uses_index(&plan, index), "{}: {plan:?}", p.field);
             }
         }
+    }
+
+    /// A `created_at` past `i64::MAX` must saturate on write: a wrapped
+    /// negative value orders below 0 in SQL while the mapper clamps it to 0,
+    /// so creation-time cursors would repeat rows forever.
+    #[test]
+    fn oversized_creation_time_saturates_so_sql_order_matches_the_mapper() {
+        let s = ReadStore::open(None).unwrap();
+        s.export(&[&raised(1, 100, 1000, 0)]).unwrap();
+        s.export(&[&raised(2, 100, 1001, u64::MAX)]).unwrap();
+        let rows: Vec<(i64, i64)> = s
+            .with_read_conn(|c| {
+                let mut st = c.prepare(
+                    "SELECT key, created_at_ms FROM incidents ORDER BY created_at_ms DESC",
+                )?;
+                let rows = st.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                Ok(rows.collect::<Result<_, _>>()?)
+            })
+            .unwrap();
+        assert_eq!(rows, vec![(2, i64::MAX), (1, 0)]);
     }
 }

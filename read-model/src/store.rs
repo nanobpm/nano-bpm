@@ -12038,7 +12038,9 @@ fn project_engine_state_rows(
                 incident_state_code(inc.state),
                 inc.reason,
                 inc.job_key.map(|k| k as i64),
-                inc.created_at as i64,
+                // Saturate: a raw `as i64` wraps past `i64::MAX` to a negative value the
+                // mapper clamps to 0, so SQL order and cursors would disagree.
+                i64::try_from(inc.created_at).unwrap_or(i64::MAX),
                 def_id,
                 def_key,
             ],
@@ -14752,7 +14754,7 @@ fn project_event(
                     due_date,
                     follow_up_date,
                     *priority,
-                    *created_at as i64,
+                    i64::try_from(*created_at).unwrap_or(i64::MAX),
                     def_id,
                     def_key,
                     version,
@@ -14868,7 +14870,7 @@ fn project_event(
                     incident_state_code(IncidentState::Active),
                     reason,
                     job_key.map(|k| k as i64),
-                    *created_at as i64,
+                    i64::try_from(*created_at).unwrap_or(i64::MAX),
                     def_id,
                     def_key,
                 ],
