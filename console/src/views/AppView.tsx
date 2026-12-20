@@ -111,6 +111,9 @@ export default function AppView({
   useEffect(() => setDrilled(false), [name]);
   const logRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  // Declared before every early return (hook order must not depend on
+  // `notFound`); latches a signed-out deep link per app view (issue #3747).
+  const deepLinkRef = useRef<string | null>(null);
   // The separate app origin (#2854), once `/console/auth/config` is read:
   // `undefined` while loading (the frame waits, so it never loads twice),
   // `null` for the console origin.
@@ -544,7 +547,6 @@ export default function AppView({
   // active route: PersistentAppViews keeps hidden views mounted, and another
   // route's query (or its absence) must never change this iframe's `src`,
   // which would remount it and discard the app's in-frame state.
-  const deepLinkRef = useRef<string | null>(null);
   if (active) {
     const candidate = appLandingSrc(
       name,
