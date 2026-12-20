@@ -12879,7 +12879,8 @@ impl ServerImpl {
 
     /// Records a hand-off-assigned promotion epoch of `p` in the formed-epoch
     /// watermark (#3479 review; see [`record_assigned_promotion_epoch`]). A
-    /// write failure leaves the in-memory watermark raised and is logged.
+    /// write failure leaves the in-memory watermark raised and is logged; a
+    /// later record of the same epoch retries the write.
     fn note_assigned_promotion_epoch(&self, p: u64, epoch: u64) {
         let mut formed = self
             .promotion_formed_epoch
@@ -12887,10 +12888,6 @@ impl ServerImpl {
             .unwrap_or_else(|e| e.into_inner());
         let marker = raft_log_dir_for(p).map(|d| promotion_formed_epoch_marker(&d));
         if let Err(e) = record_assigned_promotion_epoch(&mut formed, p, epoch, marker.as_deref()) {
-            let cur = formed.get(&p).copied().unwrap_or(0);
-            if cur < epoch {
-                formed.insert(p, epoch);
-            }
             tracing::error!(
                 partition = p,
                 "leader-durable: cannot record the hand-off promotion epoch {epoch}: {e}"
@@ -44013,21 +44010,34 @@ fn restart_safe_formed_epoch(
 /// `(epoch, requester)`. A later fresh self-promotion must then step past it,
 /// or it reuses that identity and a survivor that ignores the duplicate
 /// announcement compares its old applied index with the fresh log's smaller
-/// read index. Persisted (restart-safe) only when the watermark rises.
+/// read index. Persisted (restart-safe) whenever the durable marker is below
+/// `epoch`, so a retry after a failed write persists it.
 fn record_assigned_promotion_epoch(
     formed: &mut std::collections::HashMap<u64, u64>,
     p: u64,
     epoch: u64,
     marker: Option<&Path>,
 ) -> std::io::Result<()> {
-    let prior = restart_safe_formed_epoch(formed.get(&p).copied(), marker)?;
-    if prior.is_some_and(|f| f >= epoch) {
-        if let Some(f) = prior {
-            formed.insert(p, f);
-        }
+    // The skip decision keys on DURABLE progress only: the in-memory value
+    // may have been raised by an earlier attempt whose write failed, and
+    // skipping on it would leave the marker stale across a restart.
+    // Raise the in-memory watermark first, so it holds even when the marker
+    // cannot be read or written.
+    let in_memory = formed.get(&p).copied();
+    formed.insert(p, in_memory.unwrap_or(0).max(epoch));
+    let durable = match marker {
+        Some(_) => restart_safe_formed_epoch(None, marker)?,
+        None => in_memory,
+    };
+    if let Some(f) = durable
+        && f > epoch
+    {
+        let cur = formed.get(&p).copied().unwrap_or(0);
+        formed.insert(p, cur.max(f));
+    }
+    if durable.is_some_and(|f| f >= epoch) {
         return Ok(());
     }
-    formed.insert(p, epoch);
     match marker {
         Some(marker) => persist_promotion_formed_epoch(marker, epoch),
         None => Ok(()),

@@ -27679,6 +27679,30 @@ fn fresh_promotion_after_handoff_steps_past_the_handoff_epoch() {
     assert_eq!(mem.get(&0), Some(&4));
 }
 
+/// #3479 review: a failed watermark write must not be masked by the raised
+/// in-memory value. A same-epoch retry after the disk recovers persists it,
+/// so a restart still steps past the hand-off epoch.
+#[test]
+fn assigned_epoch_write_failure_is_persisted_on_healthy_retry() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("raft");
+    // A regular file where the marker's parent directory belongs: the write fails.
+    std::fs::write(&blocker, b"").unwrap();
+    let marker = promotion_formed_epoch_marker(&blocker.join("p0"));
+    let mut formed = std::collections::HashMap::new();
+    assert!(record_assigned_promotion_epoch(&mut formed, 0, 2, Some(&marker)).is_err());
+    // In-memory stays raised (fail-safe within this incarnation).
+    assert_eq!(formed.get(&0), Some(&2));
+    // The disk recovers; the same-epoch retry must persist, not skip.
+    std::fs::remove_file(&blocker).unwrap();
+    record_assigned_promotion_epoch(&mut formed, 0, 2, Some(&marker)).unwrap();
+    // Restart: empty in-memory map, the marker alone carries the watermark.
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        Some(2)
+    );
+}
+
 /// #3479 review: a peer promotion adopted before a queued self-promotion
 /// takes the rebuild lock aborts it — the registered group is not replaced
 /// and the peer's register and adoption mark stand.
