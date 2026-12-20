@@ -640,15 +640,31 @@ impl ServerImpl {
             // in-memory path: a search whose client disconnected while queued
             // never runs, and the REST projection runs on the blocking worker
             // after the shard snapshots are released (#3657).
+            // Per-route metrics + slow-query WARN (#3641): the layer's
+            // statistics on success; a failed or rejected request is
+            // observed too, with zero rows.
+            let started = std::time::Instant::now();
             let page = Arc::clone(&self.store)
                 .agent_search_cancellable(
                     &AGENT_SEARCH_PERMITS,
                     move |snapshot| Ok(agent_layer_page(snapshot, &plan)),
-                    |page| page.map(|page| page.into_result()),
+                    |page| page.map(|(page, stats)| (page.into_result(), stats)),
                 )
-                .await
-                .map_err(|_| ())?
-                .ok_or(())?;
+                .await;
+            let page = match page {
+                Ok(Some(Ok((result, stats)))) => {
+                    crate::search::observe_query("searchAgentInstances", &stats, started.elapsed());
+                    Ok(result)
+                }
+                Ok(Some(Err(e))) => {
+                    observe_layer_failure(started);
+                    Err(e)
+                }
+                _ => {
+                    observe_layer_failure(started);
+                    return Err(());
+                }
+            };
             return match page {
                 Ok(Ok(result)) => Ok(Resp::Status200_TheAgentInstanceSearchResult(result)),
                 Ok(Err(_)) => Err(()),
@@ -693,6 +709,16 @@ impl ServerImpl {
         };
         Ok(Resp::Status200_TheAgentInstanceSearchResult(result))
     }
+}
+
+/// Records a failed `searchAgentInstances` query-layer request in the route's
+/// metrics, with zero rows (#3641).
+fn observe_layer_failure(started: std::time::Instant) {
+    crate::search::observe_query(
+        "searchAgentInstances",
+        &nanobpmn_read_model::query::QueryStats::default(),
+        started.elapsed(),
+    );
 }
 
 /// An agent-instance search the query layer serves exactly: the
@@ -890,7 +916,13 @@ pub(crate) fn agent_layer_plan(
 pub(crate) fn agent_layer_page(
     snapshot: &readstore::AgentSearchSnapshot<'_, '_>,
     plan: &AgentLayerPlan,
-) -> Result<nanobpmn_search::agent::AgentInstanceSearchPage, AgentLayerError> {
+) -> Result<
+    (
+        nanobpmn_search::agent::AgentInstanceSearchPage,
+        nanobpmn_read_model::query::QueryStats,
+    ),
+    AgentLayerError,
+> {
     use nanobpmn_read_model::query::resources::agent_wait::AGENT_INSTANCES;
     use nanobpmn_read_model::query::{
         Cursor, PageDirection, QuerySpec, ReadOptions, RowBudget, count_matching,
@@ -962,7 +994,7 @@ pub(crate) fn agent_layer_page(
             .map_err(store_err)?,
         );
     }
-    let (keys, _stats) = merge_key_pages(&AGENT_INSTANCES, &spec, pages);
+    let (keys, mut stats) = merge_key_pages(&AGENT_INSTANCES, &spec, pages);
     let page_keys: Vec<Key> = keys.items.iter().map(|k| *k as Key).collect();
     let mut full: std::collections::HashMap<Key, readstore::AgentInstanceRow> =
         std::collections::HashMap::new();
@@ -996,7 +1028,11 @@ pub(crate) fn agent_layer_page(
         rows.first().map(|r| r.agent_instance_key),
         rows.last().map(|r| r.agent_instance_key),
     );
-    Ok(nanobpmn_search::agent::AgentInstanceSearchPage { response, rows })
+    stats.rows_returned = rows.len() as u64;
+    Ok((
+        nanobpmn_search::agent::AgentInstanceSearchPage { response, rows },
+        stats,
+    ))
 }
 
 #[cfg(test)]
@@ -1164,7 +1200,13 @@ mod agent_layer_tests {
     fn layer(store: &ReadModel, q: &models::AgentInstanceSearchQuery) -> Outcome {
         let plan = agent_layer_plan(Some(q)).expect("layer-eligible query");
         match store.with_agent_search_snapshot(|snap| Ok(agent_layer_page(snap, &plan))) {
-            Ok(Ok(page)) => outcome(page),
+            Ok(Ok((page, stats))) => {
+                // The layer reports its statistics for the route metrics.
+                assert_eq!(stats.rows_returned, page.rows.len() as u64);
+                assert!(stats.statements > 0, "no statement counted for {q:?}");
+                assert!(stats.rows_scanned >= stats.rows_returned);
+                outcome(page)
+            }
             _ => panic!("layer page failed for {q:?}"),
         }
     }
