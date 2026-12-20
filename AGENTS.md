@@ -580,6 +580,7 @@ the `nanobpm-gateway-rest-server` binary crate (`server/` itself),
 
 ### Host footguns
 
+- **The scripts need bash >= 4.4** (`scripts/lib-require-bash.sh` enforces it). macOS ships bash 3.2 in `/bin`: `brew install bash` and put its bin directory ahead of `/bin` in PATH.
 - **Quota-capped `/tmp`.** On hosts where `/tmp` is a small tmpfs, builds fail
   with `Disk quota exceeded (os error 122)` / `EDQUOT` /
   `Unknown system error -122`. Point `CARGO_TARGET_DIR` at a directory under
