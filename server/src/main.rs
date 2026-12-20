@@ -2705,6 +2705,10 @@ pub struct ServerImpl {
     /// reconcile cannot run (#2252 review).
     #[cfg(test)]
     fail_reconcile_barrier_for_test: Arc<std::sync::atomic::AtomicBool>,
+    /// Test-only: makes `rebuild_as_receiver` fail, modelling a transient
+    /// receiver rebuild failure after a promotion was adopted (#3479 review).
+    #[cfg(test)]
+    fail_receiver_rebuild_for_test: Arc<std::sync::atomic::AtomicBool>,
     /// Test-only: rejects every deployment install into partition N (`0`
     /// disables), so a reconcile pass can get past its barrier and still
     /// defer one partition's install (#2252 review).
@@ -3489,6 +3493,8 @@ impl ServerImpl {
             crash_before_fanout_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             #[cfg(test)]
             fail_reconcile_barrier_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            #[cfg(test)]
+            fail_receiver_rebuild_for_test: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             install_transfers: Arc::new(std::sync::Mutex::new(
                 nano_falcon_protocol::install_transfer::Reassembly::new(
                     usize::try_from(nanobpmn_engine_core::MAX_ATOMIC_FRAME_BYTES)
@@ -12931,6 +12937,16 @@ impl ServerImpl {
             .get(&p)
             .copied()
             .unwrap_or(0)
+    }
+
+    /// Whether `p`'s adopted promotion register is exactly `(epoch, leader_node)`.
+    fn promotion_epoch_is(&self, p: u64, epoch: u64, leader_node: u64) -> bool {
+        self.promotion_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&p)
+            .copied()
+            == Some((epoch, leader_node))
     }
 
     /// Whether partition `p` adopted a promotion epoch whose rebuilt group is
@@ -27891,6 +27907,28 @@ impl ServerImpl {
             }
         };
 
+        // #3479 review: a duplicate announcement of the promotion we already
+        // adopted, whose receiver rebuild has not been installed yet (an
+        // earlier rebuild failed transiently), retries the rebuild. Without
+        // this the adoption mark would stay set forever and every owned-
+        // partition fence would answer 503 until a restart.
+        let retry_adoption = !adopt
+            && leader_node != me
+            && self.promotion_epoch_is(p, epoch, leader_node)
+            && self.promotion_adoption_pending(p);
+        if retry_adoption {
+            if self.rebuild_as_receiver(p, leader_node).await {
+                tracing::info!(
+                    "leader-durable: node {me} rejoined partition {p} as a learner of node {leader_node} (epoch {epoch}) on a re-announcement"
+                );
+            } else {
+                tracing::error!(
+                    "leader-durable: node {me} failed again to rejoin partition {p} after promotion"
+                );
+            }
+            return;
+        }
+
         if !adopt {
             // We did not adopt. If we are the standing leader for `p` at this epoch
             // and the sender is a tie-loser/concurrent promoter, pull it back in as a
@@ -28405,6 +28443,13 @@ impl ServerImpl {
         // concurrent rebuild that slipped past the lock would push it to 2.
         #[cfg(test)]
         let _depth_guard = RebuildDepthGuard::enter(&self.rebuild_depth_probe);
+        #[cfg(test)]
+        if self
+            .fail_receiver_rebuild_for_test
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return false;
+        }
         let me = self.engine.topology().node_id as u64;
         // Fully retire the predecessor (#1473) and take its engine only while it
         // is alive and unfenced; a dead/fenced predecessor engine is

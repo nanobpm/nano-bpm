@@ -27700,3 +27700,29 @@ async fn owned_partitions_raft_fence_fails_closed_on_adoption_while_leading() {
     assert!(adopted.1.contains("lineage"), "{adopted:?}");
     parity_shutdown(nodes, serve).await;
 }
+
+/// #3479 review: a transient `rebuild_as_receiver` failure after adopting a
+/// promotion must not leave the adoption pending forever. A duplicate
+/// announcement of the same (epoch, leader) retries the rebuild and clears
+/// the mark, so the owner's fences stop answering 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn duplicate_promotion_announcement_retries_a_failed_receiver_rebuild() {
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    n0.fail_receiver_rebuild_for_test
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    n0.handle_promotion(0, 50, 1).await;
+    assert!(
+        n0.promotion_adoption_pending(0),
+        "a failed rebuild leaves the adoption pending"
+    );
+    n0.fail_receiver_rebuild_for_test
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    n0.handle_promotion(0, 50, 1).await;
+    assert!(
+        !n0.promotion_adoption_pending(0),
+        "a re-announcement must retry the rebuild and install it"
+    );
+    parity_shutdown(nodes, serve).await;
+}
