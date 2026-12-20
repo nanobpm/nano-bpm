@@ -14754,7 +14754,7 @@ fn project_event(
                     due_date,
                     follow_up_date,
                     *priority,
-                    i64::try_from(*created_at).unwrap_or(i64::MAX),
+                    *created_at as i64,
                     def_id,
                     def_key,
                     version,
