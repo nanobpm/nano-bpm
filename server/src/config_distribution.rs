@@ -180,7 +180,10 @@ impl ServerImpl {
             // Page by page (PR #3702 review): each actor turn copies at most
             // `DISTRIBUTION_PAGE` records; acknowledging a page clears it, so
             // the next read sees what is still pending.
-            for _ in 0..DISTRIBUTION_MAX_PAGES {
+            // One extra read past the last distributing page (PR #3702
+            // review): a backlog the final page cleared exactly is drained,
+            // not misreported as unfinished.
+            for page in 0..=DISTRIBUTION_MAX_PAGES {
                 let Some((pending, barrier)) = tokio::time::timeout(
                     crate::ENGINE_HEALTH_PROBE_BOUND,
                     handle.try_with(|j| {
@@ -197,9 +200,13 @@ impl ServerImpl {
                         "partition 0's pending distributions could not be read".to_string(),
                     ));
                 };
-                let Some(barrier) = barrier else {
-                    drained = true;
-                    break;
+                let barrier = match drain_page_step(page, barrier) {
+                    DrainPageStep::Drained => {
+                        drained = true;
+                        break;
+                    }
+                    DrainPageStep::Exhausted => break,
+                    DrainPageStep::Distribute(barrier) => barrier,
                 };
                 let durable =
                     tokio::time::timeout(crate::ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
@@ -341,6 +348,25 @@ impl ServerImpl {
     }
 }
 
+/// What one page read of the drain does next (PR #3702 review). Page
+/// `DISTRIBUTION_MAX_PAGES` is a check-only read: an empty backlog there
+/// means the earlier pages drained it; anything still pending is left to
+/// the resumer.
+#[derive(Debug, PartialEq, Eq)]
+enum DrainPageStep<B> {
+    Drained,
+    Exhausted,
+    Distribute(B),
+}
+
+fn drain_page_step<B>(page: usize, barrier: Option<B>) -> DrainPageStep<B> {
+    match barrier {
+        None => DrainPageStep::Drained,
+        Some(_) if page >= DISTRIBUTION_MAX_PAGES => DrainPageStep::Exhausted,
+        Some(barrier) => DrainPageStep::Distribute(barrier),
+    }
+}
+
 /// The result of a page-bounded drain (PR #3702 review). Success means the
 /// backlog is empty: a drain that stopped at `DISTRIBUTION_MAX_PAGES` with
 /// records still pending may not have reached the requesting write (it can
@@ -364,6 +390,26 @@ fn drain_outcome(drained: bool, acknowledged: usize) -> Result<usize, (u16, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// PR #3702 review: a backlog the last distributing page cleared exactly
+    /// is drained (the check-only read finds it empty), not a 503.
+    #[test]
+    fn last_page_clearing_the_backlog_is_drained() {
+        let last = DISTRIBUTION_MAX_PAGES - 1;
+        assert_eq!(
+            drain_page_step(last, Some(())),
+            DrainPageStep::Distribute(())
+        );
+        assert_eq!(
+            drain_page_step::<()>(DISTRIBUTION_MAX_PAGES, None),
+            DrainPageStep::Drained
+        );
+        assert_eq!(
+            drain_page_step(DISTRIBUTION_MAX_PAGES, Some(())),
+            DrainPageStep::Exhausted
+        );
+        assert_eq!(drain_page_step::<()>(0, None), DrainPageStep::Drained);
+    }
 
     #[test]
     fn unfinished_drain_fails_closed() {
