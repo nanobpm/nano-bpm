@@ -715,6 +715,19 @@ pub enum Command {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         deadline: Option<u64>,
+        /// The publication came from the synchronous `POST /messages/correlation`
+        /// endpoint (#3454), not `POST /messages/publication`. Changes only
+        /// the per-command authorization: a publication needs `MESSAGE:CREATE`,
+        /// a correlation needs `UPDATE_PROCESS_INSTANCE` on the process of each
+        /// subscription it matches (or `CREATE_PROCESS_INSTANCE` on each
+        /// definition it would start). `false` (and every command serialized
+        /// before the field existed) is a publication; omitted when `false`,
+        /// so a publication serializes byte-identically.
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "crate::event::is_false")
+        )]
+        synchronous_correlation: bool,
     },
     /// Broadcast a signal and correlate it to **every** open subscription whose
     /// signal name matches, across all instances. A signal intermediate catch
@@ -1697,6 +1710,21 @@ impl Command {
             }
             _ => false,
         }
+    }
+
+    /// Whether this is a synchronous message correlation (#3454): a
+    /// [`Command::CorrelateMessage`] marked `synchronous_correlation`, whose
+    /// authorization a release without the flag would read as a plain
+    /// publication. The Raft layer stamps such an entry with its own cluster
+    /// version so an older binary refuses it on log reload.
+    pub fn carries_synchronous_correlation(&self) -> bool {
+        matches!(
+            self,
+            Command::CorrelateMessage {
+                synchronous_correlation: true,
+                ..
+            }
+        )
     }
 
     /// Whether this command carries a process definition holding an
@@ -3139,6 +3167,7 @@ impl Command {
         correlation_key: impl Into<String>,
     ) -> Self {
         Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.into(),
             correlation_key: correlation_key.into(),
             variables: BTreeMap::new(),
@@ -3158,6 +3187,7 @@ impl Command {
         variables: BTreeMap<String, Value>,
     ) -> Self {
         Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.into(),
             correlation_key: correlation_key.into(),
             variables,
