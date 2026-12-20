@@ -12877,6 +12877,27 @@ impl ServerImpl {
         }
     }
 
+    /// Records a hand-off-assigned promotion epoch of `p` in the formed-epoch
+    /// watermark (#3479 review; see [`record_assigned_promotion_epoch`]). A
+    /// write failure leaves the in-memory watermark raised and is logged.
+    fn note_assigned_promotion_epoch(&self, p: u64, epoch: u64) {
+        let mut formed = self
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let marker = raft_log_dir_for(p).map(|d| promotion_formed_epoch_marker(&d));
+        if let Err(e) = record_assigned_promotion_epoch(&mut formed, p, epoch, marker.as_deref()) {
+            let cur = formed.get(&p).copied().unwrap_or(0);
+            if cur < epoch {
+                formed.insert(p, epoch);
+            }
+            tracing::error!(
+                partition = p,
+                "leader-durable: cannot record the hand-off promotion epoch {epoch}: {e}"
+            );
+        }
+    }
+
     /// Re-validates and reserves a self-promotion of `p` claimed at `claimed`
     /// (#3479 review), atomically under the `promotion_epoch` lock: `None`
     /// when a peer's promotion now holds the register, else the epoch the
@@ -27472,6 +27493,7 @@ impl ServerImpl {
                 map.insert(partition, (new_epoch, requester_node));
             }
         }
+        self.note_assigned_promotion_epoch(partition, new_epoch);
         Ok(new_epoch)
     }
 
@@ -27542,6 +27564,7 @@ impl ServerImpl {
                 map.insert(partition, (epoch, new_leader));
             }
         }
+        self.note_assigned_promotion_epoch(partition, epoch);
         self.handoff_pending
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -43982,6 +44005,33 @@ fn restart_safe_formed_epoch(
         },
     };
     Ok(in_memory.max(persisted))
+}
+
+/// Raises the formed-epoch watermark of partition `p` to `epoch` (#3479
+/// review) when an epoch is assigned to an installed group WITHOUT a fresh
+/// promotion: a leadership hand-off names the inherited log
+/// `(epoch, requester)`. A later fresh self-promotion must then step past it,
+/// or it reuses that identity and a survivor that ignores the duplicate
+/// announcement compares its old applied index with the fresh log's smaller
+/// read index. Persisted (restart-safe) only when the watermark rises.
+fn record_assigned_promotion_epoch(
+    formed: &mut std::collections::HashMap<u64, u64>,
+    p: u64,
+    epoch: u64,
+    marker: Option<&Path>,
+) -> std::io::Result<()> {
+    let prior = restart_safe_formed_epoch(formed.get(&p).copied(), marker)?;
+    if prior.is_some_and(|f| f >= epoch) {
+        if let Some(f) = prior {
+            formed.insert(p, f);
+        }
+        return Ok(());
+    }
+    formed.insert(p, epoch);
+    match marker {
+        Some(marker) => persist_promotion_formed_epoch(marker, epoch),
+        None => Ok(()),
+    }
 }
 
 /// Durably records `epoch` as the formed-epoch watermark (#3479 review):

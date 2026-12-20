@@ -27650,6 +27650,35 @@ fn self_promotion_formed_epoch_survives_a_restart() {
     assert!(restart_safe_formed_epoch(None, Some(&marker)).is_err());
 }
 
+/// #3479 review: a hand-off names the inherited log `(epoch, requester)`
+/// without a fresh promotion. A later fresh self-promotion by the requester
+/// must not reuse that identity, across a restart too.
+#[test]
+fn fresh_promotion_after_handoff_steps_past_the_handoff_epoch() {
+    let dir = tempfile::tempdir().unwrap();
+    let marker = promotion_formed_epoch_marker(&dir.path().join("raft").join("p0"));
+    let me = 1;
+    let mut formed = std::collections::HashMap::new();
+    // Hand-off to this node at epoch 2 (register (2, me), nothing formed).
+    record_assigned_promotion_epoch(&mut formed, 0, 2, Some(&marker)).unwrap();
+    let prior = restart_safe_formed_epoch(formed.get(&0).copied(), Some(&marker)).unwrap();
+    assert_eq!(self_promotion_epoch((2, me), 2, me, prior), Some(3));
+    // Also after a restart (empty in-memory map), and with a lower formed value.
+    let prior = restart_safe_formed_epoch(Some(1), Some(&marker)).unwrap();
+    assert_eq!(self_promotion_epoch((2, me), 2, me, prior), Some(3));
+    // A lower assigned epoch never lowers the watermark.
+    record_assigned_promotion_epoch(&mut formed, 0, 1, Some(&marker)).unwrap();
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        Some(2)
+    );
+    assert_eq!(formed.get(&0), Some(&2));
+    // No marker directory: the in-memory watermark still rises.
+    let mut mem = std::collections::HashMap::new();
+    record_assigned_promotion_epoch(&mut mem, 0, 4, None).unwrap();
+    assert_eq!(mem.get(&0), Some(&4));
+}
+
 /// #3479 review: a peer promotion adopted before a queued self-promotion
 /// takes the rebuild lock aborts it — the registered group is not replaced
 /// and the peer's register and adoption mark stand.
