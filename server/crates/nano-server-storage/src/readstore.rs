@@ -1049,6 +1049,34 @@ impl ReadModel {
             .collect()
     }
 
+    /// The first `q.limit` open wait-state rows after `q.after` across every
+    /// shard (#3756): each shard's keyset page (O(page) index entries, on
+    /// its pooled read connection), merged in the shared page order.
+    pub fn open_waits_page(
+        &self,
+        q: &OpenWaitQuery<'_>,
+    ) -> Result<Vec<OpenWait>, nanobpmn_read_model::query::ReadModelError> {
+        let mut pages = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            pages.push(shard.open_waits_page(q)?);
+        }
+        Ok(merge_open_wait_pages(pages, q.limit))
+    }
+
+    /// How many open wait-state rows `instances` / `kinds` select across
+    /// every shard (#3756).
+    pub fn count_open_waits(
+        &self,
+        instances: Option<&[Key]>,
+        kinds: OpenWaitKinds,
+    ) -> Result<u64, nanobpmn_read_model::query::ReadModelError> {
+        let mut total = 0u64;
+        for shard in &self.shards {
+            total = total.saturating_add(shard.count_open_waits(instances, kinds)?);
+        }
+        Ok(total)
+    }
+
     /// Every correlated (historical) message subscription across all shards.
     pub fn correlated_message_subscriptions(&self) -> Vec<CorrelatedMessageSubscriptionRow> {
         self.shards
