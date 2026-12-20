@@ -43,6 +43,12 @@ use crate::*;
 /// answered is refused; it bounds the read, not the result.
 const JOB_SEARCH_ROW_BUDGET: usize = 2_000_000;
 
+/// How many job searches may run on blocking workers at once; further
+/// searches queue asynchronously for a permit. Each holds at most one read-pool
+/// connection at a time, so this also bounds the read-pool connections job
+/// searches take from other readers.
+const JOB_SEARCH_CONCURRENCY: usize = 4;
+
 /// Matches the fallback (a sort no index orders) sorts in memory.
 pub(crate) const FALLBACK_MAX_ROWS: usize = 50_000;
 
@@ -645,11 +651,52 @@ impl ServerImpl {
         })
     }
 
+    /// `POST /v2/jobs/search`. The search reads SQLite synchronously and waits
+    /// for read-pool connections, so it runs on a blocking worker, never on a
+    /// Tokio worker: a burst of slow searches cannot starve unrelated routes.
+    /// The semaphore bounds how many blocking workers job searches occupy, and
+    /// a search whose client disconnects while queued for a permit never runs
+    /// (same shape as `search_agent_instances_impl`, #3398).
     pub(crate) async fn search_jobs_impl(
         &self,
         body: &Option<models::JobSearchQuery>,
     ) -> Result<apis::job::SearchJobsResponse, ()> {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        static JOB_SEARCH_PERMITS: tokio::sync::Semaphore =
+            tokio::sync::Semaphore::const_new(JOB_SEARCH_CONCURRENCY);
+        struct CancelOnDrop(Arc<AtomicBool>);
+        impl Drop for CancelOnDrop {
+            fn drop(&mut self) {
+                self.0.store(true, Ordering::SeqCst);
+            }
+        }
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        let permit = JOB_SEARCH_PERMITS.acquire().await.map_err(|_| ())?;
+        let server = self.clone();
+        let body = body.clone();
+        // The permit moves into the blocking task, so a cancelled caller still
+        // holds it until the blocking work really ends.
+        tokio::task::spawn_blocking(move || {
+            let _permit = permit;
+            if cancelled.load(Ordering::SeqCst) {
+                return Err(());
+            }
+            server.search_jobs_blocking(&body)
+        })
+        .await
+        .map_err(|_| ())?
+    }
+
+    /// The synchronous body of [`Self::search_jobs_impl`]; call it only from a
+    /// blocking worker.
+    fn search_jobs_blocking(
+        &self,
+        body: &Option<models::JobSearchQuery>,
+    ) -> Result<apis::job::SearchJobsResponse, ()> {
         use apis::job::SearchJobsResponse as Resp;
+        #[cfg(test)]
+        tests::record_search_thread();
 
         let started = std::time::Instant::now();
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());

@@ -543,3 +543,33 @@ async fn exhausted_budget_reports_rows_scanned() {
         }
     }
 }
+
+/// Threads `search_jobs_blocking` ran on (all tests, any order).
+static SEARCH_THREADS: std::sync::Mutex<Vec<std::thread::ThreadId>> =
+    std::sync::Mutex::new(Vec::new());
+
+pub(super) fn record_search_thread() {
+    SEARCH_THREADS
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .push(std::thread::current().id());
+}
+
+/// A job search reads SQLite and waits for read-pool connections, so it must
+/// run on a blocking worker, never on the Tokio worker driving the request: a
+/// slow search would otherwise stall every other route on that worker.
+#[tokio::test(flavor = "current_thread")]
+async fn job_search_runs_off_the_tokio_worker() {
+    let server = seeded(3, 0, 0).await;
+    let me = std::thread::current().id();
+    let (search, tick) = tokio::join!(server.search_jobs_impl(&None), async {
+        // A lightweight task on the same (only) Tokio worker still progresses.
+        tokio::task::yield_now().await;
+        true
+    });
+    assert!(tick);
+    assert!(matches!(search, Ok(Resp::Status200_TheJobSearchResult(_))));
+    let threads = SEARCH_THREADS.lock().unwrap_or_else(|e| e.into_inner());
+    assert!(!threads.is_empty());
+    assert!(!threads.contains(&me), "search ran on the Tokio worker");
+}
