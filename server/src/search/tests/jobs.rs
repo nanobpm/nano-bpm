@@ -573,3 +573,39 @@ async fn job_search_runs_off_the_tokio_worker() {
     assert!(!threads.is_empty());
     assert!(!threads.contains(&me), "search ran on the Tokio worker");
 }
+
+/// A count-only page (`limit: 0`) with a residual filter counts the matches
+/// (within the row budget), ignoring the offset, and returns no jobs; a
+/// supplied cursor is still validated.
+#[tokio::test]
+async fn a_count_only_residual_search_counts_the_matches() {
+    let server = seeded(5, 3, 0).await;
+    let mut f = models::JobFilter::new();
+    f.error_message = Some(models::StringFilterProperty::String("boom".into()));
+    for from in [None, Some(2)] {
+        let mut p = models::OffsetPagination::new();
+        p.limit = Some(0);
+        p.from = from;
+        let mut q = models::JobSearchQuery::new();
+        q.filter = Some(f.clone());
+        q.page = Some(models::SearchQueryPageRequest::OffsetPagination(p));
+        match server.search_jobs_impl(&Some(q)).await.expect("runs") {
+            Resp::Status200_TheJobSearchResult(r) => {
+                assert!(r.items.is_empty(), "from {from:?}");
+                assert_eq!(r.page.total_items, 3, "from {from:?}");
+                assert!(!r.page.has_more_total_items, "from {from:?}");
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+    let mut p = models::CursorForwardPagination::new();
+    p.limit = Some(0);
+    p.after = Some("bm90LWEtY3Vyc29y".into());
+    let mut q = models::JobSearchQuery::new();
+    q.filter = Some(f);
+    q.page = Some(models::SearchQueryPageRequest::CursorForwardPagination(p));
+    assert!(matches!(
+        server.search_jobs_impl(&Some(q)).await.expect("runs"),
+        Resp::Status400_TheProvidedDataIsNotValid(_)
+    ));
+}

@@ -868,6 +868,28 @@ impl ServerImpl {
             .collect();
         let (total, has_more_total) = if pushdown.exact {
             (i64::try_from(total).unwrap_or(i64::MAX), false)
+        } else if window.limit == 0 {
+            // Count-only page: the read above validated any cursor and keeps
+            // no rows, so count the matches separately, over the whole
+            // filter (no offset, no cursor), up to `FALLBACK_MAX_ROWS`; a
+            // capped count is a lower bound flagged by `hasMoreTotalItems`.
+            let count_spec = QuerySpec {
+                predicates: predicates.clone(),
+                sort: None,
+                cursor: None,
+                direction: PageDirection::After,
+                limit: FALLBACK_MAX_ROWS,
+            };
+            match self.read_jobs(&count_spec, opts, &mut residual, None, None, true) {
+                Ok(read) => residual_page_total(read.page.items.len(), read.page.has_more, false),
+                Err(e) => {
+                    observe(&QueryStats {
+                        rows_scanned: stats.rows_scanned.saturating_add(e.rows_scanned()),
+                        ..Default::default()
+                    });
+                    return Ok(read_failed(e, None));
+                }
+            }
         } else {
             let before = window.cursor.is_some();
             residual_page_total(page.items.len(), page.has_more, before)
