@@ -169,3 +169,33 @@ fn an_equal_nonzero_revision_is_immutable() {
     assert_eq!(engine.exporting_phase(), ExportingPhase::Paused);
     assert_eq!(engine.exporting_revision(), 7);
 }
+
+/// #3429: the `exporting-control-v1` requirement is a one-way latch in
+/// replicated state, so it survives a resume, a purge of the
+/// `SetExportingPhase` entries (snapshot-only recovery) and a full replay.
+#[test]
+fn exporting_control_requirement_is_a_sticky_latch() {
+    let mut engine = Engine::new();
+    assert!(!engine.exporting_control_required());
+    let mut journal = Vec::new();
+    for phase in [ExportingPhase::Paused, ExportingPhase::Exporting] {
+        journal.extend(
+            engine
+                .apply_command(Command::SetExportingPhase { phase, revision: 0 })
+                .unwrap(),
+        );
+    }
+    assert_eq!(engine.exporting_phase(), ExportingPhase::Exporting);
+    assert!(engine.exporting_control_required(), "kept after resume");
+    assert!(
+        Engine::from_snapshot(engine.snapshot()).exporting_control_required(),
+        "a snapshot (entries purged) carries the latch"
+    );
+    assert!(Engine::replay_partition(0, journal).exporting_control_required());
+
+    // A snapshot written before the latch existed, holding a paused phase.
+    let mut legacy = engine.snapshot();
+    legacy.state.exporting_control_latched = false;
+    legacy.state.exporting_phase = ExportingPhase::Paused;
+    assert!(Engine::from_snapshot(legacy).exporting_control_required());
+}
