@@ -46,8 +46,12 @@ Set `[security.console] app-origin`. The gateway then:
      binds it to a bootstrap credential (the `__Host-nano_app_boot` cookie,
      same attributes), which authorizes nothing; overlapping first-time
      handoffs of one console session within the handoff TTL all get the same
-     one. `begin` never sets `__Host-nano_app`. It then redirects back to the
-     console handoff URL.
+     one. `begin` never sets `__Host-nano_app`. A browser without one also
+     gets a stable per-browser binding (the `__Host-nano_app_browser` cookie,
+     same attributes, long-lived), which carries no authority itself. While a
+     first-time handoff of one console session is pending on a binding, a
+     handoff from another live console session at another console hostname is
+     refused on it. It then redirects back to the console handoff URL.
   3. The console mints the redemption token only for the console session that
      started the handoff, and answers with a page that `POST`s it to
      `https://<app-origin>/console/auth/app-handoff/<name>/redeem`. The token
@@ -56,7 +60,13 @@ Set `[security.console] app-origin`. The gateway then:
 
   Redemption succeeds only when the browser presents the credential the token
   was bound to, so a token minted for one user cannot sign another browser
-  in. It records the grant (credential, app) on the gateway. A handoff bound to
+  in, and only with the browser binding `begin` saw. It records the grant
+  (credential, app) on the gateway, tied to that binding: an app credential
+  authenticates only alongside it. A first-time redemption is refused while the
+  browser's app credential belongs to another live console session at another
+  console hostname. So overlapping first-time handoffs from two console
+  hostnames in one browser can leave an app frame signed out, never signed in
+  as the other console's account. A handoff bound to
   a bootstrap credential gets its `__Host-nano_app` credential minted and set
   here, after the console step proved the browser holds the console session;
   every redemption bound to the same bootstrap credential sets the same one,
