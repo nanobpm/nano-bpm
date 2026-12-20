@@ -832,6 +832,67 @@ impl ClusterVersionLatches {
     }
 }
 
+/// The envelope-carried half of an entry's [`ClusterVersionLatches`]: the
+/// flags the writer holds on [`ReplicatedCommand`] and the reader takes from
+/// the wire. The command-derived half is never passed in; it is recomputed
+/// from the command by [`ClusterVersionLatches::derive`] on both sides (#3903).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnvelopeLatchFlags {
+    pub start_dispatch_ack: bool,
+    pub stored_value_bounds: bool,
+    pub start_admission_shed: bool,
+    pub stored_value_bounds_v2: bool,
+    pub fanout_bounds: bool,
+    pub caller_attributed: bool,
+    pub adhoc_tool_boundaries: bool,
+    pub adhoc_script_tools: bool,
+    pub fanout_byte_bounds: bool,
+    pub fanout_teardown_continuations: bool,
+    pub deployment_reused_definition: bool,
+    pub usage_assigned_at: bool,
+}
+
+impl ClusterVersionLatches {
+    /// The single constructor of an entry's latches, used by the encoder and
+    /// the decoder alike (#3903): envelope flags are copied through, and the
+    /// command-derived latches are computed from `command` here only, so the
+    /// two sides cannot source a latch differently.
+    pub fn derive(command: &Command, flags: EnvelopeLatchFlags) -> Self {
+        let EnvelopeLatchFlags {
+            start_dispatch_ack,
+            stored_value_bounds,
+            start_admission_shed,
+            stored_value_bounds_v2,
+            fanout_bounds,
+            caller_attributed,
+            adhoc_tool_boundaries,
+            adhoc_script_tools,
+            fanout_byte_bounds,
+            fanout_teardown_continuations,
+            deployment_reused_definition,
+            usage_assigned_at,
+        } = flags;
+        ClusterVersionLatches {
+            start_dispatch_ack,
+            stored_value_bounds,
+            start_admission_shed,
+            stored_value_bounds_v2,
+            fanout_bounds,
+            caller_attributed,
+            adhoc_tool_boundaries,
+            adhoc_script_tools,
+            fanout_byte_bounds,
+            fanout_teardown_continuations,
+            deployment_reused_definition,
+            usage_assigned_at,
+            enforcement_policy: command.carries_enforcement_policy(),
+            identity_revision: command.carries_identity_revision(),
+            receive_task: command.carries_receive_task(),
+            synchronous_correlation: command.carries_synchronous_correlation(),
+        }
+    }
+}
+
 /// The fail-closed decode error for a committed cluster version this build
 /// does not support (#2404).
 pub fn cluster_version_error(found: u32) -> String {
@@ -846,23 +907,24 @@ pub fn cluster_version_error(found: u32) -> String {
 impl ReplicatedCommand {
     /// This entry's cluster-version latches, by name (#2404).
     fn cluster_version_latches(&self) -> ClusterVersionLatches {
-        ClusterVersionLatches {
+        ClusterVersionLatches::derive(&self.command, self.envelope_latch_flags())
+    }
+
+    /// The envelope half of this entry's latches, as written to the wire.
+    fn envelope_latch_flags(&self) -> EnvelopeLatchFlags {
+        EnvelopeLatchFlags {
             start_dispatch_ack: self.start_dispatch_ack,
             stored_value_bounds: self.stored_value_bounds,
             start_admission_shed: self.start_admission_shed,
             stored_value_bounds_v2: self.stored_value_bounds_v2,
             fanout_bounds: self.fanout_bounds,
             caller_attributed: self.caller.is_some(),
-            enforcement_policy: self.command.carries_enforcement_policy(),
             adhoc_tool_boundaries: self.adhoc_tool_boundaries,
-            identity_revision: self.command.carries_identity_revision(),
             adhoc_script_tools: self.adhoc_script_tools,
-            receive_task: self.command.carries_receive_task(),
             fanout_byte_bounds: self.fanout_byte_bounds,
             fanout_teardown_continuations: self.fanout_teardown_continuations,
             deployment_reused_definition: self.deployment_reused_definition,
             usage_assigned_at: self.usage_assigned_at,
-            synchronous_correlation: self.command.carries_synchronous_correlation(),
         }
     }
 
@@ -1302,24 +1364,23 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                         `stored_value_bounds`"
                 .to_string());
         }
-        let latches = ClusterVersionLatches {
-            start_dispatch_ack: wire.start_dispatch_ack,
-            stored_value_bounds: wire.stored_value_bounds,
-            start_admission_shed: wire.start_admission_shed,
-            stored_value_bounds_v2: wire.stored_value_bounds_v2,
-            fanout_bounds: wire.fanout_bounds,
-            caller_attributed: wire.caller.is_some(),
-            enforcement_policy: legacy_command.command.carries_enforcement_policy(),
-            adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
-            identity_revision: legacy_command.command.carries_identity_revision(),
-            adhoc_script_tools: wire.adhoc_script_tools,
-            receive_task: legacy_command.command.carries_receive_task(),
-            fanout_byte_bounds: wire.fanout_byte_bounds,
-            fanout_teardown_continuations: wire.fanout_teardown_continuations,
-            deployment_reused_definition: wire.deployment_reused_definition,
-            usage_assigned_at: wire.usage_assigned_at,
-            synchronous_correlation: legacy_command.command.carries_synchronous_correlation(),
-        };
+        let latches = ClusterVersionLatches::derive(
+            &legacy_command.command,
+            EnvelopeLatchFlags {
+                start_dispatch_ack: wire.start_dispatch_ack,
+                stored_value_bounds: wire.stored_value_bounds,
+                start_admission_shed: wire.start_admission_shed,
+                stored_value_bounds_v2: wire.stored_value_bounds_v2,
+                fanout_bounds: wire.fanout_bounds,
+                caller_attributed: wire.caller.is_some(),
+                adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
+                adhoc_script_tools: wire.adhoc_script_tools,
+                fanout_byte_bounds: wire.fanout_byte_bounds,
+                fanout_teardown_continuations: wire.fanout_teardown_continuations,
+                deployment_reused_definition: wire.deployment_reused_definition,
+                usage_assigned_at: wire.usage_assigned_at,
+            },
+        );
         if !latches.accepts(wire.cluster_version) {
             let expected_cluster_version = latches.stamp();
             return Err(format!(
@@ -17695,6 +17756,89 @@ mod tests {
                 "",
             );
             assert!(serde_json::from_str::<ReplicatedCommand>(&forged).is_err());
+        }
+    }
+
+    /// #3903: the encoder and decoder build latches through the one
+    /// [`ClusterVersionLatches::derive`], so for every envelope latch
+    /// combination over commands that do and do not carry command-derived
+    /// latches, an encoded entry decodes to identical latches and the
+    /// decoder accepts the writer's own stamp.
+    #[test]
+    fn every_latch_combination_round_trips_with_identical_latches() {
+        use nanobpmn_engine_core::identity::{
+            IdentityCommand, IdentityRecord, authz::AuthorizationPolicy,
+        };
+        let policy = AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: true,
+        };
+        let commands = [
+            Command::Identity {
+                command: IdentityCommand::Initialize(Default::default()),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            },
+            Command::Identity {
+                command: IdentityCommand::Initialize(Default::default()),
+                local_users_enabled: false,
+                stamp_revisions: true,
+            },
+            Command::Identity {
+                command: IdentityCommand::SetEnforcementPolicy(policy),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            },
+            Command::InstallDeployment {
+                events: vec![Event::IdentityChanged {
+                    revision: 1,
+                    record: IdentityRecord::Initialized,
+                }],
+                stage: Default::default(),
+                fragment: None,
+            },
+        ];
+        for command in commands {
+            for mask in 0u16..4096 {
+                let mut entry = ReplicatedCommand::new(command.clone(), 1);
+                entry.start_dispatch_ack = mask & 1 != 0;
+                entry.stored_value_bounds = mask & 2 != 0;
+                entry.start_admission_shed = mask & 4 != 0;
+                if mask & 8 != 0 {
+                    entry.enable_stored_value_bounds_v2();
+                }
+                if mask & 16 != 0 {
+                    entry.enable_fanout_bounds();
+                }
+                if mask & 32 != 0 {
+                    entry.caller =
+                        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice"));
+                }
+                if mask & 64 != 0 {
+                    entry.enable_adhoc_tool_boundaries();
+                }
+                if mask & 128 != 0 {
+                    entry.enable_fanout_byte_bounds();
+                }
+                if mask & 256 != 0 {
+                    entry.enable_adhoc_script_tools();
+                }
+                if mask & 512 != 0 {
+                    entry.enable_deployment_reused_definition();
+                }
+                if mask & 1024 != 0 {
+                    entry.enable_usage_assigned_at();
+                }
+                if mask & 2048 != 0 {
+                    entry.enable_fanout_teardown_continuations();
+                }
+                let latches = entry.cluster_version_latches();
+                assert!(latches.accepts(latches.stamp()));
+                let json = serde_json::to_string(&entry).unwrap();
+                let back: ReplicatedCommand = serde_json::from_str(&json)
+                    .unwrap_or_else(|e| panic!("mask {mask}: {e}: {json}"));
+                assert_eq!(back.cluster_version_latches(), latches, "{json}");
+            }
         }
     }
 
