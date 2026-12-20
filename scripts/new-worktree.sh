@@ -22,7 +22,7 @@
 #      generated-console/, stub_impls.rs, response_contract_schema.json). It is
 #      regenerated, not copied: copied files get fresh mtimes, so Make would
 #      treat them as current even when the branch's spec differs;
-#   4. stubs console/dist exactly as CI does, so the console crate's rust-embed
+#   4. stubs console/dist and console/dist-observe exactly as CI does, so the console crate's rust-embed
 #      derive compiles without building the SPA.
 #
 # Usage: scripts/new-worktree.sh <name> [<branch>] [<base>]
@@ -161,14 +161,9 @@ seed_pid=$!
 # the same output dirs / JAR temp file.
 make -C "$wt" generate
 
-# Mirror CI's "Stub console assets" step: `console` embeds console/dist and
-# `console-observe` embeds console/dist-observe, so stub both.
-for d in console/dist console/dist-observe; do
-    if [ ! -f "$wt/$d/index.html" ]; then
-        mkdir -p "$wt/$d"
-        printf '<!doctype html>\n' > "$wt/$d/index.html"
-    fi
-done
+# Mirror CI's "Stub console assets" step (console/dist and
+# console/dist-observe) through the single shared script.
+"$wt/scripts/stub-console-dist.sh" "$wt"
 
 wait "$seed_pid"
 
