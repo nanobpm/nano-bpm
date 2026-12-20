@@ -1180,6 +1180,43 @@ async fn raft_start_requires_message_buffering_from_recovered_state() {
     assert_eq!(server.required_cluster_features().await, Some(vec![F]));
 }
 
+/// #3429: a partition that ever applied an exporting-phase change requires
+/// `exporting-control-v1` from its recovered state, even after a resume and
+/// with the `SetExportingPhase` entries gone, so an older peer can never
+/// install a paused snapshot and ignore its phase.
+#[tokio::test]
+async fn raft_start_requires_exporting_control_from_recovered_state() {
+    use nano_falcon_protocol::cluster_join::FEATURE_EXPORTING_CONTROL as F;
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let mut journal = Journal::in_memory();
+    for (at, phase) in [(1, P::Paused), (2, P::Exporting)] {
+        journal
+            .apply_command_at(Command::SetExportingPhase { phase, revision: 0 }, at)
+            .expect("set phase")
+            .1
+            .blocking_wait();
+    }
+    assert!(
+        journal.engine().exporting_control_required(),
+        "precondition: kept after resume"
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![journal], topology);
+    assert!(!server.peers.requires_feature(F), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(F));
+    assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+}
+
 /// #2047 review: a partition whose recovered (e.g. snapshot-only) state
 /// carries the `event-gateway-runtime-v1` latch holds gateway-owned state
 /// a legacy peer cannot run, so the shared scan must require the feature
