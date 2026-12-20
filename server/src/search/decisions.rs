@@ -36,7 +36,9 @@ fn eq_key(field: &str, want: &str) -> Option<Predicate> {
     if k.to_string() != want {
         return None;
     }
-    Some(eq_int(field, i64::try_from(k).ok()?))
+    // Engine keys are `u64` stored as `i64` (the bit pattern): a high-bit
+    // key is a negative column value, never "no key".
+    Some(eq_int(field, k as i64))
 }
 
 /// The SQL page of a decisions search, or `None` when the request needs the
@@ -71,6 +73,7 @@ impl ServerImpl {
         &self,
         route: &str,
         resource: &layer::ResourceDecl,
+        key_field: &str,
         predicates: Option<Vec<Predicate>>,
         sort_requested: bool,
         page: Option<&models::SearchQueryPageRequest>,
@@ -97,28 +100,45 @@ impl ServerImpl {
                 response: query::page_response::<u64>(0, None, None),
             });
         };
-        let cursor = match after {
-            None => None,
-            Some(k) => match i64::try_from(k) {
-                Ok(key) => Some(layer::Cursor {
-                    sort_value: Value::Int(key),
-                    key,
-                }),
-                Err(_) => {
+        let opts = ReadOptions {
+            budget: RowBudget(DECISION_ROW_BUDGET),
+            explain: false,
+        };
+        // Engine keys are `u64` stored as `i64`: keep the bit pattern.
+        let cursor = after.map(|k| layer::Cursor {
+            sort_value: Value::Int(k as i64),
+            key: k as i64,
+        });
+        // One missing-cursor policy on every path (`query::paginate`): a
+        // well-formed cursor whose row no longer matches the search (e.g.
+        // replaced by a redeployment) is rejected, never resumed from.
+        if let Some(c) = &cursor {
+            let mut probe = predicates.clone();
+            probe.push(Predicate::new(key_field, Op::Eq, vec![Value::Int(c.key)]));
+            let spec = QuerySpec {
+                predicates: probe,
+                sort: None,
+                cursor: None,
+                direction: layer::PageDirection::After,
+                limit: 1,
+            };
+            match self
+                .store
+                .select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true))
+            {
+                Ok((page, _)) if page.items.is_empty() => {
                     return LayerRead::BadCursor(query::InvalidCursor { field: "after" });
                 }
-            },
-        };
+                Ok(_) => {}
+                Err(_) => return LayerRead::Failed,
+            }
+        }
         let spec = QuerySpec {
             predicates,
             sort: None,
             cursor,
             direction: layer::PageDirection::After,
             limit,
-        };
-        let opts = ReadOptions {
-            budget: RowBudget(DECISION_ROW_BUDGET),
-            explain: false,
         };
         let started = std::time::Instant::now();
         let Ok((page, stats)) = self
@@ -128,11 +148,7 @@ impl ServerImpl {
             return LayerRead::Failed;
         };
         crate::search::observe_query(route, &stats, started.elapsed());
-        let keys: Vec<u64> = page
-            .items
-            .iter()
-            .filter_map(|k| u64::try_from(*k).ok())
-            .collect();
+        let keys: Vec<u64> = page.items.iter().map(|k| *k as u64).collect();
         let seen = i64::try_from(keys.len()).unwrap_or(i64::MAX);
         let mut response = query::page_response(
             seen.saturating_add(i64::from(page.has_more)),
@@ -312,6 +328,7 @@ impl ServerImpl {
         match self.decisions_layer_page(
             "searchDecisionDefinitions",
             &DECISION_DEFINITIONS,
+            "decisionDefinitionKey",
             decision_definition_predicates(filter),
             sort_requested,
             body.as_ref().and_then(|q| q.page.as_ref()),
@@ -439,6 +456,7 @@ impl ServerImpl {
         match self.decisions_layer_page(
             "searchDecisionRequirements",
             &DECISION_REQUIREMENTS,
+            "decisionRequirementsKey",
             decision_requirements_predicates(filter),
             sort_requested,
             body.as_ref().and_then(|q| q.page.as_ref()),

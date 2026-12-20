@@ -25,14 +25,14 @@ fn layer_page(s: &ReadStore, resource: &ResourceDecl) -> (Vec<u64>, u64) {
         explain: false,
     };
     match s.select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true)) {
+        // Engine keys are `u64` stored as `i64` (the bit pattern).
         Ok((page, stats)) => (
-            page.items
-                .iter()
-                .filter_map(|k| u64::try_from(*k).ok())
-                .collect(),
+            page.items.iter().map(|k| *k as u64).collect(),
             stats.rows_scanned,
         ),
-        Err(_) => (Vec::new(), 0),
+        // The fixture populates these tables: a failed query is a benchmark
+        // failure, never a silently unbenchmarked (zero-row) route.
+        Err(e) => panic!("{} layer read failed: {e:?}", resource.name),
     }
 }
 

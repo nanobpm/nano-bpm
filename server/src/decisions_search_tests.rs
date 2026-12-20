@@ -294,3 +294,148 @@ async fn multi_shard_default_search_keeps_latest_version_per_id() {
         );
     }
 }
+
+/// Sets bit 63 of `k` when `k` is even: a mix of high-bit (stored as a
+/// negative `i64`) and ordinary engine keys.
+fn high_bit(k: u64) -> u64 {
+    if k.is_multiple_of(2) {
+        k | (1 << 63)
+    } else {
+        k
+    }
+}
+
+/// Engine keys are `u64` stored as `i64`: a high-bit key must survive the
+/// filter, cursor and result conversions on the query-layer path.
+#[tokio::test(flavor = "multi_thread")]
+async fn high_bit_keys_match_in_memory_path() {
+    let server = seeded().await;
+    let events: Vec<Event> = mirror_events(&server)
+        .await
+        .into_iter()
+        .map(|mut e| {
+            match &mut e {
+                Event::DecisionRequirementsDeployed {
+                    decision_requirements_key,
+                    ..
+                } => *decision_requirements_key = high_bit(*decision_requirements_key),
+                Event::DecisionDeployed {
+                    decision_requirements_key,
+                    decision_key,
+                    ..
+                } => {
+                    *decision_requirements_key = high_bit(*decision_requirements_key);
+                    *decision_key = high_bit(*decision_key);
+                }
+                _ => {}
+            }
+            e
+        })
+        .collect();
+    let refs: Vec<&Event> = events.iter().collect();
+    let shard = std::sync::Arc::new(readstore::ReadStore::open(None).expect("open"));
+    readstore::ProjectionSink::export(&*shard, &refs).expect("export");
+    let hb = with_store(readstore::ReadModel::from_shards(vec![(0, shard)]));
+    let defs_rows = hb.store.decision_definitions();
+    let reqs_rows = hb.store.decision_requirements();
+    let hd = defs_rows
+        .iter()
+        .find(|r| r.decision_key >> 63 == 1)
+        .expect("a high-bit definition");
+    let hr = reqs_rows
+        .iter()
+        .find(|r| r.drg_key >> 63 == 1)
+        .expect("a high-bit requirements");
+    for f in [
+        json!({}),
+        json!({ "decisionDefinitionKey": hd.decision_key.to_string() }),
+        json!({ "decisionRequirementsKey": hd.decision_requirements_key.to_string() }),
+    ] {
+        walk(&hb, true, "decisionDefinitionKey", f).await;
+    }
+    for f in [
+        json!({}),
+        json!({ "decisionRequirementsKey": hr.drg_key.to_string() }),
+    ] {
+        walk(&hb, false, "decisionRequirementsKey", f).await;
+    }
+    let (all, _) = defs(&hb, json!({ "page": { "limit": 100 } })).await;
+    assert_eq!(all.len(), defs_rows.len(), "no high-bit row dropped");
+}
+
+/// Whether a search answers 400 (a rejected cursor).
+async fn is_400(server: &ServerImpl, defs_route: bool, body: J) -> bool {
+    if defs_route {
+        let q = serde_json::from_value(body).expect("valid query");
+        matches!(
+            server.search_decision_definitions_impl(&Some(q)).await,
+            Ok(DefSearch::Status400_TheProvidedDataIsNotValid(_))
+        )
+    } else {
+        let q = serde_json::from_value(body).expect("valid query");
+        matches!(
+            server.search_decision_requirements_impl(&Some(q)).await,
+            Ok(ReqSearch::Status400_TheProvidedDataIsNotValid(_))
+        )
+    }
+}
+
+/// A cursor whose row a redeployment replaced between pages is rejected on
+/// every path alike (the default keyset page and the in-memory sort).
+#[tokio::test(flavor = "multi_thread")]
+async fn cursor_replaced_by_redeploy_is_rejected_on_every_path() {
+    let server = seeded().await;
+    let (_, dp) = defs(&server, json!({ "page": { "limit": 1 } })).await;
+    let (_, rp) = reqs(&server, json!({ "page": { "limit": 1 } })).await;
+    let dc = dp["endCursor"].as_str().expect("cursor").to_owned();
+    let rc = rp["endCursor"].as_str().expect("cursor").to_owned();
+    // Redeploy every DRG: every first-page key is replaced.
+    for i in 0..DRGS {
+        let drg = nanobpmn_engine_core::dmn::parse_dmn(&dmn(i, 7)).expect("valid DMN");
+        let mut names = std::collections::HashMap::new();
+        names.insert(drg.id.clone(), format!("r{}.dmn", i % 2));
+        server
+            .deploy_resources_locally(
+                Vec::new(),
+                &std::collections::HashMap::new(),
+                vec![drg],
+                &names,
+                "<default>",
+            )
+            .await
+            .expect("deploy");
+    }
+    let mut gone = false;
+    for _ in 0..500 {
+        if server
+            .store
+            .decision_requirements()
+            .iter()
+            .all(|r| r.version >= 2)
+        {
+            gone = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    assert!(gone, "redeployment was not projected");
+    for (defs_route, cursor, key) in [
+        (true, &dc, "decisionDefinitionKey"),
+        (false, &rc, "decisionRequirementsKey"),
+    ] {
+        let page = json!({ "limit": 1, "after": cursor });
+        assert!(
+            is_400(&server, defs_route, json!({ "page": page })).await,
+            "default path, defs_route={defs_route}"
+        );
+        assert!(
+            is_400(
+                &server,
+                defs_route,
+                json!({ "page": page, "sort": [{ "field": key, "order": "ASC" }] })
+            )
+            .await,
+            "in-memory path, defs_route={defs_route}"
+        );
+    }
+}
