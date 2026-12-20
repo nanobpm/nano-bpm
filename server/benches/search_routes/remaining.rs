@@ -3,7 +3,7 @@
 //! Probes run the read(s) the handler issues today (unbounded loaders for
 //! unmigrated routes).
 
-use super::{SEARCH_BUDGET_MS, SearchRoute, fixture_keys, full_load, outcome, unbenchmarked};
+use super::{PAGE, SEARCH_BUDGET_MS, SearchRoute, fixture_keys, full_load, outcome, unbenchmarked};
 
 pub const ROUTES: &[SearchRoute] = &[
     SearchRoute {
@@ -75,8 +75,41 @@ pub const ROUTES: &[SearchRoute] = &[
         method: "POST",
         path: "/incidents/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        probe: |s| full_load(s.incidents().len()),
+        expected_over_budget: false,
+        // The handler's query-layer reads (`search::remaining::incidents_layer`):
+        // the capped key-only count, the first page's keys, then that page's
+        // rows only.
+        probe: |s| {
+            use nanobpmn_read_model::RowPushdown;
+            use nanobpmn_read_model::query::resources::remaining::INCIDENTS;
+            use nanobpmn_read_model::query::{QuerySpec, ReadOptions, RowBudget};
+            const TOTAL_CAP: usize = 10_000;
+            let read = |limit: usize| {
+                s.select_keys(
+                    &INCIDENTS,
+                    &QuerySpec {
+                        limit,
+                        ..QuerySpec::default()
+                    },
+                    ReadOptions {
+                        budget: RowBudget(limit + 2),
+                        explain: false,
+                    },
+                    &mut |_, _, _| Ok(true),
+                )
+                .expect("incident keys over the fixture")
+            };
+            let (_, count) = read(TOTAL_CAP);
+            let (page, stats) = read(PAGE as usize);
+            let rows = s.incidents_matching(&RowPushdown {
+                keys: Some(page.items.iter().map(|k| *k as u64).collect()),
+                ..RowPushdown::default()
+            });
+            outcome(
+                (count.rows_scanned + stats.rows_scanned) as usize + rows.len(),
+                rows.len(),
+            )
+        },
     },
     SearchRoute {
         operation_id: "searchResources",
