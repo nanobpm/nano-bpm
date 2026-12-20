@@ -28044,10 +28044,27 @@ impl ServerImpl {
                 .peer_addr(me as u32)
                 .unwrap_or("")
                 .to_string();
-            if let Ok(link) = self.peers.link(incumbent).await {
+            if let Some(link) = self.handoff_request_link(incumbent).await {
                 link.send_request_handoff(partition, me, addr).await.ok();
             }
         }
+    }
+
+    /// The link to send a `RequestHandoff` to `incumbent` on, only if the
+    /// incumbent advertises
+    /// [`FEATURE_HANDOFF_RESERVATION`](nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION).
+    /// A legacy incumbent ignores the requester's epoch reservation and would
+    /// complete at `its epoch + 1`, which can reuse an `(epoch, requester)` pair
+    /// the requester already formed (#3479 review). So fail closed: an
+    /// unreachable or legacy incumbent gets no request and keeps leading until
+    /// it is upgraded.
+    pub(crate) async fn handoff_request_link(
+        &self,
+        incumbent: u32,
+    ) -> Option<crate::peer::PeerLink> {
+        let link = self.peers.link(incumbent).await.ok()?;
+        link.supports(nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION)
+            .then_some(link)
     }
 
     /// Switch the runtime SLA mode from an operator action on THIS node (the

@@ -23313,6 +23313,37 @@ async fn handoff_is_declined_for_a_requester_without_the_reservation_capability(
     .await;
 }
 
+/// #3479 review: an upgraded requester must not send `RequestHandoff` to a
+/// legacy incumbent (no `FEATURE_HANDOFF_RESERVATION`): it would ignore the
+/// requester's epoch reservation and could reuse an already-formed
+/// `(epoch, requester)` pair. Only a capable incumbent gets the request.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_request_is_withheld_from_a_legacy_incumbent() {
+    let (node0, node1, node2, handles, _owner_addr) = boot_handoff_incumbent().await;
+    let legacy: Vec<&str> = nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES
+        .iter()
+        .copied()
+        .filter(|f| *f != nano_falcon_protocol::cluster_join::FEATURE_HANDOFF_RESERVATION)
+        .collect();
+    node0.peers.seed_link_with_features(1, &legacy).await;
+    assert!(
+        node0.handoff_request_link(1).await.is_none(),
+        "a legacy incumbent gets no hand-off request"
+    );
+    node0
+        .peers
+        .seed_link_with_features(
+            1,
+            nano_falcon_protocol::cluster_join::LOCAL_CLUSTER_FEATURES,
+        )
+        .await;
+    assert!(
+        node0.handoff_request_link(1).await.is_some(),
+        "a capable incumbent does get the hand-off request"
+    );
+    assert_handoff_withheld_and_shutdown(node0, node1, node2, handles, "a legacy incumbent").await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn recovery_tick_hands_off_a_boot_deferred_partition_from_the_epoch_map() {
     // Phase E (boot-as-receiver): a rejoining owner that deferred forming its own
