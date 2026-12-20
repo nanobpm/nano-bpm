@@ -2438,7 +2438,7 @@ import {
   LEDGER_MAX_BODY_CHARS,
 } from "./intermittent-tests.mjs";
 
-const ref3659 = (n, branch, date = "2026-12-17") => ({ url: `https://github.com/o/r/actions/runs/${n}`, branch, sha: `s${n}`, event: "push", onBase: true, date });
+const ref3659 = (n, branch, date = "2026-12-17") => ({ url: `https://github.com/o/r/actions/runs/${n}`, branch, headRepo: "o/r", sha: `s${n}`, event: "push", onBase: true, date });
 const T1 = { name: "a::flaky", file: "tests/a.test.mjs" };
 const T2 = { name: "a::flaky2", file: "tests/a.test.mjs" };
 
@@ -2633,6 +2633,11 @@ test("#3841: the same branch name in two repositories counts as two branches", (
   const { headRepo: _drop, ...legacy } = fork;
   assert.equal(recurs([base, legacy], "main"), false);
   assert.equal(recurs([legacy, base, fork], "main"), true);
+  // A legacy-only branch never counts, beside a known branch or another legacy one.
+  const { headRepo: _d2, ...legacyY } = ref3659(4, "feat/y");
+  const { headRepo: _d3, ...legacyZ } = ref3659(5, "feat/z");
+  assert.equal(recurs([base, legacyY], "main"), false);
+  assert.equal(recurs([legacyY, legacyZ], "main"), false);
 });
 
 test("#3841: withRetry retries a bounded number of times, then warns and throws", () => {

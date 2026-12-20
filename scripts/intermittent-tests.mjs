@@ -1784,14 +1784,12 @@ export function recurs(runs, defaultBranch) {
   if (runs.some((r) => defaultBranch && r.onBase === true && r.branch === defaultBranch)) return true;
   // A branch is its head repository plus its name (#3841): the same name in a
   // fork and in the base repo is two branches. A legacy run without `headRepo`
-  // could be from any repo, so it never adds a branch of its own (fail closed).
-  const byName = new Map();
+  // could be from any repo, so it never counts as a branch (fail closed).
+  const pairs = new Set();
   for (const r of runs) {
-    if (!byName.has(r.branch)) byName.set(r.branch, new Set());
-    if (r.headRepo) byName.get(r.branch).add(String(r.headRepo).toLowerCase());
+    if (r.headRepo) pairs.add(`${String(r.headRepo).toLowerCase()}:${r.branch}`);
   }
-  let count = 0;
-  for (const repos of byName.values()) count += Math.max(1, repos.size);
+  const count = pairs.size;
   return count >= 2;
 }
 
