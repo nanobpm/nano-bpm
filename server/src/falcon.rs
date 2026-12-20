@@ -98,6 +98,7 @@ fn is_correlated_reply(frame: &ServerFrame) -> bool {
     match frame {
         ServerFrame::CommandResult { corr, .. } => *corr != 0,
         ServerFrame::CommandResultSlice { .. } => true,
+        ServerFrame::InstanceCompleted { corr, .. } => *corr != 0,
         _ => false,
     }
 }
@@ -326,7 +327,8 @@ impl Connection {
     /// credit grant) is dropped if the socket buffer is full (a slow consumer)
     /// or the connection is gone; it is re-sent or self-heals later.
     ///
-    /// A correlated reply (`CommandResult` / `CommandResultSlice` with a
+    /// A correlated reply (`CommandResult` / `CommandResultSlice` /
+    /// `InstanceCompleted` with a
     /// non-zero `corr`) is NEVER silently dropped (#3899): the caller is
     /// waiting on it and cannot tell "applied" from "not applied" without it.
     /// On a full buffer it waits for writer room on a detached task; if more
@@ -362,6 +364,11 @@ impl Connection {
                 "falcon: correlated replies backed up past the overflow bound; closing the connection rather than dropping a command result"
             );
             self.closed.store(true, Ordering::Relaxed);
+            // Wake the writer too: the reader may be parked in
+            // `send_committed` behind a stalled writer and never reach its
+            // `shutdown` check; the writer drops its receiver on disconnect,
+            // releasing every blocked send so the client sees the close.
+            self.disconnected.send_replace(true);
             self.shutdown.notify_one();
             return false;
         };
@@ -5577,6 +5584,92 @@ mod registry_tests {
         assert!(
             conn.closed.load(Ordering::Relaxed),
             "overflow must close, not drop"
+        );
+        assert!(
+            *conn.disconnected.subscribe().borrow(),
+            "overflow close must signal the writer so a stalled send is released"
+        );
+    }
+
+    /// #3899: an awaited instance's `InstanceCompleted` is a correlated reply
+    /// sent exactly once, so a full buffer must not drop it either.
+    #[tokio::test]
+    async fn correlated_instance_completed_survives_a_full_outbound_buffer() {
+        let (conn, mut rx) = test_connection_with_rx(79, 1);
+        assert!(conn.send(ServerFrame::Heartbeat));
+        assert!(!conn.send(ServerFrame::Heartbeat));
+        assert!(conn.send(ServerFrame::InstanceCompleted {
+            corr: 5,
+            process_instance_key: "1".into(),
+            process_completed: true,
+            variables: serde_json::Value::Null,
+        }));
+        let mut got = false;
+        for _ in 0..2 {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ServerFrame::InstanceCompleted { corr: 5, .. })) => {
+                    got = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(got, "the awaited completion was dropped by a full buffer");
+    }
+
+    /// #3899: the overflow-close path ends a writer stalled on a peer that
+    /// stopped reading, releasing a reader blocked in `send_committed`.
+    #[tokio::test(start_paused = true)]
+    async fn reply_overflow_close_releases_a_send_blocked_behind_a_stalled_writer() {
+        let (conn, rx) = test_connection_with_rx(80, 1);
+        let sink = Box::pin(futures_util::sink::unfold((), |(), _m: Message| {
+            std::future::pending::<Result<(), ()>>()
+        }));
+        let writer = tokio::spawn(writer_task(
+            Arc::new(AtomicBool::new(false)),
+            sink,
+            rx,
+            Arc::new(Notify::new()),
+            conn.disconnected.subscribe(),
+        ));
+        // Fill the buffer behind the stalled writer.
+        for _ in 0..8 {
+            conn.send(ServerFrame::Heartbeat);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!conn.send(ServerFrame::Heartbeat), "buffer is full");
+        let blocked = {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                conn.send_committed(ServerFrame::CommandResult {
+                    corr: 1,
+                    status: 200,
+                    body: None,
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!blocked.is_finished(), "the inline reply is blocked");
+        conn.reply_overflow
+            .store(REPLY_OVERFLOW_CAP, Ordering::Release);
+        assert!(!conn.send(ServerFrame::CommandResult {
+            corr: 2,
+            status: 200,
+            body: None,
+        }));
+        tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("writer stops on overflow close")
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(1), blocked)
+            .await
+            .expect("blocked send released")
+            .unwrap();
+        assert!(
+            !delivered,
+            "the blocked send fails: the client sees a disconnect"
         );
     }
 
