@@ -266,6 +266,22 @@ pub(crate) fn check_distributed_copy_fits(
 }
 
 impl ServerImpl {
+    /// [`check_distributed_copy_fits`] against THIS node's partition count and
+    /// replicated command limit. Run both at the originating gateway (fail
+    /// fast) and on the partition-0 leader that commits the write, so a
+    /// forwarded write is sized against the committing leader's own limit.
+    pub(crate) fn check_authoritative_copy_fits(
+        &self,
+        command: &Command,
+    ) -> Result<(), (u16, String)> {
+        check_distributed_copy_fits(
+            command,
+            self.engine.partition_count() as u64,
+            nano_server_raft::caller::current(),
+            crate::raft::replicated_command_limit_bytes(),
+        )
+    }
+
     /// Drains partition 0's pending distributions (see the module docs):
     /// applies each pending copy on every other partition, then acknowledges
     /// it on partition 0. Serialized per node, so a write and the resumer do

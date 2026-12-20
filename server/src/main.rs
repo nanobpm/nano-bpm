@@ -964,12 +964,7 @@ impl ServerImpl {
         }
         let (tenant, name) = cluster_variable_target(&command)
             .ok_or_else(|| (500, "not a cluster-variable command".to_string()))?;
-        crate::config_distribution::check_distributed_copy_fits(
-            &command,
-            self.engine.partition_count() as u64,
-            nano_server_raft::caller::current(),
-            crate::raft::replicated_command_limit_bytes(),
-        )?;
+        self.check_authoritative_copy_fits(&command)?;
         // Partition 0 commits the write and, on the node that writes it,
         // distributes it to every other partition (#3606: revisioned copies,
         // pending until acknowledged — see `config_distribution`).
@@ -1033,6 +1028,12 @@ impl ServerImpl {
         command: Command,
     ) -> Result<Option<nanobpmn_engine_core::ClusterVariable>, (u16, String)> {
         let authoritative = p == 0 && config_distribution::is_authoritative_config_write(&command);
+        if authoritative {
+            // #3606: the receiving leader re-checks the copy size against ITS
+            // OWN limit — a forwarded frame bypasses the gateway's check, and
+            // the gateway's cap may be larger than this leader's.
+            self.check_authoritative_copy_fits(&command)?;
+        }
         let record = self.commit_cluster_variable_local(p, command).await?;
         if authoritative {
             // #3606: the write recorded a pending distribution in the same

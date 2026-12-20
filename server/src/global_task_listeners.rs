@@ -234,12 +234,7 @@ impl ServerImpl {
         if global_listener_target(&command).is_none() {
             return Err((500, "not a global-listener command".to_string()));
         }
-        crate::config_distribution::check_distributed_copy_fits(
-            &command,
-            self.engine.partition_count() as u64,
-            nano_server_raft::caller::current(),
-            crate::raft::replicated_command_limit_bytes(),
-        )?;
+        self.check_authoritative_copy_fits(&command)?;
         // Partition 0 commits and distributes it (#3606, `config_distribution`).
         let record = self.apply_global_task_listener_on(0, command).await?;
         Ok(record)
@@ -287,6 +282,12 @@ impl ServerImpl {
     ) -> Result<Option<GlobalTaskListener>, (u16, String)> {
         let authoritative =
             p == 0 && crate::config_distribution::is_authoritative_config_write(&command);
+        if authoritative {
+            // #3606: the receiving leader re-checks the copy size against ITS
+            // OWN limit — a forwarded frame bypasses the gateway's check, and
+            // the gateway's cap may be larger than this leader's.
+            self.check_authoritative_copy_fits(&command)?;
+        }
         let record = self.commit_global_task_listener_local(p, command).await?;
         if authoritative {
             // #3606: drain the pending distribution this write recorded.
