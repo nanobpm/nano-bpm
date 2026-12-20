@@ -265,6 +265,51 @@ pub const INDEXES: &[IndexDecl] = &[
         ],
         where_clause: None,
     },
+    // Scope + state + creation time: an ACTIVE search on one instance or
+    // element instance sorted by creation time reads its page straight off
+    // the index, never the scope's resolved history or a temporary sort.
+    IndexDecl {
+        name: "qx_incidents_instance_state_created_key",
+        table: "incidents",
+        columns: &["instance_key", "state", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_instance_state_created_key_desc",
+        table: "incidents",
+        columns: &[
+            "instance_key",
+            "state",
+            "created_at_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_created_key",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "state",
+            "created_at_ms",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_created_key_desc",
+        table: "incidents",
+        columns: &[
+            "element_instance_key",
+            "state",
+            "created_at_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
 ];
 
 #[cfg(test)]
@@ -478,6 +523,33 @@ mod tests {
                 "{}: {plan:?}",
                 scope.field
             );
+            // The creation-time sorts must keep both predicates in the
+            // lookup and read in index order: neither the scope's resolved
+            // history nor a temporary sort is uncounted work.
+            for descending in [false, true] {
+                let spec = QuerySpec {
+                    predicates: vec![scope.clone(), active.clone()],
+                    sort: Some(Sort {
+                        field: "creationTime".into(),
+                        descending,
+                    }),
+                    limit: 1,
+                    ..QuerySpec::default()
+                };
+                let plan = s
+                    .with_read_conn(|c| explain_spec(c, &INCIDENTS, &spec))
+                    .unwrap();
+                assert!(
+                    plan.iter().any(|l| l.contains(constraint)),
+                    "{} creationTime desc={descending}: {plan:?}",
+                    scope.field
+                );
+                assert!(
+                    !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "{} creationTime desc={descending}: {plan:?}",
+                    scope.field
+                );
+            }
         }
     }
 
