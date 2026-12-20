@@ -185,3 +185,20 @@ on purpose: `list_secrets_impl` (reads the secret store, not the read model) and
   predicate the compiler cannot express exactly stays residual.
 - Phase 1 on the sharded gateway runs once per shard and merges, so each shard reads at most one
   page (plus residual chunks) per request.
+
+## Known limits (found while migrating the families, #3641)
+
+Read these before planning a migration onto the layer; each one cut a slice of #3641 short.
+
+- **`key_column` must be one unique `INTEGER` column.** It is the keyset tie-breaker and the
+  dedup key of `merge_key_pages` across shards. A table that is unique only by a composite or a
+  `TEXT` key (for example `decision_instances`, keyed by `(decision_evaluation_key, idx)`) cannot
+  be declared until the schema or the layer changes. `rowid` is not a substitute: it collides
+  across shards.
+- **No exact `totalItems`, no multi-field sort, no offset paging.** A route whose contract needs
+  any of these needs a layer extension first; plan that as its own slice.
+- **Aggregations (statistics routes) are not expressed by the layer.** A `GROUP BY` route needs
+  its own SQL over a declared index; it is not a by-product of the search migration.
+- **Never write through `with_read_conn`.** On file stores it hands out pooled read-only
+  connections; DDL such as `CREATE INDEX` goes through the writer at open
+  (`resources::apply_indexes`).
