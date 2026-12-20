@@ -102,7 +102,7 @@ test("every full-table read-model loader is guarded, including the long tail", (
 });
 
 test("LOADERS covers every argument-less Vec-returning ReadModel API (no drift)", async () => {
-  const { LOADERS } = await import("./unbounded-loader-guard.mjs");
+  const { LOADERS, NOT_TABLE_LOADERS } = await import("./unbounded-loader-guard.mjs");
   const { readdirSync, readFileSync, statSync } = await import("node:fs");
   const root = join(dirname(fileURLToPath(import.meta.url)), "..", "read-model", "src");
   const files = [];
@@ -117,9 +117,30 @@ test("LOADERS covers every argument-less Vec-returning ReadModel API (no drift)"
   const missing = new Set();
   for (const f of files) {
     const src = stripCfgTest(readFileSync(f, "utf8"));
-    for (const m of src.matchAll(/pub fn ([a-z_][a-z0-9_]*)\(&self\)\s*->\s*(?:Result<)?Vec</g)) {
-      if (!LOADERS.includes(m[1])) missing.add(m[1]);
+    for (const m of src.matchAll(/pub fn ([a-z_][a-z0-9_]*)\s*\(\s*&self\s*,?\s*\)\s*->\s*(?:[A-Za-z_:]*Result\s*<\s*)?Vec\s*</g)) {
+      if (!LOADERS.includes(m[1]) && !NOT_TABLE_LOADERS.includes(m[1])) missing.add(m[1]);
     }
   }
   assert.deepEqual([...missing], []);
+});
+
+test("a cfg(test) fn with a generic return type is masked whole", () => {
+  const src = [
+    "#[cfg(test)]",
+    "fn helper() -> Result<(), Error> { store.jobs(); Ok(()) }",
+    "fn h(m: HashMap<u8, u8>) { store.incidents(); }",
+  ].join("\n");
+  assert.deepEqual(findLoaderCalls(src), [{ loader: "incidents", line: 3 }]);
+});
+
+test("comments and whitespace between call tokens do not hide a loader", () => {
+  assert.deepEqual(findLoaderCalls("s.jobs(/* full history */);"), [{ loader: "jobs", line: 1 }]);
+  assert.deepEqual(findLoaderCalls("s.jobs/* c */();"), [{ loader: "jobs", line: 1 }]);
+  assert.deepEqual(findLoaderCalls("s.\n  jobs(\n  );"), [{ loader: "jobs", line: 2 }]);
+});
+
+test("qualified-Result and multiline loader signatures are inventoried", () => {
+  for (const l of ["try_process_instances_any", "try_decision_instances_with_archive"]) {
+    assert.deepEqual(findLoaderCalls(`fn h() { store.${l}(); }`), [{ loader: l, line: 1 }]);
+  }
 });

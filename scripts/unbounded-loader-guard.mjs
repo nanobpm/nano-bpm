@@ -43,7 +43,14 @@ export const LOADERS = [
   "message_correlation_definitions",
   "decision_requirements",
   "resources_meta",
+  "try_process_instances_any",
+  "try_decision_instances",
+  "try_decision_instances_with_archive",
+  "archived_correlated_message_subscriptions",
 ];
+
+/** Argument-less `Vec` APIs that return handles, not table rows (drift-check exemptions). */
+export const NOT_TABLE_LOADERS = ["connections"];
 
 /**
  * Ratchet baseline: `path -> { loader: max calls }` for non-test call sites
@@ -51,9 +58,9 @@ export const LOADERS = [
  * Tracked in the #3641 follow-up issue linked from the PR.
  */
 export const BASELINE = {
-  "server/src/instance_collection.rs": { process_instances: 3, incidents: 2, element_instances: 1 },
+  "server/src/instance_collection.rs": { try_process_instances_any: 1, process_instances: 3, incidents: 2, element_instances: 1 },
   "server/src/console_api.rs": { process_definitions: 2 },
-  "server/src/main.rs": { process_definitions: 1, jobs: 2, process_instances: 1, active_instance_candidates: 2 },
+  "server/src/main.rs": { try_process_instances_any: 1, try_decision_instances_with_archive: 1, process_definitions: 1, jobs: 2, process_instances: 1, active_instance_candidates: 2 },
   "server/src/mcp/processes_tools.rs": { process_definitions: 1, message_start_subscriptions: 1 },
   "server/src/search/agent_wait.rs": { message_subscriptions: 1 },
   "server/src/search/decisions.rs": { decision_instances: 1, decision_definitions: 1, decision_requirements: 1 },
@@ -142,12 +149,14 @@ export function stripCfgTest(src) {
   let m;
   while ((m = re.exec(code))) {
     let j = m.index + m[0].length;
-    let depth = 0; // ( and [
+    let depth = 0; // (, [ and generic <
     let end = code.length;
     for (; j < code.length; j++) {
       const ch = code[j];
-      if (ch === "(" || ch === "[") depth++;
+      const prev = code[j - 1];
+      if (ch === "(" || ch === "[" || ch === "<") depth++;
       else if (ch === ")" || ch === "]") depth--;
+      else if (ch === ">" && prev !== "-" && prev !== "=") depth = Math.max(0, depth - 1);
       else if (depth === 0 && (ch === ";" || ch === ",")) {
         end = j + 1;
         break;
@@ -181,14 +190,14 @@ export const NON_READ_MODEL_RECEIVERS = ["journal"];
 /** `[{ loader, line }]` calls of an unbounded read-model loader in `src`. */
 export function findLoaderCalls(src) {
   const code = maskLiterals(stripCfgTest(src));
-  const re = new RegExp(`\\.(${LOADERS.join("|")})\\(\\)`, "g");
+  const re = new RegExp(`\\.\\s*(${LOADERS.join("|")})\\s*\\(\\s*\\)`, "g");
   const out = [];
   let line = 1;
   let pos = 0;
   for (const m of code.matchAll(re)) {
     const receiver = /([A-Za-z_][A-Za-z0-9_]*)\s*$/.exec(code.slice(Math.max(0, m.index - 200), m.index));
     if (receiver && NON_READ_MODEL_RECEIVERS.includes(receiver[1])) continue;
-    const end = m.index + m[0].length;
+    const end = m.index + m[0].indexOf(m[1]);
     for (; pos < end; pos++) if (code.charCodeAt(pos) === 10) line++;
     out.push({ loader: m[1], line });
   }
