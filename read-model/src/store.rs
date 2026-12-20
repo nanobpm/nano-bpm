@@ -13768,6 +13768,7 @@ fn project_event(
         // no element instance and are not element-instance wait states.
         Event::MessageSubscriptionCreated {
             start_message_key: _,
+            process_id: _,
             subscription_key,
             instance_key,
             element_instance_key,
@@ -25128,6 +25129,7 @@ mod decision_deletion_tests {
             message_name: "m".into(),
             correlation_key: "k".into(),
             kind: MessageSubscriptionKind::IntermediateCatch,
+            process_id: None,
         };
         let correlate = |subscription_key, message_key| Event::MessageCorrelated {
             subscription_key,
@@ -27611,6 +27613,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A1".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         let subs = store.message_subscriptions();
@@ -27633,6 +27636,7 @@ mod element_instance_tests {
                 message_name: "Kickoff".to_string(),
                 correlation_key: String::new(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
@@ -27672,6 +27676,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A2".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
@@ -27693,6 +27698,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A3".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
@@ -27730,6 +27736,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "P1".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         let paced = |message_key| Event::RemoteMessageCorrelation {
@@ -27785,6 +27792,7 @@ mod element_instance_tests {
             message_name: "OrderPlaced".to_string(),
             correlation_key: "P1".to_string(),
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+            process_id: None,
         }
     }
 
@@ -27944,6 +27952,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         state
@@ -28400,6 +28409,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         let store = ReadStore::open(None).unwrap();
@@ -28449,6 +28459,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         let store = ReadStore::open(None).unwrap();
@@ -28514,6 +28525,7 @@ mod element_instance_tests {
                     message_name: "OrderPlaced".to_string(),
                     correlation_key: "A1".to_string(),
                     kind: MessageSubscriptionKind::IntermediateCatch,
+                    process_id: None,
                 },
             ])
             .unwrap();
@@ -28613,6 +28625,7 @@ mod element_instance_tests {
                     kind: MessageSubscriptionKind::NonInterruptingBoundary {
                         boundary_element_id: "b".to_string(),
                     },
+                    process_id: None,
                 },
                 &consumed(4001, 9),
             ])
@@ -28642,6 +28655,7 @@ mod element_instance_tests {
             kind: MessageSubscriptionKind::NonInterruptingBoundary {
                 boundary_element_id: "b".to_string(),
             },
+            process_id: None,
         };
         store
             .export(&[&deploy(), &created(), &sub, &consumed(4001, 9)])
@@ -28688,6 +28702,7 @@ mod element_instance_tests {
                     kind: MessageSubscriptionKind::NonInterruptingBoundary {
                         boundary_element_id: "b".to_string(),
                     },
+                    process_id: None,
                 },
                 &consumed(4001, 9),
             ])
@@ -28763,6 +28778,7 @@ mod element_instance_tests {
                     kind: MessageSubscriptionKind::NonInterruptingBoundary {
                         boundary_element_id: "b".to_string(),
                     },
+                    process_id: None,
                 },
                 &Event::RemoteMessageCorrelation {
                     subscription_key: sub_key,
@@ -28858,6 +28874,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A1".to_string(),
                 kind: kind.clone(),
+                process_id: None,
             },
             Event::RemoteMessageCorrelation {
                 subscription_key: sub_key,
@@ -31830,6 +31847,7 @@ mod element_instance_tests {
             message_name: "Ping".to_string(),
             correlation_key: "K1".to_string(),
             kind: esp(interrupting),
+            process_id: None,
         };
         let correlate = |key, message_key| Event::MessageCorrelated {
             subscription_key: key,
@@ -31965,6 +31983,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         state.signal_subscriptions.insert(
@@ -32076,6 +32095,7 @@ mod element_instance_tests {
                 kind: MessageSubscriptionKind::NonInterruptingBoundary {
                     boundary_element_id: "boundary".to_string(),
                 },
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);

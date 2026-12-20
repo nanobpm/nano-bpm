@@ -71,6 +71,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             correlation_key,
             kind,
             start_message_key,
+            process_id,
         } => {
             state.put_message_subscription(MessageSubscription {
                 key: *subscription_key,
@@ -83,6 +84,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                 kind: kind.clone(),
                 correlated_message_keys: Default::default(),
                 start_message_key: *start_message_key,
+                process_id: process_id.clone(),
                 awaiting_ack: None,
                 rescan_from: None,
                 resume_pending: false,
@@ -104,6 +106,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
             correlation_key,
             kind,
             start_message_key,
+            process_id,
             ..
         } => {
             state.put_message_subscription(MessageSubscription {
@@ -117,6 +120,7 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
                 kind: kind.clone(),
                 correlated_message_keys: Default::default(),
                 start_message_key: *start_message_key,
+                process_id: process_id.clone(),
                 awaiting_ack: None,
                 rescan_from: None,
                 resume_pending: false,

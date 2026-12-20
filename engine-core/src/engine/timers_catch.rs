@@ -51,6 +51,8 @@ impl Engine {
                 correlation_key,
                 kind,
                 start_message_key,
+                // The instance is local: authorization resolves it directly.
+                process_id: None,
             }
         } else {
             let delivery_key = self.mint_key();
@@ -64,6 +66,11 @@ impl Engine {
                 kind,
                 delivery_key,
                 start_message_key,
+                process_id: self
+                    .state
+                    .instances
+                    .get(&instance_key)
+                    .map(|i| i.process_id.clone()),
             }
         }
     }
