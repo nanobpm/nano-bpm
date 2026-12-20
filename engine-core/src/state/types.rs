@@ -5469,6 +5469,12 @@ impl State {
                 ix.live
                     .canceling_user_task_keys
                     .remove(&(t.instance_key, t.key));
+                if let Some((ik, eik)) = super::element_index::deferred_boundary_chain(t) {
+                    ix.live.deferred_boundary_chains.remove(&(ik, eik, t.key));
+                    ix.live
+                        .deferred_boundary_chains_by_task
+                        .remove(&(t.key, ik, eik));
+                }
             }
             keep
         });
