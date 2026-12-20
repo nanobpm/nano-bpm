@@ -205,7 +205,12 @@ impl ServerImpl {
                         drained = true;
                         break;
                     }
-                    DrainPageStep::Exhausted => break,
+                    DrainPageStep::Exhausted(barrier) => {
+                        // Check-only read: nothing is distributed, so its
+                        // durability is not observed (PR #3702 review).
+                        barrier.detach();
+                        break;
+                    }
                     DrainPageStep::Distribute(barrier) => barrier,
                 };
                 let durable =
@@ -351,18 +356,20 @@ impl ServerImpl {
 /// What one page read of the drain does next (PR #3702 review). Page
 /// `DISTRIBUTION_MAX_PAGES` is a check-only read: an empty backlog there
 /// means the earlier pages drained it; anything still pending is left to
-/// the resumer.
+/// the resumer. `Exhausted` hands the unused barrier back rather than
+/// dropping it: a pending journal `Commit` must be explicitly detached
+/// (dropping it is a debug drop bomb, #1855).
 #[derive(Debug, PartialEq, Eq)]
 enum DrainPageStep<B> {
     Drained,
-    Exhausted,
+    Exhausted(B),
     Distribute(B),
 }
 
 fn drain_page_step<B>(page: usize, barrier: Option<B>) -> DrainPageStep<B> {
     match barrier {
         None => DrainPageStep::Drained,
-        Some(_) if page >= DISTRIBUTION_MAX_PAGES => DrainPageStep::Exhausted,
+        Some(barrier) if page >= DISTRIBUTION_MAX_PAGES => DrainPageStep::Exhausted(barrier),
         Some(barrier) => DrainPageStep::Distribute(barrier),
     }
 }
@@ -406,9 +413,28 @@ mod tests {
         );
         assert_eq!(
             drain_page_step(DISTRIBUTION_MAX_PAGES, Some(())),
-            DrainPageStep::Exhausted
+            DrainPageStep::Exhausted(())
         );
         assert_eq!(drain_page_step::<()>(0, None), DrainPageStep::Drained);
+    }
+
+    /// PR #3702 review: no step may drop the barrier it was given (a pending
+    /// journal `Commit` is a debug drop bomb); every non-empty read hands it
+    /// back so the caller waits on or detaches it.
+    #[test]
+    fn drain_step_never_drops_a_pending_barrier() {
+        struct Bomb(bool);
+        impl Drop for Bomb {
+            fn drop(&mut self) {
+                assert!(self.0, "barrier dropped without being handled");
+            }
+        }
+        for page in [0, DISTRIBUTION_MAX_PAGES - 1, DISTRIBUTION_MAX_PAGES] {
+            match drain_page_step(page, Some(Bomb(false))) {
+                DrainPageStep::Drained => panic!("non-empty read reported drained"),
+                DrainPageStep::Exhausted(mut b) | DrainPageStep::Distribute(mut b) => b.0 = true,
+            }
+        }
     }
 
     #[test]
