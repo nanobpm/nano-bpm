@@ -1072,11 +1072,18 @@ function lexShell(text, start = 0, inSubst = false) {
   // Word starts are judged on the lexed output (continuations already joined),
   // so `foo\<newline>#bar` is one word; an escaped blank is not a break.
   let escapedAt = -1;
+  // Output offsets of backslash-escaped characters: an escaped word (`\\if`) is
+  // an ordinary command name, never a reserved word.
+  const escapedChars = new Set();
   const atWordStart = () => out.length === 0 || (out.length !== escapedAt && /[\s;|&()]/.test(out[out.length - 1]));
   // Command position: only there is `case`/`esac` a reserved word, not an argument.
   const atCommandStart = () => {
     const m = /(?:^|[\n;|&()])[ \t]*((?:[a-z]+|[{!])[ \t]+)?$/.exec(out);
-    return !!m && (!m[1] || /^(then|do|else|elif|if|while|until|[{!])[ \t]/.test(m[1]));
+    if (!m) return false;
+    if (!m[1]) return true;
+    const at = m.index + m[0].length - m[1].length;
+    for (let k = at; k < at + m[1].length; k++) if (escapedChars.has(k)) return false;
+    return /^(then|do|else|elif|if|while|until|[{!])[ \t]/.test(m[1]);
   };
   const blank = (s) => s.replace(/[\s\S]/g, '_');
   // The option prefix a quoted word contributes, given the (already emitted)
@@ -1106,8 +1113,10 @@ function lexShell(text, start = 0, inSubst = false) {
       // An escaped character is literal: a word character passes through
       // dequoted (`\-i` is `-i`, `\/` is `/`, `\.` is `.`, so a path
       // `/usr/bin\/sed` still names `sed`), anything else (`\;`, `\|`, `\&`, `\#`) is masked
-      // so it is neither a command boundary nor part of a command name.
-      out += /[\w./-]/.test(text[i + 1]) ? text[i + 1] : '\\_';
+      // to a single `_`, so it is neither a command boundary nor a word boundary
+      // (`sed\\;` is one word, not the command `sed`).
+      escapedChars.add(out.length);
+      out += /[\w./-]/.test(text[i + 1]) ? text[i + 1] : '_';
       i += 2; escapedAt = out.length;
     }
     else if (c === "'") {
@@ -1261,7 +1270,7 @@ test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', 
     'x="$(echo case in)"\nsed -i s/a/b/ f', "x=\"$(echo esac)\"\nsed -i s/a/b/ f",
     "x=\"$(case foo in\n case) echo;;\n bar) sed -i s/a/b/ f;;\nesac)\"",
     // escaped separators are literal, so the command after a real one is still found
-    "echo a \\| x; sed -i s/a/b/ f", "/usr/bin\\/sed -i s/a/b/ f", "/usr/bin/\\sed -i s/a/b/ f", "echo a\\;b; grep -P x f", "sed \\-i s/a/b/ f",
+    "echo a \\| x; sed -i s/a/b/ f", "x=\"$(\\if case in)\"\nsed -i s/a/b/ f", "/usr/bin\\/sed -i s/a/b/ f", "/usr/bin/\\sed -i s/a/b/ f", "echo a\\;b; grep -P x f", "sed \\-i s/a/b/ f",
     // quoted and `<<-` here-document delimiters: bodies are code and end at the delimiter
     "sh <<-'EOF'\n\tsed -i s/a/b/ f\n\tEOF", "sh <<\"EOF\"\nreadlink -f x\nEOF",
     "cat <<\\EOF\nhi\nEOF\nsed -i s/a/b/ f", "cat <<-EOF\n\thi\n\tEOF\nsed -i s/a/b/ f",
@@ -1287,7 +1296,7 @@ test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', 
     // a case statement's own words are not findings
     "case x in a) echo;; esac\necho \"$(case y in (b) echo ok;; esac)\"",
     // an escaped separator is not a command boundary
-    "echo a\\;sed -i", "echo a\\|grep -P x", "echo a\\&date -d now",
+    "echo a\\;sed -i", "echo sed\\; -i", "echo grep\\| -P x", "echo date\\& -d now", "echo a\\|grep -P x", "echo a\\&date -d now",
     // quoted, escaped and `<<-` delimiters end their bodies
     "cat <<-'EOF'\n\thi\n\tEOF\nmsg='do not use\nsed -i\nhere'", "cat <<\\EOF\nhi\nEOF\nmsg='do not use\nsed -i\nhere'",
     // nested quotes inside $(...) still mask literal text
