@@ -116,6 +116,12 @@ pub const T0_MS: i64 = 1_767_225_600_000;
 /// Process definitions the instances spread over.
 pub const DEFINITIONS: u64 = 8;
 
+/// Deployed versions seeded per process definition id. Version 1 carries key
+/// `1000 + def`, the key the seeded instances reference; later versions take
+/// keys from [`DEFINITION_VERSION_BASE`].
+pub const DEFINITION_VERSIONS: u64 = 4;
+pub const DEFINITION_VERSION_BASE: i64 = 1_000_000;
+
 /// Job types the jobs spread over.
 pub const JOB_TYPES: u64 = 16;
 
@@ -293,6 +299,28 @@ pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
                 format!("process-{def}"),
                 (1_000 + def).to_string(),
             ])?;
+        }
+    }
+    {
+        let mut pd = tx.prepare(
+            "INSERT INTO process_definitions (key, process_id, version, name, xml) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+        )?;
+        for def in 0..DEFINITIONS {
+            for v in 1..=DEFINITION_VERSIONS {
+                let key = if v == 1 {
+                    1_000 + def as i64
+                } else {
+                    DEFINITION_VERSION_BASE + (def * DEFINITION_VERSIONS + v) as i64
+                };
+                pd.execute(params![
+                    key,
+                    format!("process-{def}"),
+                    v as i64,
+                    format!("process {def}"),
+                    format!("<definitions id=\"process-{def}-v{v}\"/>"),
+                ])?;
+            }
         }
     }
     {

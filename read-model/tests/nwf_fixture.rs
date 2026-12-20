@@ -95,6 +95,13 @@ fn smoke_fixture_has_the_nwf_shape_and_is_deterministic() {
     // The production loaders read the fixture.
     assert_eq!(a.jobs().len() as u64, s.jobs);
     assert_eq!(a.element_instances().len() as u64, s.element_instances);
+    // The searchProcessDefinitions probe has definitions to search (#3861):
+    // every definition id, several versions each.
+    let defs = a.process_definitions();
+    assert_eq!(
+        defs.len() as u64,
+        fixture::DEFINITIONS * fixture::DEFINITION_VERSIONS
+    );
     // The task-scoped audit-log and agent-history reads the benchmark probes
     // find their rows.
     assert_eq!(

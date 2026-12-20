@@ -19,12 +19,18 @@ fn alice() -> Principal {
 }
 
 fn login(app_origin: Option<&str>) -> Arc<ConsoleLogin> {
+    login_with(app_origin, None)
+}
+
+/// [`login`] with `[security.console] console-origin` set to `console`.
+fn login_with(app_origin: Option<&str>, console: Option<&str>) -> Arc<ConsoleLogin> {
     let hash = crate::security::basic::hash_secret("pw-pw-pw-pw").unwrap();
     let users = format!("[[user]]\nusername = \"alice\"\nhash = \"{hash}\"\n");
     let store = Arc::new(UsersFile::parse(users.as_bytes()).unwrap());
     let basic = Arc::new(BasicProvider::new(store).unwrap());
     let mut cfg = SecurityConfig::default();
     cfg.console.app_origin = app_origin.map(str::to_string);
+    cfg.console.console_origin = console.map(str::to_string);
     ConsoleLogin::from_config(&cfg, Some(basic), None, &[])
         .unwrap()
         .unwrap()
@@ -589,9 +595,10 @@ fn handoff_tokens_are_single_use_app_bound_and_expire() {
         "consumed on mismatch"
     );
 
-    let t = mint(&apps, &n.id, "acme", 1_000).unwrap();
+    // Elapsed time never runs backward: the steps above already read 1_001.
+    let t = mint(&apps, &n.id, "acme", 1_001).unwrap();
     assert!(
-        redeem(&apps, &t, "acme", 1_000 + HANDOFF_TTL_SECS).is_none(),
+        redeem(&apps, &t, "acme", 1_001 + HANDOFF_TTL_SECS).is_none(),
         "expired"
     );
 
@@ -1507,10 +1514,14 @@ async fn signed_out_handoff_offers_top_level_sign_in() {
     assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
     let page = body(r).await;
     let href = format!(
-        "{}?return=/console/apps/acme\" target=\"_blank\" rel=\"noopener noreferrer\"",
+        "href=\"{}?return=/console/apps/acme\"",
         console_login::LOGIN_PATH
     );
     assert!(page.contains(&href), "{page}");
+    assert!(
+        page.contains("target=\"_blank\" rel=\"noopener noreferrer\""),
+        "{page}"
+    );
     // The console frames apps with a sandbox that omits
     // `allow-top-navigation`, so a `_top` link would be blocked even on click.
     assert!(!page.contains("_top"), "{page}");
@@ -2450,4 +2461,324 @@ async fn app_view_redirect_into_the_handoff_keeps_a_same_origin_referrer() {
     let r = send(&app, get(CONSOLE_HOST, &start, Some(&cookie))).await;
     assert_eq!(r.status(), StatusCode::SEE_OTHER);
     assert_eq!(r.headers()[header::REFERRER_POLICY], "no-referrer");
+}
+
+/// #3747: handoff and first-time credential deadlines are monotonic. A wall
+/// clock stepped backward while elapsed time advances past the TTL never
+/// keeps an unused handoff (or its first-time bootstrap) valid.
+#[test]
+fn handoff_deadlines_ignore_a_wall_clock_stepped_backward() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(10_000)));
+    let sid = console.create_at(alice(), None, 5_000).unwrap().id;
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let at = |wall, mono| Now { wall, mono };
+    let h = apps
+        .mint(&sid, "acme", "https://c.example.com", at(5_000, 100))
+        .unwrap();
+    // Wall time rolled back an hour; elapsed time is past the TTL.
+    let rolled = at(5_000 - 3_600, 100 + HANDOFF_TTL_SECS);
+    assert_eq!(
+        apps.bind_begin(&h, "acme", None, rolled),
+        Err(BindRefusal::Invalid),
+        "expired by elapsed time"
+    );
+    // Within the TTL by elapsed time, even with the wall clock rolled back.
+    let h = apps
+        .mint(&sid, "acme", "https://c.example.com", rolled)
+        .unwrap();
+    let (_, _, boot, is_boot) = apps
+        .bind_begin(&h, "acme", None, at(5_000 - 3_600, 101 + HANDOFF_TTL_SECS))
+        .unwrap();
+    assert!(is_boot);
+    // The first-time bootstrap lapses by elapsed time too.
+    let later = at(1_000, 100 + 3 * HANDOFF_TTL_SECS);
+    let h = apps
+        .mint(&sid, "acme", "https://c.example.com", later)
+        .unwrap();
+    let (_, _, boot2, _) = apps.bind_begin(&h, "acme", None, later).unwrap();
+    assert_ne!(boot, boot2, "a lapsed bootstrap is never reused");
+}
+
+/// #3747: deadlines are assigned under the queue lock from a reading no
+/// earlier than any before it, so the expiry queue stays in order even when
+/// a caller's clock reading is older than one already used.
+#[test]
+fn handoff_expiry_queue_stays_ordered_under_out_of_order_readings() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(10_000)));
+    let sid = console.create_at(alice(), None, 5_000).unwrap().id;
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    for mono in [50, 40, 60, 10] {
+        apps.mint(
+            &sid,
+            "acme",
+            "https://c.example.com",
+            Now { wall: 5_000, mono },
+        )
+        .unwrap();
+    }
+    let h = apps.handoffs.lock().unwrap();
+    let deadlines: Vec<u64> = h.expiry.iter().map(|(at, _)| *at).collect();
+    let mut sorted = deadlines.clone();
+    sorted.sort_unstable();
+    assert_eq!(deadlines, sorted);
+}
+
+/// Runs a whole handoff for console session `sid` at `console_origin` from a
+/// browser holding app credential `existing`; returns the credential granted.
+fn handoff_from(
+    apps: &AppSessions,
+    sid: &str,
+    console_origin: &str,
+    existing: Option<&str>,
+    now: u64,
+) -> Result<String, BindRefusal> {
+    let h = apps.mint_at(sid, "acme", console_origin, now).unwrap();
+    let (back, _, cred, boot) = apps.bind_begin(&h, "acme", existing, Now::same(now))?;
+    let token = apps.issue_at(&back, sid, "acme", now).unwrap();
+    let (granted, _) = if boot {
+        apps.redeem_with(&token, "acme", existing, Some(&cred), Now::same(now))
+    } else {
+        apps.redeem_with(&token, "acme", Some(&cred), None, Now::same(now))
+    }
+    .unwrap();
+    Ok(granted)
+}
+
+/// #3747: one browser signed in to two console hostnames shares one
+/// app-origin credential. Opening an app from the second console must never
+/// replace it, so an app frame still open in the first console can never
+/// act as the second console's account.
+#[test]
+fn a_second_console_hostname_cannot_take_over_the_app_credential() {
+    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(10_000)));
+    let a = console.create_at(alice(), None, 1_000).unwrap().id;
+    let b = console.create_at(alice(), None, 1_000).unwrap().id;
+    let apps = AppSessions::new(
+        AppOrigin::parse("https://apps.example.com").unwrap(),
+        Arc::clone(&console),
+    );
+    let cred = handoff_from(&apps, &a, "https://one.example.com", None, 1_000).unwrap();
+    let (_, key_a) = apps.lookup_at(&cred, "acme", 1_000).unwrap();
+    assert_eq!(
+        handoff_from(&apps, &b, "https://two.example.com", Some(&cred), 1_001),
+        Err(BindRefusal::OtherConsole("https://one.example.com".into()))
+    );
+    let (_, still) = apps.lookup_at(&cred, "acme", 1_001).unwrap();
+    assert_eq!(still, key_a, "the first console's frame keeps its account");
+
+    // Once the first console session ends, the second may take over.
+    console.remove(&a);
+    let next = handoff_from(&apps, &b, "https://two.example.com", Some(&cred), 1_002).unwrap();
+    assert_ne!(next, cred);
+    // A new session on the same console hostname (re-login) is not refused.
+    let c = console.create_at(alice(), None, 1_003).unwrap().id;
+    let again = handoff_from(&apps, &c, "https://two.example.com", Some(&next), 1_003).unwrap();
+    // Spellings of the same console origin (default port, host casing) are
+    // the same console, not a foreign one, while the other session is live.
+    for (i, alias) in ["https://two.example.com:443", "https://TWO.Example.com"]
+        .into_iter()
+        .enumerate()
+    {
+        let at = 1_004 + i as u64;
+        let d = console.create_at(alice(), None, at).unwrap().id;
+        assert!(
+            handoff_from(&apps, &d, alias, Some(&again), at).is_ok(),
+            "{alias}"
+        );
+    }
+}
+
+/// #3747: a signed-out deep link carries its validated landing path through
+/// sign-in to the SPA's app view; the app root and anything outside the
+/// app's namespace return to the bare app view.
+#[test]
+fn signed_out_return_carries_the_validated_deep_link() {
+    assert_eq!(
+        signed_out_return(
+            "acme",
+            "/console/app-view/acme/orders/7?tab=a&x=https://e.example.com#/r"
+        ),
+        "/console/apps/acme?next=%2Fconsole%2Fapp-view%2Facme%2Forders%2F7%3Ftab%3Da%26x%3Dhttps%3A%2F%2Fe.example.com%23%2Fr"
+    );
+    assert_eq!(
+        signed_out_return("acme", "/console/app-view/acme/"),
+        "/console/apps/acme"
+    );
+    for bad in [
+        "/console/app-view/other/x",
+        "/console/auth/logout",
+        "/console/app-view/acme/../../api",
+        "//evil.example.com/",
+    ] {
+        assert_eq!(
+            signed_out_return("acme", bad),
+            "/console/apps/acme",
+            "{bad}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn signed_out_handoff_returns_to_the_deep_link() {
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let r = send(
+        &app,
+        get(
+            CONSOLE_HOST,
+            "/console/auth/app-handoff/acme?next=%2Fconsole%2Fapp-view%2Facme%2Forders%2F7",
+            None,
+        ),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let page = body(r).await;
+    let ret = console_login::query_encode(
+        "/console/apps/acme?next=%2Fconsole%2Fapp-view%2Facme%2Forders%2F7",
+    );
+    assert!(page.contains(&html_escape(&ret)), "{page}");
+}
+
+/// #3747: a deep link whose percent-encoded return exceeds the login
+/// return budget keeps the app selected instead of falling back to the
+/// default console route; one just inside the budget is carried whole.
+#[test]
+fn signed_out_return_budgets_the_encoded_deep_link() {
+    let base = "/console/app-view/acme/";
+    let fixed = "/console/apps/acme?next=".len() + "%2Fconsole%2Fapp-view%2Facme%2F".len();
+    let fit = (console_login::MAX_RETURN_LEN - fixed) / 3;
+    let ok = format!("{base}{}", "~".repeat(fit * 3));
+    let r = signed_out_return("acme", &ok);
+    assert!(r.starts_with("/console/apps/acme?next="), "{r}");
+    assert!(r.len() <= console_login::MAX_RETURN_LEN);
+    // `?` encodes to three bytes: 2000 of them blow the budget, yet the
+    // destination itself is within `sanitize_next`'s limit.
+    let long = format!("{base}x{}", "?".repeat(2000));
+    assert_eq!(sanitize_next("acme", Some(&long)), long);
+    assert_eq!(signed_out_return("acme", &long), "/console/apps/acme");
+}
+
+/// #3747: the signed-out sign-in page carries the frame's URL fragment into
+/// the nested `next` with a script its CSP allows by hash, alone.
+#[tokio::test]
+async fn sign_in_page_preserves_the_fragment_with_a_hashed_script() {
+    use base64::Engine as _;
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let r = send(
+        &app,
+        get(CONSOLE_HOST, "/console/auth/app-handoff/acme", None),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let csp = r
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let page = body(r).await;
+    let script = sign_in_script();
+    assert!(script.contains("location.hash"));
+    assert!(
+        page.contains(&format!("<script>{script}</script>")),
+        "{page}"
+    );
+    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script.as_bytes()));
+    assert!(
+        csp.contains(&format!("script-src 'sha256-{hash}';")),
+        "{csp}"
+    );
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(
+        page.contains("data-next=\"/console/app-view/acme/\""),
+        "{page}"
+    );
+    assert!(page.contains("data-base=\"/console/apps/acme\""), "{page}");
+}
+
+/// Step 1 from the console at `host` with session `cookie`: its status and
+/// body.
+async fn start_from(app: &axum::Router, host: &str, cookie: Option<&str>) -> (StatusCode, String) {
+    let r = send(app, get(host, "/console/auth/app-handoff/acme", cookie)).await;
+    let status = r.status();
+    (status, body(r).await)
+}
+
+/// #3747: one app origin holds one credential cookie per browser, so only
+/// the configured console origin may hand off to it; any other console
+/// hostname is refused with a page naming the canonical one.
+#[tokio::test]
+async fn only_the_configured_console_origin_hands_off() {
+    let login = login_with(
+        Some("https://apps.example.com"),
+        Some("https://Console.Example.com"),
+    );
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let (status, page) = start_from(&app, "other.example.com", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(page.contains("https://console.example.com"), "{page}");
+    // Signed out on another hostname: still refused, never a sign-in offer.
+    let (status, _) = start_from(&app, "other.example.com", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // The canonical origin, also with its default port spelled out.
+    for host in [CONSOLE_HOST, "console.example.com:443"] {
+        let (status, page) = start_from(&app, host, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{host}: {page}");
+    }
+}
+
+/// #3747: unset, the first signed-in handoff start pins its console origin;
+/// a signed-out start pins nothing.
+#[tokio::test]
+async fn the_first_signed_in_console_origin_is_pinned_when_unset() {
+    let login = login(Some("https://apps.example.com"));
+    let apps = login.app_sessions().unwrap();
+    let app = gateway(&login);
+    let (status, _) = start_from(&app, "other.example.com", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(apps.console_origin(), None);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let (status, _) = start_from(&app, CONSOLE_HOST, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        apps.console_origin().as_deref(),
+        Some("https://console.example.com")
+    );
+    let (status, page) = start_from(&app, "other.example.com", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(page.contains("https://console.example.com"), "{page}");
+    let (status, _) = start_from(&app, CONSOLE_HOST, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+}
+
+#[test]
+fn console_origin_config_is_validated() {
+    let check = |app: Option<&str>, console: &str| {
+        let mut cfg = crate::security::config::FileConfig::default();
+        cfg.security.console.app_origin = app.map(str::to_string);
+        cfg.security.console.console_origin = Some(console.to_string());
+        cfg.validate()
+    };
+    let app = Some("https://apps.example.com");
+    assert!(check(app, "https://console.example.com").is_ok());
+    for (a, c) in [
+        (None, "https://console.example.com"),
+        (app, "https://apps.example.com:8443"),
+        (app, "https://console.example.com/console"),
+        (app, "http://console.example.com"),
+        (app, "not a url"),
+    ] {
+        let err = check(a, c).unwrap_err().to_string();
+        assert!(err.contains("console-origin"), "{c}: {err}");
+    }
 }
