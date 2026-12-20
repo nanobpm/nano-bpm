@@ -35224,13 +35224,21 @@ impl ServerImpl {
         // `ExportingPhase` frame (which carries the original caller) are
         // both covered; a refused caller learns nothing about the phase.
         let caller = nano_server_storage::caller_scope::engine_caller();
+        // `try_with`, not `with`: an engine actor that dies mid-recovery must
+        // surface as 503, never unwind the HTTP request or peer reader.
         handle
-            .with(move |j| {
+            .try_with(move |j| {
                 j.engine()
                     .authorized_exporting_phase(caller.as_ref())
                     .map_err(|e| (e.problem_kind().status(), e.to_string()))
             })
             .await
+            .unwrap_or_else(|| {
+                Err((
+                    503,
+                    format!("exporting status unavailable: partition {p} engine is unavailable"),
+                ))
+            })
     }
 
     /// `POST /v2/clock/reset` (#3206): reset the engine clock to system time.

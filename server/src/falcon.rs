@@ -3120,7 +3120,9 @@ async fn handle_client_frame_body(
                     body: Some(Value::String(message)),
                 },
             };
-            conn.send(reply);
+            // A committed phase change: wait for writer room, never drop the
+            // reply (a dropped one turns a successful pause into a 503).
+            conn.send_committed(reply).await;
         }
         ClientFrame::ApplyResourceDeletion {
             corr,
