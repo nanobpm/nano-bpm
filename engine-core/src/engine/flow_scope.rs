@@ -350,18 +350,7 @@ impl Engine {
         let Some(instance) = self.state.instances.get(&instance_key) else {
             return Vec::new();
         };
-        let mut result = Vec::new();
-        let mut stack = vec![scope_eik];
-        while let Some(parent) = stack.pop() {
-            for (child, p) in &instance.scopes {
-                if *p == parent {
-                    result.push(*child);
-                    stack.push(*child);
-                }
-            }
-        }
-        result.sort_unstable();
-        result
+        scope_tree_descendants(&instance.scopes, scope_eik)
     }
 
     /// The active element instances of flow-scope element `flow_scope_id`
@@ -477,6 +466,31 @@ impl Engine {
     }
 }
 
+/// Every key nested (transitively) under `root` in the child → parent map
+/// `scopes`, sorted. One pass inverts the map into a parent-sorted child list
+/// and the walk then range-scans only each visited parent's children, so the
+/// cost is O(S log S) in the map size, not O(S) per visited member (#3612
+/// review: an interrupting boundary's teardown chunks re-enumerate a scope
+/// per chunk).
+fn scope_tree_descendants(scopes: &BTreeMap<Key, Key>, root: Key) -> Vec<Key> {
+    let mut by_parent: Vec<(Key, Key)> = scopes.iter().map(|(c, p)| (*p, *c)).collect();
+    by_parent.sort_unstable();
+    let mut result = Vec::new();
+    let mut stack = vec![root];
+    while let Some(parent) = stack.pop() {
+        let start = by_parent.partition_point(|(p, _)| *p < parent);
+        for (p, child) in by_parent.get(start..).unwrap_or_default() {
+            if *p != parent {
+                break;
+            }
+            result.push(*child);
+            stack.push(*child);
+        }
+    }
+    result.sort_unstable();
+    result
+}
+
 #[cfg(test)]
 #[allow(
     clippy::unwrap_used,
@@ -486,6 +500,45 @@ impl Engine {
 mod tests {
     use super::*;
     use crate::model::ProcessBuilder;
+
+    /// #3612 review: the indexed walk equals the naive per-parent scan it
+    /// replaced, on every forest of up to 6 nodes (each node's parent is a
+    /// lower key or the root `0`) and every root.
+    #[test]
+    fn scope_tree_descendants_matches_the_naive_scan() {
+        fn naive(scopes: &BTreeMap<Key, Key>, root: Key) -> Vec<Key> {
+            let mut result = Vec::new();
+            let mut stack = vec![root];
+            while let Some(parent) = stack.pop() {
+                for (child, p) in scopes {
+                    if *p == parent {
+                        result.push(*child);
+                        stack.push(*child);
+                    }
+                }
+            }
+            result.sort_unstable();
+            result
+        }
+        const N: u64 = 6;
+        // Node k (1..=N) picks a parent in 0..k: N! forests.
+        let total: u64 = (1..=N).product();
+        for mut code in 0..total {
+            let mut scopes = BTreeMap::new();
+            for k in 1..=N {
+                let parent = code % k;
+                code /= k;
+                scopes.insert(k as Key, parent as Key);
+            }
+            for root in 0..=N as Key {
+                assert_eq!(
+                    scope_tree_descendants(&scopes, root),
+                    naive(&scopes, root),
+                    "{scopes:?} from {root}"
+                );
+            }
+        }
+    }
 
     /// `outer` sub-process containing `inner` sub-process containing task `t`;
     /// plus a root-level task `r`.

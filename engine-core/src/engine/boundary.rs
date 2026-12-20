@@ -1188,7 +1188,7 @@ impl Engine {
 
     /// Appends the [`Event::ScopedCompensationCleared`] for a scope teardown
     /// of `scope_eik` (see [`Self::scope_teardown_events`]).
-    fn push_scoped_compensation_cleared(
+    pub(crate) fn push_scoped_compensation_cleared(
         &self,
         events: &mut Vec<Event>,
         instance_key: Key,

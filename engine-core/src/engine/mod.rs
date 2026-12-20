@@ -350,6 +350,12 @@ pub struct Engine {
     /// recipient at quiescence while the command's measured output is below
     /// the budget. Per-command scratch: cleared by every `plan_command_at`.
     pending_signal_delivery: Option<Box<fanout::PendingSignalDelivery>>,
+    /// `(instance_key, element_instance_key)` of the containers whose
+    /// `ElementTerminating` a scope-teardown continuation cleared during
+    /// this command had already journaled (#3559 review), so the trigger it
+    /// clears for does not journal it twice. Per-command scratch: cleared
+    /// by every `clear_command_scratch`.
+    announced_terminating: BTreeSet<(Key, Key)>,
     /// Open conditional subscriptions grouped by instance, built lazily while a
     /// byte-bounded signal chunk drains (r4908279999), so each recipient's
     /// conditional re-evaluation visits only its own instance's subscriptions
