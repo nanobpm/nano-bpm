@@ -1603,6 +1603,32 @@ impl ReadModel {
             .sum()
     }
 
+    /// [`Self::restore_live_completed`], reporting whether EVERY shard's
+    /// repair committed (#3723): `(restored, complete)`. `restored` counts the
+    /// rows of the shards that did commit; `complete == false` means at least
+    /// one shard hit a storage error and rolled back, so the caller must keep
+    /// the repair pending and retry (the repair is idempotent).
+    pub fn try_restore_live_completed(
+        &self,
+        live: &std::collections::BTreeSet<Key>,
+    ) -> (usize, bool) {
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); self.shards.len()];
+        for &k in live {
+            if let Some(&i) = self.slot_by_partition.get(&partition_of(k)) {
+                per_shard[i].push(k);
+            }
+        }
+        let mut restored = 0usize;
+        let mut complete = true;
+        for (s, keys) in self.shards.iter().zip(per_shard.iter()) {
+            match s.try_restore_live_completed(keys) {
+                Ok(n) => restored = restored.saturating_add(n),
+                Err(_) => complete = false,
+            }
+        }
+        (restored, complete)
+    }
+
     /// Every shard's `Active` row keys, grouped by owning shard — the retire
     /// candidates for [`Self::reconcile_orphaned_active`]; capture BEFORE the
     /// live set (#3106).

@@ -7648,37 +7648,40 @@ impl ReadStore {
     /// leaves those at 0). Historical completions are never touched: they
     /// are absent from `live`. Returns the number of rows restored.
     pub fn restore_live_completed(&self, live: &[Key]) -> usize {
+        self.try_restore_live_completed(live).unwrap_or(0)
+    }
+
+    /// [`Self::restore_live_completed`], but a storage failure (opening or
+    /// committing the transaction, a failed row update, or reopening a
+    /// sweep-resolved incident) is an `Err` rather than "restored nothing", so
+    /// a deferred repair can stay pending and retry (#3723). On `Err` the
+    /// transaction is rolled back: no row changed.
+    pub fn try_restore_live_completed(&self, live: &[Key]) -> rusqlite::Result<usize> {
         if live.is_empty() {
-            return 0;
+            return Ok(0);
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = match conn.transaction() {
-            Ok(t) => t,
-            Err(_) => return 0,
-        };
+        let tx = conn.transaction()?;
         let active = instance_state_code(ProcessInstanceState::Active);
         let completed = instance_state_code(ProcessInstanceState::Completed);
         let mut restored = 0usize;
         for k in live {
-            if let Ok(1) = tx.cexecute(
+            let changed = tx.cexecute(
                 "UPDATE process_instances SET state = ?2, sweep_retired = 0, end_date_ms = NULL \
                  WHERE key = ?1 AND state = ?3",
                 params![*k as i64, active, completed],
-            ) {
+            )?;
+            if changed == 1 {
                 restored += 1;
-                if reopen_sweep_resolved_incidents(&tx, *k as i64).is_err() {
-                    return 0;
-                }
+                reopen_sweep_resolved_incidents(&tx, *k as i64)?;
             }
         }
-        if tx.commit().is_err() {
-            return 0;
-        }
+        tx.commit()?;
         if restored > 0 {
             self.count_active_on(&conn);
         }
-        restored
+        Ok(restored)
     }
 
     /// One page of process instances, newest first (`key DESC` — keys are
@@ -21777,6 +21780,42 @@ mod definition_xml_tests {
         // Idempotent.
         assert_eq!(store.restore_live_completed(&[10]), 0);
         assert_eq!(store.active_instance_count(), 1);
+    }
+
+    /// #3723 review: a storage failure mid-repair is an `Err` (not "restored
+    /// nothing"), and rolls the whole repair back, so a deferred repair stays
+    /// pending and retries instead of being cleared as done.
+    #[test]
+    fn try_restore_live_completed_reports_storage_errors_and_rolls_back() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(10)]).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE process_instances SET state = ?2 WHERE key = ?1",
+                rusqlite::params![
+                    10i64,
+                    super::instance_state_code(ProcessInstanceState::Completed)
+                ],
+            )
+            .unwrap();
+        // Make the incident reopen (run for every restored row) fail.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DROP TABLE incidents", [])
+            .unwrap();
+        assert!(store.try_restore_live_completed(&[10]).is_err());
+        assert_eq!(store.restore_live_completed(&[10]), 0);
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Completed),
+            "a failed repair must roll back"
+        );
     }
 
     /// #3707 review: a genuine completion or termination arriving after the

@@ -4735,15 +4735,17 @@ impl ServerImpl {
         for feature in inbound_requirements {
             self.peers.require_feature(feature).await;
         }
-        // #3723: remember the leader's commit so a fresh receiver joins the
-        // orphan sweep only once applied through it.
-        part.observe_leader_commit(&req);
+        // #3723: the leader's commit, recorded below only if Raft accepts the
+        // request, so a fresh receiver joins the orphan sweep only once
+        // applied through it.
+        let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
             crate::raft_net::dispatch(&part.raft, req)
                 .await
                 .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
         )?;
+        part.observe_leader_commit(leader_commit, &resp);
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }
@@ -29505,19 +29507,33 @@ impl ServerImpl {
             let inflight = Arc::clone(&self.inflight);
             // The gauge delta is published inside the engine closure, before a
             // restored instance can complete and its exporter decrement run.
-            let Some(restored) = handle
+            let Some((restored, complete)) = handle
                 .try_with(move |journal| {
-                    restore_then_publish(&inflight, adjusts, || {
+                    let mut complete = true;
+                    let restored = restore_then_publish(&inflight, adjusts, || {
                         let mut live = std::collections::BTreeSet::new();
                         journal.collect_live_instance_keys(&mut live);
-                        store.restore_live_completed(&live)
-                    })
+                        let (n, ok) = store.try_restore_live_completed(&live);
+                        complete = ok;
+                        n
+                    });
+                    (restored, complete)
                 })
                 .await
             else {
                 // Dead engine actor: leave the partition pending for a later pass.
                 continue;
             };
+            if !complete {
+                // A storage error rolled a shard's repair back: keep the
+                // partition pending (and out of the sweep) and retry.
+                tracing::warn!(
+                    partition = p,
+                    restored,
+                    "read-model reconcile: deferred live-completion repair failed; will retry"
+                );
+                continue;
+            }
             self.raft_repair_pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
