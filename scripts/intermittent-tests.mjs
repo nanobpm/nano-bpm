@@ -1782,7 +1782,17 @@ export function recurs(runs, defaultBranch) {
   // a fork's pull_request run can carry a head_branch named like the default
   // branch. Old ledger runs without `onBase` count as not-on-base.
   if (runs.some((r) => defaultBranch && r.onBase === true && r.branch === defaultBranch)) return true;
-  return new Set(runs.map((r) => r.branch)).size >= 2;
+  // A branch is its head repository plus its name (#3841): the same name in a
+  // fork and in the base repo is two branches. A legacy run without `headRepo`
+  // could be from any repo, so it never adds a branch of its own (fail closed).
+  const byName = new Map();
+  for (const r of runs) {
+    if (!byName.has(r.branch)) byName.set(r.branch, new Set());
+    if (r.headRepo) byName.get(r.branch).add(String(r.headRepo).toLowerCase());
+  }
+  let count = 0;
+  for (const repos of byName.values()) count += Math.max(1, repos.size);
+  return count >= 2;
 }
 
 /** Every test an issue tracks: [{ name, file }]. One per marker line. */
@@ -1967,6 +1977,26 @@ function gh(args, { input } = {}) {
   return execFileSync("gh", args, { encoding: "utf8", input, maxBuffer: 1 << 30, stdio: ["pipe", "pipe", "pipe"] });
 }
 const ghJson = (args) => JSON.parse(gh(args));
+
+const sleepMs = (ms) => Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+
+/**
+ * Run `fn` up to `attempts` times with a linear backoff (#3841). Each failure
+ * is logged as a ::warning:: annotation; the last one is rethrown, so a lasting
+ * failure still fails the caller loudly.
+ */
+export function withRetry(fn, { attempts = 3, label = "operation", log = console.error, sleep = sleepMs, backoffMs = 2000 } = {}) {
+  for (let i = 1; ; i++) {
+    try {
+      return fn();
+    } catch (e) {
+      const msg = String(e?.message ?? e).split("\n")[0];
+      log(`::warning::${label} failed (attempt ${i}/${attempts}): ${msg}`);
+      if (i >= attempts) throw e;
+      sleep(backoffMs * i);
+    }
+  }
+}
 
 /**
  * The repository's default branch, read from the repository endpoint. The
@@ -2441,7 +2471,7 @@ export function processRun(repo, id, { dryRun = false, issues = null, ledger = n
     return [];
   }
   const changed = changedFiles(repo, run);
-  const ref = { url: run.html_url, branch: run.head_branch, sha: run.head_sha, event: run.event, onBase: run.head_repository?.full_name === repo && run.event !== "pull_request", date: String(run.created_at).slice(0, 10) };
+  const ref = { url: run.html_url, branch: run.head_branch, headRepo: run.head_repository?.full_name, sha: run.head_sha, event: run.event, onBase: run.head_repository?.full_name === repo && run.event !== "pull_request", date: String(run.created_at).slice(0, 10) };
   const known = issues ?? trackedIssues(repo);
   const book = ledger ?? loadLedger(repo);
   const ctxFor = workflowContext(run.path, (path) => fileAt(repo, path, run.head_sha), (t) => failureExcerpt(logText, t, all));
@@ -2497,7 +2527,8 @@ function loadLedger(repo) {
 function saveLedger(repo, book) {
   const body = ledgerBody(book.entries);
   if (book.number) {
-    gh(["issue", "edit", String(book.number), "-R", repo, "--body-file", "-"], { input: body });
+    // An edit is idempotent, so a transient failure is safe to retry.
+    withRetry(() => gh(["issue", "edit", String(book.number), "-R", repo, "--body-file", "-"], { input: body }), { label: "ledger save" });
     return;
   }
   try {
@@ -2505,7 +2536,14 @@ function saveLedger(repo, book) {
   } catch {
     /* exists */
   }
-  book.number = Number(gh(["issue", "create", "-R", repo, "--title", LEDGER_TITLE, "--label", LEDGER_LABEL, "--body-file", "-"], { input: body }).trim().split("/").pop());
+  // Not retried: a create that failed after GitHub accepted it would file a
+  // duplicate ledger. Warn, then fail the run loudly.
+  try {
+    book.number = Number(gh(["issue", "create", "-R", repo, "--title", LEDGER_TITLE, "--label", LEDGER_LABEL, "--body-file", "-"], { input: body }).trim().split("/").pop());
+  } catch (e) {
+    console.error(`::warning::ledger create failed: ${String(e?.message ?? e).split("\n")[0]}`);
+    throw e;
+  }
 }
 
 /**

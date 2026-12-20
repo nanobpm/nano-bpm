@@ -2427,6 +2427,7 @@ test("suspectClassifier: an unknown Cargo closure is resolved once per crate and
 import {
   runBreakage,
   recurs,
+  withRetry,
   planRun,
   trackedTests,
   parseLedger,
@@ -2621,4 +2622,35 @@ test("repoDefaultBranch reads the repository endpoint and never guesses main", (
   // a feature branch named main does not shortcut recurrence when the default is master
   assert.equal(recurs([{ branch: "main", date: "2026-12-01" }], repoDefaultBranch("o/r", () => ({ default_branch: "master" }))), false);
   assert.equal(recurs([{ branch: "master", onBase: true, date: "2026-12-01" }], "master"), true);
+});
+
+test("#3841: the same branch name in two repositories counts as two branches", () => {
+  const base = { ...ref3659(1, "feat/x"), headRepo: "o/r" };
+  const fork = { ...ref3659(2, "feat/x"), headRepo: "someone/r" };
+  assert.equal(recurs([base, fork], "main"), true);
+  assert.equal(recurs([base, { ...ref3659(3, "feat/x"), headRepo: "O/R" }], "main"), false);
+  // A legacy run without headRepo could be from either repo: fail closed.
+  const { headRepo: _drop, ...legacy } = fork;
+  assert.equal(recurs([base, legacy], "main"), false);
+  assert.equal(recurs([legacy, base, fork], "main"), true);
+});
+
+test("#3841: withRetry retries a bounded number of times, then warns and throws", () => {
+  const logs = [];
+  let calls = 0;
+  const flaky = () => {
+    calls++;
+    if (calls < 3) throw new Error("boom");
+    return "ok";
+  };
+  assert.equal(withRetry(flaky, { attempts: 3, log: (m) => logs.push(m), sleep: () => {} }), "ok");
+  assert.equal(calls, 3);
+  calls = 0;
+  const down = () => {
+    calls++;
+    throw new Error("down");
+  };
+  assert.throws(() => withRetry(down, { attempts: 2, label: "ledger save", log: (m) => logs.push(m), sleep: () => {} }), /down/);
+  assert.equal(calls, 2);
+  assert.ok(logs.some((m) => m.startsWith("::warning::") && m.includes("ledger save") && m.includes("down")));
 });
