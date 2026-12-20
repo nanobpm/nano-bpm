@@ -382,6 +382,9 @@ impl Engine {
                 #[cfg(test)]
                 super::resolve::note_conditional_candidate_visit();
                 s.state == state::MessageSubscriptionState::Open
+                    // #3559: a scope halted by a pending teardown does not
+                    // fire its conditions between chunks.
+                    && !self.scope_teardown_halts(s.instance_key, s.element_instance_key)
                     && (opened.contains(&s.key)
                         || changed.get(&s.instance_key).is_some_and(|writes| {
                             s.referenced_vars.iter().any(|v| {
@@ -853,7 +856,7 @@ impl Engine {
         let message_key = message.key;
         let variables = message.variables.clone();
         if local
-            && (self.instance_is_halted(instance_key)
+            && (self.element_is_halted(instance_key, element_instance_key)
                 || self
                     .state
                     .instances
