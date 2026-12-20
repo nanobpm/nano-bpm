@@ -425,6 +425,10 @@ pub fn disabled_router() -> axum::Router {
     )
 }
 
+/// The longest post-login return path [`sanitize_return`] keeps. Callers
+/// that build a return path (the signed-out app handoff) budget against it.
+pub const MAX_RETURN_LEN: usize = 2048;
+
 /// A safe post-login target: a console SPA page under `/console`. Never the
 /// login routes, the JSON API (`/console/api/…`) or app-view proxy
 /// (`/console/app-view…`) — a cross-site login link must not become a
@@ -449,7 +453,7 @@ pub fn sanitize_return(raw: Option<&str>) -> String {
         && !r.contains("//")
         && !r.contains('\\')
         && !r.chars().any(char::is_control)
-        && r.len() <= 2048;
+        && r.len() <= MAX_RETURN_LEN;
     if ok {
         r.to_string()
     } else {

@@ -1508,10 +1508,14 @@ async fn signed_out_handoff_offers_top_level_sign_in() {
     assert!(csp.contains("frame-ancestors 'self'"), "{csp}");
     let page = body(r).await;
     let href = format!(
-        "{}?return=/console/apps/acme\" target=\"_blank\" rel=\"noopener noreferrer\"",
+        "href=\"{}?return=/console/apps/acme\"",
         console_login::LOGIN_PATH
     );
     assert!(page.contains(&href), "{page}");
+    assert!(
+        page.contains("target=\"_blank\" rel=\"noopener noreferrer\""),
+        "{page}"
+    );
     // The console frames apps with a sandbox that omits
     // `allow-top-navigation`, so a `_top` link would be blocked even on click.
     assert!(!page.contains("_top"), "{page}");
@@ -2620,4 +2624,62 @@ async fn signed_out_handoff_returns_to_the_deep_link() {
         "/console/apps/acme?next=%2Fconsole%2Fapp-view%2Facme%2Forders%2F7",
     );
     assert!(page.contains(&html_escape(&ret)), "{page}");
+}
+
+/// #3747: a deep link whose percent-encoded return exceeds the login
+/// return budget keeps the app selected instead of falling back to the
+/// default console route; one just inside the budget is carried whole.
+#[test]
+fn signed_out_return_budgets_the_encoded_deep_link() {
+    let base = "/console/app-view/acme/";
+    let fixed = "/console/apps/acme?next=".len() + "%2Fconsole%2Fapp-view%2Facme%2F".len();
+    let fit = (console_login::MAX_RETURN_LEN - fixed) / 3;
+    let ok = format!("{base}{}", "~".repeat(fit * 3));
+    let r = signed_out_return("acme", &ok);
+    assert!(r.starts_with("/console/apps/acme?next="), "{r}");
+    assert!(r.len() <= console_login::MAX_RETURN_LEN);
+    // `?` encodes to three bytes: 2000 of them blow the budget, yet the
+    // destination itself is within `sanitize_next`'s limit.
+    let long = format!("{base}x{}", "?".repeat(2000));
+    assert_eq!(sanitize_next("acme", Some(&long)), long);
+    assert_eq!(signed_out_return("acme", &long), "/console/apps/acme");
+}
+
+/// #3747: the signed-out sign-in page carries the frame's URL fragment into
+/// the nested `next` with a script its CSP allows by hash, alone.
+#[tokio::test]
+async fn sign_in_page_preserves_the_fragment_with_a_hashed_script() {
+    use base64::Engine as _;
+    let login = login(Some("https://apps.example.com"));
+    let app = gateway(&login);
+    let r = send(
+        &app,
+        get(CONSOLE_HOST, "/console/auth/app-handoff/acme", None),
+    )
+    .await;
+    assert_eq!(r.status(), StatusCode::UNAUTHORIZED);
+    let csp = r
+        .headers()
+        .get(header::CONTENT_SECURITY_POLICY)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default()
+        .to_string();
+    let page = body(r).await;
+    let script = sign_in_script();
+    assert!(script.contains("location.hash"));
+    assert!(
+        page.contains(&format!("<script>{script}</script>")),
+        "{page}"
+    );
+    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script.as_bytes()));
+    assert!(
+        csp.contains(&format!("script-src 'sha256-{hash}';")),
+        "{csp}"
+    );
+    assert!(csp.contains("default-src 'none'"), "{csp}");
+    assert!(
+        page.contains("data-next=\"/console/app-view/acme/\""),
+        "{page}"
+    );
+    assert!(page.contains("data-base=\"/console/apps/acme\""), "{page}");
 }

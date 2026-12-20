@@ -539,13 +539,22 @@ export default function AppView({
     return appViewBase;
   })();
   // A signed-out deep link returns here with its landing path in `next`
-  // (issue #3747); it wins over the manifest landing path when confined.
-  const landingSrc = appLandingSrc(
-    name,
-    appSrc,
-    window.location.search,
-    window.location.origin,
-  );
+  // (issue #3747); it wins over the manifest landing path when confined. The
+  // deep link is latched per app view and only read while this view is the
+  // active route: PersistentAppViews keeps hidden views mounted, and another
+  // route's query (or its absence) must never change this iframe's `src`,
+  // which would remount it and discard the app's in-frame state.
+  const deepLinkRef = useRef<string | null>(null);
+  if (active) {
+    const candidate = appLandingSrc(
+      name,
+      appSrc,
+      window.location.search,
+      window.location.origin,
+    );
+    if (candidate !== appSrc) deepLinkRef.current = candidate;
+  }
+  const landingSrc = deepLinkRef.current ?? appSrc;
   const frameSrc = appFrameSrc(name, landingSrc, appOrigin);
   // An app-shipped image icon is served path-guarded from the icon route;
   // bundled glyph names are a rail-only concern. Classification + themed

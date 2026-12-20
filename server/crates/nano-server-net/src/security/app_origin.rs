@@ -1596,16 +1596,28 @@ fn confirm_page(to: &str) -> Response {
 /// app view of `name`, carrying the validated landing path `next` (see
 /// [`signed_out_return`]).
 fn sign_in_page(name: &str, next: &str) -> Response {
+    use base64::Engine as _;
+    let login_path = super::console_login::LOGIN_PATH;
     let login = format!(
-        "{}?return={}",
-        super::console_login::LOGIN_PATH,
+        "{login_path}?return={}",
         super::console_login::query_encode(&signed_out_return(name, next))
     );
-    let esc = html_escape(&login);
+    let script = sign_in_script();
     let body = format!(
         "<!doctype html><meta charset=\"utf-8\">\
          <p>Sign in to the console to open this app.</p>\
-         <a href=\"{esc}\" target=\"_blank\" rel=\"noopener noreferrer\">Sign in</a>"
+         <a href=\"{}\" data-login=\"{}\" data-base=\"{}\" data-next=\"{}\" \
+         target=\"_blank\" rel=\"noopener noreferrer\">Sign in</a>\
+         <script>{script}</script>",
+        html_escape(&login),
+        html_escape(login_path),
+        html_escape(&format!("/console/apps/{name}")),
+        html_escape(&sanitize_next(name, Some(next))),
+    );
+    let hash = base64::engine::general_purpose::STANDARD.encode(Sha256::digest(script.as_bytes()));
+    let csp = format!(
+        "default-src 'none'; script-src 'sha256-{hash}'; base-uri 'none'; \
+         form-action 'none'; frame-ancestors 'self'"
     );
     let mut resp = (StatusCode::UNAUTHORIZED, body).into_response();
     let h = resp.headers_mut();
@@ -1613,17 +1625,30 @@ fn sign_in_page(name: &str, next: &str) -> Response {
         header::CONTENT_TYPE,
         HeaderValue::from_static("text/html; charset=utf-8"),
     );
-    h.insert(
-        header::CONTENT_SECURITY_POLICY,
-        HeaderValue::from_static(
-            "default-src 'none'; base-uri 'none'; form-action 'none'; frame-ancestors 'self'",
-        ),
-    );
+    if let Ok(v) = HeaderValue::from_str(&csp) {
+        h.insert(header::CONTENT_SECURITY_POLICY, v);
+    }
     h.insert(
         header::X_FRAME_OPTIONS,
         HeaderValue::from_static("SAMEORIGIN"),
     );
     no_store(resp)
+}
+
+/// The script of [`sign_in_page`], allowed by its CSP hash. A bookmarked
+/// deep link's fragment (`#/route`) never reaches the server, so the page
+/// appends the frame's `location.hash` to the validated landing path
+/// (`data-next`) and rebuilds the sign-in link, within the same return-size
+/// budget as [`signed_out_return`] (#3747). The console re-confines the
+/// result (`appLandingSrc`) and the login route re-checks the return path.
+fn sign_in_script() -> String {
+    format!(
+        "var a=document.links[0],h=location.hash,n=a.getAttribute('data-next');\
+         if(h&&n&&n.indexOf('#')<0){{var r=a.getAttribute('data-base')+'?next='+\
+         encodeURIComponent(n+h);if(r.length<={})a.href=a.getAttribute('data-login')+\
+         '?return='+encodeURIComponent(r)}}",
+        super::console_login::MAX_RETURN_LEN
+    )
 }
 
 /// `begin`'s answer when this browser's app-origin credential belongs to a
@@ -1674,7 +1699,15 @@ pub fn signed_out_return(name: &str, next: &str) -> String {
                 enc.push_str(&format!("%{b:02X}"));
             }
         }
-        format!("{base}?next={enc}")
+        let deep = format!("{base}?next={enc}");
+        // Percent-encoding can triple `next`'s length past the login return
+        // budget; then keep the app selected rather than let
+        // `sanitize_return` fall back to the default console route.
+        if deep.len() <= super::console_login::MAX_RETURN_LEN {
+            deep
+        } else {
+            base
+        }
     };
     super::console_login::sanitize_return(Some(&ret))
 }
