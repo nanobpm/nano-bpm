@@ -6236,5 +6236,17 @@
       "start_message_key": 162,
       "subscription_key": 166
     }
+  },
+  {
+    "ExportingPhaseSet": {
+      "phase": "Paused",
+      "revision": 0
+    }
+  },
+  {
+    "ExportingPhaseSet": {
+      "phase": "Exporting",
+      "revision": 0
+    }
   }
 ]
