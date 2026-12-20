@@ -28813,3 +28813,29 @@ async fn latched_enforcement_policy_v3_survives_unfenced_admission() {
         .expect("engine answered");
     assert!(required.contains(&EP), "latched -v3 dropped: {required:?}");
 }
+
+/// #3597 review: the leader-tick fencing gate. The fence is proposed only by
+/// the current leader, only while the policy is in force and unfenced, and
+/// only once every member decodes the fence — never prematurely in a
+/// mixed-version rollout, never missed on an idle policy-bearing partition
+/// (the decision needs no pending command), never by a follower.
+#[test]
+fn enforcement_policy_fence_proposal_gate() {
+    use super::enforcement_policy_fence_proposal_due as due;
+    // Idle policy-bearing partition, every member fence-capable: fenced.
+    assert!(due(true, true, false, true));
+    // Mixed-version rollout (a `-v3`-only or legacy peer): not yet.
+    assert!(!due(true, true, false, false));
+    // Already fenced: no duplicate proposal.
+    assert!(!due(true, true, true, true));
+    // No policy in force: nothing to fence.
+    assert!(!due(true, false, false, true));
+    // A follower never proposes, whatever else holds.
+    for required in [false, true] {
+        for fenced in [false, true] {
+            for gate in [false, true] {
+                assert!(!due(false, required, fenced, gate));
+            }
+        }
+    }
+}

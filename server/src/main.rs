@@ -9116,6 +9116,21 @@ fn tick_path(raft_replicated: bool) -> TickPath {
     }
 }
 
+/// The leader-tick decision to propose the #3597 enforcement-policy
+/// downgrade fence. Pure, so it is pinned by a test: only a node that STILL
+/// leads the partition proposes (a follower never does); only once the
+/// policy is in force and the fence is not yet applied; and only once every
+/// member decodes the fence (`gate_open`, the distinct fence capability, so a
+/// mixed-version rollout with a `-v3`-only peer never fences prematurely).
+fn enforcement_policy_fence_proposal_due(
+    is_leader: bool,
+    policy_required: bool,
+    fenced: bool,
+    gate_open: bool,
+) -> bool {
+    is_leader && policy_required && !fenced && gate_open
+}
+
 impl SpillConfig {
     /// Installs the configured spill tiers onto `journal`. Idempotent per
     /// journal; call once per engine actor at construction.
@@ -32520,8 +32535,10 @@ impl ServerImpl {
                     .collect();
                 // #3597: the policy is in force but its one-way downgrade
                 // fence is not yet recorded.
-                let fence_due = journal.engine().enforcement_policy_required()
-                    && !journal.engine().enforcement_policy_fenced();
+                let fence_due = (
+                    journal.engine().enforcement_policy_required(),
+                    journal.engine().enforcement_policy_fenced(),
+                );
                 cmd_profile::finish(timer, "tick_precheck");
                 (
                     timers_due,
@@ -32616,15 +32633,25 @@ impl ServerImpl {
         // journal holds a record no pre-#3455 release replays, so a
         // downgrade fails closed even after compaction. Idempotent: a
         // duplicate finds the fence recorded and is a no-op.
-        if fence_due
+        let (policy_required, policy_fenced) = fence_due;
+        let fence_gate_open = policy_required
+            && !policy_fenced
             && part
                 .capability_gate_open(
                     nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
                 )
-                .await
-            && let Ok(resp) = part
-                .propose_result(Command::FenceEnforcementPolicy, now)
-                .await
+                .await;
+        // Leadership re-read after the gate's await: a node deposed meanwhile
+        // must not propose.
+        let still_leader = part.raft.metrics().borrow().current_leader == Some(node_id);
+        if enforcement_policy_fence_proposal_due(
+            still_leader,
+            policy_required,
+            policy_fenced,
+            fence_gate_open,
+        ) && let Ok(resp) = part
+            .propose_result(Command::FenceEnforcementPolicy, now)
+            .await
             && resp.error.is_none()
             && !resp.events.is_empty()
         {
