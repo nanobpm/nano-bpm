@@ -1634,30 +1634,35 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 }
 
 /// #2660: the format selection is total over the latches and monotonic in
-/// them; the forced-teardown latch (#3558) alone reaches the current format,
-/// the script-tool latch (#2906) alone the one before it, the
+/// them; the boundary `canceling`-listener latch (#3464) alone reaches the
+/// current format, the forced-teardown latch (#3558) alone the one before it,
+/// the script-tool latch (#2906) alone the one before that, the
 /// enforcement-policy latch (#2827) alone an earlier one, the fan-out latch
 /// alone the one before that.
 #[test]
 fn snapshot_format_version_orders_the_latches() {
     use crate::{
         snapshot_format_version as v, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
+        PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION as V11,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION as V10,
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V11,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V12,
     };
-    for mask in 0u8..64 {
-        let (sda, fanout, policy, revision, script, teardown) = (
+    for mask in 0u8..128 {
+        let (sda, fanout, policy, revision, script, teardown, boundary) = (
             mask & 1 != 0,
             mask & 2 != 0,
             mask & 4 != 0,
             mask & 8 != 0,
             mask & 16 != 0,
             mask & 32 != 0,
+            mask & 64 != 0,
         );
-        let expected = if teardown {
+        let expected = if boundary {
+            V12
+        } else if teardown {
             V11
         } else if script {
             V10
@@ -1673,12 +1678,12 @@ fn snapshot_format_version_orders_the_latches() {
             V5
         };
         assert_eq!(
-            v(sda, fanout, policy, revision, script, teardown),
+            v(sda, fanout, policy, revision, script, teardown, boundary),
             expected,
-            "{mask:06b}"
+            "{mask:07b}"
         );
     }
-    const { assert!(V5 < V6 && V6 < V7 && V7 < V8 && V8 < V9 && V9 < V10 && V10 < V11) };
+    const { assert!(V5 < V6 && V6 < V7 && V7 < V8 && V8 < V9 && V9 < V10 && V10 < V11 && V11 < V12) };
 }
 
 /// #3558 red/green: recording a forced `CancelInstance` continuation latches
@@ -1716,7 +1721,7 @@ fn forced_teardown_continuation_latches_the_snapshot_fence() {
     assert!(forced.fanout_teardown_latched, "the fence is one-way");
     assert_eq!(
         forced.snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
     );
 }
 
@@ -2698,7 +2703,7 @@ fn deferred_start_drain_latches_the_teardown_fence() {
     assert!(state.fanout_teardown_latched);
     assert_eq!(
         state.snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
     );
     apply(
         &mut state,
@@ -2710,7 +2715,7 @@ fn deferred_start_drain_latches_the_teardown_fence() {
     assert!(state.fanout_teardown_latched, "the fence is one-way");
     assert_eq!(
         state.snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
     );
 }
 
@@ -2718,7 +2723,7 @@ fn deferred_start_drain_latches_the_teardown_fence() {
 /// continuation (forced `CancelInstance` or `DeferredStartDrain`) without the
 /// `fanout_teardown_latched` field (#3558). Restore must backfill the latch
 /// from the pending continuations, before any clear erases the evidence, so
-/// the restored state still writes the current format.
+/// the restored state still writes the forced-teardown format.
 #[cfg(feature = "serde")]
 #[test]
 fn restore_backfills_teardown_latch_from_pending_continuations() {
@@ -2746,6 +2751,6 @@ fn restore_backfills_teardown_latch_from_pending_continuations() {
     assert!(restored.state().fanout_teardown_latched);
     assert_eq!(
         restored.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
     );
 }
