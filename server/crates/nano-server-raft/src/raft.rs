@@ -150,6 +150,16 @@ pub struct ReplicatedCommand {
     /// `false` (the legacy behaviour), omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub event_gateway_runtime: bool,
+    /// Whether every member advertises
+    /// [`FEATURE_BOUNDARY_CANCELING_LISTENERS`](nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS)
+    /// (#3464), decided once by the proposing leader and applied identically
+    /// on every replica: the first interrupting timer boundary it lets defer
+    /// behind `canceling` task listeners records the replicated
+    /// `boundary-canceling-listeners-v1` latch, before which the boundary
+    /// interrupts synchronously everywhere. Additive: absent decodes as
+    /// `false` (the previous behaviour), omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub boundary_canceling_listeners: bool,
     /// Whether this command may record the one-way
     /// `message-correlation-ack-v2` latch (#2037). Decided once by the
     /// proposing leader — `true` only while every cluster member advertises
@@ -352,6 +362,8 @@ struct ReplicatedCommandWireOut<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     event_gateway_runtime: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    boundary_canceling_listeners: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     message_correlation_ack_v2: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     start_dispatch_ack: bool,
@@ -405,6 +417,7 @@ impl Serialize for ReplicatedCommand {
             terminal_deadlines: &self.terminal_deadlines,
             remote_buffered_delivery: self.remote_buffered_delivery,
             event_gateway_runtime: self.event_gateway_runtime,
+            boundary_canceling_listeners: self.boundary_canceling_listeners,
             message_correlation_ack_v2: self.message_correlation_ack_v2,
             start_dispatch_ack: self.start_dispatch_ack,
             stored_value_bounds: self.stored_value_bounds,
@@ -510,6 +523,10 @@ const REMOTE_BUFFERED_DELIVERY_FIELD_BYTES: u64 = 32;
 
 /// Serialized size of `,"event_gateway_runtime":true` (#2004).
 const EVENT_GATEWAY_RUNTIME_FIELD_BYTES: u64 = 29;
+/// Serialized size of `,"boundary_canceling_listeners":true,"cluster_version":18`
+/// (#3464): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+const BOUNDARY_CANCELING_LISTENERS_FIELD_BYTES: u64 = 57;
 /// Serialized size of `,"message_correlation_ack_v2":true` (#2037).
 const MESSAGE_CORRELATION_ACK_V2_FIELD_BYTES: u64 = 34;
 /// Serialized size of `,"start_dispatch_ack":true,"cluster_version":1`
@@ -638,17 +655,27 @@ pub const CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS: u32 = 12;
 /// fail closed on log reload; the outbound capability gate protects
 /// replication.
 pub const CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION: u32 = 13;
+/// The cluster version of an entry marked for the #3464 boundary
+/// `canceling`-listener deferral (`boundary_canceling_listeners`). A binary
+/// supporting at most [`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`]
+/// ignores the unknown flag and would interrupt a timer boundary
+/// synchronously where upgraded replicas defer it behind the resting user
+/// tasks' `canceling` listeners, so its journal would diverge after a
+/// rollback that reloads a locally persisted entry. Stamping it past that
+/// release makes the old decoder fail closed on log reload; the outbound
+/// capability gate protects replication only.
+pub const CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS: u32 = 18;
 /// The cluster version of an entry carrying a configuration distribution
 /// (#3606, derived by `Command::carries_distribution_revision`): a
 /// revisioned distributed cluster-variable / global-listener copy, or a
 /// distribution acknowledgement. A binary supporting at most
-/// [`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`] would drop the unknown
+/// [`CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS`] would drop the unknown
 /// `revision` when reloading a committed-but-unapplied copy and apply it
 /// last-writer-wins (silently losing the ordering), so the stamp makes it
 /// fail closed on log reload instead; the outbound capability gate protects
 /// only replication. Content-derived, so a legacy entry keeps its stamp.
-pub const CLUSTER_VERSION_CONFIG_DISTRIBUTION: u32 = 18;
-/// Serialized size of `,"cluster_version":18` (#3606): charged whenever an
+pub const CLUSTER_VERSION_CONFIG_DISTRIBUTION: u32 = 19;
+/// Serialized size of `,"cluster_version":19` (#3606): charged whenever an
 /// entry carries a distribution, an upper bound whatever other latch is set.
 const CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
@@ -773,6 +800,7 @@ pub struct ClusterVersionLatches {
     pub deployment_reused_definition: bool,
     pub usage_assigned_at: bool,
     pub synchronous_correlation: bool,
+    pub boundary_canceling_listeners: bool,
     pub distribution_revision: bool,
 }
 
@@ -783,8 +811,13 @@ impl ClusterVersionLatches {
     pub fn stamp(&self) -> u32 {
         if self.distribution_revision {
             // #3606: a configuration distribution outranks every latch,
-            // the policy included.
+            // the boundary deferral and the policy included.
             CLUSTER_VERSION_CONFIG_DISTRIBUTION
+        } else if self.boundary_canceling_listeners {
+            // #3464: newer than the #3455 policy stamp, so a release that
+            // enforces the policy but predates the boundary deferral still
+            // refuses a marked entry, policy-bearing or not.
+            CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS
         } else if self.enforcement_policy {
             // #3455: the newest stamp, so every release that does not enforce
             // the policy (or predates this stamp) refuses the entry on reload.
@@ -798,7 +831,9 @@ impl ClusterVersionLatches {
     /// still accepted on reload so a log committed before the upgrade keeps
     /// loading; `None` when the entry carries no policy.
     pub fn legacy_stamp(&self) -> Option<u32> {
-        (self.enforcement_policy && !self.distribution_revision)
+        (self.enforcement_policy
+            && !self.boundary_canceling_listeners
+            && !self.distribution_revision)
             .then(|| self.pre_enforcement_stamp())
     }
 
@@ -850,6 +885,71 @@ impl ClusterVersionLatches {
     }
 }
 
+/// The envelope-carried half of an entry's [`ClusterVersionLatches`]: the
+/// flags the writer holds on [`ReplicatedCommand`] and the reader takes from
+/// the wire. The command-derived half is never passed in; it is recomputed
+/// from the command by [`ClusterVersionLatches::derive`] on both sides (#3903).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct EnvelopeLatchFlags {
+    pub start_dispatch_ack: bool,
+    pub stored_value_bounds: bool,
+    pub start_admission_shed: bool,
+    pub stored_value_bounds_v2: bool,
+    pub fanout_bounds: bool,
+    pub caller_attributed: bool,
+    pub adhoc_tool_boundaries: bool,
+    pub adhoc_script_tools: bool,
+    pub fanout_byte_bounds: bool,
+    pub fanout_teardown_continuations: bool,
+    pub deployment_reused_definition: bool,
+    pub usage_assigned_at: bool,
+    pub boundary_canceling_listeners: bool,
+}
+
+impl ClusterVersionLatches {
+    /// The single constructor of an entry's latches, used by the encoder and
+    /// the decoder alike (#3903): envelope flags are copied through, and the
+    /// command-derived latches are computed from `command` here only, so the
+    /// two sides cannot source a latch differently.
+    pub fn derive(command: &Command, flags: EnvelopeLatchFlags) -> Self {
+        let EnvelopeLatchFlags {
+            start_dispatch_ack,
+            stored_value_bounds,
+            start_admission_shed,
+            stored_value_bounds_v2,
+            fanout_bounds,
+            caller_attributed,
+            adhoc_tool_boundaries,
+            adhoc_script_tools,
+            fanout_byte_bounds,
+            fanout_teardown_continuations,
+            deployment_reused_definition,
+            usage_assigned_at,
+            boundary_canceling_listeners,
+        } = flags;
+        ClusterVersionLatches {
+            start_dispatch_ack,
+            stored_value_bounds,
+            start_admission_shed,
+            stored_value_bounds_v2,
+            fanout_bounds,
+            caller_attributed,
+            adhoc_tool_boundaries,
+            adhoc_script_tools,
+            fanout_byte_bounds,
+            fanout_teardown_continuations,
+            deployment_reused_definition,
+            usage_assigned_at,
+            boundary_canceling_listeners,
+            enforcement_policy: command.carries_enforcement_policy(),
+            identity_revision: command.carries_identity_revision(),
+            receive_task: command.carries_receive_task(),
+            synchronous_correlation: command.carries_synchronous_correlation(),
+            distribution_revision: command.carries_distribution_revision(),
+        }
+    }
+}
+
 /// The fail-closed decode error for a committed cluster version this build
 /// does not support (#2404).
 pub fn cluster_version_error(found: u32) -> String {
@@ -864,24 +964,25 @@ pub fn cluster_version_error(found: u32) -> String {
 impl ReplicatedCommand {
     /// This entry's cluster-version latches, by name (#2404).
     fn cluster_version_latches(&self) -> ClusterVersionLatches {
-        ClusterVersionLatches {
+        ClusterVersionLatches::derive(&self.command, self.envelope_latch_flags())
+    }
+
+    /// The envelope half of this entry's latches, as written to the wire.
+    fn envelope_latch_flags(&self) -> EnvelopeLatchFlags {
+        EnvelopeLatchFlags {
             start_dispatch_ack: self.start_dispatch_ack,
             stored_value_bounds: self.stored_value_bounds,
             start_admission_shed: self.start_admission_shed,
             stored_value_bounds_v2: self.stored_value_bounds_v2,
             fanout_bounds: self.fanout_bounds,
             caller_attributed: self.caller.is_some(),
-            enforcement_policy: self.command.carries_enforcement_policy(),
             adhoc_tool_boundaries: self.adhoc_tool_boundaries,
-            identity_revision: self.command.carries_identity_revision(),
             adhoc_script_tools: self.adhoc_script_tools,
-            receive_task: self.command.carries_receive_task(),
             fanout_byte_bounds: self.fanout_byte_bounds,
             fanout_teardown_continuations: self.fanout_teardown_continuations,
             deployment_reused_definition: self.deployment_reused_definition,
             usage_assigned_at: self.usage_assigned_at,
-            synchronous_correlation: self.command.carries_synchronous_correlation(),
-            distribution_revision: self.command.carries_distribution_revision(),
+            boundary_canceling_listeners: self.boundary_canceling_listeners,
         }
     }
 
@@ -901,6 +1002,11 @@ impl ReplicatedCommand {
         };
         let gateway = if self.event_gateway_runtime {
             EVENT_GATEWAY_RUNTIME_FIELD_BYTES
+        } else {
+            0
+        };
+        let boundary_listeners = if self.boundary_canceling_listeners {
+            BOUNDARY_CANCELING_LISTENERS_FIELD_BYTES
         } else {
             0
         };
@@ -1025,6 +1131,7 @@ impl ReplicatedCommand {
             + stamps
             + remote
             + gateway
+            + boundary_listeners
             + ack_v2
             + start_ack
             + bounds
@@ -1090,6 +1197,14 @@ impl ReplicatedCommand {
     /// [`FEATURE_EVENT_GATEWAY_RUNTIME`](nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME).
     fn enable_event_gateway_runtime(&mut self) {
         self.event_gateway_runtime = true;
+    }
+
+    /// Enables the #3464 boundary `canceling`-listener deferral for this
+    /// command: called by the propose batcher only once every member
+    /// advertises
+    /// [`FEATURE_BOUNDARY_CANCELING_LISTENERS`](nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS).
+    fn enable_boundary_canceling_listeners(&mut self) {
+        self.boundary_canceling_listeners = true;
     }
 
     /// Enables the `message-correlation-ack-v2` latch for this command
@@ -1231,6 +1346,8 @@ struct ReplicatedCommandWire {
     #[serde(default)]
     event_gateway_runtime: bool,
     #[serde(default)]
+    boundary_canceling_listeners: bool,
+    #[serde(default)]
     message_correlation_ack_v2: bool,
     #[serde(default)]
     start_dispatch_ack: bool,
@@ -1327,25 +1444,24 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                         `stored_value_bounds`"
                 .to_string());
         }
-        let latches = ClusterVersionLatches {
-            start_dispatch_ack: wire.start_dispatch_ack,
-            stored_value_bounds: wire.stored_value_bounds,
-            start_admission_shed: wire.start_admission_shed,
-            stored_value_bounds_v2: wire.stored_value_bounds_v2,
-            fanout_bounds: wire.fanout_bounds,
-            caller_attributed: wire.caller.is_some(),
-            enforcement_policy: legacy_command.command.carries_enforcement_policy(),
-            adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
-            identity_revision: legacy_command.command.carries_identity_revision(),
-            adhoc_script_tools: wire.adhoc_script_tools,
-            receive_task: legacy_command.command.carries_receive_task(),
-            fanout_byte_bounds: wire.fanout_byte_bounds,
-            fanout_teardown_continuations: wire.fanout_teardown_continuations,
-            deployment_reused_definition: wire.deployment_reused_definition,
-            usage_assigned_at: wire.usage_assigned_at,
-            synchronous_correlation: legacy_command.command.carries_synchronous_correlation(),
-            distribution_revision: legacy_command.command.carries_distribution_revision(),
-        };
+        let latches = ClusterVersionLatches::derive(
+            &legacy_command.command,
+            EnvelopeLatchFlags {
+                start_dispatch_ack: wire.start_dispatch_ack,
+                stored_value_bounds: wire.stored_value_bounds,
+                start_admission_shed: wire.start_admission_shed,
+                stored_value_bounds_v2: wire.stored_value_bounds_v2,
+                fanout_bounds: wire.fanout_bounds,
+                caller_attributed: wire.caller.is_some(),
+                adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
+                adhoc_script_tools: wire.adhoc_script_tools,
+                fanout_byte_bounds: wire.fanout_byte_bounds,
+                fanout_teardown_continuations: wire.fanout_teardown_continuations,
+                deployment_reused_definition: wire.deployment_reused_definition,
+                usage_assigned_at: wire.usage_assigned_at,
+                boundary_canceling_listeners: wire.boundary_canceling_listeners,
+            },
+        );
         if !latches.accepts(wire.cluster_version) {
             let expected_cluster_version = latches.stamp();
             return Err(format!(
@@ -1373,6 +1489,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             terminal_deadlines: wire.terminal_deadlines,
             remote_buffered_delivery: wire.remote_buffered_delivery,
             event_gateway_runtime: wire.event_gateway_runtime,
+            boundary_canceling_listeners: wire.boundary_canceling_listeners,
             message_correlation_ack_v2: wire.message_correlation_ack_v2,
             start_dispatch_ack: wire.start_dispatch_ack,
             stored_value_bounds: wire.stored_value_bounds,
@@ -1403,6 +1520,7 @@ impl ReplicatedCommand {
             terminal_deadlines: std::collections::BTreeMap::new(),
             remote_buffered_delivery: false,
             event_gateway_runtime: false,
+            boundary_canceling_listeners: false,
             message_correlation_ack_v2: false,
             start_dispatch_ack: false,
             stored_value_bounds: false,
@@ -3939,6 +4057,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 terminal_deadlines,
                                 remote_buffered_delivery,
                                 event_gateway_runtime,
+                                boundary_canceling_listeners,
                                 message_correlation_ack_v2,
                                 start_dispatch_ack,
                                 stored_value_bounds,
@@ -4019,6 +4138,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // whether this command may latch the
                                 // event-gateway runtime.
                                 journal.set_event_gateway_runtime(event_gateway_runtime);
+                                // #3464: the leader's replicated decision
+                                // whether this command may latch the boundary
+                                // `canceling`-listener deferral.
+                                journal
+                                    .set_boundary_canceling_listeners(boundary_canceling_listeners);
                                 journal.set_message_correlation_ack_v2(message_correlation_ack_v2);
                                 // #2404: the leader's replicated decision
                                 // whether this command may latch the
@@ -4809,10 +4933,18 @@ fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u6
 /// them would sum their chunks into one atomic frame past the limit, so
 /// each gets its own entry. Batching is a leader-local choice: followers
 /// apply whatever entries they receive, so this needs no version gate.
+///
+/// #3428: `Journal::commit_raft_entry` exports a whole Raft entry as one
+/// `ExportBatch`, and the exporter gate sees only the entry's final phase.
+/// A `SetExportingPhase` therefore always gets its own entry, so every phase
+/// boundary is a batch boundary (a pause never shares a batch with the
+/// business events before or after it).
 fn needs_own_entry(item: &ReplicatedCommand) -> bool {
     match &item.command {
         Command::InstallDeployment { stage, .. } => !stage.is_publish(),
-        Command::BroadcastSignal { .. } | Command::ContinueFanout { .. } => true,
+        Command::BroadcastSignal { .. }
+        | Command::ContinueFanout { .. }
+        | Command::SetExportingPhase { .. } => true,
         _ => false,
     }
 }
@@ -5810,6 +5942,23 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_event_gateway_runtime);
                 }
+                // Rolling-upgrade gate for the boundary `canceling`-listener
+                // deferral (#3464): a pre-#3464 member interrupts
+                // synchronously, so the leader lets a command record the
+                // `boundary-canceling-listeners-v1` latch — in the entry, for
+                // every replica — only once every member, of this group and
+                // of the cluster, advertises the capability.
+                if cluster_capability_gate(
+                    &raft,
+                    transport.as_ref(),
+                    nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
+                )
+                .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_boundary_canceling_listeners);
+                }
                 // Rolling-upgrade gate for the v2 ack output (#2037): the
                 // same cluster-wide decision, for the v2 capability, so a v1
                 // member never receives an ack carrying the resolved element.
@@ -6165,6 +6314,8 @@ impl Batcher {
                 remote_buffered_delivery: false,
                 // Decided by the batcher at proposal time (#2004).
                 event_gateway_runtime: false,
+                // Decided by the batcher at proposal time (#3464).
+                boundary_canceling_listeners: false,
                 message_correlation_ack_v2: false,
                 start_dispatch_ack: false,
                 // Decided by the batcher at proposal time (#2390, #2608).
@@ -7957,6 +8108,23 @@ mod tests {
             },
             0,
         )));
+    }
+
+    /// #3428: a pause coalesced with later commands would be exported as one
+    /// batch under the last phase only, so every `SetExportingPhase` is
+    /// proposed alone — for every phase.
+    #[test]
+    fn exporting_phase_changes_are_proposed_alone() {
+        use nanobpmn_engine_core::ExportingPhase as P;
+        for phase in [P::Exporting, P::Paused, P::SoftPaused] {
+            assert!(
+                needs_own_entry(&ReplicatedCommand::new(
+                    Command::SetExportingPhase { phase },
+                    0,
+                )),
+                "{phase:?}"
+            );
+        }
     }
 
     /// #2302 review: a command over the cap-derived limit is rejected to its
@@ -15079,6 +15247,7 @@ mod tests {
                     kind: MessageSubscriptionKind::IntermediateCatch,
                     delivery_key: compose_key(1, 13),
                     start_message_key: None,
+                    process_id: None,
                 },
                 2_000,
             )
@@ -17724,6 +17893,89 @@ mod tests {
         }
     }
 
+    /// #3903: the encoder and decoder build latches through the one
+    /// [`ClusterVersionLatches::derive`], so for every envelope latch
+    /// combination over commands that do and do not carry command-derived
+    /// latches, an encoded entry decodes to identical latches and the
+    /// decoder accepts the writer's own stamp.
+    #[test]
+    fn every_latch_combination_round_trips_with_identical_latches() {
+        use nanobpmn_engine_core::identity::{
+            IdentityCommand, IdentityRecord, authz::AuthorizationPolicy,
+        };
+        let policy = AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: true,
+        };
+        let commands = [
+            Command::Identity {
+                command: IdentityCommand::Initialize(Default::default()),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            },
+            Command::Identity {
+                command: IdentityCommand::Initialize(Default::default()),
+                local_users_enabled: false,
+                stamp_revisions: true,
+            },
+            Command::Identity {
+                command: IdentityCommand::SetEnforcementPolicy(policy),
+                local_users_enabled: false,
+                stamp_revisions: false,
+            },
+            Command::InstallDeployment {
+                events: vec![Event::IdentityChanged {
+                    revision: 1,
+                    record: IdentityRecord::Initialized,
+                }],
+                stage: Default::default(),
+                fragment: None,
+            },
+        ];
+        for command in commands {
+            for mask in 0u16..4096 {
+                let mut entry = ReplicatedCommand::new(command.clone(), 1);
+                entry.start_dispatch_ack = mask & 1 != 0;
+                entry.stored_value_bounds = mask & 2 != 0;
+                entry.start_admission_shed = mask & 4 != 0;
+                if mask & 8 != 0 {
+                    entry.enable_stored_value_bounds_v2();
+                }
+                if mask & 16 != 0 {
+                    entry.enable_fanout_bounds();
+                }
+                if mask & 32 != 0 {
+                    entry.caller =
+                        Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice"));
+                }
+                if mask & 64 != 0 {
+                    entry.enable_adhoc_tool_boundaries();
+                }
+                if mask & 128 != 0 {
+                    entry.enable_fanout_byte_bounds();
+                }
+                if mask & 256 != 0 {
+                    entry.enable_adhoc_script_tools();
+                }
+                if mask & 512 != 0 {
+                    entry.enable_deployment_reused_definition();
+                }
+                if mask & 1024 != 0 {
+                    entry.enable_usage_assigned_at();
+                }
+                if mask & 2048 != 0 {
+                    entry.enable_fanout_teardown_continuations();
+                }
+                let latches = entry.cluster_version_latches();
+                assert!(latches.accepts(latches.stamp()));
+                let json = serde_json::to_string(&entry).unwrap();
+                let back: ReplicatedCommand = serde_json::from_str(&json)
+                    .unwrap_or_else(|e| panic!("mask {mask}: {e}: {json}"));
+                assert_eq!(back.cluster_version_latches(), latches, "{json}");
+            }
+        }
+    }
+
     /// #2827 / #3455 previous-release decoder regression: an entry carrying
     /// the replicated authorization enforcement policy (the command itself,
     /// or an install of its record) is stamped
@@ -18195,6 +18447,10 @@ mod tests {
         );
         assert_eq!(
             CLUSTER_VERSION_CONFIG_DISTRIBUTION,
+            CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS + 1
+        );
+        assert_eq!(
+            CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS,
             CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2 + 1
         );
         assert_eq!(
@@ -18387,7 +18643,7 @@ mod tests {
     }
 
     /// #3606 previous-release decoder regression: a release supporting at
-    /// most `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` drops the unknown
+    /// most `CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS` drops the unknown
     /// `revision` of a distributed copy (and cannot decode an
     /// acknowledgement), so an entry carrying a distribution must be stamped
     /// `CLUSTER_VERSION_CONFIG_DISTRIBUTION` (the old decoder refuses it on
@@ -18398,7 +18654,8 @@ mod tests {
     #[test]
     fn config_distribution_entry_is_rejected_by_previous_release_decoder() {
         use nanobpmn_engine_core::DistributionTarget;
-        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2;
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 =
+            CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS;
         let cluster_version = |json: &str| -> u32 {
             serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
                 .as_u64()
@@ -18838,6 +19095,80 @@ mod tests {
             assert!(back.fanout_teardown_continuations);
             let forged = marked.replace(
                 &format!(r#","cluster_version":{CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS}"#),
+                "",
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+    }
+
+    /// #3464 previous-release decoder regression: a release supporting at most
+    /// `CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS` ignores the unknown
+    /// `boundary_canceling_listeners` flag (and would interrupt a timer
+    /// boundary synchronously on log reload after a rollback), so a marked
+    /// entry must carry `CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS`
+    /// whatever other latch is set. An unmarked entry keeps its previous
+    /// stamp and shape, the mark's charge covers its bytes, and a stripped
+    /// stamp is refused.
+    #[test]
+    fn boundary_canceling_listeners_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 =
+            CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        for mask in 0u8..128 {
+            let mut entry = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+            entry.start_dispatch_ack = mask & 1 != 0;
+            entry.stored_value_bounds = mask & 2 != 0;
+            if mask & 4 != 0 {
+                entry.enable_fanout_bounds();
+            }
+            if mask & 8 != 0 {
+                entry.enable_adhoc_tool_boundaries();
+            }
+            if mask & 16 != 0 {
+                entry.enable_adhoc_script_tools();
+            }
+            if mask & 32 != 0 {
+                entry.enable_deployment_reused_definition();
+            }
+            if mask & 64 != 0 {
+                entry.enable_fanout_teardown_continuations();
+            }
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                !unmarked.contains("boundary_canceling_listeners"),
+                "{unmarked}"
+            );
+            assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+            assert!(!back.boundary_canceling_listeners);
+            let unmarked_bytes = entry.approx_bytes();
+            entry.enable_boundary_canceling_listeners();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(
+                marked.contains(r#""boundary_canceling_listeners":true"#),
+                "{marked}"
+            );
+            assert_eq!(
+                cluster_version(&marked),
+                CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS,
+                "{marked}"
+            );
+            assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            assert!(
+                entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                "{marked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.boundary_canceling_listeners);
+            let forged = marked.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS}"#),
                 "",
             );
             assert!(

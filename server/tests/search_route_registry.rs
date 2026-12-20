@@ -154,6 +154,35 @@ fn every_route_has_a_positive_budget() {
     }
 }
 
+/// A route marked budget-enforced (`expected_over_budget: false`) must
+/// actually be measured: the benchmark skips the budget and concurrent-load
+/// checks for a probe that returns no rows, so a zero-row probe would carry
+/// the flag with no regression coverage. Run at the smoke scale, which has
+/// the same table population as the nwf scale.
+#[test]
+fn every_budget_enforced_route_is_benchmarked() {
+    let dir = std::env::temp_dir().join(format!("search-route-registry-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let store =
+        search_routes::fixture::build(&dir.join("read.db"), &search_routes::fixture::Scale::SMOKE)
+            .unwrap();
+    let mut unmeasured = Vec::new();
+    for f in search_routes::FAMILIES {
+        for r in f.routes {
+            if !r.expected_over_budget && !(r.probe)(&store).is_benchmarked() {
+                unmeasured.push(r.operation_id);
+            }
+        }
+    }
+    drop(store);
+    std::fs::remove_dir_all(&dir).unwrap();
+    assert!(
+        unmeasured.is_empty(),
+        "budget-enforced routes with zero-row probes: {unmeasured:?}"
+    );
+}
+
 #[test]
 fn snake_maps_operation_ids_to_impl_names() {
     assert_eq!(snake("searchJobs"), "search_jobs");

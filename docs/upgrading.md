@@ -26,27 +26,48 @@ in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
 that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
 request field on job commands is still accepted.
 
-## Cluster version 18: ordered configuration distribution (#3606)
+## Cluster version 19: ordered configuration distribution (#3606)
 
-The release that ships #3606 bumps the supported cluster version to **18**
+The release that ships #3606 bumps the supported cluster version to **19**
 (`CLUSTER_VERSION_CONFIG_DISTRIBUTION`, capability
 `config-distribution-v1`). Distributed copies of cluster variables and global
 task listeners now carry an authoritative revision, and partition 0
 acknowledges each finished distribution. Once a revisioned configuration
-write has applied, snapshots are written at format **13**, which the
+write has applied, snapshots are written at format **14**, which the
 previous release refuses. The previous release would drop the
 revision and apply a copy last-writer-wins.
 
 - **While any member runs the previous release**, the transport does not
   replicate a distribution-carrying entry to it.
 - **An entry carrying a distribution** (a revisioned copy or an
-  acknowledgement) carries cluster version 18. Other entries keep their
+  acknowledgement) carries cluster version 19. Other entries keep their
   previous stamp.
 - **Entries already in the log** keep their previous shape on replay.
 
 After the first such entry commits, a previous-release binary refuses to
 start on that log instead of silently losing the ordering. Roll the whole
 cluster forward.
+
+## Cluster version 18: canceling listeners before an interrupting timer boundary (#3464)
+
+The release that ships #3464 bumps the supported cluster version to **18**
+(`CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS`, capability
+`boundary-canceling-listeners-v1`) and the snapshot format to **13**. When an
+interrupting timer boundary fires on an element holding resting user tasks
+with `canceling` task listeners, those listeners now run first; the boundary
+takes its flow once the last one completes. The previous release interrupts
+synchronously.
+
+- **While any member runs the previous release**, the leader does not mark
+  entries, and every replica interrupts synchronously.
+- **Once every member advertises `boundary-canceling-listeners-v1`**, the
+  leader marks each new entry. A marked entry carries cluster version 18. The
+  first deferred boundary records a one-way partition latch, after which
+  snapshots are written at format 13.
+
+After the first marked entry commits, or a format-13 snapshot is written, a
+previous-release binary refuses to start on that data. Roll the whole cluster
+forward.
 
 ## Cluster version 17: authorization enforcement policy stamp (#3455)
 

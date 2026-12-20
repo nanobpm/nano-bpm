@@ -1537,7 +1537,7 @@ pub fn multi_snapshot_format_version<'a>(
         .map(nanobpmn_engine_core::State::snapshot_format_version)
         .max()
         .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
-            false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false,
         ))
 }
 
@@ -4721,6 +4721,7 @@ mod tests {
 
     use nanobpmn_engine_core::{
         Command, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
+        PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
         PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
         PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
@@ -9555,6 +9556,10 @@ mod tests {
             assert!(SNAPSHOT_FORMAT_VERSION > PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION);
             assert!(
                 PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+                    > PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+            );
+            assert!(
+                PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
                     > PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
             );
             assert!(
@@ -9583,7 +9588,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 12] = [
+        let cases: [(&str, Latch, u32); 13] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -9603,18 +9608,18 @@ mod tests {
                 PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
             ),
             // #2827 / #3455: the enforcement policy (latched, or merely in
-            // force as after a snapshot-only recovery) selects the pre-#3606
+            // force as after a snapshot-only recovery) selects the pre-#3464
             // format, which every pre-enforcement build (v0.21 through
             // v0.24.1) refuses instead of applying commands unchecked.
             (
                 "policy-latch",
                 |s| s.state.enforcement_policy_latched = true,
-                PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
+                PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
             ),
             (
                 "policy-in-force",
                 |s| s.state.identity.enforcement.multi_tenancy_checks_enabled = true,
-                PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
+                PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
             ),
             // #2803: identity revisions (latched, or merely held as after a
             // snapshot-only recovery once the stamped log was compacted)
@@ -9646,14 +9651,24 @@ mod tests {
                 |s| s.state.fanout_teardown_latched = true,
                 PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
             ),
-            // #3455: the policy dominates every older latch, selecting the
-            // pre-#3606 format.
+            // #3455: the policy dominates every older latch.
             (
                 "policy-and-script-tools",
                 |s| {
                     s.state.adhoc_script_tools_latched = true;
                     s.state.fanout_teardown_latched = true;
                     s.state.enforcement_policy_latched = true;
+                },
+                PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #3464: the boundary `canceling`-listener latch selects the
+            // pre-#3606 format, which a pre-#3464 build refuses instead of
+            // dropping the latch and a task's deferred boundary.
+            (
+                "boundary-canceling-listeners",
+                |s| {
+                    s.state.enforcement_policy_latched = true;
+                    s.state.boundary_canceling_listeners_latched = true;
                 },
                 PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
             ),

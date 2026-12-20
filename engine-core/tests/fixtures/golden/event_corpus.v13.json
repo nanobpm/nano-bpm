@@ -5191,7 +5191,6 @@
         }
       },
       "name": "apiCfg",
-      "revision": 1,
       "tenant_id": "<default>",
       "value": {
         "Str": "camunda.secrets.TOKEN"

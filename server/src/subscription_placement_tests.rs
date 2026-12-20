@@ -3538,6 +3538,7 @@ async fn failed_routing_pump_releases_the_gated_publish_and_queues_the_open() {
             correlation_key: order.clone(),
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 4,
+            process_id: None,
         }])
         .expect("probe registered");
     server
@@ -3992,6 +3993,7 @@ async fn cancelled_routing_caller_still_queues_the_failed_open() {
         correlation_key: order,
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: 14,
+        process_id: None,
     };
     // Poll the routing exactly once (spawning its detached work), then
     // drop the caller's future before that work has run.
@@ -4038,6 +4040,7 @@ async fn redrive_of_a_stalled_partition_does_not_starve_a_healthy_one() {
         correlation_key: key.into(),
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: sk + 3,
+        process_id: None,
     };
     // The stalled target's open is queued first, so a serial pass would
     // block on it before reaching the healthy one.
@@ -4881,6 +4884,7 @@ fn only_keyed_routed_commands_are_observation_bounded() {
         correlation_key: "k".into(),
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: Default::default(),
+        process_id: None,
     };
     let (_, routed) =
         ServerImpl::route_event(&opening, num_partitions).expect("opening is routable");
@@ -4908,6 +4912,7 @@ fn only_keyed_routed_commands_are_observation_bounded() {
             correlation_key,
             kind,
             delivery_key: 7,
+            process_id: None,
         },
         other => other,
     };
@@ -4935,6 +4940,7 @@ fn observed_proposal_result_excludes_routable_follow_ups() {
         correlation_key: "k".into(),
         kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
         delivery_key: 9,
+        process_id: None,
     };
     let other = Event::DecisionInstanceDeleted {
         instance_key: 2,

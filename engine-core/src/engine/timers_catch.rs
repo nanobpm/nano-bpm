@@ -51,6 +51,8 @@ impl Engine {
                 correlation_key,
                 kind,
                 start_message_key,
+                // The instance is local: authorization resolves it directly.
+                process_id: None,
             }
         } else {
             let delivery_key = self.mint_key();
@@ -64,6 +66,11 @@ impl Engine {
                 kind,
                 delivery_key,
                 start_message_key,
+                process_id: self
+                    .state
+                    .instances
+                    .get(&instance_key)
+                    .map(|i| i.process_id.clone()),
             }
         }
     }
@@ -118,19 +125,27 @@ impl Engine {
             state::TimerKind::InterruptingBoundary {
                 boundary_element_id,
             } => {
-                let scope = self.scope_of(instance_key, element_instance_key);
-                self.interrupt_activity_via_boundary(
-                    log,
+                // A resting user task with `canceling` listeners runs that
+                // chain first; its drain takes the boundary (#3277).
+                if let Some(events) = self.defer_boundary_for_canceling_listeners(
                     instance_key,
                     element_instance_key,
                     &element_id,
-                );
-                queue.push_back(Step::Activate {
-                    instance_key,
-                    element_id: boundary_element_id,
-                    scope,
-                    via: None,
-                });
+                    &boundary_element_id,
+                ) {
+                    for event in events {
+                        self.emit(log, event);
+                    }
+                } else {
+                    self.take_interrupting_boundary(
+                        log,
+                        queue,
+                        instance_key,
+                        element_instance_key,
+                        &element_id,
+                        boundary_element_id,
+                    );
+                }
             }
             // Non-interrupting boundary timer: leave the activity (and
             // its job) running and spawn a parallel token along the
@@ -857,6 +872,7 @@ impl Engine {
         let variables = message.variables.clone();
         if local
             && (self.element_is_halted(instance_key, element_instance_key)
+                || self.subscription_frozen(instance_key, element_instance_key)
                 || self
                     .state
                     .instances

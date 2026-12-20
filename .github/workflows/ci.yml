@@ -113,6 +113,7 @@ jobs:
               # The zeebe-traces bootstrap guard and what it checks (#3749).
               - 'scripts/zeebe-traces-bootstrap.test.mjs'
               - 'formal/traces/capture.sh'
+              - 'formal/traces/maven-bootstrap.sh'
               - 'formal/feel-scala/fetch-feel-scala.sh'
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'
@@ -1794,6 +1795,13 @@ jobs:
           set -euo pipefail
           uv sync
           make generate
+      - name: No new unbounded read-model loader calls in server code (#3641)
+        # Ratchet: full-table loaders (store.jobs(), store.incidents(), ...)
+        # are O(table) on a request path. The baseline in the script may only
+        # shrink; a new non-test call site fails here.
+        run: |
+          node --test scripts/unbounded-loader-guard.test.mjs
+          node scripts/unbounded-loader-guard.mjs
       - name: Every committed Cargo.lock is in sync with its manifests (#2418)
         # A manifest change merged without regenerating a lockfile breaks every
         # later `--locked` build (cargo deny (engine-wasm), #2418). Runs here, in

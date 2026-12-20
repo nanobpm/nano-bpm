@@ -457,7 +457,9 @@ impl ReadModel {
         }
     }
 
-    fn shard_for(&self, key: Key) -> Option<&ReadStore> {
+    /// The shard owning `key`'s partition, when this node holds it: where
+    /// `key`'s instance (and its correlation snapshots, #2045) project.
+    pub fn shard_for(&self, key: Key) -> Option<&ReadStore> {
         self.slot_by_partition
             .get(&partition_of(key))
             .map(|&i| self.shards[i].as_ref())
@@ -2190,7 +2192,9 @@ mod tests {
         assert_eq!(model.active_instance_count(), 0);
         // The engine still holds the partition-1 key: only it is restored,
         // on its owning shard; the partition-0 row stays Completed.
-        let live = std::collections::BTreeSet::from([p1]);
+        // A live key for partition 2, which no shard owns, is skipped.
+        let unowned = nanobpmn_engine_core::compose_key(2, 30);
+        let live = std::collections::BTreeSet::from([p1, unowned]);
         assert_eq!(model.restore_live_completed(&live), 1);
         assert_eq!(model.active_instance_count(), 1);
         assert_eq!(
@@ -2386,6 +2390,7 @@ mod tests {
                     message_name: "m".to_string(),
                     correlation_key: "k".to_string(),
                     kind: kind.clone(),
+                    process_id: None,
                 },
                 Event::RemoteMessageCorrelation {
                     subscription_key: sub,

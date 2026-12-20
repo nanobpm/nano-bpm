@@ -86,6 +86,22 @@ const REAPER_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_JOB_LOCK_MS: u64 = 60_000;
 /// Bound on the per-connection outbound frame buffer (slow-consumer guard).
 const OUTBOUND_CHANNEL_CAP: usize = 1024;
+
+/// Bound on correlated replies parked waiting for writer room on one
+/// connection (#3899). A reader that keeps writing commands but stops reading
+/// replies is closed past this bound, never answered by a dropped result.
+const REPLY_OVERFLOW_CAP: usize = 4096;
+
+/// Whether `frame` answers a caller's correlated request (#3899) and so must
+/// never be dropped by the slow-consumer guard.
+fn is_correlated_reply(frame: &ServerFrame) -> bool {
+    match frame {
+        ServerFrame::CommandResult { corr, .. } => *corr != 0,
+        ServerFrame::CommandResultSlice { .. } => true,
+        ServerFrame::InstanceCompleted { corr, .. } => *corr != 0,
+        _ => false,
+    }
+}
 /// Default global cap on concurrently open public `/falcon` connections
 /// (#2302). Overridable via `NANOBPMN_FALCON_MAX_CONNECTIONS`.
 const DEFAULT_MAX_CONNECTIONS: usize = 4096;
@@ -299,16 +315,71 @@ struct Connection {
     last_seen_ms: AtomicU64,
     /// Fired to break the reader loop when the connection is reaped as a phantom.
     shutdown: Notify,
+    /// Correlated replies currently waiting for writer room because the
+    /// outbound buffer was full when they were sent (#3899). Bounded by
+    /// [`REPLY_OVERFLOW_CAP`]; past it the connection is closed rather than a
+    /// result dropped.
+    reply_overflow: Arc<AtomicUsize>,
 }
 
 impl Connection {
-    /// Enqueues a server frame, dropping it if the socket buffer is full (a slow
-    /// consumer) or the connection is gone. Returns whether it was enqueued.
+    /// Enqueues a server frame. An uncorrelated frame (a push, heartbeat or
+    /// credit grant) is dropped if the socket buffer is full (a slow consumer)
+    /// or the connection is gone; it is re-sent or self-heals later.
+    ///
+    /// A correlated reply (`CommandResult` / `CommandResultSlice` /
+    /// `InstanceCompleted` with a
+    /// non-zero `corr`) is NEVER silently dropped (#3899): the caller is
+    /// waiting on it and cannot tell "applied" from "not applied" without it.
+    /// On a full buffer it waits for writer room on a detached task; if more
+    /// than [`REPLY_OVERFLOW_CAP`] replies are already waiting (a client that
+    /// stopped reading), the connection is closed so the client observes a
+    /// disconnect instead of a missing result. Returns whether the frame was
+    /// enqueued or handed to the overflow task.
     fn send(&self, frame: ServerFrame) -> bool {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        self.tx.try_send(frame).is_ok()
+        let frame = match self.tx.try_send(frame) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(frame)) => frame,
+        };
+        if !is_correlated_reply(&frame) {
+            return false;
+        }
+        self.send_reply_overflow(frame)
+    }
+
+    /// The full-buffer path of a correlated reply (see [`send`](Self::send)).
+    fn send_reply_overflow(&self, frame: ServerFrame) -> bool {
+        let pending = self.reply_overflow.fetch_add(1, Ordering::AcqRel);
+        let runtime = tokio::runtime::Handle::try_current();
+        let (true, Ok(runtime)) = (pending < REPLY_OVERFLOW_CAP, runtime) else {
+            self.reply_overflow.fetch_sub(1, Ordering::AcqRel);
+            crate::metrics::record_stream_frame("reply_overflow_close");
+            tracing::warn!(
+                conn = self.id,
+                pending,
+                "falcon: correlated replies backed up past the overflow bound; closing the connection rather than dropping a command result"
+            );
+            self.closed.store(true, Ordering::Relaxed);
+            // Wake the writer too: the reader may be parked in
+            // `send_committed` behind a stalled writer and never reach its
+            // `shutdown` check; the writer drops its receiver on disconnect,
+            // releasing every blocked send so the client sees the close.
+            self.disconnected.send_replace(true);
+            self.shutdown.notify_one();
+            return false;
+        };
+        crate::metrics::record_stream_frame("reply_overflow");
+        let tx = self.tx.clone();
+        let overflow = self.reply_overflow.clone();
+        runtime.spawn(async move {
+            let _ = tx.send(frame).await;
+            overflow.fetch_sub(1, Ordering::AcqRel);
+        });
+        true
     }
 
     /// Delivers the reply to an already-committed write (#3690): waits for
@@ -1081,6 +1152,7 @@ async fn handle_socket(
         disconnected: tokio::sync::watch::channel(false).0,
         wants_redispatch: Arc::new(AtomicBool::new(false)),
         last_seen_ms: AtomicU64::new(now_millis()),
+        reply_overflow: Arc::new(AtomicUsize::new(0)),
         shutdown: Notify::new(),
     });
     registry.register(conn.clone());
@@ -1623,6 +1695,7 @@ async fn handle_client_frame_body(
         ClientFrame::SolicitPromotions { .. } => "solicit_promotions",
         ClientFrame::RequestHandoff { .. } => "request_handoff",
         ClientFrame::HandoffAck { .. } => "handoff_ack",
+        ClientFrame::HandoffReserved { .. } => "handoff_reserved",
         ClientFrame::HandoffComplete { .. } => "handoff_complete",
         ClientFrame::HandoffFailed { .. } => "handoff_failed",
     };
@@ -2382,10 +2455,16 @@ async fn handle_client_frame_body(
             // A gateway collecting a DRD `deleteHistory` batch (#2478
             // review): this node's evaluations, live and archived, behind its
             // own Raft fence — or a non-200, never a partial list.
-            let keys = server
-                .local_decision_requirements_history_keys(decision_requirements_key)
-                .await;
-            conn.send(key_listing_reply(corr, page, keys));
+            // Spawned (#3479 review): its fence may probe a peer's Raft
+            // leader whose reader awaits a reciprocal collection on this link.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server
+                    .local_decision_requirements_history_keys(decision_requirements_key)
+                    .await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
         ClientFrame::ForwardInstanceLessCreate {
             corr,
@@ -2439,16 +2518,28 @@ async fn handle_client_frame_body(
             // A gateway collecting a filtered decision-deletion batch (#3206
             // review): this node's matching evaluations, live and archived,
             // behind its own Raft fence — or a non-200, never a partial list.
-            let keys = server.local_decision_evaluation_keys_json(filter).await;
-            conn.send(key_listing_reply(corr, page, keys));
+            // Spawned (#3479 review), like the listing above.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let keys = server.local_decision_evaluation_keys_json(filter).await;
+                conn.send(key_listing_reply(corr, page, keys));
+            });
         }
         ClientFrame::CollectInstanceFacts { corr, query, page } => {
             // A gateway collecting statistics or a batch selection across
             // every owner (#3282): this node's facts, behind its own Raft
             // fence — or a non-200, never a partial list.
             // With a `page` request (#3411), one byte-bounded fact page.
-            let facts = server.local_instance_facts_json(query).await;
-            conn.send(fact_listing_reply(corr, page, facts));
+            // Spawned (#3479 review): reciprocal collections after leadership
+            // transfers would otherwise park both readers behind each other's
+            // leader probe.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                let facts = server.local_instance_facts_json(query).await;
+                conn.send(fact_listing_reply(corr, page, facts));
+            });
         }
         ClientFrame::QueryUsageMetrics {
             corr,
@@ -2491,10 +2582,18 @@ async fn handle_client_frame_body(
                 // A gateway collecting a `deleteHistory` batch (#2281): this
                 // node's ended instances, live and archived, after its own
                 // projection barrier — or a non-200, never a partial list.
-                let keys = server
-                    .local_definition_history_keys(&process_definition_keys)
-                    .await;
-                conn.send(key_listing_reply(corr, page, keys));
+                // Spawned (#3479 review): the barrier may probe a peer's
+                // Raft leader over a link whose reader is itself awaiting
+                // this answer (a forwarded deletion's preflight), so the
+                // reader loop must keep serving frames meanwhile.
+                let server = server.clone();
+                let conn = conn.clone();
+                nano_server_raft::caller::spawn(async move {
+                    let keys = server
+                        .local_definition_history_keys(&process_definition_keys)
+                        .await;
+                    conn.send(key_listing_reply(corr, page, keys));
+                });
                 return;
             }
             // A gateway collecting a definition suspend/resume batch (#2205)
@@ -2517,29 +2616,37 @@ async fn handle_client_frame_body(
             delete_history,
             history_disposition,
         } => {
-            // A non-owner gateway forwarded this to the deploy-partition owner
-            // (#1954). Apply it locally only: a node that no longer owns
-            // partition 0 answers 503 and never forwards again. The owner's
-            // cleanup disposition rides the reply when asked (#3476).
-            let frame = match server
-                .delete_resource_owned(resource_key, operation_reference, delete_history)
-                .await
-            {
-                Ok(outcome) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: crate::resource_deletion_disposition::encode_forwarded_deletion(
-                        outcome,
-                        history_disposition,
-                    ),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            conn.send(frame);
+            // Spawned (#3479 review): the owner's history preflight asks the
+            // forwarding peer for its history, whose fence may probe THIS
+            // node's Raft leader over this very connection; serving the
+            // deletion inline would leave that probe unread until timeout.
+            let server = server.clone();
+            let conn = conn.clone();
+            nano_server_raft::caller::spawn(async move {
+                // A non-owner gateway forwarded this to the deploy-partition owner
+                // (#1954). Apply it locally only: a node that no longer owns
+                // partition 0 answers 503 and never forwards again. The owner's
+                // cleanup disposition rides the reply when asked (#3476).
+                let frame = match server
+                    .delete_resource_owned(resource_key, operation_reference, delete_history)
+                    .await
+                {
+                    Ok(outcome) => ServerFrame::CommandResult {
+                        corr,
+                        status: 200,
+                        body: crate::resource_deletion_disposition::encode_forwarded_deletion(
+                            outcome,
+                            history_disposition,
+                        ),
+                    },
+                    Err((status, message)) => ServerFrame::CommandResult {
+                        corr,
+                        status,
+                        body: Some(Value::String(message)),
+                    },
+                };
+                conn.send(frame);
+            });
         }
         ClientFrame::InstallDeploymentIntoPartition {
             corr,
@@ -2977,10 +3084,10 @@ async fn handle_client_frame_body(
                 let deadline = std::time::Duration::from_millis(deadline_ms)
                     .min(crate::write_forward_timeout());
                 let frame = match server.local_leader_read_index(partition, deadline).await {
-                    Ok(read_index) => ServerFrame::CommandResult {
+                    Ok((read_index, lineage)) => ServerFrame::CommandResult {
                         corr,
                         status: 200,
-                        body: Some(serde_json::json!({ "readIndex": read_index })),
+                        body: Some(crate::read_index_body(read_index, lineage)),
                     },
                     Err(message) => ServerFrame::CommandResult {
                         corr,
@@ -3561,12 +3668,22 @@ async fn handle_client_frame_body(
             partition,
             incumbent_epoch,
             accepted,
+            incumbent_node,
         } => {
             // The incumbent acknowledged (or declined) our hand-off request.
             // (Requester side — Phase D.)
             server
-                .handle_handoff_ack(partition, incumbent_epoch, accepted)
+                .handle_handoff_ack(partition, incumbent_epoch, accepted, incumbent_node)
                 .await;
+        }
+        ClientFrame::HandoffReserved {
+            partition,
+            epoch,
+            requester_node,
+        } => {
+            // The owner durably reserved the hand-off epoch (#3479 review);
+            // the incumbent's hand-off may now transfer the vote.
+            server.handle_handoff_reserved(partition, epoch, requester_node);
         }
         ClientFrame::HandoffComplete {
             partition,
@@ -4938,6 +5055,7 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)
@@ -5089,6 +5207,7 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         })
     }
@@ -5117,6 +5236,7 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
 
@@ -5447,9 +5567,155 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)
+    }
+
+    /// #3899: a correlated `CommandResult` is never dropped by a full outbound
+    /// buffer. Under a large drain the dispatcher keeps the buffer full of
+    /// activations, so a reply that went through the drop-on-full path (e.g. a
+    /// timed-out job command's 503 for a command that applied later) was lost
+    /// and the worker saw "no commandResult; outcome unknown".
+    #[tokio::test]
+    async fn correlated_command_result_survives_a_full_outbound_buffer() {
+        let (conn, mut rx) = test_connection_with_rx(77, 2);
+        assert!(conn.send(ServerFrame::Heartbeat));
+        assert!(conn.send(ServerFrame::Heartbeat));
+        // Buffer full: an uncorrelated frame is shed (slow-consumer guard)...
+        assert!(!conn.send(ServerFrame::Heartbeat));
+        // ...but a correlated command result is still delivered.
+        conn.send(ServerFrame::CommandResult {
+            corr: 9,
+            status: 503,
+            body: None,
+        });
+        let mut got = false;
+        for _ in 0..3 {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ServerFrame::CommandResult { corr: 9, .. })) => {
+                    got = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(got, "the correlated reply was dropped by a full buffer");
+        assert!(!conn.closed.load(Ordering::Relaxed));
+    }
+
+    /// #3899: when a client stops reading so long that overflowed replies pile
+    /// up past the bound, the connection is closed (the client sees the
+    /// disconnect) instead of silently dropping a result.
+    #[tokio::test]
+    async fn reply_overflow_past_the_bound_closes_the_connection() {
+        let (conn, _rx) = test_connection_with_rx(78, 1);
+        assert!(conn.send(ServerFrame::Heartbeat));
+        for corr in 1..=(REPLY_OVERFLOW_CAP as u64) {
+            assert!(conn.send(ServerFrame::CommandResult {
+                corr,
+                status: 200,
+                body: None,
+            }));
+        }
+        assert!(!conn.closed.load(Ordering::Relaxed));
+        assert!(!conn.send(ServerFrame::CommandResult {
+            corr: u64::MAX,
+            status: 200,
+            body: None,
+        }));
+        assert!(
+            conn.closed.load(Ordering::Relaxed),
+            "overflow must close, not drop"
+        );
+        assert!(
+            *conn.disconnected.subscribe().borrow(),
+            "overflow close must signal the writer so a stalled send is released"
+        );
+    }
+
+    /// #3899: an awaited instance's `InstanceCompleted` is a correlated reply
+    /// sent exactly once, so a full buffer must not drop it either.
+    #[tokio::test]
+    async fn correlated_instance_completed_survives_a_full_outbound_buffer() {
+        let (conn, mut rx) = test_connection_with_rx(79, 1);
+        assert!(conn.send(ServerFrame::Heartbeat));
+        assert!(!conn.send(ServerFrame::Heartbeat));
+        assert!(conn.send(ServerFrame::InstanceCompleted {
+            corr: 5,
+            process_instance_key: "1".into(),
+            process_completed: true,
+            variables: serde_json::Value::Null,
+        }));
+        let mut got = false;
+        for _ in 0..2 {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ServerFrame::InstanceCompleted { corr: 5, .. })) => {
+                    got = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(got, "the awaited completion was dropped by a full buffer");
+    }
+
+    /// #3899: the overflow-close path ends a writer stalled on a peer that
+    /// stopped reading, releasing a reader blocked in `send_committed`.
+    #[tokio::test(start_paused = true)]
+    async fn reply_overflow_close_releases_a_send_blocked_behind_a_stalled_writer() {
+        let (conn, rx) = test_connection_with_rx(80, 1);
+        let sink = Box::pin(futures_util::sink::unfold((), |(), _m: Message| {
+            std::future::pending::<Result<(), ()>>()
+        }));
+        let writer = tokio::spawn(writer_task(
+            Arc::new(AtomicBool::new(false)),
+            sink,
+            rx,
+            Arc::new(Notify::new()),
+            conn.disconnected.subscribe(),
+        ));
+        // Fill the buffer behind the stalled writer.
+        for _ in 0..8 {
+            conn.send(ServerFrame::Heartbeat);
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(!conn.send(ServerFrame::Heartbeat), "buffer is full");
+        let blocked = {
+            let conn = conn.clone();
+            tokio::spawn(async move {
+                conn.send_committed(ServerFrame::CommandResult {
+                    corr: 1,
+                    status: 200,
+                    body: None,
+                })
+                .await
+            })
+        };
+        tokio::time::sleep(Duration::from_millis(10)).await;
+        assert!(!blocked.is_finished(), "the inline reply is blocked");
+        conn.reply_overflow
+            .store(REPLY_OVERFLOW_CAP, Ordering::Release);
+        assert!(!conn.send(ServerFrame::CommandResult {
+            corr: 2,
+            status: 200,
+            body: None,
+        }));
+        tokio::time::timeout(Duration::from_secs(1), writer)
+            .await
+            .expect("writer stops on overflow close")
+            .unwrap();
+        let delivered = tokio::time::timeout(Duration::from_secs(1), blocked)
+            .await
+            .expect("blocked send released")
+            .unwrap();
+        assert!(
+            !delivered,
+            "the blocked send fails: the client sees a disconnect"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -7938,6 +8204,7 @@ mod limits_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)
@@ -9012,6 +9279,7 @@ mod subscription_caller_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)

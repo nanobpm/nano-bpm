@@ -1790,12 +1790,15 @@ mod enforcement_policy {
     fn the_policy_fences_the_snapshot_format() {
         let fresh = Engine::new();
         assert!(!fresh.enforcement_policy_required());
-        assert!(fresh.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+        assert!(
+            fresh.state().snapshot_format_version()
+                < crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+        );
         // The newest format a release before #3455 reads.
         const {
             assert!(
                 crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
-                    < crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+                    < crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
             )
         };
 
@@ -1804,7 +1807,7 @@ mod enforcement_policy {
         assert!(applied.enforcement_policy_required());
         assert_eq!(
             applied.state().snapshot_format_version(),
-            crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+            crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
         );
 
         let mut staged = Engine::new();
@@ -1825,7 +1828,7 @@ mod enforcement_policy {
         assert!(staged.enforcement_policy_required());
         assert_eq!(
             staged.state().snapshot_format_version(),
-            crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+            crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
         );
         #[cfg(feature = "serde")]
         {
@@ -1833,7 +1836,7 @@ mod enforcement_policy {
             assert!(restored.enforcement_policy_required());
             assert_eq!(
                 restored.state().snapshot_format_version(),
-                crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+                crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
             );
         }
     }

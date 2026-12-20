@@ -1,13 +1,407 @@
 //! `message_subscriptions` family declarations (ADR 0073, seam (b)).
 //!
-//! The family's migration task owns this file: it declares the family's
-//! searchable resources (fields, operators, sortability) and, next to them,
-//! the indexes that serve them. Stub until that migration lands.
+//! Two resources serve the family's search routes
+//! (`searchMessageSubscriptions`, `searchCorrelatedMessageSubscriptions`, and
+//! the definition statistics sharing `matched_message_subscriptions`):
+//!
+//! * [`MESSAGE_SUBSCRIPTIONS`]: the open, instance-scoped subscriptions.
+//! * [`CORRELATED_MESSAGE_SUBSCRIPTIONS`]: the correlation history, keyed by
+//!   `rowid`. The table's primary key is the composite
+//!   `(message_key, subscription_key)`; `rowid` is projection order, the order
+//!   "latest correlation of a subscription" is derived in.
+//!
+//! The gateway pushes a filter's equality / `$in` constraints on these fields
+//! into SQL ([`open_subscriptions`], [`correlations`]) and leaves every other
+//! predicate to its in-memory matcher, which stays the reference (ADR 0073).
+//! Each pushed field is served by an index (pinned by the EXPLAIN tests
+//! below). Candidates are read under an explicit row budget: a filter that
+//! admits more rows fails closed with [`ReadModelError::RowBudgetExceeded`],
+//! never a silent full scan. Wide rows are fetched only for selected keys.
 
-use crate::query::{IndexDecl, ResourceDecl};
+use rusqlite::Connection;
+
+use crate::query::{
+    ColumnType, FieldDecl, IndexDecl, Op, Predicate, QuerySpec, ReadModelError, ResourceDecl,
+    Value, compile,
+};
+use crate::store::{
+    CORRELATED_MESSAGE_SUBSCRIPTION_COLS, MESSAGE_SUBSCRIPTION_COLS, PROCESS_INSTANCES_SQL,
+    map_correlated_message_subscription, map_instance, map_message_subscription,
+};
+use crate::{CorrelatedMessageSubscriptionRow, MessageSubscriptionRow, ProcessInstanceRow};
+
+/// Operators pushed into SQL for the family's fields: the equality set the
+/// gateway extracts from a Camunda filter (`$eq` / `$in`).
+const EQ_OPS: &[Op] = &[Op::Eq, Op::In];
+
+const fn field(name: &'static str, column: &'static str, ty: ColumnType) -> FieldDecl {
+    FieldDecl {
+        name,
+        column,
+        ty,
+        ops: EQ_OPS,
+        sortable: true,
+    }
+}
+
+/// Open instance-scoped message subscriptions.
+pub const MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
+    name: "messageSubscriptions",
+    table: "message_subscriptions",
+    key_column: "subscription_key",
+    fields: &[
+        field(
+            "messageSubscriptionKey",
+            "subscription_key",
+            ColumnType::Key,
+        ),
+        field("processInstanceKey", "instance_key", ColumnType::Key),
+        field(
+            "elementInstanceKey",
+            "element_instance_key",
+            ColumnType::Key,
+        ),
+        field("elementId", "element_id", ColumnType::Text),
+        field("messageName", "message_name", ColumnType::Text),
+        field("correlationKey", "correlation_key", ColumnType::Text),
+    ],
+};
+
+/// The correlation history (one row per correlation).
+pub const CORRELATED_MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
+    name: "correlatedMessageSubscriptions",
+    table: "correlated_message_subscriptions",
+    key_column: "rowid",
+    fields: &[
+        field("messageKey", "message_key", ColumnType::Key),
+        field("subscriptionKey", "subscription_key", ColumnType::Key),
+        field("processInstanceKey", "instance_key", ColumnType::Key),
+        field(
+            "elementInstanceKey",
+            "element_instance_key",
+            ColumnType::Key,
+        ),
+        field("elementId", "element_id", ColumnType::Text),
+        field("messageName", "message_name", ColumnType::Text),
+        field("correlationKey", "correlation_key", ColumnType::Text),
+    ],
+};
 
 /// The family's searchable resources.
-pub const RESOURCES: &[ResourceDecl] = &[];
+pub const RESOURCES: &[ResourceDecl] = &[MESSAGE_SUBSCRIPTIONS, CORRELATED_MESSAGE_SUBSCRIPTIONS];
 
 /// Indexes the family's fields need; applied idempotently at store open.
-pub const INDEXES: &[IndexDecl] = &[];
+/// `instance_key` on both tables is served by `SCHEMA` indexes, `message_key`
+/// by the correlation table's primary key, and the open table's
+/// `element_instance_key` by `qx_message_subscriptions_wait_order`
+/// (`agent_wait`). The EXPLAIN tests pin every pushed field either way.
+pub const INDEXES: &[IndexDecl] = &[
+    index(
+        "qx_message_subscriptions_message_name",
+        OPEN,
+        &["message_name"],
+    ),
+    index(
+        "qx_message_subscriptions_correlation_key",
+        OPEN,
+        &["correlation_key"],
+    ),
+    index("qx_message_subscriptions_element_id", OPEN, &["element_id"]),
+    index(
+        "qx_correlated_message_subscriptions_subscription",
+        HIST,
+        &["subscription_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_element_instance",
+        HIST,
+        &["element_instance_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_message_name",
+        HIST,
+        &["message_name"],
+    ),
+    // Settled-history reads exclude message-start correlations
+    // (`INSTANCE_SCOPED`) before the budget: these partial indexes hold only
+    // instance-scoped rows, so a start-heavy history is never walked to
+    // reach `LIMIT`, with or without a `messageName` pin.
+    partial(
+        "qx_correlated_message_subscriptions_scoped",
+        HIST,
+        &["element_instance_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        "qx_correlated_message_subscriptions_scoped_name",
+        HIST,
+        &["message_name", "element_instance_key"],
+        INSTANCE_SCOPED,
+    ),
+    index(
+        "qx_correlated_message_subscriptions_correlation_key",
+        HIST,
+        &["correlation_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_element_id",
+        HIST,
+        &["element_id"],
+    ),
+];
+
+const OPEN: &str = "message_subscriptions";
+const HIST: &str = "correlated_message_subscriptions";
+
+const fn index(
+    name: &'static str,
+    table: &'static str,
+    columns: &'static [&'static str],
+) -> IndexDecl {
+    IndexDecl {
+        name,
+        table,
+        columns,
+        where_clause: None,
+    }
+}
+
+const fn partial(
+    name: &'static str,
+    table: &'static str,
+    columns: &'static [&'static str],
+    where_clause: &'static str,
+) -> IndexDecl {
+    IndexDecl {
+        name,
+        table,
+        columns,
+        where_clause: Some(where_clause),
+    }
+}
+
+/// Bound on `?` parameters per keyed fetch statement.
+const FETCH_CHUNK: usize = 500;
+
+/// Most `?` parameters one candidate statement may bind (the filter values
+/// plus `LIMIT`): SQLite's portable `SQLITE_MAX_VARIABLE_NUMBER` floor, so
+/// the bound holds on every build (native and wasm). A filter whose lists
+/// together exceed it is rejected as invalid input before any statement is
+/// prepared; no list is ever truncated.
+pub const MAX_CANDIDATE_PARAMS: usize = 999;
+
+/// The [`ReadModelError::InvalidValue`] reason for a filter over
+/// [`MAX_CANDIDATE_PARAMS`]: callers map exactly this to a 400.
+pub const TOO_MANY_VALUES: &str = "filter lists exceed the bound on values per search";
+
+/// The `history` correlations of instance-scoped subscriptions only: a
+/// message-start correlation carries `element_instance_key = 0`.
+const INSTANCE_SCOPED: &str = "element_instance_key <> 0";
+
+/// The phase-1 key-selection statement for `resource` under `predicates`:
+/// the compiled `WHERE` (every predicate pushed; a residual is an error,
+/// `extra` an optional fixed conjunct) with `LIMIT ?` = `budget + 1` (the
+/// last bound parameter) and **no** `ORDER BY`: the limit applies before any
+/// ordering, so a multi-value `$in` over a secondary index never sorts every
+/// match. A read past the budget is rejected anyway, and one that fits is
+/// complete, so [`candidate_keys`] orders the bounded keys in memory
+/// (`rowid` for history = projection order; signed key for open rows).
+pub(crate) fn candidate_sql(
+    resource: &ResourceDecl,
+    predicates: Vec<Predicate>,
+    budget: usize,
+    extra: Option<&str>,
+) -> Result<(String, Vec<Value>), ReadModelError> {
+    let bound: usize = predicates
+        .iter()
+        .map(|p| p.values.len())
+        .fold(1, usize::saturating_add);
+    if bound > MAX_CANDIDATE_PARAMS {
+        return Err(ReadModelError::InvalidValue {
+            field: predicates
+                .iter()
+                .max_by_key(|p| p.values.len())
+                .map(|p| p.field.clone())
+                .unwrap_or_default(),
+            reason: TOO_MANY_VALUES,
+        });
+    }
+    let spec = QuerySpec {
+        predicates,
+        ..QuerySpec::default()
+    };
+    let q = compile(resource, &spec, None, budget.saturating_add(1))?;
+    if let Some(p) = q.residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "candidate reads push every predicate into SQL",
+        });
+    }
+    let head = q
+        .sql
+        .rfind(" ORDER BY ")
+        .map_or(q.sql.as_str(), |at| &q.sql[..at]);
+    let sql = match extra {
+        None => format!("{head} LIMIT ?"),
+        Some(c) if head.contains(" WHERE ") => format!("{head} AND {c} LIMIT ?"),
+        Some(c) => format!("{head} WHERE {c} LIMIT ?"),
+    };
+    // `compile` already bound the LIMIT (`budget + 1`) as the last parameter.
+    Ok((sql, q.params))
+}
+
+/// The keys of every row of `resource` matching `predicates`, under
+/// `budget`: up to `budget` matches are returned, more fail with
+/// [`ReadModelError::RowBudgetExceeded`] after reading at most
+/// `budget + 1` narrow keys (no wide row is read for an oversized search).
+fn candidate_keys(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: Vec<Predicate>,
+    budget: usize,
+    extra: Option<&str>,
+) -> Result<Vec<i64>, ReadModelError> {
+    let (sql, params) = candidate_sql(resource, predicates, budget, extra)?;
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    let mut keys = Vec::new();
+    while let Some(r) = rows.next()? {
+        if keys.len() == budget {
+            return Err(ReadModelError::RowBudgetExceeded { budget });
+        }
+        keys.push(r.get::<_, i64>(0)?);
+    }
+    keys.sort_unstable();
+    Ok(keys)
+}
+
+/// Runs `SELECT {cols}, {key} FROM {table} WHERE {key} IN (…)` over `keys`
+/// in chunks and returns the mapped rows in `keys` order. `key_at` is the
+/// position of the trailing key column.
+fn fetch_by_keys<T>(
+    conn: &Connection,
+    sql_head: &str,
+    key: &str,
+    key_at: usize,
+    keys: &[i64],
+    map: fn(&rusqlite::Row) -> rusqlite::Result<T>,
+) -> Result<Vec<T>, ReadModelError> {
+    let mut by_key = std::collections::HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(FETCH_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let mut stmt = conn.prepare(&format!("{sql_head} WHERE {key} IN ({marks})"))?;
+        let rows = stmt.query_map(rusqlite::params_from_iter(chunk.iter()), |r| {
+            Ok((r.get::<_, i64>(key_at)?, map(r)?))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            by_key.insert(k, v);
+        }
+    }
+    Ok(keys.iter().filter_map(|k| by_key.remove(k)).collect())
+}
+
+/// Number of columns in a `, `-separated column list.
+fn col_count(cols: &str) -> usize {
+    cols.split(',').count()
+}
+
+/// The open subscriptions matching `predicates`, in storage (signed
+/// subscription-key) order, under `budget` (see [`candidate_keys`]).
+pub fn open_subscriptions(
+    conn: &Connection,
+    predicates: Vec<Predicate>,
+    budget: usize,
+) -> Result<Vec<MessageSubscriptionRow>, ReadModelError> {
+    let keys = candidate_keys(conn, &MESSAGE_SUBSCRIPTIONS, predicates, budget, None)?;
+    fetch_by_keys(
+        conn,
+        &format!("SELECT {MESSAGE_SUBSCRIPTION_COLS}, subscription_key FROM {OPEN}"),
+        "subscription_key",
+        col_count(MESSAGE_SUBSCRIPTION_COLS),
+        &keys,
+        map_message_subscription,
+    )
+}
+
+/// The correlations matching `predicates`, in projection (`rowid`) order,
+/// under `budget` (see [`candidate_keys`]). With `instance_scoped_only`,
+/// message-start correlations (`element_instance_key = 0`) are excluded in
+/// SQL, before the budget is charged (settled-subscription searches).
+pub fn correlations(
+    conn: &Connection,
+    predicates: Vec<Predicate>,
+    budget: usize,
+    instance_scoped_only: bool,
+) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
+    let extra = instance_scoped_only.then_some(INSTANCE_SCOPED);
+    let keys = candidate_keys(
+        conn,
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        predicates,
+        budget,
+        extra,
+    )?;
+    fetch_by_keys(
+        conn,
+        &format!("SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS}, rowid FROM {HIST}"),
+        "rowid",
+        col_count(CORRELATED_MESSAGE_SUBSCRIPTION_COLS),
+        &keys,
+        map_correlated_message_subscription,
+    )
+}
+
+/// The process instances among `keys` projected on this shard, in chunked
+/// keyed reads on `conn` (no per-key statement, no writer lock). Absent keys
+/// are simply missing from the result.
+pub fn process_instances_by_keys(
+    conn: &Connection,
+    keys: &[u64],
+) -> Result<Vec<ProcessInstanceRow>, ReadModelError> {
+    let keys: Vec<i64> = keys.iter().map(|&k| k as i64).collect();
+    let mut out = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(FETCH_CHUNK) {
+        let marks = vec!["?"; chunk.len()].join(", ");
+        let mut stmt = conn.prepare(&format!("{PROCESS_INSTANCES_SQL} WHERE key IN ({marks})"))?;
+        for row in stmt.query_map(rusqlite::params_from_iter(chunk.iter()), map_instance)? {
+            out.push(row?);
+        }
+    }
+    Ok(out)
+}
+
+/// The consumption-time definition snapshots (#2045) of the correlations
+/// `(message_key, subscription_key)` in `pairs` held on this shard, read by
+/// primary key in chunks. A pair without a snapshot is absent.
+pub fn correlation_definitions(
+    conn: &Connection,
+    pairs: &[(u64, u64)],
+) -> Result<std::collections::HashMap<(u64, u64), String>, ReadModelError> {
+    let mut out = std::collections::HashMap::with_capacity(pairs.len());
+    for chunk in pairs.chunks(FETCH_CHUNK / 2) {
+        let marks = vec!["(message_key = ? AND subscription_key = ?)"; chunk.len()].join(" OR ");
+        let mut stmt = conn.prepare(&format!(
+            "SELECT message_key, subscription_key, process_definition_key \
+             FROM message_correlation_definitions WHERE {marks}"
+        ))?;
+        let params: Vec<i64> = chunk
+            .iter()
+            .flat_map(|&(m, s)| [m as i64, s as i64])
+            .collect();
+        let rows = stmt.query_map(rusqlite::params_from_iter(params.iter()), |r| {
+            Ok((
+                (r.get::<_, i64>(0)? as u64, r.get::<_, i64>(1)? as u64),
+                r.get::<_, String>(2)?,
+            ))
+        })?;
+        for row in rows {
+            let (k, v) = row?;
+            out.insert(k, v);
+        }
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests;

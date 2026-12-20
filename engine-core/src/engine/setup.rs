@@ -110,6 +110,7 @@ impl Engine {
             inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
+            boundary_canceling_listeners_envelope: true,
             activations_this_run: BTreeMap::new(),
             budget_roots: BTreeMap::new(),
             message_start_budget_root: None,
@@ -515,6 +516,25 @@ impl Engine {
     /// a later `false` is ignored — the durable latch decides the runtime.
     pub fn set_event_gateway_runtime(&mut self, enabled: bool) {
         self.event_gateway_runtime_envelope = enabled;
+    }
+
+    /// Sets the replicated envelope's `boundary-canceling-listeners-v1` bit
+    /// (#3464). A replicated host MUST set this from the replicated command
+    /// envelope before every apply (decided once by the proposing leader:
+    /// `true` only while every member advertises the capability), never from
+    /// local knowledge, so all replicas agree. It only ENABLES recording the
+    /// one-way latch ([`Event::BoundaryCancelingListenersActivated`]); once
+    /// latched, a later `false` is ignored.
+    pub fn set_boundary_canceling_listeners(&mut self, enabled: bool) {
+        self.boundary_canceling_listeners_envelope = enabled;
+    }
+
+    /// Whether the `boundary-canceling-listeners-v1` latch (#3464) is
+    /// recorded on this partition: interrupting timer boundaries run the
+    /// `canceling` listeners of the resting user tasks they interrupt, and
+    /// the retained log/snapshot depends on the capability. One-way.
+    pub fn boundary_canceling_listeners_required(&self) -> bool {
+        self.state.boundary_canceling_listeners_latched
     }
 
     /// Whether the `event-gateway-runtime-v1` latch (#2004) is recorded on
@@ -1087,6 +1107,7 @@ impl Engine {
             inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
+            boundary_canceling_listeners_envelope: true,
             activations_this_run: BTreeMap::new(),
             budget_roots: BTreeMap::new(),
             message_start_budget_root: None,

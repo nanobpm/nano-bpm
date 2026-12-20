@@ -178,6 +178,14 @@ pub struct ConsoleSection {
     /// console session. Unset: app UIs share the console origin.
     #[serde(default)]
     pub app_origin: Option<String>,
+    /// The one console origin (`https://console.example.com`) allowed to
+    /// open app UIs on `app-origin` (#3747). The app origin holds one
+    /// credential cookie per browser, so only one console hostname may hand
+    /// off to it; a handoff started from any other console hostname is
+    /// refused. Unset: the first console hostname to complete a handoff
+    /// start is pinned until the gateway restarts. Needs `app-origin`.
+    #[serde(default)]
+    pub console_origin: Option<String>,
 }
 
 /// `[security.oidc.console-login]` (#2706): marks its issuer as the
@@ -593,6 +601,12 @@ impl FileConfig {
         }
         if let Some(o) = &self.security.console.app_origin {
             super::app_origin::AppOrigin::parse(o)?;
+        }
+        if let Some(c) = &self.security.console.console_origin {
+            super::app_origin::validate_console_origin(
+                self.security.console.app_origin.as_deref(),
+                c,
+            )?;
         }
         for g in &self.security.authorizations.grants {
             if g.owner_type == OwnerType::Principal {

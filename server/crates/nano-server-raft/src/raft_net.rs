@@ -937,12 +937,12 @@ pub fn required_features_for_with(
 ) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES,
-        FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_CALLER_ATTRIBUTION,
-        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES, FEATURE_CONFIG_DISTRIBUTION,
-        FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
-        FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_EVENT_GATEWAY_RUNTIME,
-        FEATURE_EXPORTING_CONTROL, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
-        FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_BOUNDARY_CANCELING_LISTENERS,
+        FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
+        FEATURE_CONFIG_DISTRIBUTION, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER,
+        FEATURE_DEPLOYMENT_INSTALL_FRAGMENT, FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+        FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_EXPORTING_CONTROL, FEATURE_FAIL_JOB_VARIABLES,
+        FEATURE_FANOUT_BOUNDS, FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
         FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
         FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_MESSAGE_CORRELATION_AUTHZ,
@@ -952,7 +952,7 @@ pub fn required_features_for_with(
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
         FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
-        FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
+        FEATURE_SUBSCRIPTION_PROCESS_ID, FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -981,6 +981,13 @@ pub fn required_features_for_with(
             // run the legacy race on a pre-#2004 peer.
             if item.event_gateway_runtime && !required.contains(&FEATURE_EVENT_GATEWAY_RUNTIME) {
                 required.push(FEATURE_EVENT_GATEWAY_RUNTIME);
+            }
+            // #3464: an entry that may latch the boundary `canceling`-listener
+            // deferral would interrupt synchronously on a pre-#3464 peer.
+            if item.boundary_canceling_listeners
+                && !required.contains(&FEATURE_BOUNDARY_CANCELING_LISTENERS)
+            {
+                required.push(FEATURE_BOUNDARY_CANCELING_LISTENERS);
             }
             // #2037: an entry that may record the v2 latch, or an ack
             // carrying the resolved element, is v2 output a v1 peer would
@@ -1178,6 +1185,18 @@ pub fn required_features_for_with(
             ) && !required.contains(&FEATURE_MESSAGE_CORRELATION_AUTHZ)
             {
                 required.push(FEATURE_MESSAGE_CORRELATION_AUTHZ);
+            }
+            // #3595: a legacy peer drops the canonical subscription's process
+            // id and would authorize a correlation matching it differently.
+            if matches!(
+                item.command,
+                Command::OpenMessageSubscription {
+                    process_id: Some(_),
+                    ..
+                }
+            ) && !required.contains(&FEATURE_SUBSCRIPTION_PROCESS_ID)
+            {
+                required.push(FEATURE_SUBSCRIPTION_PROCESS_ID);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -1912,6 +1931,58 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #3595: an open carrying the subscribing instance's process id never
+    /// ships to a peer that would drop it (and so authorize a correlation
+    /// differently); an id-less open requires nothing, and several id-bearing
+    /// opens in one batch require the capability once.
+    #[test]
+    fn an_id_bearing_subscription_open_requires_subscription_process_id() {
+        use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID;
+        use nanobpmn_engine_core::{Command, MessageSubscriptionKind};
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let open = |key, process_id: Option<&str>| {
+            crate::raft::ReplicatedCommand::new(
+                Command::OpenMessageSubscription {
+                    subscription_key: key,
+                    instance_key: 1,
+                    element_instance_key: 2,
+                    element_id: "catch".to_string(),
+                    message_name: "M".to_string(),
+                    correlation_key: "c".to_string(),
+                    kind: MessageSubscriptionKind::IntermediateCatch,
+                    delivery_key: 0,
+                    start_message_key: None,
+                    process_id: process_id.map(str::to_string),
+                },
+                0,
+            )
+        };
+        let req = |items| {
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(items)),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(vec![open(10, Some("p"))])),
+            vec![FEATURE_SUBSCRIPTION_PROCESS_ID]
+        );
+        assert!(required_features_for(&req(vec![open(10, None)])).is_empty());
+        assert_eq!(
+            required_features_for(&req(vec![
+                open(10, Some("p")),
+                open(11, None),
+                open(12, Some("q")),
+            ])),
+            vec![FEATURE_SUBSCRIPTION_PROCESS_ID]
+        );
+    }
+
     /// #1661: the outbound requirement is derived from the entries actually
     /// shipped, so recovery / snapshot paths that replicate a retained
     /// `SetLenientCompletion` before any tick still refuse legacy peers.
@@ -1930,6 +2001,7 @@ mod codec_tests {
                     terminal_deadlines: std::collections::BTreeMap::new(),
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
+                    boundary_canceling_listeners: false,
                     message_correlation_ack_v2: false,
                     start_dispatch_ack: false,
                     stored_value_bounds: false,
@@ -2139,6 +2211,16 @@ mod codec_tests {
         assert_eq!(
             required_features_for(&req(vec![gateway])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME]
+        );
+        // #3464: an entry that may latch the boundary canceling-listener
+        // deferral never ships to a peer that would interrupt synchronously.
+        let mut boundary = entry(Command::cancel_instance(1));
+        if let EntryPayload::Normal(batch) = &mut boundary.payload {
+            batch.items[0].boundary_canceling_listeners = true;
+        }
+        assert_eq!(
+            required_features_for(&req(vec![boundary])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS]
         );
         // #2037: an entry that may record the v2 latch, or an ack carrying
         // the resolved element (v2 output), never ships to a v1 peer.
@@ -2887,6 +2969,7 @@ mod codec_tests {
                         terminal_deadlines: std::collections::BTreeMap::new(),
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
+                        boundary_canceling_listeners: false,
                         message_correlation_ack_v2: false,
                         start_dispatch_ack: false,
                         stored_value_bounds: false,

@@ -6,6 +6,8 @@ import {
   appFrameOrigin,
   appFrameReferrerPolicy,
   appFrameSrc,
+  appDeepLink,
+  appLandingSrc,
 } from "./appViewOrigin.ts";
 
 test("without an app origin the frame stays on the console origin", () => {
@@ -50,4 +52,42 @@ test("only the handoff frame sends a same-origin referrer", () => {
     appFrameReferrerPolicy("https://apps.example.com"),
     "same-origin",
   );
+});
+
+test("a signed-out deep link's confined `next` wins over the manifest path (#3747)", () => {
+  const o = "https://c.example";
+  const manifest = "/console/app-view/acme/";
+  const q = (n: string) => `?next=${encodeURIComponent(n)}`;
+  assert.equal(
+    appLandingSrc(
+      "acme",
+      manifest,
+      q("/console/app-view/acme/orders/7?t=1#/r"),
+      o,
+    ),
+    "/console/app-view/acme/orders/7?t=1#/r",
+  );
+  assert.equal(appLandingSrc("acme", manifest, "", o), manifest);
+  for (const bad of [
+    "/console/app-view/other/x",
+    "/console/app-view/acme/../../api",
+    "/console/app-view/acme/%2e%2e/x",
+    "//evil.example/console/app-view/acme/",
+    "https://evil.example/console/app-view/acme/",
+    "/console/app-view/acme\\..\\x",
+    "/console/auth/logout",
+  ]) {
+    assert.equal(appLandingSrc("acme", manifest, q(bad), o), manifest, bad);
+  }
+});
+
+test("an explicit `next` equal to the manifest path is a destination, not absent (#3747)", () => {
+  const o = "https://c.example";
+  const q = (n: string) => `?next=${encodeURIComponent(n)}`;
+  assert.equal(
+    appDeepLink("acme", q("/console/app-view/acme/dashboard"), o),
+    "/console/app-view/acme/dashboard",
+  );
+  assert.equal(appDeepLink("acme", "", o), null);
+  assert.equal(appDeepLink("acme", q("/console/app-view/other/x"), o), null);
 });

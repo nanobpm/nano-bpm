@@ -247,3 +247,31 @@ export function resetConsoleSessionForTests(): void {
   loginEnabled = false;
   redirecting = false;
 }
+
+/**
+ * Called when an embedded app's iframe loads (issue #3482). With an expired or
+ * missing console session the gateway answers the frame with its login page,
+ * which refuses to be framed (`frame-ancestors 'none'`), so the app pane goes
+ * blank and nothing inside the frame can tell the shell. The shell therefore
+ * re-checks its own session: a `401` while console login is on sends the TOP
+ * window to sign-in, returning to the current console URL. Resolves to
+ * whether it redirected; a network failure or any other status changes
+ * nothing.
+ */
+export async function checkSessionOnFrameLoad(
+  fetcher: FetchLike = fetch,
+  location?: Pick<Location, "pathname" | "search" | "hash" | "assign">,
+): Promise<boolean> {
+  if (!loginEnabled || redirecting) return false;
+  let status: number;
+  try {
+    const r = await fetcher(SESSION_PATH, {
+      credentials: "same-origin",
+      headers: { Accept: "application/json" },
+    });
+    status = r.status;
+  } catch {
+    return false;
+  }
+  return redirectToLoginOn401(status, location);
+}

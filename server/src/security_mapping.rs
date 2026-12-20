@@ -427,6 +427,7 @@ pub fn falcon(frame: &ClientFrame) -> (Action, Resource) {
         | F::SolicitPromotions { .. }
         | F::RequestHandoff { .. }
         | F::HandoffAck { .. }
+        | F::HandoffReserved { .. }
         | F::HandoffComplete { .. }
         | F::HandoffFailed { .. }
         | F::ApplyClusterVariable { .. }

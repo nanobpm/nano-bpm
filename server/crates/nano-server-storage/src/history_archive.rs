@@ -1563,6 +1563,39 @@ impl ExporterArchive {
         }
     }
 
+    /// #3840: retries a pending deletion-coverage boundary without waiting
+    /// for an archive append, so a node that goes idle after a failed sink
+    /// call (or whose exporter is upgraded while it is idle) still settles
+    /// its coverage. Driven by the [`BoundedArchive`] worker's idle tick and
+    /// rate-limited like the append path to [`BOUNDARY_RETRY_INTERVAL`]. A
+    /// fenced writer is left alone: only the append path, under the owner
+    /// check, may re-reserve after a 409.
+    ///
+    /// Ownership is checked before anything else: a follower's idle tick
+    /// (archive workers run on every replica) must neither reserve nor
+    /// change the fence state, or a shard that later becomes leader while
+    /// still idle would never retry its boundary.
+    pub fn retry_pending_boundary(&mut self) {
+        if self.fence == Fence::Fenced {
+            return;
+        }
+        if self.owner_check.is_some() && !self.still_owned() {
+            return;
+        }
+        if let Err(e) = self.retry_boundary() {
+            tracing::warn!(
+                partition = self.partition,
+                "archive boundary retry fenced: {e}; history deletion coverage stays pending"
+            );
+        }
+    }
+
+    /// Whether the deletion-coverage boundary is still waiting for a
+    /// recorded manifest entry count (#3621).
+    pub fn boundary_pending(&self) -> bool {
+        self.boundary_retry.is_some()
+    }
+
     fn reserve_now(&mut self) -> io::Result<()> {
         // Every reservation (the first one, and every retry after a 409 or a
         // failed attempt) is gated on ownership: a restarted or first-use
@@ -1730,6 +1763,10 @@ pub const DEFAULT_APPEND_TIMEOUT: std::time::Duration = std::time::Duration::fro
 
 /// A boxed blocking append, run on the [`BoundedArchive`] worker thread.
 type AppendFn = Box<dyn FnMut(&[String]) -> io::Result<()> + Send>;
+
+/// Work run on the [`BoundedArchive`] worker thread when it has been idle
+/// for its tick interval (#3840).
+type TickFn = Box<dyn FnMut() + Send>;
 
 /// nano-exporter definitely rejected a batch's [`ArchiveGeneration`] as not
 /// newer than one it already holds (HTTP 409: a delayed request, or an older
@@ -1940,14 +1977,46 @@ impl BoundedArchive {
     /// #2271); each batch is stamped with `now_ms()` (sent to the exporter as
     /// data) and each request with a fresh [`ArchiveGeneration`], which alone
     /// orders the partition's batches at the exporter.
+    ///
+    /// While idle, the worker retries a pending deletion-coverage boundary
+    /// every [`BOUNDARY_RETRY_INTERVAL`] (#3840), so coverage settles even
+    /// when no further eviction batch arrives.
     pub fn exporter(
-        mut archive: ExporterArchive,
+        archive: ExporterArchive,
         timeout: std::time::Duration,
         now_ms: fn() -> u64,
     ) -> io::Result<Self> {
-        Self::spawn(
-            Box::new(move |lines: &[String]| archive.append(lines, now_ms())),
+        Self::exporter_ticking(archive, timeout, now_ms, BOUNDARY_RETRY_INTERVAL)
+    }
+
+    fn exporter_ticking(
+        archive: ExporterArchive,
+        timeout: std::time::Duration,
+        now_ms: fn() -> u64,
+        tick_every: std::time::Duration,
+    ) -> io::Result<Self> {
+        let shared = std::sync::Arc::new(std::sync::Mutex::new(archive));
+        let ticked = std::sync::Arc::clone(&shared);
+        // Both closures run on the one worker thread, so the lock is never
+        // contended; it only lets them share the archive.
+        Self::spawn_inner(
+            Box::new(move |lines: &[String]| {
+                shared
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .append(lines, now_ms())
+            }),
             timeout,
+            None,
+            Some((
+                Box::new(move || {
+                    let mut a = ticked.lock().unwrap_or_else(|e| e.into_inner());
+                    if a.boundary_pending() {
+                        a.retry_pending_boundary();
+                    }
+                }),
+                tick_every,
+            )),
         )
     }
 
@@ -1974,9 +2043,18 @@ impl BoundedArchive {
     /// the archive directory `dir` (see [`in_flight_appends`]) from capture
     /// until its worker finishes, timeout or not (#2716).
     pub fn spawn_tracked(
+        append: AppendFn,
+        timeout: std::time::Duration,
+        dir: Option<&Path>,
+    ) -> io::Result<Self> {
+        Self::spawn_inner(append, timeout, dir, None)
+    }
+
+    fn spawn_inner(
         mut append: AppendFn,
         timeout: std::time::Duration,
         dir: Option<&Path>,
+        tick: Option<(TickFn, std::time::Duration)>,
     ) -> io::Result<Self> {
         let tracked = dir.map(in_flight_key);
         let worker_tracked = tracked.clone();
@@ -1985,8 +2063,23 @@ impl BoundedArchive {
         std::thread::Builder::new()
             .name("nanobpmn-archive".into())
             .spawn(move || {
+                let mut tick = tick;
                 // Ends when the BoundedArchive (the sender) is dropped.
-                while let Ok(lines) = worker_requests.recv() {
+                loop {
+                    let lines = match tick.as_mut() {
+                        None => match worker_requests.recv() {
+                            Ok(lines) => lines,
+                            Err(_) => break,
+                        },
+                        Some((idle, every)) => match worker_requests.recv_timeout(*every) {
+                            Ok(lines) => lines,
+                            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                                idle();
+                                continue;
+                            }
+                            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                        },
+                    };
                     let result = append(&lines);
                     // Finished (acknowledged or not): no longer in flight.
                     if let Some(key) = &worker_tracked {
@@ -3315,6 +3408,102 @@ mod tests {
         assert_eq!(*seen.lock().unwrap(), vec![3, 4]);
         let paths: Vec<String> = rx.try_iter().collect();
         assert_eq!(paths.len(), 5, "{paths:?}");
+    }
+
+    /// #3840: an idle tick on a non-owner (a follower) neither reserves nor
+    /// fences, so the shard retries its boundary once it becomes leader.
+    #[test]
+    fn an_idle_follower_tick_does_not_fence_the_writer() {
+        let owned = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let check = std::sync::Arc::clone(&owned);
+        let mut a = ExporterArchive::new(
+            "http://127.0.0.1:9/archive".to_string(),
+            None,
+            4,
+            std::time::Duration::from_secs(1),
+            gens("idle-follower"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(move || {
+            check.load(std::sync::atomic::Ordering::SeqCst)
+        }))
+        .with_boundary_sink(Box::new(|_| true))
+        .with_boundary_retry_interval(std::time::Duration::ZERO);
+        a.retry_pending_boundary();
+        assert!(
+            a.fence != Fence::Fenced,
+            "a follower tick fenced the writer"
+        );
+        assert!(a.boundary_pending());
+    }
+
+    /// #3840: a sink that fails once and is followed by no further appends
+    /// still settles the boundary: the idle worker retries it.
+    #[test]
+    fn a_failed_boundary_settles_without_further_appends() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 3", "7"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 4", "8"),
+                ],
+                &tx,
+            );
+            // Keep accepting and counting, so a re-reservation after the
+            // boundary settled is observed rather than refused.
+            while let Ok((mut sock, _)) = listener.accept() {
+                let _ = sock.write_all(
+                    b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
+                );
+                let _ = tx.send(String::new());
+            }
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("idle-retry"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| true))
+        .with_boundary_sink(Box::new(move |n| {
+            let mut seen = sink.lock().unwrap();
+            seen.push(n);
+            seen.len() > 1
+        }))
+        // A 1 s retry interval (not zero) makes the request order independent
+        // of whether the first idle tick or the append reserves first: either
+        // way the second reservation waits for the interval, after the post.
+        .with_boundary_retry_interval(std::time::Duration::from_secs(1));
+        let mut b = BoundedArchive::exporter_ticking(
+            a,
+            std::time::Duration::from_secs(5),
+            || 0,
+            std::time::Duration::from_millis(10),
+        )
+        .unwrap();
+        b.append(&[r#"{"instanceKey":1}"#.to_string()]).unwrap();
+        // No further append: the idle tick re-reserves and records 4.
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while seen.lock().unwrap().len() < 2 {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "boundary never settled"
+            );
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![3, 4]);
+        // Settled: no further re-reservation, even past a retry interval.
+        std::thread::sleep(std::time::Duration::from_millis(1500));
+        assert_eq!(rx.try_iter().count(), 3);
     }
 
     /// #3507: an old owner fenced by a 409 that has since lost leadership
