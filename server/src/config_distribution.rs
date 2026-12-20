@@ -133,15 +133,21 @@ pub(crate) async fn supervised_attempt<T>(
 /// leader to advertise
 /// [`crate::falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION`]: a
 /// revisioned distributed copy does, because a previous-release binary
-/// answers 200 but discards the revision and tombstone. Checked on the EXACT
+/// answers 200 but discards the revision and tombstone, and so does an
+/// authoritative partition-0 write, which an older leader would commit
+/// without recording its pending distribution. Checked on the EXACT
 /// link the copy is sent on (PR #3702 review), so a recipient that reconnects
 /// on an older binary between a separate check and the send cannot slip in.
 pub(crate) fn requires_distribution_capability(command: &Command) -> bool {
     match command {
-        Command::CreateClusterVariable { distributed, .. }
-        | Command::DeleteClusterVariable { distributed, .. }
-        | Command::CreateGlobalTaskListener { distributed, .. }
-        | Command::DeleteGlobalTaskListener { distributed, .. } => *distributed,
+        Command::CreateClusterVariable { .. }
+        | Command::DeleteClusterVariable { .. }
+        | Command::CreateGlobalTaskListener { .. }
+        | Command::DeleteGlobalTaskListener { .. } => true,
+        // An authoritative partition-0 write too (PR #3702 review): a
+        // partition-0 leader that reconnected on the previous binary would
+        // commit it without recording a pending distribution.
+        Command::UpdateClusterVariable { .. } | Command::UpdateGlobalTaskListener { .. } => true,
         _ => false,
     }
 }
@@ -676,11 +682,14 @@ mod tests {
         );
     }
 
-    /// PR #3702 review: every distributed copy (create and delete, for both
-    /// configuration kinds) is gated on the recipient's capability at the
-    /// forward itself; authoritative writes are not copies and are not gated.
+    /// PR #3702 review: every distributed copy AND every authoritative
+    /// partition-0 write (create, update and delete, for both configuration
+    /// kinds) is gated on the receiving leader's capability at the forward
+    /// itself, so a leader that reconnected on the previous binary can
+    /// neither discard a copy's revision nor commit a write without
+    /// recording its pending distribution.
     #[test]
-    fn distributed_copies_require_the_capability_on_the_send_link() {
+    fn config_writes_require_the_capability_on_the_send_link() {
         for distributed in [false, true] {
             let commands = [
                 Command::DeleteClusterVariable {
@@ -696,9 +705,16 @@ mod tests {
                 },
             ];
             for c in &commands {
-                assert_eq!(requires_distribution_capability(c), distributed, "{c:?}");
+                assert!(requires_distribution_capability(c), "{c:?}");
             }
         }
+        let update = Command::UpdateClusterVariable {
+            tenant_id: None,
+            name: "a".into(),
+            value: nanobpmn_engine_core::Value::Null,
+            metadata: Default::default(),
+        };
+        assert!(requires_distribution_capability(&update));
     }
 
     #[tokio::test]
