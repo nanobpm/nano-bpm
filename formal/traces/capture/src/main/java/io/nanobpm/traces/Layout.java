@@ -42,7 +42,8 @@ final class Layout {
 
   private static final String BPMN = "http://www.omg.org/spec/BPMN/20100524/MODEL";
   private static final String BPMN_DI = "http://www.omg.org/spec/BPMN/20100524/DI";
-  private static final Pattern DIAGRAM_START = Pattern.compile("<([\\w.-]+:)?BPMNDiagram\\b");
+  private static final Pattern DIAGRAM_START =
+      Pattern.compile("<([\\w.-]+:)?BPMNDiagram(?=[\\s/>])");
   /** CDATA sections, comments and processing instructions: their text is never markup. */
   private static final Pattern OPAQUE =
       Pattern.compile(

@@ -558,6 +558,23 @@ public class LayoutTest {
     assertTrue(again.contains(defaulted));
   }
 
+  @Test
+  public void keepsAVendorElementWhosePrefixIsBpmnDiagramUnderADefaultDiNamespace()
+      throws IOException {
+    // "BPMNDiagram" here is a vendor prefix, not a local name: the colon after it must not be
+    // read as the end of an unqualified BPMNDiagram element in the (BPMN DI) default namespace.
+    final String vendor =
+        "<bpmn:extensionElements xmlns=\"" + DI_NS + "\""
+            + " xmlns:BPMNDiagram=\"http://example.com/vendor\">"
+            + "<BPMNDiagram:metadata/></bpmn:extensionElements>";
+    final String xml =
+        model("").replace("<bpmn:startEvent id=\"start\" />",
+            "<bpmn:startEvent id=\"start\">" + vendor + "</bpmn:startEvent>");
+    final String laid = Layout.addDi(xml);
+    assertTrue(laid.contains(vendor));
+    assertTrue(Layout.addDi(laid).contains(vendor));
+  }
+
   private static final String DI_NS = "http://www.omg.org/spec/BPMN/20100524/DI";
 
   private static String withDiagram(final String diagram) {
