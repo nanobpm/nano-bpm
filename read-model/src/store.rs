@@ -3631,7 +3631,10 @@ fn settle_absent_sweep_retired(
             "UPDATE process_instances SET sweep_retired = ?2 WHERE key = ?1 AND sweep_retired > 0",
             params![k, SWEEP_SETTLED],
         )?;
-        settle_sweep_resolved_incidents(tx, k)?;
+        // Incident provenance (`sweep_resolved`) is kept too: settlement is
+        // still inferred, and the boot repair can restore a settled row whose
+        // key is live, which must reopen its outstanding incidents (#3724
+        // review). Only an authoritative terminal or eviction settles them.
     }
     Ok(())
 }
@@ -22163,6 +22166,53 @@ mod definition_xml_tests {
         assert_eq!(store.restore_live_completed(&[20]), 1);
         assert!(store.process_instance(20).unwrap().has_incident);
         assert_eq!(store.incident(3).unwrap().state, IncidentState::Active);
+    }
+
+    /// #3724 review: settlement keeps the sweep's incident provenance, so a
+    /// settled retirement restored at boot (its key is live) reopens the
+    /// outstanding incident instead of reporting `hasIncident: false`.
+    #[test]
+    fn settled_sweep_retirement_restored_at_boot_reopens_incident() {
+        use nanobpmn_engine_core::{IncidentState, ProcessInstanceState};
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &Event::IncidentRaised {
+                    incident_key: 1,
+                    instance_key: 10,
+                    element_instance_key: 1001,
+                    element_id: "t".to_string(),
+                    kind: nanobpmn_engine_core::IncidentKind::JobNoRetries,
+                    reason: "boom".to_string(),
+                    job_key: None,
+                    created_at: 5,
+                    redrive: None,
+                },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
+        for _ in 0..super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&[], &none);
+        }
+        let settled: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT sweep_retired FROM process_instances WHERE key = 10",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(settled, super::SWEEP_SETTLED);
+        assert_eq!(store.restore_live_completed(&[10]), 1);
+        let row = store.process_instance(10).unwrap();
+        assert_eq!(row.state, ProcessInstanceState::Active);
+        assert!(row.has_incident);
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Active);
     }
 
     /// #3707 review: an authoritative terminal event settles the sweep's
