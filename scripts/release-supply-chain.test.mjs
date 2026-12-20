@@ -1104,9 +1104,10 @@ function lexShell(text, start = 0, inSubst = false) {
     if (c === '\\' && text[i + 1] === '\n') i += 2;
     else if (c === '\\' && i + 1 < n) {
       // An escaped character is literal: a word character passes through
-      // dequoted (`\-i` is `-i`), anything else (`\;`, `\|`, `\&`, `\#`) is masked
+      // dequoted (`\-i` is `-i`, `\/` is `/`, `\.` is `.`, so a path
+      // `/usr/bin\/sed` still names `sed`), anything else (`\;`, `\|`, `\&`, `\#`) is masked
       // so it is neither a command boundary nor part of a command name.
-      out += /[\w-]/.test(text[i + 1]) ? text[i + 1] : '\\_';
+      out += /[\w./-]/.test(text[i + 1]) ? text[i + 1] : '\\_';
       i += 2; escapedAt = out.length;
     }
     else if (c === "'") {
@@ -1260,7 +1261,7 @@ test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', 
     'x="$(echo case in)"\nsed -i s/a/b/ f', "x=\"$(echo esac)\"\nsed -i s/a/b/ f",
     "x=\"$(case foo in\n case) echo;;\n bar) sed -i s/a/b/ f;;\nesac)\"",
     // escaped separators are literal, so the command after a real one is still found
-    "echo a \\| x; sed -i s/a/b/ f", "echo a\\;b; grep -P x f", "sed \\-i s/a/b/ f",
+    "echo a \\| x; sed -i s/a/b/ f", "/usr/bin\\/sed -i s/a/b/ f", "/usr/bin/\\sed -i s/a/b/ f", "echo a\\;b; grep -P x f", "sed \\-i s/a/b/ f",
     // quoted and `<<-` here-document delimiters: bodies are code and end at the delimiter
     "sh <<-'EOF'\n\tsed -i s/a/b/ f\n\tEOF", "sh <<\"EOF\"\nreadlink -f x\nEOF",
     "cat <<\\EOF\nhi\nEOF\nsed -i s/a/b/ f", "cat <<-EOF\n\thi\n\tEOF\nsed -i s/a/b/ f",
