@@ -438,9 +438,9 @@ public final class Harvest {
       try {
         Scenarios.requireDi(xml, target);
       } catch (final IllegalArgumentException missing) {
-        // The fluent builder emitted no / partial DI: lay it out with processos.
+        // The fluent builder emitted no / partial DI: lay it out (Layout, JDK-only).
         try {
-          xml = layout(xml);
+          xml = Layout.addDi(xml);
           Scenarios.requireDi(xml, target);
           laidOut++;
         } catch (final IllegalArgumentException | IOException failed) {
@@ -460,48 +460,13 @@ public final class Harvest {
     final ObjectNode summary = Capture.NODES.objectNode();
     summary.put("tests", tests);
     summary.put("harvested", written);
-    summary.put("laidOutByProcessos", laidOut);
+    summary.put("laidOut", laidOut);
     summary.put("outOfScope", outOfScope.size());
     final ObjectNode cc = summary.putObject("testsPerClass");
     classCounts.forEach(cc::put);
     Capture.write(dir.resolve("harvest/summary.json"), summary);
     System.out.println(
         "harvest: " + written + " scenarios written, " + outOfScope.size() + " out of scope");
-  }
-
-  /** Runs the harvested XML through processos' layout/DI emitter ({@code PROCESSOS_BIN}). */
-  private static String layout(final String xml) throws IOException, InterruptedException {
-    final String bin = System.getenv("PROCESSOS_BIN");
-    if (bin == null || bin.isBlank()) {
-      throw new IOException("PROCESSOS_BIN not set");
-    }
-    final Path tmp = Files.createTempDirectory("nano-harvest-layout");
-    try {
-      final Path in = tmp.resolve("in.bpmn");
-      final Path ann = tmp.resolve("ann.json");
-      final Path out = tmp.resolve("out.bpmn");
-      Files.writeString(in, xml);
-      Files.writeString(ann, "{}");
-      final Process p =
-          new ProcessBuilder(
-                  bin,
-                  "layout",
-                  in.toString(),
-                  ann.toString(),
-                  "--out",
-                  out.toString(),
-                  "--debug-svg",
-                  tmp.resolve("d.svg").toString())
-              .redirectErrorStream(true)
-              .start();
-      final String log = new String(p.getInputStream().readAllBytes(), StandardCharsets.UTF_8);
-      if (p.waitFor() != 0 || !Files.exists(out)) {
-        throw new IOException("processos layout failed: " + log.strip());
-      }
-      return Files.readString(out);
-    } finally {
-      deleteTree(tmp);
-    }
   }
 
   static void deleteTree(final Path root) throws IOException {

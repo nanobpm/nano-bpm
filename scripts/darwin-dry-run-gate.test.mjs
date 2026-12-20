@@ -165,4 +165,15 @@ test('the darwin dry run derives runner and targets from the matrix file', async
   // Fails closed: one job cannot run on two runners, and no darwin legs is a broken matrix.
   assert.throws(() => darwinDryRun([{ target: 'a-apple-darwin', os: 'macos-14' }, { target: 'b-apple-darwin', os: 'macos-15' }]));
   assert.throws(() => darwinDryRun([{ target: 'x86_64-unknown-linux-gnu', os: 'ubuntu-24.04' }]));
+  // The dry run builds with the darwin legs' LTO profile (#3742): a dry run
+  // on fat LTO outlasts its cap while the release legs build thin.
+  assert.equal(d.ltoFast, darwin[0].lto_fast === true);
+  assert.equal(darwinDryRun([{ target: 'a-apple-darwin', os: 'm' }]).ltoFast, false);
+  assert.equal(darwinDryRun([{ target: 'a-apple-darwin', os: 'm', lto_fast: true }]).ltoFast, true);
+  assert.throws(() =>
+    darwinDryRun([
+      { target: 'a-apple-darwin', os: 'm', lto_fast: true },
+      { target: 'b-apple-darwin', os: 'm' },
+    ]),
+  );
 });

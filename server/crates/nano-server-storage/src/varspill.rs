@@ -388,6 +388,13 @@ pub(crate) fn decode<T: serde::de::DeserializeOwned>(json: &str) -> rusqlite::Re
 
 pub struct VarSpillStore {
     conn: Arc<Mutex<Connection>>,
+    /// A read-only connection to the same file, used only by snapshot-capture
+    /// reads ([`RowPin`]) (#3807). The off-actor snapshot writer reads every
+    /// captured row; on `conn` it serialised with the engine actor's spills and
+    /// rehydrations, starving the actor for the whole capture. In WAL mode a
+    /// reader never blocks the writer connection. `None` for an in-memory store
+    /// (a second connection cannot see it), which reads through `conn`.
+    reader: Option<Mutex<Connection>>,
     /// Mutation counter shared by [`put`](Self::put) / [`take`](Self::take) /
     /// `forget` / the background forget worker; the reclaim thread treats a stable
     /// count as "idle" and holds off its fsync-heavy vacuum while the store churns.
@@ -418,7 +425,15 @@ pub struct VarSpillStore {
     /// Test-only fault-injection seam shared with the forget worker.
     #[cfg(test)]
     fault_injection: Arc<ForgetFaultInjection>,
+    /// Test-only seam (#3807): runs in [`RowPin::captured_row`] between the
+    /// live read and the preserved-copy check, with the row's key, so a test
+    /// can land an overwrite in that window.
+    #[cfg(test)]
+    after_live_read: Mutex<Option<AfterLiveRead>>,
 }
+
+#[cfg(test)]
+type AfterLiveRead = Box<dyn Fn(Key) + Send>;
 
 /// The live pins, by generation, plus the deletes deferred while any pin was
 /// alive (#1880).
@@ -687,27 +702,43 @@ impl RowPin {
     }
 
     /// The row of `table` for `key` as of this pin's capture (#1885): the
-    /// preserved copy if it was overwritten since, else the live row. Holds the
-    /// pins lock across both reads so no overwrite slips in between.
+    /// preserved copy if it was overwritten since, else the live row.
+    ///
+    /// Takes neither `pins` nor `conn` (#3807): the live row is read on the
+    /// store's read-only connection, and only then are the preserved copies
+    /// checked. That order makes it safe without a lock spanning both reads:
+    /// an overwrite records its pre-image in the view (under the view's mutex)
+    /// *before* its INSERT commits, so if the live read saw a newer row, the
+    /// later check finds the pre-image and returns it. A delete of a captured
+    /// row is deferred while the pin lives, so the live read cannot miss it.
     fn captured_row(&self, table: GcTable, key: Key) -> rusqlite::Result<Option<String>> {
-        let pins = self.store.pins.lock().unwrap_or_else(|e| e.into_inner());
-        let preserved = self
-            .view
+        // A pre-image, once recorded, stays for the life of the view.
+        if let Some(row) = self.preserved(table, key) {
+            return Ok(row);
+        }
+        let live = self.store.read_live(table, key)?;
+        #[cfg(test)]
+        if let Some(hook) = self
+            .store
+            .after_live_read
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+        {
+            hook(key);
+        }
+        Ok(self.preserved(table, key).unwrap_or(live))
+    }
+
+    /// The pre-image of `table`'s row for `key` recorded for this capture, if
+    /// it was overwritten since the capture.
+    fn preserved(&self, table: GcTable, key: Key) -> Option<Option<String>> {
+        self.view
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .rows
             .get(&(table, key))
-            .cloned();
-        let row = match preserved {
-            Some(row) => row,
-            None => {
-                let conn = self.store.conn.lock().unwrap_or_else(|e| e.into_inner());
-                self.store.note_activity();
-                VarSpillStore::try_select(&conn, table.select_row_sql(), key)?
-            }
-        };
-        drop(pins);
-        Ok(row)
+            .cloned()
     }
 
     /// [`VarSpillStore::try_get`] as of this pin's capture (#1885).
@@ -840,6 +871,15 @@ impl VarSpillStore {
         // back to the OS instead of plateauing at the high-water mark (a one-time
         // VACUUM on a store that predates the conversion).
         enable_incremental_auto_vacuum(&conn)?;
+        // Opened after the schema and WAL mode are in place (#3807).
+        let reader = match path {
+            Some(p) => Some(Mutex::new(Connection::open_with_flags(
+                p,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?)),
+            None => None,
+        };
         let conn = Arc::new(Mutex::new(conn));
         let activity = Arc::new(AtomicU64::new(0));
         let faults = Arc::new(ForgetFaults::default());
@@ -875,6 +915,7 @@ impl VarSpillStore {
         };
         Ok(Self {
             conn,
+            reader,
             activity,
             reclaim,
             forget,
@@ -884,6 +925,8 @@ impl VarSpillStore {
             ckpt_keys: wal_checkpoint_keys(),
             #[cfg(test)]
             fault_injection,
+            #[cfg(test)]
+            after_live_read: Mutex::new(None),
         })
     }
 
@@ -1376,6 +1419,23 @@ impl VarSpillStore {
         drop(pins);
         self.note_activity();
         Ok(())
+    }
+
+    /// The live row of `table` for `key`, read for a snapshot capture (#3807):
+    /// on the read-only connection when file-backed, so it never waits on
+    /// `conn`, which the engine actor holds to spill and rehydrate.
+    fn read_live(&self, table: GcTable, key: Key) -> rusqlite::Result<Option<String>> {
+        self.note_activity();
+        match &self.reader {
+            Some(reader) => {
+                let reader = reader.lock().unwrap_or_else(|e| e.into_inner());
+                Self::try_select(&reader, table.select_row_sql(), key)
+            }
+            None => {
+                let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+                Self::try_select(&conn, table.select_row_sql(), key)
+            }
+        }
     }
 
     /// Returns the payload for `key` **without removing it** (used to fold
@@ -3366,5 +3426,89 @@ mod tests {
         let mut snapshot = engine.snapshot_instance(inst).expect("snapshot");
         snapshot.instance.key = key;
         snapshot
+    }
+
+    /// A fresh file-backed store in its own temp dir, for tests that need a
+    /// second connection (an in-memory store has only one).
+    fn file_store(tag: &str) -> (std::path::PathBuf, Arc<VarSpillStore>) {
+        let dir = std::env::temp_dir().join(format!(
+            "nanobpmn-varspill-{tag}-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let store = VarSpillStore::open(Some(&dir.join("var-spill.sqlite"))).unwrap();
+        (dir, Arc::new(store))
+    }
+
+    // #3807: the off-actor snapshot writer reads every captured row through
+    // its pin. It must not wait on the locks the engine actor takes to spill
+    // or rehydrate (`conn`, `pins`): the writer used to hold both across each
+    // row's SELECT, so a capture streaming hundreds of thousands of rows
+    // starved the actor to ~10 ms a job and job acks timed out. Holding both
+    // locks here stands in for the actor; a capture read must still finish.
+    #[test]
+    fn capture_reads_never_wait_on_the_actor_side_locks() {
+        let (dir, store) = file_store("pin-locks");
+        store.put(1, &vars("v1")).unwrap();
+        store.put_cold(2, &cold_snapshot(2, "c1")).unwrap();
+        let pin = store.pin_rows([1, 2]);
+        let pins_guard = store.pins.lock().unwrap();
+        let conn_guard = store.conn.lock().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let spill = pin
+                .try_get(1)
+                .map(|v| v.and_then(|m| m.get("data").cloned()));
+            let cold = pin.try_get_cold(2).map(|c| c.is_some());
+            let _ = tx.send((spill, cold));
+            pin
+        });
+        let got = rx.recv_timeout(std::time::Duration::from_secs(5));
+        drop(conn_guard);
+        drop(pins_guard);
+        let pin = reader.join().unwrap();
+        let (spill, cold) = got.expect("capture read blocked on the actor-side locks");
+        assert_eq!(spill.unwrap(), Some(Value::Str("v1".to_string())));
+        assert!(cold.unwrap());
+        drop(pin);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    // #3807: with the locks gone, an overwrite can land between the writer's
+    // live read and its check of the pin's preserved copies. The actor
+    // records the pre-image before its INSERT commits, so the preserved copy
+    // must win and the capture still reads the row as of the capture.
+    #[test]
+    fn overwrite_between_live_read_and_preserved_check_reads_as_of_capture() {
+        let data = |v: Option<BTreeMap<String, Value>>| v.and_then(|m| m.get("data").cloned());
+        let (dir, store) = file_store("pin-race");
+        store.put(1, &vars("v1")).unwrap();
+        store.put(2, &vars("w1")).unwrap();
+        let pin = store.pin_rows([1, 2]);
+        // Overwrite AFTER the live read: the live read saw v1, but the check
+        // finds the pre-image (also v1). Overwrite BEFORE the read (key 2):
+        // the live read sees w2, and the pre-image w1 must win.
+        store.put(2, &vars("w2")).unwrap();
+        let hook_store = Arc::clone(&store);
+        *store.after_live_read.lock().unwrap() = Some(Box::new(move |key| {
+            if key == 1 {
+                hook_store.put(1, &vars("v2")).unwrap();
+            }
+        }));
+        assert_eq!(data(pin.try_get(1).unwrap()), Some(Value::Str("v1".into())));
+        assert_eq!(data(pin.try_get(2).unwrap()), Some(Value::Str("w1".into())));
+        *store.after_live_read.lock().unwrap() = None;
+        assert_eq!(
+            data(store.try_get(1).unwrap()),
+            Some(Value::Str("v2".into()))
+        );
+        drop(pin);
+        drop(store);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

@@ -221,6 +221,17 @@ impl Drop for Node {
 /// the whole response to EOF. Returns `(status, body)` or `None` on a connection
 /// error (used by the readiness poll).
 fn try_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Option<(u16, String)> {
+    try_request_typed(port, method, path, "application/json", body)
+}
+
+/// [`try_request`] with an explicit `Content-Type` (e.g. a multipart deploy).
+fn try_request_typed(
+    port: u16,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: Option<&str>,
+) -> Option<(u16, String)> {
     let mut stream = TcpStream::connect(("127.0.0.1", port)).ok()?;
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
@@ -233,7 +244,7 @@ fn try_request(port: u16, method: &str, path: &str, body: Option<&str>) -> Optio
     let request = format!(
         "{method} {path} HTTP/1.1\r\n\
          Host: localhost\r\n\
-         Content-Type: application/json\r\n\
+         Content-Type: {content_type}\r\n\
          Content-Length: {}\r\n\
          Connection: close\r\n\
          \r\n\
@@ -663,4 +674,178 @@ fn stream_creates_at_one_gateway_are_placed_across_the_whole_cluster() {
     // cluster minted instances on its partitions — proving node 0 forwarded
     // fire-and-forget stream creates to it.
     drop(node1);
+}
+
+/// A one-user-task process (with DI) for the usage-ledger fan-out test.
+const USAGE_BPMN: &str = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:bpmndi="http://www.omg.org/spec/BPMN/20100524/DI" xmlns:dc="http://www.omg.org/spec/DD/20100524/DC" xmlns:di="http://www.omg.org/spec/DD/20100524/DI" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0" id="defs" targetNamespace="http://example.com/bpmn">
+  <bpmn:process id="usage_fanout" isExecutable="true">
+    <bpmn:startEvent id="start"><bpmn:outgoing>f1</bpmn:outgoing></bpmn:startEvent>
+    <bpmn:sequenceFlow id="f1" sourceRef="start" targetRef="review" />
+    <bpmn:userTask id="review"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements><bpmn:incoming>f1</bpmn:incoming><bpmn:outgoing>f2</bpmn:outgoing></bpmn:userTask>
+    <bpmn:sequenceFlow id="f2" sourceRef="review" targetRef="end" />
+    <bpmn:endEvent id="end"><bpmn:incoming>f2</bpmn:incoming></bpmn:endEvent>
+  </bpmn:process>
+  <bpmndi:BPMNDiagram id="d"><bpmndi:BPMNPlane id="p" bpmnElement="usage_fanout">
+    <bpmndi:BPMNShape id="start_di" bpmnElement="start"><dc:Bounds x="100" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="review_di" bpmnElement="review"><dc:Bounds x="190" y="78" width="100" height="80" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNShape id="end_di" bpmnElement="end"><dc:Bounds x="350" y="100" width="36" height="36" /></bpmndi:BPMNShape>
+    <bpmndi:BPMNEdge id="f1_di" bpmnElement="f1"><di:waypoint x="136" y="118" /><di:waypoint x="190" y="118" /></bpmndi:BPMNEdge>
+    <bpmndi:BPMNEdge id="f2_di" bpmnElement="f2"><di:waypoint x="290" y="118" /><di:waypoint x="350" y="118" /></bpmndi:BPMNEdge>
+  </bpmndi:BPMNPlane></bpmndi:BPMNDiagram>
+</bpmn:definitions>
+"#;
+
+/// The cluster-wide usage metrics answered by `node` (#3278 / #3385).
+fn usage_metrics(node: &Node) -> serde_json::Value {
+    let (status, body) = node.request(
+        "GET",
+        &path("/system/usage-metrics?startTime=1970-01-01T00:00:00Z&endTime=2100-01-01T00:00:00Z"),
+        None,
+    );
+    assert_eq!(status, 200, "usage metrics failed: {body}");
+    serde_json::from_str(&body).expect("usage metrics JSON")
+}
+
+/// #3385 (deferred from #3357): the usage ledger fans out across the whole
+/// cluster. Root instances and user-task assignments recorded on partitions
+/// owned by BOTH nodes are counted by `getUsageMetrics` at EITHER gateway,
+/// identically, and an assignee seen on both nodes counts once cluster-wide
+/// (a per-node sum would double-count it). Assignments made through one
+/// gateway on the peer's partitions must emit their `assigned_at` usage on
+/// the owning member, so the peer's ledger reports them.
+#[test]
+fn usage_metrics_fan_out_across_every_cluster_member() {
+    let scratch = ScratchDir::new();
+    let (node0, node1) = boot_cluster(&scratch);
+
+    let baseline = usage_metrics(&node0)["processInstances"]
+        .as_i64()
+        .expect("processInstances");
+
+    let boundary = "----nanoUsageFanoutBoundary";
+    let deploy = format!(
+        "--{boundary}\r\nContent-Disposition: form-data; name=\"resources\"; \
+         filename=\"usage.bpmn\"\r\nContent-Type: application/octet-stream\r\n\r\n{USAGE_BPMN}\r\n\
+         --{boundary}--\r\n"
+    );
+    let (status, body) = try_request_typed(
+        node0.port,
+        "POST",
+        &path("/deployments"),
+        &format!("multipart/form-data; boundary={boundary}"),
+        Some(&deploy),
+    )
+    .expect("deploy request");
+    assert_eq!(status, 200, "deploy failed: {body}");
+
+    // Create through node 0 until both nodes' partitions hold instances.
+    const N: usize = 8;
+    let mut instances = Vec::new();
+    for _ in 0..N {
+        let (status, body) = node0.request_until(
+            "POST",
+            &path("/process-instances"),
+            Some(r#"{"processDefinitionId":"usage_fanout"}"#),
+            |status, _| status == 200,
+        );
+        assert_eq!(status, 200, "create failed: {body}");
+        let json: serde_json::Value = serde_json::from_str(&body).expect("create JSON");
+        let key: u64 = json["processInstanceKey"]
+            .as_str()
+            .expect("processInstanceKey")
+            .parse()
+            .expect("numeric key");
+        instances.push(key);
+    }
+    assert!(
+        instances.iter().any(|k| partition_of(*k).is_multiple_of(2))
+            && instances.iter().any(|k| partition_of(*k) % 2 == 1),
+        "instances must span both nodes' partitions: {instances:?}"
+    );
+
+    // Every user task. The user-task search answers from the gateway's own
+    // partitions, so union both members' results until all N are projected.
+    let task_keys = |node: &Node| -> Vec<u64> {
+        let (status, body) = node.request(
+            "POST",
+            &path("/user-tasks/search"),
+            Some(r#"{"filter":{"processDefinitionId":"usage_fanout"},"page":{"limit":100}}"#),
+        );
+        assert_eq!(status, 200, "user-task search failed: {body}");
+        let json: serde_json::Value = serde_json::from_str(&body).expect("search JSON");
+        json["items"]
+            .as_array()
+            .expect("items")
+            .iter()
+            .map(|t| {
+                t["userTaskKey"]
+                    .as_str()
+                    .expect("userTaskKey")
+                    .parse()
+                    .expect("numeric")
+            })
+            .collect()
+    };
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let mut tasks: Vec<u64> = loop {
+        let mut all = task_keys(&node0);
+        all.extend(task_keys(&node1));
+        all.sort_unstable();
+        all.dedup();
+        if all.len() >= N || Instant::now() >= deadline {
+            break all;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    };
+    tasks.sort_unstable();
+    assert_eq!(
+        tasks.len(),
+        N,
+        "every instance parks a user task: {tasks:?}"
+    );
+
+    // "alice" on every task (both nodes); "bob" only on one task of node 1's
+    // partitions. Distinct cluster-wide assignees: exactly 2.
+    let bob_task = *tasks
+        .iter()
+        .find(|k| partition_of(**k) % 2 == 1)
+        .expect("a task on node 1");
+    for task in &tasks {
+        let assignee = if *task == bob_task { "bob" } else { "alice" };
+        let (status, body) = node0.request(
+            "POST",
+            &path(&format!("/user-tasks/{task}/assignment")),
+            Some(&format!(r#"{{"assignee":"{assignee}"}}"#)),
+        );
+        assert_eq!(status, 204, "assign {task} failed: {body}");
+    }
+    assert!(
+        tasks
+            .iter()
+            .any(|k| *k != bob_task && partition_of(*k) % 2 == 1),
+        "alice needs a task on node 1 too for the distinct-count check: {tasks:?}"
+    );
+    assert!(
+        tasks.iter().any(|k| partition_of(*k).is_multiple_of(2)),
+        "alice needs a task on node 0: {tasks:?}"
+    );
+
+    let expected_instances = baseline + N as i64;
+    for node in [&node0, &node1] {
+        let usage = usage_metrics(node);
+        assert_eq!(
+            usage["processInstances"].as_i64(),
+            Some(expected_instances),
+            "gateway {} must count every member's root instances: {usage}",
+            node.port
+        );
+        assert_eq!(
+            usage["assignees"].as_i64(),
+            Some(2),
+            "gateway {} must count assignees distinctly across members: {usage}",
+            node.port
+        );
+        assert_eq!(usage["decisionInstances"].as_i64(), Some(0), "{usage}");
+    }
 }

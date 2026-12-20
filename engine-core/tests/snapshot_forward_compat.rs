@@ -370,7 +370,7 @@ fn explicit_adhoc_call_activity_tool_flags_round_trip_verbatim() {
     assert_eq!(back, original);
 }
 
-/// Compile-time forcing function (mirrors `processos`'s `variant_witness`): an
+/// Compile-time forcing function: an
 /// exhaustive `match` over `ElementKind` that does nothing at runtime. Its sole
 /// job is to **fail to compile when a new variant is added**, dropping the author
 /// into this file — next to the forward-compat corpus — with the checklist below.

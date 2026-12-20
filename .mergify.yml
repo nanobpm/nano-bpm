@@ -75,9 +75,7 @@ queue_rules:
 # see AGENTS.md for the coordinated update procedure.
 # Every required job is change-gated by the
 # `changes` job's paths-filter in `.github/workflows/ci.yml`: the eight code checks
-# share the `code` filter (`*code_gate`), `processos (clippy + test)` has its own
-# `processos` filter (skipped for PRs that don't touch `processos/**`,
-# `engine-core/**`, or `.github/workflows/ci.yml`), `formal (tlc)` has its own
+# share the `code` filter (`*code_gate`), `formal (tlc)` has its own
 # `formal` filter (`formal/**`, `engine-core/src/**`, `engine-core/tests/**`,
 # `engine-core/examples/**`, `engine-core/Cargo.toml` or `.github/workflows/ci.yml`), and the two console jobs
 # (`console (typecheck + test)` and `console (journey e2e)`) are gated by the
@@ -88,7 +86,7 @@ queue_rules:
 # PR skips all eight code checks; a Rust-only PR skips both console jobs). A skipped
 # check never reports `success`, so — matching the authoritative merge-protocol
 # in AGENTS.md ("required-when-run, skip-tolerant": acceptedConclusions
-# `["success", "skipped"]` for all nineteen) — each is accepted as success OR
+# `["success", "skipped"]` for all eighteen) — each is accepted as success OR
 # skipped. Required job names must not start with @: Mergify interprets
 # @scope/name as an app-qualified check, so an npm-scoped job name matches the
 # wrong publisher even when its actual GitHub Actions result is successful
@@ -144,9 +142,6 @@ merge_protections:
       - or:
           - check-success=io.github.jwulf:nano-bernd (JVM, Chicory)
           - check-skipped=io.github.jwulf:nano-bernd (JVM, Chicory)
-      - or:
-          - check-success=processos (clippy + test)
-          - check-skipped=processos (clippy + test)
       # The server console's embedded TypeScript (`server/crates/nano-server-console/
       # src/*.ts`) is type-checked and unit-tested by this lane. It was previously
       # gated by `deno test`; after everything moved to Node (ADR 0065) it is the

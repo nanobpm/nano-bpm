@@ -388,10 +388,21 @@ async fn spa_asset(
     let enc = accepted_encodings(&headers);
     if Assets::get(path).is_some() {
         serve_embedded(path, enc)
+    } else if is_auth_route(path) {
+        // `/console/auth/*` is the login router's namespace. When no login is
+        // mounted it answers a definitive 404 (never the SPA shell), so the
+        // console can tell "no console login" from an HTML error page served
+        // by a proxy in front of the gateway (#2854).
+        StatusCode::NOT_FOUND.into_response()
     } else {
         // SPA fallback: let the client router resolve the route.
         serve_embedded("index.html", enc)
     }
+}
+
+/// Whether `path` (below `/console/`) is in the login router's namespace.
+fn is_auth_route(path: &str) -> bool {
+    path == "auth" || path.starts_with("auth/")
 }
 
 /// Looks an asset up in the embedded bundle and returns it with a guessed
@@ -566,6 +577,24 @@ async fn stack() -> Response {
         STACK_PAGE.as_str(),
     )
         .into_response()
+}
+
+#[cfg(test)]
+mod spa_auth_namespace_tests {
+    use super::*;
+
+    /// #2854: with no login router mounted, `/console/auth/*` is a definitive
+    /// 404 rather than the SPA shell, so the console can tell "no login" from
+    /// a proxy's HTML error page.
+    #[tokio::test]
+    async fn auth_paths_never_fall_back_to_the_spa_shell() {
+        for p in ["auth", "auth/config", "auth/login"] {
+            let r = spa_asset(axum::extract::Path(p.to_string()), HeaderMap::new()).await;
+            assert_eq!(r.status(), StatusCode::NOT_FOUND, "{p}");
+        }
+        assert!(!is_auth_route("authors"));
+        assert!(!is_auth_route("apps/auth"));
+    }
 }
 
 #[cfg(test)]
@@ -1425,7 +1454,12 @@ fn app_view_public_prefix(name: &str) -> String {
 /// `content-security-policy*`) that would otherwise stop the console from
 /// embedding the app, and `service-worker-allowed` (a framed app must not be
 /// able to widen a service-worker scope beyond its own proxy path onto the
-/// console origin). CSP is dropped wholesale rather than surgically edited: an
+/// console origin), and `clear-site-data` (its `"cookies"` directive clears
+/// cookies for the whole registered domain, so an app could wipe the
+/// console's session cookie despite `set-cookie` filtering), and
+/// `x-accel-*` (a reverse proxy such as NGINX in front of the gateway treats
+/// `X-Accel-Redirect` and its siblings as internal routing instructions, so an
+/// app could route outside the app-view proxy boundary). CSP is dropped wholesale rather than surgically edited: an
 /// app's own CSP has no authority over the console origin that now frames it,
 /// and partial rewriting is error-prone. `content-encoding` is deliberately
 /// NOT stripped — reqwest doesn't decode it, so the relayed bytes still match.
@@ -1444,7 +1478,8 @@ fn app_view_strip_response_header(name: &str) -> bool {
             | "content-security-policy"
             | "content-security-policy-report-only"
             | "service-worker-allowed"
-    )
+            | "clear-site-data"
+    ) || name.starts_with("x-accel-")
 }
 
 /// Rewrite an upstream `Location` (redirect) header so the browser stays inside
@@ -1750,6 +1785,13 @@ async fn app_view_proxy_inner(
         if app_view_strip_response_header(key) {
             continue;
         }
+        // #2854: an app response must not set, overwrite or clear the
+        // gateway's own cookies (session fixation / forced logout).
+        if key == "set-cookie"
+            && nano_server_net::security::console_login::sets_gateway_cookie(v.as_bytes())
+        {
+            continue;
+        }
         if key == "location" {
             if let Ok(loc) = v.to_str() {
                 let rewritten = app_view_rewrite_location(loc, &name, port);
@@ -1763,7 +1805,30 @@ async fn app_view_proxy_inner(
         // `set-cookie` — survive intact.
         out_headers.append(k.clone(), v.clone());
     }
+    if app_view_sse_unbuffered(&up_headers) {
+        out_headers.insert(
+            "x-accel-buffering",
+            axum::http::HeaderValue::from_static("no"),
+        );
+    }
     out
+}
+
+/// Whether the gateway should write its own fixed `X-Accel-Buffering: no`
+/// (review #3371): the app's `x-accel-*` headers are stripped, but a
+/// `text/event-stream` response that opted out of proxy buffering must not
+/// be delayed by a buffering reverse proxy. Only that one fixed value is
+/// ever emitted; every other `X-Accel-*` directive stays stripped.
+fn app_view_sse_unbuffered(up: &axum::http::HeaderMap) -> bool {
+    let sse = up
+        .get(header::CONTENT_TYPE)
+        .and_then(|v| v.to_str().ok())
+        .and_then(|v| v.split(';').next())
+        .is_some_and(|m| m.trim().eq_ignore_ascii_case("text/event-stream"));
+    sse && up.get_all("x-accel-buffering").iter().any(|v| {
+        v.to_str()
+            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("no"))
+    })
 }
 
 /// Ask the running app for its effective agentic mode on its loopback-only
@@ -3274,6 +3339,7 @@ mod instance_dto_parent_linkage_tests {
             parent_process_instance_key: parent_pi,
             parent_element_instance_key: parent_ei,
             suspended_date_ms: None,
+            end_date_ms: None,
         }
     }
 
@@ -3977,6 +4043,7 @@ mod called_instances_tests {
             parent_process_instance_key: Some(parent_pi),
             parent_element_instance_key: parent_ei,
             suspended_date_ms: None,
+            end_date_ms: None,
         }
     }
 
@@ -6010,7 +6077,8 @@ mod loopback_gate_tests {
 #[cfg(test)]
 mod app_view_proxy_tests {
     use super::{
-        app_view_rewrite_location, app_view_strip_request_header, app_view_strip_response_header,
+        app_view_rewrite_location, app_view_sse_unbuffered, app_view_strip_request_header,
+        app_view_strip_response_header,
     };
 
     #[test]
@@ -6067,12 +6135,45 @@ mod app_view_proxy_tests {
     }
 
     #[test]
+    fn sse_buffering_opt_out_is_rewritten_as_a_fixed_value() {
+        use axum::http::{HeaderMap, HeaderValue, header};
+        let mk = |ct: &str, xab: Option<&str>| {
+            let mut h = HeaderMap::new();
+            h.insert(header::CONTENT_TYPE, HeaderValue::from_str(ct).unwrap());
+            if let Some(v) = xab {
+                h.insert("x-accel-buffering", HeaderValue::from_str(v).unwrap());
+            }
+            h
+        };
+        assert!(app_view_sse_unbuffered(&mk(
+            "text/event-stream",
+            Some("no")
+        )));
+        assert!(app_view_sse_unbuffered(&mk(
+            "Text/Event-Stream; charset=utf-8",
+            Some(" NO ")
+        )));
+        assert!(!app_view_sse_unbuffered(&mk("text/event-stream", None)));
+        assert!(!app_view_sse_unbuffered(&mk(
+            "text/event-stream",
+            Some("yes")
+        )));
+        assert!(!app_view_sse_unbuffered(&mk("text/html", Some("no"))));
+    }
+
+    #[test]
     fn strips_framing_guards_and_length_from_responses() {
         for h in [
             "x-frame-options",
             "content-security-policy",
             "content-security-policy-report-only",
             "service-worker-allowed",
+            "clear-site-data",
+            "x-accel-redirect",
+            "x-accel-buffering",
+            "x-accel-expires",
+            "x-accel-limit-rate",
+            "x-accel-charset",
             "content-length",
             "connection",
         ] {

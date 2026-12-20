@@ -304,12 +304,12 @@ test("Red/Green: probeModel places a sequenceFlow-only extension on a flow, othe
 });
 
 test("the register covers every canonical nano-moddle annotation type", () => {
-  // processos/assets/bpmn/nano-moddle.json is the canonical descriptor of the
+  // formal/parity/nano-moddle.json is the canonical descriptor of the
   // `nano:*` annotation family the Workbench round-trips; every type it
   // declares must be registered (and therefore probed/scanned), or a model
   // using the unregistered type passes the guard invisibly.
   const moddle = JSON.parse(
-    fs.readFileSync(path.join(path.dirname(EXTENSIONS_PATH), "..", "..", "processos", "assets", "bpmn", "nano-moddle.json"), "utf8"),
+    fs.readFileSync(path.join(path.dirname(EXTENSIONS_PATH), "nano-moddle.json"), "utf8"),
   );
   const registered = new Set(loadExtensions().map((e) => e.match?.xmlLocalName));
   for (const type of moddle.types ?? []) {

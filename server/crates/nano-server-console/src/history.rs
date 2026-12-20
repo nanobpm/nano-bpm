@@ -838,6 +838,7 @@ mod tests {
             parent_process_instance_key: None,
             parent_element_instance_key: None,
             suspended_date_ms: None,
+            end_date_ms: None,
         }
     }
 

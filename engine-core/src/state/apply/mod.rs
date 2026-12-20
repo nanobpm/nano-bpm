@@ -64,6 +64,10 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         Event::FanoutContinuationRecorded {
             key, continuation, ..
         } => {
+            // #3558: one-way fence for a forced teardown continuation,
+            // whose `forced` flag a pre-#3049 reader would drop, and for a
+            // deferred-start drain an older reader cannot decode (#3645).
+            state.fanout_teardown_latched |= continuation.requires_teardown_capability();
             if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
                 process_id,
                 correlation_key,
@@ -85,6 +89,10 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
                     .insert((process_id.clone(), correlation_key.clone()), *key);
             }
             state.fanout_continuations_latched = true;
+        }
+        Event::FanoutTeardownForced { .. } => {
+            state.fanout_teardown_latched = true;
+            state.fanout_teardown_fenced = true;
         }
         Event::FanoutContinuationCleared { key, .. } => {
             if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
@@ -253,9 +261,9 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
                     .staged_deployment_install_bytes
                     .saturating_add(record.install_record_frame_bytes());
             }
-            state
-                .staged_deployment_install
-                .extend(records.iter().cloned());
+            for record in records {
+                state.staged_deployment_install.push_back(record.clone());
+            }
         }
         // A leading record fragment (#2420): only marker-published units
         // carry fragments.

@@ -786,7 +786,7 @@ fn signal_broadcast_watermark_ignores_non_matching_subscriptions() {
     assert_eq!(hot, run(false), "watermark must not depend on residency");
 }
 
-/// In-process drivers with no tick loop (wasm `TestEngine`, processos
+/// In-process drivers with no tick loop (wasm `TestEngine`,
 /// simulators/replay) must never chunk a fan-out (#2578 review).
 #[test]
 fn unbounded_fanout_engine_never_chunks() {
@@ -1634,27 +1634,32 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 }
 
 /// #2660: the format selection is total over the latches and monotonic in
-/// them; the script-tool latch (#2906) alone reaches the current format,
-/// the enforcement-policy latch (#2827) alone the one before it,
-/// the fan-out latch alone the one before that.
+/// them; the forced-teardown latch (#3558) alone reaches the current format,
+/// the script-tool latch (#2906) alone the one before it, the
+/// enforcement-policy latch (#2827) alone an earlier one, the fan-out latch
+/// alone the one before that.
 #[test]
 fn snapshot_format_version_orders_the_latches() {
     use crate::{
         snapshot_format_version as v, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
+        PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION as V10,
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V10,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V11,
     };
-    for mask in 0u8..32 {
-        let (sda, fanout, policy, revision, script) = (
+    for mask in 0u8..64 {
+        let (sda, fanout, policy, revision, script, teardown) = (
             mask & 1 != 0,
             mask & 2 != 0,
             mask & 4 != 0,
             mask & 8 != 0,
             mask & 16 != 0,
+            mask & 32 != 0,
         );
-        let expected = if script {
+        let expected = if teardown {
+            V11
+        } else if script {
             V10
         } else if revision {
             V9
@@ -1668,12 +1673,51 @@ fn snapshot_format_version_orders_the_latches() {
             V5
         };
         assert_eq!(
-            v(sda, fanout, policy, revision, script),
+            v(sda, fanout, policy, revision, script, teardown),
             expected,
-            "{mask:05b}"
+            "{mask:06b}"
         );
     }
-    const { assert!(V5 < V6 && V6 < V7 && V7 < V8 && V8 < V9 && V9 < V10) };
+    const { assert!(V5 < V6 && V6 < V7 && V7 < V8 && V8 < V9 && V9 < V10 && V10 < V11) };
+}
+
+/// #3558 red/green: recording a forced `CancelInstance` continuation latches
+/// the one-way teardown fence (current snapshot format, peer requirement),
+/// which survives the continuation being cleared; an unforced cancel
+/// continuation and any other continuation leave it unset.
+#[test]
+fn forced_teardown_continuation_latches_the_snapshot_fence() {
+    use crate::state::{apply, FanoutContinuation, State};
+    let record = |forced: bool| Event::FanoutContinuationRecorded {
+        partition: 0,
+        key: 77,
+        continuation: FanoutContinuation::CancelInstance {
+            instance_key: 5,
+            operation_reference: None,
+            forced,
+        },
+    };
+    let mut unforced = State::default();
+    apply(&mut unforced, &record(false));
+    assert!(!unforced.fanout_teardown_latched);
+    assert!(unforced.snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+
+    let mut forced = State::default();
+    apply(&mut forced, &record(true));
+    assert!(forced.fanout_teardown_latched);
+    apply(
+        &mut forced,
+        &Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 77,
+        },
+    );
+    assert!(forced.pending_fanouts.is_empty());
+    assert!(forced.fanout_teardown_latched, "the fence is one-way");
+    assert_eq!(
+        forced.snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
 }
 
 /// #2663: the capped cancel collectors read each phase in key order and stop
@@ -2628,5 +2672,80 @@ fn at_once_cancel_tasks_stream_running_chains_lazily() {
         (1..=3).contains(&visits),
         "a capped read visited {visits} records for {} running chains",
         running.len()
+    );
+}
+
+/// r4988784874: a pending [`crate::state::FanoutContinuation::DeferredStartDrain`]
+/// also depends on `fanout-teardown-continuations-v1`, so recording it latches
+/// the same one-way fence; after the drain clears, a compact/restart (snapshot
+/// round trip) still reports the requirement and the current format.
+#[test]
+fn deferred_start_drain_latches_the_teardown_fence() {
+    use crate::state::{apply, FanoutContinuation, State};
+    let mut state = State::default();
+    apply(
+        &mut state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 78,
+            continuation: FanoutContinuation::DeferredStartDrain {
+                process_id: "p".into(),
+                correlation_key: "k".into(),
+                operation_reference: None,
+            },
+        },
+    );
+    assert!(state.fanout_teardown_latched);
+    assert_eq!(
+        state.snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    apply(
+        &mut state,
+        &Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 78,
+        },
+    );
+    assert!(state.fanout_teardown_latched, "the fence is one-way");
+    assert_eq!(
+        state.snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+}
+
+/// r4989037312: a v10 snapshot can carry a pending teardown-capable
+/// continuation (forced `CancelInstance` or `DeferredStartDrain`) without the
+/// `fanout_teardown_latched` field (#3558). Restore must backfill the latch
+/// from the pending continuations, before any clear erases the evidence, so
+/// the restored state still writes the current format.
+#[cfg(feature = "serde")]
+#[test]
+fn restore_backfills_teardown_latch_from_pending_continuations() {
+    use crate::state::{apply, FanoutContinuation};
+    let mut engine = Engine::new();
+    apply(
+        &mut engine.state,
+        &Event::FanoutContinuationRecorded {
+            partition: 0,
+            key: 79,
+            continuation: FanoutContinuation::DeferredStartDrain {
+                process_id: "p".into(),
+                correlation_key: "k".into(),
+                operation_reference: None,
+            },
+        },
+    );
+    let mut value = serde_json::to_value(engine.snapshot()).unwrap();
+    let removed = value["state"]
+        .as_object_mut()
+        .unwrap()
+        .remove("fanout_teardown_latched");
+    assert!(removed.is_some(), "field present before stripping");
+    let restored = Engine::from_snapshot(serde_json::from_value(value).unwrap());
+    assert!(restored.state().fanout_teardown_latched);
+    assert_eq!(
+        restored.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
     );
 }

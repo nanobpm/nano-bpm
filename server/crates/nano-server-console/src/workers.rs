@@ -242,7 +242,7 @@ type NodeProbe = (PathBuf, Option<String>);
 /// A **list**, not first-match: a stale `NANOBPMN_NODE_BIN` must not mask a
 /// supported Node further down. This is the single source of the candidate order
 /// — [`find_node`] (presence) and [`usable_node`] (version-gated) both derive
-/// from it, so they can never disagree, and ProcessOS's `select_node` applies the
+/// from it, so they can never disagree, and the optimization plane's `select_node` applies the
 /// same first-supported policy in its own crate.
 ///
 /// The environment is read once, here, and handed to the pure
@@ -322,7 +322,7 @@ fn parse_node_version(s: &str) -> Option<(u32, u32)> {
 ///
 /// `None` when *nothing* clears the floor: an older Node must be reported as
 /// unavailable, not launched with flags it does not support. This matches
-/// ProcessOS's `select_node`, which rejects the same host.
+/// the optimization plane's `select_node`, which rejects the same host.
 fn first_supported_probe(probed: &[NodeProbe]) -> Option<&NodeProbe> {
     probed.iter().find(|(_, raw)| {
         raw.as_ref()
@@ -681,7 +681,7 @@ mod node_runtime_tests {
         // The defect class: a first-match resolver (the old `find_node` + probe)
         // binds an outdated `NANOBPMN_NODE_BIN` and reports the host as having no
         // runtime, even though a supported Node sits later on PATH — while
-        // ProcessOS selects by version and reports the host ready. One policy:
+        // The optimization plane selects by version and reports the host ready. One policy:
         // first candidate that *clears the floor* wins.
         let probed = vec![
             (p("/usr/local/bin/node"), Some("v18.20.0\n".to_string())),
@@ -703,7 +703,7 @@ mod node_runtime_tests {
     #[test]
     fn first_supported_rejects_a_host_that_only_has_an_older_node() {
         // Nothing clears the floor: report unavailable rather than launching a
-        // Node that cannot strip types / load `node:sqlite`. ProcessOS
+        // Node that cannot strip types / load `node:sqlite`. The optimization plane
         // (`select_node`) rejects the same host, so the two resolvers agree.
         assert_eq!(
             first_supported(&[(p("old"), Some("v20.11.0".to_string()))]),

@@ -13,6 +13,7 @@
 //! intra-cluster `CollectInstanceFacts` frame, gated on
 //! `FEATURE_CLUSTER_INSTANCE_COLLECTION`.
 
+use nano_falcon_protocol::collection_page::KeyedFact;
 use nanobpmn_search::process_instance::{
     BatchHierarchyPolicy, ProcessInstanceMatcher, ProcessInstanceStatePolicy,
 };
@@ -367,8 +368,18 @@ fn decode_filter(filter: &Value) -> Result<models::ProcessInstanceFilter, (u16, 
         .map_err(|e| (400, format!("malformed process instance filter: {e}")))
 }
 
-fn encode<T: Serialize>(facts: &[T]) -> Result<Value, (u16, String)> {
-    serde_json::to_value(facts).map_err(|e| (500, format!("instance facts: {e}")))
+/// Encodes `facts` as keyed facts, keyed by their [`FactKey`] — the cursor a
+/// paged `CollectInstanceFacts` answer (#3411) pages by.
+fn encode<T: Serialize + FactKey>(facts: &[T]) -> Result<Vec<KeyedFact>, (u16, String)> {
+    facts
+        .iter()
+        .map(|f| {
+            Ok(KeyedFact {
+                key: f.fact_key(),
+                fact: serde_json::to_value(f).map_err(|e| (500, format!("instance facts: {e}")))?,
+            })
+        })
+        .collect()
 }
 
 impl ServerImpl {
@@ -399,7 +410,7 @@ impl ServerImpl {
     pub(crate) fn local_instance_facts(
         &self,
         query: &InstanceFactQuery,
-    ) -> Result<Value, (u16, String)> {
+    ) -> Result<Vec<KeyedFact>, (u16, String)> {
         match query {
             InstanceFactQuery::BatchSelection {
                 filter,
@@ -559,7 +570,7 @@ impl ServerImpl {
     pub(crate) async fn local_instance_facts_json(
         &self,
         query: Value,
-    ) -> Result<Value, (u16, String)> {
+    ) -> Result<Vec<KeyedFact>, (u16, String)> {
         let query: InstanceFactQuery = serde_json::from_value(query)
             .map_err(|e| (400, format!("malformed instance fact query: {e}")))?;
         self.local_instance_facts_with(
@@ -575,7 +586,7 @@ impl ServerImpl {
         &self,
         query: &InstanceFactQuery,
         raft_fence: impl std::future::Future<Output = Result<(), (u16, String)>>,
-    ) -> Result<Value, (u16, String)> {
+    ) -> Result<Vec<KeyedFact>, (u16, String)> {
         self.raft_fenced_read_model_projection(raft_fence).await?;
         self.local_instance_facts(query)
     }
@@ -601,8 +612,11 @@ impl ServerImpl {
             )
             .await?
         };
-        let decode = |value: Value, from: &str| -> Result<Vec<T>, (u16, String)> {
-            serde_json::from_value(value)
+        let decode = |facts: Vec<KeyedFact>, from: &str| -> Result<Vec<T>, (u16, String)> {
+            facts
+                .into_iter()
+                .map(|f| serde_json::from_value(f.fact))
+                .collect::<Result<Vec<T>, _>>()
                 .map_err(|e| (502, format!("malformed instance facts from {from}: {e}")))
         };
         let mut batches = vec![decode(local, "this node")?];
@@ -620,14 +634,27 @@ impl ServerImpl {
     }
 
     /// One peer's answer to a `CollectInstanceFacts` query, failing closed.
-    async fn peer_instance_facts(&self, node: u32, query: Value) -> Result<Value, (u16, String)> {
+    /// A peer advertising `FEATURE_PAGED_INSTANCE_FACTS` is walked page by
+    /// page (#3411), so no reply exceeds the peer WebSocket message limit; an
+    /// older peer answers its whole fact array in one message.
+    async fn peer_instance_facts(
+        &self,
+        node: u32,
+        query: Value,
+    ) -> Result<Vec<KeyedFact>, (u16, String)> {
+        use nano_falcon_protocol::cluster_join::{
+            FEATURE_CLUSTER_INSTANCE_COLLECTION, FEATURE_PAGED_INSTANCE_FACTS,
+        };
+        use nano_falcon_protocol::collection_page::{
+            FactPage, PagedCollectError, collect_paged_facts,
+        };
         let link = self.peer_link(node).await.map_err(|(_, m)| {
             (
                 503,
                 format!("cluster instance collection: peer {node} unreachable: {m}"),
             )
         })?;
-        if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_CLUSTER_INSTANCE_COLLECTION) {
+        if !link.supports(FEATURE_CLUSTER_INSTANCE_COLLECTION) {
             return Err((
                 503,
                 format!(
@@ -636,23 +663,67 @@ impl ServerImpl {
                 ),
             ));
         }
-        let res = link.collect_instance_facts(query).await.map_err(|e| {
-            (
-                503,
-                format!("cluster instance collection from peer {node} failed: {e}"),
-            )
-        })?;
-        if res.status != 200 {
-            return Err((
-                503,
-                format!(
-                    "cluster instance collection from peer {node} answered {}: {}",
-                    res.status,
-                    res.body.map(|b| b.to_string()).unwrap_or_default()
-                ),
-            ));
+        let check = |res: Result<
+            nano_server_raft::peer::PeerResult,
+            nano_server_raft::peer::PeerError,
+        >|
+         -> Result<Value, (u16, String)> {
+            let res = res.map_err(|e| {
+                (
+                    503,
+                    format!("cluster instance collection from peer {node} failed: {e}"),
+                )
+            })?;
+            if res.status != 200 {
+                return Err((
+                    503,
+                    format!(
+                        "cluster instance collection from peer {node} answered {}: {}",
+                        res.status,
+                        res.body.map(|b| b.to_string()).unwrap_or_default()
+                    ),
+                ));
+            }
+            Ok(res.body.unwrap_or(Value::Array(Vec::new())))
+        };
+        if !link.supports(FEATURE_PAGED_INSTANCE_FACTS) {
+            // Legacy whole-array answer: its facts are keyed on decode by
+            // the gateway's union, so key 0 is a placeholder never paged on.
+            let body = check(link.collect_instance_facts(query, None).await)?;
+            let facts: Vec<Value> = serde_json::from_value(body).map_err(|e| {
+                (
+                    502,
+                    format!("malformed instance facts from peer {node}: {e}"),
+                )
+            })?;
+            return Ok(facts
+                .into_iter()
+                .map(|fact| KeyedFact { key: 0, fact })
+                .collect());
         }
-        Ok(res.body.unwrap_or(Value::Array(Vec::new())))
+        collect_paged_facts(
+            nano_server_raft::raft_net::max_cluster_ws_message_bytes(),
+            |req| {
+                let fut = link.collect_instance_facts(query.clone(), Some(req));
+                async {
+                    let body = check(fut.await)?;
+                    serde_json::from_value::<FactPage>(body).map_err(|e| {
+                        (
+                            502,
+                            format!("malformed instance fact page from peer {node}: {e}"),
+                        )
+                    })
+                }
+            },
+        )
+        .await
+        .map_err(|e| match e {
+            PagedCollectError::Fetch(err) => err,
+            PagedCollectError::Protocol(m) => (
+                502,
+                format!("cluster instance collection from peer {node}: {m}"),
+            ),
+        })
     }
 
     /// Every filter-based process-instance batch selection (#3282): the

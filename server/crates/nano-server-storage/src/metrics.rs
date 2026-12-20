@@ -284,6 +284,15 @@ struct Metrics {
     /// service time, and one job type's sojourn stretching while internal latency
     /// stays flat localizes a slow downstream to that specific type.
     job_sojourn_seconds: prometheus::HistogramVec,
+    /// Read-model candidate rows a search route's query read (phase 1 of the
+    /// query layer, epic #3641), per route. Divided by
+    /// `nanobpm_search_rows_returned_total` it is the route's scan amplification:
+    /// a pushed-down route stays near 1, a full-table loader grows with the table.
+    search_rows_scanned_total: prometheus::IntCounterVec,
+    /// Rows a search route returned on its page, per route.
+    search_rows_returned_total: prometheus::IntCounterVec,
+    /// Wall time of one search route's read-model query, per route.
+    search_query_seconds: prometheus::HistogramVec,
     /// Per-partition Raft liveness alarm: 1 when the partition's openraft core has
     /// entered `Shutdown` (terminated, e.g. on a storage error) and is no longer
     /// applying, else 0. A stuck-at-1 partition strands its share of instances and
@@ -1008,6 +1017,32 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
     )
     .expect("valid histogram vec");
 
+    let search_rows_scanned_total = prometheus::IntCounterVec::new(
+        Opts::new(
+            "nanobpm_search_rows_scanned_total",
+            "Read-model candidate rows scanned by search route queries, per route (#3641).",
+        ),
+        &["route"],
+    )
+    .expect("valid counter vec");
+    let search_rows_returned_total = prometheus::IntCounterVec::new(
+        Opts::new(
+            "nanobpm_search_rows_returned_total",
+            "Rows returned by search route queries, per route (#3641).",
+        ),
+        &["route"],
+    )
+    .expect("valid counter vec");
+    let search_query_seconds = prometheus::HistogramVec::new(
+        HistogramOpts::new(
+            "nanobpm_search_query_seconds",
+            "Wall time of a search route's read-model query, per route (#3641).",
+        )
+        .buckets(prometheus::exponential_buckets(0.0005, 3.0, 12).expect("valid buckets")),
+        &["route"],
+    )
+    .expect("valid histogram vec");
+
     let raft_partition_shutdown = prometheus::IntGaugeVec::new(
         Opts::new(
             "nanobpm_raft_partition_shutdown",
@@ -1271,6 +1306,9 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         .and(registry.register(Box::new(job_type_starved.clone())))
         .and(registry.register(Box::new(job_type_dispatched_total.clone())))
         .and(registry.register(Box::new(job_sojourn_seconds.clone())))
+        .and(registry.register(Box::new(search_rows_scanned_total.clone())))
+        .and(registry.register(Box::new(search_rows_returned_total.clone())))
+        .and(registry.register(Box::new(search_query_seconds.clone())))
         .and(registry.register(Box::new(raft_partition_shutdown.clone())))
         .and(registry.register(Box::new(actor_alive.clone())))
         .and(registry.register(Box::new(actor_jobs_total.clone())))
@@ -1370,6 +1408,9 @@ static METRICS: LazyLock<Metrics> = LazyLock::new(|| {
         job_type_starved,
         job_type_dispatched_total,
         job_sojourn_seconds,
+        search_rows_scanned_total,
+        search_rows_returned_total,
+        search_query_seconds,
         raft_partition_shutdown,
         actor_alive,
         actor_jobs_total,
@@ -1846,6 +1887,42 @@ pub fn observe_job_sojourn(job_type: &str, seconds: f64) {
         .observe(seconds);
 }
 
+/// Records one search route query (epic #3641): rows the read-model query
+/// layer scanned, rows it returned and its wall time, labelled by `route`
+/// (the route's operation id, a bounded set).
+pub fn observe_search_query(route: &str, rows_scanned: u64, rows_returned: u64, seconds: f64) {
+    METRICS
+        .search_rows_scanned_total
+        .with_label_values(&[route])
+        .inc_by(rows_scanned);
+    METRICS
+        .search_rows_returned_total
+        .with_label_values(&[route])
+        .inc_by(rows_returned);
+    METRICS
+        .search_query_seconds
+        .with_label_values(&[route])
+        .observe(seconds.max(0.0));
+}
+
+/// `(rows scanned, rows returned, queries)` recorded for `route` so far.
+pub fn search_query_totals(route: &str) -> (u64, u64, u64) {
+    (
+        METRICS
+            .search_rows_scanned_total
+            .with_label_values(&[route])
+            .get(),
+        METRICS
+            .search_rows_returned_total
+            .with_label_values(&[route])
+            .get(),
+        METRICS
+            .search_query_seconds
+            .with_label_values(&[route])
+            .get_sample_count(),
+    )
+}
+
 /// Publishes the per-partition Raft `Shutdown` alarm: `down = true` sets the gauge
 /// to 1 (the partition's core has terminated and stopped applying), else 0.
 pub fn set_raft_partition_shutdown(partition: u64, down: bool) {
@@ -2008,7 +2085,7 @@ pub fn gather() -> String {
 /// The field set mirrors the advisor's `Snapshot` one-for-one; the caller (the
 /// gateway bin, which depends on both crates) maps it into the advisor's type.
 /// Storage deliberately does **not** depend on the advisor crate — the advisor is a
-/// shared leaf that ProcessOS also links, and the one-way rule is that Nano never
+/// shared leaf that the optimization plane also links, and the one-way rule is that Nano never
 /// links back into a consumer of its metrics.
 ///
 /// Only the console-gated advisor calls this; allowed (not gated) so the narrow
@@ -2700,7 +2777,7 @@ mod tests {
     #[test]
     fn provisioning_signals_read_the_same_values_the_exposition_renders() {
         // The narrow reader must agree with the `/metrics` text the advisor used to
-        // parse — otherwise the console panel and the ProcessOS cockpit would see
+        // parse — otherwise the console panel and the optimization cockpit would see
         // different provisioning numbers for the same instant. Unique labels keep
         // the assertion isolated from the shared registry.
         set_job_type_provisioning("test-provsig-type", 9, 4);

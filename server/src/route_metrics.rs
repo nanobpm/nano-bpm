@@ -8,6 +8,12 @@
 //! (`nanobpm_http_requests_total`) and histogram
 //! (`nanobpm_http_request_duration_seconds`). Requests no route matched are
 //! folded into one `route="unmatched"` series.
+//!
+//! The same middleware logs every request slower than the slow-request
+//! threshold (#3664) as one `WARN` line with its route template, method,
+//! status, duration and caller (peer address and `User-Agent`), so a hot path
+//! is attributable to a route and a client without a profiler. The threshold
+//! is `NANOBPM_SLOW_REQUEST_MS` (default 1000 ms; `0` disables the log).
 
 use std::{
     collections::BTreeMap,
@@ -178,22 +184,83 @@ pub fn render() -> String {
     global().render()
 }
 
-/// The `Router::layer` middleware: times the request and records it under its
-/// route template.
+/// Default slow-request threshold in milliseconds.
+const DEFAULT_SLOW_REQUEST_MS: u64 = 1000;
+
+/// Parses `NANOBPM_SLOW_REQUEST_MS`: `None` (or an unparsable value) is the
+/// default; `0` disables slow-request logging (returns `None`).
+fn parse_slow_request_threshold(raw: Option<&str>) -> Option<std::time::Duration> {
+    let ms = raw
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .unwrap_or(DEFAULT_SLOW_REQUEST_MS);
+    (ms > 0).then(|| std::time::Duration::from_millis(ms))
+}
+
+/// The process-wide slow-request threshold, read once from the environment.
+fn slow_request_threshold() -> Option<std::time::Duration> {
+    static T: OnceLock<Option<std::time::Duration>> = OnceLock::new();
+    *T.get_or_init(|| {
+        parse_slow_request_threshold(std::env::var("NANOBPM_SLOW_REQUEST_MS").ok().as_deref())
+    })
+}
+
+/// Whether a request that took `elapsed` is logged as slow.
+fn is_slow(elapsed: std::time::Duration, threshold: Option<std::time::Duration>) -> bool {
+    threshold.is_some_and(|t| elapsed >= t)
+}
+
+/// The caller of a request: the peer address (when the listener registered
+/// `ConnectInfo`) and the `User-Agent` (truncated, so a client cannot write an
+/// unbounded log line).
+fn caller_of(req: &Request) -> (String, String) {
+    let peer = req
+        .extensions()
+        .get::<axum::extract::ConnectInfo<crate::PeerAddr>>()
+        .map_or_else(|| "unknown".to_string(), |c| c.0.0.to_string());
+    let agent: String = req
+        .headers()
+        .get(axum::http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("unknown")
+        .chars()
+        .take(128)
+        .collect();
+    (peer, agent)
+}
+
+/// The `Router::layer` middleware: times the request, records it under its
+/// route template and logs it when it is slower than the slow-request
+/// threshold.
 pub async fn layer(req: Request, next: Next) -> Response {
+    timed(req, next, slow_request_threshold()).await
+}
+
+/// [`layer`] with an explicit slow-request threshold (the test seam: tests
+/// pass the threshold instead of mutating the cached process environment).
+async fn timed(req: Request, next: Next, threshold: Option<std::time::Duration>) -> Response {
     let method = method_label(req.method()).to_string();
     let route = req
         .extensions()
         .get::<MatchedPath>()
         .map_or_else(|| "unmatched".to_string(), |m| m.as_str().to_string());
+    let (peer, user_agent) = caller_of(&req);
     let started = Instant::now();
     let resp = next.run(req).await;
-    global().observe(
-        &method,
-        &route,
-        resp.status().as_u16(),
-        started.elapsed().as_secs_f64(),
-    );
+    let elapsed = started.elapsed();
+    let status = resp.status().as_u16();
+    global().observe(&method, &route, status, elapsed.as_secs_f64());
+    if is_slow(elapsed, threshold) {
+        tracing::warn!(
+            target: "nanobpm::slow_request",
+            method = %method,
+            route = %route,
+            status,
+            duration_ms = elapsed.as_millis() as u64,
+            peer = %peer,
+            user_agent = %user_agent,
+            "slow request"
+        );
+    }
     resp
 }
 
@@ -212,6 +279,42 @@ mod tests {
             let m = Method::from_bytes(raw.as_bytes()).unwrap();
             assert_eq!(method_label(&m), "OTHER");
         }
+    }
+
+    #[test]
+    fn slow_request_threshold_parses_default_override_and_off() {
+        use std::time::Duration;
+        assert_eq!(
+            parse_slow_request_threshold(None),
+            Some(Duration::from_millis(DEFAULT_SLOW_REQUEST_MS))
+        );
+        assert_eq!(
+            parse_slow_request_threshold(Some(" 250 ")),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(parse_slow_request_threshold(Some("0")), None);
+        assert_eq!(
+            parse_slow_request_threshold(Some("bogus")),
+            Some(Duration::from_millis(DEFAULT_SLOW_REQUEST_MS))
+        );
+        let t = Some(Duration::from_millis(100));
+        assert!(is_slow(Duration::from_millis(100), t));
+        assert!(!is_slow(Duration::from_millis(99), t));
+        assert!(!is_slow(Duration::from_secs(3600), None));
+    }
+
+    #[test]
+    fn caller_reads_peer_and_truncates_user_agent() {
+        let mut req = axum::http::Request::get("/x")
+            .header("user-agent", "a".repeat(500))
+            .body(Body::empty())
+            .unwrap_or_default();
+        assert_eq!(caller_of(&req).0, "unknown");
+        assert_eq!(caller_of(&req).1.len(), 128);
+        let addr: std::net::SocketAddr = "127.0.0.1:9".parse().unwrap();
+        req.extensions_mut()
+            .insert(axum::extract::ConnectInfo(crate::PeerAddr(addr)));
+        assert_eq!(caller_of(&req).0, "127.0.0.1:9");
     }
 
     #[test]
@@ -268,5 +371,92 @@ mod tests {
         assert!(render().contains(
             "nanobpm_http_requests_total{method=\"GET\",route=\"/v2/route-metrics-test/{key}\",status=\"2xx\"} 2\n"
         ));
+    }
+
+    /// One captured event: its level and `field -> value` map.
+    type Captured = (tracing::Level, BTreeMap<String, String>);
+
+    /// Captured `nanobpm::slow_request` events.
+    #[derive(Clone, Default)]
+    struct Capture(std::sync::Arc<Mutex<Vec<Captured>>>);
+
+    struct FieldVisitor<'a>(&'a mut BTreeMap<String, String>);
+
+    impl tracing::field::Visit for FieldVisitor<'_> {
+        fn record_debug(&mut self, f: &tracing::field::Field, v: &dyn std::fmt::Debug) {
+            self.0.insert(f.name().to_string(), format!("{v:?}"));
+        }
+        fn record_str(&mut self, f: &tracing::field::Field, v: &str) {
+            self.0.insert(f.name().to_string(), v.to_string());
+        }
+    }
+
+    impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for Capture {
+        fn on_event(
+            &self,
+            event: &tracing::Event<'_>,
+            _ctx: tracing_subscriber::layer::Context<'_, S>,
+        ) {
+            if event.metadata().target() != "nanobpm::slow_request" {
+                return;
+            }
+            let mut fields = BTreeMap::new();
+            event.record(&mut FieldVisitor(&mut fields));
+            self.0
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((*event.metadata().level(), fields));
+        }
+    }
+
+    /// Serves one request through the middleware with `threshold` and
+    /// returns the slow-request events it emitted.
+    async fn slow_events(threshold: Option<std::time::Duration>) -> Vec<Captured> {
+        use tracing_subscriber::layer::SubscriberExt as _;
+        let capture = Capture::default();
+        let _guard =
+            tracing::subscriber::set_default(tracing_subscriber::registry().with(capture.clone()));
+        let app: Router = Router::new()
+            .route("/v2/slow-test/{key}", get(|| async { "ok" }))
+            .layer(axum::middleware::from_fn(move |req, next| {
+                timed(req, next, threshold)
+            }));
+        let Ok(resp) = app
+            .oneshot(
+                axum::http::Request::get("/v2/slow-test/7")
+                    .header("user-agent", "probe/1.0")
+                    .body(Body::empty())
+                    .unwrap_or_default(),
+            )
+            .await;
+        assert_eq!(resp.status().as_u16(), 200);
+        capture.0.lock().unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn slow_request_logs_exactly_one_warn_with_fields() {
+        let events = slow_events(Some(std::time::Duration::ZERO)).await;
+        assert_eq!(events.len(), 1, "{events:?}");
+        let (level, f) = &events[0];
+        assert_eq!(*level, tracing::Level::WARN);
+        assert_eq!(f["method"], "GET");
+        assert_eq!(f["route"], "/v2/slow-test/{key}");
+        assert_eq!(f["status"], "200");
+        assert!(f["duration_ms"].parse::<u64>().is_ok());
+        assert_eq!(f["peer"], "unknown");
+        assert_eq!(f["user_agent"], "probe/1.0");
+        assert_eq!(f["message"], "slow request");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn fast_request_logs_nothing() {
+        let events = slow_events(Some(std::time::Duration::from_secs(3600))).await;
+        assert!(events.is_empty(), "{events:?}");
+    }
+
+    #[tokio::test(flavor = "current_thread")]
+    async fn disabled_threshold_logs_nothing() {
+        let events = slow_events(None).await;
+        assert!(events.is_empty(), "{events:?}");
     }
 }

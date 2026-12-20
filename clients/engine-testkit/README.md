@@ -52,7 +52,7 @@ session, or any thin wrapper over `@nanobpm/engine-wasm`. The port is the
 
 | Export | Purpose |
 | --- | --- |
-| `assertThatInstance(engine, keyOrSelector?)` | State (`isActive`/`hasCompleted`/`isTerminated`), `hasActiveElement(s)`, `hasCompletedElements`, `hasVariable(s)`/`hasNoVariable`, `hasIncident`/`hasNoIncident`. |
+| `assertThatInstance(engine, keyOrSelector?)` | State (`isActive`/`hasCompleted`/`isTerminated`/`isSuspended`), `hasActiveElement(s)`, `hasCompletedElements`, `hasVariable(s)`/`hasNoVariable`, `hasIncident`/`hasNoIncident`. |
 | `assertThatUserTask(engine, selector)` | `isCreated`, `isCompleted`, `hasAssignee`, `hasCandidateGroup` (async — `await` each). |
 | `byKey(key)` / `byProcessId(id)` | Instance selectors; omit the selector to default to the single ACTIVE instance. |
 | `wasmStateToProcessInstanceState(raw)` | Map the snapshot's mixed-case `state` string onto `ACTIVE`/`COMPLETED`/`TERMINATED`. |

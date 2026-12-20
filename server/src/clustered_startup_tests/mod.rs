@@ -10,6 +10,7 @@ mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
+mod usage_metrics_rf3;
 
 // Generous poll budget for cluster-test *preconditions* that gate on
 // background raft replication shipping a leader-durable create to a
@@ -1051,6 +1052,74 @@ async fn raft_start_requires_cluster_variables_from_recovered_state() {
     let _transport = server.raft_transport_for_start().await;
     assert!(server.peers.requires_feature(F));
     assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+}
+
+/// #3558 review: a node whose recovered state EVER recorded a forced
+/// teardown continuation (#3049) requires `fanout-teardown-continuations-v1`
+/// of every peer before Raft starts, even once the continuation was cleared
+/// and the stamped log entries compacted away: its snapshot carries a
+/// `forced` flag a pre-#3049 peer would drop, running the torn-down
+/// descendants' cancellation listeners instead of discarding them. An
+/// unforced cancel continuation places no such requirement.
+#[tokio::test]
+async fn recovered_forced_teardown_requires_the_capability_before_raft_starts() {
+    use nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS as F;
+    use nanobpmn_engine_core::{Event, FanoutContinuation};
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let recorded = |forced: bool| {
+        vec![
+            Event::FanoutContinuationRecorded {
+                partition: 0,
+                key: 9,
+                continuation: FanoutContinuation::CancelInstance {
+                    instance_key: 9,
+                    operation_reference: None,
+                    forced,
+                },
+            },
+            Event::FanoutContinuationCleared {
+                partition: 0,
+                key: 9,
+            },
+        ]
+    };
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, recorded(true))],
+        topology(),
+    );
+    assert!(!server.peers.requires_feature(F), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(F));
+    assert!(
+        server
+            .required_cluster_features()
+            .await
+            .expect("probed")
+            .contains(&F)
+    );
+
+    let server = build_server_in_memory(
+        vec![Journal::in_memory_from_events(0, recorded(false))],
+        topology(),
+    );
+    let _transport = server.raft_transport_for_start().await;
+    assert!(!server.peers.requires_feature(F));
+    assert!(
+        !server
+            .required_cluster_features()
+            .await
+            .expect("probed")
+            .contains(&F)
+    );
 }
 
 /// PR #1944 review: a node whose recovered state has EVER buffered a
@@ -18158,7 +18227,8 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // #2037 v2 ack output, the #2004 event-gateway runtime, the #2387
     // staged deployment install, the #2404 start-dispatch
     // acknowledgement protocol, the #2660 sticky fan-out bounds
-    // latch and the #2906 ad-hoc script tools latch, so all are required too.
+    // latch, the #2906 ad-hoc script tools latch and the #3049 fan-out
+    // teardown continuations latch, so all are required too.
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
@@ -18170,6 +18240,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_START_DISPATCH_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_BOUNDS,
             nano_falcon_protocol::cluster_join::FEATURE_ADHOC_SCRIPT_TOOLS,
+            nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
         ])
     );
     assert!(
@@ -27156,6 +27227,13 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
         serde_json::json!({"elementInstanceKey": eis[0], "processInstanceKey": {"$in": pis}}),
         serde_json::json!({"processInstanceKey": {"$in": pis}, "waitStateType": "JOB"}),
         serde_json::json!({"processInstanceKey": pis[2], "waitStateType": "TIMER"}),
+        // #3643: the root-tree scope (top-level instances are their own root).
+        serde_json::json!({"rootProcessInstanceKey": pis[1]}),
+        serde_json::json!({"rootProcessInstanceKey": {"$in": [pis[0], pis[2], "999"]}}),
+        serde_json::json!({"rootProcessInstanceKey": {"$neq": pis[0]}}),
+        serde_json::json!({"rootProcessInstanceKey": "12345"}),
+        serde_json::json!({"rootProcessInstanceKey": pis[0], "processInstanceKey": pis[1]}),
+        serde_json::json!({"rootProcessInstanceKey": pis[2], "elementInstanceKey": eis[0]}),
     ];
     for f in filters {
         let fm: models::ElementInstanceWaitStateFilter =
@@ -27170,6 +27248,10 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
                     &fm.element_instance_key,
                     &w.element_instance_key.0,
                 ) && query::match_wait_state_type(&fm.wait_state_type, &ws_type(w).to_string())
+                    && query::match_process_instance_key(
+                        &fm.root_process_instance_key,
+                        &w.process_instance_key.0,
+                    )
             })
             .map(id)
             .collect();
@@ -27209,5 +27291,226 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
             }
             assert_eq!(paged, want, "paged filter {f}");
         }
+    }
+}
+
+/// #3756 differential: the keyset read (default order, first or forward
+/// cursor page) returns exactly the in-memory path's rows in the same order
+/// — the in-memory path forced by an explicit `elementInstanceKey ASC` sort,
+/// whose order is the same — for every filter shape, paged at several sizes;
+/// and its `totalItems` is exact whenever the filter is SQL-exact.
+#[tokio::test]
+async fn keyset_wait_state_search_matches_the_in_memory_path() {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+    let server = ServerImpl::default();
+    let proc = ProcessBuilder::new("guarded")
+        .start_event("s")
+        .service_task("work", "w")
+        .timer_boundary_event("deadline", "work", 3_600_000)
+        .end_event("e")
+        .end_event("late")
+        .connect("s", "work")
+        .connect("work", "e")
+        .connect("deadline", "late")
+        .build()
+        .expect("valid boundary-timer process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("guarded".to_string(), "guarded.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let mut pis = Vec::new();
+    for _ in 0..4 {
+        let (k, _) = server
+            .create_for_stream(Some("guarded".into()), None, Default::default())
+            .await
+            .expect("create instance");
+        pis.push(k.to_string());
+    }
+    let all = loop_until_wait_states(&server, None, 8).await;
+    assert_eq!(all.len(), 8, "a JOB and a TIMER per instance: {all:?}");
+    let eis: Vec<String> = all
+        .iter()
+        .map(|w| w.element_instance_key.0.clone())
+        .collect();
+
+    let search = |q: serde_json::Value| {
+        let q: models::ElementInstanceWaitStateQuery =
+            serde_json::from_value(q).expect("valid query");
+        let server = &server;
+        async move {
+            let Resp::Status200_TheElementInstanceWaitStateSearchResult(r) = server
+                .search_element_instance_wait_states_impl(&Some(q))
+                .await
+                .expect("wait-state search returns")
+            else {
+                panic!("expected 200");
+            };
+            r
+        }
+    };
+    let id = |w: &models::ElementInstanceWaitStateResult| {
+        (w.element_instance_key.0.clone(), ws_type(w).to_string())
+    };
+    let in_memory = serde_json::json!([{"field": "elementInstanceKey", "order": "ASC"}]);
+
+    // (filter, whether its keyset total is exact)
+    let filters = vec![
+        (serde_json::json!(null), true),
+        (serde_json::json!({}), true),
+        (serde_json::json!({"processInstanceKey": pis[1]}), true),
+        (serde_json::json!({"processInstanceKey": "12345"}), true),
+        (serde_json::json!({"waitStateType": "JOB"}), true),
+        (
+            serde_json::json!({"waitStateType": "TIMER", "processInstanceKey": pis[2]}),
+            true,
+        ),
+        (
+            serde_json::json!({"waitStateType": {"$in": ["TIMER", "MESSAGE"]}}),
+            false,
+        ),
+        (
+            serde_json::json!({"waitStateType": {"$neq": "TIMER"}}),
+            false,
+        ),
+        (
+            serde_json::json!({"processInstanceKey": {"$in": [pis[0], pis[3]]}}),
+            false,
+        ),
+        (
+            serde_json::json!({"processInstanceKey": {"$neq": pis[0]}}),
+            false,
+        ),
+        (serde_json::json!({"elementInstanceKey": eis[2]}), false),
+        (serde_json::json!({"rootProcessInstanceKey": pis[3]}), false),
+        (serde_json::json!({"elementId": "work"}), false),
+        (serde_json::json!({"elementId": "nope"}), false),
+        (
+            serde_json::json!({"elementType": "SERVICE_TASK", "waitStateType": "JOB"}),
+            false,
+        ),
+    ];
+    for (f, exact) in filters {
+        let want = search(serde_json::json!({"filter": f, "sort": in_memory})).await;
+        let want_ids: Vec<_> = want.items.iter().map(id).collect();
+        let got = search(serde_json::json!({"filter": f})).await;
+        assert_eq!(
+            got.items.iter().map(id).collect::<Vec<_>>(),
+            want_ids,
+            "filter {f}"
+        );
+        if exact {
+            assert_eq!(got.page.total_items, want.page.total_items, "filter {f}");
+            assert!(!got.page.has_more_total_items, "filter {f}");
+        }
+        for limit in [1, 2, 3] {
+            let mut paged = Vec::new();
+            let mut after: Option<String> = None;
+            for _ in 0..20 {
+                let mut page = serde_json::json!({"limit": limit});
+                if let Some(a) = &after {
+                    page["after"] = serde_json::json!(a);
+                }
+                let r = search(serde_json::json!({"filter": f, "page": page})).await;
+                if exact {
+                    assert_eq!(r.page.total_items, want.page.total_items, "filter {f}");
+                } else {
+                    // A lower bound, flagged while more rows may match.
+                    assert!(r.page.total_items >= r.items.len() as i64, "filter {f}");
+                }
+                if r.items.is_empty() {
+                    break;
+                }
+                paged.extend(r.items.iter().map(id));
+                after = match r.page.end_cursor {
+                    types::Nullable::Present(c) => Some(c),
+                    types::Nullable::Null => break,
+                };
+            }
+            assert_eq!(paged, want_ids, "paged filter {f} limit {limit}");
+        }
+    }
+    // A cursor this search never issued is still a 400.
+    let q: models::ElementInstanceWaitStateQuery =
+        serde_json::from_value(serde_json::json!({"page": {"after": "bm90LWEtY3Vyc29y"}}))
+            .expect("valid query");
+    assert!(matches!(
+        server
+            .search_element_instance_wait_states_impl(&Some(q))
+            .await,
+        Ok(Resp::Status400_TheProvidedDataIsNotValid(_))
+    ));
+}
+
+/// #3620 review: the observer definition mirror carries every deletion
+/// tombstone, so a deleted definition (still in the seed's archive) is not
+/// served by an observer. Red before the fix: the mirror was built from the
+/// deployment seed alone.
+#[test]
+fn observer_definition_mirror_carries_deletion_tombstones() {
+    use nanobpmn_engine_core::DeletedResourceKind;
+    let mut state = nanobpmn_engine_core::State::default();
+    let kinds = [
+        DeletedResourceKind::Process,
+        DeletedResourceKind::DecisionRequirements,
+        DeletedResourceKind::Form,
+        DeletedResourceKind::Resource,
+    ];
+    for (i, kind) in kinds.iter().enumerate() {
+        state.deleted_resources.insert(100 + i as Key, *kind);
+    }
+    let events = crate::observer_definition_mirror_events(&state);
+    for i in 0..kinds.len() {
+        let key = 100 + i as Key;
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Event::ResourceDeleted { resource_key, .. } if *resource_key == key
+            )),
+            "tombstone for {key} missing from the observer mirror"
+        );
+    }
+}
+
+/// #3620 review: the observer mirror pass only deep-clones the catalog when
+/// its cheap change token moved. Every mirror input must move the token, and
+/// an unchanged state must keep it, so a skipped rebuild is never stale.
+#[test]
+fn observer_definition_mirror_token_tracks_every_mirror_input() {
+    use nanobpmn_engine_core::DeletedResourceKind;
+    let base = nanobpmn_engine_core::State::default();
+    let t0 = crate::observer_definition_mirror_token(&base);
+    assert_eq!(t0, crate::observer_definition_mirror_token(&base));
+    let mutations: [fn(&mut nanobpmn_engine_core::State); 5] = [
+        |s| {
+            s.deleted_resources.insert(7, DeletedResourceKind::Process);
+        },
+        |s| {
+            s.deleted_resources.insert(7, DeletedResourceKind::Form);
+        },
+        |s| {
+            s.suspended_process_definitions.insert(7);
+        },
+        |s| {
+            s.process_definition_suspension_revisions.insert(7, 2);
+        },
+        |s| {
+            s.history_cleanup_intents.insert(7);
+        },
+    ];
+    let mut seen = vec![t0];
+    for m in mutations {
+        let mut s = nanobpmn_engine_core::State::default();
+        m(&mut s);
+        let t = crate::observer_definition_mirror_token(&s);
+        assert!(!seen.contains(&t), "mutation did not move the token");
+        seen.push(t);
     }
 }

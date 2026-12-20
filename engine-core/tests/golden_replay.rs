@@ -220,15 +220,24 @@ fn archived_format_journals_remain_replayable_after_version_bumps() {
         // restore it EMPTY with unknown coverage (the "incomplete" marker:
         // their history was never recorded) — assert exactly that, then
         // normalize to what a from-genesis replay folds, which is complete.
-        assert_eq!(
-            expected_state.usage,
-            nanobpmn_engine_core::UsageLedger::unknown_coverage(),
-            "archived format {version}: a pre-ledger snapshot restores with unknown coverage"
-        );
+        // The ledger landed while format v10 was current (no bump), so the v10
+        // archive was recorded WITH it and must already match the replay.
+        if version < 10 {
+            assert_eq!(
+                expected_state.usage,
+                nanobpmn_engine_core::UsageLedger::unknown_coverage(),
+                "archived format {version}: a pre-ledger snapshot restores with unknown coverage"
+            );
+        } else {
+            assert_eq!(
+                expected_state.usage, replayed_state.usage,
+                "archived format {version}: the recorded usage ledger replays identically"
+            );
+        }
         assert_eq!(replayed_state.usage.coverage_starts_at, 0);
         expected_state.usage = replayed_state.usage.clone();
         expected_state.terminal_epoch = terminal_keys.len() as u64;
-        expected_state.recently_terminated = terminal_keys;
+        expected_state.recently_terminated = terminal_keys.into_iter().collect();
         // #1193 adds `DeployedProcess::deployment_key`, derived purely from the
         // journal's `ProcessDeployed` frames. Archived snapshots predate the
         // field and load it `0` via `serde(default)`, so normalize them to the

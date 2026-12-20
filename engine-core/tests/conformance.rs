@@ -827,7 +827,7 @@ element_families! {
 
 /// Maps every modelled [`ElementKind`] to a coarse [`ElementFamily`]. The match
 /// is **exhaustive with no wildcard**: teaching the engine a new `ElementKind`
-/// (the canonical registry mirrored by `processos`' `ELEMENT_KIND_SPECS`) forces
+/// (the canonical registry) forces
 /// a new arm here. The coverage ratchet then operates at *family* granularity —
 /// a new kind that maps to an already-covered family is not separately flagged;
 /// only a kind that introduces an *uncovered* family trips the ratchet (ties

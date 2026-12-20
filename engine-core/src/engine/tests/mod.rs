@@ -629,7 +629,7 @@ fn assert_job_index_consistent(engine: &Engine) {
         expected
             .into_iter()
             .map(|(k, v)| (k, v.into()))
-            .collect::<BTreeMap<_, crate::shared_map::SharedSet<_>>>(),
+            .collect::<crate::shared_map::SharedMap<_, crate::shared_map::SharedSet<_>>>(),
         "activatable index drifted from jobs"
     );
     assert_eq!(
@@ -2536,7 +2536,7 @@ fn adhoc_agent_with_chained_flow_call_activity_tool() -> Vec<ProcessDefinition> 
 /// A parent process whose ad-hoc agent has an UNBOUND `bpmn:callActivity` tool —
 /// a `callActivity` with no `calledElement`/`zeebe:calledElement processId`
 /// (issue #1159). The ad-hoc catalog deliberately supports this shape
-/// (`process_id: None`, round-tripped as `UnboundCall` by `processos`); it names
+/// (`process_id: None`, round-tripped as an unbound call); it names
 /// no callee, so it must pass straight through to completion (its pre-#1159
 /// behaviour), NOT be handed an empty callee that raises a spurious
 /// `CalledElementError`.

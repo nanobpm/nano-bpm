@@ -9,9 +9,26 @@
 //! (see scripts/gen-stub-server.py). This file owns only the stable pieces: the
 //! `ServerImpl` type, authentication/error glue, and the server bootstrap.
 
+/// Unwraps a search page, or returns the handler's
+/// `Status400_TheProvidedDataIsNotValid` for a page cursor the search did not
+/// issue (ADR 0073): an invalid cursor is never the first page or an empty one.
+macro_rules! page_or_400 {
+    ($page:expr, $resp:ident) => {
+        match $page {
+            Ok(page) => page,
+            Err(e) => {
+                return Ok($resp::Status400_TheProvidedDataIsNotValid(
+                    crate::invalid_cursor_problem(&e),
+                ));
+            }
+        }
+    };
+}
+
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
+mod forwarded_evaluation_dedupe;
 mod identity_api;
 mod identity_forward;
 mod identity_init;
@@ -1448,80 +1465,6 @@ impl ServerImpl {
             ),
         }
     }
-
-    /// POST /v2/cluster-variables/search — search cluster variables across all
-    /// scopes, applying the name/value/tenantId/scope/isTruncated filters,
-    /// multi-field sort, and cursor/offset pagination. `truncateValues` (query
-    /// param, default true) governs value truncation of the returned items only;
-    /// the `isTruncated` *filter* is a storage characteristic independent of it
-    /// (see [`CLUSTER_VARIABLE_STORED_TRUNCATED`]).
-    async fn search_cluster_variables_impl(
-        &self,
-        query_params: &models::SearchClusterVariablesQueryParams,
-        body: &Option<models::ClusterVariableSearchQueryRequest>,
-    ) -> Result<apis::cluster_variable::SearchClusterVariablesResponse, ()> {
-        use apis::cluster_variable::SearchClusterVariablesResponse as Resp;
-
-        let truncate = query_params.truncate_values.unwrap_or(true);
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-
-        let mut matched: Vec<StoredClusterVariable> = self
-            .cluster_variable_all()
-            .await
-            .into_iter()
-            .filter(|v| match filter {
-                None => true,
-                Some(f) => {
-                    let value_str = cluster_variable_value_string(&v.value);
-                    let (scope_enum, _) = cluster_variable_scope(&v.tenant_id);
-                    query::match_string(&f.name, &v.name)
-                        && query::match_string(&f.value, &value_str)
-                        && query::match_string_opt(&f.tenant_id, v.tenant_id.as_deref())
-                        && query::match_cluster_variable_scope(&f.scope, &scope_enum.to_string())
-                        && f.is_truncated
-                            .is_none_or(|want| want == CLUSTER_VARIABLE_STORED_TRUNCATED)
-                        && query::match_cluster_variable_kind(
-                            &f.kind,
-                            &cluster_variable_kind(v).to_string(),
-                        )
-                        && query::match_cluster_variable_metadata(&f.metadata, &v.metadata)
-                }
-            })
-            .collect();
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::ClusterVariableSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |v, field| match field {
-                "name" => query::SortVal::Str(v.name.clone()),
-                "value" => query::SortVal::Str(cluster_variable_value_string(&v.value)),
-                "tenantId" => query::opt_str_sort_val(v.tenant_id.as_deref()),
-                "scope" => {
-                    let (scope_enum, _) = cluster_variable_scope(&v.tenant_id);
-                    query::SortVal::Str(scope_enum.to_string())
-                }
-                _ => query::SortVal::Num(v.id as i128),
-            },
-            |v| v.id,
-        );
-
-        let sorted: Vec<(u64, StoredClusterVariable)> =
-            matched.into_iter().map(|v| (v.id, v)).collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::ClusterVariableSearchResult> = page
-            .items
-            .iter()
-            .map(|v| cluster_variable_search_result(v, truncate))
-            .collect();
-
-        Ok(Resp::Status200_TheClusterVariableSearchResult(
-            models::ClusterVariableSearchQueryResult::new(page.response, items),
-        ))
-    }
 }
 
 #[cfg(test)]
@@ -2220,6 +2163,12 @@ type BroadcastRoutingGate = Arc<
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
+    /// Leader-side outcomes of forwarded evaluations by forward id (#3692).
+    pub(crate) forwarded_evaluations: Arc<
+        forwarded_evaluation_dedupe::ForwardedEvaluationDedupe<
+            Result<ForwardedEvaluationReply, (u16, String)>,
+        >,
+    >,
     /// The read model — a per-partition sharded aggregate. All `search*`/`get*`
     /// queries are answered from here (eventually consistent), never from hot
     /// engine state.
@@ -3400,6 +3349,7 @@ impl ServerImpl {
         );
         let server = Self {
             engine,
+            forwarded_evaluations: Arc::default(),
             store,
             jobs_available: Arc::new(tokio::sync::Notify::new()),
             dispatch_wake: Arc::new(tokio::sync::Notify::new()),
@@ -3692,8 +3642,8 @@ fn pending_subscription_opens_from_journals(
 /// definitions through the index fallback, so the seed must include them too
 /// (otherwise a freshly-seeded peer cannot resolve what the owner can).
 fn seed_versions<'a, T>(
-    versions: &'a std::collections::BTreeMap<Key, T>,
-    latest: &'a std::collections::BTreeMap<String, T>,
+    versions: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
+    latest: &'a nanobpmn_engine_core::shared_map::SharedMap<String, T>,
     key: impl Fn(&T) -> Key,
 ) -> std::collections::BTreeMap<Key, &'a T> {
     let mut all: std::collections::BTreeMap<Key, &'a T> =
@@ -3714,9 +3664,9 @@ fn seed_versions<'a, T>(
 /// deletion copy removes it afterwards, and a replica already holding the
 /// tombstone ignores it. Seed-only: live resolution never sees the archive.
 fn seed_versions_with_archived<'a, T>(
-    versions: &'a std::collections::BTreeMap<Key, T>,
-    latest: &'a std::collections::BTreeMap<String, T>,
-    archived: &'a std::collections::BTreeMap<Key, T>,
+    versions: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
+    latest: &'a nanobpmn_engine_core::shared_map::SharedMap<String, T>,
+    archived: &'a nanobpmn_engine_core::shared_map::SharedMap<Key, T>,
     key: impl Fn(&T) -> Key,
 ) -> std::collections::BTreeMap<Key, &'a T> {
     let mut all = seed_versions(versions, latest, key);
@@ -3877,6 +3827,84 @@ fn check_replication_event_sizes(
         ));
     }
     Ok(())
+}
+
+/// The events an observer projects into its definition mirror (ADR 0072,
+/// #3620): the deployment seed PLUS every deletion tombstone. The seed keeps
+/// deleted definitions (archived, for historical-key resolution), so without
+/// their `ResourceDeleted` the mirror would keep serving them.
+/// A cheap change token over everything [`observer_definition_mirror_events`]
+/// derives from (#3620): the key sets of every retained/latest/archived
+/// definition map, the deletion tombstones and the suspension state. A
+/// definition version is immutable under its key, so equal tokens mean an
+/// unchanged mirror. Hashing keys only lets the one-second observer pass skip
+/// the deep catalog clone on the single-writer engine actor when nothing
+/// changed (deployment, suspension, deletion or snapshot replacement all move
+/// a key).
+fn observer_definition_mirror_token(state: &nanobpmn_engine_core::State) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    let section = |h: &mut std::collections::hash_map::DefaultHasher,
+                   tag: u8,
+                   keys: &mut dyn Iterator<Item = Key>| {
+        tag.hash(h);
+        let mut n = 0u64;
+        for k in keys {
+            k.hash(h);
+            n = n.wrapping_add(1);
+        }
+        n.hash(h);
+    };
+    let a = &state.deleted_resource_archive;
+    section(&mut h, 1, &mut state.process_versions.keys().copied());
+    section(&mut h, 2, &mut state.processes.values().map(|d| d.key));
+    section(&mut h, 3, &mut a.processes.keys().copied());
+    section(&mut h, 4, &mut state.decision_versions.keys().copied());
+    section(&mut h, 5, &mut state.decisions.values().map(|d| d.key));
+    section(&mut h, 6, &mut a.decisions.keys().copied());
+    section(
+        &mut h,
+        7,
+        &mut state.decision_requirements_versions.keys().copied(),
+    );
+    section(
+        &mut h,
+        8,
+        &mut state.decision_requirements.values().map(|d| d.key),
+    );
+    section(&mut h, 9, &mut a.drgs.keys().copied());
+    section(&mut h, 10, &mut state.form_versions.keys().copied());
+    section(&mut h, 11, &mut state.forms.values().map(|f| f.key));
+    section(&mut h, 12, &mut a.forms.keys().copied());
+    section(&mut h, 13, &mut state.resource_versions.keys().copied());
+    section(&mut h, 14, &mut state.resources.values().map(|r| r.key));
+    section(&mut h, 15, &mut a.resources.keys().copied());
+    section(
+        &mut h,
+        16,
+        &mut state.suspended_process_definitions.iter().copied(),
+    );
+    section(
+        &mut h,
+        17,
+        &mut state.history_cleanup_intents.iter().copied(),
+    );
+    for (k, kind) in &state.deleted_resources {
+        k.hash(&mut h);
+        (*kind as u8).hash(&mut h);
+    }
+    18u8.hash(&mut h);
+    for (k, rev) in &state.process_definition_suspension_revisions {
+        k.hash(&mut h);
+        rev.hash(&mut h);
+    }
+    h.finish()
+}
+
+fn observer_definition_mirror_events(state: &nanobpmn_engine_core::State) -> Vec<Event> {
+    let mut events = deployment_replication_events_from_state(state);
+    events.extend(state.resource_deletion_seed());
+    events
 }
 
 /// The pure state → seed-events derivation behind
@@ -5285,6 +5313,13 @@ fn build_server(
     ));
     // Tombstones are recorded whether or not cold reads are on, so they are
     // reclaimed against a readable archive either way.
+    // #3051: bind every shard to the archive cold reads serve, whatever the
+    // retention mode, BEFORE the sweeper starts: a boundary counted there
+    // stays usable, a boundary counted in another archive is never reused,
+    // and an unbound or mismatched shard reclaims no tombstones.
+    for (pid, shard, _, _) in &pending {
+        bind_deletion_coverage_archive(shard, *pid, cold_target.as_ref());
+    }
     if let Some(ArchiveTarget::Dir(dir)) = &cold_target {
         spawn_tombstone_sweeper(server.store.clone(), dir.clone());
     }
@@ -6094,36 +6129,165 @@ fn unix_now_ms() -> u64 {
 /// count is the archive's extent when coverage started. Best effort: on
 /// failure the boundary stays pending (fail closed) and the first cold read
 /// records it.
-fn record_deletion_coverage_boundary(store: &ReadStore, dir: &std::path::Path, partition: u64) {
-    match store.instance_history_deletion_boundary_pending() {
+///
+/// Holds only a [`Weak`](std::sync::Weak) store across the unbounded
+/// manifest read (#3051 review): a hung archive must not keep the store
+/// alive, or the pruner's shutdown check never sees the server drop it.
+fn record_deletion_coverage_boundary(
+    store: &std::sync::Weak<ReadStore>,
+    dir: &std::path::Path,
+    partition: u64,
+) {
+    let _settled = record_deletion_coverage_boundary_with(store, partition, || {
+        nano_server_storage::history_cold::manifest_entry_count(dir, partition)
+    });
+}
+
+/// [`record_deletion_coverage_boundary`] with the manifest count injected,
+/// so a test can hold the count blocked and drop the store meanwhile.
+fn record_deletion_coverage_boundary_with(
+    store: &std::sync::Weak<ReadStore>,
+    partition: u64,
+    count: impl FnOnce() -> std::io::Result<u64>,
+) -> bool {
+    let Some(strong) = store.upgrade() else {
+        return true;
+    };
+    let pending = strong.instance_history_deletion_boundary_pending();
+    drop(strong);
+    match pending {
         Ok(true) => {}
-        Ok(false) => return,
+        Ok(false) => return true,
         Err(e) => {
             tracing::warn!(
                 partition,
                 "history deletion coverage: boundary check failed: {e}"
             );
-            return;
+            return false;
         }
     }
-    let recorded = nano_server_storage::history_cold::manifest_entry_count(dir, partition)
+    let recorded = count()
         .map_err(|e| e.to_string())
-        .and_then(|n| {
-            store
+        .and_then(|n| match store.upgrade() {
+            Some(store) => store
                 .record_instance_history_deletion_boundary(n)
                 .map(|r| (n, r))
-                .map_err(|e| e.to_string())
+                .map_err(|e| e.to_string()),
+            // The store was dropped while the manifest was read: shutdown.
+            None => Ok((n, false)),
         });
     match recorded {
-        Ok((entries, true)) => tracing::info!(
+        Ok((entries, true)) => {
+            tracing::info!(
+                partition,
+                entries,
+                "history deletion coverage: append-order boundary recorded"
+            );
+            true
+        }
+        Ok((_, false)) => true,
+        Err(e) => {
+            tracing::warn!(
+                partition,
+                "history deletion coverage: recording the boundary failed: {e}"
+            );
+            false
+        }
+    }
+}
+
+/// The deletion-coverage boundary sink of an exporter archive target
+/// (#3621): records the manifest entry count nano-exporter measured under the
+/// partition lock of an epoch reservation, which fenced every earlier
+/// writer's append (a pre-upgrade request still in flight cannot land past
+/// it). A cold read's listing is not fenced, so it never records the
+/// boundary of an exporter archive; an exporter without the handshake leaves
+/// coverage pending.
+fn exporter_deletion_coverage_sink(
+    store: &Arc<ReadStore>,
+    partition: u64,
+) -> nano_server_storage::history_archive::BoundarySink {
+    let store = Arc::downgrade(store);
+    Box::new(move |entries| {
+        record_deletion_coverage_boundary_with(&store, partition, || Ok(entries))
+    })
+}
+
+/// Records the deletion-coverage boundary (#3046) on its own thread
+/// (#3051): listing a mounted archive directory has no timeout, so a hung
+/// archive must block only this one-shot worker, never the pruner (appends
+/// and WAL checkpoints continue; coverage stays pending). Appending meanwhile
+/// is still sound: a later count only leaves more records uncovered.
+fn spawn_deletion_coverage_measure(store: Arc<ReadStore>, dir: PathBuf, partition: u64) {
+    let store = Arc::downgrade(&store);
+    if let Err(e) = std::thread::Builder::new()
+        .name("nanobpmn-coverage-measure".into())
+        .spawn(move || record_deletion_coverage_boundary(&store, &dir, partition))
+    {
+        tracing::warn!(
             partition,
-            entries,
-            "history deletion coverage: append-order boundary recorded"
+            "history deletion coverage: cannot spawn the manifest count ({e}); \
+             the first cold read records the boundary"
+        );
+    }
+}
+
+/// The identity of a history archive target (#3051): a stable FNV-1a
+/// fingerprint of its kind and location, stored with the deletion-coverage
+/// boundary so a restart against another archive cannot reuse a manifest
+/// position counted in this one.
+fn history_archive_identity(target: Option<&ArchiveTarget>) -> u64 {
+    // #3051 review: hash the path's raw OS bytes, never `Path::display()`,
+    // which is lossy (invalid UTF-8 collapses to U+FFFD) and would let two
+    // distinct directories share an identity. For a UTF-8 path the bytes
+    // are the same as before, so stored identities stay valid.
+    let label: Vec<u8> = match target {
+        Some(ArchiveTarget::Dir(dir)) => {
+            let mut l = b"dir:".to_vec();
+            l.extend_from_slice(dir.as_os_str().as_encoded_bytes());
+            l
+        }
+        Some(ArchiveTarget::Exporter(endpoint)) => format!("exporter:{endpoint}").into_bytes(),
+        Some(ArchiveTarget::S3(cfg)) => format!("s3:{cfg}").into_bytes(),
+        None => b"none".to_vec(),
+    };
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in &label {
+        h ^= u64::from(b);
+        h = h.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    h
+}
+
+/// Binds `store` to the history archive cold reads serve (#3051), whatever
+/// the retention mode. Logs when the boundary belongs to another archive.
+fn bind_deletion_coverage_archive(
+    store: &ReadStore,
+    partition: u64,
+    cold_target: Option<&ArchiveTarget>,
+) {
+    // #3051 review: with no archive configured there is nothing to bind to.
+    // Binding the identity of "no archive" would claim the tombstones for it
+    // for good, so enabling a real archive later could never reclaim them.
+    // An unbound shard reclaims nothing and leaves its boundary pending.
+    if cold_target.is_none() {
+        return;
+    }
+    match store
+        .bind_instance_history_deletion_coverage_archive(history_archive_identity(cold_target))
+    {
+        Ok(true) => {}
+        Ok(false) => tracing::error!(
+            partition,
+            "the history-deletion coverage boundary was counted in a different history \
+             archive than the one now configured; archived history is reported unavailable \
+             rather than served (#3051)"
         ),
-        Ok((_, false)) => {}
         Err(e) => tracing::warn!(
             partition,
-            "history deletion coverage: recording the boundary failed: {e}"
+            "cannot bind the history-deletion coverage archive ({e}); the shard stays \
+             unbound, so it reclaims no tombstones and archived history is reported \
+             unavailable (#3051)"
         ),
     }
 }
@@ -6217,6 +6381,7 @@ fn spawn_adaptive_pruner(
                 .map(|a| {
                     a.with_max_body(history_archive_max_body())
                         .with_owner_check(owner_check)
+                        .with_boundary_sink(exporter_deletion_coverage_sink(&store, partition))
                 })
                 .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
         } {
@@ -6237,8 +6402,9 @@ fn spawn_adaptive_pruner(
     // #3046: a shard whose deletion coverage started in this build awaits
     // its append-order boundary. This pruner holds the directory archive's
     // writer lock and has appended nothing yet, so the manifest's entry count
-    // now is exactly the pre-upgrade extent. Other targets record it at the
-    // first cold read instead (a later, still sound, count).
+    // now is exactly the pre-upgrade extent. An exporter target records it
+    // from the epoch-reservation handshake instead (#3621,
+    // `exporter_deletion_coverage_sink`); its cold-read listing is unfenced.
     let boundary_dir = match archive_target {
         Some(ArchiveTarget::Dir(dir)) if archive.is_some() => Some(dir.clone()),
         _ => None,
@@ -6257,7 +6423,7 @@ fn spawn_adaptive_pruner(
         .name("nanobpmn-pruner".into())
         .spawn(move || {
             if let Some(dir) = boundary_dir {
-                record_deletion_coverage_boundary(&store, &dir, partition);
+                spawn_deletion_coverage_measure(store.clone(), dir, partition);
             }
             let mut archive_failing = false;
             // Last time this shard's archive acknowledged a batch (or the
@@ -6475,9 +6641,13 @@ fn problem(title: &str, status: u16, detail: String) -> models::ProblemDetail {
 /// `falcon::job_command_reply` — so the arms cannot drift back to the
 /// fail-open `Commit::wait` (which resolves when the writer vanishes unacked).
 async fn await_job_command_durable(commit: Commit) -> Result<(), models::ProblemDetail> {
-    crate::falcon::await_job_ack(commit, crate::falcon::job_ack_timeout())
-        .await
-        .map_err(|detail| rejection(ProblemKind::Unavailable, detail.to_string()))
+    crate::falcon::await_job_ack(
+        commit,
+        crate::falcon::job_ack_timeout(),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .map_err(|detail| rejection(ProblemKind::Unavailable, detail.to_string()))
 }
 
 /// Awaits a detached Raft job-command proposal for at most `limit` (#3270).
@@ -6487,13 +6657,23 @@ async fn bound_job_proposal<T>(
     proposal: tokio::task::JoinHandle<Result<T, (u16, String)>>,
     limit: std::time::Duration,
 ) -> Result<T, (u16, String)> {
+    let started = std::time::Instant::now();
     match tokio::time::timeout(limit, proposal).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(join)) => Err((
             503,
             format!("job command proposal failed: {join}; retry it."),
         )),
-        Err(_) => Err((503, crate::falcon::note_job_ack_timeout(limit).to_string())),
+        Err(_) => Err((
+            503,
+            crate::falcon::note_job_ack_timeout(
+                crate::falcon::JobAckStage::RaftProposal,
+                limit,
+                started.elapsed(),
+                std::time::Duration::ZERO,
+            )
+            .to_string(),
+        )),
     }
 }
 
@@ -6523,6 +6703,7 @@ async fn bound_direct_job_round_trip(
     // (request cancelled after the owner's send, before the receive): it must
     // never drop a Pending `Commit` (#1855).
     let mut rx = DirectOutcomeReceiver(rx);
+    let started = std::time::Instant::now();
     match tokio::time::timeout(limit, &mut rx.0).await {
         Ok(Ok(outcome)) => Ok(outcome),
         Ok(Err(_)) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
@@ -6532,7 +6713,12 @@ async fn bound_direct_job_round_trip(
             rx.0.close();
             match rx.0.try_recv() {
                 Ok(outcome) => Ok(outcome),
-                Err(_) => Err(crate::falcon::note_job_ack_timeout(limit)),
+                Err(_) => Err(crate::falcon::note_job_ack_timeout(
+                    crate::falcon::JobAckStage::ActorRoundTrip,
+                    limit,
+                    started.elapsed(),
+                    std::time::Duration::ZERO,
+                )),
             }
         }
     }
@@ -6567,17 +6753,17 @@ type JobEffects = Box<dyn FnOnce(&[Event]) + Send + 'static>;
 /// Attaches `effects` to the writer's ack (#3270): they run exactly once, on a
 /// detached task, when — and only when — the write behind `commit` becomes
 /// durable, however late. Returns the commit the request awaits with its
-/// bounded reply wait, which turns durable only once the effects ran. A reply
-/// that times out (503) cuts short only the client answer, never the effects
-/// of a write that turns durable afterwards.
+/// bounded reply wait. That commit turns durable as soon as the write does,
+/// BEFORE the effects run (#3806): an effect that panics or blocks must never
+/// make an already-durable write read as not durable or hang its reply. A reply
+/// that times out (503) cuts short only the client answer, never the effects of
+/// a write that turns durable afterwards.
 fn run_after_durable(commit: Commit, effects: impl FnOnce() + Send + 'static) -> Commit {
-    // The caller's half resolves only AFTER the effects ran, so a 204 reply
-    // always observes them; a 503 timeout merely stops watching.
     let (done, observed) = tokio::sync::oneshot::channel();
     nano_server_storage::caller_scope::spawn(async move {
         if commit.wait_durable().await {
-            effects();
             let _ = done.send(());
+            effects();
         }
     });
     Commit::from_ack(observed)
@@ -6604,6 +6790,11 @@ async fn settle_job_proposal(
 
 #[cfg(test)]
 mod await_job_command_durable_tests;
+
+/// The 400 body for a page cursor the search did not issue.
+pub(crate) fn invalid_cursor_problem(e: &query::InvalidCursor) -> models::ProblemDetail {
+    rejection(ProblemKind::InvalidArgument, e.detail())
+}
 
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
     problem(kind.title(), kind.status(), detail)
@@ -8430,9 +8621,43 @@ fn resolve_archive_target(
     fn non_blank(v: Option<&str>) -> Option<&str> {
         v.map(str::trim).filter(|d| !d.is_empty())
     }
-    non_blank(archive_dir)
-        .map(|d| ArchiveTarget::Dir(std::path::PathBuf::from(d)))
-        .or_else(|| non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())))
+    match non_blank(archive_dir) {
+        // A relative directory is resolved against the startup working
+        // directory (#3051), so the archive identity stored with the
+        // deletion-coverage boundary names one archive whatever directory a
+        // later restart runs from. If it cannot be resolved there is no
+        // archive target: no archiving and no cold reads, never a guess.
+        // #3051 review: symlinks are resolved too, so retargeting a
+        // configured symlink to another archive between restarts changes
+        // the identity, and archive I/O uses the same pinned directory.
+        Some(d) => resolve_archive_dir(Path::new(d)).map(ArchiveTarget::Dir),
+        None => non_blank(archive_endpoint).map(|ep| ArchiveTarget::Exporter(ep.to_string())),
+    }
+}
+
+/// Resolves an archive directory to the physical path it names now
+/// (#3051): absolute, with every symlink in its existing prefix resolved.
+/// A not-yet-created tail has no symlinks to resolve and is appended as
+/// is. `None` when no prefix can be resolved (fail closed: no archive).
+fn resolve_archive_dir(dir: &Path) -> Option<PathBuf> {
+    let abs = std::path::absolute(dir).ok()?;
+    let mut existing = abs.as_path();
+    let mut tail: Vec<&std::ffi::OsStr> = Vec::new();
+    loop {
+        match std::fs::canonicalize(existing) {
+            Ok(mut real) => {
+                for part in tail.iter().rev() {
+                    real.push(part);
+                }
+                return Some(real);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                tail.push(existing.file_name()?);
+                existing = existing.parent()?;
+            }
+            Err(_) => return None,
+        }
+    }
 }
 
 /// Bounds the read model's instance-history deletion tombstones (#1783) by
@@ -8519,8 +8744,26 @@ fn resolve_retention(
     archive_s3: Option<nano_server_storage::history_archive_s3::S3Config>,
     high_bytes: u64,
 ) -> RetentionCfg {
+    // #3051 review: a directory that is configured but cannot be resolved
+    // is a misconfigured archive, not an absent one. Fail closed: never
+    // fall through to another target or to a deleting policy.
+    let dir_configured = archive_dir.is_some_and(|d| !d.trim().is_empty());
+    let dir_target = resolve_archive_target(archive_dir, None);
+    if dir_configured && dir_target.is_none() {
+        let explicit_drop = matches!(
+            retention.map(str::to_ascii_lowercase).as_deref(),
+            Some("drop") | Some("adaptive") | Some("auto") | Some("dynamic")
+        );
+        if !explicit_drop {
+            tracing::error!(
+                "NANOBPMN_HISTORY_ARCHIVE_DIR cannot be resolved; history \
+                 retention is off so nothing is deleted without archiving"
+            );
+            return RetentionCfg::Off;
+        }
+    }
     // Precedence: directory, then S3 object storage, then exporter endpoint.
-    let archive = resolve_archive_target(archive_dir, None)
+    let archive = dir_target
         .or_else(|| archive_s3.map(ArchiveTarget::S3))
         .or_else(|| resolve_archive_target(None, archive_endpoint));
     let archive_cfg = |target: ArchiveTarget| RetentionCfg::Archive {
@@ -17608,39 +17851,6 @@ impl ServerImpl {
         })
     }
 
-    /// `POST /v2/audit-logs/search` (#2705).
-    pub(crate) async fn search_audit_logs_impl(
-        &self,
-        body: &Option<models::AuditLogSearchQueryRequest>,
-    ) -> Result<apis::audit_log::SearchAuditLogsResponse, ()> {
-        use apis::audit_log::SearchAuditLogsResponse as Resp;
-        let rows = self.store.audit_logs();
-        Ok(Resp::Status200_TheAuditLogsSearchResult(
-            nanobpmn_search::audit_log::search_audit_logs(&rows, body.as_ref()),
-        ))
-    }
-
-    /// `POST /v2/user-tasks/{userTaskKey}/audit-logs/search` (#2705): the
-    /// audit entries of one user task.
-    pub(crate) async fn search_user_task_audit_logs_impl(
-        &self,
-        path_params: &models::SearchUserTaskAuditLogsPathParams,
-        body: &Option<models::UserTaskAuditLogSearchQueryRequest>,
-    ) -> Result<apis::user_task::SearchUserTaskAuditLogsResponse, ()> {
-        use apis::user_task::SearchUserTaskAuditLogsResponse as Resp;
-        let raw = &path_params.user_task_key;
-        let Ok(key) = raw.parse::<u64>() else {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                format!("User task key '{raw}' is not a valid key."),
-            )));
-        };
-        let rows = self.store.audit_logs_for_user_task(key);
-        Ok(Resp::Status200_TheUserTaskAuditLogSearchResult(
-            nanobpmn_search::audit_log::search_user_task_audit_logs(&rows, body.as_ref()),
-        ))
-    }
-
     pub(crate) async fn get_incident_impl(
         &self,
         path_params: &models::GetIncidentPathParams,
@@ -17702,99 +17912,6 @@ impl ServerImpl {
         }
     }
 
-    pub(crate) async fn search_incidents_impl(
-        &self,
-        body: &Option<models::IncidentSearchQuery>,
-    ) -> Result<apis::incident::SearchIncidentsResponse, ()> {
-        use apis::incident::SearchIncidentsResponse as Resp;
-
-        Ok(Resp::Status200_TheIncidentSearchResult(
-            nanobpmn_search::incident::search_incidents(&self.read_source(), body.as_ref()),
-        ))
-    }
-
-    /// Searches incidents scoped to a single "root" element instance (path
-    /// parameter): the element instance itself plus every element instance
-    /// contained transitively within its variable/token scope subtree (embedded
-    /// sub-processes, multi-instance bodies). Nano expands call activities inline
-    /// at deploy time, so this subtree — not a separate child process instance —
-    /// is where a call activity's incidents live. Reuses the incident read model
-    /// and the same `IncidentSearchQuery` filter algebra as `searchIncidents`,
-    /// intersecting matches with the scope subtree. Returns 404 when the path
-    /// element instance is unknown to this node's read model.
-    async fn search_element_instance_incidents_impl(
-        &self,
-        path_params: &models::SearchElementInstanceIncidentsPathParams,
-        body: &models::IncidentSearchQuery,
-    ) -> Result<apis::element_instance::SearchElementInstanceIncidentsResponse, ()> {
-        use apis::element_instance::SearchElementInstanceIncidentsResponse as Resp;
-
-        let root_key: u64 = match path_params.element_instance_key.parse() {
-            Ok(k) => k,
-            Err(_) => {
-                return Ok(
-                    Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(rejection(
-                        ProblemKind::NotFound,
-                        format!(
-                            "Element instance key '{}' is not a valid key.",
-                            path_params.element_instance_key
-                        ),
-                    )),
-                );
-            }
-        };
-
-        let element_instances = self.store.element_instances();
-        let Some(root) = element_instances
-            .iter()
-            .find(|ei| ei.element_instance_key == root_key)
-        else {
-            return Ok(
-                Resp::Status404_TheElementInstanceWithTheGivenKeyWasNotFound(rejection(
-                    ProblemKind::NotFound,
-                    format!("No element instance with key {root_key}."),
-                )),
-            );
-        };
-
-        // Transitive scope-subtree closure rooted at `root_key`: an element
-        // instance is contained if it *is* the root or its enclosing scope is
-        // already contained. All descendants share the root's process instance,
-        // so only that instance's rows are considered. Build a scope→children
-        // adjacency once (restricted to the root's process instance) and walk it
-        // with a single BFS (O(n)), rather than rescanning to a fixpoint.
-        let mut children: std::collections::HashMap<u64, Vec<u64>> =
-            std::collections::HashMap::new();
-        for ei in &element_instances {
-            if ei.instance_key == root.instance_key {
-                children
-                    .entry(ei.scope_key)
-                    .or_default()
-                    .push(ei.element_instance_key);
-            }
-        }
-        let mut contained: std::collections::HashSet<u64> = std::collections::HashSet::new();
-        let mut frontier = vec![root_key];
-        contained.insert(root_key);
-        while let Some(scope) = frontier.pop() {
-            if let Some(kids) = children.get(&scope) {
-                for &child in kids {
-                    if contained.insert(child) {
-                        frontier.push(child);
-                    }
-                }
-            }
-        }
-
-        Ok(Resp::Status200_TheElementInstanceIncidentSearchResult(
-            nanobpmn_search::incident::search_incident_rows(
-                &self.store.incidents(),
-                Some(body),
-                |inc| contained.contains(&inc.element_instance_key),
-            ),
-        ))
-    }
-
     /// `listSecrets` (#3206): every secret name the configured store holds,
     /// as `camunda.secrets.<name>` references. Names a reference cannot carry
     /// (see [`secrets::listable_secret_reference`]) are omitted. No configured
@@ -17813,210 +17930,6 @@ impl ServerImpl {
                 models::SecretListResult { references },
             ),
         )
-    }
-
-    /// Every open wait state in the read model whose type `wants` accepts —
-    /// the single collector behind `searchElementInstanceWaitStates` and
-    /// `getProcessInstanceWaitStateStatistics` (#3206). It scans every job,
-    /// subscription, user task and timer across all instances, or — with
-    /// `instance` set — only that process instance's rows, read through the
-    /// `instance_key` indexes so a per-instance poll never loads the retained
-    /// history of every other instance.
-    fn collect_wait_states(
-        &self,
-        wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
-        instance: Option<u64>,
-    ) -> Vec<WaitState> {
-        // `elementType` and `tenantId` are resolved from the element-instance
-        // read model (the jobs/subscriptions rows do not carry them) by a
-        // primary-key lookup per open wait state (#3634) — never by loading
-        // every element instance into a map, which on a long-lived engine is
-        // the whole retained history.
-        let resolve = |eik: u64, fallback_element_id: &str| -> (String, String, String) {
-            match self.store.element_instance(eik) {
-                Some(ei) => (
-                    ei.element_type,
-                    if ei.tenant_id.is_empty() {
-                        "<default>".to_string()
-                    } else {
-                        ei.tenant_id
-                    },
-                    ei.element_id,
-                ),
-                None => (
-                    "UNKNOWN".to_string(),
-                    "<default>".to_string(),
-                    fallback_element_id.to_string(),
-                ),
-            }
-        };
-
-        let mut states: Vec<WaitState> = Vec::new();
-
-        // JOB wait states: an element instance parked on an activatable/locked
-        // job (`Created`/`Activated`). Failed/terminal jobs are not wait states.
-        // Only open rows are read (the open-row partial index, #3634).
-        let jobs = if wants(models::WaitStateTypeEnum::Job) {
-            self.store.open_jobs(instance)
-        } else {
-            Vec::new()
-        };
-        for job in jobs {
-            use nanobpmn_engine_core::JobState;
-            if !matches!(job.state, JobState::Created | JobState::Activated) {
-                continue;
-            }
-            let (element_type, tenant_id, element_id) =
-                resolve(job.element_instance_key, &job.element_id);
-            let (job_kind, listener_event_type_enum) = job_kind_enums(&job.kind);
-            // `listenerEventType` is only meaningful for listener jobs.
-            let listener_event_type = if matches!(job_kind, models::JobKindEnum::BpmnElement) {
-                types::Nullable::Null
-            } else {
-                types::Nullable::Present(listener_event_type_enum)
-            };
-            states.push(WaitState {
-                element_instance_key: job.element_instance_key,
-                source_key: job.key,
-                process_instance_key: job.instance_key,
-                element_id,
-                element_type,
-                tenant_id,
-                details: models::JobWaitStateDetails::new(
-                    models::JobKey(job.key.to_string()),
-                    job.job_type.clone(),
-                    job_kind,
-                    listener_event_type,
-                    types::Nullable::Present(job.retries),
-                )
-                .into(),
-            });
-        }
-
-        // MESSAGE wait states: an element instance parked on an open message
-        // subscription. Correlation key is null for start events (never tracked
-        // here) so an empty stored key projects as null.
-        let message_subscriptions = if wants(models::WaitStateTypeEnum::Message) {
-            match instance {
-                Some(k) => self.store.message_subscriptions_of_instance(k),
-                None => self.store.message_subscriptions(),
-            }
-        } else {
-            Vec::new()
-        };
-        for sub in message_subscriptions {
-            let (element_type, tenant_id, element_id) =
-                resolve(sub.element_instance_key, &sub.element_id);
-            let correlation_key = if sub.correlation_key.is_empty() {
-                types::Nullable::Null
-            } else {
-                types::Nullable::Present(sub.correlation_key.clone())
-            };
-            states.push(WaitState {
-                element_instance_key: sub.element_instance_key,
-                source_key: sub.subscription_key,
-                process_instance_key: sub.instance_key,
-                element_id,
-                element_type,
-                tenant_id,
-                details: models::MessageWaitStateDetails::new(
-                    sub.message_name.clone(),
-                    correlation_key,
-                )
-                .into(),
-            });
-        }
-
-        // USER_TASK wait states: an element instance parked on an open (native)
-        // user task. Two distinct things share the word "task" here, so keep them
-        // separate: the underlying `user_tasks` read-model *row* and the derived
-        // wait-state *view* projected from it. Canonical Camunda lifecycle — the
-        // row is inserted on `UserTaskCreated` and transitions to a terminal state
-        // (`COMPLETED`/`CANCELED`) on completion/cancellation; the row is retained
-        // with that terminal state, it is not deleted. The derived wait-state view
-        // exists only while the row is still `Created`, so an *open* park is
-        // exactly a row in `Created` and terminal rows contribute nothing. The
-        // park carries the user-task element instance's own
-        // `elementId`/`elementType: USER_TASK`, plus `taskKey` (and `dueDate` when
-        // the task declared one).
-        let user_tasks = if wants(models::WaitStateTypeEnum::UserTask) {
-            self.store.open_user_tasks(instance)
-        } else {
-            Vec::new()
-        };
-        for task in user_tasks {
-            use nanobpmn_engine_core::UserTaskState;
-            if task.state != UserTaskState::Created {
-                continue;
-            }
-            let (element_type, tenant_id, element_id) =
-                resolve(task.element_instance_key, &task.element_id);
-            let due_date = task
-                .due_date
-                .as_deref()
-                .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
-                .map(types::Nullable::Present)
-                .unwrap_or(types::Nullable::Null);
-            let details = models::UserTaskWaitStateDetails::new(
-                models::UserTaskKey(task.key.to_string()),
-                due_date,
-            );
-            states.push(WaitState {
-                element_instance_key: task.element_instance_key,
-                source_key: task.key,
-                process_instance_key: task.instance_key,
-                element_id,
-                element_type,
-                tenant_id,
-                details: details.into(),
-            });
-        }
-
-        // TIMER / SIGNAL / CONDITION wait states: an element instance parked on
-        // (or guarded by a boundary for) an armed timer or an open signal /
-        // conditional subscription. Engine timers are one-shot (no cycles), so
-        // `repetitions` is always null; a conditional fires on any change to a
-        // variable it references, so `events` is empty (= all events).
-        let event_waits = if wants(models::WaitStateTypeEnum::Timer)
-            || wants(models::WaitStateTypeEnum::Signal)
-            || wants(models::WaitStateTypeEnum::Condition)
-        {
-            match instance {
-                Some(k) => self.store.event_waits_of_instance(k),
-                None => self.store.event_waits(),
-            }
-        } else {
-            Vec::new()
-        };
-        for wait in event_waits {
-            let details: models::WaitStateDetails = match wait.wait_type {
-                readstore::EventWaitType::Timer => models::TimerWaitStateDetails::new(
-                    wait.due_at_ms
-                        .map(|d| types::Nullable::Present(d as i64))
-                        .unwrap_or(types::Nullable::Null),
-                    types::Nullable::Null,
-                )
-                .into(),
-                readstore::EventWaitType::Signal => {
-                    models::SignalWaitStateDetails::new(wait.detail.clone()).into()
-                }
-                readstore::EventWaitType::Condition => {
-                    models::ConditionWaitStateDetails::new(wait.detail.clone(), Vec::new()).into()
-                }
-            };
-            let (element_type, tenant_id, element_id) =
-                resolve(wait.element_instance_key, &wait.element_id);
-            states.push(WaitState {
-                element_instance_key: wait.element_instance_key,
-                source_key: wait.wait_key,
-                process_instance_key: wait.instance_key,
-                element_id,
-                element_type,
-                tenant_id,
-                details,
-            });
-        }
-        states
     }
 
     /// `getProcessInstanceWaitStateStatistics` (#3206): the open wait states
@@ -18107,156 +18020,6 @@ impl ServerImpl {
             .collect();
         Ok(Resp::Status200_TheProcessInstanceSequenceFlowsResult(
             models::ProcessInstanceSequenceFlowsQueryResult { items },
-        ))
-    }
-
-    /// Searches element-instance wait states: element instances currently parked
-    /// waiting on an external interaction. Three sources feed it — active jobs
-    /// (`JOB`, waiting for a worker) from the jobs read model, open message
-    /// subscriptions (`MESSAGE`, waiting for a correlated message) from the
-    /// message-subscription read model, and open native user tasks (`USER_TASK`,
-    /// waiting for a human) from the user-task read model. A concrete
-    /// `waitStateType` filter skips the sources it excludes (see `wants` below).
-    /// `rootProcessInstanceKey` resolves to the
-    /// top-level ancestor by walking the `parentProcessInstanceKey` chain (issue
-    /// #977) — a top-level instance roots to its own key, a call-activity child
-    /// (issue #808) to the true top-level instance; see `element_instance_result`.
-    /// Local read-model scan, matching the other
-    /// `search*` endpoints.
-    async fn search_element_instance_wait_states_impl(
-        &self,
-        body: &Option<models::ElementInstanceWaitStateQuery>,
-    ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
-        use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
-
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-
-        // Whether a wait-state source can contribute any row under the current
-        // `waitStateType` filter. This endpoint is polled, and each source below
-        // performs a full cross-shard read-model scan, so a concrete
-        // `waitStateType` (e.g. `MESSAGE`) would otherwise still scan the jobs and
-        // user-task stores only to discard every row post-collection. The guard
-        // reuses `match_wait_state_type` — the same predicate the post-collection
-        // filter applies — so type matching stays a single source of truth (no
-        // duplicated enum logic to drift), and it short-circuits every source
-        // uniformly rather than special-casing one.
-        let wants = |t: models::WaitStateTypeEnum| {
-            filter.is_none_or(|f| query::match_wait_state_type(&f.wait_state_type, &t.to_string()))
-        };
-
-        // Push the key scope into the read (#3634): a `processInstanceKey` /
-        // `elementInstanceKey` equality (or `$in`) filter reads only the named
-        // instances' rows through the `instance_key` indexes instead of every
-        // open wait state. The post-collection filter below still applies the
-        // full predicate, so this only narrows what is read, never the result.
-        let states = match wait_state_scope(
-            filter,
-            |eik| self.store.element_instance(eik).map(|ei| ei.instance_key),
-            |pik| self.store.process_instance(pik).is_some(),
-        ) {
-            Some(instances) => instances
-                .into_iter()
-                .flat_map(|k| self.collect_wait_states(&wants, Some(k)))
-                .collect(),
-            None => self.collect_wait_states(&wants, None),
-        };
-
-        // One memoised root resolver for both the filter and projection passes,
-        // so a wait state's root chain is walked once even though the two passes
-        // each ask for it.
-        let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
-        let mut matched: Vec<WaitState> = states
-            .into_iter()
-            .filter(|ws| match filter {
-                None => true,
-                Some(f) => {
-                    query::match_element_instance_key(
-                        &f.element_instance_key,
-                        &ws.element_instance_key.to_string(),
-                    ) && query::match_process_instance_key(
-                        &f.process_instance_key,
-                        &ws.process_instance_key.to_string(),
-                    ) && (
-                        // Only resolve the (potentially multi-hop, per-row) root
-                        // chain when a `rootProcessInstanceKey` filter is actually
-                        // present — a `None` filter matches every row regardless,
-                        // so resolving here would force a parent-chain lookup for
-                        // every wait state before pagination for nothing (#977
-                        // review). The paged projection below still resolves roots
-                        // for the rows it returns.
-                        f.root_process_instance_key.is_none()
-                            || query::match_process_instance_key(
-                                &f.root_process_instance_key,
-                                &roots
-                                    .root_process_instance_key(ws.process_instance_key)
-                                    .to_string(),
-                            )
-                    ) && query::match_element_id(&f.element_id, &ws.element_id)
-                        && query::match_wait_state_element_type(&f.element_type, &ws.element_type)
-                        && query::match_wait_state_type(
-                            &f.wait_state_type,
-                            wait_state_type_of(&ws.details),
-                        )
-                }
-            })
-            .collect();
-
-        // Sort by the requested fields (the shared search sort); the element
-        // instance key tiebreaks, so the default (no sort) order is unchanged
-        // and cursor pagination stays stable.
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::ElementInstanceWaitStateQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |ws, field| match field {
-                "processInstanceKey" => query::SortVal::Num(ws.process_instance_key as i128),
-                "rootProcessInstanceKey" => query::SortVal::Num(
-                    roots.root_process_instance_key(ws.process_instance_key) as i128,
-                ),
-                "elementId" => query::SortVal::Str(ws.element_id.clone()),
-                "elementInstanceKey" => query::SortVal::Num(ws.element_instance_key as i128),
-                _ => query::SortVal::Num(ws.element_instance_key as i128),
-            },
-            |ws| (ws.element_instance_key, ws.source_key),
-        );
-        let sorted: Vec<((u64, u64), WaitState)> = matched
-            .into_iter()
-            .map(|ws| ((ws.element_instance_key, ws.source_key), ws))
-            .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::ElementInstanceWaitStateResult> = page
-            .items
-            .into_iter()
-            .map(|ws| {
-                // `bpmnProcessId` is the owning instance's process id; resolved
-                // only for the returned page, like the root key above.
-                let bpmn_process_id = self
-                    .store
-                    .process_instance(ws.process_instance_key)
-                    .map(|pi| pi.process_id)
-                    .unwrap_or_default();
-                models::ElementInstanceWaitStateResult::new(
-                    types::Nullable::Present(models::ProcessInstanceKey(
-                        roots
-                            .root_process_instance_key(ws.process_instance_key)
-                            .to_string(),
-                    )),
-                    models::ProcessInstanceKey(ws.process_instance_key.to_string()),
-                    models::ElementInstanceKey(ws.element_instance_key.to_string()),
-                    ws.element_id,
-                    wait_state_element_type(&ws.element_type),
-                    ws.tenant_id,
-                    bpmn_process_id,
-                    ws.details,
-                )
-            })
-            .collect();
-
-        Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(
-            models::ElementInstanceWaitStateQueryResult::new(page.response, items),
         ))
     }
 
@@ -18628,82 +18391,6 @@ impl ServerImpl {
         Ok(())
     }
 
-    /// Searches decision instances in the read model, applying the filter algebra,
-    /// multi-field sort, and pagination shared by the other `search*` endpoints.
-    async fn search_decision_instances_impl(
-        &self,
-        body: &Option<models::DecisionInstanceSearchQuery>,
-    ) -> Result<apis::decision_instance::SearchDecisionInstancesResponse, ()> {
-        use apis::decision_instance::SearchDecisionInstancesResponse as Resp;
-
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = self.store.decision_instances();
-
-        let mut matched: Vec<&readstore::DecisionInstanceRow> = rows
-            .iter()
-            .filter(|row| filter.is_none_or(|f| decision_instance_matches(f, row)))
-            .collect();
-
-        // A unique cursor key for stable sort tiebreak + cursors. The decision
-        // count within one evaluation is unbounded, so a synthetic
-        // `decision_evaluation_key * 1000 + idx` collided (the 1,001st row of
-        // evaluation `k` shared a key with the first row of evaluation `k + 1`),
-        // breaking `paginate`'s unique-key requirement. The composite
-        // `(decision_evaluation_key, idx)` is unique per row however large an
-        // evaluation grows (#1305 review).
-        let entity_key = |row: &readstore::DecisionInstanceRow| -> (u64, u64) {
-            (row.decision_evaluation_key, row.idx as u64)
-        };
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::DecisionInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |row, field| match field {
-                "evaluationDate" => query::SortVal::Num(row.evaluation_date_ms as i128),
-                "decisionDefinitionId" => query::SortVal::Str(row.decision_id.clone()),
-                "decisionDefinitionName" => query::SortVal::Str(row.decision_name.clone()),
-                "decisionDefinitionKey" => query::SortVal::Num(row.decision_key as i128),
-                "decisionDefinitionVersion" => query::SortVal::Num(row.version as i128),
-                "decisionDefinitionType" => query::SortVal::Str(row.decision_type.clone()),
-                "processInstanceKey" => query::SortVal::Num(row.instance_key as i128),
-                "state" => query::SortVal::Str(row.state.clone()),
-                "tenantId" => query::SortVal::Str(row.tenant_id.clone()),
-                "decisionEvaluationInstanceKey" => {
-                    query::SortVal::Str(row.eval_instance_key.clone())
-                }
-                "businessId" => query::opt_str_sort_val(row.business_id.as_deref()),
-                "decisionEvaluationKey" => query::SortVal::Num(row.decision_evaluation_key as i128),
-                "elementInstanceKey" => query::SortVal::Num(row.element_instance_key as i128),
-                "evaluationFailure" => query::opt_str_sort_val(row.evaluation_failure.as_deref()),
-                "processDefinitionKey" => query::key_sort_val(&row.process_definition_key),
-                "rootDecisionDefinitionKey" => query::SortVal::Num(row.root_decision_key as i128),
-                // Default (key) sort: by evaluation key, then the within-
-                // evaluation index via the composite tiebreak below.
-                _ => query::SortVal::Num(row.decision_evaluation_key as i128),
-            },
-            |row| entity_key(row),
-        );
-
-        let sorted: Vec<((u64, u64), &readstore::DecisionInstanceRow)> = matched
-            .into_iter()
-            .map(|row| (entity_key(row), row))
-            .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::DecisionInstanceResult> = page
-            .items
-            .into_iter()
-            .map(decision_instance_result)
-            .collect();
-
-        Ok(Resp::Status200_TheDecisionInstanceSearchResult(
-            models::DecisionInstanceSearchQueryResult::new(page.response, items),
-        ))
-    }
-
     async fn get_decision_definition_impl(
         &self,
         path_params: &models::GetDecisionDefinitionPathParams,
@@ -18786,93 +18473,6 @@ impl ServerImpl {
         )
     }
 
-    async fn search_decision_definitions_impl(
-        &self,
-        body: &Option<models::DecisionDefinitionSearchQuery>,
-    ) -> Result<apis::decision_definition::SearchDecisionDefinitionsResponse, ()> {
-        use apis::decision_definition::SearchDecisionDefinitionsResponse as Resp;
-
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = self.store.decision_definitions();
-
-        let mut matched: Vec<&readstore::DecisionDefinitionRow> = rows
-            .iter()
-            .filter(|row| match filter {
-                None => true,
-                Some(f) => {
-                    // The read model keeps only the latest version per decision, so
-                    // `isLatestVersion=true` matches all rows and `false` matches none.
-                    f.is_latest_version.is_none_or(|want| want)
-                        && f.decision_definition_id
-                            .as_ref()
-                            .is_none_or(|want| want == &row.decision_id)
-                        && f.name.as_ref().is_none_or(|want| want == &row.name)
-                        && f.version.is_none_or(|want| want == row.version)
-                        && f.decision_requirements_id
-                            .as_ref()
-                            .is_none_or(|want| want == &row.decision_requirements_id)
-                        && f.tenant_id.as_ref().is_none_or(|want| want == "<default>")
-                        && f.decision_definition_key
-                            .as_ref()
-                            .is_none_or(|want| want.0 == row.decision_key.to_string())
-                        && f.decision_requirements_key
-                            .as_ref()
-                            .is_none_or(|want| want.0 == row.decision_requirements_key.to_string())
-                        && f.decision_requirements_name
-                            .as_ref()
-                            .is_none_or(|want| want == &row.decision_requirements_name)
-                        && f.decision_requirements_version
-                            .is_none_or(|want| want == row.decision_requirements_version)
-                }
-            })
-            .collect();
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::DecisionDefinitionSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |row, field| match field {
-                "decisionDefinitionId" => query::SortVal::Str(row.decision_id.clone()),
-                "decisionDefinitionKey" => query::SortVal::Num(row.decision_key as i128),
-                "name" => query::SortVal::Str(row.name.clone()),
-                "version" => query::SortVal::Num(row.version as i128),
-                "decisionRequirementsId" => {
-                    query::SortVal::Str(row.decision_requirements_id.clone())
-                }
-                "decisionRequirementsKey" => {
-                    query::SortVal::Num(row.decision_requirements_key as i128)
-                }
-                "decisionRequirementsName" => {
-                    query::SortVal::Str(row.decision_requirements_name.clone())
-                }
-                "decisionRequirementsVersion" => {
-                    query::SortVal::Num(row.decision_requirements_version as i128)
-                }
-                "tenantId" => query::SortVal::Str("<default>".to_string()),
-                _ => query::SortVal::Num(row.decision_key as i128),
-            },
-            |row| row.decision_key,
-        );
-
-        let sorted: Vec<(u64, &readstore::DecisionDefinitionRow)> = matched
-            .into_iter()
-            .map(|row| (row.decision_key, row))
-            .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::DecisionDefinitionResult> = page
-            .items
-            .into_iter()
-            .map(decision_definition_result)
-            .collect();
-
-        Ok(Resp::Status200_TheDecisionDefinitionSearchResult(
-            models::DecisionDefinitionSearchQueryResult::new(page.response, items),
-        ))
-    }
-
     async fn get_decision_requirements_impl(
         &self,
         path_params: &models::GetDecisionRequirementsPathParams,
@@ -18937,71 +18537,6 @@ impl ServerImpl {
                 )),
             ),
         }
-    }
-
-    async fn search_decision_requirements_impl(
-        &self,
-        body: &Option<models::DecisionRequirementsSearchQuery>,
-    ) -> Result<apis::decision_requirements::SearchDecisionRequirementsResponse, ()> {
-        use apis::decision_requirements::SearchDecisionRequirementsResponse as Resp;
-
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = self.store.decision_requirements();
-
-        let mut matched: Vec<&readstore::DecisionRequirementsRow> = rows
-            .iter()
-            .filter(|row| match filter {
-                None => true,
-                Some(f) => {
-                    f.decision_requirements_name
-                        .as_ref()
-                        .is_none_or(|want| want == &row.name)
-                        && f.decision_requirements_id
-                            .as_ref()
-                            .is_none_or(|want| want == &row.drg_id)
-                        && f.decision_requirements_key
-                            .as_ref()
-                            .is_none_or(|want| want.0 == row.drg_key.to_string())
-                        && f.version.is_none_or(|want| want == row.version)
-                        && f.tenant_id.as_ref().is_none_or(|want| want == "<default>")
-                        && f.resource_name
-                            .as_ref()
-                            .is_none_or(|want| want == &row.resource_name)
-                }
-            })
-            .collect();
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::DecisionRequirementsSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |row, field| match field {
-                "decisionRequirementsId" => query::SortVal::Str(row.drg_id.clone()),
-                "decisionRequirementsKey" => query::SortVal::Num(row.drg_key as i128),
-                "decisionRequirementsName" => query::SortVal::Str(row.name.clone()),
-                "version" => query::SortVal::Num(row.version as i128),
-                "resourceName" => query::SortVal::Str(row.resource_name.clone()),
-                "tenantId" => query::SortVal::Str("<default>".to_string()),
-                _ => query::SortVal::Num(row.drg_key as i128),
-            },
-            |row| row.drg_key,
-        );
-
-        let sorted: Vec<(u64, &readstore::DecisionRequirementsRow)> =
-            matched.into_iter().map(|row| (row.drg_key, row)).collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::DecisionRequirementsResult> = page
-            .items
-            .into_iter()
-            .map(decision_requirements_result)
-            .collect();
-
-        Ok(Resp::Status200_TheDecisionRequirementsSearchResult(
-            models::DecisionRequirementsSearchQueryResult::new(page.response, items),
-        ))
     }
 
     async fn get_resource_impl(
@@ -19097,69 +18632,6 @@ impl ServerImpl {
         }
     }
 
-    async fn search_resources_impl(
-        &self,
-        body: &Option<models::ResourceSearchQuery>,
-    ) -> Result<apis::resource::SearchResourcesResponse, ()> {
-        use apis::resource::SearchResourcesResponse as Resp;
-
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = self.store.resources_meta();
-
-        let mut matched: Vec<&readstore::ResourceMetaRow> = rows
-            .iter()
-            .filter(|row| match filter {
-                None => true,
-                Some(f) => {
-                    query::match_resource_key(&f.resource_key, &row.resource_key.to_string())
-                        && query::match_string(&f.resource_name, &row.resource_name)
-                        && query::match_string(&f.resource_id, &row.resource_id)
-                        && query::match_integer(&f.version, Some(row.version as i64))
-                        && query::match_string_opt(&f.version_tag, row.version_tag.as_deref())
-                        && f.tenant_id
-                            .as_ref()
-                            .is_none_or(|want| want == &row.tenant_id)
-                }
-            })
-            .collect();
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::ResourceSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |row, field| resource_sort_val(row, field),
-            |row| row.resource_key,
-        );
-
-        let sorted: Vec<(u64, &readstore::ResourceMetaRow)> = matched
-            .into_iter()
-            .map(|row| (row.resource_key, row))
-            .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::ResourceResult> =
-            page.items.into_iter().map(resource_result).collect();
-
-        Ok(Resp::Status200_TheResourceSearchResult(
-            models::ResourceSearchQueryResult::new(page.response, items),
-        ))
-    }
-
-    pub(crate) async fn search_process_instances_impl(
-        &self,
-        body: &Option<models::ProcessInstanceSearchQuery>,
-    ) -> Result<apis::process_instance::SearchProcessInstancesResponse, ()> {
-        use apis::process_instance::SearchProcessInstancesResponse as Resp;
-        Ok(Resp::Status200_TheProcessInstanceSearchResult(
-            nanobpmn_search::process_instance::search_process_instances(
-                &self.read_source(),
-                body.as_ref(),
-            ),
-        ))
-    }
-
     /// Message subscription statistics grouped by process definition (Zeebe
     /// `getProcessDefinitionMessageSubscriptionStatistics`, #2863).
     ///
@@ -19214,7 +18686,10 @@ impl ServerImpl {
             .as_ref()
             .and_then(|q| q.page.clone())
             .map(models::SearchQueryPageRequest::CursorForwardPagination);
-        let page = query::paginate_key_ordered(sorted, page_request.as_ref());
+        let page = page_or_400!(
+            query::paginate_key_ordered(sorted, page_request.as_ref()),
+            Resp
+        );
         Ok(
             Resp::Status200_TheProcessDefinitionMessageSubscriptionStatisticsResult(
                 models::ProcessDefinitionMessageSubscriptionStatisticsQueryResult::new(
@@ -19316,532 +18791,6 @@ impl ServerImpl {
             .collect()
     }
 
-    /// The retained message subscriptions (instance-scoped `PROCESS_EVENT` and
-    /// definition-scoped `START_EVENT` rows) matching a Zeebe
-    /// `MessageSubscriptionFilter`. The single source for
-    /// `searchMessageSubscriptions` and
-    /// `getProcessDefinitionMessageSubscriptionStatistics`, so both always see
-    /// the same rows for the same filter.
-    fn matched_message_subscriptions(
-        &self,
-        filter: Option<&models::MessageSubscriptionFilter>,
-        history: SubscriptionHistory,
-    ) -> Vec<MsgSubEntry> {
-        let subs = self.store.message_subscriptions();
-        let start_subs = self.store.message_start_subscriptions();
-
-        // Resolve process-definition attributes by joining to the owning instance
-        // (PROCESS_EVENT rows) or directly to the deployed definition
-        // (START_EVENT rows).
-        let instances = self.store.process_instances();
-        let by_instance: std::collections::HashMap<u64, &readstore::ProcessInstanceRow> =
-            instances.iter().map(|inst| (inst.key, inst)).collect();
-        let definitions = self.store.process_definitions();
-        let by_definition_key: std::collections::HashMap<u64, &readstore::ProcessDefinitionRow> =
-            definitions.iter().map(|d| (d.key, d)).collect();
-
-        let type_str = msg_sub_type_str;
-
-        let mut entries: Vec<MsgSubEntry> = subs
-            .into_iter()
-            .filter_map(|sub| {
-                // Skip subscriptions whose owning instance is not yet projected
-                // (eventual consistency / shard ordering). Emitting a row with an
-                // empty `processDefinitionId` and null definition metadata would be
-                // malformed Zeebe-parity output; surfacing the subscription only
-                // once its instance join resolves keeps definition attributes and
-                // the subscription atomic, so a partially-populated row can never
-                // escape.
-                let inst = by_instance.get(&sub.instance_key)?;
-                Some(MsgSubEntry {
-                    subscription_key: sub.subscription_key,
-                    process_definition_id: inst.process_definition_id.clone(),
-                    process_definition_key: Some(inst.process_definition_key.clone()),
-                    process_instance_key: Some(sub.instance_key),
-                    element_id: sub.element_id,
-                    element_instance_key: Some(sub.element_instance_key),
-                    last_updated_ms: sub.created_at_ms,
-                    message_name: sub.message_name,
-                    correlation_key: Some(sub.correlation_key),
-                    process_definition_version: Some(inst.version),
-                    business_id: sub.business_id,
-                    tool_name: None,
-                    tool_properties: std::collections::HashMap::new(),
-                    is_start_event: false,
-                    state: models::MessageSubscriptionStateEnum::Created,
-                })
-            })
-            .collect();
-        // Derive the settled history only when it can reach the result: the
-        // caller wants it and the state filter admits `CORRELATED` (the same
-        // predicate the row filter below applies, so skipping is exact). The
-        // history scan reads every correlation and definition snapshot.
-        let wants_history = history == SubscriptionHistory::Include
-            && filter.is_none_or(|f| {
-                query::match_message_subscription_state(
-                    &f.message_subscription_state,
-                    &models::MessageSubscriptionStateEnum::Correlated.to_string(),
-                )
-            });
-        if wants_history {
-            entries.extend(self.correlated_message_subscription_entries(
-                &entries,
-                &by_instance,
-                &definitions,
-            ));
-        }
-
-        // Definition-scoped message start event subscriptions (#1499). The
-        // subscription key is the read model's canonical derived key
-        // (`message_start_subscription_key`), unique per start event even when
-        // one definition declares several message starts.
-        entries.extend(start_subs.into_iter().filter_map(|sub| {
-            let def = by_definition_key.get(&sub.process_definition_key)?;
-            Some(MsgSubEntry {
-                subscription_key: sub.subscription_key,
-                process_definition_id: def.process_id.clone(),
-                process_definition_key: Some(sub.process_definition_key.to_string()),
-                process_instance_key: None,
-                element_id: sub.start_element_id,
-                element_instance_key: None,
-                last_updated_ms: sub.created_at_ms,
-                message_name: sub.message_name,
-                correlation_key: None,
-                process_definition_version: Some(def.version),
-                business_id: None,
-                tool_name: sub.tool_name,
-                tool_properties: serde_json::from_str(&sub.tool_properties).unwrap_or_default(),
-                is_start_event: true,
-                state: models::MessageSubscriptionStateEnum::Created,
-            })
-        }));
-
-        // All Zeebe `MessageSubscriptionFilter` fields are honoured. `toolName`
-        // is projected for START_EVENT rows (the start event's
-        // `io.camunda.tool:name` zeebe:property, #1499) and absent elsewhere, so
-        // an equality/`$like` filter matches only tool-marked start
-        // subscriptions while `$exists: false` matches every row without a tool
-        // name. Fields Nano does not yet project (`processDefinitionName`,
-        // `inboundConnectorType`) are matched against an absent value, so an
-        // equality/`$like` filter on them correctly yields no rows (rather than
-        // being silently ignored) while `$exists: false` still matches.
-        entries
-            .into_iter()
-            .filter(|e| match filter {
-                None => true,
-                Some(f) => {
-                    let type_str = type_str(e);
-                    query::match_message_subscription_key(
-                        &f.message_subscription_key,
-                        &e.subscription_key.to_string(),
-                    ) && query::match_process_definition_key(
-                        &f.process_definition_key,
-                        e.process_definition_key.as_deref().unwrap_or(""),
-                    ) && query::match_string(&f.process_definition_id, &e.process_definition_id)
-                        && query::match_process_instance_key_opt(
-                            &f.process_instance_key,
-                            e.process_instance_key.map(|k| k.to_string()).as_deref(),
-                        )
-                        && query::match_string(&f.element_id, &e.element_id)
-                        && query::match_element_instance_key_opt(
-                            &f.element_instance_key,
-                            e.element_instance_key.map(|k| k.to_string()).as_deref(),
-                        )
-                        && query::match_string(&f.message_name, &e.message_name)
-                        && query::match_string_opt(&f.correlation_key, e.correlation_key.as_deref())
-                        && query::match_message_subscription_state(
-                            &f.message_subscription_state,
-                            &e.state.to_string(),
-                        )
-                        && query::match_message_subscription_type(
-                            &f.message_subscription_type,
-                            &type_str,
-                        )
-                        && query::match_string(&f.tenant_id, "<default>")
-                        && query::match_integer(
-                            &f.process_definition_version,
-                            e.process_definition_version.map(i64::from),
-                        )
-                        && query::match_date_time_ms(
-                            &f.last_updated_date,
-                            Some(e.last_updated_ms as i64),
-                        )
-                        && query::match_string_opt(&f.process_definition_name, None)
-                        && query::match_string_opt(&f.tool_name, e.tool_name.as_deref())
-                        && query::match_string_opt(&f.inbound_connector_type, None)
-                        && query::match_string_opt(&f.business_id, e.business_id.as_deref())
-                }
-            })
-            .collect()
-    }
-
-    /// Searches open message subscriptions (Zeebe `searchMessageSubscriptions`).
-    ///
-    /// Backed by two read-model tables:
-    /// * `message_subscriptions` retains only *open*, instance-scoped
-    ///   subscriptions (a running element instance parked on a message catch),
-    ///   dropped on correlate/cancel/terminate. Every retained row surfaces with
-    ///   `state = CREATED` and `type = PROCESS_EVENT`. A correlated subscription
-    ///   is derived from `correlated_message_subscriptions` and surfaces as
-    ///   `CORRELATED` (#3211); one deleted without correlating is not
-    ///   materialised. Process-definition attributes
-    ///   are resolved by joining each subscription's instance to
-    ///   `process_instances`.
-    /// * `message_start_subscriptions` (#1499) retains the definition-scoped
-    ///   message *start event* subscriptions, one per deployed start message.
-    ///   These surface with `type = START_EVENT`, a null `processInstanceKey` /
-    ///   `elementInstanceKey` / `correlationKey` (they are not bound to an
-    ///   instance), and the MCP tool metadata (`toolName` / `toolProperties`)
-    ///   the start event declared via `zeebe:properties` (`io.camunda.tool:*`).
-    async fn search_message_subscriptions_impl(
-        &self,
-        body: &Option<models::MessageSubscriptionSearchQuery>,
-    ) -> Result<apis::message_subscription::SearchMessageSubscriptionsResponse, ()> {
-        use apis::message_subscription::SearchMessageSubscriptionsResponse as Resp;
-
-        let type_str = msg_sub_type_str;
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let mut matched = self.matched_message_subscriptions(filter, SubscriptionHistory::Include);
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::MessageSubscriptionSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |e, field| match field {
-                "processDefinitionId" => query::SortVal::Str(e.process_definition_id.clone()),
-                "processDefinitionKey" => {
-                    query::key_sort_val(e.process_definition_key.as_deref().unwrap_or(""))
-                }
-                "processDefinitionVersion" => {
-                    query::opt_num_sort_val(e.process_definition_version.map(|v| v as i128))
-                }
-                "processInstanceKey" => {
-                    query::opt_num_sort_val(e.process_instance_key.map(|v| v as i128))
-                }
-                "elementId" => query::SortVal::Str(e.element_id.clone()),
-                "elementInstanceKey" => {
-                    query::opt_num_sort_val(e.element_instance_key.map(|v| v as i128))
-                }
-                "messageName" => query::SortVal::Str(e.message_name.clone()),
-                "correlationKey" => query::opt_str_sort_val(e.correlation_key.as_deref()),
-                "lastUpdatedDate" => query::SortVal::Num(e.last_updated_ms as i128),
-                "businessId" => query::opt_str_sort_val(e.business_id.as_deref()),
-                "toolName" => query::opt_str_sort_val(e.tool_name.as_deref()),
-                "messageSubscriptionType" => query::SortVal::Str(type_str(e)),
-                "messageSubscriptionState" => query::SortVal::Str(e.state.to_string()),
-                // `processDefinitionName` / `inboundConnectorType` are never
-                // projected (null), so all rows tie and the subscription-key
-                // tiebreak orders them.
-                "processDefinitionName" | "inboundConnectorType" => query::SortVal::Num(0),
-                "messageSubscriptionKey" => query::SortVal::Num(e.subscription_key as i128),
-                "tenantId" => query::SortVal::Str("<default>".to_string()),
-                _ => query::SortVal::Num(e.subscription_key as i128),
-            },
-            |e| e.subscription_key,
-        );
-
-        let sorted: Vec<(u64, MsgSubEntry)> = matched
-            .into_iter()
-            .map(|e| (e.subscription_key, e))
-            .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::MessageSubscriptionResult> = page
-            .items
-            .into_iter()
-            .map(|e| {
-                let last_updated = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-                    e.last_updated_ms as i64,
-                )
-                .unwrap_or_else(epoch);
-                let business_id = nullable_business_id(e.business_id);
-                // Named fields, not the positional `::new`: an upstream field
-                // insertion must fail to compile, not silently shift arguments.
-                models::MessageSubscriptionResult {
-                    business_id,
-                    message_subscription_key: models::MessageSubscriptionKey(
-                        e.subscription_key.to_string(),
-                    ),
-                    process_definition_id: e.process_definition_id,
-                    process_definition_key: match e.process_definition_key {
-                        Some(k) => types::Nullable::Present(models::ProcessDefinitionKey(k)),
-                        None => types::Nullable::Null,
-                    },
-                    process_instance_key: match e.process_instance_key {
-                        Some(k) => {
-                            types::Nullable::Present(models::ProcessInstanceKey(k.to_string()))
-                        }
-                        None => types::Nullable::Null,
-                    },
-                    root_process_instance_key: types::Nullable::Null,
-                    element_id: e.element_id,
-                    element_instance_key: match e.element_instance_key {
-                        Some(k) => {
-                            types::Nullable::Present(models::ElementInstanceKey(k.to_string()))
-                        }
-                        None => types::Nullable::Null,
-                    },
-                    message_subscription_state: e.state,
-                    last_updated_date: last_updated,
-                    message_name: e.message_name,
-                    correlation_key: match e.correlation_key {
-                        Some(k) => types::Nullable::Present(k),
-                        None => types::Nullable::Null,
-                    },
-                    message_subscription_type: if e.is_start_event {
-                        models::MessageSubscriptionTypeEnum::StartEvent
-                    } else {
-                        models::MessageSubscriptionTypeEnum::ProcessEvent
-                    },
-                    tool_properties: e.tool_properties,
-                    process_definition_name: types::Nullable::Null,
-                    process_definition_version: match e.process_definition_version {
-                        Some(v) => types::Nullable::Present(v),
-                        None => types::Nullable::Null,
-                    },
-                    tool_name: match e.tool_name {
-                        Some(name) => types::Nullable::Present(name),
-                        None => types::Nullable::Null,
-                    },
-                    inbound_connector_type: types::Nullable::Null,
-                    tenant_id: "<default>".to_string(),
-                }
-            })
-            .collect();
-
-        Ok(Resp::Status200_TheMessageSubscriptionSearchResult(
-            models::MessageSubscriptionSearchQueryResult::new(page.response, items),
-        ))
-    }
-
-    /// Searches correlated message subscriptions (Zeebe
-    /// `searchCorrelatedMessageSubscriptions`).
-    ///
-    /// Backed by the `correlated_message_subscriptions` read-model history table,
-    /// materialised from `MessageCorrelated`/`RemoteMessageCorrelation` events
-    /// (and `MessageStartEventCorrelated` for message start events, #1300) for
-    /// instance-scoped subscriptions. Process-definition attributes come from the
-    /// consumption-time snapshot (`message_correlation_definitions`, #2045), falling
-    /// back to the instance's current definition for legacy rows. Honours the Zeebe
-    /// filter, sort and cursor-pagination contract.
-    ///
-    /// Limitation: only instance-scoped correlations are recorded (message-*start*
-    /// correlations, which spawn a new instance, are not).
-    async fn search_correlated_message_subscriptions_impl(
-        &self,
-        body: &Option<models::CorrelatedMessageSubscriptionSearchQuery>,
-    ) -> Result<apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse, ()> {
-        use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Resp;
-
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = self.store.correlated_message_subscriptions();
-
-        let instances = self.store.process_instances();
-        let by_instance: std::collections::HashMap<u64, &readstore::ProcessInstanceRow> =
-            instances.iter().map(|inst| (inst.key, inst)).collect();
-        // The definition each instance ran when it CONSUMED the message
-        // (#2045), snapshotted on the instance's shard. A later migration
-        // never re-attributes a past correlation; the current-instance join
-        // is only the fallback for rows projected before the snapshot existed.
-        let snapshots: std::collections::HashMap<(u64, u64), String> = self
-            .store
-            .message_correlation_definitions()
-            .into_iter()
-            .map(|(m, s, d)| ((m, s), d))
-            .collect();
-        let definitions = self.store.process_definitions();
-        let definition_ids: std::collections::HashMap<String, &str> = definitions
-            .iter()
-            .map(|d| (d.key.to_string(), d.process_id.as_str()))
-            .collect();
-
-        struct CorrEntry {
-            message_key: u64,
-            subscription_key: u64,
-            process_definition_id: String,
-            process_definition_key: Option<String>,
-            process_instance_key: u64,
-            element_id: String,
-            element_instance_key: u64,
-            message_name: String,
-            correlation_key: String,
-            correlation_time_ms: u64,
-            partition_id: i32,
-            /// The owning instance's business id (joined): filter + result source.
-            business_id: Option<String>,
-        }
-
-        let entries: Vec<CorrEntry> = rows
-            .into_iter()
-            .filter_map(|row| {
-                // Skip correlations whose owning instance is not yet projected
-                // (eventual consistency / shard ordering). `processDefinitionId`
-                // and `processDefinitionKey` are required, non-nullable fields in
-                // the correlated-subscription result schema, so emitting a row with
-                // an empty definition id / key would be malformed Zeebe-parity
-                // output. Surfacing the correlation only once its instance join
-                // resolves keeps the row atomic.
-                // The instance join gates visibility on its own (retention
-                // eviction hides the row) independent of definition attribution.
-                let inst = by_instance.get(&row.instance_key)?;
-                let (process_definition_id, process_definition_key) =
-                    correlation_definition_attribution(
-                        snapshots.get(&(row.message_key, row.subscription_key)),
-                        &definition_ids,
-                        &inst.process_definition_id,
-                        &inst.process_definition_key,
-                    );
-                Some(CorrEntry {
-                    message_key: row.message_key,
-                    subscription_key: row.subscription_key,
-                    process_definition_id,
-                    process_definition_key: Some(process_definition_key),
-                    process_instance_key: row.instance_key,
-                    element_id: row.element_id,
-                    element_instance_key: row.element_instance_key,
-                    message_name: row.message_name,
-                    correlation_key: row.correlation_key,
-                    correlation_time_ms: row.correlation_time_ms,
-                    partition_id: row.partition_id,
-                    business_id: row.business_id,
-                })
-            })
-            .collect();
-
-        // Every Zeebe `CorrelatedMessageSubscriptionFilter` field is honoured,
-        // including `partitionId` (Integer) and `correlationTime` (DateTime).
-        let mut matched: Vec<CorrEntry> = entries
-            .into_iter()
-            .filter(|e| match filter {
-                None => true,
-                Some(f) => {
-                    query::match_string(&f.correlation_key, &e.correlation_key)
-                        && query::match_integer(&f.partition_id, Some(i64::from(e.partition_id)))
-                        && query::match_string_opt(&f.business_id, e.business_id.as_deref())
-                        && query::match_date_time_ms(
-                            &f.correlation_time,
-                            Some(e.correlation_time_ms as i64),
-                        )
-                        && query::match_string(&f.element_id, &e.element_id)
-                        // A message-start row (#1300) has no element
-                        // instance (0 sentinel): absent to `$exists`.
-                        && query::match_element_instance_key_opt(
-                            &f.element_instance_key,
-                            (e.element_instance_key != 0)
-                                .then(|| e.element_instance_key.to_string())
-                                .as_deref(),
-                        )
-                        && query::match_basic_string(&f.message_key, &e.message_key.to_string())
-                        && query::match_string(&f.message_name, &e.message_name)
-                        && query::match_string(&f.process_definition_id, &e.process_definition_id)
-                        && query::match_process_definition_key(
-                            &f.process_definition_key,
-                            e.process_definition_key.as_deref().unwrap_or(""),
-                        )
-                        && query::match_process_instance_key(
-                            &f.process_instance_key,
-                            &e.process_instance_key.to_string(),
-                        )
-                        && query::match_message_subscription_key(
-                            &f.subscription_key,
-                            &e.subscription_key.to_string(),
-                        )
-                        && query::match_string(&f.tenant_id, "<default>")
-                }
-            })
-            .collect();
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::CorrelatedMessageSubscriptionSearchQuerySortRequest| {
-                (r.field.clone(), r.order)
-            },
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |e, field| match field {
-                "correlationKey" => query::SortVal::Str(e.correlation_key.clone()),
-                "correlationTime" => query::SortVal::Num(e.correlation_time_ms as i128),
-                "elementId" => query::SortVal::Str(e.element_id.clone()),
-                "elementInstanceKey" => query::SortVal::Num(e.element_instance_key as i128),
-                "messageName" => query::SortVal::Str(e.message_name.clone()),
-                "partitionId" => query::SortVal::Num(e.partition_id as i128),
-                "processDefinitionId" => query::SortVal::Str(e.process_definition_id.clone()),
-                "processDefinitionKey" => {
-                    query::key_sort_val(e.process_definition_key.as_deref().unwrap_or(""))
-                }
-                "processInstanceKey" => query::SortVal::Num(e.process_instance_key as i128),
-                "subscriptionKey" => query::SortVal::Num(e.subscription_key as i128),
-                "tenantId" => query::SortVal::Str("<default>".to_string()),
-                "businessId" => query::opt_str_sort_val(e.business_id.as_deref()),
-                "messageKey" => query::SortVal::Num(e.message_key as i128),
-                _ => query::SortVal::Num(e.message_key as i128),
-            },
-            // A single published message can fan out to multiple subscriptions,
-            // and a non-interrupting boundary subscription correlates repeatedly,
-            // so neither key is unique on its own. The composite PK
-            // (message_key, subscription_key) is, so tiebreak and page on the pair
-            // to keep cursor paging unambiguous and the order stable.
-            |e| (e.message_key, e.subscription_key),
-        );
-
-        let sorted: Vec<((u64, u64), CorrEntry)> = matched
-            .into_iter()
-            .map(|e| ((e.message_key, e.subscription_key), e))
-            .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::CorrelatedMessageSubscriptionResult> = page
-            .items
-            .into_iter()
-            .map(|e| {
-                let correlation_time = chrono::DateTime::<chrono::Utc>::from_timestamp_millis(
-                    e.correlation_time_ms as i64,
-                )
-                .unwrap_or_else(epoch);
-                models::CorrelatedMessageSubscriptionResult {
-                    business_id: nullable_business_id(e.business_id.clone()),
-                    correlation_key: types::Nullable::Present(e.correlation_key),
-                    correlation_time,
-                    element_id: e.element_id,
-                    // A message-start correlation (#1300) is recorded before its
-                    // start event activates, so it has no element instance (0).
-                    element_instance_key: if e.element_instance_key == 0 {
-                        types::Nullable::Null
-                    } else {
-                        types::Nullable::Present(models::ElementInstanceKey(
-                            e.element_instance_key.to_string(),
-                        ))
-                    },
-                    message_key: models::MessageKey(e.message_key.to_string()),
-                    message_name: e.message_name,
-                    partition_id: e.partition_id,
-                    process_definition_id: e.process_definition_id,
-                    process_definition_key: e
-                        .process_definition_key
-                        .map(models::ProcessDefinitionKey)
-                        .map_or(types::Nullable::Null, types::Nullable::Present),
-                    process_instance_key: models::ProcessInstanceKey(
-                        e.process_instance_key.to_string(),
-                    ),
-                    root_process_instance_key: types::Nullable::Null,
-                    subscription_key: models::MessageSubscriptionKey(
-                        e.subscription_key.to_string(),
-                    ),
-                    tenant_id: "<default>".to_string(),
-                }
-            })
-            .collect();
-
-        Ok(
-            Resp::Status200_TheCorrelatedMessageSubscriptionsSearchResult(
-                models::CorrelatedMessageSubscriptionSearchQueryResult::new(page.response, items),
-            ),
-        )
-    }
-
     /// The CURRENT `businessId` of a process instance (Camunda 8.10). Test-only:
     /// artifact results surface the id snapshotted on their own row at
     /// creation, never this live value (#1295 review).
@@ -19852,123 +18801,6 @@ impl ServerImpl {
                 .process_instance(process_instance_key)
                 .and_then(|pi| pi.business_id),
         )
-    }
-
-    async fn search_jobs_impl(
-        &self,
-        body: &Option<models::JobSearchQuery>,
-    ) -> Result<apis::job::SearchJobsResponse, ()> {
-        use apis::job::SearchJobsResponse as Resp;
-
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        // Indexed candidates (#1890); the shared matcher still runs over them.
-        let jobs = match filter {
-            Some(f) => self
-                .store
-                .jobs_matching(&nanobpmn_search::pushdown::job_pushdown(f)),
-            None => self.store.jobs(),
-        };
-
-        let mut matched: Vec<&readstore::JobRow> = jobs
-            .iter()
-            .filter(|job| filter.is_none_or(|f| job_matches_filter(f, job)))
-            .collect();
-
-        let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::JobSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |job, field| job_sort_val(job, field),
-            |job| job.key,
-        );
-
-        let sorted: Vec<(u64, &readstore::JobRow)> =
-            matched.into_iter().map(|job| (job.key, job)).collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::JobSearchResult> = page
-            .items
-            .into_iter()
-            .map(|job| job_search_result(job, &roots))
-            .collect();
-
-        Ok(Resp::Status200_TheJobSearchResult(
-            models::JobSearchQueryResult::new(page.response, items),
-        ))
-    }
-
-    async fn search_element_instances_impl(
-        &self,
-        body: &Option<models::ElementInstanceSearchQuery>,
-    ) -> Result<apis::element_instance::SearchElementInstancesResponse, ()> {
-        use apis::element_instance::SearchElementInstancesResponse as Resp;
-
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        // Indexed candidates (#1890); the shared matcher still runs over them.
-        let rows = match filter {
-            Some(f) => self.store.element_instances_matching(
-                &nanobpmn_search::pushdown::element_instance_pushdown(f),
-            ),
-            None => self.store.element_instances(),
-        };
-
-        let mut matched: Vec<&readstore::ElementInstanceRow> = rows
-            .iter()
-            .filter(|ei| match filter {
-                None => true,
-                Some(f) => match_element_instance_filter(ei, f),
-            })
-            .collect();
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::ElementInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |ei, field| match field {
-                "processInstanceKey" => query::SortVal::Num(ei.instance_key as i128),
-                "processDefinitionKey" => query::key_sort_val(&ei.process_definition_key),
-                "processDefinitionId" => query::SortVal::Str(ei.process_definition_id.clone()),
-                "elementId" => query::SortVal::Str(ei.element_id.clone()),
-                "elementName" => query::SortVal::Str(
-                    ei.element_name
-                        .clone()
-                        .unwrap_or_else(|| ei.element_id.clone()),
-                ),
-                "type" => query::SortVal::Str(ei.element_type.clone()),
-                "state" => query::SortVal::Str(element_instance_state_enum(ei.state).to_string()),
-                "startDate" => query::SortVal::Num(ei.start_date_ms as i128),
-                "endDate" => query::opt_num_sort_val(ei.end_date_ms.map(|v| v as i128)),
-                "incidentKey" => query::opt_num_sort_val(ei.incident_key.map(|k| k as i128)),
-                "elementInstanceKey" => query::SortVal::Num(ei.element_instance_key as i128),
-                "tenantId" => query::SortVal::Str(ei.tenant_id.clone()),
-                _ => query::SortVal::Num(ei.element_instance_key as i128),
-            },
-            |ei| ei.element_instance_key,
-        );
-
-        let sorted: Vec<(u64, &readstore::ElementInstanceRow)> = matched
-            .into_iter()
-            .map(|ei| (ei.element_instance_key, ei))
-            .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        // One memoised root resolver spans the page so every element of the same
-        // process instance resolves that instance's root once, not per element.
-        let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
-        let items: Vec<models::ElementInstanceResult> = page
-            .items
-            .into_iter()
-            .map(|row| element_instance_result(row, &roots))
-            .collect();
-
-        Ok(Resp::Status200_TheElementInstanceSearchResult(
-            models::ElementInstanceSearchQueryResult::new(page.response, items),
-        ))
     }
 
     async fn get_element_instance_impl(
@@ -20541,6 +19373,44 @@ impl ServerImpl {
         })
     }
 
+    /// [`apply_forwarded_instance_less_create`] under the forward id's dedupe
+    /// claim (#3692): the first frame for an id applies the command and
+    /// records the outcome; a duplicate or a recovery answers that outcome
+    /// and never applies; a recovery for an unknown id is a 500 unknown
+    /// outcome. No claim (an older gateway): apply, as before.
+    ///
+    /// [`apply_forwarded_instance_less_create`]: Self::apply_forwarded_instance_less_create
+    pub(crate) async fn apply_forwarded_instance_less_create_deduped(
+        &self,
+        command: Command,
+        claim: Option<
+            forwarded_evaluation_dedupe::Claim<Result<ForwardedEvaluationReply, (u16, String)>>,
+        >,
+    ) -> Result<ForwardedEvaluationReply, (u16, String)> {
+        use forwarded_evaluation_dedupe::{Claim, await_outcome};
+        match claim {
+            None => self.apply_forwarded_instance_less_create(command).await,
+            Some(Claim::Run(run)) => {
+                let outcome = self.apply_forwarded_instance_less_create(command).await;
+                self.forwarded_evaluations.publish(
+                    run,
+                    outcome.clone(),
+                    forwarded_evaluation_outcome_bytes(&outcome),
+                );
+                outcome
+            }
+            Some(Claim::Wait(rx)) => await_outcome(rx)
+                .await
+                .unwrap_or_else(|| Err(forwarded_evaluation_unknown_on_leader())),
+            Some(Claim::Unknown) => Err(forwarded_evaluation_unknown_on_leader()),
+            Some(Claim::Busy) => Err((
+                503,
+                "too many forwarded evaluations in flight on the partition leader; retry"
+                    .to_string(),
+            )),
+        }
+    }
+
     /// Forwards an instance-less create to a peer partition leader (#3680).
     /// Sheds a retryable 503 when no partition has a reachable leader, or the
     /// leader does not advertise `FEATURE_INSTANCE_LESS_CREATE_FORWARD`
@@ -20569,19 +19439,42 @@ impl ServerImpl {
             ));
         }
         let deadline = forwarded_evaluation_deadline(&command);
-        match link.forward_instance_less_create(command, deadline).await {
-            Ok(r) if r.status == 200 => {
-                let body = r.body.unwrap_or(serde_json::Value::Null);
-                serde_json::from_value::<ForwardedEvaluationReply>(body)
-                    .map(|reply| InstanceLessOutcome {
-                        events: Arc::new(reply.events),
-                        decision_meta: reply.decision,
-                    })
-                    .map_err(|e| (500, format!("peer answered undecodable events: {e}")))
+        // #3692: tag the evaluation so a post-send transport failure can
+        // recover the committed outcome from a leader that dedupes.
+        let dedupe =
+            link.supports(nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_DEDUPE);
+        let forward_id = dedupe.then(|| uuid::Uuid::new_v4().to_string());
+        let used = link.clone();
+        let first =
+            link.forward_instance_less_create(command.clone(), forward_id.clone(), false, deadline);
+        let result = forward_evaluation_with_recovery(first, forward_id, |id, e| async move {
+            tracing::warn!(
+                node,
+                error = %e,
+                "forwarded evaluation outcome unknown; recovering it from the leader"
+            );
+            // A timed-out link stays cached as connected: retire exactly it
+            // so the recovery redials instead of reusing the stalled socket.
+            self.peers.drop_link_if_same(node, &used).await;
+            // Only a link that (still) advertises dedupe may carry the
+            // recovery: a node restarted on an older binary would ignore
+            // `recoverOnly` and apply the evaluation again.
+            match self.peer_link(node).await {
+                Ok(link)
+                    if link.supports(
+                        nano_falcon_protocol::cluster_join::FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
+                    ) =>
+                {
+                    Some(
+                        link.forward_instance_less_create(command, Some(id), true, deadline)
+                            .await,
+                    )
+                }
+                _ => None,
             }
-            Ok(r) => Err(forwarded_evaluation_rejection(r.status, peer_detail(&r))),
-            Err(e) => Err(forwarded_evaluation_transport_error(&e)),
-        }
+        })
+        .await;
+        forwarded_evaluation_result(result)
     }
 
     /// Applies `command` on the partition owning `key` and returns its events +
@@ -20840,80 +19733,6 @@ impl ServerImpl {
             )
         };
         result.map_err(|error| (500, error.to_string()))
-    }
-
-    /// `POST /v2/agent-instances/search` — filter, sort and paginate agent
-    /// instances from the S4 read model (mirrors `search_element_instances_impl`).
-    async fn search_agent_instances_impl(
-        &self,
-        body: &Option<models::AgentInstanceSearchQuery>,
-    ) -> Result<apis::agent_instance::SearchAgentInstancesResponse, ()> {
-        use apis::agent_instance::SearchAgentInstancesResponse as Resp;
-
-        // The search reads SQLite synchronously and waits on each shard's
-        // search-connection mutex, so it runs on a blocking worker, never on a
-        // Tokio worker (#3398): a burst of searches cannot starve unrelated
-        // routes. The semaphore bounds how many blocking workers it occupies,
-        // and a search whose client disconnects while queued never runs.
-        static AGENT_SEARCH_PERMITS: tokio::sync::Semaphore =
-            tokio::sync::Semaphore::const_new(AGENT_SEARCH_CONCURRENCY);
-        let body = body.clone();
-        let result = Arc::clone(&self.store)
-            .agent_search_cancellable(&AGENT_SEARCH_PERMITS, move |snapshot| {
-                Ok(nanobpmn_search::agent::search_agent_instances(
-                    body.as_ref(),
-                    |pushdown| snapshot.summaries(pushdown),
-                    |keys| snapshot.by_keys(keys),
-                ))
-            })
-            .await
-            .map_err(|_| ())?
-            .ok_or(())?
-            .map_err(|_| ())?;
-        Ok(Resp::Status200_TheAgentInstanceSearchResult(result))
-    }
-
-    /// `POST /v2/agent-instances/{agentInstanceKey}/history/search` — search an
-    /// agent instance's conversation history from the S4 read model through the
-    /// shared search layer (COMMITTED-only by default).
-    async fn search_agent_instance_history_impl(
-        &self,
-        path_params: &models::SearchAgentInstanceHistoryPathParams,
-        body: &Option<models::AgentInstanceHistorySearchQuery>,
-    ) -> Result<apis::agent_instance::SearchAgentInstanceHistoryResponse, ()> {
-        use apis::agent_instance::SearchAgentInstanceHistoryResponse as Resp;
-
-        let key: Key = match path_params.agent_instance_key.parse() {
-            Ok(k) if k > 0 => k,
-            _ => {
-                return Ok(Resp::Status400_TheProvidedDataIsNotValid(problem(
-                    "Invalid agent instance key",
-                    400,
-                    format!(
-                        "Agent instance key '{}' is not a valid key.",
-                        path_params.agent_instance_key
-                    ),
-                )));
-            }
-        };
-
-        let result = nanobpmn_search::agent::search_agent_instance_history(
-            key,
-            body.as_ref(),
-            |agent, statuses| self.store.try_agent_history_of(agent, statuses),
-        )
-        .map_err(|_| ())?;
-        Ok(Resp::Status200_TheAgentInstanceHistorySearchResult(result))
-    }
-
-    pub(crate) async fn search_user_tasks_impl(
-        &self,
-        body: &Option<models::UserTaskSearchQuery>,
-    ) -> Result<apis::user_task::SearchUserTasksResponse, ()> {
-        use apis::user_task::SearchUserTasksResponse as Resp;
-        Ok(Resp::Status200_TheUserTaskSearchResult(
-            nanobpmn_search::user_task::search_user_tasks(&self.read_source(), body.as_ref()),
-        ))
     }
 
     pub(crate) async fn assign_user_task_impl(
@@ -21605,28 +20424,6 @@ impl ServerImpl {
                 )),
             ),
         }
-    }
-
-    /// Searches variables in the read model. Each variable is reported under the
-    /// `scopeKey` of the scope that holds it — the process instance for root-scope
-    /// variables, or a sub-process / multi-instance body / child element instance
-    /// for a nested scope (Part C hierarchical scoping).
-    pub(crate) async fn search_variables_impl(
-        &self,
-        query_params: &models::SearchVariablesQueryParams,
-        body: &Option<models::VariableSearchQuery>,
-    ) -> Result<apis::variable::SearchVariablesResponse, ()> {
-        use apis::variable::SearchVariablesResponse as Resp;
-        // `truncateValues` defaults to true: long values are truncated and the
-        // result flags `isTruncated`.
-        let truncate = query_params.truncate_values.unwrap_or(true);
-        Ok(Resp::Status200_TheVariableSearchResult(
-            nanobpmn_search::variable::search_variables(
-                &self.read_source(),
-                truncate,
-                body.as_ref(),
-            ),
-        ))
     }
 
     /// Returns a single variable by its (read-model assigned) key, with its full
@@ -25165,102 +23962,6 @@ impl ServerImpl {
         ))
     }
 
-    /// Searches deployed process definitions. Every deployed version of each
-    /// process id is retained and searchable (Camunda/Zeebe parity); the
-    /// `isLatestVersion` filter narrows to the highest version per id via the
-    /// `is_latest` discriminator computed by the read store.
-    pub(crate) async fn search_process_definitions_impl(
-        &self,
-        body: &Option<models::ProcessDefinitionSearchQuery>,
-    ) -> Result<apis::process_definition::SearchProcessDefinitionsResponse, ()> {
-        use apis::process_definition::SearchProcessDefinitionsResponse as Resp;
-
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        if let Some(state) = filter.and_then(|f| f.state.as_deref())
-            && !PROCESS_DEFINITION_STATES.contains(&state)
-        {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                format!(
-                    "unknown process definition state '{state}'; expected one of {}",
-                    PROCESS_DEFINITION_STATES.join(", ")
-                ),
-            )));
-        }
-        let definitions = self.store.process_definitions();
-
-        let mut matched: Vec<&readstore::ProcessDefinitionRow> = definitions
-            .iter()
-            .filter(|d| match filter {
-                None => true,
-                Some(f) => {
-                    let id = &d.process_id;
-                    // `name` matches against the BPMN process display name (which
-                    // may be absent, i.e. no match for a value/`$like` filter),
-                    // distinct from the id. `resourceName` and `versionTag` are
-                    // not projected by the engine, so those filters match their
-                    // best proxy or exclude when we hold no value.
-                    query::match_string_opt(&f.name, d.name.as_deref())
-                        && query::match_string(&f.process_definition_id, id)
-                        && f.process_definition_key
-                            .as_ref()
-                            .is_none_or(|k| k.0 == d.key.to_string())
-                        && f.version.is_none_or(|v| v == d.version)
-                        && f.resource_name
-                            .as_ref()
-                            .is_none_or(|r| *r == resource_name(id))
-                        && f.version_tag.is_none()
-                        && f.has_start_form.is_none_or(|want| !want)
-                        // Every deployed version is searchable; `isLatestVersion`
-                        // filters to the highest version per id (computed by the
-                        // read store).
-                        && f.is_latest_version.is_none_or(|want| want == d.is_latest)
-                        && f.state
-                            .as_deref()
-                            .is_none_or(|want| want == process_definition_state(d))
-                }
-            })
-            .collect();
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::ProcessDefinitionSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |d, field| match field {
-                "processDefinitionId" => query::SortVal::Str(d.process_id.clone()),
-                "name" => {
-                    query::SortVal::Str(d.name.clone().unwrap_or_else(|| d.process_id.clone()))
-                }
-                "version" => query::SortVal::Num(d.version as i128),
-                // Derived exactly as `process_definition_result` projects it.
-                "resourceName" => query::SortVal::Str(resource_name(&d.process_id)),
-                // Constant in Nano: `versionTag` is always projected null, so
-                // every row ties and the definition-key tiebreak orders them.
-                "versionTag" => query::SortVal::Num(0),
-                "processDefinitionKey" => query::SortVal::Num(d.key as i128),
-                "tenantId" => query::SortVal::Str("<default>".to_string()),
-                _ => query::SortVal::Num(d.key as i128),
-            },
-            |d| d.key,
-        );
-
-        let sorted: Vec<(u64, &readstore::ProcessDefinitionRow)> =
-            matched.into_iter().map(|d| (d.key, d)).collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::ProcessDefinitionResult> = page
-            .items
-            .into_iter()
-            .map(process_definition_result)
-            .collect();
-
-        Ok(Resp::Status200_TheProcessDefinitionSearchResult(
-            models::ProcessDefinitionSearchQueryResult::new(page.response, items),
-        ))
-    }
-
     /// Returns a single process definition by its `processDefinitionKey`
     /// (Camunda `getProcessDefinition`). Resolves any deployed version — not just
     /// the latest — since every version is retained and independently
@@ -26933,20 +25634,11 @@ impl ServerImpl {
                         // initialized group, learner reconcile sees a member),
                         // so it could still vote or lead. Refuse to start
                         // until the voter→observer migration is done.
-                        if topology.is_local_observer() {
-                            let voters: Vec<u64> = part
-                                .raft
-                                .metrics()
-                                .borrow()
-                                .membership_config
-                                .membership()
-                                .voter_ids()
-                                .collect();
-                            if let Some(e) =
-                                observer_recovered_as_voter(topology.node_id as u64, p, &voters)
-                            {
-                                refuse_to_start(&e);
-                            }
+                        if topology.is_local_observer()
+                            && let Err(e) =
+                                observer_membership_guard(topology.node_id as u64, p, &part).await
+                        {
+                            refuse_to_start(&e);
                         }
                         server.raft_registry().insert(Arc::new(part));
                         tracing::info!(
@@ -27428,30 +26120,108 @@ impl ServerImpl {
     /// not yet a learner of the group (a bootstrap `add_learner` that could not
     /// land). In `leader-durable` mode the recovery tick already does this
     /// (`reconcile_leader_durable_learners`). No-op without observers.
+    ///
+    /// It runs on OBSERVERS too: an observer that received a stale voting
+    /// membership after startup and then won an election must demote itself
+    /// (the reconciliation's first step), since no other node reconciles while
+    /// it leads.
     fn spawn_observer_learner_reconcile(&self) {
         let topology = self.engine.topology().clone();
-        if !raft_enabled()
-            || topology.observers.is_empty()
-            || topology.is_local_observer()
-            || self.replication_mode == ReplicationMode::LeaderDurable
-        {
+        let Some(action) = observer_reconcile_action(
+            raft_enabled(),
+            !topology.observers.is_empty(),
+            self.replication_mode,
+        ) else {
             return;
-        }
+        };
+        self.spawn_observer_reconcile_loop(action, OBSERVER_RECONCILE_INTERVAL);
+    }
+
+    /// The loop [`Self::spawn_observer_learner_reconcile`] runs once its
+    /// env/mode gate decided `action`: every `interval`, reconcile each hosted
+    /// partition this node leads. Split from the gate so the in-process
+    /// cluster tests run the production schedule itself (#3719).
+    fn spawn_observer_reconcile_loop(
+        &self,
+        action: ObserverReconcile,
+        interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let topology = self.engine.topology().clone();
         let server = self.clone();
         tokio::spawn(async move {
             let me = u64::from(topology.node_id);
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
-                for p in topology.replica_partitions() {
+                tokio::time::sleep(interval).await;
+                for p in observer_learner_reconcile_partitions(&topology) {
                     let leads = server.raft.get(p).is_some_and(|part| {
                         part.raft.metrics().borrow().current_leader == Some(me)
                     });
-                    if leads {
-                        server.reconcile_leader_durable_learners(p, &topology).await;
+                    if !leads {
+                        continue;
+                    }
+                    match action {
+                        ObserverReconcile::Full => {
+                            server.reconcile_leader_durable_learners(p, &topology).await;
+                        }
+                        ObserverReconcile::DemoteOnly => {
+                            server.demote_observer_voters(p, &topology).await;
+                        }
                     }
                 }
             }
+        })
+    }
+
+    /// ADR 0072 (#3620): an observer owns no read-model shard, so definition
+    /// reads (process/decision definition search, get-by-key, XML) would see
+    /// nothing. Every second, project the deployments its partition-0 replica
+    /// engine holds (delivered through the Raft log like on every member) into
+    /// the read model's definition mirror. No-op on a voting node.
+    fn spawn_observer_definition_mirror(&self) {
+        if !self.engine.topology().is_local_observer() {
+            return;
+        }
+        let server = self.clone();
+        tokio::spawn(async move {
+            let mut last = None;
+            loop {
+                server.sync_observer_definition_mirror(&mut last).await;
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
         });
+    }
+
+    /// One pass of [`Self::spawn_observer_definition_mirror`]: rebuilds the
+    /// mirror when the replica's deployment set differs from `last`.
+    async fn sync_observer_definition_mirror(&self, last: &mut Option<u64>) {
+        let Some(handle) = self.engine_handle_for(0) else {
+            return;
+        };
+        // Only the cheap token is computed on the engine actor unless it moved,
+        // so an unchanged catalog never deep-clones the retained deployments.
+        let prev = *last;
+        let Some((token, events)) = tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(move |journal| {
+                let state = journal.engine().state();
+                let token = observer_definition_mirror_token(state);
+                let events =
+                    (prev != Some(token)).then(|| observer_definition_mirror_events(state));
+                (token, events)
+            }),
+        )
+        .await
+        .ok()
+        .flatten() else {
+            return;
+        };
+        let Some(events) = events else {
+            return;
+        };
+        match self.store.replace_definition_mirror(&events) {
+            Ok(()) => *last = Some(token),
+            Err(e) => tracing::warn!("observer definition mirror rebuild failed: {e}"),
+        }
     }
 
     fn spawn_leader_durable_recovery(&self) {
@@ -27602,6 +26372,85 @@ impl ServerImpl {
         out
     }
 
+    /// ADR 0072 (#3620): if this node leads partition `p` and a configured
+    /// OBSERVER is in its voter set, change the voters to exclude every
+    /// observer. Returns whether a demotion was attempted.
+    async fn demote_observer_voters(&self, p: u64, topology: &cluster::Topology) -> bool {
+        let Some(part) = self.raft.get(p) else {
+            return false;
+        };
+        let voters: Vec<u64> = part
+            .raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect();
+        // Non-voting learners with their matched log index (leader-only), so a
+        // group whose every voter is an observer can hand voting to the most
+        // caught-up eligible learner instead of keeping the observer voting.
+        let (last_log, learners): (u64, Vec<(u64, u64)>) = {
+            let metrics = part.raft.metrics();
+            let m = metrics.borrow();
+            let last_log = m.last_log_index.unwrap_or(0);
+            let repl = m.replication.as_ref();
+            let learners = m
+                .membership_config
+                .membership()
+                .learner_ids()
+                .map(|n| {
+                    let matched = repl
+                        .and_then(|r| r.get(&n))
+                        .and_then(|l| l.as_ref().map(|id| id.index))
+                        .unwrap_or(0);
+                    (n, matched)
+                })
+                .collect();
+            (last_log, learners)
+        };
+        let observer_votes = voters
+            .iter()
+            .any(|v| topology.observers.iter().any(|o| u64::from(*o) == *v));
+        if observer_votes
+            && voters_without_observers(&voters, &learners, last_log, &topology.observers).is_none()
+        {
+            tracing::error!(
+                "raft: partition {p}'s voters {voters:?} are all configured observers and no \
+                 eligible non-observer learner exists to take over voting; the group stays \
+                 fenced (an observer never serves its led partitions) until a voting replica \
+                 rejoins and catches up (ADR 0072)"
+            );
+            return true;
+        }
+        if let Some(keep) =
+            voters_without_observers(&voters, &learners, last_log, &topology.observers)
+        {
+            // Bounded: a transfer target that went offline, or a lost quorum,
+            // must not wedge the sequential reconciliation of other partitions.
+            // An unfinished (joint) change is re-driven on the next tick, which
+            // reads the joint voter set and re-issues the same target.
+            match tokio::time::timeout(OBSERVER_DEMOTE_TIMEOUT, part.change_voters_to(keep.clone()))
+                .await
+                .unwrap_or_else(|_| {
+                    Err(anyhow::anyhow!(
+                        "timed out after {OBSERVER_DEMOTE_TIMEOUT:?}; retried next tick"
+                    ))
+                }) {
+                Ok(()) => tracing::warn!(
+                    "raft: node {} demoted configured observer(s) from partition {p}'s voters \
+                     {voters:?} -> {keep:?} (ADR 0072)",
+                    topology.node_id,
+                ),
+                Err(e) => tracing::warn!(
+                    "raft: demoting observer voters of partition {p} ({voters:?}) failed: {e}"
+                ),
+            }
+            return true;
+        }
+        false
+    }
+
     /// Best-effort reconciliation of the learner set for a leader-durable partition
     /// this node currently leads: any co-replica that is neither a voter nor a
     /// learner of the group is (re)added as a learner. Idempotent and cheap — it
@@ -27610,7 +26459,15 @@ impl ServerImpl {
     /// bootstrap `add_learner` that could not land (unlike the failover
     /// self-promote, the initial bootstrap has no re-announce), so a starved boot
     /// cannot permanently strand a replica off the log.
+    ///
+    /// ADR 0072 (#3620): it first demotes any configured OBSERVER still in the
+    /// voter set (a former voter reconfigured as an observer whose wiped data
+    /// was re-replicated a membership naming it a voter — `add_learner` never
+    /// demotes), so an observer can never vote or back the write quorum.
     async fn reconcile_leader_durable_learners(&self, p: u64, topology: &cluster::Topology) {
+        if self.demote_observer_voters(p, topology).await {
+            return;
+        }
         let Some(part) = self.raft.get(p) else {
             return;
         };
@@ -29748,7 +28605,8 @@ impl ServerImpl {
             FEATURE_ADHOC_SCRIPT_TOOLS as AST, FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP,
             FEATURE_CLUSTER_VARIABLES as CV, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_FANOUT_BOUNDS as FB, FEATURE_GLOBAL_LISTENERS as GL, FEATURE_IDENTITY as ID,
+            FEATURE_FANOUT_BOUNDS as FB, FEATURE_FANOUT_TEARDOWN_CONTINUATIONS as FTC,
+            FEATURE_GLOBAL_LISTENERS as GL, FEATURE_IDENTITY as ID,
             FEATURE_IDENTITY_REVISION as IR, FEATURE_MESSAGE_BUFFERING as MB,
             FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
             FEATURE_RECEIVE_TASK as RT, FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
@@ -29764,9 +28622,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 22] = [
+        const FEATURES: [&str; 23] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
-            RDD, RDDH, GL,
+            RDD, RDDH, GL, FTC,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29861,6 +28719,13 @@ impl ServerImpl {
                         // holding the global listener registry is
                         // undecodable by a pre-#3277 peer; sticky.
                         engine.global_task_listeners_ever_used(),
+                        // #3558: a (possibly retained) snapshot holding a
+                        // forced teardown continuation is misread by a
+                        // pre-#3049 peer (it drops `forced` and runs the
+                        // descendants' cancellation listeners); sticky, so
+                        // it survives the continuation clearing, compaction
+                        // and restart.
+                        engine.fanout_teardown_continuations_required(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
@@ -30133,9 +28998,17 @@ impl ServerImpl {
     /// paths (activation, clock tick) fan out over THIS set so serving follows
     /// leadership, not static ownership — the new leader of a failed partition
     /// drives its jobs and timers.
+    ///
+    /// ADR 0072 (#3620): a configured OBSERVER never serves, even when a stale
+    /// membership left it voting and it won (or kept) leadership — this is the
+    /// fence for a group whose voting cannot yet be transferred off it.
     fn led_partitions(&self) -> Vec<u64> {
-        let node_id = self.engine.topology().node_id as u64;
-        (0..self.engine.topology().num_partitions)
+        let topology = self.engine.topology();
+        if !node_may_serve_led_partitions(topology) {
+            return Vec::new();
+        }
+        let node_id = topology.node_id as u64;
+        (0..topology.num_partitions)
             .filter(|&p| {
                 self.raft.get(p).is_some_and(|part| {
                     part.raft.metrics().borrow().current_leader == Some(node_id)
@@ -31966,7 +30839,7 @@ impl ServerImpl {
         // (not console-gated): the `nanobpm_job_type_workers` gauge folds these
         // live REST consumers in on every build, so a default-feature gateway
         // never publishes a false zero-worker starvation signal for a REST-only
-        // fleet — a signal the ProcessOS advisor reads straight off `/metrics`.
+        // fleet — a signal the optimization advisor reads straight off `/metrics`.
         // Only the console *routes* that render the data stay feature-gated.
         //
         // A `max_jobs_to_activate <= 0` request can drain nothing, so it is not a
@@ -35491,120 +34364,6 @@ impl ServerImpl {
         ))
     }
 
-    /// `POST /v2/process-definitions/{key}/statistics/element-instances`
-    /// (#3206): per-element counts over the element instances of every process
-    /// instance of the definition that the filter matches. The filter is the
-    /// process-instance filter subset, evaluated by the same
-    /// [`ProcessInstanceMatcher`] `searchProcessInstances` uses, restricted to
-    /// instances still running (`spec/process-definitions.yaml`: a completed
-    /// or terminated instance's elements never stay in the totals).
-    async fn get_process_definition_statistics_impl(
-        &self,
-        path_params: &models::GetProcessDefinitionStatisticsPathParams,
-        body: &Option<models::ProcessDefinitionElementStatisticsQuery>,
-    ) -> Result<apis::process_definition::GetProcessDefinitionStatisticsResponse, ()> {
-        use apis::process_definition::GetProcessDefinitionStatisticsResponse as Resp;
-        let raw = &path_params.process_definition_key;
-        if raw.parse::<u64>().is_err() {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                format!("Process definition key '{raw}' is not a valid key."),
-            )));
-        }
-        let filter =
-            match statistics_instance_filter(body.as_ref().and_then(|q| q.filter.as_ref()), raw) {
-                Ok(f) => f,
-                Err(detail) => {
-                    return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                        ProblemKind::InvalidArgument,
-                        detail,
-                    )));
-                }
-            };
-        // Every owner's element instances (#3282), never the receiving
-        // gateway's shards only.
-        let facts = match serde_json::to_value(&filter)
-            .map_err(|e| (500, format!("process instance filter: {e}")))
-        {
-            Ok(filter) => {
-                self.statistics_instance_facts::<instance_collection::ElementFact>(
-                    instance_collection::InstanceFactQuery::DefinitionElements {
-                        process_definition_key: raw.clone(),
-                        filter,
-                    },
-                )
-                .await
-            }
-            Err(e) => Err(e),
-        };
-        Ok(match facts {
-            Ok(facts) => Resp::Status200_TheProcessDefinitionStatisticsResult(
-                models::ProcessDefinitionElementStatisticsQueryResult::new(
-                    instance_collection::element_statistics_from_facts(&facts),
-                ),
-            ),
-            Err((_, detail)) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                statistics_unavailable(detail),
-            ),
-        })
-    }
-
-    /// `GET /v2/process-instances/{key}/statistics/element-instances` (#3206):
-    /// per-element counts over one process instance's element instances.
-    async fn get_process_instance_statistics_impl(
-        &self,
-        path_params: &models::GetProcessInstanceStatisticsPathParams,
-    ) -> Result<apis::process_instance::GetProcessInstanceStatisticsResponse, ()> {
-        use apis::process_instance::GetProcessInstanceStatisticsResponse as Resp;
-        let raw = &path_params.process_instance_key;
-        let Ok(key) = raw.parse::<u64>() else {
-            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
-                ProblemKind::InvalidArgument,
-                format!("Process instance key '{raw}' is not a valid key."),
-            )));
-        };
-        let Some(owner) = self.read_route(key) else {
-            let rows = self.store.element_instances_of_instance(key);
-            return Ok(Resp::Status200_TheProcessInstanceStatisticsResult(
-                models::ProcessInstanceElementStatisticsQueryResult::new(element_statistics(&rows)),
-            ));
-        };
-        // A remote partition's element instances live only in its owner's
-        // read model (#3206 review): ask the owner, and surface its failure
-        // instead of presenting it as an instance with no elements.
-        let fail = |detail: String| {
-            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                "Process instance statistics unavailable",
-                500,
-                detail,
-            ))
-        };
-        let link = match self.peer_link(owner).await {
-            Ok(link) => link,
-            Err((_, m)) => return Ok(fail(format!("owner node {owner} unreachable: {m}"))),
-        };
-        if !link.supports(nano_falcon_protocol::cluster_join::FEATURE_REST_PARITY_READS) {
-            return Ok(fail(format!(
-                "owner node {owner} cannot answer process instance statistics yet \
-                 (rolling upgrade in progress)"
-            )));
-        }
-        let (status, body) = match link
-            .get_by_key(
-                crate::falcon::ReadKind::ProcessInstanceElementStatistics,
-                key,
-            )
-            .await
-        {
-            Ok(r) => (r.status, r.body),
-            Err(e) => return Ok(fail(format!("owner node {owner} read failed: {e}"))),
-        };
-        Ok(match instance_statistics_from_owner(owner, status, body) {
-            Ok(result) => Resp::Status200_TheProcessInstanceStatisticsResult(result),
-            Err(detail) => fail(detail),
-        })
-    }
-
     /// `POST /v2/process-definitions/statistics/process-instances` (#3206):
     /// active process instances grouped by process definition id, with and
     /// without an incident.
@@ -36830,154 +35589,6 @@ impl ServerImpl {
         }
     }
 
-    /// `POST /v2/batch-operations/search`.
-    async fn search_batch_operations_impl(
-        &self,
-        body: &Option<models::BatchOperationSearchQuery>,
-    ) -> Result<apis::batch_operation::SearchBatchOperationsResponse, ()> {
-        use apis::batch_operation::SearchBatchOperationsResponse as Resp;
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let mut matched: Vec<BatchOperationRecord> = self
-            .batch_operations
-            .all()
-            .into_iter()
-            .filter(|rec| match filter {
-                None => true,
-                Some(f) => {
-                    query::match_basic_string(&f.batch_operation_key, &rec.key.to_string())
-                        && query::match_batch_operation_type(
-                            &f.operation_type,
-                            &rec.op_type.to_string(),
-                        )
-                        && query::match_batch_operation_state(&f.state, &rec.state.to_string())
-                        // Nano does not track a batch-operation actor, so an
-                        // `actorType`/`actorId` equality filter excludes every
-                        // row (honest, not silently ignored).
-                        && f.actor_type.is_none()
-                        && query::match_string_opt(&f.actor_id, None)
-                }
-            })
-            .collect();
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::BatchOperationSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |rec, field| match field {
-                "state" => query::SortVal::Str(rec.state.to_string()),
-                "operationType" => query::SortVal::Str(rec.op_type.to_string()),
-                "startDate" => query::SortVal::Num(rec.start_date_ms as i128),
-                "endDate" => query::opt_num_sort_val(rec.end_date_ms.map(|v| v as i128)),
-                // Constant in Nano: `batch_operation_response` always projects
-                // `actorId` / `actorType` as null (no identity layer), so every
-                // row ties and the batch-key tiebreak orders them.
-                "actorId" | "actorType" => query::SortVal::Num(0),
-                "batchOperationKey" => query::SortVal::Num(rec.key as i128),
-                _ => query::SortVal::Num(rec.key as i128),
-            },
-            |rec| rec.key,
-        );
-
-        let sorted: Vec<(u64, BatchOperationRecord)> =
-            matched.into_iter().map(|rec| (rec.key, rec)).collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-        let items: Vec<models::BatchOperationResponse> =
-            page.items.iter().map(batch_operation_response).collect();
-
-        Ok(Resp::Status200_TheBatchOperationSearchResult(
-            models::BatchOperationSearchQueryResult::new(page.response, items),
-        ))
-    }
-
-    /// `POST /v2/batch-operation-items/search`.
-    async fn search_batch_operation_items_impl(
-        &self,
-        body: &Option<models::BatchOperationItemSearchQuery>,
-    ) -> Result<apis::batch_operation::SearchBatchOperationItemsResponse, ()> {
-        use apis::batch_operation::SearchBatchOperationItemsResponse as Resp;
-        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-
-        // Flatten every item across all batch operations, carrying each item's
-        // owning batch key + operation type for the response projection.
-        let mut matched: Vec<(
-            u64,
-            models::BatchOperationTypeEnum,
-            BatchOperationItemRecord,
-        )> = self
-            .batch_operations
-            .all()
-            .into_iter()
-            .flat_map(|rec| {
-                rec.items
-                    .into_iter()
-                    .map(move |item| (rec.key, rec.op_type, item))
-            })
-            .filter(|(batch_key, op_type, item)| match filter {
-                None => true,
-                Some(f) => {
-                    let pik = item
-                        .process_instance_key
-                        .map(|k| k.to_string())
-                        .unwrap_or_default();
-                    query::match_basic_string(&f.batch_operation_key, &batch_key.to_string())
-                        && query::match_basic_string(&f.item_key, &item.item_key.to_string())
-                        && query::match_process_instance_key(&f.process_instance_key, &pik)
-                        && query::match_batch_operation_item_state(
-                            &f.state,
-                            &item.state.to_string(),
-                        )
-                        && query::match_batch_operation_type(
-                            &f.operation_type,
-                            &op_type.to_string(),
-                        )
-                }
-            })
-            .collect();
-
-        let sort = query::sort_keys(
-            body.as_ref().and_then(|q| q.sort.as_ref()),
-            |r: &models::BatchOperationItemSearchQuerySortRequest| (r.field.clone(), r.order),
-        );
-        query::sort_items(
-            &mut matched,
-            &sort,
-            |(batch_key, op_type, item), field| match field {
-                "state" => query::SortVal::Str(item.state.to_string()),
-                "batchOperationKey" => query::SortVal::Num(*batch_key as i128),
-                "processedDate" => {
-                    query::opt_num_sort_val(item.processed_date_ms.map(|ms| ms as i128))
-                }
-                "operationType" => query::SortVal::Str(op_type.to_string()),
-                "processInstanceKey" => {
-                    query::opt_num_sort_val(item.process_instance_key.map(|v| v as i128))
-                }
-                "itemKey" => query::SortVal::Num(item.item_key as i128),
-                _ => query::SortVal::Num(item.item_key as i128),
-            },
-            // No single column is unique (the same instance can appear in two
-            // batches), so the cursor key is the composite (batchKey, itemKey).
-            |(batch_key, _, item)| (*batch_key, item.item_key),
-        );
-
-        let sorted: Vec<((u64, u64), models::BatchOperationItemResponse)> = matched
-            .into_iter()
-            .map(|(batch_key, op_type, item)| {
-                (
-                    (batch_key, item.item_key),
-                    batch_operation_item_response(batch_key, op_type, &item),
-                )
-            })
-            .collect();
-        let page = query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref()));
-
-        Ok(Resp::Status200_TheBatchOperationSearchResult(
-            models::BatchOperationItemSearchQueryResult::new(page.response, page.items),
-        ))
-    }
-
     /// `POST /v2/batch-operations/{batchOperationKey}/suspension`.
     async fn suspend_batch_operation_impl(
         &self,
@@ -37514,7 +36125,7 @@ struct InstanceLessOutcome {
 }
 
 /// The body of a `ForwardInstanceLessCreate` reply (#3680).
-#[derive(Debug, serde::Serialize, serde::Deserialize)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct ForwardedEvaluationReply {
     events: Vec<Event>,
     #[serde(default)]
@@ -37586,6 +36197,95 @@ fn forwarded_evaluation_rejection(status: u16, detail: String) -> (u16, String) 
         400 | 403 | 404 | 503 => (status, detail),
         _ => (500, detail),
     }
+}
+
+/// The gateway's outcome of a forwarded evaluation's (possibly recovered)
+/// peer exchange (#3680, #3692).
+fn forwarded_evaluation_result(
+    result: Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+) -> Result<InstanceLessOutcome, (u16, String)> {
+    match result {
+        Ok(r) if r.status == 200 => {
+            let body = r.body.unwrap_or(serde_json::Value::Null);
+            serde_json::from_value::<ForwardedEvaluationReply>(body)
+                .map(|reply| InstanceLessOutcome {
+                    events: Arc::new(reply.events),
+                    decision_meta: reply.decision,
+                })
+                .map_err(|e| (500, format!("peer answered undecodable events: {e}")))
+        }
+        Ok(r) => Err(forwarded_evaluation_rejection(r.status, peer_detail(&r))),
+        Err(e) => Err(forwarded_evaluation_transport_error(&e)),
+    }
+}
+
+/// Combines an unknown-outcome forward failure with its recovery attempt
+/// (#3692). Only a leader's answer replaces the original error: a skipped
+/// recovery (`None`: no link, or the link lacks dedupe) or ANY recovery
+/// transport failure — even a pre-send `NotSent` — keeps the original
+/// unknown-outcome error, since the first attempt may have committed and a
+/// retryable 503 would invite a duplicate evaluation.
+/// Sends a forwarded evaluation and, when its outcome is unknown after the
+/// send and it carries a forward id, recovers that outcome under the SAME id
+/// (#3692). `recover` gets the id and the first error's text and returns the
+/// recovery reply, or `None` when it could not send one.
+async fn forward_evaluation_with_recovery<F, R, RF>(
+    first: F,
+    forward_id: Option<String>,
+    recover: R,
+) -> Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>
+where
+    F: std::future::Future<
+            Output = Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+        >,
+    R: FnOnce(String, String) -> RF,
+    RF: std::future::Future<
+            Output = Option<
+                Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>,
+            >,
+        >,
+{
+    match (first.await, forward_id) {
+        (Err(e), Some(id)) if e.outcome_unknown() => {
+            let recovery = recover(id, e.to_string()).await;
+            recovered_evaluation_result(e, recovery)
+        }
+        (first, _) => first,
+    }
+}
+
+/// The retained size of a leader-side forwarded evaluation outcome (#3692
+/// review): its encoded reply, or its error message.
+fn forwarded_evaluation_outcome_bytes(
+    outcome: &Result<ForwardedEvaluationReply, (u16, String)>,
+) -> usize {
+    match outcome {
+        Ok(reply) => serde_json::to_vec(reply).map_or(usize::MAX, |v| v.len()),
+        Err((_, message)) => message.len(),
+    }
+}
+
+fn recovered_evaluation_result(
+    first: nano_server_raft::peer::PeerError,
+    recovery: Option<Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError>>,
+) -> Result<nano_server_raft::peer::PeerResult, nano_server_raft::peer::PeerError> {
+    match recovery {
+        Some(Ok(reply)) => Ok(reply),
+        Some(Err(_)) | None => Err(first),
+    }
+}
+
+/// A leader's answer to a recovery it cannot serve (#3692): it has no
+/// record of the forward id (never arrived, expired, or the leader
+/// restarted), or the apply vanished. Never a retryable 503: the evaluation
+/// may have been applied.
+fn forwarded_evaluation_unknown_on_leader() -> (u16, String) {
+    (
+        500,
+        "the partition leader has no record of this forwarded evaluation; the evaluation \
+         outcome is unknown (it may have been applied)"
+            .to_string(),
+    )
 }
 
 /// Maps a transport failure of a forwarded evaluation (#3680 review). An
@@ -38745,10 +37445,20 @@ fn reconcile_lease_token_counted(
 /// The result is a SUPERSET of the instances of every matching wait state
 /// (each candidate set is a superset of what its matcher accepts), sorted and
 /// deduplicated so each instance is read once.
+///
+/// `rootProcessInstanceKey` candidates (#3643) name every instance of their
+/// call-activity tree, walked down the parent edges with `children_of`. An
+/// instance's resolved root is always reached by walking its parent chain
+/// up, so it is in the tree walked down from that root: the walk is a
+/// superset of the instances whose root matches. The tree is walked only
+/// when no `processInstanceKey`/`elementInstanceKey` bound is usable; with
+/// one, that bound alone scopes the read and the root filter is applied by
+/// the post-collection predicate.
 fn wait_state_scope(
     filter: Option<&models::ElementInstanceWaitStateFilter>,
     instance_of: impl Fn(u64) -> Option<u64>,
     is_process_instance: impl Fn(u64) -> bool,
+    children_of: impl Fn(u64) -> Vec<u64>,
 ) -> Option<Vec<u64>> {
     let f = filter?;
     let by_instance = query::key_candidates(query::process_instance_key_candidates(
@@ -38772,13 +37482,39 @@ fn wait_state_scope(
             .collect::<Option<Vec<_>>>()
     });
     let mut keys = match (by_instance, by_element) {
-        (None, None) => return None,
-        (Some(k), None) | (None, Some(k)) => k,
-        (Some(a), Some(b)) => a.into_iter().filter(|k| b.contains(k)).collect(),
+        (Some(a), Some(b)) => {
+            let b: std::collections::BTreeSet<u64> = b.into_iter().collect();
+            a.into_iter().filter(|k| b.contains(k)).collect()
+        }
+        (Some(a), None) | (None, Some(a)) => a,
+        // Only when neither instance bound is usable is the root tree
+        // expanded: an existing bound already limits the read, and the
+        // post-collection root predicate rejects off-tree instances, so
+        // walking the tree there would only cost a child lookup per
+        // descendant on every shard (#3757 review).
+        (None, None) => query::key_candidates(query::process_instance_key_candidates(
+            &f.root_process_instance_key,
+        ))
+        .map(|roots| instance_trees(&roots, children_of))?,
     };
     keys.sort_unstable();
     keys.dedup();
     Some(keys)
+}
+
+/// Every instance of the call-activity trees rooted at `roots`: the roots
+/// themselves and all their descendants, walked breadth-first down
+/// `children_of`. The visited set makes a (corrupt) cyclic parent edge
+/// terminate instead of looping.
+fn instance_trees(roots: &[u64], children_of: impl Fn(u64) -> Vec<u64>) -> Vec<u64> {
+    let mut seen: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+    let mut frontier: Vec<u64> = roots.to_vec();
+    while let Some(k) = frontier.pop() {
+        if seen.insert(k) {
+            frontier.extend(children_of(k));
+        }
+    }
+    seen.into_iter().collect()
 }
 
 fn wait_state_type_of(details: &models::WaitStateDetails) -> &str {
@@ -41241,6 +39977,23 @@ fn missing_failover_members(members: &[u32], me: u32, present: &[u64]) -> Vec<u3
 /// (`me`) appears among partition `p`'s recovered VOTERS — its durable log is
 /// from when it was a voting member, and restarting it as an observer does
 /// not demote it. Pure, so the decision is unit-tested.
+/// The observer startup guard (ADR 0072, #3719): reads the membership `part`
+/// recovered from the Raft core's own state (not `metrics()`, which can still
+/// be the empty initial snapshot right after `bootstrap_member`) and fails if
+/// it names this observer a voter, or if it cannot be read.
+async fn observer_membership_guard(
+    me: u64,
+    p: u64,
+    part: &crate::raft::RaftPartition,
+) -> Result<(), String> {
+    let voters = part.effective_voter_ids().await.map_err(|e| {
+        format!(
+            "observer node {me} cannot read its recovered Raft membership for partition {p}: {e}"
+        )
+    })?;
+    observer_recovered_as_voter(me, p, &voters).map_or(Ok(()), Err)
+}
+
 fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String> {
     voters.contains(&me).then(|| {
         format!(
@@ -41250,6 +40003,102 @@ fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String
              its Raft data so it rejoins as a fresh learner"
         )
     })
+}
+
+/// What the observer reconciliation loop does on each partition this node
+/// leads (ADR 0072, #3620).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ObserverReconcile {
+    /// Quorum mode: demote observer voters, then (re)add missing learners.
+    Full,
+    /// Leader-durable mode: only demote observer voters. Learner (re)adds,
+    /// promotion and reclaim stay with the leader-durable recovery tick,
+    /// which runs on voting nodes only.
+    DemoteOnly,
+}
+
+/// The observer reconciliation loop's action on this node, or `None` when it
+/// does not run (ADR 0072, #3620). Deliberately independent of whether the
+/// LOCAL node is an observer, and runs in BOTH replication modes: a
+/// stale-voting observer that becomes leader is the only node able to
+/// reconcile (demote itself), and in leader-durable mode the recovery tick
+/// iterates `replica_partitions()` (empty on an observer), so excluding
+/// either would strand it as a voter/leader.
+fn observer_reconcile_action(
+    raft: bool,
+    has_observers: bool,
+    mode: ReplicationMode,
+) -> Option<ObserverReconcile> {
+    if !(raft && has_observers) {
+        return None;
+    }
+    Some(if mode == ReplicationMode::LeaderDurable {
+        ObserverReconcile::DemoteOnly
+    } else {
+        ObserverReconcile::Full
+    })
+}
+
+/// The partitions the observer learner reconciliation scans for ones this
+/// node leads (#3620): every partition it HOSTS a Raft member for. Not
+/// `replica_partitions()`, which is empty on an observer, so a stale-voting
+/// observer that won an election would never reconcile (demote) itself.
+fn observer_learner_reconcile_partitions(topology: &cluster::Topology) -> Vec<u64> {
+    topology.hosted_partitions()
+}
+
+/// Period of the observer reconciliation loop (ADR 0072).
+const OBSERVER_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2000);
+
+/// Upper bound on one partition's observer-demotion membership change (#3620).
+const OBSERVER_DEMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// ADR 0072 serving fence (#3620): whether this node may serve (activate jobs,
+/// tick timers) the partitions it leads. A configured observer never may, so a
+/// stale membership that still has it voting cannot let it propose mutations.
+fn node_may_serve_led_partitions(topology: &cluster::Topology) -> bool {
+    !topology.is_observer(topology.node_id)
+}
+
+/// ADR 0072 membership validation (#3620): the voter set partition leaders
+/// must converge to when a configured `observers` node is among `voters` —
+/// the voters minus every observer — or `None` when no observer votes.
+///
+/// When every voter is an observer (a leader-durable group whose sole former
+/// owner is now an observer and was re-replicated its old membership), voting
+/// is TRANSFERRED to the most caught-up non-observer learner (`learners` is
+/// `(node, matched log index)`; ties go to the lowest id) rather than leaving
+/// the observer voting. Only a learner that has acknowledged the leader's
+/// whole log (`matched >= last_log`, and a non-empty log) is eligible: a
+/// lagging or never-replicated learner is likely unreachable and would leave
+/// the change waiting on a quorum it cannot form. `None` there only when no eligible learner exists, in
+/// which case the caller must fence (log) instead of emptying the voter set.
+/// Pure, so the decision is unit-tested.
+fn voters_without_observers(
+    voters: &[u64],
+    learners: &[(u64, u64)],
+    last_log: u64,
+    observers: &[u32],
+) -> Option<Vec<u64>> {
+    let is_observer = |v: &u64| observers.iter().any(|o| u64::from(*o) == *v);
+    if !voters.iter().any(is_observer) {
+        return None;
+    }
+    let keep: Vec<u64> = voters.iter().copied().filter(|v| !is_observer(v)).collect();
+    if !keep.is_empty() {
+        return Some(keep);
+    }
+    let mut best: Option<(u64, u64)> = None;
+    for &(n, matched) in learners {
+        if is_observer(&n) || voters.contains(&n) || matched == 0 || matched < last_log {
+            continue;
+        }
+        best = match best {
+            Some((bn, bm)) if bm > matched || (bm == matched && bn < n) => Some((bn, bm)),
+            _ => Some((n, matched)),
+        };
+    }
+    best.map(|(n, _)| vec![n])
 }
 
 /// The cluster topology from env, refusing to start on an invalid
@@ -41462,13 +40311,21 @@ async fn internal_listener_guard(
 /// on unchanged — intentionally opt-in, since buffering defeats streaming.
 async fn log_rest(req: axum::extract::Request, next: axum::middleware::Next) -> Response {
     let method = req.method().clone();
-    let uri = req.uri().clone();
+    // Credential-bearing auth routes are logged by path only, without bodies.
+    let (uri, bodies) = nano_server_net::security::console_login::loggable_request(req.uri());
+    let preview = |b: &[u8]| {
+        if bodies {
+            body_preview(b)
+        } else {
+            " [body redacted]".to_string()
+        }
+    };
 
     let (parts, body) = req.into_parts();
     let bytes = axum::body::to_bytes(body, usize::MAX)
         .await
         .unwrap_or_default();
-    tracing::info!(target: "rest", "--> {method} {uri}{}", body_preview(&bytes));
+    tracing::info!(target: "rest", "--> {method} {uri}{}", preview(&bytes));
     let req = axum::extract::Request::from_parts(parts, Body::from(bytes));
 
     let started = std::time::Instant::now();
@@ -41483,7 +40340,7 @@ async fn log_rest(req: axum::extract::Request, next: axum::middleware::Next) -> 
     tracing::info!(
         target: "rest",
         "<-- {method} {uri} {status} ({elapsed:.1?}){}",
-        body_preview(&bytes)
+        preview(&bytes)
     );
     Response::from_parts(parts, Body::from(bytes))
 }
@@ -42883,8 +41740,11 @@ async fn main() {
                 // Publish the resident variable-payload gauge (~1 Hz): an O(N)
                 // per-partition scan at Low priority, decisive attribution of the
                 // burst balloon (resident variables vs in-flight pipeline copies).
-                if tick.is_multiple_of(4) {
-                    metrics::set_resident_var_bytes(engine.resident_variable_bytes_total().await);
+                // A dead partition actor yields `None` (#3670): skip the sample.
+                if tick.is_multiple_of(4)
+                    && let Some(bytes) = engine.resident_variable_bytes_total().await
+                {
+                    metrics::set_resident_var_bytes(bytes);
                 }
                 metrics::set_raft_live_batches(crate::raft::live_batches());
                 metrics::set_raft_live_batch_bytes(crate::raft::live_batch_bytes());
@@ -43010,6 +41870,7 @@ async fn main() {
     // in every other configuration (single node / RF=1 / quorum mode).
     server.spawn_leader_durable_recovery();
     server.spawn_observer_learner_reconcile();
+    server.spawn_observer_definition_mirror();
     server.spawn_deployment_log_reconciler();
     if security_config.file.security.initialization.enabled {
         match identity_init::from_loaded(&security_config) {
@@ -43321,7 +42182,7 @@ async fn main() {
             // hint — waiting jobs, subscribed workers, drain rate, and a
             // starved / under-provisioned / server-bound classification with a
             // suggested worker count. Derived from the same gauges the monitor tick
-            // publishes and the shared advisor the ProcessOS cockpit uses, so the
+            // publishes and the shared advisor the optimization cockpit uses, so the
             // thresholds are computed once (never in TypeScript). A GET
             // observability read, served in observe (read-only) mode too, gated by
             // the console feature + `console_enabled()` like the other reads.
@@ -43407,7 +42268,7 @@ async fn main() {
     // its CORS answer; outside every route, so no current or future route is
     // reachable from the network unauthenticated.
     let listen_ip = listen_ip_or_exit();
-    {
+    let console_login = {
         let gate = build_security_gate_or_exit(&security_config, listen_ip);
         crate::security_gate::install(gate.clone());
         // Console login (#2706): the sign-in routes (exempt in the gate) and,
@@ -43417,6 +42278,8 @@ async fn main() {
             app = app.merge(nano_server_net::security::console_login::router(
                 std::sync::Arc::clone(login),
             ));
+        } else {
+            app = app.merge(nano_server_net::security::console_login::disabled_router());
         }
         crate::security_gate::install_token_claims(
             security_config
@@ -43431,10 +42294,14 @@ async fn main() {
             crate::security_gate::scope_rest_caller,
         ));
         app = nano_server_net::security::gate::apply_gate(app, gate);
-        if let Some(login) = console_login {
-            app = nano_server_net::security::console_login::apply_login_redirect(app, login);
+        if let Some(login) = &console_login {
+            app = nano_server_net::security::console_login::apply_login_redirect_only(
+                app,
+                std::sync::Arc::clone(login),
+            );
         }
-    }
+        console_login
+    };
 
     // One caching policy for every console response (issue #3423). Outside the
     // console access guards, the security gate and the login redirect, so a
@@ -43482,6 +42349,19 @@ async fn main() {
                 tracing::info!("CORS enabled for origins: {}", list.join(", "));
             }
         }
+    }
+
+    // App-origin guard (#2854), outside CORS so a preflight to a non-app
+    // route on the app origin is refused too, not answered by CORS.
+    if let Some(login) = console_login {
+        app = nano_server_net::security::console_login::apply_app_origin_guard(
+            app,
+            &login,
+            // The app-view proxy exists only where the console router is
+            // mounted: otherwise refuse handoffs instead of minting ones that
+            // land on a missing route.
+            cfg!(feature = "console") && obs_config.console_enabled(),
+        );
     }
 
     // Per-route request count + duration for `/metrics` (#3103). Installed
@@ -43767,7 +42647,32 @@ async fn main() {
                     monitor_server.active_worker_cap.load(Ordering::Relaxed) as i64,
                 );
 
-                let activatable = monitor_server.engine.activatable_job_counts().await;
+                // Engine-actor (deepthi) heartbeat per owned partition: the
+                // dead/wedged/idle discriminator for the sustained-load
+                // completion-freeze. Published BEFORE the fallible aggregates
+                // below, so a dead actor (which makes them skip the tick, #3670)
+                // still reports `nanobpm_actor_alive` = 0 instead of a stale 1.
+                let mut any_actor_alive = false;
+                for handle in monitor_server.engine.all() {
+                    let s = handle.stats();
+                    let alive = s.alive.load(std::sync::atomic::Ordering::Relaxed);
+                    any_actor_alive |= alive;
+                    crate::metrics::set_actor_stats(
+                        s.partition,
+                        alive,
+                        s.jobs.load(std::sync::atomic::Ordering::Relaxed),
+                        s.current_job_ms(),
+                        s.hi_depth.load(std::sync::atomic::Ordering::Relaxed),
+                        s.lo_depth.load(std::sync::atomic::Ordering::Relaxed),
+                        s.busy_nanos.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                }
+
+                // A dead partition actor makes the Low-priority aggregates answer
+                // `None` (#3670): skip this tick instead of unwinding the monitor.
+                let Some(activatable) = monitor_server.engine.activatable_job_counts().await else {
+                    continue;
+                };
                 // Refresh the runnable (task-job) backlog the admission gate and
                 // backlog governor read: the total count of task jobs the engine
                 // holds (Created + Activated), summed across owned partitions.
@@ -43777,7 +42682,9 @@ async fn main() {
                 // still seen (activatable alone would miss it). The governor can
                 // pull the cap toward the knee without ever shedding a legitimately
                 // parked population.
-                let runnable = monitor_server.engine.job_backlog().await;
+                let Some(runnable) = monitor_server.engine.job_backlog().await else {
+                    continue;
+                };
                 monitor_server
                     .runnable_backlog
                     .store(runnable, Ordering::Relaxed);
@@ -43882,7 +42789,7 @@ async fn main() {
                 // consumers so the provisioning signal counts both transports.
                 // Always built (not console-gated): the published
                 // `nanobpm_job_type_workers` gauge is a public `/metrics` contract
-                // the ProcessOS advisor reads on any build, so it must not report
+                // the optimization advisor reads on any build, so it must not report
                 // 0 for an active REST-only fleet on a default-feature gateway.
                 let rest_workers = crate::consumers::rest_workers_per_type();
                 let mut current: std::collections::HashSet<String> =
@@ -43927,25 +42834,6 @@ async fn main() {
                 // place (never reimplemented in TypeScript). Console builds only.
                 #[cfg(feature = "console")]
                 crate::provisioning::tick();
-
-                // Engine-actor (deepthi) heartbeat per owned partition: the
-                // dead/wedged/idle discriminator for the sustained-load
-                // completion-freeze.
-                let mut any_actor_alive = false;
-                for handle in monitor_server.engine.all() {
-                    let s = handle.stats();
-                    let alive = s.alive.load(std::sync::atomic::Ordering::Relaxed);
-                    any_actor_alive |= alive;
-                    crate::metrics::set_actor_stats(
-                        s.partition,
-                        alive,
-                        s.jobs.load(std::sync::atomic::Ordering::Relaxed),
-                        s.current_job_ms(),
-                        s.hi_depth.load(std::sync::atomic::Ordering::Relaxed),
-                        s.lo_depth.load(std::sync::atomic::Ordering::Relaxed),
-                        s.busy_nanos.load(std::sync::atomic::Ordering::Relaxed),
-                    );
-                }
 
                 // Drain-stall admission guard (options 3+4): derive the drain
                 // throughput (completions/s) and read the active backlog, fold them
@@ -46360,11 +45248,17 @@ fn offset_page<T>(
         .enumerate()
         .map(|(i, t)| (i as u64, t))
         .collect();
-    let page = query::paginate(keyed, request.as_ref());
-    let mut response = page.response;
-    response.start_cursor = types::Nullable::Null;
-    response.end_cursor = types::Nullable::Null;
-    (response, page.items)
+    let total = i64::try_from(keyed.len()).unwrap_or(i64::MAX);
+    // An offset page carries no cursor, so the positional window always applies.
+    let (start, limit) = query::positional_window(request.as_ref()).unwrap_or((0, 100));
+    let items: Vec<T> = keyed
+        .into_iter()
+        .skip(start)
+        .take(limit)
+        .map(|(_, t)| t)
+        .collect();
+    let response = query::page_response::<u64>(total, None, None);
+    (response, items)
 }
 
 /// Group `(errorMessage, processInstanceKey)` pairs by the message's
@@ -46958,3 +45852,7 @@ fn usage_coverage_start_time(coverage_starts_at: u64) -> Option<chrono::DateTime
         .ok()
         .and_then(chrono::DateTime::from_timestamp_millis)
 }
+
+// Per-family search handlers (ADR 0073). Declared last so every
+// `macro_rules!` above is in textual scope for the moved handlers.
+mod search;

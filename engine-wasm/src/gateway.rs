@@ -1124,6 +1124,15 @@ fn source_failure(e: impl std::fmt::Display) -> Problem {
     Problem::of(ProblemKind::Unavailable, e.to_string())
 }
 
+/// A two-phase search's failure: an invalid page cursor is the client's 400;
+/// anything else is the read source failing.
+fn search_failure<E: std::fmt::Display>(e: nanobpmn_search::SearchError<E>) -> Problem {
+    match e {
+        nanobpmn_search::SearchError::InvalidCursor(c) => Problem::bad_request(c.detail()),
+        other => source_failure(other),
+    }
+}
+
 impl TestEngine {
     /// The JS-free body of `handle()` (host-testable). `headers_json` is a JSON
     /// object of header name → value (empty ⇒ none). Never fails: every
@@ -1513,10 +1522,10 @@ impl TestEngine {
             ),
             Op::SearchUserTasks => {
                 let q = search::<models::UserTaskSearchQuery>(raw)?;
-                ok_json(&nanobpmn_search::user_task::search_user_tasks(
-                    &self.read_model,
-                    q.as_ref(),
-                ))
+                ok_json(
+                    &nanobpmn_search::user_task::search_user_tasks(&self.read_model, q.as_ref())
+                        .map_err(|e| Problem::bad_request(e.detail()))?,
+                )
             }
             Op::SearchProcessInstances => {
                 let q = search::<models::ProcessInstanceSearchQuery>(raw)?;
@@ -1524,7 +1533,8 @@ impl TestEngine {
                     &nanobpmn_search::process_instance::search_process_instances(
                         &self.read_model,
                         q.as_ref(),
-                    ),
+                    )
+                    .map_err(|e| Problem::bad_request(e.detail()))?,
                 )
             }
             Op::SearchVariables => {
@@ -1538,33 +1548,37 @@ impl TestEngine {
                     }
                 };
                 let q = search::<models::VariableSearchQuery>(raw)?;
-                ok_json(&nanobpmn_search::variable::search_variables(
-                    &self.read_model,
-                    truncate,
-                    q.as_ref(),
-                ))
+                ok_json(
+                    &nanobpmn_search::variable::search_variables(
+                        &self.read_model,
+                        truncate,
+                        q.as_ref(),
+                    )
+                    .map_err(|e| Problem::bad_request(e.detail()))?,
+                )
             }
             Op::SearchIncidents => {
                 let q = search::<models::IncidentSearchQuery>(raw)?;
-                ok_json(&nanobpmn_search::incident::search_incidents(
-                    &self.read_model,
-                    q.as_ref(),
-                ))
+                ok_json(
+                    &nanobpmn_search::incident::search_incidents(&self.read_model, q.as_ref())
+                        .map_err(|e| Problem::bad_request(e.detail()))?,
+                )
             }
             Op::SearchAgentInstances => {
                 let q = search::<models::AgentInstanceSearchQuery>(raw)?;
                 let result = self
                     .read_model
                     .with_agent_search_snapshot(|snapshot| {
-                        Ok(nanobpmn_search::agent::search_agent_instances(
+                        Ok(nanobpmn_search::agent::search_agent_instance_page(
                             q.as_ref(),
                             |pushdown| snapshot.summaries(pushdown),
                             |keys| snapshot.by_keys(keys),
                         ))
                     })
                     .map_err(source_failure)?
-                    .map_err(source_failure)?;
-                ok_json(&result)
+                    .map_err(search_failure)?;
+                // Project after the snapshot is released (#3657).
+                ok_json(&result.into_result().map_err(source_failure)?)
             }
             Op::SearchAgentInstanceHistory => {
                 let key = path_key("agentInstanceKey", param(0))?;
@@ -1574,7 +1588,7 @@ impl TestEngine {
                     q.as_ref(),
                     |agent, statuses| self.read_model.try_agent_history_of(agent, statuses),
                 )
-                .map_err(source_failure)?;
+                .map_err(search_failure)?;
                 ok_json(&result)
             }
             Op::Identity(op) => self.identity_op(op, params, raw),
@@ -1623,7 +1637,7 @@ impl TestEngine {
             I::DeleteUser => self.identity_unit(commands::delete_user(param(0))),
             I::SearchUsers => {
                 let q = search::<models::UserSearchQueryRequest>(raw)?;
-                ok_json(&find::search_users(state(), q.as_ref()))
+                ok_json(&find::search_users(state(), q.as_ref()).map_err(shared)?)
             }
             I::CreateGroup => {
                 let req = required_body::<models::GroupCreateRequest>(raw)?;
@@ -1637,7 +1651,7 @@ impl TestEngine {
             I::GetGroup => ok_json(&results::get_group(state(), param(0)).map_err(shared)?),
             I::SearchGroups => {
                 let q = search::<models::GroupSearchQueryRequest>(raw)?;
-                ok_json(&find::search_groups(state(), q.as_ref()))
+                ok_json(&find::search_groups(state(), q.as_ref()).map_err(shared)?)
             }
             I::AssignUserToGroup | I::UnassignUserFromGroup => {
                 self.identity_unit(commands::membership(
@@ -1673,7 +1687,7 @@ impl TestEngine {
             I::DeleteRole => self.identity_unit(commands::delete_role(param(0))),
             I::SearchRoles => {
                 let q = search::<models::RoleSearchQueryRequest>(raw)?;
-                ok_json(&find::search_roles(state(), q.as_ref()))
+                ok_json(&find::search_roles(state(), q.as_ref()).map_err(shared)?)
             }
             I::AssignRoleToGroup => self.identity_unit(commands::membership(
                 true,
@@ -1694,7 +1708,7 @@ impl TestEngine {
             I::GetTenant => ok_json(&results::get_tenant(state(), param(0)).map_err(shared)?),
             I::SearchTenants => {
                 let q = search::<models::TenantSearchQueryRequest>(raw)?;
-                ok_json(&find::search_tenants(state(), q.as_ref()))
+                ok_json(&find::search_tenants(state(), q.as_ref()).map_err(shared)?)
             }
             I::AssignUserToTenant => self.identity_unit(commands::membership(
                 true,
@@ -1717,7 +1731,7 @@ impl TestEngine {
             }
             I::SearchMappingRule => {
                 let q = search::<models::MappingRuleSearchQueryRequest>(raw)?;
-                ok_json(&find::search_mapping_rules(state(), q.as_ref()))
+                ok_json(&find::search_mapping_rules(state(), q.as_ref()).map_err(shared)?)
             }
             I::CreateAuthorization => {
                 let req = required_body::<models::AuthorizationRequest>(raw)?;
@@ -1734,7 +1748,7 @@ impl TestEngine {
             }
             I::SearchAuthorizations => {
                 let q = search::<models::AuthorizationSearchQuery>(raw)?;
-                ok_json(&find::search_authorizations(state(), q.as_ref()))
+                ok_json(&find::search_authorizations(state(), q.as_ref()).map_err(shared)?)
             }
         }
     }

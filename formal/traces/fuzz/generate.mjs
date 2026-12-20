@@ -29,7 +29,7 @@
 //       fail if the committed g-* scenarios drift from the generator (CI)
 //
 // The element vocabulary is weighted towards what nano supports (the
-// processos ELEMENT_KIND_SPECS registry); the ids reuse the corpus id grammar
+// engine-core `ElementKind` registry); the ids reuse the corpus id grammar
 // (formal/corpus/generate.mjs SAFE_ID) so generated models obey the same rules.
 import fs from 'node:fs'
 import path from 'node:path'

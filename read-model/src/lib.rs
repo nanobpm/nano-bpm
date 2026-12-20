@@ -19,6 +19,7 @@
 
 pub mod audit_log;
 mod backend;
+pub mod query;
 mod store;
 
 pub use store::*;

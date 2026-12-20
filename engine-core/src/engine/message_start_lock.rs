@@ -99,9 +99,40 @@ pub(crate) fn admit_deferred_drop(
     }
 }
 
+/// Whether a deferred chunk may start its live successor inline (#3737).
+/// Unbudgeted (`byte_bounded` false, including continuations disabled) it
+/// always may. Under a byte budget the start's output is model-dependent and
+/// cannot be estimated, so only a `fresh` continuation chunk that dropped
+/// nothing (`emitted == 0`) starts it; any other chunk defers it to a fresh
+/// continuation, which then always starts it (forced progress).
+pub(crate) fn admit_live_start(byte_bounded: bool, emitted: usize, fresh: bool) -> bool {
+    !byte_bounded || (emitted == 0 && fresh)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Exhaustive over bounded/unbounded x fresh/releasing x dropped/none.
+    #[test]
+    fn admit_live_start_is_exhaustively_correct() {
+        for bounded in [false, true] {
+            for fresh in [false, true] {
+                for emitted in [0usize, 1, 2, usize::MAX] {
+                    let expected = match (bounded, fresh, emitted) {
+                        (false, _, _) => true,
+                        (true, true, 0) => true,
+                        (true, _, _) => false,
+                    };
+                    assert_eq!(
+                        admit_live_start(bounded, emitted, fresh),
+                        expected,
+                        "bounded={bounded} fresh={fresh} emitted={emitted}"
+                    );
+                }
+            }
+        }
+    }
 
     /// Exhaustive over the decision inputs.
     #[test]
@@ -193,6 +224,25 @@ mod kani_proofs {
             }
         }
         if fresh && emitted == 0 && records > 0 {
+            assert!(admitted);
+        }
+    }
+
+    /// The live-start admission (#3737) never starts a successor inline
+    /// under a byte budget after drops or in the releasing command, and
+    /// always starts it unbudgeted or in a fresh zero-drop chunk.
+    #[kani::proof]
+    fn live_start_admission_is_bounded() {
+        let bounded: bool = kani::any();
+        let emitted: usize = kani::any();
+        let fresh: bool = kani::any();
+        let admitted = admit_live_start(bounded, emitted, fresh);
+        kani::cover!(admitted && bounded);
+        kani::cover!(!admitted && fresh);
+        if bounded && (emitted > 0 || !fresh) {
+            assert!(!admitted);
+        }
+        if !bounded || (fresh && emitted == 0) {
             assert!(admitted);
         }
     }
