@@ -2237,6 +2237,13 @@ impl Engine {
         match command {
             C::CompleteJob { job_key, .. } | C::ThrowJobError { job_key, .. } => {
                 let job = self.state.jobs.get(job_key)?;
+                // An already-settled job (e.g. a listener that completed
+                // before the boundary deferred) falls through to the
+                // handler's idempotent-replay / conflict / not-found checks,
+                // so a retried settlement keeps its answer (#3464 review).
+                if !job.state.is_live() {
+                    return None;
+                }
                 // Only a `canceling` listener's *completion* advances its
                 // chain; a thrown error from it could tear down a nested
                 // error-boundary scope without advancing the chain.
@@ -2303,19 +2310,21 @@ impl Engine {
         if !self.state.boundary_canceling_listeners_latched || scope == 0 {
             return false;
         }
-        self.state.user_tasks.values().any(|t| {
-            t.instance_key == instance_key
-                && t.pending
-                    .as_ref()
-                    .and_then(|p| p.interrupting_boundary.as_ref())
-                    .is_some_and(|d| {
-                        d.element_instance_key == scope
-                            || self.is_ancestor_element_instance(
-                                instance_key,
-                                d.element_instance_key,
-                                scope,
-                            )
-                    })
+        // A deferral always runs its task's `canceling` chain, so walk only
+        // the instance's indexed canceling tasks, never every retained task
+        // (#3464 review).
+        self.state.canceling_user_tasks_of(instance_key).any(|t| {
+            t.pending
+                .as_ref()
+                .and_then(|p| p.interrupting_boundary.as_ref())
+                .is_some_and(|d| {
+                    d.element_instance_key == scope
+                        || self.is_ancestor_element_instance(
+                            instance_key,
+                            d.element_instance_key,
+                            scope,
+                        )
+                })
         })
     }
 

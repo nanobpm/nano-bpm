@@ -379,8 +379,8 @@ fn deferred_task(engine: &Engine, inst: Key) -> crate::state::BoundaryInterruptD
         .state()
         .user_tasks
         .values()
-        .find(|t| t.instance_key == inst)
-        .and_then(|t| t.pending.as_ref()?.interrupting_boundary.clone())
+        .filter(|t| t.instance_key == inst)
+        .find_map(|t| t.pending.as_ref()?.interrupting_boundary.clone())
         .expect("a deferred boundary")
 }
 
@@ -1169,4 +1169,194 @@ fn signal_catch_during_deferral_takes_nothing() {
     let done = finish_cancel_chain(&mut engine);
     assert!(activated(&done, "te"), "{done:?}");
     assert!(completed_via(&engine, inst));
+}
+
+/// Review of #3464: a `creating` listener job settled under a lease BEFORE
+/// its scope froze (the job is retained on the live task) keeps
+/// its idempotent replay answer after the boundary defers, instead of turning
+/// into `JobNotActive` at the deferral gate.
+#[test]
+fn settled_job_replay_during_deferral_stays_idempotent() {
+    let mut engine = Engine::new();
+    let inst = deploy_and_start(
+        &mut engine,
+        vec![one_listener_sub_def_with(|b| {
+            b.user_task("b").with_task_listeners(
+                "b",
+                vec![crate::model::TaskListener {
+                    event_type: crate::model::TaskListenerEventType::Creating,
+                    job_type: "work".to_string(),
+                    retries: None,
+                }],
+            )
+        })
+        .build()
+        .unwrap()],
+    );
+    let activation = engine
+        .apply_command_at(
+            Command::activate_jobs_with_options(
+                "work",
+                "w1",
+                1,
+                60_000,
+                0,
+                crate::JobActivationOptions {
+                    fetch_variables: Vec::new(),
+                    with_lease: true,
+                },
+            ),
+            0,
+        )
+        .unwrap();
+    let (job_key, token) = activation
+        .iter()
+        .find_map(|e| match e {
+            Event::JobActivated {
+                job_key,
+                lease_token: Some(t),
+                ..
+            } => Some((*job_key, t.clone())),
+            _ => None,
+        })
+        .expect("leased job");
+    let settle = || Command::CompleteJob {
+        job_key,
+        attribution: None,
+        lease_token: Some(token.clone()),
+        variables: BTreeMap::new(),
+        adhoc_result: None,
+        task_listener_result: None,
+        business_id: None,
+    };
+    engine.apply_command(settle()).unwrap();
+    let fired = engine.trigger_timers(6_000);
+    assert!(!activated(&fired, "te"), "{fired:?}");
+    assert_eq!(
+        engine.apply_command(settle()).unwrap(),
+        Vec::<Event>::new(),
+        "a retried settlement is an idempotent success"
+    );
+    let done = finish_cancel_chain(&mut engine);
+    assert!(activated(&done, "te"), "{done:?}");
+    assert!(completed_via(&engine, inst));
+}
+
+/// Review of #3464: resolving a nested sub-process's output-mapping incident
+/// while the outer boundary waits on a sibling's `canceling` chain must not
+/// let the drain sweep complete that frozen sub-process or propagate its
+/// outputs.
+#[test]
+fn nested_output_incident_resolution_during_deferral_is_frozen() {
+    let def = one_listener_sub_def_with(|b| {
+        b.sub_process("b", "bs")
+            .start_event("bs")
+            .contained_in("bs", "b")
+            .service_task("bw", "inner-work")
+            .contained_in("bw", "b")
+            .end_event("bse")
+            .contained_in("bse", "b")
+            .connect("bs", "bw")
+            .connect("bw", "bse")
+            .with_io(
+                "b",
+                crate::model::IoMapping {
+                    inputs: Vec::new(),
+                    outputs: vec![crate::model::Mapping {
+                        source: "=assert(bad, bad instance of number) + 1".to_string(),
+                        target: "exported".to_string(),
+                    }],
+                },
+            )
+    })
+    .build()
+    .unwrap();
+    let mut engine = Engine::new();
+    engine.set_boundary_canceling_listeners(true);
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let inst = engine
+        .apply_command_at(
+            Command::create_instance_with("p", vars(&[("bad", Value::Str("oops".into()))])),
+            0,
+        )
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let work = engine.activate_jobs("inner-work", "test-worker", 1, 60_000, 0);
+    assert_eq!(work.len(), 1, "{work:?}");
+    engine
+        .apply_command(Command::complete_job(work[0].key))
+        .unwrap();
+    let incident: Vec<Key> = engine.active_incidents().iter().map(|i| i.key).collect();
+    assert_eq!(incident.len(), 1, "{incident:?}");
+    let fired = engine.trigger_timers(6_000);
+    assert!(!activated(&fired, "te"), "{fired:?}");
+    engine
+        .apply_command(Command::set_variables_scoped(
+            inst,
+            BTreeMap::from([("bad".to_string(), Value::Int(41))]),
+            true,
+        ))
+        .unwrap();
+    let events = engine
+        .apply_command(Command::resolve_incident(incident[0]))
+        .unwrap_or_default();
+    let leaked = events.iter().any(|e| {
+        matches!(e, Event::ElementCompleted { instance_key, element_id, .. }
+            if *instance_key == inst && element_id.as_str() == "b")
+    });
+    assert!(!leaked, "{events:?}");
+    assert!(engine.variables(inst).get("exported").is_none());
+    let done = finish_cancel_chain(&mut engine);
+    assert!(activated(&done, "te"), "{done:?}");
+    assert!(!activated(&done, "e"), "{done:?}");
+    assert!(completed_via(&engine, inst));
+    assert!(engine.variables(inst).get("exported").is_none());
+}
+
+/// Review of #3464: the durable deferral payload
+/// (`PendingUserTaskTransition::interrupting_boundary`) survives a serialized
+/// snapshot and a serialized journal replay. One of two `canceling` chains
+/// drains first; the recovered engine finishes the other and runs the
+/// boundary flow exactly once.
+#[cfg(feature = "serde")]
+#[test]
+fn deferral_survives_serialized_snapshot_and_journal_recovery() {
+    let (mut engine, mut journal) = engine_with(sub_process_def(), true);
+    let inst = start(&mut engine, &mut journal);
+    journal.extend(engine.trigger_timers(10_000));
+    let job = engine.activate_jobs("on-cancel", "test-worker", 1, 60_000, 0);
+    assert_eq!(job.len(), 1, "{job:?}");
+    journal.extend(
+        engine
+            .apply_command(Command::complete_job(job[0].key))
+            .unwrap(),
+    );
+    assert!(!completed_via(&engine, inst), "one chain still running");
+    let deferral = deferred_task(&engine, inst);
+
+    let snapshot_json = serde_json::to_string(&engine.snapshot()).unwrap();
+    let journal_json = serde_json::to_string(&journal).unwrap();
+    let recovered = [
+        Engine::from_snapshot(serde_json::from_str(&snapshot_json).unwrap()),
+        Engine::replay(serde_json::from_str::<Vec<Event>>(&journal_json).unwrap()),
+    ];
+    for mut recovered in recovered {
+        assert_eq!(deferred_task(&recovered, inst), deferral);
+        let jobs = recovered.activate_jobs("on-cancel", "test-worker", 10, 60_000, 0);
+        assert_eq!(jobs.len(), 1, "{jobs:?}");
+        let done = recovered
+            .apply_command(Command::complete_job(jobs[0].key))
+            .unwrap();
+        let te = done
+            .iter()
+            .filter(|e| {
+                matches!(e, Event::ElementActivated { element_id, .. }
+                    if element_id.as_str() == "te")
+            })
+            .count();
+        assert_eq!(te, 1, "{done:?}");
+        assert!(completed_via(&recovered, inst));
+    }
 }
