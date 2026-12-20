@@ -403,3 +403,86 @@ async fn declared_searches_run_on_the_layer() {
     .await;
     assert!(r.page.has_more_total_items);
 }
+
+fn null_before(limit: u16) -> models::SearchQueryPageRequest {
+    models::SearchQueryPageRequest::CursorBackwardPagination(models::CursorBackwardPagination {
+        before: None,
+        limit: Some(limit),
+    })
+}
+
+/// `before: null` is the first page (as `query::paginate` serves it), not the
+/// last, on both migrated routes.
+#[tokio::test]
+async fn null_backward_cursor_returns_the_first_page() {
+    let server = seeded().await;
+    let filter: models::ProcessInstanceFilter =
+        serde_json::from_value(serde_json::json!({"state": "COMPLETED"})).unwrap();
+    let q = |page| models::ProcessInstanceSearchQuery {
+        filter: Some(filter.clone()),
+        sort: None,
+        page: Some(page),
+    };
+    let expected: Vec<String> = nanobpmn_search::process_instance::search_process_instances(
+        &server.read_source(),
+        Some(&q(null_before(2))),
+    )
+    .unwrap()
+    .items
+    .into_iter()
+    .map(|i| i.process_instance_key.0)
+    .collect();
+    let first: Vec<String> = instances(&server, q(cursor_page(None, None, 2)))
+        .await
+        .items
+        .into_iter()
+        .map(|i| i.process_instance_key.0)
+        .collect();
+    let got: Vec<String> = instances(&server, q(null_before(2)))
+        .await
+        .items
+        .into_iter()
+        .map(|i| i.process_instance_key.0)
+        .collect();
+    assert_eq!(got, expected);
+    assert_eq!(got, first);
+
+    let dq = |page| models::ProcessDefinitionSearchQuery {
+        filter: None,
+        sort: None,
+        page: Some(page),
+    };
+    let first: Vec<String> = definitions(&server, dq(cursor_page(None, None, 2)))
+        .await
+        .items
+        .into_iter()
+        .map(|d| d.process_definition_key.0)
+        .collect();
+    let got: Vec<String> = definitions(&server, dq(null_before(2)))
+        .await
+        .items
+        .into_iter()
+        .map(|d| d.process_definition_key.0)
+        .collect();
+    assert_eq!(got, first);
+}
+
+/// The first page of an unfiltered cursor walk (`after: null`) is answered by
+/// the page-bounded keyset read (a flagged lower-bound total), not the
+/// full-load reference.
+#[tokio::test]
+async fn unfiltered_cursor_walk_start_runs_on_the_layer() {
+    let server = seeded().await;
+    let r = instances(
+        &server,
+        models::ProcessInstanceSearchQuery {
+            filter: None,
+            sort: None,
+            page: Some(cursor_page(None, None, 2)),
+        },
+    )
+    .await;
+    assert_eq!(r.items.len(), 2);
+    assert!(r.page.has_more_total_items);
+    assert_eq!(r.page.total_items, 3);
+}

@@ -23,9 +23,11 @@ fn layer_page(
         budget: RowBudget(spec.limit.saturating_add(1)),
         explain: false,
     };
-    let Ok((page, stats)) = s.select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true)) else {
-        return ProbeOutcome::default();
-    };
+    // A query-layer error must fail the bench, never read as an empty
+    // (unbenchmarked) fixture.
+    let (page, stats) = s
+        .select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true))
+        .unwrap_or_else(|e| panic!("{} query-layer probe failed: {e:?}", resource.table));
     let fetched = page
         .items
         .iter()

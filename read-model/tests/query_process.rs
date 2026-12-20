@@ -281,6 +281,38 @@ fn sorted_process_instance_pages_read_the_sort_index() {
     }
 }
 
+#[test]
+fn definition_id_filter_sorted_by_start_date_reads_the_composite_index() {
+    let store = instance_store(&instances());
+    for descending in [true, false] {
+        let spec = QuerySpec {
+            predicates: vec![pred(
+                "processDefinitionId",
+                Op::Eq,
+                vec![Value::Text(instances()[0].def_id.clone())],
+            )],
+            sort: Some(Sort {
+                field: "startDate".into(),
+                descending,
+            }),
+            limit: 50,
+            ..QuerySpec::default()
+        };
+        let plan = store
+            .with_read_conn(|c| explain_spec(c, &PROCESS_INSTANCES, &spec))
+            .unwrap();
+        assert!(
+            plan_uses_index(&plan, "qx_process_instances_definition_id_start_date"),
+            "{plan:?}"
+        );
+        // Bounded work: no full sort of the matches before LIMIT.
+        assert!(
+            !plan.iter().any(|l| l.contains("TEMP B-TREE FOR ORDER BY")),
+            "{plan:?}"
+        );
+    }
+}
+
 #[derive(Clone, Debug)]
 struct Def {
     key: i64,

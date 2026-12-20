@@ -269,7 +269,13 @@ fn keyset_request(
                 Some(query::decode_cursor(c).ok_or(query::InvalidCursor { field: "before" })?)
             }
         };
-        return Ok(Some((before, PageDirection::Before, limit)));
+        // No backward cursor: the first page, as `query::paginate` serves it.
+        let direction = if before.is_some() {
+            PageDirection::Before
+        } else {
+            PageDirection::After
+        };
+        return Ok(Some((before, direction, limit)));
     }
     Ok(query::keyset_window::<u64>(page)?
         .map(|(after, limit)| (after, PageDirection::After, limit)))
@@ -288,6 +294,7 @@ impl ServerImpl {
     /// spec (or its budget), so the caller answers from the reference.
     fn process_key_page(
         &self,
+        route: &str,
         resource: &qx::ResourceDecl,
         mut spec: QuerySpec,
         cursor: Option<Cursor>,
@@ -298,10 +305,12 @@ impl ServerImpl {
             budget: RowBudget(spec.limit.saturating_add(1)),
             explain: false,
         };
-        let (page, _stats) = self
+        let started = std::time::Instant::now();
+        let (page, stats) = self
             .read_source()
             .select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true))
             .ok()?;
+        super::observe_query(route, &stats, started.elapsed());
         let seen = i64::try_from(page.items.len()).unwrap_or(i64::MAX);
         // Exact only when the page holds every match; otherwise the matches
         // seen are a lower bound, flagged by `hasMoreTotalItems`.
@@ -328,8 +337,17 @@ impl ServerImpl {
         );
         let window = page_or_400!(keyset_request(page_request), Resp);
         // The unfiltered default page keeps the reference's O(1) exact total.
+        // Only a positional page: a cursor walk (even its first, `after:
+        // null` page) stays page-bounded on the layer.
         let positional_unfiltered = unfiltered
             && sort_keys.is_empty()
+            && !matches!(
+                page_request,
+                Some(
+                    models::SearchQueryPageRequest::CursorForwardPagination(_)
+                        | models::SearchQueryPageRequest::CursorBackwardPagination(_)
+                )
+            )
             && matches!(window, Some((None, PageDirection::After, _)));
         let plan = match (
             window,
@@ -387,7 +405,12 @@ impl ServerImpl {
                 limit,
             };
             if (cursor_key.is_none() || cursor.is_some())
-                && let Some(page) = self.process_key_page(&PROCESS_INSTANCES, spec, cursor)
+                && let Some(page) = self.process_key_page(
+                    "searchProcessInstances",
+                    &PROCESS_INSTANCES,
+                    spec,
+                    cursor,
+                )
             {
                 let rows: Vec<readstore::ProcessInstanceRow> = page
                     .keys
@@ -533,12 +556,24 @@ impl ServerImpl {
             direction,
             limit,
         };
-        let page = self.process_key_page(&PROCESS_DEFINITIONS, spec, cursor)?;
-        let rows: Vec<readstore::ProcessDefinitionRow> = page
-            .keys
-            .iter()
-            .filter_map(|k| self.store.process_definition_by_key(*k))
-            .collect();
+        let page = self.process_key_page(
+            "searchProcessDefinitions",
+            &PROCESS_DEFINITIONS,
+            spec,
+            cursor,
+        )?;
+        // The layer selects from every shard's projection but the fetch reads
+        // the canonical (deduplicated) copy; under projection lag the two can
+        // disagree. The reference dedups before filtering, so any fetched row
+        // that is missing or fails the filter sends the request to it.
+        let mut rows: Vec<readstore::ProcessDefinitionRow> = Vec::with_capacity(page.keys.len());
+        for k in &page.keys {
+            let row = self.store.process_definition_by_key(*k)?;
+            if filter.is_some_and(|f| !definition_matches(f, &row)) {
+                return None;
+            }
+            rows.push(row);
+        }
         let mut response = query::page_response(
             page.total,
             rows.first().map(|r| r.key),

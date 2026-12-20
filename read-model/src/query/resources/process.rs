@@ -129,6 +129,14 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["process_definition_id"],
         where_clause: None,
     },
+    // `processDefinitionId = ?` ordered by `startDate`: the index drives the
+    // scan in start order, so LIMIT stops it early (only key ties sort).
+    IndexDecl {
+        name: "qx_process_instances_definition_id_start_date",
+        table: "process_instances",
+        columns: &["process_definition_id", "start_date_ms"],
+        where_clause: None,
+    },
     IndexDecl {
         name: "qx_process_instances_has_incident",
         table: "process_instances",
