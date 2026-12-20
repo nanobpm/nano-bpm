@@ -9,6 +9,7 @@ use crate::ActivateElementInstruction;
 // Per-concern test submodules (slice 7 of #1201): each test moved verbatim
 // into the file matching its concern; shared helpers stay here.
 mod adhoc;
+mod adhoc_drain_scaling;
 mod agent_scan_guard;
 mod boundary;
 mod bounds_fuzz;
@@ -28,11 +29,13 @@ mod event_gateway_runtime_latch;
 mod event_gateway_teardown;
 mod event_subprocess;
 mod execution_order;
+mod exporting_phase;
 mod expression_failures;
 mod fanout;
 mod fanout_bytes;
 mod feel_fallbacks;
 mod gateway_subscriptions;
+mod global_task_listeners;
 mod identity;
 mod incidents;
 mod install_deployment_command;
@@ -74,6 +77,7 @@ mod timer_cycle_bounds;
 mod timer_cycle_parity;
 mod timer_due_index;
 mod timers_catch;
+mod usage_ledger;
 mod user_task;
 
 fn linear_with_task() -> ProcessDefinition {
@@ -623,12 +627,15 @@ fn assert_job_index_consistent(engine: &Engine) {
     }
     assert_eq!(
         engine.state().activatable_jobs,
-        expected,
+        expected
+            .into_iter()
+            .map(|(k, v)| (k, v.into()))
+            .collect::<crate::shared_map::SharedMap<_, crate::shared_map::SharedSet<_>>>(),
         "activatable index drifted from jobs"
     );
     assert_eq!(
         engine.state().activated_jobs,
-        expected_activated,
+        expected_activated.into(),
         "activated index drifted from jobs"
     );
     let mut expected_by_instance: BTreeMap<Key, BTreeSet<Key>> = BTreeMap::new();
@@ -640,7 +647,10 @@ fn assert_job_index_consistent(engine: &Engine) {
     }
     assert_eq!(
         engine.state().jobs_by_instance,
-        expected_by_instance,
+        expected_by_instance
+            .into_iter()
+            .map(|(k, v)| (k, v.into()))
+            .collect::<crate::shared_map::SharedMap<_, crate::shared_map::SharedSet<_>>>(),
         "jobs_by_instance index drifted from jobs"
     );
 }
@@ -2527,7 +2537,7 @@ fn adhoc_agent_with_chained_flow_call_activity_tool() -> Vec<ProcessDefinition> 
 /// A parent process whose ad-hoc agent has an UNBOUND `bpmn:callActivity` tool —
 /// a `callActivity` with no `calledElement`/`zeebe:calledElement processId`
 /// (issue #1159). The ad-hoc catalog deliberately supports this shape
-/// (`process_id: None`, round-tripped as `UnboundCall` by `processos`); it names
+/// (`process_id: None`, round-tripped as an unbound call); it names
 /// no callee, so it must pass straight through to completion (its pre-#1159
 /// behaviour), NOT be handed an empty callee that raises a spurious
 /// `CalledElementError`.

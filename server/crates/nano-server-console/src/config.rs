@@ -13,7 +13,7 @@
 //! * **IDE config** ([`ide_config`]) — the language-pack toolchains and the
 //!   external system dependencies they need. Any missing dependency (e.g. Node
 //!   for embedded workers, or `cargo` for the Rust pack) is surfaced with
-//!   OS-aware install guidance, mirroring what ProcessOS does — so a user whose
+//!   OS-aware install guidance, mirroring what the optimization plane does — so a user whose
 //!   Node is not installed is told exactly what to install and why. Language
 //!   packs can extend this panel with their own config fields
 //!   ([`extensions::ConfigField`]).
@@ -450,7 +450,7 @@ pub fn server_config_json(current: SlaMode) -> serde_json::Value {
 const NODE_INSTALL_URL: &str = "https://nodejs.org/en/download";
 
 /// One external toolchain the IDE needs, and whether it is available — the
-/// deps-preflight shape ProcessOS uses so missing tools come with guidance.
+/// deps-preflight shape the optimization plane uses so missing tools come with guidance.
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Dependency {

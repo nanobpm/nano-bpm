@@ -323,6 +323,27 @@ pub enum Command {
         name: String,
         distributed: bool,
     },
+    /// Create a **global user-task listener** (#3277; Zeebe
+    /// `GlobalListenerIntent.CREATE`). Rejected with
+    /// [`crate::EngineError::GlobalTaskListenerAlreadyExists`] when one with
+    /// the id exists — unless `distributed`, which marks a fan-out copy of a
+    /// create/update already validated on the authoritative partition 0: it
+    /// then upserts the full record, idempotent under re-delivery.
+    CreateGlobalTaskListener {
+        listener: crate::global_listeners::GlobalTaskListener,
+        distributed: bool,
+    },
+    /// Replace an existing global task listener (its `source` is preserved).
+    /// Rejected with [`crate::EngineError::GlobalTaskListenerNotFound`] when
+    /// absent. Only processed on the authoritative partition; the fan-out
+    /// carries the result as a `distributed` create upsert.
+    UpdateGlobalTaskListener {
+        listener: crate::global_listeners::GlobalTaskListener,
+    },
+    /// Delete a global task listener. Rejected with
+    /// [`crate::EngineError::GlobalTaskListenerNotFound`] when absent — unless
+    /// `distributed` (a fan-out copy), which is then an idempotent no-op.
+    DeleteGlobalTaskListener { id: String, distributed: bool },
     /// Evaluate a deployed decision on demand — the standalone EvaluateDecision
     /// API (Zeebe `DecisionEvaluation:EVALUATE`). Resolves the decision, evaluates
     /// it against `variables`, and records the evaluation as an
@@ -1369,6 +1390,13 @@ pub enum Command {
     /// a no-op — lenience can never be cleared, so no replica can strand a
     /// leader-local activation its peers never saw.
     SetLenientCompletion { lenient: bool },
+    /// Set this partition's exporting phase (#3276, Zeebe `pauseExporting` /
+    /// `resumeExporting`): see [`crate::ExportingPhase`]. Proposed through
+    /// every partition's own replicated log, so every replica changes phase at
+    /// the same log index. Idempotent: emits
+    /// [`crate::Event::ExportingPhaseSet`] only when the phase changes. Never
+    /// rejected. Additive brand-new variant.
+    SetExportingPhase { phase: crate::ExportingPhase },
     /// Record on the DEPLOYMENT partition (0) that this cluster has crossed
     /// the staged-deployment-install upgrade boundary (#2387). Proposed by
     /// partition 0's leader the first time it stages an install unit, so the
@@ -1823,6 +1851,17 @@ impl Command {
                 | Command::AckResourceDeletionRelease { .. }
                 | Command::FinalizeResourceDeletion { .. }
                 | Command::CompleteDeferredHistoryCleanup { .. }
+                // #3277: a distributed delete copy that finds its record
+                // already gone applies eventlessly; it restates the original
+                // fan-out delete, which may still be awaiting fsync.
+                | Command::DeleteGlobalTaskListener {
+                    distributed: true,
+                    ..
+                }
+                | Command::DeleteClusterVariable {
+                    distributed: true,
+                    ..
+                }
         ) || self.routed_delivery_key().is_some()
     }
 
@@ -1842,6 +1881,10 @@ impl Command {
             Command::CorrelateMessageSubscription { .. }
                 | Command::DispatchStartInstance { .. }
                 | Command::CreateClusterVariable {
+                    distributed: true,
+                    ..
+                }
+                | Command::CreateGlobalTaskListener {
                     distributed: true,
                     ..
                 }
@@ -2016,6 +2059,9 @@ impl Command {
                 h.str(tenant_id.as_deref().unwrap_or(""));
                 h.str(name);
             }
+            Command::CreateGlobalTaskListener { listener, .. }
+            | Command::UpdateGlobalTaskListener { listener } => h.str(&listener.id),
+            Command::DeleteGlobalTaskListener { id, .. } => h.str(id),
             Command::EvaluateDecision { decision, .. } => match decision {
                 DecisionReference::Id(id) => h.str(id),
                 DecisionReference::Key(key) => h.key(*key),
@@ -2227,6 +2273,11 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
+            Command::SetExportingPhase { phase } => h.str(match phase {
+                crate::ExportingPhase::Exporting => "exporting",
+                crate::ExportingPhase::Paused => "paused",
+                crate::ExportingPhase::SoftPaused => "soft_paused",
+            }),
             Command::ActivateDeploymentInstallStaging {} => {}
             Command::RecoverStrandedCompletions {
                 instance_keys,
@@ -2340,6 +2391,9 @@ impl Command {
             Command::CreateClusterVariable { .. } => "create_cluster_variable",
             Command::UpdateClusterVariable { .. } => "update_cluster_variable",
             Command::DeleteClusterVariable { .. } => "delete_cluster_variable",
+            Command::CreateGlobalTaskListener { .. } => "create_global_task_listener",
+            Command::UpdateGlobalTaskListener { .. } => "update_global_task_listener",
+            Command::DeleteGlobalTaskListener { .. } => "delete_global_task_listener",
             Command::EvaluateDecision { .. } => "evaluate_decision",
             Command::CreateInstance { .. } => "create_instance",
             Command::CompleteJob { .. } => Command::COMPLETE_JOB_KIND,
@@ -2391,6 +2445,7 @@ impl Command {
             Command::QuarantineOffheapOrphan { .. } => "quarantine_offheap_orphan",
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
+            Command::SetExportingPhase { .. } => "set_exporting_phase",
             Command::ActivateDeploymentInstallStaging {} => "activate_deployment_install_staging",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
         }
@@ -2483,6 +2538,9 @@ impl Command {
             | Command::FinalizeResourceDeletion { .. }
             | Command::CompleteDeferredHistoryCleanup { .. }
             | Command::DeleteClusterVariable { .. }
+            | Command::CreateGlobalTaskListener { .. }
+            | Command::UpdateGlobalTaskListener { .. }
+            | Command::DeleteGlobalTaskListener { .. }
             | Command::AssignUserTask { .. }
             | Command::UnassignUserTask { .. }
             | Command::UpdateUserTask { .. }
@@ -2517,6 +2575,7 @@ impl Command {
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
+            | Command::SetExportingPhase { .. }
             | Command::ActivateDeploymentInstallStaging { .. }
             | Command::RecoverStrandedCompletions { .. }
             | Command::ContinueFanout { .. } => {}
@@ -2673,6 +2732,13 @@ impl Command {
             Command::DeleteClusterVariable {
                 tenant_id, name, ..
             } => tenant_id.as_ref().map_or(0, |t| t.len() as u64) + name.len() as u64,
+            Command::CreateGlobalTaskListener { listener, .. }
+            | Command::UpdateGlobalTaskListener { listener } => {
+                listener.id.len() as u64
+                    + listener.job_type.len() as u64
+                    + listener.event_types.len() as u64
+            }
+            Command::DeleteGlobalTaskListener { id, .. } => id.len() as u64,
             // An initialization carries the whole initial config (#2701).
             Command::Identity {
                 command: crate::identity::IdentityCommand::Initialize(init),

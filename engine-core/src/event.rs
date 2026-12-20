@@ -323,7 +323,17 @@ pub enum Event {
     /// [`Event::ProcessDeployed`] — is what keeps the spec's
     /// `DeploymentKey: LongKey` (pattern `^-?[0-9]+$`) contract satisfied. An
     /// empty deploymentKey trips `Long.parseLong` in every stock C8 client.
-    DeploymentCreated { deployment_key: Key },
+    DeploymentCreated {
+        deployment_key: Key,
+        /// The definition an identical redeployment returned (#3080): when
+        /// every submitted process is a duplicate of its latest version, no
+        /// [`Event::ProcessDeployed`] follows, so this names the first reused
+        /// definition and the audit entry answers definition filters, as
+        /// Camunda's does. `0` (omitted) otherwise, and on records written
+        /// before #3080. Additive.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_key"))]
+        reused_process_definition_key: Key,
+    },
 
     /// A process definition was registered as part of a deployment. The engine
     /// assigns the `deployment_key` (shared by every resource in the same
@@ -682,6 +692,18 @@ pub enum Event {
         tenant_id: Option<String>,
         name: String,
     },
+    /// A global user-task listener was created (#3277; Zeebe
+    /// `GlobalListenerIntent.CREATED`), or a distributed copy upserted it.
+    GlobalTaskListenerCreated {
+        listener: crate::global_listeners::GlobalTaskListener,
+    },
+    /// A global user-task listener was replaced (Zeebe `UPDATED`); carries
+    /// the full post-update record.
+    GlobalTaskListenerUpdated {
+        listener: crate::global_listeners::GlobalTaskListener,
+    },
+    /// A global user-task listener was deleted (Zeebe `DELETED`).
+    GlobalTaskListenerDeleted { id: String },
 
     /// A new process instance was created (carries a single token at its start
     /// event) with its initial variables. `created_at` is the logical instant
@@ -1389,6 +1411,13 @@ pub enum Event {
         user_task_key: Key,
         instance_key: Key,
         assignee: Option<String>,
+        /// Logical instant of the assignment (the engine's clock reading for
+        /// the command), recorded in the usage ledger as a task-user (TU)
+        /// sighting (#3278). Defaulted to `0` so journals written before this
+        /// field existed still replay; `0` is omitted on write so a legacy
+        /// assignment re-serializes byte-identically (journal hash chain).
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero_u64"))]
+        assigned_at: u64,
     },
     /// A user task's attributes were changed via the update endpoint. Each field
     /// is `Some` only when that attribute was part of the changeset; an empty
@@ -2221,6 +2250,11 @@ pub enum Event {
     /// the same log index, a snapshot carries it and a journal replay restores
     /// it. Additive variant (old journals never contain it).
     LenientCompletionSet { lenient: bool },
+    /// The partition's exporting phase changed (#3276) through a replicated
+    /// [`crate::Command::SetExportingPhase`]. Engine state, so every replica
+    /// holds the same phase at the same log index and a snapshot or replay
+    /// restores it. Additive variant (old journals never contain it).
+    ExportingPhaseSet { phase: crate::ExportingPhase },
     /// A completing call-activity child's output was retained for its
     /// parent's release (#2118). Written just before the child's
     /// `ProcessInstanceCompleted` (which drops the child's variables, ADR
@@ -2299,6 +2333,16 @@ pub enum Event {
     },
     /// A chunked fan-out (#2578) finished: removes its pending continuation.
     FanoutContinuationCleared { partition: u64, key: Key },
+    /// The replay fence of a forced (#3589) teardown continuation (#3558):
+    /// written immediately before the `FanoutContinuationRecorded` of a
+    /// `CancelInstance { forced: true }`. A pre-#3049 build would silently
+    /// drop that record's unknown `forced` flag on journal replay (the
+    /// migrate-by-replay fallback a v11 snapshot routes it to) and resume
+    /// the teardown as an ordinary cancel, running `canceling` listeners
+    /// forced teardown must skip. This variant is unknown to such a build,
+    /// so its replay rejects it as `UnknownVariant` (fail closed) instead.
+    /// Latches `State::fanout_teardown_latched`; no other state change.
+    FanoutTeardownForced { partition: u64, key: Key },
     /// A signal subscription was opened: on a signal intermediate catch event
     /// (the token rests on it) or as a signal boundary on an activity. Signals
     /// correlate by **name only**, so there is no correlation key.
@@ -3426,10 +3470,14 @@ impl Event {
             | Event::ProcessStartTimerFired { .. }
             | Event::RaftEntryApplied { .. }
             | Event::LenientCompletionSet { .. }
+            | Event::ExportingPhaseSet { .. }
             | Event::RoutedDeliveryRecorded { .. }
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
             | Event::ClusterVariableDeleted { .. }
+            | Event::GlobalTaskListenerCreated { .. }
+            | Event::GlobalTaskListenerUpdated { .. }
+            | Event::GlobalTaskListenerDeleted { .. }
             | Event::IdentityChanged { .. }
             | Event::StartInstanceDispatched { .. }
             | Event::ProcessDefinitionSuspensionChanged { .. }
@@ -3453,11 +3501,13 @@ impl Event {
             // Continuation bookkeeping (#2578): the chunks it drives carry
             // their own instance keys.
             | Event::FanoutContinuationRecorded { .. }
-            | Event::FanoutContinuationCleared { .. } => None,
+            | Event::FanoutContinuationCleared { .. }
+            | Event::FanoutTeardownForced { .. } => None,
         }
     }
 
-    /// `true` for the cluster-variable lifecycle events (#1657): keyless and
+    /// `true` for the replicated-configuration lifecycle events — cluster
+    /// variables (#1657) and global task listeners (#3277): keyless and
     /// partition-agnostic, replicated to EVERY partition by the fan-out. Any
     /// recovery path reading an untagged (legacy) journal must broadcast them
     /// to every partition rather than route them by [`Event::owning_partition`]
@@ -3469,6 +3519,9 @@ impl Event {
             Event::ClusterVariableCreated { .. }
                 | Event::ClusterVariableUpdated { .. }
                 | Event::ClusterVariableDeleted { .. }
+                | Event::GlobalTaskListenerCreated { .. }
+                | Event::GlobalTaskListenerUpdated { .. }
+                | Event::GlobalTaskListenerDeleted { .. }
         )
     }
 
@@ -3737,7 +3790,8 @@ impl Event {
             | Event::MessageStartDeferredRemoved { partition, .. }
             | Event::MessageStartLockReleased { partition, .. }
             | Event::FanoutContinuationRecorded { partition, .. }
-            | Event::FanoutContinuationCleared { partition, .. } => *partition,
+            | Event::FanoutContinuationCleared { partition, .. }
+            | Event::FanoutTeardownForced { partition, .. } => *partition,
             // Emitted on the source partition, whose own minted `delivery_key`
             // proves it: `instance_key` is `0` when a suspended definition
             // suppressed the start (no instance minted), so it cannot route.
@@ -3838,7 +3892,7 @@ impl Event {
                 decision_evaluation_key,
                 ..
             } => m = m.max(*decision_evaluation_key),
-            Event::DeploymentCreated { deployment_key } => m = m.max(*deployment_key),
+            Event::DeploymentCreated { deployment_key, .. } => m = m.max(*deployment_key),
             Event::ElementActivating {
                 element_instance_key,
                 ..
@@ -3932,6 +3986,11 @@ impl Event {
             } => {
                 m = m.max(*job_key).max(crate::lease::issued_key(lease_token));
             }
+            // A continuation key may be minted by this partition (a
+            // `DeferredStartDrain`, #3645 r4980592789), so recovery must
+            // advance past it. A foreign key (a broadcast's signal
+            // key) is skipped by the partition-scoped fold.
+            Event::FanoutContinuationRecorded { key, .. } => m = m.max(*key),
             // The recorded key was minted on the SOURCE partition; folding it
             // in is harmless because the allocator fold is partition-scoped
             // (`partition_of(k) == partition_id`), so a foreign key never
@@ -4758,7 +4817,10 @@ mod event_decode_tests {
         let line = r#"{"DeploymentCreated":{"deployment_key":9}}"#;
         assert_eq!(
             decode_event_json(line).expect("valid record decodes"),
-            Event::DeploymentCreated { deployment_key: 9 }
+            Event::DeploymentCreated {
+                deployment_key: 9,
+                reused_process_definition_key: 0
+            }
         );
     }
 

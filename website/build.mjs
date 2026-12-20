@@ -2430,7 +2430,7 @@ function schemasHtml(items) {
     `<h1>Published schemas &amp; namespaces</h1>
 <p><a href="/">← nanobpm.io</a></p>
 <p>The canonical home for the schemas and namespaces published by
-Nano / ProcessOS. Every URL below is generated from its in-repo source of truth on
+Nano. Every URL below is generated from its in-repo source of truth on
 each deploy, so it never drifts from the artifact it names.</p>
 <table>
 <tr><th>Identifier</th><th>Description</th></tr>

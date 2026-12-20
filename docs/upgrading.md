@@ -26,16 +26,36 @@ in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
 that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
 request field on job commands is still accepted.
 
-## Cluster version 13: synchronous message correlation authorization (#3454)
+## Cluster version 16: synchronous message correlation authorization (#3454)
 
-The release that ships #3454 bumps the supported cluster version to **13**
+The release that ships #3454 bumps the supported cluster version to **16**
 (`CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ`, capability
 `message-correlation-authz-v1`). `POST /messages/correlation` is authorized
 against the process it matches, not as a publication. The leader replicates
 such a correlation only once every member advertises the capability, and the
-entry carries cluster version 13. After the first one commits, a
+entry carries cluster version 16. After the first one commits, a
 previous-release binary refuses to start on that log instead of replaying it
 under the publication permission. Roll the whole cluster forward.
+
+## Cluster version 13: reused definition on identical redeployment (#3080)
+
+The release that ships #3080 bumps the supported cluster version to **13**
+(`CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION`, capability
+`deployment-reused-definition-v1`). When every process a deployment submits
+is identical to its latest version, no new version is created; the
+`DeploymentCreated` record now names the first reused definition, so the
+deployment's audit-log entry answers `processDefinitionKey` filters. The
+previous release journals the record without it.
+
+- **While any member runs the previous release**, the leader does not mark
+  entries, and every replica journals the previous release's record.
+- **Once every member advertises `deployment-reused-definition-v1`**, the
+  leader marks each new entry. A marked entry carries cluster version 13, and
+  every replica names the reused definition.
+- **Entries already in the log** keep the previous record on replay.
+
+After the first marked entry commits, a previous-release binary refuses to
+start on that log. Roll the whole cluster forward.
 
 ## Cluster version 12: ad-hoc script tools (#2906)
 
@@ -265,7 +285,11 @@ only peers that present a certificate from the cluster CA, so enable it on
 the `[cluster.mtls]` section on every node first, then restart them together.
 Do not restart one node at a time: a node with mTLS and a node without it
 cannot talk to each other, so a partial rollout splits the cluster. See
-[Cluster security](security/cluster.md#mutual-tls-clustermtls).
+[Cluster security](security/cluster.md#mutual-tls-clustermtls). To move to
+auto-mode mTLS one node at a time instead, roll every node with
+`NANOBPMN_CLUSTER_TLS_ENFORCE=false` first (mTLS enabled, plaintext peers
+still accepted), then roll again without it; see
+[Rolling mTLS rollout](security/cluster.md#rolling-mtls-rollout-enabled-but-not-enforced).
 
 See [Cluster configuration](../README.md#cluster-configuration) for every
 variable.

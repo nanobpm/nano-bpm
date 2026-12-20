@@ -57,4 +57,4 @@ jobs:
         run: >-
           cargo nextest run --run-ignored only --test-threads 1
           -p nanobpm-gateway-rest-server -p nano-server-storage
-          -E 'test(/_rf3::/) or test(/torn_(tail|write)_inside_a_fenced_deletion_batch/)'
+          -E '(test(/_rf3::/) or test(/torn_(tail|write)_inside_a_fenced_deletion_batch/))'

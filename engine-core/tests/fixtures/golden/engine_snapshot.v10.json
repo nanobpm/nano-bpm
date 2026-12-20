@@ -6891,6 +6891,19 @@
         "state": "Created"
       }
     },
+    "usage": {
+      "buckets": {
+        "1699999980000": {
+          "<default>": {
+            "assignees": [],
+            "decision_instances": 4,
+            "process_instances": 21
+          }
+        }
+      },
+      "coverage_starts_at": 0,
+      "untimed_gap": false
+    },
     "user_tasks": {
       "125": {
         "assignee": null,

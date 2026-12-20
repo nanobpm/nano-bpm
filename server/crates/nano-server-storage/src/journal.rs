@@ -26,9 +26,9 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{
-    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstanceSnapshot,
-    JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance, ProcessInstanceState,
-    State, TimerState, UserTaskState, Value, encode_record_json,
+    ActivatedJob, Command, Engine, EngineError, Event, Incident, IncidentState, InstallReceipt,
+    InstanceSnapshot, JobState, Key, MessageSubscriptionState, OrphanKind, ProcessInstance,
+    ProcessInstanceState, State, TimerState, UserTaskState, Value, encode_record_json,
 };
 use tokio::sync::oneshot;
 
@@ -665,6 +665,19 @@ struct SnapshotBlockers {
     suppressed: AtomicU64,
 }
 
+/// Off-actor off-heap validation state behind
+/// [`Journal::streaming_snapshot_and_rotate`] (#3579). The capture does not peek
+/// rows on the engine actor; the off-actor streaming writer reads every row and
+/// records any key it cannot resolve in `signal`, which the next capture
+/// re-peeks (see [`crate::offheap_validation`]).
+#[derive(Default)]
+struct OffheapValidated {
+    signal: crate::offheap_validation::RevalidateSignal,
+    /// Store reads made on the engine actor by capture validation
+    /// (cost-ratchet observability).
+    reads: u64,
+}
+
 /// The engine plus its durable event log.
 pub struct Journal {
     engine: Engine,
@@ -821,6 +834,9 @@ pub struct Journal {
     disk_pressure: &'static crate::disk_pressure::DiskPressure,
     /// Leader-propose reporting of orphans found under replicated apply (#1447).
     orphans: OrphanReporting,
+    /// Off-heap rows a streaming capture already proved present (#3579), so the
+    /// next capture peeks only new rows instead of the whole backlog.
+    offheap_validated: OffheapValidated,
     /// This partition's read-model shard, where a rejected caller-attributed
     /// command records its `FAIL` audit entry (#2705): a rejection journals
     /// no record, so the exported projection never sees it. `None` until
@@ -1902,6 +1918,15 @@ thread_local! {
     pub(crate) static FAIL_AFTER_FLOOR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
+/// Arms the fan-out semantics a journal runs by default (#3558): the #3049
+/// teardown continuations, off in a bare [`Engine`]. A single-node or
+/// log-less journal applies every command locally, so it always runs them; a
+/// replicated journal overrides the flag per entry from the leader's mark.
+fn with_local_fanout_semantics(mut engine: Engine) -> Engine {
+    engine.set_fanout_teardown_continuations(true);
+    engine
+}
+
 impl Journal {
     /// A non-persistent journal: the engine runs purely in memory and nothing is
     /// written. Used for tests and ephemeral runs.
@@ -1913,7 +1938,7 @@ impl Journal {
     /// namespace (see [`nanobpmn_engine_core::partition_of`]).
     pub fn in_memory_partition(partition_id: u64) -> Self {
         Self {
-            engine: Engine::with_partition(partition_id),
+            engine: with_local_fanout_semantics(Engine::with_partition(partition_id)),
             partition_id,
             writer: None,
             writer_thread: None,
@@ -1934,6 +1959,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -1965,7 +1991,7 @@ impl Journal {
             Engine::replay_partition(partition_id, events)
         };
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: None,
             writer_thread: None,
@@ -1986,6 +2012,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2397,7 +2424,7 @@ impl Journal {
         let writer_thread = spawn_writer(seg_active, rx, None)?;
 
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(tx),
             writer_thread: Some(writer_thread),
@@ -2418,6 +2445,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2458,7 +2486,7 @@ impl Journal {
         let writer_thread = spawn_writer(seg_active, rx, None)?;
 
         let journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id: 0,
             writer: Some(tx),
             writer_thread: Some(writer_thread),
@@ -2479,6 +2507,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2527,7 +2556,7 @@ impl Journal {
             Self::replay_verified(partition_id, events)?
         };
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(shared.sender()),
             writer_thread: None,
@@ -2548,6 +2577,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2590,7 +2620,7 @@ impl Journal {
         shared: &SharedWriter,
     ) -> Self {
         let mut journal = Self {
-            engine,
+            engine: with_local_fanout_semantics(engine),
             partition_id,
             writer: Some(shared.sender()),
             writer_thread: None,
@@ -2611,6 +2641,7 @@ impl Journal {
             replicated_apply: false,
             disk_pressure: crate::disk_pressure::global(),
             orphans: OrphanReporting::default(),
+            offheap_validated: OffheapValidated::default(),
             audit_store: None,
             activation_cursor: BTreeMap::new(),
             raft_entry: None,
@@ -2644,9 +2675,18 @@ impl Journal {
     ///
     /// Refused on a fenced journal (#2447): the partition is out of service.
     pub fn install_deployment(&mut self, events: &[Event]) -> Result<(), EngineError> {
+        self.install_deployment_receipt(events).map(|_| ())
+    }
+
+    /// [`install_deployment`](Self::install_deployment), returning the
+    /// engine's [`InstallReceipt`] (#3053) so a peer can report an identity
+    /// sync that merged incompletely instead of acknowledging it.
+    pub fn install_deployment_receipt(
+        &mut self,
+        events: &[Event],
+    ) -> Result<InstallReceipt, EngineError> {
         self.admit_write()?;
-        self.engine.install_deployment(events);
-        Ok(())
+        Ok(self.engine.install_deployment_receipt(events))
     }
 
     /// Installs a deployment seed onto a freshly rebuilt engine, keeping every
@@ -2701,14 +2741,28 @@ impl Journal {
         events: &[Event],
         operation_reference: Option<i64>,
     ) -> Result<Commit, EngineError> {
+        self.install_deployment_durable_receipt(events, operation_reference)
+            .map(|(commit, _)| commit)
+    }
+
+    /// [`install_deployment_durable_ref`](Self::install_deployment_durable_ref),
+    /// also returning the engine's [`InstallReceipt`] (#3053). The events are
+    /// journaled either way: replaying an incomplete merge is the same
+    /// idempotent merge, so recovery never fails on it.
+    pub fn install_deployment_durable_receipt(
+        &mut self,
+        events: &[Event],
+        operation_reference: Option<i64>,
+    ) -> Result<(Commit, InstallReceipt), EngineError> {
         self.admit_write()?;
-        self.engine.install_deployment(events);
+        let receipt = self.engine.install_deployment_receipt(events);
         let deployed: Vec<Event> = events
             .iter()
             .filter(|e| e.is_deployment())
             .cloned()
             .collect();
-        self.persist_with(&Arc::new(deployed), operation_reference)
+        let commit = self.persist_with(&Arc::new(deployed), operation_reference)?;
+        Ok((commit, receipt))
     }
 
     /// Wires the disk-backed variable spill. `budget` is the maximum number of
@@ -4391,6 +4445,14 @@ impl Journal {
     #[cfg(feature = "test-hooks")]
     pub fn set_fanout_cap_ceiling_for_test(&mut self, ceiling: usize) {
         self.engine.set_fanout_cap_ceiling_for_test(ceiling);
+    }
+
+    /// Test-only: lowers every bounded fan-out byte budget this journal's
+    /// engine applies, whatever the entry's mark, so a replicated test can
+    /// split a teardown at small scale (#3558).
+    #[cfg(feature = "test-hooks")]
+    pub fn set_fanout_byte_budget_ceiling_for_test(&mut self, ceiling: u64) {
+        self.engine.set_fanout_byte_budget_ceiling_for_test(ceiling);
     }
 
     #[cfg(feature = "test-hooks")]
@@ -6508,6 +6570,40 @@ impl Journal {
         self.engine.set_adhoc_script_tools(enabled);
     }
 
+    /// Sets, for the NEXT applied command, whether the #3049 fan-out
+    /// teardown continuations run (see
+    /// [`Engine::set_fanout_teardown_continuations`](nanobpmn_engine_core::Engine::set_fanout_teardown_continuations)):
+    /// applied as written on every replica from the entry's mark, so an
+    /// entry written before every member supports them tears down inline
+    /// everywhere. Reset to enabled at the entry boundary, so no local
+    /// command inherits a legacy mark.
+    pub fn set_fanout_teardown_continuations(&mut self, enabled: bool) {
+        self.engine.set_fanout_teardown_continuations(enabled);
+    }
+
+    /// Whether the next applied command runs the #3049 fan-out teardown
+    /// continuations.
+    pub fn fanout_teardown_continuations(&self) -> bool {
+        self.engine.fanout_teardown_continuations()
+    }
+
+    /// Sets whether the next commands name the reused definition on an
+    /// identical redeployment (#3080, see
+    /// [`Engine::set_deployment_reused_definition`](nanobpmn_engine_core::Engine::set_deployment_reused_definition)):
+    /// applied as written on every replica from the entry's mark. Reset to the
+    /// current semantics at the entry boundary.
+    pub fn set_deployment_reused_definition(&mut self, enabled: bool) {
+        self.engine.set_deployment_reused_definition(enabled);
+    }
+
+    /// Sets whether the next commands journal `UserTaskAssigned::assigned_at`
+    /// (#3278, see
+    /// [`Engine::set_usage_assigned_at`](nanobpmn_engine_core::Engine::set_usage_assigned_at)):
+    /// applied as written on every replica from the entry's mark.
+    pub fn set_usage_assigned_at(&mut self, enabled: bool) {
+        self.engine.set_usage_assigned_at(enabled);
+    }
+
     /// The keys of every pending chunked fan-out (#2578), for the standalone
     /// tick to apply one [`continue_fanout`](Self::continue_fanout) per key —
     /// each in its OWN engine-actor turn, so queued client work interleaves
@@ -6627,7 +6723,13 @@ impl Journal {
                 .set_input_bounds(nanobpmn_engine_core::InputBounds::default());
             self.engine.set_adhoc_tool_boundaries(true);
             self.engine.set_adhoc_script_tools(true);
+            self.engine.set_deployment_reused_definition(true);
+            self.engine.set_usage_assigned_at(true);
         }
+        // #3558: a fresh engine (snapshot restore, replacement) starts with
+        // the teardown continuations off; a local command always runs them,
+        // and a replicated entry re-sets them from its mark before applying.
+        self.engine.set_fanout_teardown_continuations(true);
     }
 
     /// Sets the pre-cutover LEGACY lenient-completion host flag (#1661, ADR 0066
@@ -7339,6 +7441,9 @@ impl Journal {
                 .varstore
                 .as_ref()
                 .map(|vs| vs.pin_view(spilled.iter().copied())),
+            // A row the writer cannot resolve requests a full revalidation on
+            // the next capture (#3579).
+            revalidate: Some(self.offheap_validated.signal.clone()),
         };
         Some((
             crate::snapstream::StreamingCapture::deferred(full),
@@ -7528,15 +7633,17 @@ impl Journal {
     /// so the whole cold/spilled set is never resident at once on the local
     /// (non-Raft) snapshot path either.
     ///
-    /// Fail-closed exactly like [`snapshot_and_rotate`](Journal::snapshot_and_rotate):
-    /// every off-heap row is validated **before** the seal, but row-at-a-time and
-    /// dropped immediately (never folded into one in-memory snapshot — that would
-    /// recreate the whole-cold-set peak this path exists to avoid, #1463 review).
-    /// A definitively-absent row is quarantined with its journaled
-    /// `VariablesLost` incident before the seal (#1384), and a proven-absent COLD
-    /// key is excluded from the returned `cold_keys` so the streaming writer does
-    /// not reject the lost row on every tick (which would block snapshots and
-    /// compaction forever).
+    /// Fail-closed like [`snapshot_and_rotate`](Journal::snapshot_and_rotate),
+    /// but without peeking every off-heap row on the engine actor (#3579): the
+    /// off-actor writer reads every row and aborts the write on a missing or
+    /// unreadable one (an incomplete snapshot is never sealed), recording the
+    /// key. The NEXT capture re-peeks that key; a definitively-absent row is
+    /// then quarantined with its journaled `VariablesLost` incident before the
+    /// seal (#1384), together with every other lost row (a full sweep), and a
+    /// proven-absent COLD key is excluded from the returned `cold_keys` so the
+    /// streaming writer does not reject the lost row on every tick (which would
+    /// block snapshots and compaction forever). Rows are peeked one at a time
+    /// and dropped (never folded into one in-memory snapshot, #1463 review).
     ///
     /// **Capture→write races (#1463 review):** the returned store handles are
     /// shared `Arc`s, so a command resuming between the capture and the off-thread
@@ -7575,10 +7682,10 @@ impl Journal {
         crate::snapstream::SpillStores,
         u64,
     )> {
-        // Validate + quarantine row-at-a-time (journaling any `VariablesLost`
-        // incident BEFORE the seal), collecting the cold keys proven ABSENT so
-        // they are excluded from the streaming write. No whole-set fold happens
-        // here — each peeked row is dropped before the next is read.
+        // Re-peek only the rows the last streaming write could not resolve
+        // (#3579), quarantining any lost row (journaling its `VariablesLost`
+        // incident BEFORE the seal) and collecting the cold keys proven ABSENT
+        // so they are excluded from the streaming write.
         // Every phase runs ON the engine actor, so its duration is time no
         // command is served. Log each phase so a stalled drain names the phase
         // it is stuck in (#3270), and warn when the whole capture is slow.
@@ -7629,22 +7736,109 @@ impl Journal {
         Some((capture, cold_keys, stores, covered))
     }
 
-    /// The fail-closed, row-at-a-time off-heap validation behind
+    /// The fail-closed off-heap validation behind
     /// [`streaming_snapshot_and_rotate`](Journal::streaming_snapshot_and_rotate)
-    /// (#1463 review): the streaming counterpart of
-    /// [`try_engine_snapshot_quarantining_with_incidents`](Journal::try_engine_snapshot_quarantining_with_incidents)
-    /// that never materializes the whole cold/spilled set.
-    ///
-    /// Every resident spilled instance and every indexed cold row is peeked
-    /// (read + dropped, never folded into one snapshot). An UNREADABLE row fails
-    /// closed (`None` — abort before the seal, retry next tick). A DEFINITIVELY
-    /// ABSENT row is quarantined and its `VariablesLost` incident journaled
-    /// before the seal (local policy; under replicated apply the capture is
-    /// STRICT — an orphan aborts the rotation, #1384 — but is first handed to
-    /// the leader-propose channel so the loss is reported by a replicated
-    /// incident, #1447). Returns the cold keys proven absent (to be excluded
-    /// from the streaming write).
+    /// (#1463 review, #3579). No row is peeked on the engine actor unless the
+    /// last streaming write failed on one: the writer reads every row off the
+    /// actor and records the failing key. Those keys are re-peeked here and the
+    /// pure kernel [`recheck_decision`](crate::offheap_validation::recheck_decision)
+    /// decides: an UNREADABLE row aborts (`None`, retry next tick); a
+    /// DEFINITIVELY ABSENT row runs the full
+    /// [`sweep`](Journal::sweep_offheap_for_streaming), which quarantines every
+    /// lost row before the seal; otherwise the capture proceeds. Returns the cold
+    /// keys proven absent (to be excluded from the streaming write).
     fn validate_offheap_for_streaming(&mut self) -> Option<Vec<Key>> {
+        use crate::offheap_validation::{Recheck, recheck_decision};
+
+        // Off-actor validation (#3579): the streaming writer reads every row
+        // and records any key it could not resolve. Only those keys are peeked
+        // here; a capture with no writer failure makes no store reads at all.
+        let signalled = self.offheap_validated.signal.take();
+        if signalled.is_empty() {
+            self.fold_succeeded();
+            return Some(Vec::new());
+        }
+        let started = std::time::Instant::now();
+        let mut probes = Vec::with_capacity(signalled.len());
+        let mut unreadable: Option<(Key, String)> = None;
+        for &key in &signalled {
+            let (probe, err) = self.probe_offheap(key);
+            if let (Some(err), None) = (err, unreadable.as_ref()) {
+                unreadable = Some((key, err));
+            }
+            probes.push(probe);
+        }
+        let decision = recheck_decision(&probes);
+        tracing::info!(
+            signalled = signalled.len(),
+            decision = ?decision,
+            elapsed_ms = started.elapsed().as_millis() as u64,
+            "snapshot capture: re-peeked the off-heap rows the last streaming write \
+             could not resolve"
+        );
+        match decision {
+            Recheck::Proceed => {
+                self.fold_succeeded();
+                Some(Vec::new())
+            }
+            Recheck::Abort => {
+                // Keep the keys pending so the retry re-peeks them even if no
+                // writer runs in between.
+                for &key in &signalled {
+                    self.offheap_validated.signal.raise(key);
+                }
+                self.begin_fold();
+                if let Some((key, err)) = unreadable {
+                    self.note_blocker(
+                        key,
+                        Some(&err),
+                        "snapshot: an off-heap row could not be read; aborting this \
+                         snapshot (will retry)",
+                    );
+                }
+                None
+            }
+            Recheck::FullSweep => self.sweep_offheap_for_streaming(),
+        }
+    }
+
+    /// One signalled key's re-peek: whether it is still off-heap, and if so
+    /// whether its row is present, definitively absent, or unreadable (with
+    /// the error).
+    fn probe_offheap(&mut self, key: Key) -> (crate::offheap_validation::Probe, Option<String>) {
+        use crate::offheap_validation::Probe;
+        let spilled = self
+            .engine
+            .instance(key)
+            .is_some_and(|i| i.variables_spilled);
+        let cold = !spilled && self.cold.as_ref().is_some_and(|c| c.index.contains(key));
+        if !spilled && !cold {
+            return (Probe::NotOffheap, None);
+        }
+        self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
+        let peeked = if spilled {
+            self.peek_spilled_variables(key).map(|row| row.is_some())
+        } else {
+            self.peek_cold_instance(key).map(|row| row.is_some())
+        };
+        match peeked {
+            Ok(true) => (Probe::Present, None),
+            Ok(false) => (Probe::Absent, None),
+            Err(err) => (Probe::Unreadable, Some(err)),
+        }
+    }
+
+    /// The full off-heap sweep, run only after a signalled row proved
+    /// definitively absent (a real loss): every resident spilled instance and
+    /// every indexed cold row is peeked (read + dropped), so EVERY lost row is
+    /// quarantined in this one capture. An UNREADABLE row fails closed (`None`
+    /// — abort before the seal, retry next tick). A DEFINITIVELY ABSENT row is
+    /// quarantined and its `VariablesLost` incident journaled before the seal
+    /// (local policy; under replicated apply the capture is STRICT — an orphan
+    /// aborts the rotation, #1384 — but is first handed to the leader-propose
+    /// channel so the loss is reported by a replicated incident, #1447).
+    /// Returns the cold keys proven absent (excluded from the streaming write).
+    fn sweep_offheap_for_streaming(&mut self) -> Option<Vec<Key>> {
         use std::collections::BTreeSet;
         let strict = self.replicated_apply;
         let mut absent_cold: Vec<Key> = Vec::new();
@@ -7652,7 +7846,7 @@ impl Journal {
 
         self.begin_fold();
 
-        // Resident spilled instances: peek each payload (dropped immediately).
+        // Resident spilled instances: peek each new payload (dropped immediately).
         let spilled_keys: Vec<Key> = self
             .engine
             .state()
@@ -7663,8 +7857,9 @@ impl Journal {
             .collect();
         let validate_started = std::time::Instant::now();
         let spilled_total = spilled_keys.len();
-        for (i, key) in spilled_keys.into_iter().enumerate() {
+        for (i, &key) in spilled_keys.iter().enumerate() {
             log_validate_progress("spilled", i, spilled_total, validate_started);
+            self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
             match self.peek_spilled_variables(key) {
                 Ok(Some(_)) => {}
                 Ok(None) if !strict => {
@@ -7708,8 +7903,9 @@ impl Journal {
             .map(|c| c.index.keys().collect())
             .unwrap_or_default();
         let cold_total = cold_keys.len();
-        for (i, key) in cold_keys.into_iter().enumerate() {
+        for (i, &key) in cold_keys.iter().enumerate() {
             log_validate_progress("cold", i, cold_total, validate_started);
+            self.offheap_validated.reads = self.offheap_validated.reads.saturating_add(1);
             match self.peek_cold_instance(key) {
                 Ok(Some(())) => {}
                 Ok(None) if !strict => {
@@ -7742,6 +7938,16 @@ impl Journal {
             }
         }
         self.fold_succeeded();
+        let swept = validate_started.elapsed();
+        let peeks = spilled_total.saturating_add(cold_total);
+        tracing::warn!(
+            spilled_rows = spilled_total,
+            cold_rows = cold_total,
+            lost_rows = orphans.len(),
+            elapsed_ms = swept.as_millis() as u64,
+            per_peek_us = (swept.as_micros() / (peeks.max(1) as u128)) as u64,
+            "snapshot capture: full off-heap sweep on the engine actor after a lost row"
+        );
 
         // Journal the VariablesLost incident for each orphan BEFORE the seal
         // (#1384), mirroring `try_engine_snapshot_quarantining_with_incidents`.
@@ -7759,6 +7965,14 @@ impl Journal {
             self.raise_quarantine_incident(key, "snapshot");
         }
         Some(absent_cold)
+    }
+
+    /// How many off-heap store reads streaming-capture validation has made
+    /// on the engine actor (#3579): the cost-ratchet observable — zero while no
+    /// streaming write has failed, never proportional to the backlog except in
+    /// the full sweep after a lost row.
+    pub fn offheap_validation_reads(&self) -> u64 {
+        self.offheap_validated.reads
     }
 
     /// The seal half of a snapshot rotation, shared by
@@ -8012,6 +8226,39 @@ impl Drop for Journal {
 
 #[cfg(test)]
 mod tests {
+    /// #3558: a local (single-node / log-less) journal always runs the #3049
+    /// fan-out teardown continuations, whichever way its engine was built or
+    /// replaced; a replicated entry's mark overrides them for that entry only
+    /// (an unmarked entry tears down inline, as the previous release did).
+    #[test]
+    fn local_journals_run_fanout_teardown_continuations() {
+        assert!(
+            !Engine::new().fanout_teardown_continuations(),
+            "engine default off"
+        );
+        let mut journal = Journal::in_memory();
+        assert!(journal.fanout_teardown_continuations());
+        assert!(Journal::in_memory_partition(1).fanout_teardown_continuations());
+        assert!(Journal::in_memory_from_events(0, Vec::new()).fanout_teardown_continuations());
+        journal.set_fanout_teardown_continuations(false);
+        assert!(
+            !journal.fanout_teardown_continuations(),
+            "an unmarked entry applies as before"
+        );
+        journal.replace_engine(Engine::new());
+        assert!(
+            journal.fanout_teardown_continuations(),
+            "a replaced engine is re-armed"
+        );
+        journal.set_replicated_apply(true);
+        journal.set_fanout_teardown_continuations(false);
+        journal.set_replicated_apply(true);
+        assert!(
+            journal.fanout_teardown_continuations(),
+            "reset at the entry boundary"
+        );
+    }
+
     // --- #1855: drop bomb on an unwaited pending Commit ---------------------
 
     // The bomb is `cfg!(debug_assertions)`-only, so the panic tests are gated
@@ -14493,6 +14740,103 @@ mod tests {
             "the non-durable spill row was discarded on recovery"
         );
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #3579: capture validation reads nothing on the engine actor until a
+    /// streaming write signals a key; then it re-peeks only that key. A
+    /// signalled row that is present costs one read and quarantines nothing.
+    #[test]
+    fn capture_repeeks_only_signalled_keys() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let varstore = Arc::new(crate::varstore::VarStore::open(None).unwrap());
+        let spill = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_varstore(Arc::clone(&varstore));
+        journal.set_spill(spill, 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut keys = Vec::new();
+        for i in 0..3 {
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+            let events = journal
+                .apply_synced(Command::create_instance_with("demo", vars))
+                .unwrap();
+            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
+        }
+        journal.force_spill_scan();
+        assert!(journal.instance(keys[0]).unwrap().variables_spilled);
+
+        let before = journal.offheap_validation_reads();
+        assert_eq!(journal.validate_offheap_for_streaming(), Some(Vec::new()));
+        assert_eq!(
+            journal.offheap_validation_reads(),
+            before,
+            "no signal, no reads"
+        );
+
+        journal.offheap_validated.signal.raise(keys[1]);
+        assert_eq!(journal.validate_offheap_for_streaming(), Some(Vec::new()));
+        assert_eq!(
+            journal.offheap_validation_reads() - before,
+            1,
+            "only the signalled key is re-peeked"
+        );
+        assert!(journal.quarantined_orphans().is_empty());
+        assert!(
+            journal.offheap_validated.signal.take().is_empty(),
+            "the signal is consumed"
+        );
+    }
+
+    /// #3579: a signalled key whose row is definitively absent triggers the
+    /// full sweep in the same capture, quarantining EVERY lost row (not one
+    /// row per tick), including lost rows the writer never reached.
+    #[test]
+    fn signalled_absent_row_sweeps_and_quarantines_every_lost_row() {
+        use nanobpmn_engine_core::Value;
+
+        let mut journal = Journal::in_memory();
+        let varstore = Arc::new(crate::varstore::VarStore::open(None).unwrap());
+        let spill = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_varstore(Arc::clone(&varstore));
+        journal.set_spill(spill, 0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut keys = Vec::new();
+        for i in 0..3 {
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+            let events = journal
+                .apply_synced(Command::create_instance_with("demo", vars))
+                .unwrap();
+            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
+        }
+        journal.force_spill_scan();
+        // Lose every pending spill row (none were made durable).
+        varstore.discard_pending(&[0]).unwrap();
+
+        // The writer failed on the first key only (it stops at the first).
+        journal.offheap_validated.signal.raise(keys[0]);
+        let before = journal.offheap_validation_reads();
+        assert!(
+            journal.validate_offheap_for_streaming().is_some(),
+            "a local capture quarantines, it does not abort"
+        );
+        assert!(
+            journal.offheap_validation_reads() - before > 1,
+            "the absence escalated to the full sweep"
+        );
+        for key in &keys {
+            assert!(
+                journal.quarantined_orphans().contains(key),
+                "lost row {key} quarantined in this capture"
+            );
+            assert!(!journal.instance(*key).unwrap().variables_spilled);
+        }
     }
 
     // #1331 (lean path): a cold-spilled (wholly off-heap) instance must survive a

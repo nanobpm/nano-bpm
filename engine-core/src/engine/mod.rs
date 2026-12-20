@@ -35,10 +35,12 @@ pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
 mod deploy;
+pub use deploy::InstallReceipt;
 pub(crate) mod drain_watch;
 pub(crate) mod equal_write;
 mod event_gateway_trigger;
 mod event_subprocess;
+pub mod exporting_phase;
 mod expression;
 mod fanout;
 mod fanout_budget;
@@ -51,6 +53,7 @@ pub(crate) mod join_bookkeeping;
 pub(crate) mod join_guard;
 mod lifecycle;
 mod limits;
+pub(crate) mod listener_order;
 mod listeners;
 mod memory;
 pub(crate) mod message_start_lock;
@@ -110,8 +113,9 @@ pub use memory::EngineSnapshot;
 pub use memory::{
     snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
-    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
-    PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
+    PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
+    PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION, PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION,
+    SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
 pub use step_budget::{BudgetScope, MAX_ACTIVATIONS_PER_COMMAND};
@@ -237,6 +241,18 @@ pub struct Engine {
     /// child. Never snapshotted; always 0 in production builds.
     #[cfg(test)]
     pub(crate) resource_scan_count: std::cell::Cell<usize>,
+    /// Test-only probe (#3010): the number of map / index entries every
+    /// probed read examined (fed by every scan probe). Unlike the scan
+    /// counters, a whole-map scan adds the map's size here, so a cost ratchet
+    /// over it turns red on any `O(backlog)` read. Never snapshotted; always 0
+    /// in production builds.
+    #[cfg(test)]
+    pub(crate) entries_examined: std::cell::Cell<usize>,
+    /// Test-only fault injection (#3010): when set, instance completion and
+    /// every [`Engine::instance_resources`] read also scan the whole job map,
+    /// so the cost ratchets can prove they turn red on a full-backlog scan.
+    #[cfg(test)]
+    pub(crate) inject_backlog_scan: std::cell::Cell<bool>,
     /// Test-only count of process instances `cascade_cancel_children` examined
     /// as candidate call-activity children (#1827). The cascade runs on every
     /// command that ends an instance, so it must look up the ended parents'
@@ -356,6 +372,13 @@ pub struct Engine {
     /// current drain, whose next deferred start runs on the next quiescent
     /// pass. Per-command scratch.
     pending_lock_releases: Vec<(String, String)>,
+    /// Per-command scratch for deferred-start drains (#3645): the measured
+    /// `(log length, bytes)` prefix of the command log, so every release in
+    /// every quiescent pass serializes only the newly appended suffix
+    /// (r4982436137), and the dead entries dropped so far, so one command's
+    /// releases share one record cap (r4982436183). Reset by `run_with`.
+    deferred_drain_memo: (usize, u64),
+    deferred_drain_drops: usize,
     /// Still-open persistent subscriptions that took a buffered message and
     /// may take the next one (#1874). Per-command scratch.
     buffer_requeue: VecDeque<Key>,
@@ -444,6 +467,9 @@ pub struct Engine {
     /// Test-only upper bound on [`Self::fanout_cap`] (#2578); `usize::MAX`
     /// in production. Host-local, never persisted.
     fanout_cap_ceiling: usize,
+    /// Test-only upper bound on a bounded [`Self::fanout_byte_budget`]
+    /// (#3558); `u64::MAX` in production. Host-local, never persisted.
+    fanout_byte_budget_ceiling: u64,
     /// The emitted-bytes budget one fan-out chunk is sized under (#2584;
     /// see [`fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`]): a
     /// `BroadcastSignal` chunk takes only as many recipients as their
@@ -452,6 +478,13 @@ pub struct Engine {
     /// (unbounded) for an entry a pre-#2584 leader wrote. Host-set per
     /// command from the Raft entry, never persisted.
     fanout_byte_budget: u64,
+    /// Whether a byte-bounded broadcast chunk tears an interrupting
+    /// recipient's oversized call-activity descendants down through their own
+    /// chunked-cancel continuations before delivering it (#3049; see
+    /// [`fanout_budget::plan_recipient_teardown`]). Off by default: a host
+    /// enables it per command only once every replica applies it alike.
+    /// Host-set, never persisted.
+    fanout_teardown_continuations: bool,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the
@@ -473,6 +506,20 @@ pub struct Engine {
     /// `true` unless a Raft entry says otherwise; host-set per command, never
     /// persisted.
     adhoc_script_tools: bool,
+    /// Whether an all-duplicate deployment names the definition it reused
+    /// on its `DeploymentCreated` (#3080, `CLUSTER_VERSION` 13). `false`
+    /// emits the previous release's record bit-for-bit, so a replicated
+    /// entry written before every member supports it journals identically on
+    /// every replica. `true` unless a Raft entry says otherwise; host-set per
+    /// command, never persisted.
+    deployment_reused_definition: bool,
+    /// Whether a `UserTaskAssigned` event records its `assigned_at` instant
+    /// (#3278, the usage ledger's task-user timestamp). `false` keeps the
+    /// previous release's event bytes (`assigned_at` omitted, i.e. `0`), so a
+    /// replicated entry written before every member supports it journals
+    /// identically on every replica. `true` unless a Raft entry says
+    /// otherwise; host-set per command, never persisted.
+    usage_assigned_at: bool,
     /// The per-instance activation budget (#2301). Always
     /// [`step_budget::MAX_ACTIVATIONS_PER_COMMAND`] outside tests: a host
     /// setting would let replicas of one partition diverge.
@@ -953,6 +1000,11 @@ pub enum EngineError {
         tenant_id: Option<String>,
         name: String,
     },
+    /// `CreateGlobalTaskListener` named an id that already exists (#3277).
+    GlobalTaskListenerAlreadyExists { id: String },
+    /// `UpdateGlobalTaskListener` / `DeleteGlobalTaskListener` named an id
+    /// that does not exist (#3277).
+    GlobalTaskListenerNotFound { id: String },
     /// `DeployProcess` was given a definition whose `start_event` is not among
     /// its elements.
     NoStartEvent { process_id: String },
@@ -1599,6 +1651,12 @@ impl std::fmt::Display for EngineError {
                 None => write!(f, "no global cluster variable named '{name}'"),
                 Some(t) => write!(f, "no cluster variable named '{name}' for tenant '{t}'"),
             },
+            EngineError::GlobalTaskListenerAlreadyExists { id } => {
+                write!(f, "a global listener with id '{id}' already exists")
+            }
+            EngineError::GlobalTaskListenerNotFound { id } => {
+                write!(f, "no global listener with id '{id}'")
+            }
             EngineError::StartEventExpressionInvalid {
                 process_id,
                 element_id,
@@ -2074,6 +2132,8 @@ impl EngineError {
             | EngineError::MessageAlreadyExists { .. }
             | EngineError::MessageRetryMismatch { .. }
             | EngineError::ClusterVariableNotFound { .. }
+            | EngineError::GlobalTaskListenerAlreadyExists { .. }
+            | EngineError::GlobalTaskListenerNotFound { .. }
             | EngineError::NoStartEvent { .. }
             | EngineError::StartEventExpressionInvalid { .. }
             | EngineError::InvalidProcessModel { .. }

@@ -45,6 +45,20 @@ use std::collections::{BTreeMap, BTreeSet};
 pub use permissions::{AuthorizationResourceType, PermissionType};
 pub use validate::{IdentityRejection, RejectionKind};
 
+/// How one identity record folded into an [`IdentityState`] (#3053).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IdentityApply {
+    /// Applied in full (a sync: every entity it carries was taken or is
+    /// covered by a newer local change).
+    Applied,
+    /// Skipped as older than this state: idempotent replay, nothing owed.
+    Stale,
+    /// A whole-state sync merged, but refused an entity this state cannot
+    /// prove it saw deleted (a missed legacy create): the sync is owed again
+    /// from a fresher capture, or a stamped full sync.
+    Incomplete,
+}
+
 /// An engine key (the same `u64` as `crate::Key`; restated here so this
 /// leaf module stays below `state` in the module layering).
 pub type Key = u64;
@@ -789,29 +803,29 @@ pub struct IdentityState {
     pub initialized: bool,
     /// Users by username.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub users: BTreeMap<String, User>,
+    pub users: crate::shared_map::SharedMap<String, User>,
     /// Groups by id.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub groups: BTreeMap<String, NamedEntity>,
+    pub groups: crate::shared_map::SharedMap<String, NamedEntity>,
     /// Roles by id.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub roles: BTreeMap<String, NamedEntity>,
+    pub roles: crate::shared_map::SharedMap<String, NamedEntity>,
     /// Tenants by id.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub tenants: BTreeMap<String, NamedEntity>,
+    pub tenants: crate::shared_map::SharedMap<String, NamedEntity>,
     /// Mapping rules by id.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub mapping_rules: BTreeMap<String, MappingRule>,
+    pub mapping_rules: crate::shared_map::SharedMap<String, MappingRule>,
     /// Authorizations by key. Decoded with [`authorizations_by_key`] so the
     /// state also decodes when a tagged envelope buffers it (#2805).
     #[cfg_attr(
         feature = "serde",
         serde(default, deserialize_with = "authorizations_by_key")
     )]
-    pub authorizations: BTreeMap<Key, Authorization>,
+    pub authorizations: crate::shared_map::SharedMap<Key, Authorization>,
     /// Every membership.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub memberships: BTreeSet<Membership>,
+    pub memberships: crate::shared_map::SharedSet<Membership>,
     /// The replicated enforcement policy (#2827). Off by default, and
     /// omitted when off so states written before it keep their encoding.
     #[cfg_attr(
@@ -837,9 +851,12 @@ pub struct IdentityState {
     /// when empty, so states written before it keep their encoding.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(
+            default,
+            skip_serializing_if = "crate::shared_map::SharedMap::is_empty"
+        )
     )]
-    pub entity_revisions: BTreeMap<String, u64>,
+    pub entity_revisions: crate::shared_map::SharedMap<String, u64>,
     /// The highest revision of a whole-state sync this state installed as
     /// newer than itself (#2803): the full-sync baseline watermark. Unstamped
     /// entities carry no entity revision, so a sync older than this baseline
@@ -859,7 +876,9 @@ pub struct IdentityState {
 /// internally tagged enum (e.g. the falcon `installDeployment` frame) hands
 /// the keys over as strings, which a plain `u64` key refuses.
 #[cfg(feature = "serde")]
-fn authorizations_by_key<'de, D>(d: D) -> Result<BTreeMap<Key, Authorization>, D::Error>
+fn authorizations_by_key<'de, D>(
+    d: D,
+) -> Result<crate::shared_map::SharedMap<Key, Authorization>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
@@ -971,6 +990,14 @@ impl IdentityState {
     /// (#2803), so a delayed sync or delta never rewinds an entity.
     /// Returns whether the record was applied (completely, for a sync).
     pub fn apply(&mut self, record: &IdentityRecord, revision: u64) -> bool {
+        self.apply_outcome(record, revision) == IdentityApply::Applied
+    }
+
+    /// [`apply`](Self::apply), telling a skipped stale record apart from a
+    /// whole-state sync merged incompletely (#3053): the latter refused a
+    /// missing legacy entity, so its deliverer must retry with a fresher
+    /// seed, while a stale record is simply idempotent replay.
+    pub fn apply_outcome(&mut self, record: &IdentityRecord, revision: u64) -> IdentityApply {
         use revision::{admit, Admission, RecordShape};
         // An unstamped seed (captured before the first stamped change, or
         // from an older binary) reaching a state that holds stamped changes
@@ -979,7 +1006,7 @@ impl IdentityState {
         // with no stamped history replaces as before.
         if let IdentityRecord::Synced(state) = record {
             if state.revision == 0 && self.revision != 0 {
-                return self.merge_older_sync(state);
+                return Self::sync_outcome(self.merge_older_sync(state));
             }
         }
         let entity = record.entity_key();
@@ -993,7 +1020,7 @@ impl IdentityState {
         // a legacy change this replica genuinely missed is repaired only by
         // an authoritative full sync.
         if revision == 0 && self.revision != 0 && entity.is_some() {
-            return false;
+            return IdentityApply::Stale;
         }
         let (current, incoming, shape) = match (record, &entity) {
             (IdentityRecord::Synced(state), _) => {
@@ -1019,9 +1046,9 @@ impl IdentityState {
                 // An older whole-state sync still repairs every entity this
                 // state holds no newer change to (#2803).
                 if let IdentityRecord::Synced(state) = record {
-                    return self.merge_older_sync(state);
+                    return Self::sync_outcome(self.merge_older_sync(state));
                 }
-                return false;
+                return IdentityApply::Stale;
             }
         };
         self.fold(record);
@@ -1036,7 +1063,15 @@ impl IdentityState {
             }
             None => self.revision = next,
         }
-        true
+        IdentityApply::Applied
+    }
+
+    fn sync_outcome(complete: bool) -> IdentityApply {
+        if complete {
+            IdentityApply::Applied
+        } else {
+            IdentityApply::Incomplete
+        }
     }
 
     /// Every entity this state holds, as the record creating it, keyed by

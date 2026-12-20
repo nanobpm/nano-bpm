@@ -656,7 +656,9 @@ pub fn set_link_scheme(scheme: &'static str) {
     let _ = LINK_SCHEME.set(scheme);
 }
 
-/// Background sweep removing expired documents, every `interval`.
+/// Background sweep removing expired documents and abandoned staging files,
+/// every `interval`. The first tick fires immediately, so staging files left
+/// by uploads interrupted before a restart are removed at startup.
 pub fn spawn_sweeper(interval: std::time::Duration) {
     tokio::spawn(async move {
         let mut ticker = tokio::time::interval(interval);

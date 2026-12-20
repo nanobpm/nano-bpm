@@ -20,7 +20,7 @@ impl Engine {
     /// Creates an empty engine with an unbounded per-command fan-out
     /// (#2578), for in-process drivers that apply commands directly and run
     /// no tick loop to drain `ContinueFanout` continuations (the wasm
-    /// `TestEngine`, the processos simulators and replay harness). With the
+    /// `TestEngine`, simulators and replay harnesses). With the
     /// default bounded cap such a driver would silently stop a fan-out after
     /// its first chunk.
     pub fn new_unbounded_fanout() -> Self {
@@ -78,6 +78,10 @@ impl Engine {
             #[cfg(test)]
             resource_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
+            entries_examined: std::cell::Cell::new(0),
+            #[cfg(test)]
+            inject_backlog_scan: std::cell::Cell::new(false),
+            #[cfg(test)]
             cascade_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
@@ -95,6 +99,8 @@ impl Engine {
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
+            deferred_drain_memo: (0, 0),
+            deferred_drain_drops: 0,
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
@@ -110,9 +116,13 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+            fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
+            deployment_reused_definition: true,
+            usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -341,7 +351,42 @@ impl Engine {
     /// leader wrote replays unbounded (`u64::MAX`) everywhere; tests lower it
     /// to exercise byte-bounded chunking at small scale.
     pub fn set_fanout_byte_budget(&mut self, budget: u64) {
-        self.fanout_byte_budget = budget;
+        // The legacy marker keeps its meaning; only a bounded budget is
+        // lowered by the test ceiling.
+        self.fanout_byte_budget = if budget == super::fanout::LEGACY_FANOUT_BYTE_BUDGET {
+            budget
+        } else {
+            budget.min(self.fanout_byte_budget_ceiling)
+        };
+    }
+
+    /// Test-only: lowers every bounded fan-out byte budget this engine is
+    /// later given (including the Raft apply loop's per-entry budget; the
+    /// legacy unbounded marker stays), so a replicated test can split a
+    /// teardown with a small model (#3558). Production never sets it.
+    #[cfg(any(test, feature = "test-hooks"))]
+    #[doc(hidden)]
+    pub fn set_fanout_byte_budget_ceiling_for_test(&mut self, ceiling: u64) {
+        self.fanout_byte_budget_ceiling = ceiling;
+        self.set_fanout_byte_budget(self.fanout_byte_budget);
+    }
+
+    /// Enables (#3049) splitting an interrupting signal recipient's
+    /// call-activity descendant teardown that alone exceeds the fan-out byte
+    /// budget into chunked-cancel continuations, so no single command has to
+    /// carry it — and (#3645) draining a released message-start lock's dead
+    /// deferred-start prefix through `DeferredStartDrain` continuations, a
+    /// budgeted slice per command. Off by default: it changes what a `BroadcastSignal` chunk
+    /// emits, so a replicated host may enable it only for entries every
+    /// replica applies the same way.
+    pub fn set_fanout_teardown_continuations(&mut self, enabled: bool) {
+        self.fanout_teardown_continuations = enabled;
+    }
+
+    /// Whether the next command runs the #3049 fan-out teardown
+    /// continuations (see [`Self::set_fanout_teardown_continuations`]).
+    pub fn fanout_teardown_continuations(&self) -> bool {
+        self.fanout_teardown_continuations
     }
 
     /// Test-only: lowers every bounded fan-out cap this engine is later given
@@ -405,12 +450,59 @@ impl Engine {
         self.adhoc_script_tools
     }
 
+    /// Sets whether the NEXT commands name the reused definition on an
+    /// all-duplicate deployment's `DeploymentCreated` (#3080,
+    /// `CLUSTER_VERSION` 13). The Raft apply loop sets it from each
+    /// replicated entry's mark, so an entry written before every member
+    /// supports it journals exactly as the previous release did on every
+    /// replica. Defaults to `true` (the current semantics).
+    pub fn set_deployment_reused_definition(&mut self, enabled: bool) {
+        self.deployment_reused_definition = enabled;
+    }
+
+    /// Whether commands currently name the reused definition (see
+    /// [`Self::set_deployment_reused_definition`]).
+    pub fn deployment_reused_definition(&self) -> bool {
+        self.deployment_reused_definition
+    }
+
+    /// Sets whether the NEXT commands stamp `UserTaskAssigned::assigned_at`
+    /// (#3278). The Raft apply loop sets it from each replicated entry's
+    /// `usage_assigned_at` mark, which the leader sets only once every member
+    /// advertises the capability, so a mixed-version group journals the
+    /// legacy (timestamp-free) assignment bytes on every replica. Defaults to
+    /// `true`.
+    pub fn set_usage_assigned_at(&mut self, enabled: bool) {
+        self.usage_assigned_at = enabled;
+    }
+
+    /// The `assigned_at` a `UserTaskAssigned` emitted now carries (#3278):
+    /// the command's clock reading, or `0` ("unknown", the legacy encoding)
+    /// while [`Self::set_usage_assigned_at`] is off. A gated stamp is never
+    /// `0`: at engine clock 0 it reads `1`, so it cannot collide with the
+    /// legacy "untimed" sentinel. 1 ms stays in the same usage bucket as 0.
+    pub(crate) fn assignment_instant(&self) -> u64 {
+        if self.usage_assigned_at {
+            self.now.max(1)
+        } else {
+            0
+        }
+    }
+
     /// Whether this partition's retained log/snapshot depends on
     /// `adhoc-script-tools-v1` (#2906): a script-task ad-hoc tool definition
     /// was ever deployed or staged here, so a snapshot carries a tool kind a
     /// pre-#2906 peer cannot decode. One-way.
     pub fn adhoc_script_tools_required(&self) -> bool {
         self.state.adhoc_script_tools_latched
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `fanout-teardown-continuations-v1` (#3558): a forced teardown
+    /// continuation was ever recorded here, so a snapshot carries a
+    /// `forced` flag a pre-#3049 peer would silently drop. One-way.
+    pub fn fanout_teardown_continuations_required(&self) -> bool {
+        self.state.fanout_teardown_latched
     }
 
     /// Sets the replicated envelope's `event-gateway-runtime-v1` bit (#2004).
@@ -616,6 +708,11 @@ impl Engine {
         self.state.lenient_completion || self.legacy_lenient_completion
     }
 
+    /// The partition's replicated exporting phase (#3276).
+    pub fn exporting_phase(&self) -> crate::ExportingPhase {
+        self.state.exporting_phase
+    }
+
     /// Whether the REPLICATED lenient-completion flag has been committed (#1661).
     /// One-way: once `true` it stays `true` for the partition's life.
     pub fn replicated_lenient_completion(&self) -> bool {
@@ -643,6 +740,18 @@ impl Engine {
     /// retained log/snapshot still depends on `cluster-variables-v1`.
     pub fn cluster_variables_ever_used(&self) -> bool {
         !self.state.cluster_variables.is_unused()
+    }
+
+    /// The replicated global user-task listeners (#3277).
+    pub fn global_task_listeners(&self) -> &crate::global_listeners::GlobalTaskListenerState {
+        &self.state.global_task_listeners
+    }
+
+    /// Whether this partition has EVER applied a global task-listener create
+    /// (#3277). Sticky across delete and snapshot recovery, so the retained
+    /// log/snapshot keeps requiring `global-task-listeners-v1`.
+    pub fn global_task_listeners_ever_used(&self) -> bool {
+        !self.state.global_task_listeners.is_unused()
     }
 
     /// Whether this partition holds a staged, not-yet-committed deployment
@@ -847,6 +956,10 @@ impl Engine {
             #[cfg(test)]
             resource_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
+            entries_examined: std::cell::Cell::new(0),
+            #[cfg(test)]
+            inject_backlog_scan: std::cell::Cell::new(false),
+            #[cfg(test)]
             cascade_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
@@ -864,6 +977,8 @@ impl Engine {
             timer_holds: BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
+            deferred_drain_memo: (0, 0),
+            deferred_drain_drops: 0,
             buffer_requeue: VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
@@ -879,9 +994,13 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+            fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
+            deployment_reused_definition: true,
+            usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,

@@ -33,7 +33,9 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::backend;
 
 mod audit;
+mod open_waits;
 pub use audit::AuditLogRow;
+pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pages};
 
 /// Monotonic read-model schema version, recorded in `meta(schema_version)`.
 ///
@@ -41,7 +43,7 @@ pub use audit::AuditLogRow;
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 41;
+const SCHEMA_VERSION: i64 = 46;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -137,6 +139,22 @@ const SEQUENCE_FLOWS_BACKFILL_SCHEMA_VERSION: i64 = 41;
 /// `meta` key flagging that the taken-flow tables await a backfill from the
 /// surviving journal at boot (see [`ReadStore::backfill_sequence_flows`]).
 const SEQUENCE_FLOWS_BACKFILL_KEY: &str = "sequence_flows_backfill_pending";
+/// The schema version from which a `FAIL` audit entry is enriched with its
+/// owner's element instance, instance and definition (#3080). A warm store
+/// from before it keeps its export cursor, so the owner creation events that
+/// would trigger the per-event backfill are already below it: the migration
+/// enriches every `FAIL` entry from the live rows once, and flags
+/// [`AUDIT_FAIL_ARCHIVE_BACKFILL_KEY`] for the archived owners.
+const AUDIT_FAIL_ENRICH_SCHEMA_VERSION: i64 = 42;
+/// v45 added `process_instances.end_date_ms` (#3708). A store migrated across
+/// it holds terminal instances with no end instant; the migration backfills
+/// them from their latest element-instance end (else their start), so a
+/// terminal instance never reports a null `endDate`.
+const PROCESS_INSTANCE_END_DATE_SCHEMA_VERSION: i64 = 45;
+/// `meta` key flagging that `FAIL` audit entries still await enrichment from
+/// the terminal archive's owner and instance rows (#3080), done at open once
+/// the archive can be attached.
+const AUDIT_FAIL_ARCHIVE_BACKFILL_KEY: &str = "audit_fail_archive_backfill_pending";
 /// `meta` key flagging that this store's DRG/decision version tables await an
 /// additive backfill from the boot engine snapshot before it resumes
 /// projecting (an upgrade boundary, #1954: see
@@ -170,6 +188,51 @@ const DELETION_RECONCILE_KEY: &str = "deletion_reconcile_pending";
 /// archived later). Absent (`0`) on a store created with the table: complete
 /// coverage. Carried across every schema rebuild, like the tombstones.
 const INSTANCE_HISTORY_DELETION_COVERAGE_KEY: &str = "instance_history_deletion_coverage_from_ms";
+/// `meta` key holding the durable append-order boundary of this store's
+/// instance-history deletion coverage (#3046): the number of entries this
+/// shard's archive manifest held when coverage started. Records of manifest
+/// entries at or below it may predate a tombstone-less deletion; later
+/// entries are covered. Unlike [`INSTANCE_HISTORY_DELETION_COVERAGE_KEY`]'s
+/// wall-clock instant, a manifest position cannot move with the clock, so a
+/// clock rollback across the upgrade cannot let a pre-upgrade record pass.
+///
+/// * [`COVERAGE_BOUNDARY_PENDING`] (`-1`): coverage started in this build, but
+///   the manifest has not been observed since. Every archived record is
+///   uncovered until it is: the first observation's entry count bounds every
+///   pre-upgrade entry from above, so recording it later is still sound.
+/// * `n >= 0`: entries `1..=n` are uncovered, entries after `n` covered.
+/// * absent: complete coverage (instant `0`), or coverage started by an
+///   older build that recorded only the instant. The latter is covered by
+///   nothing (the wall clock cannot bound it) and schema init turns it
+///   pending, so the next manifest observation records a real boundary.
+///
+/// Carried across every schema rebuild, like the instant.
+const INSTANCE_HISTORY_DELETION_BOUNDARY_KEY: &str = "instance_history_deletion_coverage_from_seq";
+/// `meta` key holding the identity (a fingerprint of the configured target)
+/// of the history archive whose manifest
+/// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] was counted in (#3051). The
+/// boundary is a position in that archive only: a restart pointed at a
+/// different archive must not reuse it, so coverage fails closed while the
+/// bound archive ([`ReadStore::bind_instance_history_deletion_coverage_archive`])
+/// differs from it. Carried across every schema rebuild with the boundary.
+const INSTANCE_HISTORY_DELETION_ARCHIVE_KEY: &str = "instance_history_deletion_coverage_archive_id";
+/// `meta` key: the archive this store's instance-history tombstones were
+/// first bound against (#3051 review). Claimed on the first archive binding,
+/// independently of boundary measurement (a fresh, fully covered store never
+/// measures one), and never overwritten: tombstones are reclaimed only while
+/// bound to this archive, so a switch A -> B -> A cannot lose A's tombstones.
+/// Carried across every schema rebuild with the tombstones.
+const INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY: &str = "instance_history_tombstone_archive_id";
+/// Set (to 1) once this shard's tombstones may belong to more than one
+/// archive, or to an unknown one (#3051 review): a legacy store that already
+/// held tombstones when provenance was first claimed, or a binding to an
+/// archive other than the claimed one. Durable and never cleared, so
+/// reclamation stays disabled: a tombstone may be the only thing hiding a
+/// deleted record in an archive this process is not bound to.
+const INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY: &str =
+    "instance_history_tombstone_archive_mixed";
+/// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] value: boundary not yet observed.
+const COVERAGE_BOUNDARY_PENDING: i64 = -1;
 /// `meta` key flagging that `message_start_subscriptions` awaits an
 /// engine-state backfill (see [`ReadStore::backfill_pending_event_waits`]).
 const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
@@ -183,7 +246,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -3077797926269864192;
+const SCHEMA_FINGERPRINT: i64 = 7288126838018602682;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -290,7 +353,8 @@ CREATE TABLE process_instances (
     business_id            TEXT,
     parent_process_instance_key INTEGER,
     parent_element_instance_key INTEGER,
-    suspended_date_ms INTEGER
+    suspended_date_ms INTEGER,
+    end_date_ms INTEGER
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
@@ -731,6 +795,34 @@ CREATE TABLE agent_instances (
     job_lease                 TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX idx_agent_instances_process_instance ON agent_instances(process_instance_key);
+-- Agent-instance search (#3398): `agent_instances` rows carry large prompt
+-- columns (overflow pages), so the search reads its filter/sort columns from
+-- this COVERING index (it holds every real column of `agent_instance_summary_cols`)
+-- and never touches a table row it does not return. Leading `status` makes a
+-- status filter an index search. Pinned by `agent_instance_search_tests`.
+-- `element_instance_keys_json` is deliberately NOT covered (#3674): the array
+-- grows by one key per agent re-entry, so covering it made every index
+-- several times larger (and every scan slower) even for searches that never
+-- filter on it. Only an `elementInstanceKeys` search reads it, from the table.
+CREATE INDEX idx_agent_instances_search ON agent_instances(status, agent_definition_key,
+    process_definition_key, process_definition_id, tenant_id, root_process_instance_key,
+    process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag);
+-- Covering lookups for the process-instance filters (#3398): same column set
+-- as `idx_agent_instances_search`, led by the filtered key, so a
+-- (root) process-instance search never reads a table row either.
+-- `agent_search_indexes_cover_the_summary_columns` pins the column sets.
+CREATE INDEX idx_agent_instances_pi_search ON agent_instances(process_instance_key, status,
+    agent_definition_key, process_definition_key, process_definition_id, tenant_id,
+    root_process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag);
+CREATE INDEX idx_agent_instances_root_search ON agent_instances(root_process_instance_key,
+    status, agent_definition_key, process_definition_key, process_definition_id, tenant_id,
+    process_instance_key, element_instance_key, element_id, creation_date_ms,
+    last_updated_date_ms, completion_date_ms, process_definition_version,
+    process_definition_version_tag);
 CREATE TABLE agent_history (
     agent_history_key          INTEGER PRIMARY KEY,
     agent_instance_key         INTEGER NOT NULL,
@@ -771,6 +863,14 @@ CREATE INDEX idx_agent_history_instance ON agent_history(agent_instance_key);
 CREATE INDEX idx_jobs_instance ON jobs(instance_key);
 CREATE INDEX idx_incidents_instance ON incidents(instance_key);
 CREATE INDEX idx_user_tasks_instance ON user_tasks(instance_key);
+-- Open-row partial indexes backing the wait-states search (#3634): a JOB /
+-- USER_TASK wait state is an open row, so the search reads only the few open
+-- rows instead of every job / task ever projected. The literals are the
+-- `job_state_code(Created | Activated)` / `user_task_state_code(Created)`
+-- codes; `open_wait_rows_read_the_partial_indexes` pins that the queries use
+-- these indexes (a renumbered code would turn them back into table scans).
+CREATE INDEX idx_jobs_open ON jobs(instance_key) WHERE state IN (0, 1);
+CREATE INDEX idx_user_tasks_open ON user_tasks(instance_key) WHERE state = 0;
 CREATE INDEX idx_decision_instances_instance ON decision_instances(instance_key);
 -- Decision-instance deletion (#2478): the by-evaluation lookup, the
 -- per-evaluation retraction (including standalone `instance_key = 0` rows,
@@ -818,6 +918,8 @@ CREATE INDEX idx_audit_logs_process_instance ON audit_logs(process_instance_key)
 CREATE INDEX idx_audit_logs_user_task ON audit_logs(user_task_key);
 CREATE INDEX idx_audit_logs_time ON audit_logs(timestamp_ms, key);
 CREATE INDEX idx_audit_logs_fail_missing_definition ON audit_logs(process_definition_key) WHERE result = 'FAIL' AND process_definition_id IS NULL;
+CREATE INDEX idx_audit_logs_fail_job ON audit_logs(job_key) WHERE result = 'FAIL' AND job_key IS NOT NULL;
+CREATE INDEX idx_audit_logs_fail_user_task ON audit_logs(user_task_key) WHERE result = 'FAIL' AND user_task_key IS NOT NULL;
 ";
 
 // --- read-model schema migration (issue #831) ---
@@ -936,9 +1038,16 @@ impl InstanceCounter {
 }
 
 /// Reads a triggered instance counter, falling back to its live scan if the
-/// counter cannot be installed.
+/// counter cannot be installed. A failed (re)install — e.g. after a rebuild
+/// dropped `process_instances` and its triggers — is logged (#2929), so the
+/// O(n) scan fallback never silently hides it.
 fn instance_count_on(conn: &Connection, which: InstanceCounter) -> usize {
-    counter_on(conn, which).map(|(n, _)| n).unwrap_or_else(|_| {
+    counter_on(conn, which).map(|(n, _)| n).unwrap_or_else(|e| {
+        tracing::warn!(
+            error = %e,
+            "read-model instance counter could not be (re)installed; \
+             falling back to an O(instances) scan"
+        );
         conn.query_row(which.scan_sql(), [], |r| r.get::<_, i64>(0))
             .map(|n| n.max(0) as usize)
             .unwrap_or(0)
@@ -1015,7 +1124,7 @@ fn ensure_active_counter(conn: &Connection) -> rusqlite::Result<()> {
 
 /// Non-destructively brings the live database at `conn` up to [`SCHEMA`]: creates
 /// any missing table, adds any missing column (`ALTER TABLE ADD COLUMN`), and
-/// creates any missing index. Historical numeric lease columns are converted to
+/// creates any missing index (rebuilding one whose definition changed). Historical numeric lease columns are converted to
 /// text without losing their values or any rows. Idempotent: a partially-applied
 /// run is completed on the next open.
 fn reconcile_to_schema(conn: &Connection) -> rusqlite::Result<()> {
@@ -1086,9 +1195,22 @@ fn reconcile_to_schema(conn: &Connection) -> rusqlite::Result<()> {
         }
     }
     for (name, create_sql) in &target.indexes {
-        if !live.indexes.contains_key(name) {
-            ddl.push_str(create_sql);
-            ddl.push_str(";\n");
+        match live.indexes.get(name) {
+            None => {
+                ddl.push_str(create_sql);
+                ddl.push_str(";\n");
+            }
+            // An index whose definition changed in `SCHEMA` (e.g. a column
+            // dropped from a covering index, #3674) is rebuilt: indexes are
+            // derived data, so a stale one would otherwise survive every
+            // upgrade under its old shape, silently.
+            Some(live_sql) if live_sql != create_sql => {
+                ddl.push_str(&format!(
+                    "DROP INDEX \"{}\";\n{create_sql};\n",
+                    name.replace('"', "\"\"")
+                ));
+            }
+            Some(_) => {}
         }
     }
     if !ddl.is_empty() {
@@ -2598,14 +2720,36 @@ fn rebuild_schema_preserving_retractions(
         // database, or one whose table carries no coverage marker (e.g. a
         // failed or interrupted migration created it empty), starts its
         // coverage now: an absent marker is never read as complete coverage.
-        let (instance_tombstones, coverage_from) =
+        // #3046: coverage started here gets a pending append-order boundary;
+        // carried coverage keeps its boundary state (absent included).
+        // #3051: the archive the boundary was counted in is carried with it.
+        // #3051 review: so is the archive the tombstones are bound to.
+        let (tombstone_archive, tombstone_archive_mixed) = if table_exists(conn, "meta")? {
+            (
+                instance_history_tombstone_archive(conn)?,
+                instance_history_tombstone_archive_mixed(conn)?,
+            )
+        } else {
+            (None, false)
+        };
+        let (instance_tombstones, coverage_from, coverage_boundary, coverage_archive) =
             if table_exists(conn, "deleted_process_instances")? {
-                (
-                    instance_history_tombstones(conn)?,
-                    instance_history_deletion_coverage_from(conn)?.unwrap_or_else(now_ms),
-                )
+                let tombstones = instance_history_tombstones(conn)?;
+                match instance_history_deletion_coverage_from(conn)? {
+                    Some(from) => {
+                        let b = instance_history_deletion_boundary(conn)?;
+                        let archive = instance_history_deletion_archive(conn)?;
+                        (
+                            tombstones,
+                            from,
+                            legacy_boundary_upgrade(from, b, archive),
+                            archive,
+                        )
+                    }
+                    None => (tombstones, now_ms(), Some(COVERAGE_BOUNDARY_PENDING), None),
+                }
             } else {
-                (Vec::new(), now_ms())
+                (Vec::new(), now_ms(), Some(COVERAGE_BOUNDARY_PENDING), None)
             };
         // #2705: the incompatible-schema fallback cannot copy rows across
         // a column change, so only same-schema rebuilds keep the audit trail.
@@ -2665,6 +2809,26 @@ fn rebuild_schema_preserving_retractions(
             )?;
         }
         stamp_instance_history_deletion_coverage(conn, coverage_from)?;
+        if let Some(boundary) = coverage_boundary {
+            set_instance_history_deletion_boundary(conn, boundary)?;
+        }
+        if let Some(archive) = coverage_archive {
+            set_instance_history_deletion_archive(conn, archive)?;
+        }
+        // Restored verbatim: the tombstones were re-inserted above, so a
+        // claim here would misread them as legacy (unknown provenance).
+        if let Some(archive) = tombstone_archive {
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, ?2)",
+                params![
+                    INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY,
+                    i64::from_ne_bytes(archive.to_ne_bytes())
+                ],
+            )?;
+        }
+        if tombstone_archive_mixed {
+            set_instance_history_tombstone_archive_mixed(conn)?;
+        }
         for (key, xml) in retained_xml.iter().chain(&referenced_xml) {
             conn.execute(
                 "INSERT OR IGNORE INTO retained_definition_xml (key, xml) VALUES (?1, ?2)",
@@ -2727,6 +2891,26 @@ fn live_definition_xml(conn: &Connection) -> rusqlite::Result<Vec<(i64, String)>
 
 /// The SQL `WHERE` clause restricting a per-instance read to `instance`
 /// (bound as `?1`), or nothing for an unscoped read.
+/// `SELECT` of the open (`Created`/`Activated`) jobs, optionally of one
+/// instance (`?1`). The state predicate is spelled exactly as the
+/// `idx_jobs_open` partial index's `WHERE`, so SQLite can use the index.
+fn open_jobs_sql(scoped: bool) -> String {
+    let (c, a) = (
+        job_state_code(JobState::Created),
+        job_state_code(JobState::Activated),
+    );
+    let scope = if scoped { " AND instance_key = ?1" } else { "" };
+    format!("SELECT {JOB_COLS} FROM jobs WHERE state IN ({c}, {a}){scope}")
+}
+
+/// `SELECT` of the open (`Created`) user tasks, optionally of one instance,
+/// matching the `idx_user_tasks_open` partial index's `WHERE`.
+fn open_user_tasks_sql(scoped: bool) -> String {
+    let c = user_task_state_code(UserTaskState::Created);
+    let scope = if scoped { " AND instance_key = ?1" } else { "" };
+    format!("SELECT {USER_TASK_COLS} FROM user_tasks WHERE state = {c}{scope}")
+}
+
 fn instance_filter(instance: Option<Key>) -> &'static str {
     if instance.is_some() {
         " WHERE instance_key = ?1"
@@ -2855,6 +3039,165 @@ fn stamp_instance_history_deletion_coverage(
         ],
     )?;
     Ok(())
+}
+
+/// The append-order boundary of `conn`'s deletion coverage (#3046,
+/// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`]); `None` when absent.
+fn instance_history_deletion_boundary(conn: &Connection) -> rusqlite::Result<Option<i64>> {
+    conn.query_row(
+        "SELECT v FROM meta WHERE k = ?1",
+        params![INSTANCE_HISTORY_DELETION_BOUNDARY_KEY],
+        |r| r.get(0),
+    )
+    .optional()
+}
+
+/// Writes `conn`'s append-order coverage boundary (#3046) verbatim.
+fn set_instance_history_deletion_boundary(conn: &Connection, v: i64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params![INSTANCE_HISTORY_DELETION_BOUNDARY_KEY, v],
+    )?;
+    Ok(())
+}
+
+/// The archive `conn`'s coverage boundary was counted in (#3051,
+/// [`INSTANCE_HISTORY_DELETION_ARCHIVE_KEY`]); `None` when unset.
+fn instance_history_deletion_archive(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    meta_archive_id(conn, INSTANCE_HISTORY_DELETION_ARCHIVE_KEY)
+}
+
+/// The archive `conn`'s tombstones are bound to
+/// ([`INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY`]); `None` when unclaimed.
+fn instance_history_tombstone_archive(conn: &Connection) -> rusqlite::Result<Option<u64>> {
+    meta_archive_id(conn, INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY)
+}
+
+/// Claims `id` as the tombstones' archive unless one is already recorded;
+/// returns the recorded archive afterwards.
+fn claim_instance_history_tombstone_archive(conn: &Connection, id: u64) -> rusqlite::Result<u64> {
+    // #3051 review: provenance is only known for tombstones written after
+    // the first claim. Existing tombstones at first claim (a legacy store)
+    // or a later binding to another archive make it mixed/unknown.
+    let recorded = instance_history_tombstone_archive(conn)?;
+    let mixed = match recorded {
+        None => {
+            let n: i64 =
+                conn.query_row("SELECT COUNT(*) FROM deleted_process_instances", [], |r| {
+                    r.get(0)
+                })?;
+            n > 0
+        }
+        Some(r) => r != id,
+    };
+    if mixed {
+        set_instance_history_tombstone_archive_mixed(conn)?;
+    }
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (k, v) VALUES (?1, ?2)",
+        params![
+            INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_KEY,
+            i64::from_ne_bytes(id.to_ne_bytes())
+        ],
+    )?;
+    Ok(instance_history_tombstone_archive(conn)?.unwrap_or(id))
+}
+
+/// Whether `conn`'s tombstones may belong to an archive other than the
+/// claimed one ([`INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY`]).
+fn instance_history_tombstone_archive_mixed(conn: &Connection) -> rusqlite::Result<bool> {
+    Ok(conn
+        .query_row(
+            "SELECT 1 FROM meta WHERE k = ?1",
+            params![INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some())
+}
+
+/// Durably marks `conn`'s tombstone provenance mixed/unknown (never cleared).
+fn set_instance_history_tombstone_archive_mixed(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT OR IGNORE INTO meta (k, v) VALUES (?1, 1)",
+        params![INSTANCE_HISTORY_TOMBSTONE_ARCHIVE_MIXED_KEY],
+    )?;
+    Ok(())
+}
+
+/// Reads a bit-preserved archive fingerprint stored under `key` in `meta`.
+fn meta_archive_id(conn: &Connection, key: &str) -> rusqlite::Result<Option<u64>> {
+    let v: Option<i64> = conn
+        .query_row("SELECT v FROM meta WHERE k = ?1", params![key], |r| {
+            r.get(0)
+        })
+        .optional()?;
+    Ok(v.map(|v| u64::from_ne_bytes(v.to_ne_bytes())))
+}
+
+/// Writes the archive `conn`'s coverage boundary was counted in (#3051),
+/// bit-preserving the fingerprint in an SQLite `INTEGER`.
+fn set_instance_history_deletion_archive(conn: &Connection, id: u64) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES (?1, ?2) \
+         ON CONFLICT(k) DO UPDATE SET v = excluded.v",
+        params![
+            INSTANCE_HISTORY_DELETION_ARCHIVE_KEY,
+            i64::from_ne_bytes(id.to_ne_bytes())
+        ],
+    )?;
+    Ok(())
+}
+
+/// The boundary state coverage from `from_ms` with `boundary` should carry
+/// (#3046 review): a timestamp-only (absent) boundary on partial coverage
+/// becomes pending; anything else is kept. Pure.
+/// #3051 review: a counted boundary carrying no archive identity (recorded
+/// before the identity key existed) cannot be tied to any archive, so it is
+/// re-measured: it becomes pending too.
+fn legacy_boundary_upgrade(
+    from_ms: u64,
+    boundary: Option<i64>,
+    counted_in: Option<u64>,
+) -> Option<i64> {
+    match boundary {
+        None if from_ms != 0 => Some(COVERAGE_BOUNDARY_PENDING),
+        Some(b) if from_ms != 0 && b >= 0 && counted_in.is_none() => {
+            Some(COVERAGE_BOUNDARY_PENDING)
+        }
+        b => b,
+    }
+}
+
+/// Whether coverage starting at `from_ms` with append-order `boundary` (#2715,
+/// #3046) covers the archive record of manifest entry `archived_seq`
+/// (1-based; `0` when unknown). Never consults the wall clock. Pure; see
+/// [`INSTANCE_HISTORY_DELETION_BOUNDARY_KEY`] for the boundary states.
+/// A boundary counted in another archive than the one this process is bound
+/// to (`counted_in` vs `bound_to`, #3051), or in no known archive, covers
+/// nothing: its position means nothing in the current archive.
+fn deletion_coverage_covers(
+    from_ms: Option<u64>,
+    boundary: Option<i64>,
+    counted_in: Option<u64>,
+    bound_to: Option<u64>,
+    archived_seq: u64,
+) -> bool {
+    match (from_ms, boundary) {
+        // No marker: unknown coverage, fail closed.
+        (None, _) => false,
+        // Created with the tombstone table: complete coverage.
+        (Some(0), _) => true,
+        // Started by an older build that recorded only the instant: the
+        // wall clock cannot bound pre-upgrade records (#3046 review), so fail
+        // closed until schema init gives it a pending boundary.
+        (Some(_), None) => false,
+        // #3051 review: partial coverage needs a known archive identity that
+        // matches the bound one; an untagged boundary covers nothing.
+        (Some(_), Some(_)) if counted_in.is_none() || counted_in != bound_to => false,
+        (Some(_), Some(b)) => u64::try_from(b).is_ok_and(|b| archived_seq > b),
+    }
 }
 
 /// Copies the engine's deletion tombstones (`state.deleted_resources`) into
@@ -3255,10 +3598,46 @@ fn element_instance_state_from(code: i64) -> ElementInstanceState {
 /// milliseconds) are identical, so the projection code above is unchanged.
 #[cfg(not(target_arch = "wasm32"))]
 fn now_ms() -> u64 {
+    #[cfg(any(test, feature = "test-clock"))]
+    if let Some(fixed) = test_clock::fixed() {
+        return fixed;
+    }
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+/// Test-only observation-time override for [`now_ms`] (#2960 review): pins
+/// the batch clock per thread so fallback-instant tests assert exact values
+/// instead of wall-clock windows (which a backwards clock step breaks).
+#[cfg(all(any(test, feature = "test-clock"), not(target_arch = "wasm32")))]
+mod test_clock {
+    use std::cell::Cell;
+
+    thread_local! {
+        static FIXED: Cell<Option<u64>> = const { Cell::new(None) };
+    }
+
+    pub(super) fn fixed() -> Option<u64> {
+        FIXED.with(Cell::get)
+    }
+
+    /// Sets (or clears, with `None`) this thread's projection clock.
+    pub(crate) fn set(at: Option<u64>) {
+        FIXED.with(|c| c.set(at));
+    }
+}
+
+/// Pins (or, with `None`, releases) the calling thread's projection clock.
+///
+/// Only with the off-by-default `test-clock` feature, for cross-crate tests
+/// that compare two independently projected stores (engine-wasm's search
+/// parity suite): end dates are stamped at projection time, so two stores
+/// built a few milliseconds apart would otherwise disagree (#3708).
+#[cfg(all(feature = "test-clock", not(target_arch = "wasm32")))]
+pub fn set_test_projection_clock(at: Option<u64>) {
+    test_clock::set(at);
 }
 
 /// `wasm32-unknown-unknown` has no platform clock — `std::time::SystemTime::now()`
@@ -3284,6 +3663,14 @@ fn now_ms() -> u64 {
 /// so the live projection and a snapshot reseed (`Job::terminal_end`,
 /// `UserTask::terminal_at`) derive `endTime` / `completionDate` identically,
 /// and every projection of the same log agrees (never its own wall clock).
+/// Whether a process instance has ended, so its row carries `end_date_ms`.
+fn is_terminal_instance(state: ProcessInstanceState) -> bool {
+    matches!(
+        state,
+        ProcessInstanceState::Completed | ProcessInstanceState::Terminated
+    )
+}
+
 fn terminal_instant(event_at: u64, now_ms: u64) -> u64 {
     if event_at != 0 { event_at } else { now_ms }
 }
@@ -3442,6 +3829,10 @@ pub struct ProcessInstanceRow {
     /// `Suspended` state from its presence, and the gateway's `suspendedDate`
     /// result field is read straight from it.
     pub suspended_date_ms: Option<u64>,
+    /// Epoch-milliseconds instant at which this instance reached a terminal
+    /// state (`Completed` / `Terminated`), or `None` while it is running. The
+    /// gateway's `endDate` result field, filter and sort read it (#3708).
+    pub end_date_ms: Option<u64>,
 }
 
 /// Resolves the `rootProcessInstanceKey` for `key` (C8 parity, issue #977) by
@@ -4379,18 +4770,33 @@ fn decode_archive_record_v1(
         .get("instanceKey")
         .and_then(serde_json::Value::as_u64)
         .ok_or(ArchiveDecodeError::Invalid("instanceKey"))?;
-    let tables = match obj.remove("tables") {
+    let mut tables = match obj.remove("tables") {
         Some(serde_json::Value::Object(t)) => t,
         _ => return Err(ArchiveDecodeError::Invalid("tables")),
     };
     if !tables.values().all(serde_json::Value::is_array) {
         return Err(ArchiveDecodeError::Invalid("tables"));
     }
+    normalize_pre_v45_instance_rows(&mut tables);
     Ok(ArchivedInstance {
         format: 1,
         instance_key,
         tables,
     })
+}
+
+/// Records archived before v45 (#3708) have `process_instances` rows without
+/// `end_date_ms`. That column alone is backfilled as `null`; every other
+/// required column stays strictly validated by `decode_rows`.
+fn normalize_pre_v45_instance_rows(tables: &mut serde_json::Map<String, serde_json::Value>) {
+    let Some(serde_json::Value::Array(rows)) = tables.get_mut("process_instances") else {
+        return;
+    };
+    for row in rows {
+        if let serde_json::Value::Object(obj) = row {
+            obj.entry("end_date_ms").or_insert(serde_json::Value::Null);
+        }
+    }
 }
 
 /// Column list for `variables` selects, in the order `map_variable` reads.
@@ -4885,7 +5291,22 @@ fn prune_oldest_terminal(
 /// data. The mutex is independent of the engine lock, so reads never contend
 /// with engine writes.
 pub struct ReadStore {
-    conn: Mutex<Connection>,
+    /// Lazily opened read-only connection a file-backed shard's agent-instance
+    /// search reads through (#3398), so a large candidate scan never holds
+    /// `conn` and unrelated request handlers never queue behind it (WAL lets
+    /// it read concurrently with the exporter). `None` until first use; an
+    /// in-memory store has no path and reads through `conn`.
+    ///
+    /// Declared before `conn` on purpose: fields drop in declaration order,
+    /// so this reader closes first and `conn`, the last connection, can
+    /// checkpoint and remove the `-wal`/`-shm` files on a clean shutdown.
+    search_conn: Mutex<Option<Connection>>,
+    /// Pool of read-only WAL connections backing
+    /// [`Self::with_read_conn`](crate::query::conn) (ADR 0073), so query-layer
+    /// searches never hold `conn`. `None` for an in-memory store, which reads
+    /// through `conn`. Declared before `conn` so its readers close first.
+    pub(crate) read_pool: Option<crate::query::conn::ReadPool>,
+    pub(crate) conn: Mutex<Connection>,
     /// In-process write-coordination lock shared by the two independent SQLite
     /// writers on this shard's WAL file: the exporter (`export`, on `conn`) and
     /// the decoupled adaptive pruner (`adaptive_prune_once`, on the separate
@@ -4899,6 +5320,10 @@ pub struct ReadStore {
     /// acquires it per delete chunk) that neither side is starved; reads
     /// (`page_stats`, request-handler queries) never take it.
     write_lock: Mutex<()>,
+    /// The history archive this process reads and appends to (#3051), as
+    /// bound by [`Self::bind_instance_history_deletion_coverage_archive`];
+    /// `None` until bound.
+    coverage_archive: Mutex<Option<u64>>,
     /// Last active-instance count read under `conn` (#2836). Republished after
     /// every export commit and every blocking count, so `GET /metrics` can
     /// report it via [`Self::active_instance_count_nonblocking`] without
@@ -4921,6 +5346,11 @@ pub struct ReadStore {
     /// model. See [`ReadStore::archive_terminal_instances`] /
     /// [`ReadStore::replay_terminal_archive`].
     archive_path: Option<PathBuf>,
+    /// The database file SQLite resolved for `conn` at open (#3398), or
+    /// `None` for an in-memory database (`:memory:`, `file::memory:` URIs, or
+    /// no path), which SQLite reports with an empty file name. Captured once
+    /// so opening the search connection never takes the shared `conn` mutex.
+    search_file: Option<String>,
 }
 
 /// Result of projecting a batch of events into the read model.
@@ -4934,6 +5364,20 @@ pub struct ExportOutcome {
     /// transitions (never raw event occurrences), re-delivered create/terminal
     /// events contribute zero, so the gauge cannot drift under idempotent replay.
     pub inflight_delta: i64,
+}
+
+/// The file the dedicated agent-search connection may reopen (#3398), or
+/// `None` when searches must read through the shared connection: an
+/// in-memory database (SQLite reports an empty file name), or a `file:` URI
+/// path. A URI can carry open options (`vfs=`, `mode=`, `nolock=`, ...) that
+/// the resolved file name drops, so reopening it could bypass the writer's
+/// locking and lose the consistent-snapshot guarantee.
+fn search_file_for(path: Option<&Path>, resolved: Option<&str>) -> Option<String> {
+    let configured = path?;
+    if configured.to_string_lossy().starts_with("file:") {
+        return None;
+    }
+    resolved.filter(|file| !file.is_empty()).map(str::to_owned)
 }
 
 impl ReadStore {
@@ -4968,6 +5412,7 @@ impl ReadStore {
     /// migrations and is never destructively wiped) and its path is retained.
     fn open_inner(path: Option<&Path>, with_archive: bool) -> rusqlite::Result<Self> {
         let conn = backend::open_connection(path)?;
+        let search_file = search_file_for(path, conn.path());
         let archive_path = match (with_archive, path) {
             (true, Some(p)) => {
                 let ap = Self::terminal_archive_path(p);
@@ -4981,9 +5426,15 @@ impl ReadStore {
         let store = Self {
             conn: Mutex::new(conn),
             write_lock: Mutex::new(()),
+            coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
             archive_path,
+            search_conn: Mutex::new(None),
+            read_pool: search_file.clone().map(|file| {
+                crate::query::conn::ReadPool::new(file, crate::query::conn::read_pool_size())
+            }),
+            search_file,
         };
         store.ensure_schema()?;
         // A persistent store whose schema already matched is opened without any
@@ -4994,10 +5445,17 @@ impl ReadStore {
         if path.is_some() {
             store.check_writable()?;
         }
+        // ADR 0073: each search family's declared indexes, applied idempotently
+        // (outside SCHEMA and the migration list, so families never edit them).
+        {
+            let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
+            crate::query::resources::apply_indexes(&conn)?;
+        }
         // One-time capture of any terminal history that predates the archive, so
         // it is durable from the first boot of this fix (issue #831).
         if with_archive && path.is_some() {
             store.backfill_terminal_archive();
+            store.backfill_fail_entries_from_archive();
             // #1948: finish any archive retraction a crash left queued.
             let conn = store.conn.lock().unwrap_or_else(|e| e.into_inner());
             if let Err(e) = drain_archive_retractions(&conn, store.archive_path.as_deref()) {
@@ -5115,6 +5573,51 @@ impl ReadStore {
         Ok(())
     }
 
+    /// Enriches `FAIL` audit entries from the terminal archive's owner and
+    /// instance rows once, after a migration across
+    /// [`AUDIT_FAIL_ENRICH_SCHEMA_VERSION`] flagged it (#3080). A failure
+    /// keeps the flag, so the next open retries.
+    fn backfill_fail_entries_from_archive(&self) {
+        let Some(archive) = self.archive_path.as_deref() else {
+            return;
+        };
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let pending = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![AUDIT_FAIL_ARCHIVE_BACKFILL_KEY],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+            .is_some_and(|v| v != 0);
+        if !pending {
+            return;
+        }
+        let res = (|| -> rusqlite::Result<()> {
+            if archive.exists() {
+                attach_archive(&conn, archive)?;
+                let r = audit::backfill_all_fail_entries_from(&conn, "terminal_archive");
+                let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
+                r?;
+            }
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                params![AUDIT_FAIL_ARCHIVE_BACKFILL_KEY],
+            )?;
+            Ok(())
+        })();
+        if let Err(e) = res {
+            tracing::warn!(
+                error = %e,
+                "failed to enrich FAIL audit entries from the terminal archive (#3080); \
+                 retried at the next open"
+            );
+        }
+    }
+
     fn ensure_schema(&self) -> rusqlite::Result<()> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         Self::ensure_schema_on(&conn)
@@ -5151,8 +5654,39 @@ impl ReadStore {
         // tombstones can never learn about. Start its coverage now, before the
         // already-current fast path and before any reconcile, so no path reads
         // a missing marker as complete coverage.
+        // #3046: its append-order boundary is recorded once the archive
+        // manifest is next observed; until then nothing archived is covered.
         if table_exists(conn, "meta")? && instance_history_deletion_coverage_from(conn)?.is_none() {
-            stamp_instance_history_deletion_coverage(conn, now_ms())?;
+            // Pending boundary first, both in one savepoint: an interruption
+            // must never leave the instant stamped without the boundary, or a
+            // reopen would skip this and fall back to timestamp-only coverage.
+            conn.execute_batch("SAVEPOINT deletion_coverage_init")?;
+            let init = set_instance_history_deletion_boundary(conn, COVERAGE_BOUNDARY_PENDING)
+                .and_then(|_| stamp_instance_history_deletion_coverage(conn, now_ms()));
+            match init {
+                Ok(_) => conn.execute_batch("RELEASE deletion_coverage_init")?,
+                Err(e) => {
+                    let _ = conn.execute_batch(
+                        "ROLLBACK TO deletion_coverage_init; RELEASE deletion_coverage_init",
+                    );
+                    return Err(e);
+                }
+            }
+        }
+        // #3046 review: coverage started by a timestamp-only build has an
+        // instant but no boundary; give it a pending one, so the next manifest
+        // observation bounds its pre-upgrade records by position. Complete
+        // coverage (instant 0) needs none.
+        if table_exists(conn, "meta")?
+            && let Some(from) = instance_history_deletion_coverage_from(conn)?
+        {
+            let b = instance_history_deletion_boundary(conn)?;
+            let archive = instance_history_deletion_archive(conn)?;
+            if let Some(nb) = legacy_boundary_upgrade(from, b, archive)
+                && Some(nb) != b
+            {
+                set_instance_history_deletion_boundary(conn, nb)?;
+            }
         }
         if stored_version == Some(SCHEMA_VERSION) {
             return Ok(());
@@ -5164,6 +5698,14 @@ impl ReadStore {
         // below-floor recovery then reprojects live instances from the engine
         // snapshot. Additive evolution (the common case) never reaches this.
         if let Err(migrate_err) = reconcile_to_schema(conn) {
+            // A resource failure (disk/page quota full, I/O error, out of
+            // memory, lock contention) says nothing about schema
+            // compatibility. Rebuilding then could succeed on emptied tables
+            // and reset `exported_position`, losing history the compacted
+            // journal cannot replay: surface the error instead (#3398).
+            if is_resource_error(&migrate_err) {
+                return Err(migrate_err);
+            }
             tracing::warn!(
                 error = %migrate_err,
                 "read-model schema could not be additively migrated to the current \
@@ -5333,6 +5875,28 @@ impl ReadStore {
                 params![SEQUENCE_FLOWS_BACKFILL_KEY],
             )?;
         }
+        // #3080: enrich FAIL entries whose owner was exported before this
+        // version; its creation event is below the warm cursor.
+        if stored_version.is_none_or(|v| v < PROCESS_INSTANCE_END_DATE_SCHEMA_VERSION) {
+            conn.execute(
+                "UPDATE process_instances SET end_date_ms = MAX(start_date_ms, COALESCE( \
+                 (SELECT MAX(end_date_ms) FROM element_instances e \
+                  WHERE e.instance_key = process_instances.key), \
+                 start_date_ms)) \
+                 WHERE state IN (?1, ?2) AND end_date_ms IS NULL",
+                params![
+                    instance_state_code(ProcessInstanceState::Completed),
+                    instance_state_code(ProcessInstanceState::Terminated)
+                ],
+            )?;
+        }
+        if stored_version.is_none_or(|v| v < AUDIT_FAIL_ENRICH_SCHEMA_VERSION) {
+            audit::backfill_all_fail_entries(conn)?;
+            conn.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES (?1, 1)",
+                params![AUDIT_FAIL_ARCHIVE_BACKFILL_KEY],
+            )?;
+        }
         let new_version = stored_version.map_or(SCHEMA_VERSION, |v| v.max(SCHEMA_VERSION));
         conn.execute(
             "INSERT INTO meta (k, v) VALUES ('schema_version', ?1) \
@@ -5363,6 +5927,90 @@ impl ReadStore {
             )
             .unwrap_or(0);
         v.max(0) as usize
+    }
+
+    /// The exporting phase this shard's exporter last recorded (#3276), and
+    /// the compaction hold that came with it: `(phase, hold)`. Persisted in
+    /// `meta` beside `exported_position`, so a restart resumes in the same
+    /// phase and keeps holding compaction at the same position. A shard that
+    /// never recorded one is `(Exporting, None)`.
+    ///
+    /// Fails closed: a read error is never mistaken for "no setting" (that
+    /// would restart an already-paused shard unpaused). It is retried a few
+    /// times, then reported as `(Paused, Some(0))` — export held and
+    /// compaction pinned — with an error log, until the read succeeds.
+    pub fn exporting_state(&self) -> (nanobpmn_engine_core::ExportingPhase, Option<u64>) {
+        const ATTEMPTS: u32 = 5;
+        let mut attempt = 0;
+        loop {
+            match self.try_exporting_state() {
+                Ok(state) => return state,
+                Err(e) => {
+                    attempt += 1;
+                    if attempt >= ATTEMPTS {
+                        tracing::error!(
+                            error = %e,
+                            "reading the exporting phase failed; failing closed (paused, compaction held)"
+                        );
+                        return (nanobpmn_engine_core::ExportingPhase::Paused, Some(0));
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10 * u64::from(attempt)));
+                }
+            }
+        }
+    }
+
+    /// [`ReadStore::exporting_state`] without the fail-closed fallback: a
+    /// missing setting is `(Exporting, None)`, a read error is `Err`.
+    pub fn try_exporting_state(
+        &self,
+    ) -> rusqlite::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
+        use nanobpmn_engine_core::ExportingPhase;
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let get = |k: &str| -> rusqlite::Result<Option<i64>> {
+            conn.query_row("SELECT v FROM meta WHERE k = ?1", params![k], |r| r.get(0))
+                .optional()
+        };
+        let phase = match get("exporting_phase")? {
+            None | Some(0) => ExportingPhase::Exporting,
+            Some(1) => ExportingPhase::Paused,
+            Some(2) => ExportingPhase::SoftPaused,
+            Some(other) => {
+                return Err(rusqlite::Error::IntegralValueOutOfRange(0, other));
+            }
+        };
+        let hold = get("exporting_hold")?.map(|v| v.max(0) as u64);
+        Ok((phase, hold))
+    }
+
+    /// Records the exporting phase and compaction hold (#3276); see
+    /// [`ReadStore::exporting_state`]. `hold: None` lifts the hold.
+    pub fn record_exporting_state(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+        hold: Option<u64>,
+    ) -> rusqlite::Result<()> {
+        use nanobpmn_engine_core::ExportingPhase;
+        let code: i64 = match phase {
+            ExportingPhase::Exporting => 0,
+            ExportingPhase::Paused => 1,
+            ExportingPhase::SoftPaused => 2,
+        };
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', ?1)",
+            params![code],
+        )?;
+        match hold {
+            Some(h) => tx.execute(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', ?1)",
+                params![i64::try_from(h).unwrap_or(i64::MAX)],
+            )?,
+            None => tx.execute("DELETE FROM meta WHERE k = 'exporting_hold'", [])?,
+        };
+        tx.commit()
     }
 
     /// Advances `exported_position` by `n` events **without** projecting them
@@ -5648,15 +6296,16 @@ impl ReadStore {
                 let pairs: Vec<(Key, Key)> = keys.into_iter().map(|k| (*instance_key, k)).collect();
                 enqueue_archive_decision_retractions(&tx, &pairs)?;
             }
+            // Collect only GENUINE terminal transitions for archive capture and
+            // hot-state eviction; a re-delivered terminal (row already terminal)
+            // was already evicted. Probed from the row state, not the gauge
+            // delta: a snapshot-seeded `Terminating` row ends without moving the
+            // gauge (#3708).
+            let terminal = terminal_transition_key(&tx, event)?;
             let d = project(&tx, event, position, now)?;
             inflight_delta += d;
-            // Collect only GENUINE terminal transitions (d < 0) for hot-state
-            // eviction; a re-delivered terminal (d == 0) was already evicted.
-            if d < 0
-                && let Event::ProcessInstanceCompleted { instance_key }
-                | Event::ProcessInstanceTerminated { instance_key } = event
-            {
-                terminal_keys.push(*instance_key);
+            if let Some(k) = terminal {
+                terminal_keys.push(k);
             }
         }
         tx.cexecute(
@@ -5997,6 +6646,25 @@ impl ReadStore {
                 ),
                 [],
             )?;
+            // #3708: a terminal instance retained in the snapshot was seeded
+            // with the recovery time as its end date, so the IGNORE above kept
+            // that fallback over the archive's recorded end date. The archived
+            // end date is the observed one: prefer it for rows that are terminal
+            // in both copies.
+            if pi_cols.split(',').any(|c| c.trim() == "\"end_date_ms\"") {
+                conn.execute(
+                    "UPDATE main.process_instances SET end_date_ms = a.end_date_ms \
+                     FROM terminal_archive.process_instances a \
+                     WHERE main.process_instances.key = a.key \
+                       AND a.end_date_ms IS NOT NULL \
+                       AND main.process_instances.state IN (?1, ?2) \
+                       AND a.state IN (?1, ?2)",
+                    rusqlite::params![
+                        instance_state_code(ProcessInstanceState::Completed),
+                        instance_state_code(ProcessInstanceState::Terminated),
+                    ],
+                )?;
+            }
             for table in TERMINAL_ARCHIVE_DEP_TABLES {
                 let cols = shared_column_list(&conn, "terminal_archive", "main", table)?;
                 conn.execute(
@@ -6238,6 +6906,7 @@ impl ReadStore {
         // the instance's CURRENT identity; a row the migration log names
         // takes the identity it settled under instead, as replay would.
         rehome_logged_rows(&tx, state, &prov, &KnownRows::new())?;
+        audit::backfill_all_fail_entries(&tx)?;
         tx.commit()?;
         Ok(())
     }
@@ -6307,6 +6976,7 @@ impl ReadStore {
             project_resource_deleted(&tx, *key, *kind)?;
         }
         insert_deletion_tombstones(&tx, state)?;
+        audit::backfill_all_fail_entries(&tx)?;
         // #3116: read the "after" count INSIDE the transaction. Read after the
         // commit, a failure there returned an error for a change that had
         // already landed, and the retry (whose "before" then already saw the
@@ -6436,7 +7106,7 @@ impl ReadStore {
         // best-effort: a concurrent reader can hold it back, and that is fine —
         // the next sweep retries.
         if self.wal_len_bytes() >= read_wal_truncate_bytes() {
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            truncate_wal_fail_fast(&conn);
         }
         Ok(summary)
     }
@@ -6610,7 +7280,7 @@ impl ReadStore {
             return false;
         }
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        truncate_wal_fail_fast(conn);
         true
     }
 
@@ -6771,9 +7441,9 @@ impl ReadStore {
         let mut reconciled = 0usize;
         for k in &orphans {
             if let Ok(1) = tx.cexecute(
-                "UPDATE process_instances SET state = ?2, has_incident = 0 \
-                 WHERE key = ?1 AND state = 0",
-                params![*k, completed],
+                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                 end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND state = 0",
+                params![*k, completed, now_ms() as i64],
             ) {
                 reconciled += 1;
             }
@@ -7249,6 +7919,21 @@ impl ReadStore {
             .or_corrupt("query process_instance")
     }
 
+    /// Keys of the live process instances whose parent is `parent` (its
+    /// call-activity children), read through `idx_process_instances_parent`.
+    /// One step of the wait-states search's `rootProcessInstanceKey` tree
+    /// walk (#3643), so a root-scoped search reads only that tree's rows.
+    pub fn child_process_instance_keys(&self, parent: Key) -> Vec<Key> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare_cached(CHILD_PROCESS_INSTANCE_KEYS_SQL)
+            .or_corrupt("prepare child process_instances");
+        let rows = stmt
+            .query_map(params![parent as i64], |r| r.get::<_, i64>(0))
+            .or_corrupt("query child process_instances");
+        rows.map(|r| r.or_corrupt("decode row") as Key).collect()
+    }
+
     /// Keys of every live instance whose derived state is `Suspended`, in one
     /// query (the `isSuspended` user-task filter's bulk index, instead of one
     /// point lookup per owning instance). Rows decode through `map_instance`,
@@ -7282,19 +7967,136 @@ impl ReadStore {
         .map(|r| r.is_some())
     }
 
-    /// Whether this store's instance-history tombstones cover a history
-    /// archive record appended at `archived_at_ms` (#2715): `false` for a
-    /// record archived before a v31->v32 upgrade, whose instance may have
-    /// been deleted without a tombstone. Cold read paths must treat an
-    /// uncovered record as unverifiable (archive coverage unavailable), never
-    /// serve it.
+    /// Whether this store's instance-history tombstones cover the history
+    /// archive record of this shard's manifest entry `archived_seq` (1-based,
+    /// append order; `0` when unknown) (#2715, #3046): `false`
+    /// for a record archived before a v31->v32 upgrade, whose instance may
+    /// have been deleted without a tombstone. The decision rests on the
+    /// manifest position, never on the wall clock; nothing partial is
+    /// covered until the boundary is known (see
+    /// [`Self::record_instance_history_deletion_boundary`]).
+    /// Cold read paths must treat an uncovered record as unverifiable
+    /// (archive coverage unavailable), never serve it.
     pub fn try_instance_history_deletion_covers(
         &self,
-        archived_at_ms: u64,
+        archived_seq: u64,
     ) -> rusqlite::Result<bool> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        Ok(instance_history_deletion_coverage_from(&conn)?
-            .is_some_and(|from| archived_at_ms >= from))
+        Ok(deletion_coverage_covers(
+            instance_history_deletion_coverage_from(&conn)?,
+            instance_history_deletion_boundary(&conn)?,
+            instance_history_deletion_archive(&conn)?,
+            *self
+                .coverage_archive
+                .lock()
+                .unwrap_or_else(|e| e.into_inner()),
+            archived_seq,
+        ))
+    }
+
+    /// Records the append-order boundary of this store's deletion coverage
+    /// (#3046): `manifest_entries` is the number of entries this shard's
+    /// archive manifest holds now. Only a pending boundary is set, so it is
+    /// written once; any count observed after coverage started bounds every
+    /// earlier entry, so the first observation is sound. Returns whether it
+    /// was recorded. The boundary is tagged with the archive this process is
+    /// bound to (#3051); an unbound process records nothing.
+    pub fn record_instance_history_deletion_boundary(
+        &self,
+        manifest_entries: u64,
+    ) -> rusqlite::Result<bool> {
+        // Skip the write entirely once recorded: even a zero-row UPDATE takes
+        // SQLite's writer lock.
+        if !self.instance_history_deletion_boundary_pending()? {
+            return Ok(false);
+        }
+        // Lock order: write_lock -> conn -> SQLite, like every other
+        // main-connection writer, so this never contends with the pruner's
+        // checkpoint while holding `conn`.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let bound = *self
+            .coverage_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        // #3051 review: a boundary counted in no known archive would cover
+        // nothing, so leave it pending until the process is bound.
+        let Some(id) = bound else {
+            return Ok(false);
+        };
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let n = tx.execute(
+            "UPDATE meta SET v = ?2 WHERE k = ?1 AND v < 0",
+            params![
+                INSTANCE_HISTORY_DELETION_BOUNDARY_KEY,
+                i64::try_from(manifest_entries).unwrap_or(i64::MAX)
+            ],
+        )?;
+        if n > 0 {
+            set_instance_history_deletion_archive(&tx, id)?;
+        }
+        tx.commit()?;
+        Ok(n > 0)
+    }
+
+    /// Binds this process to the history archive identified by `archive_id`
+    /// (#3051): the archive cold reads and the archive writer use, whatever
+    /// the retention mode. Returns `false` when the deletion-coverage boundary
+    /// was counted in a different archive; coverage then fails closed
+    /// (nothing partial is covered) for as long as this binding holds,
+    /// because a manifest position means nothing in another archive.
+    pub fn bind_instance_history_deletion_coverage_archive(
+        &self,
+        archive_id: u64,
+    ) -> rusqlite::Result<bool> {
+        // #3051 review: the binding takes effect only once its provenance
+        // claim is durable. Unbind first and rebind only after the claim
+        // commits, so a failed claim (e.g. SQLITE_BUSY) leaves the store
+        // unbound: it reclaims no tombstones and leaves its boundary pending,
+        // instead of running bound to an archive the store never recorded.
+        // Lock order: write_lock -> conn -> coverage_archive, the order
+        // every other path takes (`try_instance_history_deletion_covers`
+        // holds `conn` while reading the binding), so a concurrent coverage
+        // lookup and a rebind cannot deadlock.
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut slot = self
+            .coverage_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *slot = None;
+        let tx = conn.transaction()?;
+        claim_instance_history_tombstone_archive(&tx, archive_id)?;
+        let matches = instance_history_deletion_archive(&tx)?.is_none_or(|m| m == archive_id);
+        tx.commit()?;
+        *slot = Some(archive_id);
+        Ok(matches)
+    }
+
+    /// Whether this store may reclaim instance-history tombstones (#3051
+    /// review): only when bound to an archive that is both the one the
+    /// tombstones were first bound against and the one the coverage boundary
+    /// was counted in (or none was counted yet). Unknown provenance fails
+    /// closed.
+    pub fn instance_history_tombstones_reclaimable(&self) -> rusqlite::Result<bool> {
+        let bound = *self
+            .coverage_archive
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(bound) = bound else {
+            return Ok(false);
+        };
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(!instance_history_tombstone_archive_mixed(&conn)?
+            && instance_history_tombstone_archive(&conn)? == Some(bound)
+            && instance_history_deletion_archive(&conn)?.is_none_or(|m| m == bound))
+    }
+
+    /// Whether this store still awaits its deletion-coverage boundary
+    /// (#3046), so the archive manifest should be counted.
+    pub fn instance_history_deletion_boundary_pending(&self) -> rusqlite::Result<bool> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Ok(instance_history_deletion_boundary(&conn)?.is_some_and(|b| b < 0))
     }
 
     /// Drops every instance-history tombstone at least `min_age_ms` old whose
@@ -7307,6 +8109,14 @@ impl ReadStore {
         min_age_ms: u64,
         retained: impl Fn(Key) -> bool,
     ) -> rusqlite::Result<usize> {
+        // #3051 review: tombstones are reclaimed against the archive the
+        // caller swept, which is the archive this process is bound to. Fail
+        // closed when the process is unbound, or bound to an archive other
+        // than the one the coverage boundary was counted in: reclaiming there
+        // would lose tombstones a later switch back to that archive needs.
+        if !self.instance_history_tombstones_reclaimable()? {
+            return Ok(0);
+        }
         let cutoff = now_ms().saturating_sub(min_age_ms);
         // Snapshot the tombstones, then decide retention with the shard's
         // connection released: `retained` may be arbitrarily costly and must
@@ -7380,6 +8190,39 @@ impl ReadStore {
     /// `instance_key` index (#3206 review: per-instance wait polling).
     pub fn jobs_of_instance(&self, instance_key: Key) -> Vec<JobRow> {
         self.jobs_scoped(Some(instance_key))
+    }
+
+    /// The OPEN (`Created`/`Activated`) jobs — every one, or one process
+    /// instance's — read through the `idx_jobs_open` partial index, so the
+    /// wait-states search never loads the retained terminal history (#3634).
+    pub fn open_jobs(&self, instance: Option<Key>) -> Vec<JobRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(&open_jobs_sql(instance.is_some()))
+            .or_corrupt("prepare open jobs");
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                map_job,
+            )
+            .or_corrupt("query open jobs");
+        rows.map(|r| r.or_corrupt("decode row")).collect()
+    }
+
+    /// The OPEN (`Created`) user tasks — every one, or one process
+    /// instance's — read through the `idx_user_tasks_open` partial index (#3634).
+    pub fn open_user_tasks(&self, instance: Option<Key>) -> Vec<UserTaskRow> {
+        let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let mut stmt = conn
+            .prepare(&open_user_tasks_sql(instance.is_some()))
+            .or_corrupt("prepare open user_tasks");
+        let rows = stmt
+            .query_map(
+                rusqlite::params_from_iter(instance.map(|k| k as i64)),
+                map_user_task,
+            )
+            .or_corrupt("query open user_tasks");
+        rows.map(|r| r.or_corrupt("decode row")).collect()
     }
 
     fn jobs_scoped(&self, instance: Option<Key>) -> Vec<JobRow> {
@@ -7584,28 +8427,13 @@ impl ReadStore {
         let filter = instance_filter(instance);
         let mut stmt = conn
             .prepare(&format!(
-                "SELECT wait_key, wait_type, instance_key, element_instance_key, element_id, \
-                 detail, due_at_ms FROM event_waits{filter}",
+                "SELECT {EVENT_WAIT_COLS} FROM event_waits{filter}",
             ))
             .or_corrupt("prepare event_waits");
         let rows = stmt
             .query_map(
                 rusqlite::params_from_iter(instance.map(|k| k as i64)),
-                |r| {
-                    let code: String = r.get(1)?;
-                    let Some(wait_type) = EventWaitType::parse(&code) else {
-                        return Ok(None);
-                    };
-                    Ok(Some(EventWaitRow {
-                        wait_key: r.get::<_, i64>(0)? as Key,
-                        wait_type,
-                        instance_key: r.get::<_, i64>(2)? as Key,
-                        element_instance_key: r.get::<_, i64>(3)? as Key,
-                        element_id: r.get(4)?,
-                        detail: r.get(5)?,
-                        due_at_ms: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
-                    }))
-                },
+                map_event_wait,
             )
             .or_corrupt("query event_waits");
         rows.filter_map(|r| r.ok().flatten()).collect()
@@ -8550,7 +9378,8 @@ macro_rules! process_instance_cols {
     () => {
         "key, process_id, process_definition_id, process_definition_key, \
          version, state, start_date_ms, has_incident, tags, business_id, \
-         parent_process_instance_key, parent_element_instance_key, suspended_date_ms"
+         parent_process_instance_key, parent_element_instance_key, suspended_date_ms, \
+         end_date_ms"
     };
 }
 macro_rules! process_instances_select {
@@ -8625,6 +9454,10 @@ const COUNT_NON_NEGATIVE_KEY_INSTANCES_SQL: &str =
 /// Point lookup of one process instance by key, shared by the live-store and
 /// archive lookups.
 const PROCESS_INSTANCE_BY_KEY_SQL: &str = concat!(process_instances_select!(), " WHERE key = ?1");
+/// The call-activity children of one process instance (#3643), matching
+/// `idx_process_instances_parent`.
+const CHILD_PROCESS_INSTANCE_KEYS_SQL: &str =
+    "SELECT key FROM process_instances WHERE parent_process_instance_key = ?1";
 /// Candidate suspended instances (the timestamp is necessary, `map_instance`
 /// decides with terminal-state precedence).
 const SUSPENDED_PROCESS_INSTANCES_SQL: &str = concat!(
@@ -8653,6 +9486,7 @@ fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
         parent_process_instance_key: r.get::<_, Option<i64>>(10)?.map(|k| k as Key),
         parent_element_instance_key: r.get::<_, Option<i64>>(11)?.map(|k| k as Key),
         suspended_date_ms: r.get::<_, Option<i64>>(12)?.map(|k| k as u64),
+        end_date_ms: r.get::<_, Option<i64>>(13)?.map(|k| k.max(0) as u64),
     };
     // Single source of truth: an in-flight instance carrying a suspension
     // timestamp is `Suspended`. A terminal base state (Completed/Terminated/
@@ -8791,6 +9625,28 @@ fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRo
 }
 
 /// Column list for `message_subscriptions` selects.
+/// The columns [`map_event_wait`] reads, in order.
+const EVENT_WAIT_COLS: &str = "wait_key, wait_type, instance_key, element_instance_key, element_id, \
+     detail, due_at_ms";
+
+/// Maps an `event_waits` row ([`EVENT_WAIT_COLS`]); `None` for a `wait_type`
+/// code this build does not know.
+fn map_event_wait(r: &rusqlite::Row) -> rusqlite::Result<Option<EventWaitRow>> {
+    let code: String = r.get(1)?;
+    let Some(wait_type) = EventWaitType::parse(&code) else {
+        return Ok(None);
+    };
+    Ok(Some(EventWaitRow {
+        wait_key: r.get::<_, i64>(0)? as Key,
+        wait_type,
+        instance_key: r.get::<_, i64>(2)? as Key,
+        element_instance_key: r.get::<_, i64>(3)? as Key,
+        element_id: r.get(4)?,
+        detail: r.get(5)?,
+        due_at_ms: r.get::<_, Option<i64>>(6)?.map(|v| v.max(0) as u64),
+    }))
+}
+
 const MESSAGE_SUBSCRIPTION_COLS: &str = "subscription_key, instance_key, element_instance_key, \
      element_id, message_name, correlation_key, created_at_ms, business_id";
 
@@ -9603,13 +10459,13 @@ fn instance_version(tx: &rusqlite::Transaction, instance_key: Key) -> i32 {
 /// tasks / message subscriptions.
 /// Buffers a marker-published staged batch's records (#2423) until their
 /// unit's [`Event::DeploymentInstallCommitted`]. Idempotent on replay.
-fn stage_install_records(
+fn stage_install_records<'a>(
     tx: &rusqlite::Transaction,
     unit: u64,
     seq: u64,
-    records: &[Event],
+    records: impl IntoIterator<Item = &'a Event>,
 ) -> rusqlite::Result<()> {
-    for (idx, record) in records.iter().enumerate() {
+    for (idx, record) in records.into_iter().enumerate() {
         // Identity state has no read-model projection, and its records carry
         // password hashes: never write them to SQLite, not even transiently.
         if matches!(record, Event::IdentityChanged { .. }) {
@@ -9724,6 +10580,16 @@ fn reconcile_retained_instances(
         tx.cexecute(
             "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state != ?2",
             params![inst.key as i64, code],
+        )?;
+        // A terminal instance carries its end instant; a running one none.
+        tx.cexecute(
+            "UPDATE process_instances SET end_date_ms = CASE WHEN ?2 \
+             THEN COALESCE(end_date_ms, MAX(?3, start_date_ms)) ELSE NULL END WHERE key = ?1",
+            params![
+                inst.key as i64,
+                is_terminal_instance(inst.state),
+                now_ms as i64
+            ],
         )?;
         reconcile_instance_fields(tx, state, prov, inst, known)?;
         // An element the snapshot no longer holds open ended on the leader:
@@ -10717,8 +11583,9 @@ fn project_engine_state_rows(
         tx.cexecute(
             "INSERT INTO process_instances (key, process_id, process_definition_id, \
              process_definition_key, version, state, start_date_ms, has_incident, tags, business_id, \
-             parent_process_instance_key, parent_element_instance_key, suspended_date_ms) \
-             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11) \
+             parent_process_instance_key, parent_element_instance_key, suspended_date_ms, \
+             end_date_ms) \
+             VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, 0, ?7, ?8, ?9, ?10, ?11, ?12) \
              ON CONFLICT(key) DO NOTHING",
             params![
                 inst.key as i64,
@@ -10732,6 +11599,7 @@ fn project_engine_state_rows(
                 inst.parent_process_instance_key.map(|k| k as i64),
                 inst.parent_element_instance_key.map(|k| k as i64),
                 inst.suspended_at.map(|t| t as i64),
+                is_terminal_instance(inst.state).then(|| now_ms.max(inst.created_at) as i64),
             ],
         )?;
         // Process-level variables (scope == instance key), then each nested scope.
@@ -12081,6 +12949,38 @@ fn set_user_task_terminal(
     Ok(())
 }
 
+/// The instance key when `event` is a terminal event whose row is still in a
+/// state `project_event` finishes: Active for a completion, Active or
+/// Terminating for a termination (#3708). `None` for a re-delivered terminal.
+fn terminal_transition_key(
+    tx: &rusqlite::Transaction,
+    event: &Event,
+) -> rusqlite::Result<Option<Key>> {
+    let (instance_key, states): (Key, &[ProcessInstanceState]) = match event {
+        Event::ProcessInstanceCompleted { instance_key } => {
+            (*instance_key, &[ProcessInstanceState::Active])
+        }
+        Event::ProcessInstanceTerminated { instance_key } => (
+            *instance_key,
+            &[
+                ProcessInstanceState::Active,
+                ProcessInstanceState::Terminating,
+            ],
+        ),
+        _ => return Ok(None),
+    };
+    let state: Option<i64> = tx
+        .query_row(
+            "SELECT state FROM process_instances WHERE key = ?1",
+            params![instance_key as i64],
+            |r| r.get(0),
+        )
+        .optional()?;
+    Ok(state
+        .filter(|s| states.iter().any(|t| instance_state_code(*t) == *s))
+        .map(|_| instance_key))
+}
+
 fn project_event(
     tx: &rusqlite::Transaction,
     event: &Event,
@@ -12267,10 +13167,12 @@ fn project_event(
             // finds the row already terminal (0 changes) and must not move the
             // gauge.
             let transitioned = tx.cexecute(
-                "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state = 0",
+                "UPDATE process_instances SET state = ?2, end_date_ms = MAX(?3, start_date_ms) \
+                 WHERE key = ?1 AND state = 0",
                 params![
                     *instance_key as i64,
-                    instance_state_code(ProcessInstanceState::Completed)
+                    instance_state_code(ProcessInstanceState::Completed),
+                    now_ms as i64
                 ],
             )? == 1;
             if transitioned {
@@ -12292,15 +13194,31 @@ fn project_event(
             // `AND state = 0`: count a genuine Active->Terminated transition only
             // (see ProcessInstanceCompleted).
             let transitioned = tx.cexecute(
-                "UPDATE process_instances SET state = ?2, has_incident = 0 WHERE key = ?1 AND state = 0",
+                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                 end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND state = 0",
                 params![
                     *instance_key as i64,
-                    instance_state_code(ProcessInstanceState::Terminated)
+                    instance_state_code(ProcessInstanceState::Terminated),
+                    now_ms as i64
                 ],
             )? == 1;
             if transitioned {
                 delta = -1;
             }
+            // #3708: a row seeded from a snapshot taken while canceling
+            // listeners drained is `Terminating` (3) with no end date; finish it
+            // too. It was never counted as Active, so the gauge stays put.
+            tx.cexecute(
+                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                 end_date_ms = COALESCE(end_date_ms, MAX(?3, start_date_ms)) \
+                 WHERE key = ?1 AND state = ?4",
+                params![
+                    *instance_key as i64,
+                    instance_state_code(ProcessInstanceState::Terminated),
+                    now_ms as i64,
+                    instance_state_code(ProcessInstanceState::Terminating)
+                ],
+            )?;
             // Close any incident still active on the terminated instance, so it
             // no longer surfaces as open in incident search.
             tx.cexecute(
@@ -14433,6 +15351,8 @@ fn project_event(
         | Event::RaftEntryApplied { .. }
         // Replicated lenient-completion mode (#1661): engine-internal config.
         | Event::LenientCompletionSet { .. }
+        // Replicated exporting phase (#3276): host exporter control.
+        | Event::ExportingPhaseSet { .. }
         // A retained call-activity release (#2118): engine-internal; the
         // child's variables are projected from its own variable events.
         | Event::CallReleaseOutputsRetained { .. }
@@ -14450,6 +15370,11 @@ fn project_event(
         | Event::ClusterVariableCreated { .. }
         | Event::ClusterVariableUpdated { .. }
         | Event::ClusterVariableDeleted { .. }
+        // Global task listeners (#3277) are likewise served (get / search)
+        // from replicated engine state, never projected.
+        | Event::GlobalTaskListenerCreated { .. }
+        | Event::GlobalTaskListenerUpdated { .. }
+        | Event::GlobalTaskListenerDeleted { .. }
         // Identity (#2701) is served from replicated engine state, like
         // cluster variables; it is never projected (and carries secrets).
         | Event::IdentityChanged { .. }
@@ -14460,6 +15385,7 @@ fn project_event(
         // effects project through their own records.
         | Event::FanoutContinuationRecorded { .. }
         | Event::FanoutContinuationCleared { .. }
+        | Event::FanoutTeardownForced { .. }
         // Engine-internal message-start lock bookkeeping (#2137); the
         // correlation itself projects via `MessageStartEventCorrelated`.
         | Event::MessageStartLockAcquired { .. }
@@ -14520,6 +15446,137 @@ const AGENT_INSTANCE_COLS: &str = "agent_instance_key, agent_definition_key, ele
      output_tokens, reasoning_token_count, cache_creation_token_count, cache_read_token_count, \
      model_calls, tool_calls, job_key, tools_json, creation_date_ms, last_updated_date_ms, \
      completion_date_ms, process_definition_version_tag, element_instance_keys_json, CAST(job_lease AS TEXT), system_prompt_json";
+
+/// The search-summary `SELECT` for [`AgentInstanceRow`] (#3398), in the column
+/// order [`map_agent_instance`] reads. Every column a search filters or sorts
+/// on is real (and held by the covering `idx_agent_instances_search`); the
+/// large or unfiltered columns (prompts, tools, limits, metrics, lease) are
+/// constant placeholders so a search never reads a table row's overflow
+/// pages. A summary row is only ever matched and sorted, then the returned
+/// page is re-read in full with [`ReadStore::try_agent_instances_by_keys`].
+/// `summary_row_is_the_full_row_minus_payload` pins the column alignment.
+///
+/// `element_instance_keys_json` is a placeholder too unless the search filters
+/// on it ([`AgentInstancePushdown::element_instance_keys`], #3674): it is not
+/// in the covering indexes, so reading it reads the table row.
+fn agent_instance_summary_cols(element_instance_keys: bool) -> String {
+    let keys = if element_instance_keys {
+        "element_instance_keys_json"
+    } else {
+        "'[]'"
+    };
+    format!(
+        "agent_instance_key, agent_definition_key, \
+         element_instance_key, element_id, process_instance_key, root_process_instance_key, \
+         process_definition_key, process_definition_id, process_definition_version, tenant_id, \
+         status, '', NULL, NULL, NULL, -1, -1, -1, 0, 0, 0, 0, 0, 0, 0, 0, '[]', creation_date_ms, \
+         last_updated_date_ms, completion_date_ms, process_definition_version_tag, \
+         {keys}, '', NULL"
+    )
+}
+
+/// Indexed equality / `$in` predicates pushed down into an agent-instance
+/// search (#3398), mirroring [`RowPushdown`]. Each field is `None` when
+/// unconstrained, or the set of values the column must take (`Some(vec![])`
+/// matches nothing). It only ever narrows the candidates to a superset of the
+/// true result; the caller still applies the full spec matcher.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentInstancePushdown {
+    pub keys: Option<Vec<Key>>,
+    pub agent_definition_keys: Option<Vec<Key>>,
+    pub process_instance_keys: Option<Vec<Key>>,
+    pub root_process_instance_keys: Option<Vec<Key>>,
+    pub process_definition_keys: Option<Vec<Key>>,
+    /// Stored status labels ([`AgentInstanceStatus::as_str`]).
+    pub statuses: Option<Vec<String>>,
+    pub process_definition_ids: Option<Vec<String>>,
+    pub tenant_ids: Option<Vec<String>>,
+    /// Whether the summaries must carry the real `element_instance_keys`
+    /// (the search filters on `elementInstanceKeys`). Not a predicate: the
+    /// column is not covered by the search indexes (#3674), so only a search
+    /// that needs it pays for reading it from the table rows; every other
+    /// summary carries an empty list.
+    pub element_instance_keys: bool,
+}
+
+impl AgentInstancePushdown {
+    /// Whether some constrained column admits no value, so no row can match.
+    pub fn is_empty_result(&self) -> bool {
+        self.keys.as_ref().is_some_and(Vec::is_empty)
+            || self
+                .agent_definition_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .process_instance_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .root_process_instance_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self
+                .process_definition_keys
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self.statuses.as_ref().is_some_and(Vec::is_empty)
+            || self
+                .process_definition_ids
+                .as_ref()
+                .is_some_and(Vec::is_empty)
+            || self.tenant_ids.as_ref().is_some_and(Vec::is_empty)
+    }
+
+    /// The single canonical summary SELECT (and bound arguments). Deliberately
+    /// unordered: the search sorts in memory, and an `ORDER BY` on the row key
+    /// would steer the planner off the covering index onto the table.
+    fn select_sql(&self) -> (String, Vec<rusqlite::types::Value>) {
+        let mut sql = format!(
+            "SELECT {} FROM agent_instances",
+            agent_instance_summary_cols(self.element_instance_keys)
+        );
+        let mut args: Vec<rusqlite::types::Value> = Vec::new();
+        let mut clauses: Vec<String> = Vec::new();
+        push_key_predicate(&mut clauses, &mut args, "agent_instance_key", &self.keys);
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "agent_definition_key",
+            &self.agent_definition_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "process_instance_key",
+            &self.process_instance_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "root_process_instance_key",
+            &self.root_process_instance_keys,
+        );
+        push_key_predicate(
+            &mut clauses,
+            &mut args,
+            "process_definition_key",
+            &self.process_definition_keys,
+        );
+        push_text_predicate(&mut clauses, &mut args, "status", &self.statuses);
+        push_text_predicate(
+            &mut clauses,
+            &mut args,
+            "process_definition_id",
+            &self.process_definition_ids,
+        );
+        push_text_predicate(&mut clauses, &mut args, "tenant_id", &self.tenant_ids);
+        if !clauses.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&clauses.join(" AND "));
+        }
+        (sql, args)
+    }
+}
 
 /// The `SELECT` column list for [`AgentHistoryRow`], single-sourced.
 const AGENT_HISTORY_COLS: &str = "agent_history_key, agent_instance_key, element_instance_key, \
@@ -14752,6 +15809,61 @@ pub struct AgentInstanceRow {
     pub job_lease: String,
 }
 
+impl AgentInstanceRow {
+    /// This row as an agent-instance search SUMMARY row (#3398): the full row
+    /// with the payload columns [`agent_instance_summary_cols`] leaves as
+    /// placeholders blanked. Two rows with equal summaries agree on every
+    /// column a search filters or sorts on. Pinned against the SQL by
+    /// `summary_row_is_the_full_row_minus_payload`.
+    ///
+    /// `element_instance_keys` mirrors [`AgentInstancePushdown::element_instance_keys`]:
+    /// the keys are kept only when the summary SELECT read them (#3674).
+    pub fn search_summary(&self, element_instance_keys: bool) -> AgentInstanceRow {
+        // Every field is listed (no `..self.clone()`), so the payload columns
+        // are never deep-copied only to be discarded, and a new field must be
+        // classified here before this compiles.
+        AgentInstanceRow {
+            agent_instance_key: self.agent_instance_key,
+            agent_definition_key: self.agent_definition_key,
+            element_instance_key: self.element_instance_key,
+            element_id: self.element_id.clone(),
+            process_instance_key: self.process_instance_key,
+            root_process_instance_key: self.root_process_instance_key,
+            process_definition_key: self.process_definition_key,
+            process_definition_id: self.process_definition_id.clone(),
+            process_definition_version: self.process_definition_version,
+            tenant_id: self.tenant_id.clone(),
+            status: self.status,
+            agent_type: String::new(),
+            model: None,
+            provider: None,
+            system_prompt: None,
+            max_tokens: -1,
+            max_model_calls: -1,
+            max_tool_calls: -1,
+            input_tokens: 0,
+            output_tokens: 0,
+            reasoning_token_count: 0,
+            cache_creation_token_count: 0,
+            cache_read_token_count: 0,
+            model_calls: 0,
+            tool_calls: 0,
+            job_key: 0,
+            tools_json: "[]".to_string(),
+            creation_date_ms: self.creation_date_ms,
+            last_updated_date_ms: self.last_updated_date_ms,
+            completion_date_ms: self.completion_date_ms,
+            process_definition_version_tag: self.process_definition_version_tag.clone(),
+            element_instance_keys: if element_instance_keys {
+                self.element_instance_keys.clone()
+            } else {
+                Vec::new()
+            },
+            job_lease: String::new(),
+        }
+    }
+}
+
 /// A projected AgentHistory turn row.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct AgentHistoryRow {
@@ -14810,12 +15922,208 @@ fn agent_role_from_label(s: &str) -> AgentHistoryRole {
     }
 }
 
+/// SQLite failures caused by the environment rather than by the schema.
+fn is_resource_error(err: &rusqlite::Error) -> bool {
+    use rusqlite::ErrorCode;
+    matches!(
+        err.sqlite_error_code(),
+        Some(
+            ErrorCode::DiskFull
+                | ErrorCode::SystemIoFailure
+                | ErrorCode::OutOfMemory
+                | ErrorCode::DatabaseBusy
+                | ErrorCode::DatabaseLocked
+                | ErrorCode::ReadOnly
+                | ErrorCode::CannotOpen
+                | ErrorCode::FileLockingProtocolFailed
+        )
+    )
+}
+
 fn commit_status_from_label(s: &str) -> AgentHistoryCommitStatus {
     match s {
         "PENDING" => AgentHistoryCommitStatus::Pending,
         "DISCARDED" => AgentHistoryCommitStatus::Discarded,
         _ => AgentHistoryCommitStatus::Committed,
     }
+}
+
+/// `wal_checkpoint(TRUNCATE)` that gives up at once when a reader (an
+/// agent search's snapshot, #3398) holds the WAL, instead of waiting out the
+/// connection's busy timeout while the caller may hold `write_lock` and block
+/// exports. Truncation is best-effort: the next pruner wake retries. The
+/// connection's busy timeout is restored afterwards.
+#[cfg(feature = "native")]
+fn truncate_wal_fail_fast(conn: &Connection) {
+    let previous: i64 = conn
+        .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+        .unwrap_or(0);
+    let _ = conn.busy_timeout(std::time::Duration::ZERO);
+    let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+    let _ = conn.busy_timeout(std::time::Duration::from_millis(
+        u64::try_from(previous).unwrap_or(0),
+    ));
+}
+
+/// A locked agent-search connection of one shard; see
+/// [`ReadStore::agent_search_guard`].
+pub enum AgentSearchGuard<'a> {
+    /// An in-memory store's shared connection.
+    Shared(std::sync::MutexGuard<'a, Connection>),
+    /// A file-backed shard's dedicated read-only search connection.
+    Own(std::sync::MutexGuard<'a, Option<Connection>>),
+}
+
+impl AgentSearchGuard<'_> {
+    fn conn(&self) -> rusqlite::Result<&Connection> {
+        match self {
+            Self::Shared(conn) => Ok(conn),
+            Self::Own(slot) => slot.as_ref().ok_or(rusqlite::Error::InvalidQuery),
+        }
+    }
+}
+
+/// Both phases of an agent-instance search (#3398) over one read snapshot per
+/// shard: every shard's search connection is locked and inside one read
+/// transaction for the whole of [`Self::read`], so the candidate summaries and
+/// the page's full rows can never come from different commits.
+pub struct AgentSearchSnapshot<'s, 'a> {
+    guards: &'s [AgentSearchGuard<'a>],
+    /// The shard index each phase-one candidate came from, so phase two looks
+    /// each key up on its own shard only.
+    origin: std::cell::RefCell<std::collections::HashMap<Key, usize>>,
+}
+
+impl AgentSearchSnapshot<'_, '_> {
+    /// Runs `read` with every guard's connection inside one read transaction,
+    /// rolled back afterwards (whatever `read` returns).
+    pub fn read<T, E: From<rusqlite::Error>>(
+        guards: &[AgentSearchGuard<'_>],
+        read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> Result<T, E>,
+    ) -> Result<T, E> {
+        // Rolls back every begun transaction on drop, so a panicking `read`
+        // (or any early return) never leaves a cached connection inside a
+        // transaction pinning the WAL.
+        struct Rollback<'g, 'a> {
+            guards: &'g [AgentSearchGuard<'a>],
+            begun: usize,
+        }
+        impl Drop for Rollback<'_, '_> {
+            fn drop(&mut self) {
+                for guard in self.guards.iter().take(self.begun) {
+                    if let Ok(conn) = guard.conn() {
+                        let _ = conn.execute_batch("ROLLBACK");
+                    }
+                }
+            }
+        }
+        let mut tx = Rollback { guards, begun: 0 };
+        for guard in guards {
+            guard
+                .conn()
+                .and_then(|c| c.execute_batch("BEGIN"))
+                .map_err(E::from)?;
+            tx.begun += 1;
+        }
+        // A deferred transaction takes its snapshot at its first read: pin
+        // every shard's snapshot now, before either phase runs.
+        guards
+            .iter()
+            .try_for_each(|g| {
+                g.conn()?
+                    .query_row("SELECT 1 FROM sqlite_schema LIMIT 1", [], |_| Ok(()))
+                    .or_else(|e| match e {
+                        rusqlite::Error::QueryReturnedNoRows => Ok(()),
+                        e => Err(e),
+                    })
+            })
+            .map_err(E::from)?;
+        let snapshot = AgentSearchSnapshot {
+            guards,
+            origin: std::cell::RefCell::new(std::collections::HashMap::new()),
+        };
+        let out = read(&snapshot);
+        drop(tx);
+        out
+    }
+
+    /// Phase one over every shard: the candidate summary rows (unordered).
+    pub fn summaries(
+        &self,
+        pushdown: &AgentInstancePushdown,
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let mut rows = Vec::new();
+        let mut origin = self.origin.borrow_mut();
+        for (shard, guard) in self.guards.iter().enumerate() {
+            for row in agent_instance_summaries_on(guard.conn()?, pushdown)? {
+                origin.insert(row.agent_instance_key, shard);
+                rows.push(row);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Phase two: the page's full rows, each key looked up only on the shard
+    /// phase one found it on (a key phase one never saw is looked up on every
+    /// shard).
+    pub fn by_keys(&self, keys: &[Key]) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let origin = self.origin.borrow();
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); self.guards.len()];
+        for &key in keys {
+            match origin.get(&key) {
+                Some(&shard) => {
+                    if let Some(bucket) = per_shard.get_mut(shard) {
+                        bucket.push(key);
+                    }
+                }
+                None => per_shard.iter_mut().for_each(|b| b.push(key)),
+            }
+        }
+        let mut rows = Vec::new();
+        for (guard, bucket) in self.guards.iter().zip(&per_shard) {
+            if !bucket.is_empty() {
+                rows.extend(agent_instances_by_keys_on(guard.conn()?, bucket)?);
+            }
+        }
+        rows.sort_by_key(|r| r.agent_instance_key);
+        Ok(rows)
+    }
+}
+
+fn agent_instance_summaries_on(
+    conn: &Connection,
+    pushdown: &AgentInstancePushdown,
+) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+    if pushdown.is_empty_result() {
+        return Ok(Vec::new());
+    }
+    let (sql, args) = pushdown.select_sql();
+    let mut stmt = conn.prepare(&sql)?;
+    let rows = stmt.query_map(rusqlite::params_from_iter(args), map_agent_instance)?;
+    rows.collect()
+}
+
+fn agent_instances_by_keys_on(
+    conn: &Connection,
+    keys: &[Key],
+) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+    let mut out = Vec::with_capacity(keys.len());
+    for chunk in keys.chunks(PUSHDOWN_MAX_IN) {
+        let mut stmt = conn.prepare(&format!(
+            "SELECT {AGENT_INSTANCE_COLS} FROM agent_instances \
+             WHERE agent_instance_key IN ({}) ORDER BY agent_instance_key",
+            vec!["?"; chunk.len()].join(",")
+        ))?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter().map(|k| *k as i64)),
+            map_agent_instance,
+        )?;
+        for row in rows {
+            out.push(row?);
+        }
+    }
+    out.sort_by_key(|r| r.agent_instance_key);
+    Ok(out)
 }
 
 fn map_agent_instance(r: &rusqlite::Row) -> rusqlite::Result<AgentInstanceRow> {
@@ -14959,6 +16267,73 @@ impl ReadStore {
         rows.collect()
     }
 
+    /// The search candidates for `pushdown` as SUMMARY rows (#3398): every
+    /// filter/sort column is real, the large payload columns are placeholders
+    /// (see [`agent_instance_summary_cols`]). Read from the covering
+    /// `idx_agent_instances_search`, so the scan never touches the prompt
+    /// overflow pages. Unordered. A search that also loads its page reads both
+    /// through [`Self::agent_search_guard`] so they share one snapshot.
+    pub fn try_agent_instance_summaries(
+        &self,
+        pushdown: &AgentInstancePushdown,
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let guard = self.agent_search_guard()?;
+        agent_instance_summaries_on(guard.conn()?, pushdown)
+    }
+
+    /// The full rows of the given agent instances (the returned page of a
+    /// search, #3398), in `agent_instance_key` order. Unknown keys are absent.
+    pub fn try_agent_instances_by_keys(
+        &self,
+        keys: &[Key],
+    ) -> rusqlite::Result<Vec<AgentInstanceRow>> {
+        let guard = self.agent_search_guard()?;
+        agent_instances_by_keys_on(guard.conn()?, keys)
+    }
+
+    /// Runs `read` over this store's [`AgentSearchSnapshot`] (#3398): both
+    /// search phases inside one read transaction on the search connection.
+    pub fn with_agent_search_snapshot<T>(
+        &self,
+        read: impl FnOnce(&AgentSearchSnapshot<'_, '_>) -> rusqlite::Result<T>,
+    ) -> rusqlite::Result<T> {
+        let guards = [self.agent_search_guard()?];
+        AgentSearchSnapshot::read(&guards, read)
+    }
+
+    /// Locks the connection an agent-instance search reads through (#3398): a
+    /// file-backed shard's dedicated read-only connection (opened on first
+    /// use), so the read never holds the shared `conn` other request handlers
+    /// and the exporter use; an in-memory store (no path, nothing to share)
+    /// reads through `conn`. Hold it across [`AgentSearchSnapshot::read`] so
+    /// both search phases see one snapshot.
+    ///
+    /// Whether the store is in-memory is asked of the shared connection
+    /// itself (once, at open — see `search_file`), not inferred from the configured `path`: a configured
+    /// `:memory:` (or `file::memory:` URI) path is an in-memory database
+    /// SQLite reports with no file name, and opening that path again would
+    /// open a second, empty database. The dedicated connection opens the
+    /// file SQLite resolved for `conn`, so it is always the same database.
+    pub fn agent_search_guard(&self) -> rusqlite::Result<AgentSearchGuard<'_>> {
+        let mut slot = self.search_conn.lock().unwrap_or_else(|e| e.into_inner());
+        if slot.is_none() {
+            let Some(file) = self.search_file.as_deref() else {
+                drop(slot);
+                return Ok(AgentSearchGuard::Shared(
+                    self.conn.lock().unwrap_or_else(|e| e.into_inner()),
+                ));
+            };
+            let conn = Connection::open_with_flags(
+                file,
+                rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY
+                    | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            conn.busy_timeout(std::time::Duration::from_secs(5))?;
+            *slot = Some(conn);
+        }
+        Ok(AgentSearchGuard::Own(slot))
+    }
+
     /// A single AgentInstance by its dedicated key.
     pub fn agent_instance(&self, key: Key) -> Option<AgentInstanceRow> {
         self.try_agent_instance(key)
@@ -15024,7 +16399,7 @@ impl ReadStore {
 }
 
 #[cfg(test)]
-mod writability_tests {
+pub(crate) mod writability_tests {
     use std::sync::atomic::{AtomicU32, Ordering};
 
     use nanobpmn_engine_core::Event;
@@ -15279,6 +16654,67 @@ mod writability_tests {
             500,
             "additive migration must NOT reset the exported_position (compaction floor)"
         );
+        std::fs::remove_file(&path).ok();
+        std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
+        std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn migration_resource_failure_is_surfaced_not_rebuilt() {
+        // #3398: a reconcile that fails for an environmental reason (here the
+        // page quota is full while building a new index) must surface the
+        // error, never fall back to the destructive rebuild that empties the
+        // tables and resets `exported_position`.
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            // Enough rows that rebuilding the dropped index needs more pages
+            // than the quota headroom below, while a rebuild (which frees the
+            // old tables) would fit.
+            conn.execute(
+                "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 20000) \
+                 INSERT INTO process_instances \
+                 (key, process_id, process_definition_id, process_definition_key, \
+                  version, state, start_date_ms, has_incident, tags, business_id) \
+                 SELECT i, 'p', 'p', printf('%0200d', i), 1, 1, 0, 0, '[]', NULL FROM n",
+                [],
+            )
+            .unwrap();
+            conn.execute("UPDATE meta SET v = 500 WHERE k = 'exported_position'", [])
+                .unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_process_instances_definition;
+                 DELETE FROM meta WHERE k = 'schema_version';",
+            )
+            .unwrap();
+        }
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        // No free pages left: the new index must grow the file.
+        conn.execute_batch("VACUUM").unwrap();
+        let pages: i64 = conn
+            .query_row("PRAGMA page_count", [], |r| r.get(0))
+            .unwrap();
+        let _: i64 = conn
+            .query_row(&format!("PRAGMA max_page_count = {pages}"), [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        let err = ReadStore::ensure_schema_on(&conn).expect_err("quota-full migration must fail");
+        assert_eq!(err.sqlite_error_code(), Some(rusqlite::ErrorCode::DiskFull));
+        let count: i64 = conn
+            .query_row("SELECT COUNT(*) FROM process_instances", [], |r| r.get(0))
+            .unwrap();
+        let cursor: i64 = conn
+            .query_row(
+                "SELECT v FROM meta WHERE k = 'exported_position'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(count, 20000, "rows must survive a resource failure");
+        assert_eq!(cursor, 500, "cursor must survive a resource failure");
+        drop(conn);
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
@@ -16320,6 +17756,42 @@ mod definition_xml_tests {
         assert!(store.process_definition_by_key(42).is_none());
     }
 
+    /// #3046: the manifest entry count observed after the tests' upgrades.
+    const BOUNDARY: u64 = 5;
+
+    /// #3046: coverage started by this build stays closed — whatever the
+    /// wall clock says — until the manifest is observed, then opens exactly
+    /// past the observed entry count.
+    fn observe_manifest(store: &ReadStore) {
+        // #3051 review: a boundary is only recorded in a bound archive.
+        if store.coverage_archive.lock().unwrap().is_none() {
+            assert!(
+                store
+                    .bind_instance_history_deletion_coverage_archive(1)
+                    .unwrap()
+            );
+        }
+        assert!(store.instance_history_deletion_boundary_pending().unwrap());
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(u64::MAX)
+                .unwrap(),
+            "a pending boundary covers nothing"
+        );
+        assert!(
+            store
+                .record_instance_history_deletion_boundary(BOUNDARY)
+                .unwrap()
+        );
+        assert!(!store.instance_history_deletion_boundary_pending().unwrap());
+        // Recorded once: a later, larger count never moves it.
+        assert!(
+            !store
+                .record_instance_history_deletion_boundary(BOUNDARY + 9)
+                .unwrap()
+        );
+    }
+
     /// Turns `store` into a v31 store: no instance-history tombstone table.
     fn downgrade_to_v31(store: &ReadStore) {
         let conn = store.conn.lock().unwrap();
@@ -16332,6 +17804,418 @@ mod definition_xml_tests {
             rusqlite::params![super::INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
         )
         .unwrap();
+        conn.execute(
+            "DELETE FROM meta WHERE k = ?1",
+            rusqlite::params![super::INSTANCE_HISTORY_DELETION_BOUNDARY_KEY],
+        )
+        .unwrap();
+    }
+
+    /// #3046 review: a store whose coverage a timestamp-only build started
+    /// (an instant, no boundary) gets a pending boundary on open, so a
+    /// future-dated pre-upgrade record stays uncovered and only the manifest
+    /// position opens coverage; complete coverage (instant 0) is untouched.
+    #[test]
+    fn a_timestamp_only_store_gets_a_pending_boundary_on_open() {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_BOUNDARY_KEY],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = 1000 WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
+            )
+            .unwrap();
+        }
+        // Before the reopen the legacy state fails closed, whatever the clock.
+        assert!(!store.try_instance_history_deletion_covers(9).unwrap());
+        store.ensure_schema().unwrap();
+        observe_manifest(&store);
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap()
+        );
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+
+        // Complete coverage keeps no boundary and covers everything.
+        let full = ReadStore::open(None).unwrap();
+        {
+            let conn = full.conn.lock().unwrap();
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_BOUNDARY_KEY],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = 0 WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_COVERAGE_KEY],
+            )
+            .unwrap();
+        }
+        full.ensure_schema().unwrap();
+        assert!(!full.instance_history_deletion_boundary_pending().unwrap());
+        assert!(full.try_instance_history_deletion_covers(0).unwrap());
+    }
+
+    /// #3046 review: coverage init writes the pending boundary before the
+    /// instant, atomically. A store left with a pending boundary but no instant
+    /// (or neither) re-initialises on reopen; it never ends up with an instant
+    /// alone, which would fall back to timestamp-only coverage.
+    #[test]
+    fn interrupted_coverage_init_reinitialises_with_a_pending_boundary() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        {
+            let conn = store.conn.lock().unwrap();
+            // Interrupted after the first write: boundary pending, no instant.
+            super::set_instance_history_deletion_boundary(&conn, super::COVERAGE_BOUNDARY_PENDING)
+                .unwrap();
+        }
+        store.ensure_schema().unwrap();
+        let conn = store.conn.lock().unwrap();
+        assert!(
+            super::instance_history_deletion_coverage_from(&conn)
+                .unwrap()
+                .is_some()
+        );
+        assert_eq!(
+            super::instance_history_deletion_boundary(&conn).unwrap(),
+            Some(super::COVERAGE_BOUNDARY_PENDING)
+        );
+    }
+
+    /// #3046 regression: the wall clock jumps backward between archiving a
+    /// record on v31 and the v31->v32 upgrade, so the pre-upgrade record's
+    /// `archivedAtMs` sorts after the upgrade instant. Its manifest position
+    /// still precedes the boundary, so it must stay uncovered (its instance
+    /// may have been deleted without a tombstone); and a post-upgrade record
+    /// stamped before the instant (the clock rolled back after the upgrade)
+    /// is covered by its position.
+    #[test]
+    fn a_clock_rollback_cannot_cover_a_pre_upgrade_archive_record() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        observe_manifest(&store);
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap(),
+            "a pre-upgrade entry dated after the upgrade is still uncovered"
+        );
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap(),
+            "a post-upgrade entry dated before the upgrade is covered"
+        );
+    }
+
+    /// #3051: a boundary counted in one archive covers nothing once the
+    /// process is bound to another (a restart pointed at a different
+    /// directory or endpoint), and covers again when bound back. The archive
+    /// identity survives every schema rebuild with the boundary.
+    /// #3051 review: a binding whose provenance claim fails to persist must
+    /// leave the store unbound (reclaiming nothing), never bound in memory
+    /// to an archive the store did not record, and must not half-apply.
+    #[test]
+    fn a_failed_archive_binding_leaves_the_store_unbound() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+            .unwrap();
+        assert!(store.instance_history_tombstones_reclaimable().unwrap());
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "CREATE TEMP TRIGGER fail_meta_insert BEFORE INSERT ON meta \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END; \
+                 CREATE TEMP TRIGGER fail_meta_update BEFORE UPDATE ON meta \
+                 BEGIN SELECT RAISE(ABORT, 'injected'); END;",
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(22)
+                .is_err()
+        );
+        assert!(
+            !store.instance_history_tombstones_reclaimable().unwrap(),
+            "a failed binding leaves the store unbound"
+        );
+        assert!(
+            store.coverage_archive.lock().unwrap().is_none(),
+            "no in-memory binding survives a failed claim"
+        );
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch("DROP TRIGGER fail_meta_insert; DROP TRIGGER fail_meta_update;")
+                .unwrap();
+        }
+        // Recovery: a successful rebinding to the original archive works.
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        assert!(store.instance_history_tombstones_reclaimable().unwrap());
+    }
+
+    #[test]
+    fn a_boundary_counted_in_another_archive_covers_nothing() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        observe_manifest(&store);
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .bind_instance_history_deletion_coverage_archive(22)
+                .unwrap(),
+            "binding another archive reports the mismatch"
+        );
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap(),
+            "a position from another archive covers nothing"
+        );
+        for keep in [
+            super::RebuildKeep::RetractionsOnly,
+            super::RebuildKeep::CorrelationSnapshots,
+            super::RebuildKeep::ReseedState,
+        ] {
+            let conn = store.conn.lock().unwrap();
+            super::rebuild_schema_preserving_retractions(&conn, keep).unwrap();
+            drop(conn);
+            assert!(
+                !store
+                    .try_instance_history_deletion_covers(BOUNDARY + 1)
+                    .unwrap()
+            );
+        }
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap()
+        );
+    }
+
+    /// #3051 review: switching A -> B -> A must not lose A's tombstones while
+    /// bound to B: reclamation fails closed on a mismatched (or no) binding,
+    /// so the old tombstone still hides A's archived history on switch-back.
+    #[test]
+    fn tombstones_survive_a_switch_to_another_archive_and_back() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        observe_manifest(&store);
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+            .unwrap();
+        assert!(
+            !store
+                .bind_instance_history_deletion_coverage_archive(22)
+                .unwrap()
+        );
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "an empty archive B must not reclaim A's tombstones"
+        );
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        assert!(store.try_is_instance_history_deleted(5).unwrap());
+        // A switch makes provenance mixed for good: a tombstone written while
+        // bound to B may hide a record only B's archive holds.
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+    }
+
+    /// #3051 review: a fresh, fully covered store never measures a boundary,
+    /// so archive provenance must still be recorded on first binding:
+    /// A -> empty B -> A must not reclaim A's tombstones while bound to B.
+    #[test]
+    fn fresh_store_tombstones_survive_a_switch_to_another_archive_and_back() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(11)
+                .unwrap()
+        );
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 5 }])
+            .unwrap();
+        assert!(store.instance_history_tombstones_reclaimable().unwrap());
+        store
+            .bind_instance_history_deletion_coverage_archive(22)
+            .unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "an empty archive B must not reclaim A's tombstones"
+        );
+        // Provenance survives a schema rebuild.
+        store.ensure_schema().unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        store
+            .bind_instance_history_deletion_coverage_archive(11)
+            .unwrap();
+        assert!(store.try_is_instance_history_deleted(5).unwrap());
+        // A switch makes provenance mixed for good: a tombstone written while
+        // bound to B may hide a record only B's archive holds.
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+    }
+
+    /// #3051 review: a tombstone written while bound to B (after first
+    /// binding A) must not be reclaimed on returning to an empty A, or a
+    /// switch back to B could serve the deleted record.
+    #[test]
+    fn a_tombstone_written_under_another_archive_survives_a_switch_back() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(11)
+            .unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(22)
+            .unwrap();
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 7 }])
+            .unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(11)
+            .unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0
+        );
+        assert!(store.try_is_instance_history_deleted(7).unwrap());
+    }
+
+    /// #3051 review: a legacy store already holding tombstones (of an
+    /// unknown archive) when provenance is first claimed must never reclaim
+    /// them, whichever archive it is first bound to.
+    #[test]
+    fn legacy_tombstones_of_unknown_provenance_are_never_reclaimed() {
+        use nanobpmn_engine_core::Event;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key: 9 }])
+            .unwrap();
+        store
+            .bind_instance_history_deletion_coverage_archive(22)
+            .unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0
+        );
+        store.ensure_schema().unwrap();
+        assert!(!store.instance_history_tombstones_reclaimable().unwrap());
+        assert!(store.try_is_instance_history_deleted(9).unwrap());
+    }
+
+    /// #3051 review: a partial boundary recorded before the archive-identity
+    /// key existed carries no identity. It must cover nothing, and an
+    /// upgrade-and-restart (schema init) turns it back to pending, so it is
+    /// re-measured in, and tagged with, the archive the process binds.
+    #[test]
+    fn an_untagged_legacy_boundary_is_remeasured_after_restart() {
+        let store = ReadStore::open(None).unwrap();
+        downgrade_to_v31(&store);
+        store.ensure_schema().unwrap();
+        // Simulate the pre-identity build: a counted boundary of 0, no archive.
+        {
+            let conn = store.conn.lock().unwrap();
+            super::set_instance_history_deletion_boundary(&conn, 0).unwrap();
+            conn.execute(
+                "DELETE FROM meta WHERE k = ?1",
+                rusqlite::params![super::INSTANCE_HISTORY_DELETION_ARCHIVE_KEY],
+            )
+            .unwrap();
+        }
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(33)
+                .unwrap()
+        );
+        assert!(
+            !store.try_instance_history_deletion_covers(1).unwrap(),
+            "an untagged boundary covers nothing"
+        );
+        store.ensure_schema().unwrap();
+        assert!(
+            store.instance_history_deletion_boundary_pending().unwrap(),
+            "restart turns the untagged boundary back to pending"
+        );
+        observe_manifest(&store);
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
+        assert!(
+            !store
+                .try_instance_history_deletion_covers(BOUNDARY)
+                .unwrap()
+        );
     }
 
     /// #2715: a store created with the tombstone table covers every archived
@@ -16339,7 +18223,7 @@ mod definition_xml_tests {
     #[test]
     fn a_fresh_store_covers_every_archived_record() {
         let store = ReadStore::open(None).unwrap();
-        assert!(store.try_instance_history_deletion_covers(0).unwrap());
+        assert!(store.try_instance_history_deletion_covers(1).unwrap());
     }
 
     /// #2715 regression: a warm v31->v32 upgrade keeps `exported_position`,
@@ -16351,14 +18235,13 @@ mod definition_xml_tests {
     fn a_v31_upgrade_reports_pre_upgrade_archive_records_uncovered() {
         let store = ReadStore::open(None).unwrap();
         downgrade_to_v31(&store);
-        let before = super::now_ms();
         {
             let conn = store.conn.lock().unwrap();
             conn.execute("UPDATE meta SET v = 7 WHERE k = 'exported_position'", [])
                 .unwrap();
             ReadStore::ensure_schema_on(&conn).unwrap();
         }
-        let after = super::now_ms();
+        observe_manifest(&store);
         assert_eq!(
             store.exported_position(),
             7,
@@ -16366,10 +18249,14 @@ mod definition_xml_tests {
         );
         assert!(
             !store
-                .try_instance_history_deletion_covers(before - 1)
+                .try_instance_history_deletion_covers(BOUNDARY)
                 .unwrap()
         );
-        assert!(store.try_instance_history_deletion_covers(after).unwrap());
+        assert!(
+            store
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
+                .unwrap()
+        );
         // An already-current store keeps the floor; so does every rebuild.
         for keep in [
             super::RebuildKeep::RetractionsOnly,
@@ -16382,10 +18269,14 @@ mod definition_xml_tests {
             drop(conn);
             assert!(
                 !store
-                    .try_instance_history_deletion_covers(before - 1)
+                    .try_instance_history_deletion_covers(BOUNDARY)
                     .unwrap()
             );
-            assert!(store.try_instance_history_deletion_covers(after).unwrap());
+            assert!(
+                store
+                    .try_instance_history_deletion_covers(BOUNDARY + 1)
+                    .unwrap()
+            );
         }
     }
 
@@ -16405,19 +18296,19 @@ mod definition_xml_tests {
             .unwrap();
         }
         assert!(
-            !store.try_instance_history_deletion_covers(0).unwrap(),
+            !store.try_instance_history_deletion_covers(1).unwrap(),
             "no marker is unknown coverage, not complete"
         );
-        let before = super::now_ms();
         store.ensure_schema().unwrap();
+        observe_manifest(&store);
         assert!(
             !store
-                .try_instance_history_deletion_covers(before - 1)
+                .try_instance_history_deletion_covers(BOUNDARY)
                 .unwrap()
         );
         assert!(
             store
-                .try_instance_history_deletion_covers(u64::MAX)
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
                 .unwrap()
         );
     }
@@ -16438,7 +18329,6 @@ mod definition_xml_tests {
                 )
                 .unwrap();
             }
-            let before = super::now_ms();
             {
                 let conn = store.conn.lock().unwrap();
                 if rebuild {
@@ -16451,15 +18341,16 @@ mod definition_xml_tests {
                     ReadStore::ensure_schema_on(&conn).unwrap();
                 }
             }
+            observe_manifest(&store);
             assert!(
                 !store
-                    .try_instance_history_deletion_covers(before - 1)
+                    .try_instance_history_deletion_covers(BOUNDARY)
                     .unwrap(),
                 "rebuild={rebuild}"
             );
             assert!(
                 store
-                    .try_instance_history_deletion_covers(u64::MAX)
+                    .try_instance_history_deletion_covers(BOUNDARY + 1)
                     .unwrap()
             );
         }
@@ -16471,7 +18362,6 @@ mod definition_xml_tests {
     fn a_pre_v32_rebuild_reports_older_archive_records_uncovered() {
         let store = ReadStore::open(None).unwrap();
         downgrade_to_v31(&store);
-        let before = super::now_ms();
         {
             let conn = store.conn.lock().unwrap();
             super::rebuild_schema_preserving_retractions(
@@ -16480,14 +18370,15 @@ mod definition_xml_tests {
             )
             .unwrap();
         }
+        observe_manifest(&store);
         assert!(
             !store
-                .try_instance_history_deletion_covers(before - 1)
+                .try_instance_history_deletion_covers(BOUNDARY)
                 .unwrap()
         );
         assert!(
             store
-                .try_instance_history_deletion_covers(u64::MAX)
+                .try_instance_history_deletion_covers(BOUNDARY + 1)
                 .unwrap()
         );
     }
@@ -19382,6 +21273,171 @@ mod definition_xml_tests {
         assert_eq!(store.active_instance_count(), 1);
     }
 
+    /// #3708: a completed or terminated instance carries its end instant; a
+    /// running one carries none, so `endDate` is never null on a terminal row.
+    #[test]
+    fn terminal_process_instances_carry_end_date() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(1), &created_event(2), &created_event(3)])
+            .unwrap();
+        assert_eq!(store.process_instance(1).unwrap().end_date_ms, None);
+        store
+            .export(&[
+                &Event::ProcessInstanceCompleted { instance_key: 1 },
+                &Event::ProcessInstanceTerminated { instance_key: 2 },
+            ])
+            .unwrap();
+        let end = |k| store.process_instance(k).unwrap().end_date_ms;
+        assert!(end(1).is_some_and(|ms| ms > 0), "completed has endDate");
+        assert!(end(2).is_some_and(|ms| ms > 0), "terminated has endDate");
+        assert_eq!(end(3), None, "running instance has no endDate");
+        // A re-delivered completion does not move the recorded end.
+        let before = end(1);
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 1 }])
+            .unwrap();
+        assert_eq!(end(1), before);
+        // An orphan retired by reconciliation ends too.
+        let live = std::collections::BTreeSet::new();
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        assert!(end(3).is_some());
+    }
+
+    /// #3708 (review): an instance seeded as `Terminating` from a snapshot
+    /// gets its end date when the final termination lands, without moving
+    /// the in-flight gauge.
+    #[test]
+    fn terminating_row_from_snapshot_ends_on_termination() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(5)]).unwrap();
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE process_instances SET state = 3, end_date_ms = NULL WHERE key = 5",
+                [],
+            )
+            .unwrap();
+        let gauge = store.active_instance_count();
+        let out = store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .unwrap();
+        assert_eq!(out.terminal_keys, vec![5], "reported as terminal");
+        assert_eq!(out.inflight_delta, 0);
+        let again = store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 5 }])
+            .unwrap();
+        assert!(again.terminal_keys.is_empty(), "re-delivery not terminal");
+        let row = store.process_instance(5).unwrap();
+        assert_eq!(
+            row.state,
+            nanobpmn_engine_core::ProcessInstanceState::Terminated
+        );
+        assert!(row.end_date_ms.is_some(), "terminated row has endDate");
+        assert_eq!(store.active_instance_count(), gauge, "gauge unchanged");
+    }
+
+    /// #3708 (review): below-floor recovery keeps the archived end date of a
+    /// terminal instance the snapshot also seeded with a fallback end date.
+    #[test]
+    fn archive_replay_preserves_recorded_end_date() {
+        let n = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "nanobpm-enddate-{}-{}.sqlite",
+            std::process::id(),
+            n
+        ));
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .export(&[
+                &created_event(42),
+                &Event::ProcessInstanceCompleted { instance_key: 42 },
+                &created_event(43),
+                &Event::ProcessInstanceTerminated { instance_key: 43 },
+            ])
+            .unwrap();
+        let recorded42 = store.process_instance(42).unwrap().end_date_ms;
+        let recorded43 = store.process_instance(43).unwrap().end_date_ms;
+        assert!(recorded42.is_some());
+        assert!(recorded43.is_some());
+        store.reset().unwrap();
+        store
+            .export(&[&created_event(42), &created_event(43)])
+            .unwrap();
+        for (key, state) in [
+            (42_i64, super::ProcessInstanceState::Completed),
+            (43_i64, super::ProcessInstanceState::Terminated),
+        ] {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE process_instances SET state = ?1, end_date_ms = 9999999999999 \
+                     WHERE key = ?2",
+                    rusqlite::params![super::instance_state_code(state), key],
+                )
+                .unwrap();
+        }
+        store.replay_terminal_archive().unwrap();
+        assert_eq!(store.process_instance(42).unwrap().end_date_ms, recorded42);
+        assert_eq!(store.process_instance(43).unwrap().end_date_ms, recorded43);
+        drop(store);
+        for p in [
+            path.clone(),
+            path.with_extension("sqlite-wal"),
+            path.with_extension("sqlite-shm"),
+            path.with_file_name(format!(
+                "{}.terminal-archive.sqlite",
+                path.file_stem().unwrap().to_string_lossy()
+            )),
+        ] {
+            let _ = std::fs::remove_file(p);
+        }
+    }
+
+    /// #3708: migrating a pre-v45 store backfills terminal instances' end from
+    /// their latest element-instance end, else their start.
+    #[test]
+    fn migration_backfills_process_instance_end_date() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(1), &created_event(2), &created_event(3)])
+            .unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "ALTER TABLE process_instances DROP COLUMN end_date_ms; \
+                 UPDATE process_instances SET start_date_ms = 100; \
+                 UPDATE process_instances SET state = 1 WHERE key IN (1, 2);",
+            )
+            .unwrap();
+            conn.execute(
+                "INSERT INTO element_instances (element_instance_key, \
+                 instance_key, process_definition_id, process_definition_key, \
+                 element_id, element_type, state, start_date_ms, end_date_ms) \
+                 VALUES (50, 1, 'p', '1', 't', 'task', 1, 100, 7000)",
+                [],
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::PROCESS_INSTANCE_END_DATE_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        let end = |k| store.process_instance(k).unwrap().end_date_ms;
+        assert_eq!(end(1), Some(7000));
+        assert_eq!(end(2), Some(100), "no element end: falls back to start");
+        assert_eq!(end(3), None, "running stays NULL");
+    }
+
     #[test]
     fn suspend_and_resume_drive_suspended_state_and_suspended_date() {
         use nanobpmn_engine_core::ProcessInstanceState;
@@ -20751,8 +22807,11 @@ mod definition_xml_tests {
         assert!(second[0].contains("o-updated"));
         assert!(store.process_instance(1).is_none());
         drop(store);
-        for suffix in ["", "-wal", "-shm"] {
-            let _ = std::fs::remove_file(format!("{}{suffix}", path.display()));
+        let archive = ReadStore::terminal_archive_path(&path);
+        for base in [&path, &archive] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
         }
     }
 
@@ -20838,6 +22897,42 @@ mod definition_xml_tests {
             assert_eq!((c.key, &c.name, &c.value), (l.key, &l.name, &l.value));
         }
         assert!(rec.incident_rows().unwrap().is_empty());
+    }
+
+    /// #3708 (review): a complete record archived before v45 has no
+    /// `end_date_ms`; it still decodes (end date `None`), while a record
+    /// missing any other required column still does not.
+    #[test]
+    fn a_pre_v45_archived_instance_row_without_end_date_decodes() {
+        let store = ReadStore::open(None).unwrap();
+        let key = (1u64 << 63) | 9;
+        seed_terminal_with_children(&store, key);
+        let mut archived = Vec::new();
+        {
+            let mut hook = |lines: &[String]| -> std::io::Result<()> {
+                archived.extend_from_slice(lines);
+                Ok(())
+            };
+            let mut conn = store.conn.lock().unwrap();
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                Some(&mut hook),
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES,
+            )
+            .unwrap();
+        }
+        let mut v: serde_json::Value = serde_json::from_str(&archived[0]).unwrap();
+        let row = v["tables"]["process_instances"][0].as_object_mut().unwrap();
+        assert!(row.remove("end_date_ms").is_some());
+        let rec = super::decode_archive_record(&v.to_string()).unwrap();
+        let cold = rec.process_instance_row().expect("pre-v45 row decodes");
+        assert_eq!(cold.end_date_ms, None);
+        let row = v["tables"]["process_instances"][0].as_object_mut().unwrap();
+        assert!(row.remove("start_date_ms").is_some());
+        let rec = super::decode_archive_record(&v.to_string()).unwrap();
+        assert!(rec.process_instance_row().is_none(), "strict otherwise");
     }
 
     #[test]
@@ -29205,6 +31300,133 @@ mod read_surface_tests {
         );
     }
 
+    /// #2960: a fresh terminal transition without an engine instant (a
+    /// pre-field record, `0`) falls back to the projecting batch's clock, for
+    /// COMPLETED and CANCELED alike, and the snapshot reseed of a pre-field
+    /// terminal task (`terminal_at: None`) does the same. The fallback values
+    /// are exactly their batch's observation time (clock pinned). This fixture
+    /// pins strictly increasing batch times, so here the dates follow projection
+    /// order. That is not a general guarantee: batches can share a millisecond
+    /// or see a backward clock step, the creation floor can lift an earlier
+    /// batch's date, and projection order is not when the task really finished.
+    // The clock override exists only on native targets (wasm reads `Date.now()`).
+    #[cfg(not(target_arch = "wasm32"))]
+    #[test]
+    fn user_task_fallback_completion_dates_follow_projection_order() {
+        // Fixed observation times: the fallback is exactly the batch clock.
+        struct ClearClock;
+        impl Drop for ClearClock {
+            fn drop(&mut self) {
+                super::test_clock::set(None);
+            }
+        }
+        let _clear = ClearClock;
+        let store = ReadStore::open(None).expect("in-memory read store opens");
+        let mut created = user_task_created(100, 1, "review");
+        if let Event::UserTaskCreated { created_at, .. } = &mut created {
+            *created_at = 1_000;
+        }
+        store
+            .export(&[&created, &user_task_created(101, 2, "approve")])
+            .expect("project tasks");
+
+        super::test_clock::set(Some(7_000));
+        store
+            .export(&[&Event::UserTaskCompleted {
+                user_task_key: 100,
+                instance_key: 1,
+                completed_at: 0,
+            }])
+            .expect("complete");
+        super::test_clock::set(Some(8_000));
+        store
+            .export(&[&Event::UserTaskCanceled {
+                user_task_key: 101,
+                instance_key: 2,
+                canceled_at: 0,
+            }])
+            .expect("cancel");
+
+        let done_at = store.user_task(100).unwrap().completion_date_ms.unwrap();
+        let cancel_at = store.user_task(101).unwrap().completion_date_ms.unwrap();
+        assert_eq!(done_at, 7_000, "COMPLETED fallback is its batch time");
+        assert_eq!(cancel_at, 8_000, "CANCELED fallback is its batch time");
+
+        // The scan carries the same distinct dates as the point lookups.
+        let mut terminal: Vec<_> = store
+            .user_tasks()
+            .into_iter()
+            .filter_map(|t| t.completion_date_ms.map(|d| (d, t.key)))
+            .collect();
+        terminal.sort();
+        assert_eq!(terminal, vec![(done_at, 100), (cancel_at, 101)]);
+
+        // A live terminal transition whose batch clock is BEHIND creation
+        // (clock skew) is floored at the creation instant, never earlier.
+        let mut late = user_task_created(102, 3, "late");
+        if let Event::UserTaskCreated { created_at, .. } = &mut late {
+            *created_at = 50_000;
+        }
+        store.export(&[&late]).expect("project late task");
+        super::test_clock::set(Some(9_000));
+        store
+            .export(&[&Event::UserTaskCompleted {
+                user_task_key: 102,
+                instance_key: 3,
+                completed_at: 0,
+            }])
+            .expect("complete late task");
+        assert_eq!(
+            store.user_task(102).unwrap().completion_date_ms,
+            Some(50_000),
+            "live fallback is floored at creation"
+        );
+
+        // Snapshot reseed of pre-field terminal tasks (no instant) falls back
+        // to the reseed time, bounded below by creation.
+        let mut state = nanobpmn_engine_core::State::default();
+        for (k, st, created_at) in [
+            (200, UserTaskState::Completed, 1_000),
+            (201, UserTaskState::Canceled, u64::MAX / 4),
+        ] {
+            state.user_tasks.insert(
+                k,
+                nanobpmn_engine_core::UserTask {
+                    key: k,
+                    instance_key: k - 199,
+                    element_instance_key: k + 1_000,
+                    element_id: "t".into(),
+                    state: st,
+                    assignee: None,
+                    candidate_groups: Vec::new(),
+                    candidate_users: Vec::new(),
+                    due_date: None,
+                    follow_up_date: None,
+                    priority: 50,
+                    form_key: None,
+                    external_form_reference: None,
+                    created_at,
+                    pending: None,
+                    terminal_at: None,
+                },
+            );
+        }
+        super::test_clock::set(Some(8_500));
+        let reseeded = ReadStore::open(None).expect("in-memory read store opens");
+        super::test_clock::set(Some(9_000));
+        reseeded.seed_from_engine_state(&state).expect("reseed");
+        assert_eq!(
+            reseeded.user_task(200).unwrap().completion_date_ms,
+            Some(9_000),
+            "reseed fallback is the reseed time"
+        );
+        assert_eq!(
+            reseeded.user_task(201).unwrap().completion_date_ms,
+            Some(u64::MAX / 4),
+            "reseed fallback is bounded below by creation"
+        );
+    }
+
     /// #3026: the completion instant is the engine's logical instant carried
     /// on the terminal event, never the projecting store's wall clock, so two
     /// independent projections of the same log (the server ReadModel and the
@@ -32349,6 +34571,9 @@ mod history_deletion_tests {
                 parent_element_instance_key: Some(doomed + 1),
             }])
             .unwrap();
+        // #3643: the one-step child walk finds exactly the call-activity child.
+        assert_eq!(store.child_process_instance_keys(doomed), vec![child]);
+        assert!(store.child_process_instance_keys(kept).is_empty());
         assert!(rows(&store, "variables", "instance_key", doomed) > 0);
         assert!(rows(&store, "jobs", "instance_key", doomed) > 0);
         assert!(rows(&store, "element_instances", "instance_key", doomed) > 0);
@@ -32383,6 +34608,10 @@ mod history_deletion_tests {
         let path = super::writability_tests::scratch_db();
         {
             let store = ReadStore::open(Some(&path)).unwrap();
+            // Bind before any tombstone exists so their provenance is known.
+            store
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap();
             store
                 .export(&[&created(41, None), &created(42, Some(41))])
                 .unwrap();
@@ -32410,6 +34639,18 @@ mod history_deletion_tests {
         assert!(
             store.try_is_instance_history_deleted(42).unwrap(),
             "after reseed"
+        );
+        assert_eq!(
+            store
+                .prune_instance_history_tombstones(0, |_| false)
+                .unwrap(),
+            0,
+            "#3051: an unbound store reclaims nothing"
+        );
+        assert!(
+            store
+                .bind_instance_history_deletion_coverage_archive(1)
+                .unwrap()
         );
         // Only 41..=42 is still covered by a retained archive segment.
         let dropped = store
@@ -34049,6 +36290,77 @@ mod active_counter_tests {
         );
     }
 
+    /// #2929: a destructive rebuild drops `process_instances` and with it the
+    /// `TEMP` counter triggers; the next count must reinstall them (not stay
+    /// on the scan fallback) and keep tracking the rebuilt table.
+    #[test]
+    fn counter_triggers_are_reinstalled_after_a_store_rebuild() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=8u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        assert_eq!(store.active_count_pair(), (8, 8));
+        assert!(
+            crate::store::active_counter_installed(&store.conn.lock().unwrap())
+                .unwrap()
+                .0
+        );
+        store.reset().unwrap();
+        assert!(
+            !crate::store::active_counter_installed(&store.conn.lock().unwrap())
+                .unwrap()
+                .0,
+            "the rebuild drops the triggers with the table"
+        );
+        assert_eq!(store.active_count_pair(), (0, 0));
+        assert_eq!(store.total_count_pair(), (0, 0));
+        // Reinstalled by the count, not served by the scan fallback.
+        assert!(
+            crate::store::active_counter_installed(&store.conn.lock().unwrap())
+                .unwrap()
+                .0
+        );
+        store
+            .active_count_vm_steps()
+            .expect("counter must be reinstalled after a rebuild");
+        for k in 1..=5u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 2 }])
+            .unwrap();
+        assert_eq!(store.active_count_pair(), (4, 4));
+        assert_eq!(store.total_count_pair(), (5, 5));
+    }
+
+    /// #2929: a failed reinstall surfaces as an error from the counter path
+    /// (and is logged by `instance_count_on`) instead of being silently
+    /// replaced by the scan fallback; the count itself stays correct.
+    #[test]
+    fn failed_counter_reinstall_is_reported_not_hidden() {
+        let store = ReadStore::open(None).unwrap();
+        for k in 1..=3u64 {
+            store.export(&[&created(k)]).unwrap();
+        }
+        {
+            let conn = store.conn.lock().unwrap();
+            // A TEMP view squatting on the counter's name makes
+            // `DROP TABLE IF EXISTS temp.nano_active_count` fail.
+            conn.execute_batch(
+                "DROP TRIGGER temp.nano_active_ins; DROP TABLE temp.nano_active_count;
+                 CREATE TEMP VIEW nano_active_count AS SELECT 0 AS n, 0 AS t",
+            )
+            .unwrap();
+            assert!(
+                crate::store::counter_on(&conn, crate::store::InstanceCounter::Active).is_err()
+            );
+            assert!(!crate::store::active_counter_installed(&conn).unwrap().0);
+        }
+        assert!(store.active_count_vm_steps().is_err());
+        assert_eq!(store.active_count_pair(), (3, 3));
+        assert_eq!(store.total_count_pair(), (3, 3));
+    }
+
     #[test]
     fn total_counter_matches_scan_after_completion() {
         let store = ReadStore::open(None).unwrap();
@@ -34410,6 +36722,1023 @@ mod instance_state_pushdown_tests {
                 let want: Vec<Key> = sorted.iter().copied().skip(o).take(l).collect();
                 assert_eq!(desc(o, l), want, "desc offset {o} limit {l}");
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod agent_instance_search_tests {
+    //! #3398: an agent-instance search reads its candidates from the covering
+    //! `idx_agent_instances_search` (never the prompt-laden table rows), a
+    //! selective filter is an index SEARCH, and only the returned page is
+    //! re-read in full.
+
+    use nanobpmn_engine_core::{
+        AgentDefinition, AgentHistoryContent, AgentHistoryContentType, AgentInstance,
+        AgentInstanceLimits, AgentInstanceMetrics, AgentInstanceStatus, AgentType, Event, Key,
+    };
+
+    use super::{AgentInstancePushdown, AgentInstanceRow, ReadStore};
+
+    const STATUSES: [AgentInstanceStatus; 3] = [
+        AgentInstanceStatus::Idle,
+        AgentInstanceStatus::Thinking,
+        AgentInstanceStatus::Completed,
+    ];
+
+    fn agent(key: Key, prompt_bytes: usize) -> AgentInstance {
+        let status = STATUSES[(key % 3) as usize];
+        AgentInstance {
+            agent_instance_key: key,
+            agent_definition_key: 7 + key % 2,
+            element_instance_key: key + 100_000,
+            element_instance_keys: vec![key + 100_000, key + 200_000],
+            element_id: format!("agent{}", key % 4),
+            process_instance_key: 1_000 + key % 50,
+            root_process_instance_key: 2_000 + key % 25,
+            bpmn_process_id: format!("proc{}", key % 2),
+            process_definition_key: 99 + key % 3,
+            process_definition_version: 1,
+            process_definition_version_tag: key.is_multiple_of(5).then(|| "v1".to_string()),
+            tenant_id: if key.is_multiple_of(7) {
+                "t7"
+            } else {
+                "<default>"
+            }
+            .to_string(),
+            agent_type: AgentType::AiAgentTask,
+            status,
+            definition: AgentDefinition {
+                model: Some("gpt".to_string()),
+                provider: Some("openai".to_string()),
+                system_prompt: Some(vec![AgentHistoryContent {
+                    content_type: AgentHistoryContentType::Text,
+                    text: Some("x".repeat(prompt_bytes)),
+                    document_reference: None,
+                    object: None,
+                }]),
+            },
+            limits: AgentInstanceLimits::default(),
+            metrics: AgentInstanceMetrics::default(),
+            tools: Vec::new(),
+            job_key: key + 300_000,
+            job_lease: String::new(),
+            created_at: 1_000 + key,
+            last_updated_at: 2_000 + key,
+            completed_at: if status == AgentInstanceStatus::Completed {
+                3_000 + key
+            } else {
+                0
+            },
+        }
+    }
+
+    fn store(n: Key, prompt_bytes: usize) -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        let events: Vec<Event> = (1..=n)
+            .map(|k| Event::AgentInstanceCreated {
+                instance_key: 1_000 + k % 50,
+                agent_instance: agent(k, prompt_bytes),
+            })
+            .collect();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        store
+    }
+
+    fn plan(store: &ReadStore, p: &AgentInstancePushdown) -> String {
+        let (sql, args) = p.select_sql();
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn summary_row_is_the_full_row_minus_payload() {
+        let store = store(40, 16);
+        let mut summaries = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        summaries.sort_by_key(|r| r.agent_instance_key);
+        let full = store.try_agent_instances().unwrap();
+        assert_eq!(summaries.len(), 40);
+        let stripped: Vec<_> = full.iter().map(|r| r.search_summary(false)).collect();
+        assert_eq!(summaries, stripped);
+        assert!(summaries.iter().all(|r| r.element_instance_keys.is_empty()));
+        // A search that filters on `elementInstanceKeys` reads the real keys.
+        let mut with_keys = store
+            .try_agent_instance_summaries(&AgentInstancePushdown {
+                element_instance_keys: true,
+                ..Default::default()
+            })
+            .unwrap();
+        with_keys.sort_by_key(|r| r.agent_instance_key);
+        let stripped: Vec<_> = full.iter().map(|r| r.search_summary(true)).collect();
+        assert_eq!(with_keys, stripped);
+        assert!(with_keys.iter().all(|r| r.element_instance_keys.len() == 2));
+    }
+
+    #[test]
+    fn every_search_reads_only_the_covering_index_or_a_key_index() {
+        let store = store(200, 16);
+        // Unfiltered: a scan of the covering index, never of the table.
+        let p = plan(&store, &AgentInstancePushdown::default());
+        assert!(
+            p.contains("USING COVERING INDEX idx_agent_instances_"),
+            "unfiltered search must scan a covering index; plan: {p}"
+        );
+        let status = AgentInstancePushdown {
+            statuses: Some(vec!["IDLE".to_string()]),
+            ..Default::default()
+        };
+        let p = plan(&store, &status);
+        assert!(
+            p.contains("SEARCH agent_instances USING COVERING INDEX idx_agent_instances_search"),
+            "status filter must be a covering-index search; plan: {p}"
+        );
+        for (shape, index) in [
+            (
+                // Deliberate, bounded exception: a key-led lookup reads table
+                // rows, at most one per requested key (the `$in` list), so its
+                // cost is bounded by the request, not by the table. A
+                // key-led covering index would duplicate every summary column
+                // on every export for that bounded saving.
+                AgentInstancePushdown {
+                    keys: Some(vec![3, 4]),
+                    ..Default::default()
+                },
+                "PRIMARY KEY",
+            ),
+            (
+                AgentInstancePushdown {
+                    process_instance_keys: Some(vec![1_003]),
+                    statuses: Some(vec!["IDLE".to_string()]),
+                    ..Default::default()
+                },
+                "COVERING INDEX idx_agent_instances_",
+            ),
+            (
+                AgentInstancePushdown {
+                    process_instance_keys: Some(vec![1_003]),
+                    ..Default::default()
+                },
+                "COVERING INDEX idx_agent_instances_pi_search",
+            ),
+            (
+                AgentInstancePushdown {
+                    root_process_instance_keys: Some(vec![2_003]),
+                    ..Default::default()
+                },
+                "COVERING INDEX idx_agent_instances_root_search",
+            ),
+        ] {
+            let p = plan(&store, &shape);
+            assert!(
+                p.contains("SEARCH agent_instances") && p.contains(index) && !p.contains("SCAN"),
+                "{shape:?} must search through {index}; plan: {p}"
+            );
+        }
+    }
+
+    /// A file-backed shard's search reads through its own read-only
+    /// connection (#3398), not the shared `conn`: it runs while `conn` is held
+    /// and still sees every committed export.
+    #[test]
+    fn file_backed_search_reads_on_its_own_connection() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let export = |range: std::ops::RangeInclusive<Key>| {
+            let events: Vec<Event> = range
+                .map(|k| Event::AgentInstanceCreated {
+                    instance_key: 1_000 + k % 50,
+                    agent_instance: agent(k, 16),
+                })
+                .collect();
+            let refs: Vec<&Event> = events.iter().collect();
+            store.export(&refs).unwrap();
+        };
+        export(1..=5);
+        {
+            // Both reads run on a scoped worker with a timeout, so a regression
+            // that falls back to the held (non-reentrant) `conn` fails the test
+            // instead of deadlocking it. The guard is released before joining.
+            let held = store.conn.lock().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::scope(|scope| {
+                scope.spawn(|| {
+                    let rows = store
+                        .try_agent_instance_summaries(&AgentInstancePushdown::default())
+                        .map(|r| r.len());
+                    let page = store.try_agent_instances_by_keys(&[2, 4]).map(|r| r.len());
+                    let _ = tx.send((rows, page));
+                });
+                let got = rx.recv_timeout(std::time::Duration::from_secs(10));
+                drop(held);
+                let (rows, page) = got.expect("search blocked on the shared conn");
+                assert_eq!(rows.unwrap(), 5);
+                assert_eq!(page.unwrap(), 2);
+            });
+        }
+        export(6..=8);
+        let rows = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        assert_eq!(rows.len(), 8);
+        drop(store);
+        let archive = ReadStore::terminal_archive_path(&path);
+        for base in [&path, &archive] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
+        }
+    }
+
+    fn remove_scratch(path: &std::path::Path) {
+        let archive = ReadStore::terminal_archive_path(path);
+        for base in [path, archive.as_path()] {
+            for suffix in ["", "-wal", "-shm"] {
+                let _ = std::fs::remove_file(format!("{}{suffix}", base.display()));
+            }
+        }
+    }
+
+    /// #3398: both search phases read one snapshot. An export that changes a
+    /// returned row's payload and deletes another match after phase one is
+    /// invisible to phase two, so the page's payload and the total agree.
+    #[test]
+    fn agent_search_snapshot_pins_both_phases_to_one_commit() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        let export = |ai: AgentInstance| {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + ai.agent_instance_key % 50,
+                agent_instance: ai,
+            };
+            store.export(&[&event]).unwrap();
+        };
+        for k in 1..=3 {
+            export(agent(k, 16));
+        }
+        let (summaries, page) = store
+            .with_agent_search_snapshot(|snap| {
+                let summaries = snap.summaries(&AgentInstancePushdown::default())?;
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "the snapshot must not hold the shared conn (the export would hang)"
+                );
+                // A committed export between the phases: payload of row 1
+                // changes, row 3 is deleted.
+                export(agent(1, 64));
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .execute(
+                        "DELETE FROM agent_instances WHERE agent_instance_key = 3",
+                        [],
+                    )
+                    .unwrap();
+                Ok((summaries, snap.by_keys(&[1, 3])?))
+            })
+            .unwrap();
+        assert_eq!(summaries.len(), 3);
+        assert_eq!(page.len(), 2, "phase two must see the phase-one commit");
+        let old = store_prompt_len(&page[0]);
+        assert_eq!(old, store_prompt_len(&agent_row(16)));
+        // Outside the snapshot the new commit is visible.
+        assert_eq!(store.try_agent_instances_by_keys(&[1, 3]).unwrap().len(), 1);
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    /// #3398: phase two looks each key up on the shard phase one found it
+    /// on. Two shards, keys requested in alternating shard order: every key
+    /// must come back with its own prompt, never another shard's row.
+    #[test]
+    fn agent_search_snapshot_loads_each_key_from_its_own_shard() {
+        let shards = [
+            ReadStore::open(None).unwrap(),
+            ReadStore::open(None).unwrap(),
+        ];
+        for k in 1..=6 {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + k,
+                agent_instance: agent(k, 16 * k as usize),
+            };
+            shards[(k % 2) as usize].export(&[&event]).unwrap();
+        }
+        let guards: Vec<_> = shards
+            .iter()
+            .map(|s| s.agent_search_guard().unwrap())
+            .collect();
+        let keys = [1, 2, 3, 4, 5, 6];
+        let (summaries, page) = super::AgentSearchSnapshot::read(&guards, |snap| {
+            let summaries = snap.summaries(&AgentInstancePushdown::default())?;
+            Ok::<_, rusqlite::Error>((summaries, snap.by_keys(&keys)?))
+        })
+        .unwrap();
+        drop(guards);
+        assert_eq!(summaries.len(), 6);
+        assert_eq!(page.len(), 6);
+        for (row, k) in page.iter().zip(keys) {
+            assert_eq!(row.agent_instance_key, k);
+            assert_eq!(
+                store_prompt_len(row),
+                store_prompt_len(&agent_row(16 * k as usize)),
+                "key {k} returned another row's prompt"
+            );
+        }
+    }
+
+    /// #3398: a `file:` URI path may carry locking options (`vfs=...`)
+    /// that the resolved file name drops, so searches on it read through
+    /// the shared connection instead of reopening the bare file.
+    #[test]
+    fn uri_paths_never_get_a_dedicated_search_connection() {
+        assert_eq!(
+            super::search_file_for(
+                Some(std::path::Path::new("file:/tmp/rm.sqlite?vfs=unix-dotfile")),
+                Some("/tmp/rm.sqlite"),
+            ),
+            None
+        );
+        assert_eq!(super::search_file_for(None, Some("")), None);
+        assert_eq!(
+            super::search_file_for(Some(std::path::Path::new(":memory:")), Some("")),
+            None
+        );
+        assert_eq!(
+            super::search_file_for(
+                Some(std::path::Path::new("/tmp/rm.sqlite")),
+                Some("/tmp/rm.sqlite")
+            ),
+            Some("/tmp/rm.sqlite".to_owned())
+        );
+    }
+
+    /// #3398: the read-only search connection closes before the writable
+    /// one, so a clean shutdown checkpoints the WAL and removes the
+    /// `-wal`/`-shm` files instead of leaving them behind.
+    #[test]
+    fn dropping_a_store_after_a_search_removes_the_wal_files() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .export(&[&Event::AgentInstanceCreated {
+                instance_key: 1_000,
+                agent_instance: agent(1, 16),
+            }])
+            .unwrap();
+        let found = store
+            .with_agent_search_snapshot(|snap| snap.summaries(&AgentInstancePushdown::default()))
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert!(
+            store.search_conn.lock().unwrap().is_some(),
+            "the search must have opened its own connection"
+        );
+        drop(store);
+        for suffix in ["-wal", "-shm"] {
+            let mut side = path.clone().into_os_string();
+            side.push(suffix);
+            assert!(
+                !std::path::Path::new(&side).exists(),
+                "{suffix} file left behind after a clean shutdown"
+            );
+        }
+        remove_scratch(&path);
+    }
+
+    /// #3398: a panicking search callback must still roll back its read
+    /// transaction, so the next search on the cached connection succeeds.
+    #[test]
+    fn agent_search_snapshot_rolls_back_when_the_callback_panics() {
+        for path in [Some(super::writability_tests::scratch_db()), None] {
+            let store = ReadStore::open(path.as_deref()).unwrap();
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_001,
+                agent_instance: agent(1, 16),
+            };
+            store.export(&[&event]).unwrap();
+            let panicked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let _ = store.with_agent_search_snapshot(|snap| -> rusqlite::Result<()> {
+                    snap.summaries(&AgentInstancePushdown::default())?;
+                    panic!("search callback panicked");
+                });
+            }));
+            assert!(panicked.is_err());
+            let rows = store
+                .with_agent_search_snapshot(|snap| {
+                    snap.summaries(&AgentInstancePushdown::default())?;
+                    snap.by_keys(&[1, 2])
+                })
+                .unwrap();
+            assert_eq!(rows.len(), 1, "the next search must succeed");
+            drop(store);
+            if let Some(path) = path {
+                remove_scratch(&path);
+            }
+        }
+    }
+
+    /// #3398: a store opened at a configured `:memory:` path is in-memory, so
+    /// the search must read the shared connection, not open `:memory:` again
+    /// (a second, empty database that would return no rows).
+    #[test]
+    fn agent_search_on_a_memory_path_reads_the_same_database() {
+        let store = ReadStore::open_inner(Some(std::path::Path::new(":memory:")), false).unwrap();
+        let event = Event::AgentInstanceCreated {
+            instance_key: 1_001,
+            agent_instance: agent(1, 16),
+        };
+        store.export(&[&event]).unwrap();
+        let (summaries, page) = store
+            .with_agent_search_snapshot(|snap| {
+                Ok((
+                    snap.summaries(&AgentInstancePushdown::default())?,
+                    snap.by_keys(&[1])?,
+                ))
+            })
+            .unwrap();
+        assert_eq!(summaries.len(), 1, "phase one must see the stored row");
+        assert_eq!(page.len(), 1, "phase two must see the stored row");
+    }
+
+    fn store_prompt_len(row: &AgentInstanceRow) -> usize {
+        format!("{:?}", row.system_prompt).len()
+    }
+
+    fn agent_row(prompt_bytes: usize) -> AgentInstanceRow {
+        let store = ReadStore::open(None).unwrap();
+        let event = Event::AgentInstanceCreated {
+            instance_key: 1_001,
+            agent_instance: agent(1, prompt_bytes),
+        };
+        store.export(&[&event]).unwrap();
+        store.try_agent_instances_by_keys(&[1]).unwrap().remove(0)
+    }
+
+    /// #3398: a search holding a read snapshot must not make the pruner's WAL
+    /// TRUNCATE wait out the busy timeout while it holds `write_lock`.
+    #[cfg(feature = "native")]
+    #[test]
+    fn wal_truncate_fails_fast_behind_a_pinned_reader() {
+        let path = super::writability_tests::scratch_db();
+        let store = ReadStore::open(Some(&path)).unwrap();
+        for k in 1..=20 {
+            let event = Event::AgentInstanceCreated {
+                instance_key: 1_000 + k,
+                agent_instance: agent(k, 256),
+            };
+            store.export(&[&event]).unwrap();
+        }
+        let conn = store.prune_connection().unwrap().expect("file-backed");
+        let elapsed = store
+            .with_agent_search_snapshot(|_snap| {
+                assert!(
+                    store.conn.try_lock().is_ok(),
+                    "the snapshot must not hold the shared conn (the export would hang)"
+                );
+                // A commit that lands after the reader started.
+                let event = Event::AgentInstanceCreated {
+                    instance_key: 1_100,
+                    agent_instance: agent(100, 256),
+                };
+                store.export(&[&event]).unwrap();
+                let started = std::time::Instant::now();
+                assert!(store.checkpoint_wal_if_larger_than(&conn, 1));
+                Ok(started.elapsed())
+            })
+            .unwrap();
+        assert!(
+            elapsed < std::time::Duration::from_secs(1),
+            "TRUNCATE waited {elapsed:?} for the pinned reader"
+        );
+        let timeout: i64 = conn
+            .query_row("PRAGMA busy_timeout", [], |r| r.get(0))
+            .unwrap();
+        assert!(timeout > 0, "the busy timeout must be restored");
+        drop(conn);
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    /// Every agent search index holds every real column of the summary SELECT,
+    /// so a new summary column cannot silently make a filter non-covering.
+    #[test]
+    fn agent_search_indexes_cover_the_summary_columns() {
+        let store = store(1, 16);
+        let conn = store.conn.lock().unwrap();
+        let cols = super::agent_instance_summary_cols(false);
+        let summary: Vec<&str> = cols
+            .split(',')
+            .map(str::trim)
+            .filter(|c| c.chars().all(|ch| ch.is_ascii_lowercase() || ch == '_') && !c.is_empty())
+            .filter(|c| *c != "agent_instance_key")
+            .collect();
+        assert!(summary.len() >= 14, "summary columns: {summary:?}");
+        for index in [
+            "idx_agent_instances_search",
+            "idx_agent_instances_pi_search",
+            "idx_agent_instances_root_search",
+        ] {
+            let mut stmt = conn
+                .prepare(&format!("PRAGMA index_info({index})"))
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(2))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            for c in &summary {
+                assert!(cols.iter().any(|x| x == c), "{index} lacks {c}: {cols:?}");
+            }
+        }
+    }
+
+    /// #3674: `element_instance_keys_json` grows by one key per agent
+    /// re-entry, so it must stay out of the covering search indexes. Measured
+    /// at 20k agents: covering it grew each index from ~1.4 MB (1 key) to
+    /// ~94 MB (100 keys) and ~344 MB (1000 keys), three times over, and a
+    /// status search scanned ~5x slower at 100 keys. The index size must not
+    /// depend on the array length at all.
+    #[test]
+    fn search_index_size_is_independent_of_element_instance_key_count() {
+        const INDEXES: [&str; 3] = [
+            "idx_agent_instances_search",
+            "idx_agent_instances_pi_search",
+            "idx_agent_instances_root_search",
+        ];
+        let sizes = |keys_per_agent: u64| -> Vec<i64> {
+            let mut events = Vec::new();
+            for k in 1..=200 {
+                let mut a = agent(k, 16);
+                a.element_instance_keys =
+                    (0..keys_per_agent).map(|i| 1 << 51 | k << 12 | i).collect();
+                events.push(Event::AgentInstanceCreated {
+                    instance_key: 1_000 + k % 50,
+                    agent_instance: a,
+                });
+            }
+            let store = ReadStore::open(None).unwrap();
+            store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+            let conn = store.conn.lock().unwrap();
+            INDEXES
+                .iter()
+                .map(|index| {
+                    conn.query_row(
+                        "SELECT SUM(pgsize) FROM dbstat WHERE name = ?1",
+                        [index],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .unwrap()
+                })
+                .collect()
+        };
+        assert_eq!(sizes(1), sizes(500));
+    }
+
+    /// An index whose definition changed in `SCHEMA` is rebuilt on upgrade
+    /// (#3674): a store whose search index still covers
+    /// `element_instance_keys_json` gets the narrowed index on open.
+    #[test]
+    fn upgrade_rebuilds_a_search_index_whose_definition_changed() {
+        let path = super::writability_tests::scratch_db();
+        drop(ReadStore::open(Some(&path)).expect("fresh open"));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "DROP INDEX idx_agent_instances_search; \
+                 CREATE INDEX idx_agent_instances_search ON agent_instances(status, \
+                 element_instance_keys_json);",
+            )
+            .unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                [super::SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("reopen at the older version");
+        {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare("PRAGMA index_info(idx_agent_instances_search)")
+                .unwrap();
+            let cols: Vec<String> = stmt
+                .query_map([], |r| r.get::<_, String>(2))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect();
+            assert!(
+                !cols.iter().any(|c| c == "element_instance_keys_json"),
+                "stale index survived the upgrade: {cols:?}"
+            );
+            assert!(cols.iter().any(|c| c == "process_definition_version_tag"));
+        }
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    /// A store written at v42 by `main` (the audit-fail enrichment,
+    /// [`super::AUDIT_FAIL_ENRICH_SCHEMA_VERSION`]) has no agent search indexes.
+    /// Opening it must add them: if this schema shared that version, the
+    /// already-current fast path would skip the reconcile, and every agent
+    /// search on an upgraded store would fall back to a full table scan.
+    #[test]
+    fn store_stamped_at_the_audit_enrich_version_gains_the_agent_search_indexes() {
+        const INDEXES: [&str; 3] = [
+            "idx_agent_instances_search",
+            "idx_agent_instances_pi_search",
+            "idx_agent_instances_root_search",
+        ];
+        let path = super::writability_tests::scratch_db();
+        drop(ReadStore::open(Some(&path)).expect("fresh open"));
+        {
+            let conn = rusqlite::Connection::open(&path).unwrap();
+            for index in INDEXES {
+                conn.execute_batch(&format!("DROP INDEX {index}")).unwrap();
+            }
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                [super::AUDIT_FAIL_ENRICH_SCHEMA_VERSION],
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("reopen at the older version");
+        {
+            let conn = store.conn.lock().unwrap();
+            for index in INDEXES {
+                let found: i64 = conn
+                    .query_row(
+                        "SELECT COUNT(*) FROM sqlite_schema WHERE type = 'index' AND name = ?1",
+                        [index],
+                        |r| r.get(0),
+                    )
+                    .unwrap();
+                assert_eq!(found, 1, "{index} missing after upgrading a v42 store");
+            }
+        }
+        drop(store);
+        remove_scratch(&path);
+    }
+
+    #[test]
+    fn pushdown_returns_exactly_the_admitted_rows() {
+        let store = store(300, 16);
+        let all = store.try_agent_instances().unwrap();
+        let keys = |p: &AgentInstancePushdown| {
+            let mut k: Vec<Key> = store
+                .try_agent_instance_summaries(p)
+                .unwrap()
+                .iter()
+                .map(|r| r.agent_instance_key)
+                .collect();
+            k.sort_unstable();
+            k
+        };
+        let expect = |f: &dyn Fn(&AgentInstanceRow) -> bool| {
+            all.iter()
+                .filter(|r| f(r))
+                .map(|r| r.agent_instance_key)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            keys(&AgentInstancePushdown {
+                statuses: Some(vec!["IDLE".into(), "COMPLETED".into()]),
+                process_instance_keys: Some(vec![1_003, 1_004]),
+                ..Default::default()
+            }),
+            expect(&|r| matches!(
+                r.status,
+                AgentInstanceStatus::Idle | AgentInstanceStatus::Completed
+            ) && [1_003, 1_004].contains(&r.process_instance_key))
+        );
+        assert_eq!(
+            keys(&AgentInstancePushdown {
+                tenant_ids: Some(vec!["t7".into()]),
+                process_definition_ids: Some(vec!["proc1".into()]),
+                agent_definition_keys: Some(vec![8]),
+                process_definition_keys: Some(vec![100]),
+                root_process_instance_keys: Some(vec![2_007, 2_021]),
+                ..Default::default()
+            }),
+            expect(&|r| r.tenant_id == "t7"
+                && r.process_definition_id == "proc1"
+                && r.agent_definition_key == 8
+                && r.process_definition_key == 100
+                && [2_007, 2_021].contains(&r.root_process_instance_key))
+        );
+        assert!(
+            keys(&AgentInstancePushdown {
+                keys: Some(vec![]),
+                ..Default::default()
+            })
+            .is_empty()
+        );
+        let page = store.try_agent_instances_by_keys(&[9, 3, 12_345]).unwrap();
+        assert_eq!(
+            page,
+            all.iter()
+                .filter(|r| [3, 9].contains(&r.agent_instance_key))
+                .cloned()
+                .collect::<Vec<_>>()
+        );
+    }
+
+    /// The issue's shape: agent instances with ~25 KB prompts. A filtered
+    /// search reads summaries only (no prompt is decoded, and the plan test
+    /// above proves no table row is read); only the returned page carries its
+    /// prompts. No wall-clock assertion: the plan is the deterministic guard.
+    #[test]
+    fn large_prompts_stay_off_the_search_path() {
+        let store = store(2_000, 25_000);
+        let summaries = store
+            .try_agent_instance_summaries(&AgentInstancePushdown {
+                statuses: Some(vec!["IDLE".to_string()]),
+                process_instance_keys: Some(vec![1_003]),
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(!summaries.is_empty());
+        assert!(summaries.iter().all(|r| r.system_prompt.is_none()));
+        let unfiltered = store
+            .try_agent_instance_summaries(&AgentInstancePushdown::default())
+            .unwrap();
+        assert_eq!(unfiltered.len(), 2_000);
+        let page: Vec<Key> = unfiltered
+            .iter()
+            .take(50)
+            .map(|r| r.agent_instance_key)
+            .collect();
+        let full = store.try_agent_instances_by_keys(&page).unwrap();
+        assert_eq!(full.len(), 50);
+        assert!(full.iter().all(|r| r.system_prompt.is_some()));
+    }
+}
+
+/// #3634: the wait-states search reads only OPEN jobs / user tasks, through
+/// their partial indexes, never the retained terminal history.
+#[cfg(test)]
+mod open_wait_rows_tests {
+    use super::*;
+
+    /// 200 jobs and 200 user tasks over 20 instances; only every 50th row is
+    /// open (jobs alternate `Created`/`Activated`), the rest terminal.
+    fn fixture() -> ReadStore {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            {
+                let mut job = tx
+                    .prepare(
+                        "INSERT INTO jobs (key, instance_key, element_instance_key, element_id, \
+                         job_type, state, retries, process_definition_id, process_definition_key) \
+                         VALUES (?1, ?2, ?1, 'e', 't', ?3, 3, 'p', '1')",
+                    )
+                    .unwrap();
+                let mut task = tx
+                    .prepare(
+                        "INSERT INTO user_tasks (key, instance_key, element_instance_key, \
+                         element_id, state, created_at_ms, process_definition_id, \
+                         process_definition_key, process_definition_version) \
+                         VALUES (?1, ?2, ?1, 'e', ?3, 0, 'p', '1', 1)",
+                    )
+                    .unwrap();
+                for k in 1..=200i64 {
+                    let instance = k % 20 + 1;
+                    let open = k % 50 == 0;
+                    let js = if !open {
+                        job_state_code(JobState::Completed)
+                    } else if k % 100 == 0 {
+                        job_state_code(JobState::Activated)
+                    } else {
+                        job_state_code(JobState::Created)
+                    };
+                    let ts = if open {
+                        user_task_state_code(UserTaskState::Created)
+                    } else {
+                        user_task_state_code(UserTaskState::Completed)
+                    };
+                    job.execute(rusqlite::params![k, instance, js]).unwrap();
+                    task.execute(rusqlite::params![k, instance, ts]).unwrap();
+                }
+            }
+            tx.commit().unwrap();
+        }
+        store
+    }
+
+    fn plan(store: &ReadStore, sql: &str, scoped: bool) -> String {
+        let conn = store.conn.lock().unwrap();
+        let mut stmt = conn.prepare(&format!("EXPLAIN QUERY PLAN {sql}")).unwrap();
+        let args: Vec<i64> = if scoped { vec![1] } else { vec![] };
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(args), |r| r.get::<_, String>(3))
+            .unwrap();
+        rows.map(Result::unwrap).collect::<Vec<_>>().join(" | ")
+    }
+
+    #[test]
+    fn child_instance_walk_reads_the_parent_index() {
+        let store = fixture();
+        let p = plan(&store, CHILD_PROCESS_INSTANCE_KEYS_SQL, true);
+        assert!(p.contains("idx_process_instances_parent"), "plan: {p}");
+        assert!(
+            !p.split(" | ").any(|r| r == "SCAN process_instances"),
+            "plan: {p}"
+        );
+    }
+
+    #[test]
+    fn open_wait_rows_read_the_partial_indexes() {
+        let store = fixture();
+        for scoped in [false, true] {
+            let jobs = plan(&store, &open_jobs_sql(scoped), scoped);
+            // Either open-rows partial index serves it (#3756 added the
+            // wait-order one, `qx_jobs_open_wait_order`).
+            assert!(
+                jobs.contains("idx_jobs_open") || jobs.contains("qx_jobs_open_wait_order"),
+                "jobs plan: {jobs}"
+            );
+            // A scan of the (open-rows-only) partial index is fine; a bare
+            // table scan is the #3634 defect.
+            assert!(
+                !jobs.split(" | ").any(|r| r == "SCAN jobs"),
+                "jobs plan: {jobs}"
+            );
+            let tasks = plan(&store, &open_user_tasks_sql(scoped), scoped);
+            assert!(
+                tasks.contains("idx_user_tasks_open")
+                    || tasks.contains("qx_user_tasks_open_wait_order"),
+                "tasks plan: {tasks}"
+            );
+            assert!(
+                !tasks.split(" | ").any(|r| r == "SCAN user_tasks"),
+                "tasks plan: {tasks}"
+            );
+        }
+    }
+
+    /// Differential: the open readers return exactly the open subset of the
+    /// full readers, unscoped and per instance.
+    #[test]
+    fn open_readers_match_filtering_the_full_readers() {
+        let store = fixture();
+        let open_job = |j: &JobRow| matches!(j.state, JobState::Created | JobState::Activated);
+        let open_task = |t: &UserTaskRow| t.state == UserTaskState::Created;
+        let keys = |mut v: Vec<Key>| {
+            v.sort_unstable();
+            v
+        };
+        let want: Vec<Key> = store
+            .jobs()
+            .into_iter()
+            .filter(|j| open_job(j))
+            .map(|j| j.key)
+            .collect();
+        assert_eq!(want.len(), 4);
+        assert_eq!(
+            keys(store.open_jobs(None).into_iter().map(|j| j.key).collect()),
+            keys(want)
+        );
+        let want: Vec<Key> = store
+            .user_tasks()
+            .into_iter()
+            .filter(|t| open_task(t))
+            .map(|t| t.key)
+            .collect();
+        assert_eq!(want.len(), 4);
+        assert_eq!(
+            keys(
+                store
+                    .open_user_tasks(None)
+                    .into_iter()
+                    .map(|t| t.key)
+                    .collect()
+            ),
+            keys(want)
+        );
+        for i in 1..=20u64 {
+            let want: Vec<Key> = store
+                .jobs_of_instance(i)
+                .into_iter()
+                .filter(|j| open_job(j))
+                .map(|j| j.key)
+                .collect();
+            assert_eq!(
+                keys(
+                    store
+                        .open_jobs(Some(i))
+                        .into_iter()
+                        .map(|j| j.key)
+                        .collect()
+                ),
+                keys(want)
+            );
+            let want: Vec<Key> = store
+                .user_tasks_of_instance(i)
+                .into_iter()
+                .filter(|t| open_task(t))
+                .map(|t| t.key)
+                .collect();
+            assert_eq!(
+                keys(
+                    store
+                        .open_user_tasks(Some(i))
+                        .into_iter()
+                        .map(|t| t.key)
+                        .collect()
+                ),
+                keys(want)
+            );
+        }
+    }
+}
+
+#[cfg(test)]
+mod exporting_state_tests {
+    #![allow(clippy::unwrap_used, reason = "test")]
+    use nanobpmn_engine_core::ExportingPhase;
+
+    use super::ReadStore;
+
+    struct TmpDb(std::path::PathBuf);
+    impl Drop for TmpDb {
+        fn drop(&mut self) {
+            for suffix in ["", "-wal", "-shm"] {
+                let mut p = self.0.clone().into_os_string();
+                p.push(suffix);
+                let _ = std::fs::remove_file(p);
+            }
+        }
+    }
+    fn tmp_db(tag: &str) -> TmpDb {
+        TmpDb(std::env::temp_dir().join(format!(
+            "nano-exporting-{tag}-{}-{}.db",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        )))
+    }
+
+    /// A pause and its compaction hold survive a reopen; a resume is durably
+    /// lifted across the next reopen.
+    #[test]
+    fn phase_and_hold_survive_reopen() {
+        let db = tmp_db("reopen");
+        {
+            let s = ReadStore::open(Some(&db.0)).unwrap();
+            assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+            s.advance_exported(5).unwrap();
+            s.record_exporting_state(ExportingPhase::Paused, Some(5))
+                .unwrap();
+            s.advance_exported(3).unwrap();
+        }
+        {
+            let s = ReadStore::open(Some(&db.0)).unwrap();
+            assert_eq!(s.exporting_state(), (ExportingPhase::Paused, Some(5)));
+            assert_eq!(s.exported_position(), 8);
+            assert_eq!(
+                nanobpmn_engine_core::exporting_compaction_watermark(
+                    s.exported_position() as u64,
+                    s.exporting_state().1
+                ),
+                5,
+                "the hold caps compaction below the advanced cursor"
+            );
+            s.record_exporting_state(ExportingPhase::Exporting, None)
+                .unwrap();
+        }
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+    }
+
+    /// A read failure (unreadable or unknown persisted phase) is an error,
+    /// never "no setting": the infallible accessor fails closed.
+    #[test]
+    fn read_failure_fails_closed() {
+        for bad in ["'garbage'", "7"] {
+            let s = ReadStore::open(None).unwrap();
+            {
+                let conn = s.conn.lock().unwrap();
+                conn.execute_batch(&format!(
+                    "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', {bad})"
+                ))
+                .ok();
+            }
+            assert!(s.try_exporting_state().is_err(), "{bad}");
+            assert_eq!(
+                s.exporting_state(),
+                (ExportingPhase::Paused, Some(0)),
+                "{bad}"
+            );
         }
     }
 }

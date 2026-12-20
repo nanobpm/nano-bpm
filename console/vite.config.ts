@@ -212,8 +212,16 @@ export default defineConfig({
       // `ws: true` so the integrated terminal's PTY WebSocket
       // (`/console/api/projects/{name}/pty`, issue #496) is proxied to the
       // gateway too, not just the plain-HTTP JSON/SSE surface.
-      "/console/api": { target: backend, changeOrigin: true, ws: true },
-      "/v2": { target: backend, changeOrigin: true },
+      // Every proxy keeps the browser-facing `Host` (`changeOrigin: false`):
+      // the gateway checks a signed-in browser's `Origin` against `Host` on
+      // every cookie-authenticated write (sign-in, logout, `/console/api`
+      // and `/v2` calls), and a rewritten `Host` fails that check with a 403.
+      "/console/api": { target: backend, changeOrigin: false, ws: true },
+      // `/console/auth` — the login routes and `/console/auth/config`, which
+      //     the app view reads (#2854) before mounting its frame; without the
+      //     proxy the SPA fallback HTML answers it and the frame never mounts.
+      "/console/auth": { target: backend, changeOrigin: false },
+      "/v2": { target: backend, changeOrigin: false },
     },
   },
 });

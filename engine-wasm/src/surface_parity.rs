@@ -180,6 +180,11 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         | Command::DeleteClusterVariable { .. } => Surface::NotSurfaced {
             reason: "operator-managed cluster variables (REST cluster-variables surface); not exposed by the in-browser test engine",
         },
+        Command::CreateGlobalTaskListener { .. }
+        | Command::UpdateGlobalTaskListener { .. }
+        | Command::DeleteGlobalTaskListener { .. } => Surface::NotSurfaced {
+            reason: "operator-managed global user-task listeners (REST global-task-listeners surface); not exposed by the in-browser test engine",
+        },
         Command::EvaluateDecision { .. } => Surface::Surfaced {
             js_method: "evaluateDecision",
         },
@@ -331,6 +336,12 @@ pub(crate) fn classify(cmd: &Command) -> Surface {
         // no leader-local activation to tolerate.
         Command::SetLenientCompletion { .. } => Surface::NotSurfaced {
             reason: "host-internal cluster replication command proposed by the partition leader, not a public worker/JS API",
+        },
+        // Proposed by a clustered host's REST `pauseExporting` /
+        // `resumeExporting` (#3276); an in-browser engine has no exporters
+        // and no log compaction to hold.
+        Command::SetExportingPhase { .. } => Surface::NotSurfaced {
+            reason: "host-internal admin command (pause/resume exporting) with no exporters in an in-browser engine",
         },
         // Proposed by a clustered host's deployment-partition leader (#2387)
         // to latch the staged-install upgrade boundary; a single in-browser

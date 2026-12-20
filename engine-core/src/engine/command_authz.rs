@@ -243,18 +243,27 @@ impl Engine {
             },
             // Creation by key selects the definition by key (precedence over
             // `process_id`, `command.rs`), so the key's process is what is
-            // authorized; an unknown key is rejected by the command itself.
+            // authorized; an unknown key, id or pinned version is rejected
+            // by the command itself (404, Camunda resolves before checking).
             Command::CreateInstance {
                 process_id,
                 process_definition_key,
+                version,
                 ..
-            } => match process_definition_key.filter(|k| *k != 0) {
-                Some(key) => match self.state.process_by_key(key) {
+            } => {
+                let resolved = match (
+                    process_definition_key.filter(|k| *k != 0),
+                    version.filter(|v| *v > 0),
+                ) {
+                    (Some(key), _) => self.state.process_by_key(key),
+                    (None, Some(v)) => self.state.process_version(process_id, v),
+                    (None, None) => self.state.processes.get(process_id),
+                };
+                match resolved {
                     Some(p) => pd(P::CreateProcessInstance, &p.definition.id),
                     None => Req::None,
-                },
-                None => pd(P::CreateProcessInstance, process_id),
-            },
+                }
+            }
             // A conditional evaluation creates an instance on every
             // definition whose root conditional start holds, so each one
             // needs `CREATE_PROCESS_INSTANCE` (spec/conditionals.yaml: 403 on
@@ -320,7 +329,10 @@ impl Engine {
             },
             Command::EvaluateDecision { decision, .. } => {
                 let id = match decision {
-                    crate::command::DecisionReference::Id(id) => Some(id.as_str()),
+                    // An unknown id is rejected by the command itself (404).
+                    crate::command::DecisionReference::Id(id) => {
+                        self.state.decisions.get(id).map(|d| d.decision_id.as_str())
+                    }
                     crate::command::DecisionReference::Key(k) => self
                         .state
                         .decision_by_key(*k)
@@ -373,6 +385,29 @@ impl Engine {
                 P::Delete,
                 name,
             )),
+            // Global task listeners (#3277; Camunda `GlobalListener*Processor`):
+            // the authoritative write needs the `GLOBAL_LISTENER` permission
+            // on the listener id. Distributed fan-out copies are
+            // cluster-generated and never checked.
+            Command::CreateGlobalTaskListener {
+                listener,
+                distributed: false,
+            } => Req::Single(RequiredAuthorization::new(
+                R::GlobalListener,
+                P::CreateTaskListener,
+                &listener.id,
+            )),
+            Command::UpdateGlobalTaskListener { listener } => Req::Single(
+                RequiredAuthorization::new(R::GlobalListener, P::UpdateTaskListener, &listener.id),
+            ),
+            Command::DeleteGlobalTaskListener {
+                id,
+                distributed: false,
+            } => Req::Single(RequiredAuthorization::new(
+                R::GlobalListener,
+                P::DeleteTaskListener,
+                id,
+            )),
             Command::CompleteUserTask { user_task_key, .. }
             | Command::AssignUserTask { user_task_key, .. }
             | Command::UnassignUserTask { user_task_key }
@@ -409,6 +444,11 @@ impl Engine {
                 P::DeleteDecisionInstance,
             )),
             Command::Identity { command, .. } => identity_requirement(command),
+            // Exporting pause / soft pause / resume (#3276,
+            // `spec/exporting.yaml`): `EXPORTER:PAUSE` on any exporter.
+            Command::SetExportingPhase { .. } => {
+                Req::Single(RequiredAuthorization::any(R::Exporter, P::Pause))
+            }
             // Engine/cluster-generated commands, distributed copies, and
             // Nano-only surfaces with no Camunda permission (documented in
             // docs/camunda-compatibility.md).
@@ -428,6 +468,20 @@ impl Engine {
         caller: Option<&crate::CallerClaims>,
     ) -> Result<(), EngineError> {
         self.authorize_command(command, caller, self.now)
+    }
+
+    /// The exporting phase as `caller` may read it (#3276 review): reading
+    /// the phase needs the same `EXPORTER:PAUSE` as changing it
+    /// (`spec/exporting.yaml`), derived from the
+    /// [`Command::SetExportingPhase`] requirement so the two cannot drift. A
+    /// refused caller gets the `FORBIDDEN` rejection and no phase.
+    pub fn authorized_exporting_phase(
+        &self,
+        caller: Option<&crate::CallerClaims>,
+    ) -> Result<crate::ExportingPhase, EngineError> {
+        let current = self.exporting_phase();
+        self.preflight_authorization(&Command::SetExportingPhase { phase: current }, caller)?;
+        Ok(current)
     }
 
     /// Runs the per-command authorization check for a client command

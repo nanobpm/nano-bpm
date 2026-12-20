@@ -9,7 +9,7 @@
 //! the result and is left entirely to the matcher.
 
 use nanobpmn_engine_core::ProcessInstanceState;
-use nanobpmn_read_model::RowPushdown;
+use nanobpmn_read_model::{AgentInstancePushdown, RowPushdown};
 
 use crate::{models, process_instance::process_instance_state_enum, query};
 
@@ -89,6 +89,37 @@ pub fn incident_pushdown(f: &models::IncidentFilter) -> RowPushdown {
     }
 }
 
+/// `searchAgentInstances` (#3398): every key, status and exact-string field
+/// the filter pins to a finite value set. `elementInstanceKeys` is not pushed:
+/// it matches any ASSOCIATED element instance (a JSON array), not the owning
+/// `element_instance_key` column, so narrowing on that column would drop rows.
+pub fn agent_instance_pushdown(f: &models::AgentInstanceFilter) -> AgentInstancePushdown {
+    AgentInstancePushdown {
+        keys: query::key_candidates(query::agent_instance_key_candidates(&f.agent_instance_key)),
+        agent_definition_keys: query::key_candidates(query::agent_definition_key_candidates(
+            &f.agent_definition_key,
+        )),
+        process_instance_keys: query::key_candidates(query::process_instance_key_candidates(
+            &f.process_instance_key,
+        )),
+        root_process_instance_keys: query::key_candidates(query::process_instance_key_candidates(
+            &f.root_process_instance_key,
+        )),
+        process_definition_keys: query::key_candidates(query::process_definition_key_candidates(
+            &f.process_definition_key,
+        )),
+        statuses: query::agent_instance_status_candidates(&f.status)
+            // The store decodes an unrecognised label as INITIALIZING, so a
+            // stored-label predicate cannot admit exactly that status.
+            .filter(|s| !s.iter().any(|s| s == "INITIALIZING")),
+        process_definition_ids: query::string_candidates(&f.process_definition_id),
+        tenant_ids: query::string_candidates(&f.tenant_id),
+        // Not a predicate (see above): only a search that matches on the
+        // associated keys reads them, off the covering indexes (#3674).
+        element_instance_keys: f.element_instance_keys.is_some(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -143,6 +174,22 @@ mod tests {
             }
         }
         assert_eq!(ALL_INSTANCE_STATES.len(), 5);
+    }
+
+    #[test]
+    fn agent_status_with_initializing_leaves_the_sql_filter_unset() {
+        for status in [
+            serde_json::json!("INITIALIZING"),
+            serde_json::json!({"$eq": "INITIALIZING"}),
+            serde_json::json!({"$in": ["INITIALIZING"]}),
+            serde_json::json!({"$in": ["IDLE", "INITIALIZING"]}),
+        ] {
+            let p = agent_instance_pushdown(&de(serde_json::json!({"status": status.clone()})));
+            assert_eq!(
+                p.statuses, None,
+                "status filter {status} must not be pushed down"
+            );
+        }
     }
 
     #[test]

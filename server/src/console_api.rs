@@ -2095,6 +2095,10 @@ impl nano_server_console::ConsoleServer for ServerImpl {
         Some((m.current_leader.map(|id| id as u32), m.current_term))
     }
 
+    fn observer_replication_lag(&self, partition: u64, node: u32) -> Option<u64> {
+        crate::observer_replication_lag(self, partition, node)
+    }
+
     fn history_cold(&self) -> nano_server_storage::history_cold::ColdSource {
         self.history_cold.clone()
     }
@@ -2662,7 +2666,7 @@ mod tests {
             5,
             "a warm upgrade keeps its cursor"
         );
-        let store = Arc::new(ReadModel::from_shards(vec![(pid, shard)]));
+        let store = Arc::new(ReadModel::from_shards(vec![(pid, shard.clone())]));
         let mut srv =
             crate::build_server(vec![journal], store, crate::cluster::Topology::single(1));
         let record = |key: u64| {
@@ -2685,13 +2689,16 @@ mod tests {
         let new: u64 = (pid << 52) | 78;
         let mut archive = DirArchive::open(&dir, pid, 1 << 20).unwrap();
         archive.append(&[record(old)], 1_700_000_100_000).unwrap();
-        let after_upgrade = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .unwrap()
-            .as_millis() as u64
-            + 1_000;
-        archive.append(&[record(new)], after_upgrade).unwrap();
         srv.history_cold = ColdSource::Dir(dir.clone());
+        // #3051: startup binds every shard to the archive cold reads serve;
+        // an unbound shard leaves its boundary pending (fail closed).
+        assert!(
+            shard
+                .bind_instance_history_deletion_coverage_archive(crate::history_archive_identity(
+                    Some(&crate::ArchiveTarget::Dir(dir.clone()))
+                ))
+                .unwrap()
+        );
 
         let host = Host::from(http::uri::Authority::from_static("localhost"));
         let jar = CookieJar::new();
@@ -2722,6 +2729,14 @@ mod tests {
             ),
             "an unverifiable archived record is unavailable, not served or 404: {old_res:?}"
         );
+        // That first cold lookup observed the manifest (one entry) and recorded
+        // the append-order boundary; `new` is archived after it (#3046).
+        let after_upgrade = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_millis() as u64
+            + 1_000;
+        archive.append(&[record(new)], after_upgrade).unwrap();
         assert!(matches!(
             get(new).await,
             apis::instances::GetInstanceResponse::Status200_InstanceDetail(_)

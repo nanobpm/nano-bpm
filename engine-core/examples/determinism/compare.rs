@@ -267,6 +267,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("settled_jobs", FieldRule::EntityMap),
     ("routed_deliveries", FieldRule::Exact),
     ("cluster_variables", FieldRule::Exact),
+    ("global_task_listeners", FieldRule::Exact),
     ("identity", FieldRule::Exact),
     ("user_tasks", FieldRule::EntityMap),
     ("incidents", FieldRule::EntityMap),
@@ -289,8 +290,11 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("fanout_continuations_latched", FieldRule::Exact),
     ("enforcement_policy_latched", FieldRule::Exact),
     ("adhoc_script_tools_latched", FieldRule::Exact),
+    ("fanout_teardown_latched", FieldRule::Exact),
+    ("fanout_teardown_fenced", FieldRule::Exact),
     ("identity_revision_latched", FieldRule::Exact),
     ("receive_task_latched", FieldRule::Exact),
+    ("usage", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
     ("message_start_subscriptions", FieldRule::Exact),
@@ -349,6 +353,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("recently_terminated", FieldRule::KeyList),
     ("terminal_epoch", FieldRule::TerminalEpoch),
     ("lenient_completion", FieldRule::Exact),
+    ("exporting_phase", FieldRule::Exact),
     ("pending_call_releases", FieldRule::EntityMap),
 ];
 
@@ -1464,6 +1469,8 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/caller.rs"),
     include_str!("../../src/model.rs"),
     include_str!("../../src/state/types.rs"),
+    // `UsageLedger::buckets` (#3278), the usage ledger carried by `State`.
+    include_str!("../../src/state/usage.rs"),
     include_str!("../../src/engine/mod.rs"),
     include_str!("../../src/engine/memory.rs"),
     // `EventGatewayRaceIndex::owners` (moved out of mod.rs, #2265); not
@@ -1473,6 +1480,7 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // serialized, listed so the map-field coverage guard stays a superset.
     include_str!("../../src/engine/stranded_watch.rs"),
     include_str!("../../src/cluster_vars.rs"),
+    include_str!("../../src/global_listeners.rs"),
     include_str!("../../src/identity/mod.rs"),
     include_str!("../../src/identity/permissions.rs"),
     // `AuthorizationIndex::by_owner` (initialization's duplicate index,
@@ -1498,6 +1506,12 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     // `ScopeChildren::counts` (#3075), per-command scratch; not serialized,
     // listed so the map-field coverage guard stays a superset.
     include_str!("../../src/engine/drain_watch.rs"),
+    // `SharedSet::map` / `SharedQueue::items` (#3220, #3376): internal
+    // backing maps of the shared collections, which serialize as sequences;
+    // listed so the map-field coverage guard stays a superset.
+    include_str!("../../src/shared_map.rs"),
+    // `ExportingPhase` kernel decisions (#3276).
+    include_str!("../../src/engine/exporting_phase.rs"),
 ];
 
 /// The map field names (`name: BTreeMap<K, _>`, also `HashMap`/`IndexMap`,
@@ -1522,10 +1536,12 @@ pub fn map_fields_in(source: &str) -> BTreeSet<String> {
         let ty = ty.trim_start();
         let ty = ty.strip_prefix("Option<").unwrap_or(ty);
         let ty = ty.strip_prefix("std::collections::").unwrap_or(ty);
+        let ty = ty.strip_prefix("crate::shared_map::").unwrap_or(ty);
         // ANY key type, not just a literal `String`: a key-type alias
         // (`BTreeMap<ElementId, Element>`, `ElementId = String`) or a
         // numeric key still serializes as a JSON object whose keys are DATA.
-        if ["BTreeMap<", "HashMap<", "IndexMap<"]
+        // `SharedMap` (#3220, #3376) serializes exactly as a `BTreeMap`.
+        if ["BTreeMap<", "SharedMap<", "HashMap<", "IndexMap<"]
             .iter()
             .any(|p| ty.starts_with(p))
         {

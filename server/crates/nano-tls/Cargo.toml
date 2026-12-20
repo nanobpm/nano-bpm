@@ -3,7 +3,7 @@ name = "nano-tls"
 version = "0.0.1"
 edition = "2024"
 publish = false
-description = "The single canonical rustls crypto provider for every Nano TLS connection (issue #2451): aws-lc-rs with hybrid post-quantum key exchange (X25519MLKEM768), governed by NANOBPMN_TLS_PQ=prefer|require|off. Shared by the gateway crates and ProcessOS so the provider cannot drift between call sites."
+description = "The single canonical rustls crypto provider for every Nano TLS connection (issue #2451): aws-lc-rs with hybrid post-quantum key exchange (X25519MLKEM768), governed by NANOBPMN_TLS_PQ=prefer|require|off. Shared by the gateway crates and the optimization plane so the provider cannot drift between call sites."
 
 [dependencies]
 # aws-lc-rs is the only rustls provider with ML-KEM. No first-party crate may

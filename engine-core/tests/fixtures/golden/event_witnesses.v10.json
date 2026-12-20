@@ -1,5 +1,12 @@
 [
   {
+    "UserTaskCanceled": {
+      "canceled_at": 1700000000042,
+      "instance_key": 122,
+      "user_task_key": 125
+    }
+  },
+  {
     "EventSubProcessPayloadHeld": {
       "instance_key": 30,
       "scope_key": 31,
@@ -716,6 +723,42 @@
     "ClusterVariableDeleted": {
       "name": "region",
       "tenant_id": "t1"
+    }
+  },
+  {
+    "GlobalTaskListenerCreated": {
+      "listener": {
+        "afterNonGlobal": true,
+        "eventTypes": [
+          "creating",
+          "completing"
+        ],
+        "id": "audit",
+        "jobType": "audit-job",
+        "priority": 7,
+        "retries": 5,
+        "source": "CONFIGURATION"
+      }
+    }
+  },
+  {
+    "GlobalTaskListenerUpdated": {
+      "listener": {
+        "afterNonGlobal": true,
+        "eventTypes": [
+          "all"
+        ],
+        "id": "audit",
+        "jobType": "audit-job-2",
+        "priority": -3,
+        "retries": 1,
+        "source": "API"
+      }
+    }
+  },
+  {
+    "GlobalTaskListenerDeleted": {
+      "id": "audit"
     }
   },
   {

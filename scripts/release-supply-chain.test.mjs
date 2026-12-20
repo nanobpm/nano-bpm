@@ -35,6 +35,12 @@
 //      job-level `continue-on-error:` on it or any job it (transitively) needs,
 //      its `if:` keeps the success() gate, and `needs.<job>.result` is only ever
 //      compared `== 'success'` (#2462).
+//   8. (#2460) A release verifier's output is never piped (without pipefail the
+//      pipe hides its failure); the S3 mirror reads only the directory the
+//      published-release verifier checked (its arg 3), and every S3 object
+//      outside a `latest/` prefix is written create-only (`put-object
+//      --if-none-match '*'`). Rules 2-3 apply to every GitHub-token alias
+//      (`RELEASE_GH_TOKEN`, `ATTEST_GH_TOKEN`, ...) and to the release scripts.
 //   Every workflow is decoded with a real YAML parser (the pinned `yaml` package,
 //   scripts/package.json) and the gates are judged on decoded values: a workflow
 //   that does not parse, or a publishing job that uses an anchor, alias, merge key,
@@ -105,8 +111,11 @@ const RELEASE_SCRIPTS = readdirSync(join(root, 'scripts'))
   .map((file) => ({ file: `scripts/${file}`, text: stripComments(readFileSync(join(root, 'scripts', file), 'utf8')) }));
 
 /** Does the workflow attach binaries to a GitHub release (directly or via the helper)? */
+/** One S3 write matcher shared by every detection path, so no write command is seen by one check and missed by another. */
+export const S3_WRITE = /\baws s3 (?:cp|sync|mv)\b|\baws s3api put-object\b/;
+
 export function publishesBinaryAssets(text) {
-  return /\bgh release upload\b|scripts\/publish-release-assets\.sh\b|\baws s3 (?:cp|sync|mv)\b/.test(text) || releaseCreateAttachesAssets(text);
+  return /\bgh release upload\b|scripts\/publish-release-assets\.sh\b/.test(text) || S3_WRITE.test(text) || releaseCreateAttachesAssets(text);
 }
 
 /**
@@ -195,7 +204,110 @@ const grants = (perms, scope) => new RegExp(`\\b${scope}:\\s*write\\b|permission
 const SUMS_WRITER = /\bsha256sum\b(?![^\n]*--check)[^\n]*>\s*SHA256SUMS\b/;
 const PUBLISH_STEP = { test: (t) => publishesBinaryAssets(t) };
 /** Steps that point consumers at a release: the plugin marker bump or an S3 mirror. */
-const POINTER = /\baws s3 (?:cp|sync|mv)\b|nanobpmn-binary\.json/;
+const POINTER = new RegExp(`${S3_WRITE.source}|nanobpmn-binary\\.json`);
+
+/** The release verifiers: their exit status is the gate, so nothing may swallow it. */
+const VERIFIER = /\bscripts\/verify-(?:release-dir|published-release|release-artifacts)\.sh\b/;
+
+/**
+ * Why a step's shell pipes a verifier into another command (#2460). Without `pipefail` the
+ * pipeline's status is the logger's, so a failed verification passes; rather than trust every
+ * shell to set it, a verifier's output is never piped.
+ */
+export function verifierPipeViolations(run) {
+  // Conservative across lines: a pipe anywhere after the first verifier may close a `{ ... }` or
+  // `( ... )` group that contains it (#3543 review), so any later pipe in the step is flagged.
+  const text = joinContinuations(run);
+  const at = text.search(VERIFIER);
+  return at >= 0 && /(?:^|[^|])\|(?!\|)/.test(text.slice(at))
+    ? ['a release verifier must not be piped (a pipe without pipefail hides its failure); redirect to a file instead']
+    : [];
+}
+
+/**
+ * Why a text carries a long-lived credential (shared by workflows and release scripts, #2460):
+ * a static AWS access key, or a non-per-run secret used as a GitHub token under any alias
+ * (`GH_TOKEN`, `GITHUB_TOKEN`, `RELEASE_GH_TOKEN`, `ATTEST_GH_TOKEN`, `token:`, ...).
+ */
+export function staticCredentialViolations(text) {
+  const why = [];
+  if (/\bAWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b/.test(text))
+    why.push('uses a static AWS access key instead of OIDC role assumption');
+  for (const m of text.matchAll(/\b(?:\w*GH_TOKEN|\w*GITHUB_TOKEN|token):\s*\$\{\{\s*secrets\.(\w+)/g))
+    if (m[1] !== 'GITHUB_TOKEN') why.push(`uses the long-lived secret ${m[1]} as a GitHub token`);
+  return why;
+}
+
+const unquote = (t) => t.replace(/["']/g, '');
+
+/**
+ * The shell words of a command line, quotes removed (#3543 review). Adjacent quoted and unquoted
+ * fragments form ONE word (`"$D"/../x` is `$D/../x`), so a path check never sees a truncated
+ * prefix. The single tokenizer for every parser in this guard.
+ */
+export function shellWords(line) {
+  return (line.match(/(?:"[^"]*"|'[^']*'|[^\s"'])+/g) ?? []).map(unquote);
+}
+
+/** The S3 writes in a shell text: `{ src, key, createOnly }` (downloads from s3:// are skipped). */
+export function s3Writes(run) {
+  const out = [];
+  // A command substitution (`r="$(aws ...)"`, `` `aws ...` ``) still runs the write: its body is
+  // a command of its own, so substitution boundaries (and pipes) split commands too (#3543 review).
+  const flat = joinContinuations(run).replace(/"?\$\(|\)"?|`/g, '\n');
+  // Every command boundary, including a single background `&` (not `>&`/`&>` redirects): each
+  // command a list runs is checked, not only the first (#3543 review).
+  for (const cmd of flat.split(/\n|;|&&|\|\||\||(?<![<>&])&(?![>&])|\bdo\b|\bthen\b|\belse\b/)) {
+    const toks = shellWords(cmd);
+    const i = toks.findIndex((t, k) => t === 'aws' && (toks[k + 1] === 's3' || toks[k + 1] === 's3api'));
+    if (i < 0) {
+      // Fail closed: a write the detector sees but this parser cannot is never silently skipped.
+      if (S3_WRITE.test(cmd)) out.push({ src: '', key: '', createOnly: false, unparsed: cmd.trim() });
+      continue;
+    }
+    if (toks[i + 1] === 's3' && /^(?:cp|sync|mv)$/.test(toks[i + 2] ?? '')) {
+      const pos = toks.slice(i + 3).filter((t, k, a) => !t.startsWith('-') && !(k > 0 && /^--(?:content-type|cache-control|exclude|include|region|storage-class)$/.test(a[k - 1])));
+      const [src = '', dst = ''] = pos;
+      if (src.startsWith('s3://') && !dst.startsWith('s3://')) continue;
+      out.push({ src, key: dst.replace(/^s3:\/\/[^/]*\/?/, ''), createOnly: false });
+    } else if (toks[i + 1] === 's3api' && toks[i + 2] === 'put-object') {
+      const arg = (f) => { const k = toks.indexOf(f, i); return k >= 0 ? toks[k + 1] ?? '' : ''; };
+      out.push({ src: arg('--body'), key: arg('--key'), createOnly: toks.includes('--if-none-match', i) });
+    }
+  }
+  return out;
+}
+
+/**
+ * Why a step's S3 writes break the mirror rules (#2460): every source is the verifier's output
+ * dir `dir` (a path under it, a `for` variable looping over it, or a file the step itself
+ * writes), and every object outside a `latest/` prefix is written create-only
+ * (`put-object --if-none-match '*'`), so a versioned object is never replaced.
+ */
+export function s3MirrorViolations(run, dir) {
+  const why = [];
+  const text = unquote(joinContinuations(run));
+  const d = dir ? unquote(dir).replace(/\/+$/, '') : null;
+  for (const { src, key, createOnly, unparsed } of s3Writes(run)) {
+    if (unparsed !== undefined) {
+      why.push(`cannot parse the S3 write ${JSON.stringify(unparsed)}: write it as a plain \`aws s3 ...\` / \`aws s3api put-object ...\` command`);
+      continue;
+    }
+    const esc = (x) => x.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const generated = (f) => /^[\w.-]+$/.test(f) && new RegExp(`>\\s*${esc(f)}(?:\\s|$)`).test(text);
+    // No `..` component: `<dir>/../x` is lexically under the dir but resolves outside it.
+    const under = (f) => d !== null && !f.split('/').includes('..') && (f === d || f.startsWith(`${d}/`));
+    // A loop variable is bound only when EVERY word it iterates is.
+    const v = /^\$\{?(\w+)\}?$/.exec(src)?.[1];
+    // Every loop binding the variable must be bound: two loops may reuse one name (#3543 review).
+    const loops = v ? [...text.matchAll(new RegExp(`\\bfor\\s+${v}\\s+in\\s+([^;\\n]*)`, 'g'))].map((m) => m[1].trim().split(/\s+/)) : [];
+    const bound = under(src) || generated(src) || (loops.length > 0 && loops.every((l) => l.length > 0 && l.every((w) => under(w) || generated(w))));
+    if (!bound) why.push(`mirrors ${JSON.stringify(src)}: an S3 source must be the verified output dir of scripts/verify-published-release.sh (arg 3)`);
+    if (!/(?:^|\/)latest(?:\/|$)/.test(key) && !createOnly)
+      why.push(`writes ${JSON.stringify(key)} without a create-only condition: only latest/ may be overwritten (use \`aws s3api put-object --if-none-match '*'\`)`);
+  }
+  return why;
+}
 
 /**
  * Whether a DECODED `if:` value keeps the default success() gate: an allow-list, so the only
@@ -399,11 +511,26 @@ export function binaryViolations(raw) {
       for (const t of steps.filter((s) => POINTER.test(s.text)))
         if (!keepsSuccessGate(t.obj?.if))
           why.push(`${name}: a pointer step (plugin marker, S3 mirror) may only use \`success()\` as its status check`);
+      for (const t of steps)
+        for (const v of verifierPipeViolations(typeof t.obj?.run === 'string' ? t.obj.run : '')) why.push(`${name}: ${v}`);
       for (const at of [preAt, postAt])
         if (at >= 0 && gatedStep(steps[at].obj))
           why.push(`${name}: release verification steps must not be conditional (\`if:\`) or tolerate failure (\`continue-on-error:\`)`);
-      for (const t of steps.filter((x) => /\baws s3 (?:cp|sync|mv)\b/.test(x.text)))
+      for (const t of steps.filter((x) => S3_WRITE.test(x.text)))
         if (/\bdist\b/.test(t.text)) why.push(`${name}: mirror only the verified published copy, never the local \`dist\``);
+      // The mirror reads exactly the directory the published-release verifier checked (#2460).
+      const verifiedDir = postAt >= 0
+        ? (() => {
+          const line = joinContinuations(steps[postAt].text).split('\n').find((l) => /verify-published-release\.sh/.test(l)) ?? '';
+          const w = shellWords(line);
+          const k = w.findIndex((x) => /verify-published-release\.sh$/.test(x));
+          return k >= 0 ? (w[k + 3] ?? null) : null;
+        })()
+        : null;
+      for (const t of steps) {
+        const run = typeof t.obj?.run === 'string' ? t.obj.run : '';
+        for (const v of s3MirrorViolations(run, verifiedDir)) why.push(`${name}: ${v}`);
+      }
       if (!grants(perms, 'id-token') || !grants(perms, 'attestations'))
         why.push(`${name}: attestation needs \`id-token: write\` and \`attestations: write\` on this job`);
     }
@@ -425,7 +552,7 @@ export function binaryViolations(raw) {
       why.push(/^ {4}permissions:/m.test(job)
         ? `${name}: grants \`contents: write\` but does not publish; grant it only on the publishing job`
         : `${name}: inherits workflow-level \`contents: write\`; grant it only on the publishing job`);
-    if (/\baws s3\b/.test(job)) {
+    if (/\baws s3(?:api)?\b/.test(job)) {
       const creds = /uses:\s*aws-actions\/configure-aws-credentials@[^\n]*\n((?:\s{8,}[^\n]*\n?)*)/.exec(job);
       if (!creds || !/role-to-assume:/.test(creds[1]))
         why.push(`${name}: touches S3 without OIDC role assumption (configure-aws-credentials role-to-assume)`);
@@ -450,11 +577,8 @@ export function binaryViolations(raw) {
         why.push(`${name}: plugin-repo token must come from the dedicated plugin-release App (client-id), not the shared RELEASE_APP key`);
     }
   }
-  if (/\bAWS_(ACCESS_KEY_ID|SECRET_ACCESS_KEY)\b/.test(text))
-    why.push('uses a static AWS access key instead of OIDC role assumption');
-  // No long-lived token of any name (the default GITHUB_TOKEN is per-run).
-  for (const m of text.matchAll(/\b(?:GH_TOKEN|GITHUB_TOKEN|token):\s*\$\{\{\s*secrets\.(\w+)/g))
-    if (m[1] !== 'GITHUB_TOKEN') why.push(`uses the long-lived secret ${m[1]} as a GitHub token`);
+  // No static cloud key and no long-lived token of any name (the default GITHUB_TOKEN is per-run).
+  why.push(...staticCredentialViolations(text));
   if (CLOBBER.test(joinContinuations(text)))
     why.push('overwrites published release assets with --clobber');
   return why;
@@ -578,7 +702,7 @@ const GOOD = [
   '          GH_TOKEN: ${{ steps.plugin-token.outputs.token }}',
   '        run: scripts/publish-release-assets.sh "$PLUGIN_REPO" v1 dist t n',
   '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml dist/SHA256SUMS',
-  '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x',
+  '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x',
 ].join('\n');
 
 test('binaryViolations: a clean publish job passes', () => {
@@ -688,7 +812,7 @@ test('binaryViolations: an S3-only binary publish needs SHA256SUMS + attestation
   assert.match(why, /without writing a SHA256SUMS/);
   assert.match(why, /without actions\/attest-build-provenance/);
   // S3 mirror moved above signing: the order check sees it.
-  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
   const mirrorFirst = GOOD.replace(mirror, '')
     .replace("      - run: (cd dist && sha256sum -- * > SHA256SUMS)", `${mirror}\n      - run: (cd dist && sha256sum -- * > SHA256SUMS)`);
   assert.match(binaryViolations(mirrorFirst).join('\n'), /written, then attested, before any asset is published/);
@@ -706,9 +830,9 @@ test('binaryViolations: a skipped or failure-tolerant signing step is flagged', 
 });
 
 test('binaryViolations: a publish step overriding the success() gate is flagged', () => {
-  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
   for (const cond of ['always()', '${{ failure() }}', '!cancelled()', '${{ !success() }}', '! success()', '>-\n          ${{ always() }}', 'success() || always()', '${{ success() || github.ref == \'refs/heads/main\' }}', 'success() == false', '${{ success() != true }}', 'success() && x || true', 'github.ref == \'x\' || success()', 'Always()', '${{ FAILURE() }}', '!Cancelled()', 'Success() || always()', 'SUCCESS() && ALWAYS()']) {
-    for (const bad of [GOOD.replace(pub, `${pub}\n        if: ${cond}`), GOOD.replace(pub, `      - if: ${cond}\n        run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x`)])
+    for (const bad of [GOOD.replace(pub, `${pub}\n        if: ${cond}`), GOOD.replace(pub, `      - if: ${cond}\n        run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x`)])
       // A leading `!` is a YAML tag, rejected before the condition is judged.
       assert.match(binaryViolations(bad).join('\n'), /may only use `success\(\)`|explicit YAML tag/, cond);
   }
@@ -724,7 +848,7 @@ test('keepsSuccessGate: judges the decoded condition (#2462)', () => {
 });
 
 test('YAML spellings decode before the gate is judged: escapes, quotes, block scalars (#2462)', () => {
-  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
   // Escaped keys and escaped condition text decode to `if: always()`.
   for (const line of ['"\\u0069f": always()', '"\\x69f": "always\\u0028\\u0029"', "'if': \"\\x61lways()\"", 'if: >-\n          github.ref_type == \'tag\'\n\n          || always()'])
     assert.match(binaryViolations(GOOD.replace(pub, `${pub}\n        ${line}`)).join('\n'), /may only use `success\(\)`/, line);
@@ -740,7 +864,7 @@ test('YAML spellings decode before the gate is judged: escapes, quotes, block sc
 });
 
 test('binaryViolations: anchors, aliases, merge keys and tags on a publishing job are rejected (#2462)', () => {
-  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const pub = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
   // A merge key pulls `if: always()` in from an anchored map: the condition never appears on the job.
   const merged = `x-gate: &gate\n  if: always()\n${GOOD.replace('  publish:\n', '  publish:\n    <<: *gate\n')}`;
   const why = binaryViolations(merged).join('\n');
@@ -863,10 +987,12 @@ test('provenanceViolations: disabling provenance is flagged', () => {
 test('every binary publish is checksummed, attested, and free of long-lived credentials', () => {
   // Non-vacuous: both binary trains must still be recognised as publishing.
   const publishing = workflows().filter(({ text }) => publishesBinaryAssets(text)).map(({ file }) => file);
-  assert.deepEqual(publishing.sort(), ['publish-c8ctl-binaries.yml', 'publish-processos-binaries.yml']);
+  assert.deepEqual(publishing.sort(), ['publish-c8ctl-binaries.yml']);
   const offenders = workflows().flatMap(({ file, raw }) => binaryViolations(raw).map((w) => `${file}: ${w}`));
-  for (const { file, text } of RELEASE_SCRIPTS)
+  for (const { file, text } of RELEASE_SCRIPTS) {
     if (CLOBBER.test(text)) offenders.push(`${file}: overwrites release assets with --clobber`);
+    for (const w of staticCredentialViolations(text)) offenders.push(`${file}: ${w}`);
+  }
   assert.deepEqual(offenders, []);
 });
 
@@ -906,55 +1032,155 @@ const GNU_ONLY = [
   [new RegExp(String.raw`\bdate\b${ARGS}(?:-[a-zA-Z]*d|--date\b)`), 'date -d'],
   [new RegExp(String.raw`\bgrep\b${ARGS}(?:-[a-zA-Z]*P|--perl-regexp\b)`), 'grep -P'],
 ];
-// Masks literal quoted text so quoted | ; & are not command boundaries, but keeps
-// command substitutions ($(...) and backticks) inside double quotes visible: they
-// execute, so `x="$(find . -printf ...)"` must still be inspected.
-export function maskQuoted(line) {
-  let out = '', i = 0;
-  const n = line.length;
-  // Copies a $(...) substitution starting at j (line[j..j+1] === '$('), masking quotes inside it.
-  const subst = (j) => {
-    let depth = 0, k = j + 1;
-    for (; k < n; k++) {
-      if (line[k] === '(') depth++;
-      else if (line[k] === ')' && --depth === 0) break;
-      else if (line[k] === "'" || line[k] === '"') {
-        const close = line.indexOf(line[k], k + 1);
-        if (close < 0) break;
-        k = close;
-      }
-    }
-    const end = Math.min(k + 1, n);
-    return [line.slice(j, j + 2) + maskQuoted(line.slice(j + 2, end)), end];
+// A small shell lexer for the portability guard (#2658). It works on the WHOLE
+// script, not line by line, so a quoted string or a `$(...)` substitution that
+// spans several lines is handled as one shell word. It returns the script with
+// literal text masked, plus every command substitution body as its own segment:
+// - backslash-newline continuations are removed (unquoted and inside double
+//   quotes, never inside single quotes), as the shell does before splitting words;
+// - literal quoted text is masked, newlines included (a newline inside quotes
+//   is part of the word, not a command boundary): a quoted `|`/`;`/`#`/newline,
+//   or a banned option mentioned only inside a string (`echo 'do not use sed
+//   -i'`), is neither a command boundary nor a finding;
+// - a quoted word in option position keeps its option prefix (`'-P'`, `"-i"`,
+//   `-n'P'`, `'--date=1 day ago'` -> `--date=` + masked value, `"-i$(x)"` ->
+//   `-i` + masked rest), since the shell passes it as that option; any other
+//   quoted word (`'grep'`) stays masked, so printed words never look like a command;
+// - command substitutions (`$(...)`, backticks), also inside double quotes, run:
+//   each body is lexed by this same lexer (so quotes, escapes, comments and
+//   here-documents inside it cannot end it early) and inspected as its own
+//   segment, while the enclosing command sees the expansion as one word;
+// - comments (`#` at a word start, outside quotes) are blanked;
+// - a here-string (`<<<`) is not a here-document;
+// - here-document delimiters are whole shell words (`END-OF-TEXT`, `'EOF'`), and
+//   bodies are kept line by line as code (conservative: a body may be piped to a
+//   shell), with quotes in a body never spanning lines.
+const WORD_BREAK = /[\s;|&()<>]/;
+const EXPANSION = '__'; // what the enclosing command sees for a substitution
+const HEREDOC = /^<<(-?)[ \t]*((?:'[^']*'|"[^"]*"|\\.|[^\s;|&()<>'"\\])+)/;
+// The delimiter a here-document word names: every quoted/escaped fragment, dequoted.
+const heredocDelimiter = (w) => w.replace(/'([^']*)'|"([^"]*)"|\\(.)/g, (_, a, b, c) => a ?? b ?? c);
+const CASE_WORD = /^(case|in|esac)(?=[\s;|&()]|$)/;
+function lexShell(text, start = 0, inSubst = false) {
+  let out = '', i = start, depth = 0;
+  const n = text.length;
+  const heredocs = [], segs = [];
+  // `case` nesting: 'word' (before `in`), 'pattern' (an arm's `)` ends it, not a
+  // substitution) or 'body' (until `;;`/`;&`/`;;&`).
+  const cases = [];
+  // Word starts are judged on the lexed output (continuations already joined),
+  // so `foo\<newline>#bar` is one word; an escaped blank is not a break.
+  let escapedAt = -1;
+  const atWordStart = () => out.length === 0 || (out.length !== escapedAt && /[\s;|&()]/.test(out[out.length - 1]));
+  // Command position: only there is `case`/`esac` a reserved word, not an argument.
+  const atCommandStart = () => {
+    const m = /(?:^|[\n;|&()])[ \t]*((?:[a-z]+|[{!])[ \t]+)?$/.exec(out);
+    return !!m && (!m[1] || /^(then|do|else|elif|if|while|until|[{!])[ \t]/.test(m[1]));
+  };
+  const blank = (s) => s.replace(/[\s\S]/g, '_');
+  // The option prefix a quoted word contributes, given the (already emitted)
+  // unquoted start of its word: `-` + word chars (+ `=`), the rest masked.
+  const optionPrefix = (content) => {
+    let w = out.length;
+    while (w > 0 && !WORD_BREAK.test(out[w - 1])) w--;
+    const word = out.slice(w);
+    const m = word === '' ? /^-[-\w]*=?/.exec(content) : word.startsWith('-') ? /^[-\w]*=?/.exec(content) : null;
+    return m ? m[0] : '';
+  };
+  const quoted = (content) => { const p = optionPrefix(content); return p + blank(content.slice(p.length)); };
+  const keep = (r) => { segs.push(r.out, ...r.segs); };
+  // `$(` at i: lex the body up to its matching `)`.
+  const substitution = () => { const r = lexShell(text, i + 2, true); keep(r); i = r.end; };
+  // A backtick at i: the body runs to the next unescaped backtick.
+  const backtick = () => {
+    let k = i + 1;
+    while (k < n && text[k] !== '`') k += text[k] === '\\' ? 2 : 1;
+    keep(lexShell(text.slice(i + 1, Math.min(k, n))));
+    i = Math.min(k + 1, n);
   };
   while (i < n) {
-    const c = line[i];
-    if (c === "'") {
-      const close = line.indexOf("'", i + 1);
-      if (close < 0) { out += line.slice(i); break; }
-      out += "'" + '_'.repeat(close - i - 1) + "'"; i = close + 1;
+    const c = text[i];
+    if (c === '\\' && text[i + 1] === '\n') i += 2;
+    else if (c === '\\' && i + 1 < n) { out += text.slice(i, i + 2); i += 2; escapedAt = out.length; }
+    else if (c === "'") {
+      const close = text.indexOf("'", i + 1);
+      if (close < 0) { out += text.slice(i); i = n; break; }
+      out += quoted(text.slice(i + 1, close));
+      i = close + 1;
+      escapedAt = out.length; // even an empty quote starts a word
     } else if (c === '"') {
-      out += '"'; i++;
-      while (i < n && line[i] !== '"') {
-        if (line[i] === '\\' && i + 1 < n) { out += '__'; i += 2; }
-        else if (line[i] === '$' && line[i + 1] === '(') { const [t, e] = subst(i); out += t; i = e; }
-        else if (line[i] === '`') {
-          const close = line.indexOf('`', i + 1);
-          if (close < 0) { out += line.slice(i); i = n; }
-          else { out += '`' + maskQuoted(line.slice(i + 1, close)) + '`'; i = close + 1; }
-        } else { out += '_'; i++; }
+      // `\0` stands for an expansion: not a word character, so it ends an option prefix.
+      let content = '';
+      i++;
+      while (i < n && text[i] !== '"') {
+        if (text[i] === '\\' && text[i + 1] === '\n') i += 2;
+        else if (text[i] === '\\' && i + 1 < n) {
+          content += '$`"\\'.includes(text[i + 1]) ? text[i + 1] : text.slice(i, i + 2);
+          i += 2;
+        } else if (text[i] === '$' && text[i + 1] === '(') { substitution(); content += '\0'; }
+        else if (text[i] === '`') { backtick(); content += '\0'; }
+        else { content += text[i]; i++; }
       }
-      if (i < n) { out += '"'; i++; }
-    } else if (c === '\\' && i + 1 < n) { out += line.slice(i, i + 2); i += 2; }
-    else { out += c; i++; }
+      if (i < n) i++;
+      out += quoted(content);
+      escapedAt = out.length;
+    } else if (c === '$' && text[i + 1] === '(') { substitution(); out += EXPANSION; }
+    else if (c === '`') { backtick(); out += EXPANSION; }
+    else if (c === '#' && atWordStart()) {
+      const nl = text.indexOf('\n', i);
+      const end = nl < 0 ? n : nl;
+      out += ' '.repeat(end - i);
+      i = end;
+    } else if (text.startsWith('<<<', i)) { out += '<<<'; i += 3; }
+    else if (c === '<' && text[i + 1] === '<') {
+      const m = HEREDOC.exec(text.slice(i));
+      if (m) {
+        heredocs.push({ delim: heredocDelimiter(m[2]), tabs: m[1] === '-' });
+        out += m[0];
+        i += m[0].length;
+      } else { out += '<<'; i += 2; }
+    } else if (c === '\n' && heredocs.length) {
+      out += '\n'; i++;
+      while (heredocs.length && i < n) {
+        const nl = text.indexOf('\n', i);
+        const end = nl < 0 ? n : nl;
+        const line = text.slice(i, end);
+        // Exact match; `<<-` strips leading tabs only.
+        if ((heredocs[0].tabs ? line.replace(/^\t+/, '') : line) === heredocs[0].delim) heredocs.shift();
+        const r = lexShell(line);
+        segs.push(...r.segs);
+        out += r.out + (nl < 0 ? '' : '\n');
+        i = nl < 0 ? n : nl + 1;
+      }
+    } else if (/[a-z]/.test(c) && atWordStart() && CASE_WORD.test(text.slice(i, i + 5))) {
+      const w = CASE_WORD.exec(text.slice(i, i + 5))[1];
+      const top = cases.length - 1;
+      if (w === 'case' && cases[top] !== 'pattern' && cases[top] !== 'word' && atCommandStart()) cases.push('word');
+      else if (w === 'in' && cases[top] === 'word') cases[top] = 'pattern';
+      else if (w === 'esac' && (cases[top] === 'pattern' || (cases[top] === 'body' && atCommandStart()))) cases.pop();
+      out += w; i += w.length;
+    } else if (cases.at(-1) === 'pattern' && (c === ')' || c === '(')) {
+      if (c === ')') cases[cases.length - 1] = 'body';
+      out += c; i++;
+    } else if (cases.at(-1) === 'body' && text.startsWith(';;', i) || cases.at(-1) === 'body' && text.startsWith(';&', i)) {
+      const t = text.startsWith(';;&', i) ? 3 : 2;
+      cases[cases.length - 1] = 'pattern';
+      out += text.slice(i, i + t); i += t;
+    } else if (inSubst && c === '(') { depth++; out += c; i++; }
+    else if (inSubst && c === ')') {
+      i++;
+      if (depth === 0) break;
+      depth--; out += c;
+    } else { out += c; i++; }
   }
-  return out;
+  return { out, segs, end: i };
 }
-// Quoted text is masked BEFORE comments are stripped, so a ` #` inside a quoted
-// argument (`grep -e ' #' -P f`) is not mistaken for a comment that hides the rest.
+export function maskQuoted(text) {
+  return lexShell(text).out;
+}
 export function gnuOnlyViolations(text) {
-  const masked = text.split('\n').map((l) => maskQuoted(l).replace(/(^|\s)#.*$/, '')).join('\n');
-  return joinContinuations(masked).split('\n')
+  const { out, segs } = lexShell(text);
+  return [out, ...segs].flatMap((s) => joinContinuations(s).split('\n'))
     .flatMap((l) => GNU_ONLY.filter(([re]) => re.test(l)).map(([, what]) => `${what}: ${l.trim()}`));
 }
 
@@ -984,6 +1210,69 @@ test('gnuOnlyViolations flags each banned construct and ignores comments', () =>
     assert.equal(gnuOnlyViolations(l).length, 1, l);
   }
   assert.deepEqual(gnuOnlyViolations("# find -printf is banned\nfind . -mindepth 1 -maxdepth 1"), []);
+});
+
+test('gnuOnlyViolations tokenises shell words across quotes and lines (#2658)', () => {
+  for (const l of [
+    // a banned option passed as a quoted argument is still that option
+    "grep '-P' x f", 'sed "-i" s/a/b/ f', "date '--date=now'", "grep -n'P' x f",
+    // a quoted long option whose value has spaces keeps its option prefix (both quote styles)
+    "date '--date=1 day ago'", 'date "--date=1 day ago"',
+    // a literal newline inside a quoted argument is not a command boundary
+    "grep -e 'a\nb' -P file", 'grep -e "a\nb" -P file',
+    // quotes or `)` in a comment inside $(...) do not hide the code after it
+    "x=\"$(\n # don't hide code\n sed -i s/a/b/ f\n)\"", "x=\"$(\n # (a) or b)\n sed -i s/a/b/ f\n)\"",
+    // after a backslash-newline continuation
+    "sed -e 's/a/b/' \\\n  -i f", 'x="$(date \\\n  -d now)"',
+    // in a multiline $(...) substitution, bare and inside double quotes
+    "x=$(\n  find . \\\n    -printf '%f'\n)", 'x="$(\n  find . |\n  grep -n \\\n   -P y\n)"',
+    // after a multiline quoted string has closed
+    "echo 'a\nb'; sed -i s/a/b/ f",
+    // a here-document body may be fed to a shell: it is inspected as code
+    "sh <<'EOF'\nreadlink -f x\nEOF",
+    // a `)` in a here-document body inside $(...) does not close the substitution
+    "x=\"$(cat <<'EOF'\n)\nEOF\nsed -i s/a/b/ f\n)\"",
+    // a `#` inside a continued word is not a comment
+    "echo foo\\\n#bar; sed -i s/a/b/ f",
+    // heredoc terminators must match exactly (leading space is not stripped)
+    "x=\"$(cat <<'EOF'\n EOF\n)\nEOF\nsed -i s/a/b/ f\n)\"",
+    // an unparenthesized case arm's `)` does not close the substitution
+    "x=\"$(case foo in\n foo) sed -i s/a/b/ f;;\nesac)\"",
+    "x=\"$(case foo in\n (foo) echo;;\n bar) sed -i s/a/b/ f;;\nesac)\"",
+    // an escaped double quote does not close the string
+    'x="$(printf \'%s\' "\\"")"\nsed -i s/a/b/ f',
+    // a quoted option keeps its prefix around a substitution
+    'sed "-i$(printf .bak)" s/a/b/ f',
+    // backslash-newline inside an option word, unquoted and double-quoted
+    'grep "-\\\nP" x f', "grep -\\\n'P' x f",
+    // a multiline substitution is one word of its enclosing command
+    'grep "$(\n printf foo\n)" -P file',
+    // empty quotes start a word, so a following `#` is not a comment
+    "printf '%s\\n' ''#marker; sed -i s/a/b/ f", "printf '%s\\n' \"\"#marker; sed -i s/a/b/ f",
+    // reserved words as arguments or patterns do not open or close a case
+    'x="$(echo case in)"\nsed -i s/a/b/ f', "x=\"$(echo esac)\"\nsed -i s/a/b/ f",
+    "x=\"$(case foo in\n case) echo;;\n bar) sed -i s/a/b/ f;;\nesac)\""]) {
+    assert.equal(gnuOnlyViolations(l).length, 1, l);
+  }
+  for (const l of [
+    // a banned option only inside a string literal is not run
+    "echo 'do not use sed -i here'", 'echo "date -d is GNU-only"', "fail 'grep -P\n  is not portable'",
+    'x="a\nsed -i b"', "msg=\"$(printf '%s' 'stat -c')\"",
+    // an apostrophe in a comment does not open a quote that hides later code
+    "# don't\nfind . -name x",
+    // quoted words that are only printed are not commands
+    "printf '%s\\n' 'grep' '-P'", 'printf "%s" "sed" "-i"',
+    // a here-string is not a here-document: what follows is still lexed as code
+    "cat <<<word\nmsg='do not use\nsed -i\nhere'",
+    // a hyphenated here-document delimiter is the whole word, so the body ends
+    "cat <<END-OF-TEXT\nhi\nEND-OF-TEXT\nmsg='do not use\nsed -i\nhere'",
+    // a delimiter of concatenated fragments is the whole dequoted word
+    "cat <<E'OF'\nhi\nEOF\nmsg='do not use\nsed -i\nhere'", "cat <<-\"E\"OF\nhi\n\tEOF\nmsg='do not use\nsed -i\nhere'",
+    // a case statement's own words are not findings
+    "case x in a) echo;; esac\necho \"$(case y in (b) echo ok;; esac)\""]) {
+    assert.deepEqual(gnuOnlyViolations(l), [], l);
+  }
+  assert.equal(gnuOnlyViolations("# don't\nsed -i x f").length, 1);
 });
 
 // Behavioural: run publish-release-assets.sh against a fake `gh` backed by a
@@ -1179,7 +1468,7 @@ test('binaryViolations: a build job feeding the publisher must download with dig
 test('binaryViolations: every downloadable copy is verified before it is published or selected', () => {
   const pre = '      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml\n';
   const post = '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml dist/SHA256SUMS\n';
-  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x\n';
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x\n';
   const G = `${GOOD}\n`;
   const why = (t) => { assert.notEqual(t, G, 'mutation did not apply'); return binaryViolations(t).join('\n'); };
   assert.deepEqual(binaryViolations(G), []);
@@ -1200,7 +1489,7 @@ test('binaryViolations: every downloadable copy is verified before it is publish
 });
 
 test('binaryViolations: a marker bump overriding the success() gate is flagged', () => {
-  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x';
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
   const marker = `${mirror}\n      - run: jq . nanobpmn-binary.json`;
   assert.deepEqual(binaryViolations(GOOD.replace(mirror, marker)), []);
   for (const cond of ['always()', '${{ failure() }}', '${{ !cancelled() }}', 'success() || always()'])
@@ -1295,7 +1584,7 @@ test('binaryViolations: a publish job running past a failed, skipped or tolerate
     assert.match(binaryViolations(wf('', '    continue-on-error: true\n').replace('needs:', k)).join('\n'), /needed job build must not set/, k);
   // Step-level keys likewise.
   for (const k of ['if :', "'if':", '"if":'])
-    assert.match(binaryViolations(GOOD.replace('      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/x', `$&\n        ${k} always()`)).join('\n'),
+    assert.match(binaryViolations(GOOD.replace('      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x', `$&\n        ${k} always()`)).join('\n'),
       /may only use `success\(\)`/, k);
   // A blank line inside a block-scalar `if:` must not truncate the condition.
   assert.match(binaryViolations(wf("    if: >-\n      github.ref_type == 'tag'\n\n      || always()\n")).join('\n'),
@@ -1328,4 +1617,122 @@ test('binaryViolations: a trailing continuation cannot swallow the next step (#2
   const steps = parseWorkflow(bad).doc.jobs.up.steps;
   assert.equal(steps.length, 2);
   assert.match(binaryViolations(bad).join('\n'), /publishing step may only use `success\(\)`/);
+});
+
+// Follow-up hardening from the #2399 review (#2460).
+test('binaryViolations: a verifier piped to a logger is flagged (#2460)', () => {
+  const pre = '      - run: scripts/verify-release-dir.sh dist .github/workflows/w.yml';
+  const post = '      - run: scripts/verify-published-release.sh "$PLUGIN_REPO" v1 "$RUNNER_TEMP/published" .github/workflows/w.yml dist/SHA256SUMS';
+  for (const v of [pre, post]) {
+    const piped = GOOD.replace(v, `${v} | tee verify.log`);
+    assert.notEqual(piped, GOOD);
+    assert.match(binaryViolations(piped).join('\n'), /must not be piped/);
+    const block = GOOD.replace(v, `      - run: |\n          ${v.slice(13)} 2>&1 \\\n            | logger -t release`);
+    assert.match(binaryViolations(block).join('\n'), /must not be piped/);
+  }
+  // A verifier inside a multiline shell group piped as a whole (#3543 review).
+  for (const g of ['{\n  scripts/verify-release-dir.sh dist w.yml\n} | tee verify.log',
+    '(\n  scripts/verify-release-dir.sh dist w.yml\n) | tee verify.log',
+    '{ echo start\n  scripts/verify-release-dir.sh dist w.yml; } 2>&1 | logger'])
+    assert.match(verifierPipeViolations(g).join('\n'), /must not be piped/, g);
+  // `||` is not a pipe; it is still flagged as failure-tolerant only by other rules.
+  assert.deepEqual(verifierPipeViolations('scripts/verify-release-dir.sh dist w.yml > log'), []);
+});
+
+test('binaryViolations: the S3 mirror source is bound to the verifier output dir (#2460)', () => {
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
+  const why = (t) => { assert.notEqual(t, GOOD, 'mutation did not apply'); return binaryViolations(t).join('\n'); };
+  // Some other directory than the verified one, not just `dist`.
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/unverified/x" s3://b/x')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3 sync build/ s3://b/p/')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3api put-object --bucket b --key k --body other/x')), /verified output dir/);
+  // A loop over the verified dir, and a file generated in the same step, are bound.
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror,
+    '      - run: |\n          for f in "$RUNNER_TEMP"/published/*; do aws s3 cp "$f" s3://b/latest/x; done')), []);
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror,
+    '      - run: |\n          for f in "$RUNNER_TEMP"/published/*; do aws s3 cp "$f" s3://b/latest/x; done\n          cat > version.json <<JSON\n          {}\n          JSON\n          aws s3 cp version.json s3://b/latest/version.json')), []);
+  // A loop over some other dir is not, nor one that adds another dir to the verified one.
+  assert.match(why(GOOD.replace(mirror,
+    '      - run: |\n          for f in "$RUNNER_TEMP"/published/* other/*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror,
+    '      - run: |\n          for f in other/*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
+  // Two loops reusing one variable: each upload is bound by every loop over it (#3543 review).
+  assert.match(why(GOOD.replace(mirror,
+    '      - run: |\n          for f in "$RUNNER_TEMP"/published/*; do aws s3 cp "$f" s3://b/latest/x; done\n          for f in other/*; do aws s3 cp "$f" s3://b/latest/y; done')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror,
+    '      - run: |\n          for f in other/*; do aws s3 cp "$f" s3://b/latest/y; done\n          for f in "$RUNNER_TEMP"/published/*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
+  // Parent-directory traversal out of the verified dir, direct and in a loop (#3543 review).
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/published/../unverified/x" s3://b/latest/x')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3api put-object --if-none-match \'*\' --bucket b --key latest/x --body "$RUNNER_TEMP/published/../x"')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror,
+    '      - run: |\n          for f in "$RUNNER_TEMP"/published/../*; do aws s3 cp "$f" s3://b/latest/x; done')), /verified output dir/);
+  // Adjacent quoted/unquoted fragments are one shell word (#3543 review).
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/published"/../unverified/x s3://b/latest/x')), /verified output dir/);
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3api put-object --if-none-match \'*\' --bucket b --key latest/x --body "$RUNNER_TEMP/published"/../unverified/x')), /verified output dir/);
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP"/published/x s3://b/latest/x')), []);
+  // The verifier's dir argument spelled with adjacent fragments is read whole, not as `$RUNNER_TEMP`.
+  const split = GOOD.replace('"$RUNNER_TEMP/published" .github', '"$RUNNER_TEMP"/published .github');
+  assert.notEqual(split, GOOD);
+  assert.deepEqual(binaryViolations(split), []);
+  assert.match(binaryViolations(split.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/other/x" s3://b/latest/x')).join('\n'), /verified output dir/);
+  assert.deepEqual(shellWords('a "$D"/x \'y\'z "p q"'), ['a', '$D/x', 'yz', 'p q']);
+  // Captured output still runs the write: parsed, or fail closed (#3543 review).
+  for (const c of ['result="$(aws s3api put-object --bucket b --key processos/v1/x --body other/x)"',
+    'r=$(aws s3 cp other/x s3://b/latest/x)', 'r=`aws s3 cp other/x s3://b/latest/x`'])
+    assert.match(why(GOOD.replace(mirror, `      - run: ${c}`)), /verified output dir/, c);
+  assert.match(why(GOOD.replace(mirror, '      - run: result="$(aws s3api put-object --bucket b --key processos/v1/x --body other/x)"')), /create-only/);
+  assert.match(s3MirrorViolations('x=1 eval "aws s3 cp a s3://b/c"', '/d').join('\n'), /cannot parse|verified output dir/);
+  // Safe first, unsafe second: every command of a list is checked, background `&` included.
+  const safe = 'aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
+  for (const sep of [' & ', ' ; ', ' && ', ' || ', '\n'])
+    assert.match(s3MirrorViolations(`${safe}${sep}aws s3 cp other/x s3://b/v1/y; wait`, '$RUNNER_TEMP/published').join('\n'), /verified output dir[\s\S]*create-only/, JSON.stringify(sep));
+  assert.match(s3MirrorViolations('if true; then :; else aws s3 cp other/x s3://b/latest/x; fi', '/d').join('\n'), /verified output dir/);
+  assert.deepEqual(s3MirrorViolations(`${safe} >/dev/null 2>&1`, '$RUNNER_TEMP/published'), []);
+  assert.deepEqual(s3MirrorViolations(`${safe} &>/dev/null`, '$RUNNER_TEMP/published'), []);
+});
+
+test('publishesBinaryAssets: an s3api-only publishing job is detected and enforced (#3543 review)', () => {
+  const putOnly = '      - run: aws s3api put-object --if-none-match \'*\' --bucket b --key latest/x --body "$RUNNER_TEMP/published/x"';
+  assert.equal(publishesBinaryAssets(putOnly), true);
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
+  const t = GOOD.replace(mirror, putOnly);
+  assert.notEqual(t, GOOD);
+  assert.deepEqual(binaryViolations(t), []);
+  // Enforcement still bites on that job: a non-verified source and a missing create-only condition.
+  assert.match(binaryViolations(t.replace('"$RUNNER_TEMP/published/x"', 'dist/x')).join('\n'), /verified output dir/);
+  assert.match(binaryViolations(t.replace("--if-none-match '*' ", '').replace('latest/x', 'v1/x')).join('\n'), /create-only/);
+  // And the S3/OIDC rule sees s3api: dropping role assumption is flagged.
+  const noOidc = t.replace('role-to-assume: ${{ vars.ROLE }}', 'aws-region: x');
+  assert.notEqual(noOidc, t);
+  assert.match(binaryViolations(noOidc).join('\n'), /OIDC/);
+});
+
+test('binaryViolations: versioned S3 objects are create-only; only latest/ is overwritten (#2460)', () => {
+  const mirror = '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/latest/x';
+  const why = (t) => binaryViolations(t).join('\n');
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/published/x" "s3://b/processos/${GITHUB_REF_NAME}/x"')), /create-only/);
+  assert.match(why(GOOD.replace(mirror, '      - run: aws s3api put-object --bucket b --key "processos/v1/x" --body "$RUNNER_TEMP/published/x"')), /create-only/);
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror, '      - run: aws s3 cp "$RUNNER_TEMP/published/x" s3://b/processos/latest/x')), []);
+  assert.deepEqual(binaryViolations(GOOD.replace(mirror,
+    '      - run: aws s3api put-object --if-none-match \'*\' --bucket b --key "processos/v1/x" --body "$RUNNER_TEMP/published/x"')), []);
+});
+
+test('staticCredentialViolations: every GitHub-token alias backed by a secret is flagged, ProcessOS shape (#2460)', () => {
+  const processos = (k) => GOOD.replace('      - run: scripts/verify-published-release.sh',
+    `      - env:\n          ${k}: \${{ secrets.SOME_PAT }}\n        run: scripts/verify-published-release.sh`);
+  for (const k of ['RELEASE_GH_TOKEN', 'ATTEST_GH_TOKEN', 'GH_TOKEN', 'GITHUB_TOKEN']) {
+    const t = processos(k);
+    assert.notEqual(t, GOOD);
+    assert.match(binaryViolations(t).join('\n'), /long-lived secret SOME_PAT/, k);
+  }
+  assert.deepEqual(staticCredentialViolations('RELEASE_GH_TOKEN: ${{ github.token }}'), []);
+  assert.deepEqual(staticCredentialViolations('ATTEST_GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}'), []);
+});
+
+test('staticCredentialViolations: release scripts get the static AWS key check (#2460)', () => {
+  for (const s of ['export AWS_ACCESS_KEY_ID="$KEY"', 'AWS_SECRET_ACCESS_KEY=x aws s3 cp a s3://b/a', 'process.env.AWS_ACCESS_KEY_ID'])
+    assert.match(staticCredentialViolations(s).join('\n'), /static AWS access key/, s);
+  assert.deepEqual(staticCredentialViolations('aws s3 cp a s3://b/a'), []);
+  // Wired into the real scan: no release script uses one today.
+  assert.deepEqual(RELEASE_SCRIPTS.flatMap(({ file, text }) => staticCredentialViolations(text).map((w) => `${file}: ${w}`)), []);
 });

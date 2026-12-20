@@ -613,7 +613,6 @@ struct SealDiscovery {
     group: Option<(PathBuf, Option<u64>)>,
     /// The current pass has read the manifest to its end.
     eof: bool,
-    line: String,
     /// The partial line being read (a step can stop mid-line).
     buf: Vec<u8>,
     /// The partial line exceeded `MANIFEST_LINE_MAX` and is being skipped.
@@ -630,8 +629,37 @@ struct SealDiscovery {
 }
 
 /// Most pass-0 offered ordinals [`SealDiscovery`] records (8 bytes each,
-/// 256 KiB total), keeping discovery inside its 1 MiB memory bound.
+/// 256 KiB total), keeping discovery inside [`DISCOVERY_MEMORY_BUDGET`].
 const DISCOVERY_OFFERED_MAX: usize = 32 << 10;
+
+/// Single accounted memory budget for startup seal discovery (#3526).
+const DISCOVERY_MEMORY_BUDGET: usize = 1 << 20;
+
+/// Worst-case bytes [`SealDiscovery`] holds at once, summed from its
+/// constants: the partial-line buffer (`buf`, at most `MANIFEST_LINE_MAX`,
+/// parsed in place as `&str` with invalid UTF-8 rejected, so there is no
+/// decoded or lossily expanded copy); the typed entry parsed from the line,
+/// whose only owned field (`file`) is a substring of it; the path joined from
+/// that `file` and the retained current-group path, each bounded by the line
+/// plus the archive directory (`DISCOVERY_DIR_ALLOWANCE`); the manifest
+/// `BufReader`'s internal buffer; and the offered-ordinal list.
+const DISCOVERY_WORST_CASE_BYTES: usize = MANIFEST_LINE_MAX // buf
+    + MANIFEST_LINE_MAX // parsed `file` (bounded by the line)
+    + 2 * (MANIFEST_LINE_MAX + DISCOVERY_DIR_ALLOWANCE) // joined + group path
+    + DISCOVERY_READER_BUF
+    + DISCOVERY_OFFERED_MAX * std::mem::size_of::<u64>();
+
+/// Allowance for the archive directory prefix of a joined segment path
+/// (Linux `PATH_MAX`).
+const DISCOVERY_DIR_ALLOWANCE: usize = 4 << 10;
+
+/// Capacity of the manifest reader's buffer (`BufReader`'s default).
+const DISCOVERY_READER_BUF: usize = 8 << 10;
+
+const _: () = assert!(
+    DISCOVERY_WORST_CASE_BYTES <= DISCOVERY_MEMORY_BUDGET,
+    "startup seal discovery exceeds its memory budget"
+);
 
 /// Segment groups one [`SealDiscovery::step`] may examine before yielding.
 const DISCOVERY_STEP_GROUPS: usize = 64;
@@ -682,7 +710,6 @@ impl SealDiscovery {
             reader: None,
             group: None,
             eof: false,
-            line: String::new(),
             buf: Vec::new(),
             too_long: false,
             group_idx: 0,
@@ -783,7 +810,10 @@ impl SealDiscovery {
             match File::open(&self.manifest) {
                 Ok(f) => {
                     use std::io::Read as _;
-                    self.reader = Some(std::io::BufReader::new(f.take(self.limit)));
+                    self.reader = Some(std::io::BufReader::with_capacity(
+                        DISCOVERY_READER_BUF,
+                        f.take(self.limit),
+                    ));
                     self.buf.clear();
                     self.too_long = false;
                 }
@@ -807,10 +837,13 @@ impl SealDiscovery {
                     return self.take_group();
                 }
             }
-            self.line.clear();
-            self.line.push_str(&String::from_utf8_lossy(&self.buf));
+            // Parse in place: no decoded copy, and invalid UTF-8 is skipped
+            // rather than lossily expanded (up to 3x) past the budget.
+            let entry = std::str::from_utf8(&self.buf)
+                .ok()
+                .and_then(|line| manifest_entry(&self.dir, line));
             self.buf.clear();
-            let Some((seg, count)) = manifest_entry(&self.dir, &self.line) else {
+            let Some((seg, count)) = entry else {
                 continue;
             };
             match self.group.as_mut() {
@@ -894,16 +927,195 @@ fn read_line_step(
     }
 }
 
+/// The only manifest fields discovery reads. Parsed straight into this typed
+/// shape (other fields are skipped without being materialised), so a line
+/// costs at most its own bytes plus the `file` string, never a full
+/// `serde_json::Value` tree (#3526).
+///
+/// Deserialized by a hand-written map visitor, not the derive: the derive also
+/// binds a JSON array positionally (`["a.gz",5]`) and rejects duplicate keys,
+/// while the earlier `Value::get` reading accepted objects only and kept the
+/// last value of a repeated key. This visitor matches that reading exactly.
+struct ManifestEntryFields {
+    file: String,
+    instances: Option<LenientCount>,
+}
+
+impl<'de> serde::Deserialize<'de> for ManifestEntryFields {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = ManifestEntryFields;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("a manifest entry object")
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<ManifestEntryFields, A::Error> {
+                // Last occurrence of a key wins, as in `serde_json::Map`.
+                // A non-string `file` is remembered as such so a later valid
+                // one still wins and a later invalid one still rejects.
+                let mut file: Option<LenientStr> = None;
+                let mut instances = None;
+                while let Some(key) = a.next_key::<std::borrow::Cow<'de, str>>()? {
+                    match key.as_ref() {
+                        "file" => file = Some(a.next_value::<LenientStr>()?),
+                        "instances" => instances = Some(a.next_value::<LenientCount>()?),
+                        _ => {
+                            a.next_value::<serde::de::IgnoredAny>()?;
+                        }
+                    }
+                }
+                match file {
+                    Some(LenientStr::Str(file)) => Ok(ManifestEntryFields { file, instances }),
+                    _ => Err(serde::de::Error::custom("missing or non-string `file`")),
+                }
+            }
+        }
+        d.deserialize_map(V)
+    }
+}
+
+/// `file` as discovery reads it: a string, or anything else (drained as it
+/// streams), so a later duplicate key can still override it.
+enum LenientStr {
+    Str(String),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientStr {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientStr;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_str<E>(self, s: &str) -> Result<LenientStr, E> {
+                Ok(LenientStr::Str(s.to_owned()))
+            }
+            fn visit_string<E>(self, s: String) -> Result<LenientStr, E> {
+                Ok(LenientStr::Str(s))
+            }
+            fn visit_u64<E>(self, _: u64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_unit<E>(self) -> Result<LenientStr, E> {
+                Ok(LenientStr::Other)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientStr, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientStr::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientStr, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientStr::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
+/// `instances` as discovery reads it: a `u64`, or anything else (ignored,
+/// so the count is unknown), matching the earlier `Value::as_u64` reading.
+///
+/// Deserialized by a streaming visitor, never `#[serde(untagged)]`: the
+/// untagged derive buffers the whole value (a large array or object) before
+/// trying a variant, which would break the discovery memory budget (#3526).
+/// Non-`u64` shapes are drained with [`serde::de::IgnoredAny`] as they stream.
+enum LenientCount {
+    Count(u64),
+    Other,
+}
+
+impl<'de> serde::Deserialize<'de> for LenientCount {
+    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = LenientCount;
+            fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                f.write_str("any JSON value")
+            }
+            fn visit_u64<E>(self, n: u64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Count(n))
+            }
+            fn visit_i64<E>(self, _: i64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_f64<E>(self, _: f64) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_bool<E>(self, _: bool) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_str<E>(self, _: &str) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_unit<E>(self) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_none<E>(self) -> Result<LenientCount, E> {
+                Ok(LenientCount::Other)
+            }
+            fn visit_some<D2: serde::Deserializer<'de>>(
+                self,
+                d: D2,
+            ) -> Result<LenientCount, D2::Error> {
+                d.deserialize_any(V)
+            }
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientCount, A::Error> {
+                while a.next_element::<serde::de::IgnoredAny>()?.is_some() {}
+                Ok(LenientCount::Other)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut a: A,
+            ) -> Result<LenientCount, A::Error> {
+                while a
+                    .next_entry::<serde::de::IgnoredAny, serde::de::IgnoredAny>()?
+                    .is_some()
+                {}
+                Ok(LenientCount::Other)
+            }
+        }
+        d.deserialize_any(V)
+    }
+}
+
 /// One manifest line's segment path and record count, or `None` for a line
 /// that does not parse or names no plain file in `dir`.
 fn manifest_entry(dir: &Path, line: &str) -> Option<(PathBuf, Option<u64>)> {
-    let v = serde_json::from_str::<serde_json::Value>(line.trim_end()).ok()?;
-    let file = v.get("file").and_then(|f| f.as_str())?;
-    if file.contains(['/', '\\']) || file.is_empty() {
+    let e = serde_json::from_str::<ManifestEntryFields>(line.trim_end()).ok()?;
+    if e.file.contains(['/', '\\']) || e.file.is_empty() {
         return None;
     }
-    let n = v.get("instances").and_then(serde_json::Value::as_u64);
-    Some((dir.join(file), n))
+    let n = match e.instances {
+        Some(LenientCount::Count(n)) => Some(n),
+        Some(LenientCount::Other) | None => None,
+    };
+    Some((dir.join(e.file), n))
 }
 
 /// Request header naming the shard on `POST /archive` (same as `/ingest`).
@@ -923,6 +1135,23 @@ pub const ARCHIVED_AT_HEADER: &str = "x-nano-archived-at-ms";
 /// answer carries the exporter's watermark in this same header, so the node
 /// moves its epoch past it before its next attempt.
 pub const ARCHIVE_GENERATION_HEADER: &str = "x-nano-archive-generation";
+
+/// Response header on `POST /archive/epoch` (#3621): the entry count of the
+/// partition's manifest, measured under the same partition lock that
+/// reserved the epoch, after the reservation fenced every earlier writer.
+/// No append of an older epoch (nor one without a generation) can land after
+/// it, so the count is a sound deletion-coverage boundary (#3046). An
+/// exporter that does not send it leaves the node's coverage pending.
+pub const ARCHIVE_MANIFEST_ENTRIES_HEADER: &str = "x-nano-archive-manifest-entries";
+
+/// Proof of the current reservation (#3621). On `POST /archive/epoch` the
+/// node sends it (any value) to declare it will prove the reservation; the
+/// exporter then admits, in that epoch, only appends carrying this header
+/// with the reserved epoch. A delayed request from a node that issues
+/// epochs locally (an older node) never carries it, so it cannot land past
+/// the reservation's boundary even when its local epoch equals the reserved
+/// one.
+pub const ARCHIVE_RESERVED_EPOCH_HEADER: &str = "x-nano-archive-reserved-epoch";
 
 /// A durable, strictly increasing per-partition archive generation (#2678).
 /// Ordered lexicographically by `(epoch, seq)`. The node takes a fresh one
@@ -1011,6 +1240,28 @@ impl GenerationSource {
         })
     }
 
+    /// The newest generation issued (`seq` 0 when none in this epoch yet):
+    /// the floor an exporter-reserved epoch must be newer than (#3507).
+    pub fn current(&self) -> ArchiveGeneration {
+        ArchiveGeneration {
+            epoch: self.epoch,
+            seq: self.seq,
+        }
+    }
+
+    /// Durably switches to an epoch the exporter reserved for this writer
+    /// (#3507). It must be newer than the current one (the reservation was
+    /// asked with [`Self::current`] as its floor); anything else fails closed.
+    pub fn adopt(&mut self, reserved: u64) -> io::Result<()> {
+        if reserved <= self.epoch {
+            return Err(io::Error::other(format!(
+                "nano-exporter reserved archive epoch {reserved}, not newer than {}",
+                self.epoch
+            )));
+        }
+        self.set_epoch(reserved)
+    }
+
     /// Durably moves the epoch past `seen` (when it is not already), so every
     /// later [`Self::issue`] is newer than `seen`.
     pub fn advance_past(&mut self, seen: ArchiveGeneration) -> io::Result<()> {
@@ -1076,9 +1327,69 @@ pub struct ExporterArchive {
     timeout: std::time::Duration,
     max_body: usize,
     generations: GenerationSource,
+    fence: Fence,
+    owner_check: Option<OwnerCheck>,
+    boundary_sink: Option<BoundarySink>,
+    /// When the boundary sink is still waiting for a count, the last time a
+    /// reservation was attempted to obtain one (#3621): `None` once a count
+    /// was reported (or no sink is set).
+    boundary_retry: Option<BoundaryRetry>,
     client: reqwest::Client,
     rt: tokio::runtime::Runtime,
 }
+
+/// Receives the partition's manifest entry count from each successful epoch
+/// reservation (#3621): the deletion-coverage boundary nano-exporter
+/// measured under the partition lock that fenced every earlier writer.
+/// Returns whether the boundary is settled (durably recorded, or no longer
+/// needed); `false` (e.g. a transient database error) keeps the writer
+/// retrying on [`BOUNDARY_RETRY_INTERVAL`].
+pub type BoundarySink = Box<dyn FnMut(u64) -> bool + Send>;
+
+/// How often a writer whose exporter reported no manifest entry count
+/// re-reserves to obtain one (#3621), so an exporter upgraded under a
+/// running node starts reporting the boundary without a node restart.
+pub const BOUNDARY_RETRY_INTERVAL: std::time::Duration = std::time::Duration::from_secs(60);
+
+/// A pending deletion-coverage boundary acquisition (#3621).
+#[derive(Debug, Clone, Copy)]
+struct BoundaryRetry {
+    last_attempt: Option<std::time::Instant>,
+    interval: std::time::Duration,
+}
+
+impl BoundaryRetry {
+    fn due(&self, now: std::time::Instant) -> bool {
+        self.last_attempt
+            .is_none_or(|t| now.saturating_duration_since(t) >= self.interval)
+    }
+}
+
+/// Re-confirms that this node still owns (leads) the archive's partition
+/// (#3507). Consulted before every epoch reservation (the first one and
+/// every retry) and again once the reservation returns, before any batch.
+pub type OwnerCheck = Box<dyn FnMut() -> bool + Send>;
+
+/// Whether an [`ExporterArchive`] holds an exporter-reserved writer epoch
+/// (#3507).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fence {
+    /// Reserve one before the next request.
+    Unreserved,
+    /// Generations are issued in the epoch the exporter reserved.
+    Reserved,
+    /// The exporter does not reserve epochs (an older one, or one without a
+    /// readable archive): generations use the local epoch only.
+    Unsupported,
+    /// A 409 fenced this writer: a newer owner may hold the partition. No
+    /// epoch is reserved and nothing is sent until the owner check
+    /// re-confirms ownership (never a blind re-reservation, which would let a
+    /// deposed owner out-fence the new one).
+    Fenced,
+}
+
+/// Request path, under the archive endpoint, that reserves a writer epoch.
+const EPOCH_PATH: &str = "epoch";
 
 /// Most records one node eviction pass archives (the pruner's batch). Each
 /// archive request carries at least one record, so one eviction never sends
@@ -1136,6 +1447,10 @@ impl ExporterArchive {
             timeout,
             max_body: DEFAULT_EXPORTER_ARCHIVE_MAX_BODY,
             generations,
+            fence: Fence::Unreserved,
+            owner_check: None,
+            boundary_sink: None,
+            boundary_retry: None,
             client,
             rt,
         })
@@ -1146,6 +1461,36 @@ impl ExporterArchive {
     #[must_use]
     pub fn with_max_body(mut self, max_body: usize) -> Self {
         self.max_body = max_body.max(1);
+        self
+    }
+
+    /// Sets the check that confirms partition ownership before and after
+    /// every epoch reservation. Without one a fenced writer stays fenced
+    /// (fail closed).
+    #[must_use]
+    pub fn with_owner_check(mut self, check: OwnerCheck) -> Self {
+        self.owner_check = Some(check);
+        self
+    }
+
+    /// Sets where each reservation's fenced manifest entry count goes
+    /// (#3621). An exporter that reports none (an older one, or one without
+    /// epochs) never calls it, so the node's deletion coverage stays pending.
+    #[must_use]
+    pub fn with_boundary_sink(mut self, sink: BoundarySink) -> Self {
+        self.boundary_sink = Some(sink);
+        self.boundary_retry = Some(BoundaryRetry {
+            last_attempt: None,
+            interval: BOUNDARY_RETRY_INTERVAL,
+        });
+        self
+    }
+
+    #[cfg(test)]
+    fn with_boundary_retry_interval(mut self, interval: std::time::Duration) -> Self {
+        if let Some(r) = self.boundary_retry.as_mut() {
+            r.interval = interval;
+        }
         self
     }
 
@@ -1164,7 +1509,169 @@ impl ExporterArchive {
         Ok(())
     }
 
+    /// Reserves a writer epoch at the exporter (#3507) when this writer holds
+    /// none: `POST {endpoint}/epoch` with this partition and, as the floor,
+    /// the newest local generation. The exporter answers the epoch (newer
+    /// than every epoch it reserved or accepted, and than the floor) and
+    /// from then on rejects every batch of an older epoch, so a request
+    /// still in flight from an earlier owner of the partition can no longer
+    /// land. A 404/405/501 is an exporter that does not reserve epochs: the
+    /// local epoch is used, as before. Any other failure fails the attempt
+    /// (nothing is sent unfenced).
+    fn reserve(&mut self) -> io::Result<()> {
+        match self.fence {
+            Fence::Reserved | Fence::Unsupported => return self.retry_boundary(),
+            Fence::Unreserved | Fence::Fenced => {}
+        }
+        self.reserve_now()
+    }
+
+    /// #3621: a writer that holds its fence (or runs against an exporter
+    /// without epochs) but never obtained a manifest entry count re-reserves
+    /// at most once per [`BOUNDARY_RETRY_INTERVAL`], independently of
+    /// writer fencing, so an exporter upgraded under a running node starts
+    /// reporting the boundary. A failed retry keeps the previous fence
+    /// (writes go on as before) unless ownership was lost.
+    fn retry_boundary(&mut self) -> io::Result<()> {
+        let now = std::time::Instant::now();
+        let Some(retry) = self.boundary_retry.as_mut() else {
+            return Ok(());
+        };
+        if !retry.due(now) {
+            return Ok(());
+        }
+        retry.last_attempt = Some(now);
+        let previous = self.fence;
+        // Ownership is re-checked by the reservation; without an owner
+        // check only an unreserved writer may reserve.
+        self.fence = Fence::Unreserved;
+        match self.reserve_now() {
+            Ok(()) => Ok(()),
+            Err(e) if e.get_ref().is_some_and(|i| i.is::<ArchiveFenced>()) => {
+                self.fence = Fence::Fenced;
+                Err(e)
+            }
+            Err(e) => {
+                tracing::warn!(
+                    partition = self.partition,
+                    "archive boundary re-reservation failed: {e}; \
+                     history deletion coverage stays pending"
+                );
+                self.fence = previous;
+                Ok(())
+            }
+        }
+    }
+
+    fn reserve_now(&mut self) -> io::Result<()> {
+        // Every reservation (the first one, and every retry after a 409 or a
+        // failed attempt) is gated on ownership: a restarted or first-use
+        // follower must not out-fence the current leader. Without a check a
+        // fenced writer stays fenced (fail closed); an unreserved one
+        // reserves as before.
+        if !self.still_owned() {
+            return Err(io::Error::other(ArchiveFenced));
+        }
+        let mut url = reqwest::Url::parse(&self.endpoint)
+            .map_err(|_| io::Error::other("invalid archive endpoint URL"))?;
+        url.path_segments_mut()
+            .map_err(|()| io::Error::other("archive endpoint URL cannot take a path"))?
+            .pop_if_empty()
+            .push(EPOCH_PATH);
+        let mut req = self
+            .client
+            .post(url)
+            .timeout(self.timeout)
+            .header(PARTITION_HEADER, self.partition)
+            .header(ARCHIVE_RESERVED_EPOCH_HEADER, "prove")
+            .header(
+                ARCHIVE_GENERATION_HEADER,
+                self.generations.current().to_string(),
+            );
+        if let Some(secret) = &self.secret {
+            req = req.header(crate::remote_sink::EXPORTER_SECRET_HEADER, secret.as_str());
+        }
+        let (status, entries, text) = self
+            .rt
+            .block_on(async move {
+                let resp = req.send().await?;
+                let status = resp.status();
+                let entries = resp
+                    .headers()
+                    .get(ARCHIVE_MANIFEST_ENTRIES_HEADER)
+                    .map(|v| v.to_str().ok().and_then(|v| v.parse::<u64>().ok()));
+                let text = resp.text().await?;
+                Ok::<_, reqwest::Error>((status, entries, text))
+            })
+            .map_err(|e| io::Error::other(e.without_url()))?;
+        if status.is_success() {
+            let epoch = text.trim().parse::<u64>().map_err(|_| {
+                io::Error::other("nano-exporter answered a malformed archive epoch")
+            })?;
+            self.generations.adopt(epoch)?;
+            self.fence = Fence::Reserved;
+            self.confirm_after_reservation()?;
+            // #3621: the count is reported only once ownership is
+            // re-confirmed; a malformed one is ignored (coverage stays
+            // pending, fail closed).
+            match entries {
+                Some(Some(n)) => {
+                    let settled = self.boundary_sink.as_mut().is_none_or(|sink| sink(n));
+                    if settled {
+                        self.boundary_retry = None;
+                    }
+                }
+                Some(None) => tracing::warn!(
+                    partition = self.partition,
+                    "nano-exporter answered a malformed manifest entry count; \
+                     history deletion coverage stays pending"
+                ),
+                None => {}
+            }
+            Ok(())
+        } else if matches!(
+            status,
+            reqwest::StatusCode::NOT_FOUND
+                | reqwest::StatusCode::METHOD_NOT_ALLOWED
+                | reqwest::StatusCode::NOT_IMPLEMENTED
+        ) {
+            self.fence = Fence::Unsupported;
+            self.confirm_after_reservation()
+        } else {
+            Err(io::Error::other(format!(
+                "nano-exporter archive epoch reservation returned {status}; batch not sent"
+            )))
+        }
+    }
+
+    /// Whether this writer may reserve an epoch: the owner check when one is
+    /// set; otherwise only an unreserved writer (a fenced one stays fenced).
+    fn still_owned(&mut self) -> bool {
+        match self.owner_check.as_mut() {
+            Some(check) => check(),
+            None => self.fence == Fence::Unreserved,
+        }
+    }
+
+    /// Re-confirms ownership once a reservation (or the compatibility
+    /// fallback) returned: leadership may have moved while the request was
+    /// in flight, and the epoch it got may be newer than the successor's.
+    /// If ownership was lost the writer is fenced and sends nothing.
+    fn confirm_after_reservation(&mut self) -> io::Result<()> {
+        let owned = match self.owner_check.as_mut() {
+            Some(check) => check(),
+            None => true,
+        };
+        if owned {
+            Ok(())
+        } else {
+            self.fence = Fence::Fenced;
+            Err(io::Error::other(ArchiveFenced))
+        }
+    }
+
     fn post(&mut self, body: String, now_ms: u64) -> io::Result<()> {
+        self.reserve()?;
         // A fresh generation per attempt, durable before it is sent.
         let generation = self.generations.issue()?;
         let mut req = self
@@ -1175,6 +1682,9 @@ impl ExporterArchive {
             .header(ARCHIVED_AT_HEADER, now_ms)
             .header(ARCHIVE_GENERATION_HEADER, generation.to_string())
             .header(reqwest::header::CONTENT_TYPE, "application/x-ndjson");
+        if self.fence == Fence::Reserved {
+            req = req.header(ARCHIVE_RESERVED_EPOCH_HEADER, generation.epoch);
+        }
         if let Some(secret) = &self.secret {
             req = req.header(crate::remote_sink::EXPORTER_SECRET_HEADER, secret.as_str());
         }
@@ -1195,6 +1705,10 @@ impl ExporterArchive {
                 .get(ARCHIVE_GENERATION_HEADER)
                 .and_then(|v| v.to_str().ok())
                 .and_then(|v| v.parse::<ArchiveGeneration>().ok());
+            // Fenced or superseded: stop until ownership is re-confirmed;
+            // only then reserve a new epoch. Fence first, so a failure to
+            // persist the observed epoch below still leaves the writer fenced.
+            self.fence = Fence::Fenced;
             if let Some(seen) = seen {
                 self.generations.advance_past(seen)?;
             }
@@ -1233,6 +1747,21 @@ impl std::fmt::Display for ArchiveGenerationSuperseded {
 }
 
 impl std::error::Error for ArchiveGenerationSuperseded {}
+
+/// A 409 fenced the [`ExporterArchive`] and this node has not re-confirmed
+/// that it owns the partition: no epoch is reserved and nothing is sent.
+#[derive(Debug)]
+pub struct ArchiveFenced;
+
+impl std::fmt::Display for ArchiveFenced {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(
+            "history archive fenced by a newer partition owner; paused until this node re-confirms ownership",
+        )
+    }
+}
+
+impl std::error::Error for ArchiveFenced {}
 
 /// Runs a blocking archive append on its own thread with a timeout and
 /// backpressure (#2304).
@@ -2512,12 +3041,39 @@ mod tests {
     fn one_shot_http(
         status_line: &'static str,
     ) -> (std::net::SocketAddr, std::sync::mpsc::Receiver<String>) {
-        use std::io::Read;
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
         let (tx, rx) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
+            // An exporter that does not reserve epochs (#3507): only the
+            // batch request is reported.
+            let (all_tx, all_rx) = std::sync::mpsc::channel();
+            scripted(
+                &listener,
+                &[("HTTP/1.1 404 Not Found", ""), (status_line, "")],
+                &all_tx,
+            );
+            drop(all_tx);
+            for req in all_rx.iter().skip(1) {
+                let _ = tx.send(req);
+            }
+        });
+        (addr, rx)
+    }
+
+    /// Serves one connection per `(status_line, body)`, in order; an epoch
+    /// reservation that is not scripted first (`404` scripted for it) is
+    /// skipped. Sends each raw request on `tx`.
+    fn scripted(
+        listener: &std::net::TcpListener,
+        script: &[(&str, &str)],
+        tx: &std::sync::mpsc::Sender<String>,
+    ) {
+        use std::io::Read;
+        for (status_line, body) in script {
+            let Ok((mut sock, _)) = listener.accept() else {
+                return;
+            };
             sock.set_read_timeout(Some(std::time::Duration::from_millis(300)))
                 .unwrap();
             let mut req = Vec::new();
@@ -2529,12 +3085,572 @@ mod tests {
                 req.extend_from_slice(&buf[..n]);
             }
             let _ = sock.write_all(
-                format!("{status_line}\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
-                    .as_bytes(),
+                format!(
+                    "{status_line}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .as_bytes(),
             );
-            tx.send(String::from_utf8_lossy(&req).into_owned()).unwrap();
+            let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
+        }
+    }
+
+    /// #3507: the writer reserves an epoch at the exporter (floor: its newest
+    /// local generation) before its first request, issues its generations in
+    /// it, and reserves again after a 409 (it may have been fenced).
+    #[test]
+    fn exporter_archive_issues_generations_in_an_exporter_reserved_epoch() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 200 OK", "7"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    (
+                        "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0",
+                        "",
+                    ),
+                    ("HTTP/1.1 200 OK", "11"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK", "3"),
+                ],
+                &tx,
+            );
         });
-        (addr, rx)
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("reserve"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| true));
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        a.append(&line, 0).unwrap();
+        let reserve = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(reserve.starts_with("post /archive/epoch"), "{reserve}");
+        assert!(reserve.contains("x-nano-partition: 4"), "{reserve}");
+        assert!(
+            reserve.contains("x-nano-archive-generation: 1.0"),
+            "{reserve}"
+        );
+        let post = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(post.contains("x-nano-archive-generation: 7.1"), "{post}");
+        assert!(a.append(&line, 0).is_err());
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("generation: 7.2")
+        );
+        a.append(&line, 0).unwrap();
+        let again = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(again.starts_with("post /archive/epoch"), "{again}");
+        // The 409 moved the local epoch past 9.0, the floor of the reservation.
+        assert!(again.contains("x-nano-archive-generation: 10.0"), "{again}");
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .contains("generation: 11.1")
+        );
+        // A reservation not newer than the local epoch fails closed.
+        a.fence = Fence::Unreserved;
+        assert!(a.append(&line, 0).is_err());
+        assert_eq!(a.generations.current().epoch, 11);
+    }
+
+    /// #3621: each reservation hands the exporter's fenced manifest entry
+    /// count to the boundary sink; a malformed or missing count is not
+    /// reported (deletion coverage stays pending).
+    #[test]
+    fn a_reservation_reports_the_fenced_manifest_entry_count() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, _rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    (
+                        "HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 42",
+                        "7",
+                    ),
+                    (
+                        "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0",
+                        "",
+                    ),
+                    (
+                        "HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: bad",
+                        "11",
+                    ),
+                    (
+                        "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 12.0",
+                        "",
+                    ),
+                    ("HTTP/1.1 200 OK", "14"),
+                    ("HTTP/1.1 204 No Content", ""),
+                ],
+                &tx,
+            );
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("boundary"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| true))
+        .with_boundary_sink(Box::new(move |n| {
+            sink.lock().unwrap().push(n);
+            true
+        }));
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        assert!(a.append(&line, 0).is_err());
+        assert!(a.append(&line, 0).is_err());
+        a.append(&line, 0).unwrap();
+        assert_eq!(*seen.lock().unwrap(), vec![42]);
+    }
+
+    /// #3621: an exporter upgraded under a running node (first no count,
+    /// then epochs without a count, then a count) is retried for the
+    /// boundary independently of writer fencing, and once a count arrives
+    /// no further re-reservation happens.
+    #[test]
+    fn an_exporter_upgrade_without_a_node_restart_obtains_the_boundary() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 501 Not Implemented", ""),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK", "7"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 5", "9"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 204 No Content", ""),
+                ],
+                &tx,
+            );
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("upgrade"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| true))
+        .with_boundary_sink(Box::new(move |n| {
+            sink.lock().unwrap().push(n);
+            true
+        }))
+        .with_boundary_retry_interval(std::time::Duration::ZERO);
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        for _ in 0..4 {
+            a.append(&line, 0).unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![5]);
+        assert_eq!(a.fence, Fence::Reserved);
+        let paths: Vec<String> = rx.try_iter().collect();
+        assert_eq!(paths.len(), 7, "{paths:?}");
+    }
+
+    /// #3621: a sink that fails to record the boundary (a transient
+    /// database error) keeps the writer retrying until a later count is
+    /// recorded; once one is, no further re-reservation happens.
+    #[test]
+    fn a_failed_boundary_recording_is_retried() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 3", "7"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 200 OK\r\nx-nano-archive-manifest-entries: 4", "8"),
+                    ("HTTP/1.1 204 No Content", ""),
+                    ("HTTP/1.1 204 No Content", ""),
+                ],
+                &tx,
+            );
+        });
+        let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let sink = std::sync::Arc::clone(&seen);
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            4,
+            std::time::Duration::from_secs(5),
+            gens("retry-record"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| true))
+        .with_boundary_sink(Box::new(move |n| {
+            let mut seen = sink.lock().unwrap();
+            seen.push(n);
+            seen.len() > 1
+        }))
+        .with_boundary_retry_interval(std::time::Duration::ZERO);
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        for _ in 0..3 {
+            a.append(&line, 0).unwrap();
+        }
+        assert_eq!(*seen.lock().unwrap(), vec![3, 4]);
+        let paths: Vec<String> = rx.try_iter().collect();
+        assert_eq!(paths.len(), 5, "{paths:?}");
+    }
+
+    /// #3507: an old owner fenced by a 409 that has since lost leadership
+    /// reserves no new epoch and writes nothing; once ownership is
+    /// re-confirmed it reserves again.
+    #[test]
+    fn a_fenced_writer_that_lost_ownership_reserves_no_epoch_and_writes_nothing() {
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[
+                    ("HTTP/1.1 200 OK", "7"),
+                    (
+                        "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0",
+                        "",
+                    ),
+                    ("HTTP/1.1 200 OK", "11"),
+                    ("HTTP/1.1 204 No Content", ""),
+                ],
+                &tx,
+            );
+        });
+        let leader = std::sync::Arc::new(AtomicBool::new(true));
+        let checks = std::sync::Arc::new(AtomicUsize::new(0));
+        let (l, c) = (leader.clone(), checks.clone());
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            2,
+            std::time::Duration::from_secs(5),
+            gens("fenced-owner"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(move || {
+            c.fetch_add(1, Ordering::SeqCst);
+            l.load(Ordering::SeqCst)
+        }));
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        // The new owner reserved and wrote: the old owner's batch gets 409.
+        let err = a.append(&line, 0).unwrap_err();
+        assert!(
+            err.get_ref()
+                .is_some_and(|e| e.is::<ArchiveGenerationSuperseded>()),
+            "{err}"
+        );
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .starts_with("post /archive/epoch")
+        );
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .starts_with("post /archive ")
+        );
+        assert_eq!(a.fence, Fence::Fenced);
+        // The first reservation checked ownership before and after.
+        assert_eq!(checks.swap(0, Ordering::SeqCst), 2);
+        // It loses leadership: every retry is refused locally.
+        leader.store(false, Ordering::SeqCst);
+        for _ in 0..3 {
+            let err = a.append(&line, 0).unwrap_err();
+            assert!(
+                err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+                "{err}"
+            );
+        }
+        assert_eq!(checks.load(Ordering::SeqCst), 3);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(500))
+                .is_err(),
+            "a deposed owner must neither reserve an epoch nor write"
+        );
+        assert_eq!(a.fence, Fence::Fenced);
+        // Ownership re-confirmed: it reserves a newer epoch, then writes.
+        leader.store(true, Ordering::SeqCst);
+        a.append(&line, 0).unwrap();
+        let again = rx.recv().unwrap().to_ascii_lowercase();
+        assert!(again.starts_with("post /archive/epoch"), "{again}");
+        assert!(rx.recv().unwrap().contains("generation: 11.1"));
+    }
+
+    /// #3507: a fenced writer whose re-reservation fails (after ownership
+    /// was confirmed) stays fenced, so a later retry after losing
+    /// leadership re-runs the owner check and reserves nothing. Covers every
+    /// failure path out of the reservation: a non-success status and a
+    /// malformed epoch body.
+    #[test]
+    fn a_fenced_writer_whose_reservation_fails_stays_fenced() {
+        for failure in [
+            ("HTTP/1.1 503 Service Unavailable", ""),
+            ("HTTP/1.1 200 OK", "not-an-epoch"),
+        ] {
+            use std::sync::atomic::{AtomicBool, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                scripted(
+                    &listener,
+                    &[
+                        ("HTTP/1.1 200 OK", "7"),
+                        (
+                            "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0",
+                            "",
+                        ),
+                        failure,
+                    ],
+                    &tx,
+                );
+            });
+            let leader = std::sync::Arc::new(AtomicBool::new(true));
+            let l = leader.clone();
+            let mut a = ExporterArchive::new(
+                format!("http://{addr}/archive"),
+                None,
+                2,
+                std::time::Duration::from_secs(5),
+                gens("fenced-reserve-fail"),
+            )
+            .unwrap()
+            .with_owner_check(Box::new(move || l.load(Ordering::SeqCst)));
+            let line = [r#"{"instanceKey":1}"#.to_string()];
+            assert!(a.append(&line, 0).is_err());
+            assert_eq!(a.fence, Fence::Fenced);
+            // Ownership confirmed, but the reservation itself fails.
+            assert!(a.append(&line, 0).is_err());
+            assert_eq!(a.fence, Fence::Fenced, "{failure:?}");
+            for _ in 0..3 {
+                assert!(rx.recv().is_ok());
+            }
+            // Leadership lost: the retry is refused locally, nothing sent.
+            leader.store(false, Ordering::SeqCst);
+            let err = a.append(&line, 0).unwrap_err();
+            assert!(
+                err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+                "{err}"
+            );
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "a deposed owner must not reserve after a failed reservation"
+            );
+        }
+    }
+
+    /// #3507: a 409 whose observed epoch cannot be persisted (here: the
+    /// epoch is exhausted) still fences the writer, so a retry after losing
+    /// leadership is refused locally and sends nothing.
+    #[test]
+    fn a_conflict_whose_epoch_persist_fails_still_fences() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let conflict = format!(
+            "HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: {}.0",
+            u64::MAX
+        );
+        std::thread::spawn(move || {
+            scripted(
+                &listener,
+                &[("HTTP/1.1 200 OK", "7"), (conflict.as_str(), "")],
+                &tx,
+            );
+        });
+        let leader = std::sync::Arc::new(AtomicBool::new(true));
+        let l = leader.clone();
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+            gens("conflict-persist-fail"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(move || l.load(Ordering::SeqCst)));
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        let err = a.append(&line, 0).unwrap_err();
+        assert!(err.to_string().contains("exhausted"), "{err}");
+        assert_eq!(a.fence, Fence::Fenced);
+        for _ in 0..2 {
+            assert!(rx.recv().is_ok());
+        }
+        leader.store(false, Ordering::SeqCst);
+        let err = a.append(&line, 0).unwrap_err();
+        assert!(
+            err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+            "{err}"
+        );
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a deposed owner must not write after a failed epoch persist"
+        );
+    }
+
+    /// #3507: without an owner check a fenced writer stays fenced.
+    #[test]
+    fn a_fenced_writer_without_an_owner_check_stays_fenced() {
+        let (addr, _rx) = one_shot_http("HTTP/1.1 409 Conflict\r\nx-nano-archive-generation: 9.0");
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+            gens("fenced-no-check"),
+        )
+        .unwrap();
+        let line = [r#"{"instanceKey":1}"#.to_string()];
+        assert!(a.append(&line, 0).is_err());
+        let err = a.append(&line, 0).unwrap_err();
+        assert!(
+            err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+            "{err}"
+        );
+    }
+
+    /// #3507: an unexpected reservation failure sends nothing.
+    #[test]
+    fn a_failed_epoch_reservation_sends_no_batch() {
+        let (addr, rx) = {
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                scripted(&listener, &[("HTTP/1.1 503 Service Unavailable", "")], &tx);
+            });
+            (addr, rx)
+        };
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            0,
+            std::time::Duration::from_secs(5),
+            gens("reserve-fail"),
+        )
+        .unwrap();
+        assert!(a.append(&[r#"{"instanceKey":1}"#.to_string()], 0).is_err());
+        assert!(
+            rx.recv()
+                .unwrap()
+                .to_ascii_lowercase()
+                .starts_with("post /archive/epoch")
+        );
+        assert_eq!(a.fence, Fence::Unreserved);
+    }
+
+    /// #3507: an unreserved writer that is not the owner (a restarted or
+    /// first-use follower) reserves no epoch and sends nothing.
+    #[test]
+    fn an_unreserved_writer_that_is_not_the_owner_reserves_nothing() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            scripted(&listener, &[("HTTP/1.1 200 OK", "7")], &tx);
+        });
+        let mut a = ExporterArchive::new(
+            format!("http://{addr}/archive"),
+            None,
+            1,
+            std::time::Duration::from_secs(5),
+            gens("unreserved-follower"),
+        )
+        .unwrap()
+        .with_owner_check(Box::new(|| false));
+        let err = a
+            .append(&[r#"{"instanceKey":1}"#.to_string()], 0)
+            .unwrap_err();
+        assert!(
+            err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+            "{err}"
+        );
+        assert_eq!(a.fence, Fence::Unreserved);
+        assert!(
+            rx.recv_timeout(std::time::Duration::from_millis(300))
+                .is_err(),
+            "a non-owner must not reserve an epoch"
+        );
+    }
+
+    /// #3507: leadership lost while the reservation is in flight: the writer
+    /// is fenced and sends no batch, for a reserved epoch and for the
+    /// compatibility fallback alike.
+    #[test]
+    fn ownership_lost_during_reservation_sends_no_batch() {
+        for (answer, tag) in [
+            (("HTTP/1.1 200 OK", "7"), "lost-mid-reserve"),
+            (("HTTP/1.1 404 Not Found", ""), "lost-mid-fallback"),
+        ] {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let (tx, rx) = std::sync::mpsc::channel();
+            std::thread::spawn(move || {
+                scripted(&listener, &[answer, ("HTTP/1.1 204 No Content", "")], &tx);
+            });
+            let calls = std::sync::Arc::new(AtomicUsize::new(0));
+            let c = calls.clone();
+            let mut a = ExporterArchive::new(
+                format!("http://{addr}/archive"),
+                None,
+                1,
+                std::time::Duration::from_secs(5),
+                gens(tag),
+            )
+            .unwrap()
+            // Owner before the reservation, deposed once it returns.
+            .with_owner_check(Box::new(move || c.fetch_add(1, Ordering::SeqCst) == 0));
+            let err = a
+                .append(&[r#"{"instanceKey":1}"#.to_string()], 0)
+                .unwrap_err();
+            assert!(
+                err.get_ref().is_some_and(|e| e.is::<ArchiveFenced>()),
+                "{tag}: {err}"
+            );
+            assert_eq!(a.fence, Fence::Fenced, "{tag}");
+            assert!(
+                rx.recv()
+                    .unwrap()
+                    .to_ascii_lowercase()
+                    .starts_with("post /archive/epoch")
+            );
+            assert!(
+                rx.recv_timeout(std::time::Duration::from_millis(300))
+                    .is_err(),
+                "{tag}: no batch after ownership was lost"
+            );
+        }
     }
 
     fn gens(tag: &str) -> GenerationSource {
@@ -3178,6 +4294,30 @@ mod tests {
         manifest
     }
 
+    /// A manifest line that is not valid UTF-8 is skipped, never lossily
+    /// decoded: lossy decoding can triple a capped line past the discovery
+    /// memory budget, and would offer a segment named by the U+FFFD rewrite.
+    #[test]
+    fn discovery_skips_invalid_utf8_lines() {
+        let tmp = tmp("seal-utf8");
+        let dir = tmp.as_path();
+        let manifest = write_manifest(dir, &[("seg-a", Some(1)), ("seg-b", Some(1))]);
+        std::fs::write(dir.join("seg-\u{FFFD}"), b"x").unwrap();
+        let mut bytes = std::fs::read(&manifest).unwrap();
+        let split = bytes.iter().position(|b| *b == b'\n').unwrap() + 1;
+        let bad: &[u8] = b"{\"file\":\"seg-\xff\",\"instances\":1}\n";
+        bytes.splice(split..split, bad.iter().copied());
+        std::fs::write(&manifest, bytes).unwrap();
+        let mut d = SealDiscovery::new(dir, &manifest);
+        let (_, offers) = drain_discovery(&mut d);
+        let names: Vec<_> = offers
+            .iter()
+            .map(|(p, _)| p.file_name().unwrap().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(names, ["seg-a", "seg-b"]);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     /// Discovery sums a segment's contiguous manifest lines, propagates a
     /// missing count as `None`, and skips junk, an over-long line and
     /// segments that no longer exist.
@@ -3279,7 +4419,81 @@ mod tests {
         let _ = std::fs::remove_dir_all(dir);
     }
 
+    /// #3526: a non-`u64` `instances` of any shape (including a large nested
+    /// array or object, drained as it streams) reads as an unknown count.
+    #[test]
+    fn lenient_count_streams_every_non_count_shape() {
+        let big = format!("[{}0]", "[1,{\"a\":[2]}],".repeat(4096));
+        for v in [
+            "null",
+            "-1",
+            "1.5",
+            "true",
+            "\"7\"",
+            "{\"x\":[1,2]}",
+            big.as_str(),
+        ] {
+            let line = format!("{{\"file\":\"a.gz\",\"instances\":{v}}}");
+            let got = manifest_entry(Path::new("/d"), &line);
+            assert_eq!(got, Some((PathBuf::from("/d/a.gz"), None)), "{v:.40}");
+        }
+        let got = manifest_entry(Path::new("/d"), r#"{"file":"a.gz","instances":9}"#);
+        assert_eq!(got, Some((PathBuf::from("/d/a.gz"), Some(9))));
+    }
+
     /// Drains `d`, returning (yields, offers).
+    /// #3526: the typed manifest parse reads exactly what the old
+    /// `serde_json::Value` reading did, for every shape of `file`/`instances`.
+    #[test]
+    fn manifest_entry_typed_parse_matches_value_reading() {
+        fn by_value(dir: &Path, line: &str) -> Option<(PathBuf, Option<u64>)> {
+            let v = serde_json::from_str::<serde_json::Value>(line.trim_end()).ok()?;
+            let file = v.get("file").and_then(|f| f.as_str())?;
+            if file.contains(['/', '\\']) || file.is_empty() {
+                return None;
+            }
+            Some((
+                dir.join(file),
+                v.get("instances").and_then(serde_json::Value::as_u64),
+            ))
+        }
+        let dir = Path::new("/d");
+        let lines = [
+            r#"{"file":"a.gz","instances":3}"#,
+            r#"{"file":"a.gz","instances":3,"extra":{"deep":[1,2,{"x":null}]}}\n"#,
+            r#"{"file":"a.gz"}"#,
+            r#"{"file":"a.gz","instances":null}"#,
+            r#"{"file":"a.gz","instances":-1}"#,
+            r#"{"file":"a.gz","instances":1.5}"#,
+            r#"{"file":"a.gz","instances":"7"}"#,
+            r#"{"file":"a.gz","instances":[1]}"#,
+            r#"{"file":"a\u0067.gz","instances":18446744073709551615}"#,
+            r#"{"file":"","instances":1}"#,
+            r#"{"file":"x/y.gz","instances":1}"#,
+            r#"{"file":"x\\y.gz","instances":1}"#,
+            r#"{"file":3,"instances":1}"#,
+            r#"{"instances":1}"#,
+            r#"[1,2]"#,
+            r#"["a.gz",3]"#,
+            r#"["a.gz"]"#,
+            r#"["a.gz",[1]]"#,
+            r#"{"file":"a.gz","file":"b.gz"}"#,
+            r#"{"file":"a.gz","file":3}"#,
+            r#"{"file":3,"file":"b.gz"}"#,
+            r#"{"file":"a.gz","instances":3,"instances":"x"}"#,
+            r#"{"file":"a.gz","instances":"x","instances":4}"#,
+            r#"not json"#,
+            "",
+        ];
+        for line in lines {
+            assert_eq!(
+                manifest_entry(dir, line),
+                by_value(dir, line),
+                "line {line:?}"
+            );
+        }
+    }
+
     fn drain_discovery(d: &mut SealDiscovery) -> (usize, Vec<(PathBuf, Option<u64>)>) {
         let (mut yields, mut offers) = (0, Vec::new());
         loop {

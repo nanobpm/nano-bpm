@@ -181,6 +181,9 @@ pub fn run(
                                                                   // The post-latch corpus also runs under the `start-dispatch-ack-v1`
                                                                   // envelope (#2404), so the acknowledgement protocol is determinism-checked.
     engine.set_start_dispatch_ack(opts.event_gateway_runtime); // determinism:head-only(set_start_dispatch_ack)
+                                                               // #3080: the post-latch corpus also names an identical redeployment's
+                                                               // reused definition; the pre-latch one journals the previous record.
+    engine.set_deployment_reused_definition(opts.event_gateway_runtime); // determinism:head-only(set_deployment_reused_definition)
     if opts.canary {
         canary_permute(&mut entries);
     }

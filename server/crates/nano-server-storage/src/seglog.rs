@@ -1537,7 +1537,7 @@ pub fn multi_snapshot_format_version<'a>(
         .map(nanobpmn_engine_core::State::snapshot_format_version)
         .max()
         .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
-            false, false, false, false, false,
+            false, false, false, false, false, false,
         ))
 }
 
@@ -4010,6 +4010,15 @@ pub struct LegacyCatchUp {
     pub redeliver: Vec<Event>,
 }
 
+/// Whether boot catch-up must leave `tail` to the exporter's exporting-phase
+/// gate (#3276) instead of projecting it directly.
+fn tail_is_phase_gated(shard: &crate::readstore::ReadStore, tail: &[&Event]) -> bool {
+    shard.exporting_state().0 == nanobpmn_engine_core::ExportingPhase::Paused
+        || tail
+            .iter()
+            .any(|e| matches!(e, Event::ExportingPhaseSet { .. }))
+}
+
 /// The single canonical routing of a `Resume` tail: project locally, or return
 /// an owned copy for redelivery through the sink.
 fn route_tail(
@@ -4018,6 +4027,13 @@ fn route_tail(
     route: TailRoute,
 ) -> rusqlite::Result<Vec<Event>> {
     match route {
+        // #3276: a tail the exporting phase may gate — the shard is paused, or
+        // the tail crosses a phase change — is handed to the exporter thread,
+        // whose gate holds everything after a hard pause, never projected at
+        // boot behind the pause's back.
+        TailRoute::Local if tail_is_phase_gated(shard, tail) => {
+            Ok(tail.iter().map(|e| (*e).clone()).collect())
+        }
         TailRoute::Local => {
             shard.export(tail)?;
             Ok(Vec::new())
@@ -4707,7 +4723,7 @@ mod tests {
         Command, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION,
-        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+        PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION, PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
         PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, ProcessBuilder,
     };
 
@@ -5218,7 +5234,17 @@ mod tests {
             "precondition: the cold row is definitively absent"
         );
 
-        // The streaming rotation must quarantine the absent row (journaled
+        // The capture does not peek rows on the engine actor (#3579): the
+        // off-actor writer hits the lost row, fails closed and signals its key.
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("first capture");
+        assert!(
+            write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).is_err(),
+            "the writer must not seal a snapshot missing a referenced row"
+        );
+
+        // The next rotation must quarantine the absent row (journaled
         // incident) and EXCLUDE its key, so the write succeeds and seals.
         let (capture, cold_keys, stores, covered) = journal
             .streaming_snapshot_and_rotate()
@@ -5235,6 +5261,126 @@ mod tests {
             journal.quarantined_orphans().contains(&key),
             "the absent cold row is quarantined"
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3579 cost ratchet: snapshot capture must make NO off-heap store reads
+    /// on the engine actor while no streaming write has failed, however large
+    /// the backlog and however many rows are new since the last capture (the
+    /// 0.25.0 drain re-spilled ~341k rows between captures). The off-actor
+    /// writer reads every row anyway and fails closed on a bad one.
+    #[test]
+    fn streaming_capture_makes_no_actor_reads_without_a_writer_failure() {
+        use nanobpmn_engine_core::Value;
+
+        let dir = temp_dir("streaming-incremental-validate");
+        let (mut journal, _recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let create = |journal: &mut crate::journal::Journal, n: usize| {
+            for i in 0..n {
+                let mut vars = std::collections::BTreeMap::new();
+                vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+                journal
+                    .apply_synced(Command::create_instance_with("demo", vars))
+                    .unwrap();
+            }
+        };
+        const BACKLOG: usize = 2_000;
+        create(&mut journal, BACKLOG);
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_cold_spill(store, 0, 0);
+        assert_eq!(journal.force_cold_spill_all(), BACKLOG);
+
+        let capture = |journal: &mut crate::journal::Journal| {
+            let before = journal.offheap_validation_reads();
+            let (capture, cold_keys, stores, covered) = journal
+                .streaming_snapshot_and_rotate()
+                .expect("streaming snapshot+rotate");
+            write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered)
+                .expect("write streaming snapshot");
+            journal.offheap_validation_reads() - before
+        };
+        assert_eq!(
+            capture(&mut journal),
+            0,
+            "a fresh backlog costs no actor reads"
+        );
+        assert_eq!(
+            capture(&mut journal),
+            0,
+            "an unchanged backlog costs no actor reads"
+        );
+        create(&mut journal, 3);
+        assert_eq!(journal.force_cold_spill_all(), 3);
+        journal.rehydrate_all_cold();
+        assert_eq!(journal.force_cold_spill_all(), BACKLOG + 3);
+        assert_eq!(
+            capture(&mut journal),
+            0,
+            "rows new or re-spilled since the last capture cost no actor reads"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3579: a cold row that goes missing after a successful snapshot is not
+    /// peeked on the engine actor, so the streaming writer fails closed on it,
+    /// and that failure makes the next capture re-peek the key: the lost row
+    /// is quarantined and excluded, and the write succeeds.
+    #[test]
+    fn streaming_capture_revalidates_a_row_lost_after_validation() {
+        use nanobpmn_engine_core::Value;
+
+        let dir = temp_dir("streaming-lost-after-validate");
+        let (mut journal, _recovery) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut keys = Vec::new();
+        for i in 0..2 {
+            let mut vars = std::collections::BTreeMap::new();
+            vars.insert("data".to_string(), Value::Str(format!("p-{i}")));
+            let events = journal
+                .apply_synced(Command::create_instance_with("demo", vars))
+                .unwrap();
+            keys.push(events.iter().find_map(|e| e.instance_key()).unwrap());
+        }
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).unwrap());
+        journal.set_cold_spill(Arc::clone(&store), 0, 0);
+        assert_eq!(journal.force_cold_spill_all(), 2);
+
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("first capture");
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).expect("first write");
+
+        // Lose a validated row out from under the journal.
+        store.forget(&[keys[0]]).expect("delete the cold row");
+
+        // The capture peeks nothing on the actor; the writer fails closed.
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("second capture");
+        assert!(
+            write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered).is_err(),
+            "the writer must not seal a snapshot missing a referenced row"
+        );
+
+        // The writer's signal makes the next capture re-peek the key and sweep:
+        // quarantined, excluded.
+        let (capture, cold_keys, stores, covered) = journal
+            .streaming_snapshot_and_rotate()
+            .expect("third capture must quarantine, not abort");
+        assert!(!cold_keys.contains(&keys[0]), "lost key excluded");
+        assert!(cold_keys.contains(&keys[1]), "surviving key kept");
+        write_snapshot_streaming(&dir, capture, &cold_keys, stores, covered)
+            .expect("the write succeeds without the lost row");
+        assert!(journal.quarantined_orphans().contains(&keys[0]));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -9404,7 +9550,11 @@ mod tests {
     #[test]
     fn latched_snapshot_is_written_at_the_format_its_latch_requires() {
         const {
-            assert!(SNAPSHOT_FORMAT_VERSION > PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION);
+            assert!(SNAPSHOT_FORMAT_VERSION > PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION);
+            assert!(
+                PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
+                    > PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+            );
             assert!(
                 PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
                     > PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
@@ -9423,7 +9573,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 8] = [
+        let cases: [(&str, Latch, u32); 9] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -9475,6 +9625,14 @@ mod tests {
             (
                 "script-tools",
                 |s| s.state.adhoc_script_tools_latched = true,
+                PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // #3558: a forced teardown continuation ever recorded selects
+            // the current format, which a pre-#3049 build refuses instead of
+            // dropping the `forced` flag.
+            (
+                "fanout-teardown",
+                |s| s.state.fanout_teardown_latched = true,
                 SNAPSHOT_FORMAT_VERSION,
             ),
         ];

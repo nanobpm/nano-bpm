@@ -41,6 +41,10 @@ experimental = ["wrapper-scripts"]
 # other and the rest of the suite they oversubscribed the 4-core runner, so they
 # join the serial-heavy group too: one at a time, nothing else alongside.
 #
+# `binary(security_cluster_secret_rf3)` boots a real 3-process RF=3 cluster and
+# restarts members through a secret rotation (#3042), so it is serial-heavy too
+# (listed first: the first matching override sets the test group).
+#
 # The filter must name the ACTUAL heavy binaries: `binary(cluster_e2e)` covers
 # every multi-node cluster test (they all boot a 2-node cluster), not a stale
 # test name. A filter that matches nothing silently leaves those tests running
@@ -57,7 +61,7 @@ serial-heavy = { max-threads = 1 }
 real-binary-security = { max-threads = 1 }
 
 [[profile.default.overrides]]
-filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
+filter = 'binary(cluster_e2e) or binary(/^cluster_tls_/) or binary(security_cluster_secret_rf3) or test(/^clustered_startup_tests::[a-z_]+_rf3::/) or test(seglog::tests) or test(triggers::tests::pack_driver_) or test(triggers::tests::pack_worker_)'
 test-group = 'serial-heavy'
 threads-required = 'num-test-threads'
 

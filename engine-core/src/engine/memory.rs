@@ -1,6 +1,7 @@
 //! `impl Engine` methods: memory concern (extracted from the monolithic engine module).
 
 use super::*;
+use crate::shared_map::SharedMap;
 
 /// [`Engine::retire_below`] examines at most `max_remove * RETIRE_BELOW_SCAN_FACTOR`
 /// resident instances per call (never fewer than [`RETIRE_BELOW_MIN_SCAN`]), so a
@@ -56,6 +57,18 @@ impl Engine {
         // here, before any continuation can clear and drop the evidence.
         if !snapshot.state.pending_fanouts.is_empty() {
             snapshot.state.fanout_continuations_latched = true;
+        }
+        // #3558 review: likewise a v10 snapshot can carry a pending
+        // teardown-capable continuation (forced `CancelInstance`,
+        // `DeferredStartDrain`) without `fanout_teardown_latched`; latch
+        // it from the evidence before a clear can erase it.
+        if snapshot
+            .state
+            .pending_fanouts
+            .values()
+            .any(|c| c.requires_teardown_capability())
+        {
+            snapshot.state.fanout_teardown_latched = true;
         }
         for deployed in snapshot
             .state
@@ -140,6 +153,10 @@ impl Engine {
             #[cfg(test)]
             resource_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
+            entries_examined: std::cell::Cell::new(0),
+            #[cfg(test)]
+            inject_backlog_scan: std::cell::Cell::new(false),
+            #[cfg(test)]
             cascade_scan_count: std::cell::Cell::new(0),
             #[cfg(test)]
             buffer_scan_count: std::cell::Cell::new(0),
@@ -157,6 +174,8 @@ impl Engine {
             timer_holds: std::collections::BTreeSet::new(),
             buffer_scan_from: 0,
             pending_lock_releases: Vec::new(),
+            deferred_drain_memo: (0, 0),
+            deferred_drain_drops: 0,
             buffer_requeue: std::collections::VecDeque::new(),
             pending_correlation_ack: None,
             remote_buffered_delivery: true,
@@ -172,9 +191,13 @@ impl Engine {
             input_bounds: crate::model::InputBounds::SharedEvalBudget,
             fanout_cap: super::fanout_budget::MAX_FANOUT_PER_COMMAND,
             fanout_cap_ceiling: usize::MAX,
+            fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
+            fanout_teardown_continuations: false,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
+            deployment_reused_definition: true,
+            usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
             start_dispatch_ack_envelope: false,
@@ -253,11 +276,10 @@ impl Engine {
     #[cfg(feature = "serde")]
     pub fn snapshot_control_only(&self) -> EngineSnapshot {
         let mut state = self.state.clone();
-        for instance in state.instances.values_mut() {
-            if !instance.variables.is_empty() {
-                instance.variables = Arc::new(BTreeMap::new());
-            }
-        }
+        state.instances.update_where(
+            |_, instance| !instance.variables.is_empty(),
+            |_, instance| instance.variables = Arc::new(BTreeMap::new()),
+        );
         EngineSnapshot {
             state,
             partition_id: self.partition_id,
@@ -1357,6 +1379,8 @@ impl Engine {
                 message_subscriptions: &message_subscriptions,
                 signal_subscriptions: &signal_subscriptions,
                 conditional_subscriptions: &conditional_subscriptions,
+                user_tasks: &user_tasks,
+                incidents: &incidents,
             });
 
         if self.state.instances.contains_key(&key) {
@@ -1449,11 +1473,12 @@ impl Engine {
         // operation instead of a B-tree deletion per lifted record, and rebuild
         // it below from only what stays in the control half.
         state.element_resources = Default::default();
-        let keys: Vec<Key> = instances.keys().copied().collect();
         // Group every owned-entity map by owning instance in ONE pass each, so
         // decomposition is linear in (instances + entities) — a per-instance
         // `drain_owned` rescan would be quadratic with a backlog (#1476).
-        let owners: BTreeSet<Key> = keys.iter().copied().collect();
+        // The owner set is built straight from the map's keys: no intermediate
+        // key buffer is materialized alongside it (#3424).
+        let owners: BTreeSet<Key> = instances.keys().copied().collect();
         let mut timers_by = group_owned(&mut state.timers, &owners);
         for timer in timers_by.values().flatten() {
             state.armed_timers_by_due.remove(&(timer.due_at, timer.key));
@@ -1463,7 +1488,7 @@ impl Engine {
         let mut cond_by = group_owned(&mut state.conditional_subscriptions, &owners);
         let mut ut_by = group_owned(&mut state.user_tasks, &owners);
         let mut inc_by = group_owned(&mut state.incidents, &owners);
-        let mut out = Vec::with_capacity(keys.len());
+        let mut out = Vec::with_capacity(instances.len());
         for (key, instance) in instances {
             // Every job this instance owns, gathered without disturbing the
             // control half's `jobs` map membership for other instances. Each job
@@ -1604,7 +1629,24 @@ impl Engine {
 /// `FormatMismatch` (and fall back to replay, which rejects the definition,
 /// fail closed) rather than fail mid-decode. Before any script tool the
 /// snapshot keeps the version the earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 10;
+///
+/// Version `11` is written once the partition has recorded a forced
+/// teardown continuation (`State::fanout_teardown_latched`, #3558). A
+/// pre-#3049 build silently drops the unknown `forced` flag of a
+/// `CancelInstance` continuation and would run the torn-down descendants'
+/// `canceling` listeners; writing v11 makes it refuse the snapshot as a
+/// typed `FormatMismatch` instead. Its migrate-by-replay fallback is fenced
+/// too: the journal carries an [`crate::Event::FanoutTeardownForced`] before
+/// the first forced record, a variant such a build rejects as
+/// `UnknownVariant` (fail closed). Before any forced teardown the snapshot
+/// keeps the version the earlier latches pick.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 11;
+
+/// The snapshot format version written once a script-task ad-hoc tool was
+/// deployed or staged but no forced teardown continuation was ever recorded
+/// (#3558): the newest format a pre-#3049 build reads. See
+/// [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION: u32 = 10;
 
 /// The snapshot format version written once identity revisions were
 /// depended on but no script-task ad-hoc tool ever was (#2906): the newest
@@ -1632,7 +1674,9 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a script-task
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a forced teardown
+/// continuation was ever recorded (#3558), else
+/// [`PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION`] once a script-task
 /// ad-hoc tool was ever deployed or staged (#2906), else
 /// [`PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION`] once the state depends
 /// on identity revisions (#2803), else
@@ -1653,9 +1697,12 @@ pub const fn snapshot_format_version(
     enforcement_policy_latched: bool,
     identity_revision_latched: bool,
     adhoc_script_tools_latched: bool,
+    fanout_teardown_latched: bool,
 ) -> u32 {
-    if adhoc_script_tools_latched {
+    if fanout_teardown_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if adhoc_script_tools_latched {
+        PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
     } else if identity_revision_latched {
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
     } else if enforcement_policy_latched {
@@ -1680,6 +1727,7 @@ impl State {
             self.enforcement_policy_required(),
             self.identity_revision_required(),
             self.adhoc_script_tools_latched,
+            self.fanout_teardown_latched,
         )
     }
 
@@ -1787,8 +1835,8 @@ impl OwnedByInstance for state::Incident {
 /// Removes from `map` every entity owned by `instance_key`, returning them. Used
 /// to lift an instance's timers/subscriptions/user-tasks/incidents out of hot
 /// state when snapshotting it for cold spill.
-pub(super) fn drain_owned<V: OwnedByInstance>(
-    map: &mut BTreeMap<Key, V>,
+pub(super) fn drain_owned<V: OwnedByInstance + Clone>(
+    map: &mut SharedMap<Key, V>,
     instance_key: Key,
 ) -> Vec<V> {
     let owned: Vec<Key> = map
@@ -1804,8 +1852,8 @@ pub(super) fn drain_owned<V: OwnedByInstance>(
 /// `owners` stay in `map`. The linear-time counterpart of calling
 /// [`drain_owned`] once per instance (which is quadratic over a backlog).
 #[cfg(feature = "serde")]
-pub(super) fn group_owned<V: OwnedByInstance>(
-    map: &mut BTreeMap<Key, V>,
+pub(super) fn group_owned<V: OwnedByInstance + Clone>(
+    map: &mut SharedMap<Key, V>,
     owners: &BTreeSet<Key>,
 ) -> BTreeMap<Key, Vec<V>> {
     let mut grouped: BTreeMap<Key, Vec<V>> = BTreeMap::new();
@@ -1830,12 +1878,13 @@ pub(super) fn group_owned<V: OwnedByInstance>(
 #[cfg(all(test, feature = "serde"))]
 mod group_owned_scaling {
     use std::cell::Cell;
-    use std::collections::{BTreeMap, BTreeSet};
+    use std::collections::BTreeSet;
 
-    use super::{group_owned, Key, OwnedByInstance};
+    use super::{group_owned, Key, OwnedByInstance, SharedMap};
 
     thread_local! { static READS: Cell<usize> = const { Cell::new(0) }; }
 
+    #[derive(Clone)]
     struct Probe(Key);
     impl OwnedByInstance for Probe {
         fn instance_key(&self) -> Key {
@@ -1845,7 +1894,7 @@ mod group_owned_scaling {
     }
 
     fn reads_for(n: u64) -> usize {
-        let mut map: BTreeMap<Key, Probe> = (0..n).map(|i| (1_000_000 + i, Probe(i))).collect();
+        let mut map: SharedMap<Key, Probe> = (0..n).map(|i| (1_000_000 + i, Probe(i))).collect();
         let owners: BTreeSet<Key> = (0..n).collect();
         READS.with(|r| r.set(0));
         let grouped = group_owned(&mut map, &owners);

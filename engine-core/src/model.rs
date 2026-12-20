@@ -1773,7 +1773,7 @@ pub struct AdHocTool {
     pub io: IoMapping,
     /// The tool's own `zeebe:properties` (empty if none). Retained on the
     /// catalog for the same reason as `io`: the pruned tool element is gone
-    /// from the executable graph, so a re-emitter (processos edit/layout)
+    /// from the executable graph, so a re-emitter (a BPMN editor or layout tool)
     /// restores them from here instead of silently dropping them.
     #[cfg_attr(feature = "serde", serde(default))]
     pub properties: std::collections::BTreeMap<String, String>,
@@ -2057,10 +2057,13 @@ impl ProcessDefinition {
     /// derivation behind [`crate::Command::carries_receive_task`], the
     /// `receive_task_latched` state latch and the host's
     /// `receive-task-v1` rolling-upgrade gate.
+    ///
+    /// Derived from the model-capability registry
+    /// ([`crate::model_capability::element_kind_capability`], #3014), so the
+    /// cluster-version stamp, the latch and admission cannot drift from it.
     pub fn carries_receive_task(&self) -> bool {
-        self.elements
-            .values()
-            .any(|element| matches!(element.kind, ElementKind::ReceiveTask { .. }))
+        self.required_model_capabilities()
+            .contains(&crate::model_capability::RECEIVE_TASK_CAPABILITY)
     }
 
     /// Validates every [`ElementKind::EventSubProcess`] structurally (no
@@ -3687,8 +3690,8 @@ pub(crate) fn validate_compensation_references(
 }
 
 /// Structural validation of every [`ElementKind::EventSubProcess`] — the single
-/// canonical check shared by the BPMN parser, the programmatic builder and the
-/// processos IR (all of which assemble through [`ProcessBuilder::build`]).
+/// canonical check shared by the BPMN parser, the programmatic builder and any
+/// external IR (all of which assemble through [`ProcessBuilder::build`]).
 ///
 /// An event sub-process is entered only by its trigger, so it must have no
 /// incoming or outgoing sequence flow; its `start_event` must name a start

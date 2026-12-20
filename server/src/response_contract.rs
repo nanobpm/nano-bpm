@@ -608,6 +608,20 @@ fn validate_against_op(
     out
 }
 
+/// The first unwired (501-stub) `POST` operation in the contract, as
+/// `(operationId, path)`. Derived from the bundle so tests never pin an
+/// operation id that a later PR wires up.
+#[cfg(test)]
+fn an_unimplemented_post_operation() -> Option<(String, String)> {
+    let store = contract();
+    store
+        .ops
+        .iter()
+        .zip(&store.key_routes)
+        .find(|(op, (method, _, _))| !op.implemented && method.eq_ignore_ascii_case("POST"))
+        .map(|(op, (_, path, _))| (op.operation_id.clone(), path.clone()))
+}
+
 /// True when `operation_id` is wired to the engine (i.e. its success path is
 /// subject to validation). Part of the pure API exercised by tests.
 #[allow(dead_code)]
@@ -1010,7 +1024,8 @@ mod tests {
         // The bundle parses and the motivating operation is present + implemented.
         assert!(is_implemented("searchElementInstanceWaitStates"));
         // An unimplemented operation is known but not validated.
-        assert!(!is_implemented("createGlobalTaskListener"));
+        let (op, _) = an_unimplemented_post_operation().expect("the bundle has an unwired stub");
+        assert!(!is_implemented(&op));
     }
 
     #[test]
@@ -1300,17 +1315,16 @@ mod middleware_tests {
     }
 
     /// Acceptance: an unimplemented operation still returns 501 — the guard never
-    /// reinterprets a stub's 501 as a 500. `createGlobalTaskListener` is a 501 stub (not
-    /// in OVERRIDES), so its route is not validated.
+    /// reinterprets a stub's 501 as a 500. The operation is derived from the
+    /// bundle (a 501 stub not in OVERRIDES), so its route is not validated.
     #[tokio::test]
     async fn unimplemented_operation_still_returns_501() {
-        assert!(
-            !is_implemented("createGlobalTaskListener"),
-            "test precondition: createGlobalTaskListener is an unwired stub"
-        );
+        let (op, path) =
+            an_unimplemented_post_operation().expect("test precondition: an unwired stub exists");
+        assert!(!is_implemented(&op));
         // The generated stub returns 501 with no JSON body; the guard must pass
         // it straight through.
-        let route = "/v2/global-task-listeners";
+        let route = path.as_str();
         let app = Router::new()
             .route(
                 route,
@@ -1321,11 +1335,20 @@ mod middleware_tests {
             }));
         let req = Request::builder()
             .method("POST")
-            .uri(route)
+            .uri(concrete_uri(route))
             .body(Body::empty())
             .unwrap();
         let resp = app.oneshot(req).await.unwrap();
         assert_eq!(resp.status().as_u16(), 501);
+    }
+
+    /// `/v2/x/{key}` -> `/v2/x/1`: a requestable URI for a templated route.
+    fn concrete_uri(route: &str) -> String {
+        route
+            .split('/')
+            .map(|seg| if seg.starts_with('{') { "1" } else { seg })
+            .collect::<Vec<_>>()
+            .join("/")
     }
 
     /// A non-JSON body (e.g. XML) on an implemented op is never buffered or

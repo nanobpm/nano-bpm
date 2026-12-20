@@ -202,6 +202,9 @@ impl Engine {
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }
+            | Command::CreateGlobalTaskListener { .. }
+            | Command::UpdateGlobalTaskListener { .. }
+            | Command::DeleteGlobalTaskListener { .. }
             | Command::EvaluateDecision { .. }
             | Command::CreateInstance { .. }
             | Command::ActivateJobs { .. }
@@ -232,6 +235,7 @@ impl Engine {
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
+            | Command::SetExportingPhase { .. }
             | Command::ActivateDeploymentInstallStaging {} => false,
         }
     }
@@ -291,6 +295,9 @@ impl Engine {
             | Command::CreateClusterVariable { .. }
             | Command::UpdateClusterVariable { .. }
             | Command::DeleteClusterVariable { .. }
+            | Command::CreateGlobalTaskListener { .. }
+            | Command::UpdateGlobalTaskListener { .. }
+            | Command::DeleteGlobalTaskListener { .. }
             | Command::EvaluateDecision { .. }
             | Command::CreateInstance { .. }
             | Command::ActivateJobs { .. }
@@ -320,6 +327,7 @@ impl Engine {
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
+            | Command::SetExportingPhase { .. }
             | Command::ActivateDeploymentInstallStaging {} => false,
         }
     }

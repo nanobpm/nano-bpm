@@ -120,6 +120,34 @@
     nano:
       $ref: '#/components/schemas/NanoEngineInfo'
 
+# Observer replication lag (#3591, ADR 0072). An observer broker lists every
+# partition as a `follower` (never `leader`; observers are openraft learners
+# and the upstream role enum has no `learner`). `nanoReplicationLag` is the
+# observer's lag in Raft log entries behind the partition leader, reported only
+# when the answering gateway leads that partition (openraft keeps replication
+# progress on the leader). `nanoObserver` marks the observer broker itself.
+# Both optional and absent on stock Camunda.
+- file: cluster.yaml
+  target: components.schemas.Partition.properties
+  merge:
+    nanoReplicationLag:
+      description: |
+        nanobpmn only. Replication lag of an observer replica, in Raft log
+        entries behind the partition leader. Present only on observer
+        partitions whose leader is the answering gateway.
+      type: integer
+      format: int64
+      minimum: 0
+- file: cluster.yaml
+  target: components.schemas.BrokerInfo.properties
+  merge:
+    nanoObserver:
+      description: |
+        nanobpmn only. `true` on a non-voting observer broker (ADR 0072): it
+        replicates every partition as a learner and never owns, leads or votes.
+        Absent on voting brokers and on stock Camunda.
+      type: boolean
+
 # --- job lease token rename (#1283): legacy-name deprecation window --------
 #
 # Camunda 8.10 renamed the job lease token at the API boundary to `jobLeaseToken`
@@ -539,3 +567,56 @@
         application/problem+json:
           schema:
             $ref: 'problem-detail.yaml#/components/schemas/ProblemDetail'
+
+# --- getUsageMetrics: ledger granularity and coverage (#3278) --------------
+#
+# nano answers getUsageMetrics from a per-partition usage ledger aggregated into
+# 1-minute buckets (bounded memory): a window selects every bucket whose start
+# lies in the inclusive [startTime, endTime], so its edges are effectively
+# rounded to the minute. The ledger also records where its coverage starts:
+# history from before it (written by a pre-#3278 release, carried only by an
+# older snapshot, or an assignment journalled without a timestamp during a
+# rolling upgrade) cannot be counted. A window that reaches into that history
+# is still answered (200, not a failure) but flagged `incomplete`, with
+# `coverageStartTime`. Both are OPTIONAL additions: their absence is stock
+# Camunda.
+- file: system.yaml
+  target: components.schemas.UsageMetricsResponse.properties
+  merge:
+    incomplete:
+      type: boolean
+      description: |
+        nano extension. True when the requested window starts before the
+        usage ledger's coverage (see `coverageStartTime`), so the counts may
+        omit usage from before it. Counts are aggregated per 1-minute bucket:
+        a window selects every minute bucket whose start lies within the
+        inclusive [startTime, endTime].
+    coverageStartTime:
+      type: string
+      format: date-time
+      description: |
+        nano extension. The earliest instant from which every node's usage
+        ledger is known to be complete, when the response is `incomplete`.
+        Absent when the coverage start is unknown on some partition.
+
+# --- getExportingStatus: leader-confirmed limitation (#3740) ----------------
+#
+# nanobpmn currently reads each partition's leader phase after a read barrier;
+# follower replicas are not yet consulted. Document that limitation here rather
+# than as a direct edit to the byte-identical vendored spec/.
+- file: exporting.yaml
+  target: paths./exporting.get
+  merge:
+    description: |
+      Returns the exporting status of the physical tenant, aggregated over every replica of
+      every one of its partitions.
+
+      Because pause and resume are applied to all replicas, the status is only a single phase
+      if every replica reports that phase; otherwise it is `MIXED`, which means a pause or
+      resume is still in flight or was only partially applied. Backup tooling should treat
+      only `PAUSED` and `SOFT_PAUSED` as confirmation that exporting is paused.
+
+      Current limitation: the status is currently leader-confirmed (quorum-committed): each
+      partition's leader phase is read after a read barrier, and follower replicas are not
+      yet consulted, so `MIXED` from a lagging follower is not reported. Every-replica
+      aggregation is tracked in https://github.com/nanobpm/nano-bpm/issues/3740.

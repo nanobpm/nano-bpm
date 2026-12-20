@@ -1,7 +1,5 @@
 //! Resource-family appliers: decision/form/generic-resource deploys and decision evaluation.
 
-use std::collections::BTreeMap;
-
 use crate::event::Event;
 use crate::state::types::*;
 
@@ -197,10 +195,26 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
             }
         }
 
-        Event::DecisionEvaluated { .. } => {
-            // Informational/audit only: the decision output is propagated to the
-            // instance via a separate VariablesUpdated event, and the record is
-            // surfaced to the exporter. No core state to mutate.
+        Event::DecisionEvaluated {
+            evaluated_at,
+            evaluated_decisions,
+            failure,
+            ..
+        } => {
+            // The decision output is propagated to the instance via a separate
+            // VariablesUpdated event, and the record is surfaced to the
+            // exporter. The only core state is the usage ledger (#3278): every
+            // decision of a successful evaluation (the root and its required
+            // decisions) is one evaluated decision instance (Zeebe's EDI).
+            if failure.is_none() {
+                for _ in evaluated_decisions.iter() {
+                    state.usage.record(
+                        Some(*evaluated_at),
+                        crate::cluster_vars::DEFAULT_TENANT,
+                        crate::state::usage::UsageRecord::DecisionInstance,
+                    );
+                }
+            }
         }
 
         Event::DecisionInstanceDeleted { .. } => {
@@ -252,6 +266,13 @@ pub(super) fn apply_resource(state: &mut State, event: &Event) {
         Event::ClusterVariableDeleted { tenant_id, name } => {
             state.cluster_variables.remove(tenant_id.as_deref(), name)
         }
+        // Global task listeners (#3277): replicated configuration folded from
+        // the log, merged into every user task's listener chain.
+        Event::GlobalTaskListenerCreated { listener }
+        | Event::GlobalTaskListenerUpdated { listener } => {
+            state.global_task_listeners.upsert(listener.clone())
+        }
+        Event::GlobalTaskListenerDeleted { id } => state.global_task_listeners.remove(id),
         _ => unreachable!(),
     }
 }
@@ -400,7 +421,12 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
                 |d| d.definition.id.clone(),
             );
             if let Some(d) = removed {
+                // Instances pinned to the removed version, and legacy
+                // unpinned ones, now resolve by id: re-read their cached
+                // cancel slots (#3583).
+                let process_id = d.definition.id.clone();
                 state.deleted_resource_archive.processes.insert(key, d);
+                state.resync_cancel_slots_of_process(&process_id, key);
             }
             state.suspended_process_definitions.remove(&key);
             state.process_definition_suspension_revisions.remove(&key);
@@ -490,8 +516,8 @@ pub(super) fn apply_resource_deleted(state: &mut State, event: &Event) {
 /// Returns the removed version (from `versions`, or from the latest index for
 /// a pre-retention snapshot), for the deletion archive.
 fn remove_version<T: Clone>(
-    versions: &mut BTreeMap<Key, T>,
-    latest: &mut BTreeMap<String, T>,
+    versions: &mut crate::shared_map::SharedMap<Key, T>,
+    latest: &mut crate::shared_map::SharedMap<String, T>,
     key: Key,
     key_of: impl Fn(&T) -> Key,
     version_of: impl Fn(&T) -> i32,

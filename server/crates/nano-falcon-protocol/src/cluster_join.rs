@@ -36,6 +36,12 @@
 /// Header carrying the sender's cluster-wide partition count.
 pub const CLUSTER_PARTITIONS_HEADER: &str = "x-nano-cluster-partitions";
 
+/// Header carrying the sender's observer node ids (`NANOBPMN_OBSERVERS`,
+/// ADR 0072), canonical comma-separated ascending ids; absent or empty means
+/// no observers. Every member must agree: placement round-robins over the
+/// voting nodes only, so a disagreement would route partitions differently.
+pub const CLUSTER_OBSERVERS_HEADER: &str = "x-nano-cluster-observers";
+
 /// Header carrying the sender's supported replicated-command features
 /// (comma-separated tokens).
 pub const CLUSTER_FEATURES_HEADER: &str = "x-nano-cluster-features";
@@ -51,6 +57,18 @@ pub const FEATURE_REPLICATED_LENIENT_COMPLETION: &str = "replicated-lenient-comp
 /// entries are not decodable by an older binary, so a gateway emits them only
 /// when every voter and learner advertises this (ADR 0066 rolling-upgrade gate).
 pub const FEATURE_CLUSTER_VARIABLES: &str = "cluster-variables-v1";
+
+/// Replicated global user-task listener commands and events (#3277). Like
+/// cluster variables, those Raft entries (and a snapshot holding the
+/// registry) are not decodable by an older binary, so a gateway emits them
+/// only when every voter and learner advertises this.
+pub const FEATURE_GLOBAL_LISTENERS: &str = "global-listeners-v1";
+
+/// Replicated exporting control (#3276): this binary decodes and applies
+/// `Command::SetExportingPhase` / `Event::ExportingPhaseSet` and serves the
+/// intra-cluster `ExportingPhase` frame. A gateway pauses or resumes exporting
+/// only when every peer advertises it (ADR 0066 rolling-upgrade gate).
+pub const FEATURE_EXPORTING_CONTROL: &str = "exporting-control-v1";
 
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
@@ -200,6 +218,17 @@ pub const FEATURE_ADHOC_TOOL_BOUNDARIES: &str = "adhoc-tool-boundaries-v1";
 /// advertise it, and it carries `CLUSTER_VERSION` 9, which a previous
 /// release refuses on log reload.
 pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
+/// Fan-out teardown continuations (#3049, #3558): a byte-bounded
+/// `BroadcastSignal` chunk tears an interrupting recipient's oversized
+/// call-activity descendants down through chunked-cancel continuations before
+/// delivering it, where a previous release tears them down inline in the
+/// chunk, so replicas would journal different chunks for the same command.
+/// The Raft leader marks an entry `fanout_teardown_continuations` only while
+/// every member advertises this, every replica applies the entry under its
+/// mark (an unmarked entry tears down inline, as before), a marked entry
+/// never ships to a peer that does not advertise it, and it carries
+/// `CLUSTER_VERSION` 14, which a previous release refuses on log reload.
+pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continuations-v1";
 /// Ad-hoc script tools (#2906): an ad-hoc container may carry an inline-FEEL
 /// script-task tool (a definition shape a previous release cannot decode), and
 /// an ad-hoc tool's job result lands in the tool's own scope (Zeebe's
@@ -213,6 +242,17 @@ pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
 /// that does not advertise it, and a marked entry carries `CLUSTER_VERSION`
 /// 11, which a previous release refuses on log reload.
 pub const FEATURE_ADHOC_SCRIPT_TOOLS: &str = "adhoc-script-tools-v1";
+/// Reused definition on an identical redeployment (#3080): when every
+/// process a deployment submits is a duplicate of its latest version, this
+/// binary names the first reused definition on the `DeploymentCreated` record
+/// (`reused_process_definition_key`). A previous release journals the record
+/// without it, so replicas would journal different events for the same
+/// command and their entry digest chains would diverge. The Raft leader marks
+/// an entry `deployment_reused_definition` only while every member advertises
+/// this, every replica applies the entry under its mark, a marked entry never
+/// ships to a peer that does not advertise it, and it carries
+/// `CLUSTER_VERSION` 13, which a previous release refuses on log reload.
+pub const FEATURE_DEPLOYMENT_REUSED_DEFINITION: &str = "deployment-reused-definition-v1";
 /// Disk-pressure start admission (#2277): this binary honours an entry's
 /// `start_admission_shed` stamp, withholding the engine-internal starts
 /// (message starts, timer starts, routed start dispatches) of a command the
@@ -236,6 +276,22 @@ pub const FEATURE_PROCESS_INSTANCE_HISTORY_DELETION: &str = "process-instance-hi
 /// advertises this (ADR 0066); otherwise it answers 503.
 pub const FEATURE_DECISION_INSTANCE_DELETION_FORWARD: &str =
     "decision-instance-deletion-forward-v1";
+
+/// Instance-less create forwarding (#3680): this binary decodes the
+/// intra-cluster `ForwardInstanceLessCreate` frame, so a gateway that leads
+/// no partition (an observer, ADR 0072, or a voter leading nothing) forwards
+/// a decision evaluation or conditional start evaluation to a partition
+/// leader only while that leader advertises this (ADR 0066); otherwise it
+/// answers a retryable 503.
+pub const FEATURE_INSTANCE_LESS_CREATE_FORWARD: &str = "instance-less-create-forward-v1";
+
+/// Forwarded evaluation dedupe (#3692): this binary honours the
+/// `forwardId` / `recoverOnly` fields of `ForwardInstanceLessCreate`, so a
+/// gateway whose forwarded evaluation timed out or lost its link after the
+/// send recovers the committed outcome from this leader instead of
+/// reporting an unknown outcome. A gateway only sends a recovery to a leader
+/// advertising this; an older leader would apply it again.
+pub const FEATURE_INSTANCE_LESS_CREATE_DEDUPE: &str = "instance-less-create-dedupe-v1";
 
 /// Fenced by-key decision-evaluation resolution (#3140 review): on a
 /// by-key `DeleteDecisionInstance` miss this binary proves its owned
@@ -433,6 +489,13 @@ pub const FEATURE_IDENTITY_REVISION: &str = "identity-revision-v1";
 /// this probe; a leader that does not advertise it is never probed, so the
 /// follower fails closed (reports that partition as unconfirmed).
 pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
+/// Follower read index (#3529): this binary answers the intra-cluster
+/// `RaftReadIndex` frame with a leader-confirmed read index while it leads
+/// the partition. A router owner that is a Raft follower of its partition
+/// (leadership moved by a failover) proves it is caught up through this
+/// read index before it lists `deleteHistory` history; a leader that does
+/// not advertise it is never asked, so the follower fails closed (503).
+pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
 /// Sliced deployment installs (#3166): this binary reassembles the
 /// intra-cluster `InstallDeploymentSlice` frames of an `InstallDeployment`
 /// too large for one cluster WebSocket frame (the identity whole-state
@@ -451,6 +514,33 @@ pub const FEATURE_INSTALL_DEPLOYMENT_TRANSFER: &str = "install-deployment-transf
 pub const FEATURE_RECEIVE_TASK: &str =
     nanobpmn_engine_core::model_capability::RECEIVE_TASK_CAPABILITY;
 
+/// Paged collection frames (#3374): this binary answers a
+/// `ListDefinitionInstances`, `ListDecisionRequirementsEvaluations` or
+/// `ListDecisionEvaluations` frame carrying a `page` request with one
+/// byte-bounded [`crate::collection_page::CollectionPage`], so an owner's
+/// answer never exceeds the peer WebSocket message limit. An older binary
+/// ignores `page` and answers the whole key array in one message, so a
+/// gateway pages only peers advertising this.
+pub const FEATURE_PAGED_COLLECTION: &str = "paged-collection-v1";
+
+/// Cluster-wide usage metrics (#3278): this binary answers the intra-cluster
+/// `QueryUsageMetrics` frame with the usage-ledger totals of the partitions it
+/// owns. An older binary decodes no such frame, so a gateway serves
+/// `getUsageMetrics` only while every peer advertises this; otherwise it fails
+/// closed (500 — the Camunda `getUsageMetrics` contract defines no 503) rather
+/// than reporting a partial count. It also gates journalling
+/// `UserTaskAssigned::assigned_at`: a replicated entry stamps it only while
+/// every member advertises this, so a mixed-version group keeps byte-identical
+/// event digests (the assignment's usage is then reported incomplete).
+pub const FEATURE_USAGE_METRICS: &str = "usage-metrics-v1";
+
+/// Paged instance-fact collection (#3411): this binary answers a
+/// `CollectInstanceFacts` frame carrying a `page` request with one
+/// byte-bounded [`crate::collection_page::FactPage`]. A binary advertising
+/// only [`FEATURE_PAGED_COLLECTION`] predates it and answers the whole fact
+/// array, so a gateway pages only peers advertising this.
+pub const FEATURE_PAGED_INSTANCE_FACTS: &str = "paged-instance-facts-v1";
+
 /// Synchronous message-correlation authorization (#3454): this binary
 /// decodes `CorrelateMessage::synchronous_correlation` and the
 /// `PublishMessage` frame's `synchronousCorrelation`, and authorizes such a
@@ -467,6 +557,8 @@ pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_REPLICATED_LENIENT_COMPLETION,
     FEATURE_CLUSTER_VARIABLES,
+    FEATURE_GLOBAL_LISTENERS,
+    FEATURE_EXPORTING_CONTROL,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,
@@ -512,6 +604,14 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_ADHOC_SCRIPT_TOOLS,
     FEATURE_RECEIVE_TASK,
     FEATURE_FANOUT_BYTE_BOUNDS,
+    FEATURE_DEPLOYMENT_REUSED_DEFINITION,
+    FEATURE_PAGED_COLLECTION,
+    FEATURE_PAGED_INSTANCE_FACTS,
+    FEATURE_INSTANCE_LESS_CREATE_FORWARD,
+    FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+    FEATURE_RAFT_READ_INDEX,
+    FEATURE_USAGE_METRICS,
+    FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
 ];
 
@@ -646,6 +746,11 @@ pub enum JoinRejection {
     PartitionMismatch { local: u64, remote: u64 },
     /// The peer's partition header is not a positive integer.
     MalformedPartitions(String),
+    /// The peer runs with a different `NANOBPMN_OBSERVERS` set (ADR 0072).
+    /// Both lists are canonical (ascending node ids, `""` for none).
+    ObserverMismatch { local: String, remote: String },
+    /// The peer's observers header is not a comma-separated list of node ids.
+    MalformedObservers(String),
     /// The cluster's replicated state already depends on a feature the peer's
     /// binary does not advertise (an incompatible, older binary).
     MissingFeature(&'static str),
@@ -676,6 +781,14 @@ impl std::fmt::Display for JoinRejection {
             ),
             JoinRejection::MalformedPartitions(raw) => {
                 write!(f, "malformed {CLUSTER_PARTITIONS_HEADER} header {raw:?}")
+            }
+            JoinRejection::ObserverMismatch { local, remote } => write!(
+                f,
+                "cluster observer set mismatch: this node runs NANOBPMN_OBSERVERS={local:?}, \
+                 the peer runs {remote:?}; every member must use the same value"
+            ),
+            JoinRejection::MalformedObservers(raw) => {
+                write!(f, "malformed {CLUSTER_OBSERVERS_HEADER} header {raw:?}")
             }
             JoinRejection::MissingFeature(feature) => write!(
                 f,
@@ -762,9 +875,66 @@ pub fn check_join(
     Ok(())
 }
 
+/// Canonical form of an observers header: ascending, de-duplicated ids.
+fn canonical_observers(raw: &str) -> Option<Vec<u32>> {
+    let mut ids = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        ids.push(tok.parse::<u32>().ok()?);
+    }
+    ids.sort_unstable();
+    ids.dedup();
+    Some(ids)
+}
+
+/// Decides whether a peer presenting the observers header `remote` may join a
+/// node whose canonical observer list is `local` (ADR 0072). A missing header
+/// is a peer without observer support (pre-#3577) or one configured with none:
+/// it is read as the empty set, so it joins an observer-less cluster (rolling
+/// upgrade) and is refused by one that has observers — such a peer would place
+/// partitions on the observers.
+pub fn check_observers(local: &str, remote: Option<&str>) -> Result<(), JoinRejection> {
+    let local_ids = canonical_observers(local).unwrap_or_default();
+    let raw = remote.unwrap_or_default();
+    let remote_ids = canonical_observers(raw)
+        .ok_or_else(|| JoinRejection::MalformedObservers(raw.to_string()))?;
+    if local_ids != remote_ids {
+        let show = |ids: &[u32]| ids.iter().map(u32::to_string).collect::<Vec<_>>().join(",");
+        return Err(JoinRejection::ObserverMismatch {
+            local: show(&local_ids),
+            remote: show(&remote_ids),
+        });
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn observer_sets_must_agree() {
+        assert_eq!(check_observers("", None), Ok(()));
+        assert_eq!(check_observers("", Some("")), Ok(()));
+        assert_eq!(check_observers("1,3", Some("3, 1")), Ok(()));
+        assert_eq!(
+            check_observers("3", None),
+            Err(JoinRejection::ObserverMismatch {
+                local: "3".into(),
+                remote: String::new()
+            }),
+            "a peer without the header would place partitions on the observer"
+        );
+        assert!(matches!(
+            check_observers("", Some("2")),
+            Err(JoinRejection::ObserverMismatch { .. })
+        ));
+        assert_eq!(
+            check_observers("", Some("x")),
+            Err(JoinRejection::MalformedObservers("x".into()))
+        );
+        let msg = check_observers("1", Some("2")).unwrap_err().to_string();
+        assert!(msg.contains("NANOBPMN_OBSERVERS"), "{msg}");
+    }
 
     /// #2750: every model-shape capability the engine can require is
     /// advertised, so a deployment this binary admits never waits on itself.

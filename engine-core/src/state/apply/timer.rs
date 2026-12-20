@@ -37,6 +37,7 @@ pub(super) fn apply_timer(state: &mut State, event: &Event) {
                 let entry = (timer.due_at, timer.key);
                 state.armed_timers_by_due.remove(&entry);
             }
+            state.resync_live_timer(*timer_key);
         }
 
         Event::TimerCanceled { timer_key, .. } => {
@@ -45,6 +46,7 @@ pub(super) fn apply_timer(state: &mut State, event: &Event) {
                 let entry = (timer.due_at, timer.key);
                 state.armed_timers_by_due.remove(&entry);
             }
+            state.resync_live_timer(*timer_key);
         }
 
         Event::ProcessStartTimerArmed {

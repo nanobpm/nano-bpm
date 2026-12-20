@@ -9,6 +9,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use crate::model::{ElementId, IncomingFlow, ProcessDefinition, Value};
+use crate::shared_map::{SharedMap, SharedQueue, SharedSet};
 
 /// A globally-unique identifier for instances, element instances and jobs.
 ///
@@ -839,6 +840,16 @@ pub struct PendingUserTaskTransition {
     /// Corrections accumulated from listeners completed so far.
     #[cfg_attr(feature = "serde", serde(default))]
     pub corrections: crate::model::UserTaskCorrections,
+    /// The transition's listener chain, pinned when the chain starts (#3277):
+    /// the merged global + model-level listeners of `event_type`, so a
+    /// global-listener CRUD change mid-chain never shifts the indices of the
+    /// in-flight chain. Empty on records written before #3277 (and when the
+    /// chain is re-derived), in which case the chain is read live.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Vec::is_empty")
+    )]
+    pub chain: Vec<crate::model::TaskListener>,
 }
 
 /// The normalised update payload captured on a deferred `Updating` transition
@@ -2570,7 +2581,55 @@ pub enum FanoutContinuation {
         /// As [`FanoutContinuation::SignalBroadcast::operation_reference`].
         #[cfg_attr(feature = "serde", serde(default))]
         operation_reference: Option<i64>,
+        /// A forced teardown (#3589): a call-activity descendant torn down
+        /// with its parent's interrupted scope (#3049) is discarded outright
+        /// — no `canceling` listeners start, as when the teardown fits one
+        /// command. `false` for a `CancelInstance` command's chunked cancel
+        /// (and every record written before the field existed).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "std::ops::Not::not")
+        )]
+        forced: bool,
     },
+    /// A message-start deferred-queue drain (#3645) with expired, suspended
+    /// or deleted entries left to drop after the lock on
+    /// `(process_id, correlation_key)` was released. Each chunk drops a
+    /// budgeted slice and, once the dead prefix is gone, starts the next
+    /// live deferred start under a fresh lock.
+    DeferredStartDrain {
+        process_id: String,
+        correlation_key: String,
+        /// As [`FanoutContinuation::SignalBroadcast::operation_reference`]:
+        /// the releasing command's, inherited by every chunk (r4985072274).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        operation_reference: Option<i64>,
+    },
+}
+
+impl FanoutContinuation {
+    /// Whether this is a forced (#3589) `CancelInstance` teardown, the one
+    /// shape a pre-#3049 reader misreads (#3558): it drops `forced` and runs
+    /// the descendants' `canceling` listeners.
+    pub fn is_forced_teardown(&self) -> bool {
+        matches!(
+            self,
+            FanoutContinuation::CancelInstance { forced: true, .. }
+        )
+    }
+
+    /// Whether this continuation depends on
+    /// `fanout-teardown-continuations-v1` (#3558): a forced teardown (see
+    /// [`Self::is_forced_teardown`]) or a [`Self::DeferredStartDrain`]
+    /// (#3645, r4988784874), a variant an older reader cannot decode. Either
+    /// latches `State::fanout_teardown_latched`, so the requirement survives
+    /// compaction and restart.
+    pub fn requires_teardown_capability(&self) -> bool {
+        self.is_forced_teardown() || matches!(self, FanoutContinuation::DeferredStartDrain { .. })
+    }
 }
 
 /// An open **signal** subscription holding a token on a signal catch element (or
@@ -2865,22 +2924,22 @@ pub struct RoutedDeliveries {
     /// Entries in the order this partition APPLIED them (oldest first), keyed
     /// by a ledger-local applied sequence number. The eviction order and the
     /// serialized source of truth (serialized as the plain applied-order list).
-    order: std::collections::BTreeMap<u64, RoutedDelivery>,
+    order: crate::shared_map::SharedMap<u64, RoutedDelivery>,
     /// Next applied sequence number (ledger-local; never serialized).
     next_seq: u64,
     /// `delivery_key -> applied seq` membership index (derived from `order`).
-    keys: std::collections::BTreeMap<Key, u64>,
+    keys: crate::shared_map::SharedMap<Key, u64>,
     /// Applied seqs of every UNPINNED (evictable) entry, oldest first
     /// (derived from `order`): eviction pops its front in O(log n), so pinned
     /// receipts never add per-delivery scan work, however many are retained.
-    evictable: std::collections::BTreeSet<u64>,
+    evictable: crate::shared_map::SharedSet<u64>,
     /// `subscription_key -> delivery_key` of the live close tombstone (derived
     /// from `order`): an O(1) lookup instead of a ledger scan per open.
-    tombstones: std::collections::BTreeMap<Key, Key>,
+    tombstones: crate::shared_map::SharedMap<Key, Key>,
     /// `delivery_key -> receipt` of every retained entry carrying one
     /// (derived from `order`, #1949). Exactly the **unsettled, pinned**
     /// entries: settling a receipt removes it (see [`Self::settle_receipt`]).
-    receipts: std::collections::BTreeMap<Key, CorrelationReceipt>,
+    receipts: crate::shared_map::SharedMap<Key, CorrelationReceipt>,
     /// Upper bound on the settled (unpinned) entries. Not serialized: a
     /// restored ledger uses [`ROUTED_DELIVERY_LEDGER_CAP`].
     cap: usize,
@@ -2889,12 +2948,12 @@ pub struct RoutedDeliveries {
 impl Default for RoutedDeliveries {
     fn default() -> Self {
         Self {
-            order: std::collections::BTreeMap::new(),
+            order: crate::shared_map::SharedMap::new(),
             next_seq: 0,
-            keys: std::collections::BTreeMap::new(),
-            evictable: std::collections::BTreeSet::new(),
-            tombstones: std::collections::BTreeMap::new(),
-            receipts: std::collections::BTreeMap::new(),
+            keys: crate::shared_map::SharedMap::new(),
+            evictable: crate::shared_map::SharedSet::new(),
+            tombstones: crate::shared_map::SharedMap::new(),
+            receipts: crate::shared_map::SharedMap::new(),
             cap: ROUTED_DELIVERY_LEDGER_CAP,
         }
     }
@@ -3165,8 +3224,8 @@ pub struct DeferredMessageStart {
 /// slot numbers are a replica-local detail.
 #[derive(Clone, Debug, Default)]
 pub struct DeferredStartQueue {
-    entries: BTreeMap<u64, DeferredMessageStart>,
-    slot_by_key: BTreeMap<Key, u64>,
+    entries: SharedMap<u64, DeferredMessageStart>,
+    slot_by_key: SharedMap<Key, u64>,
     next_slot: u64,
 }
 
@@ -3271,7 +3330,7 @@ pub struct BufferedMessage {
     pub variables: BTreeMap<String, crate::model::Value>,
     /// Instances this message already correlated to (Zeebe
     /// `existMessageCorrelation`): never correlated to them again.
-    pub correlated_instances: BTreeSet<Key>,
+    pub correlated_instances: SharedSet<Key>,
     /// Message-partition-local enqueue order (#1874): the position of this
     /// message's `MessageBuffered` among every message this partition ever
     /// buffered. Buffered correlation takes the OLDEST eligible message by
@@ -3305,7 +3364,7 @@ pub struct State {
     /// Latest deployed version of each process, keyed by BPMN process id. New
     /// instances created by id (with no explicit version) start the latest
     /// version. This is a fast latest-by-id index over `process_versions`.
-    pub processes: BTreeMap<String, DeployedProcess>,
+    pub processes: SharedMap<String, DeployedProcess>,
     /// Every deployed process definition ever seen, keyed by its unique
     /// process-definition key (so historical versions are retained, not
     /// overwritten by a redeploy). A running instance resolves *its* definition
@@ -3315,13 +3374,13 @@ pub struct State {
     /// snapshots written before version retention deserialize empty and fall
     /// back to the latest-by-id index via [`State::definition_for`].
     #[cfg_attr(feature = "serde", serde(default))]
-    pub process_versions: BTreeMap<Key, DeployedProcess>,
+    pub process_versions: SharedMap<Key, DeployedProcess>,
     /// Process-definition versions (by definition key) currently suspended
     /// (Camunda 8.11 definition suspension): no new instance may be created
     /// from them. Maintained by `ProcessDefinitionSuspensionChanged`.
     /// `serde(default)` so older snapshots deserialize with none suspended.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub suspended_process_definitions: BTreeSet<Key>,
+    pub suspended_process_definitions: SharedSet<Key>,
     /// The revision of the last applied `ProcessDefinitionSuspensionChanged`
     /// per definition key (#2177): only a strictly newer revision applies, so
     /// reordered or re-seeded transitions converge on every replica. Absent =
@@ -3329,7 +3388,7 @@ pub struct State {
     /// legacy records applied, which the deployment seed must still carry
     /// (#2186).
     #[cfg_attr(feature = "serde", serde(default))]
-    pub process_definition_suspension_revisions: BTreeMap<Key, u64>,
+    pub process_definition_suspension_revisions: SharedMap<Key, u64>,
     /// Deployment records staged by an install unit too large for one
     /// replicated command (#2387), in seed order: invisible to definition
     /// resolution until the unit's `Commit` batch publishes them. Maintained
@@ -3339,9 +3398,9 @@ pub struct State {
     /// pre-#2387 encoding.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "Vec::is_empty")
+        serde(default, skip_serializing_if = "SharedQueue::is_empty")
     )]
-    pub staged_deployment_install: Vec<crate::event::Event>,
+    pub staged_deployment_install: SharedQueue<crate::event::Event>,
     /// The unit id the staging buffer holds records of (#2387; `0` when
     /// empty): a `Continue`/`Commit` batch of any other unit stages and
     /// publishes nothing. Omitted when `0`, like the buffer.
@@ -3442,9 +3501,9 @@ pub struct State {
     /// empty.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+        serde(default, skip_serializing_if = "SharedSet::is_empty")
     )]
-    pub model_capabilities_ever_used: BTreeSet<String>,
+    pub model_capabilities_ever_used: SharedSet<String>,
     /// Tombstones of deleted resources (#1954): resource key → the kind
     /// `ResourceDeleted` removed. A deploy record for a tombstoned key is
     /// ignored, so an out-of-order durable copy or a re-seed can never
@@ -3452,7 +3511,7 @@ pub struct State {
     /// deletions so a seeded replica drops them too. `serde(default)` so older
     /// snapshots deserialize with none deleted.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub deleted_resources: BTreeMap<Key, crate::engine::resource_deletion::DeletedResourceKind>,
+    pub deleted_resources: SharedMap<Key, crate::engine::resource_deletion::DeletedResourceKind>,
     /// Deleted process definitions whose deletion was requested with
     /// `deleteHistory: true` (#2280): the durable history-cleanup intent,
     /// recorded by the same `ResourceDeleted` record that tombstones them, so
@@ -3461,7 +3520,7 @@ pub struct State {
     /// instead of answering 404. `serde(default)` so older snapshots
     /// deserialize with none recorded.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub history_cleanup_intents: BTreeSet<Key>,
+    pub history_cleanup_intents: SharedSet<Key>,
     /// Resource keys held by a cross-partition deletion fence on this
     /// partition (#2279): no new instance of them is created here until the
     /// deletion tombstones them or the fence is released. Maintained by
@@ -3469,21 +3528,21 @@ pub struct State {
     /// Per-partition, never part of the deployment seed. `serde(default)` so
     /// older snapshots deserialize with none fenced.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub deletion_fenced_resources: BTreeSet<Key>,
+    pub deletion_fenced_resources: SharedSet<Key>,
     /// #2447: the deletion attempt of each held fence in
     /// `deletion_fenced_resources` that carries one (a key without an entry
     /// holds a legacy, attempt-less fence). Read through
     /// [`State::deletion_fence_held_attempt`]. `serde(default)` so older
     /// snapshots deserialize with none.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub deletion_fence_attempt: BTreeMap<Key, u64>,
+    pub deletion_fence_attempt: SharedMap<Key, u64>,
     /// #2447: the highest deletion attempt released on this partition, per
     /// resource. A fence copy of an attempt at or below it is stale and never
     /// re-installs the fence; on the deployment partition a released (aborted)
     /// attempt refuses the deciding `DeleteResource`. Cleared by the
     /// tombstone. `serde(default)` so older snapshots deserialize with none.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub deletion_fence_released: BTreeMap<Key, u64>,
+    pub deletion_fence_released: SharedMap<Key, u64>,
     /// #2447: the deployment partition's durable release outbox: per
     /// resource, per target partition, the release (or deletion copy) still
     /// owed there. Appended by `ResourceDeletionReleaseQueued` in the same
@@ -3493,7 +3552,7 @@ pub struct State {
     /// partition. `serde(default)` so older snapshots deserialize with none.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deletion_release_outbox:
-        BTreeMap<Key, BTreeMap<u64, crate::engine::resource_deletion::ReleaseOutboxEntry>>,
+        SharedMap<Key, SharedMap<u64, crate::engine::resource_deletion::ReleaseOutboxEntry>>,
     /// #3209 (Zeebe `DRAINING`): deletions accepted on this partition while
     /// instances of the process definition were still live here, by resource
     /// key. The definition refuses new instances while it drains; the
@@ -3504,10 +3563,10 @@ pub struct State {
     /// deserialize with none and unaffected snapshots keep their bytes.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
     pub draining_resource_deletions:
-        BTreeMap<Key, crate::engine::resource_deletion::DrainingDeletion>,
+        SharedMap<Key, crate::engine::resource_deletion::DrainingDeletion>,
     /// One-way latch (#3209): this partition has applied a
     /// `ResourceDeletionDraining` record. See
     /// `Engine::resource_deletion_drain_ever_used`. Omitted while unlatched,
@@ -3526,9 +3585,9 @@ pub struct State {
     /// deserialize with none and unaffected snapshots keep their bytes.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeSet::is_empty")
+        serde(default, skip_serializing_if = "SharedSet::is_empty")
     )]
-    pub deferred_history_cleanups: BTreeSet<Key>,
+    pub deferred_history_cleanups: SharedSet<Key>,
     /// #3480: the `operationReference` of each pending deferred cleanup in
     /// [`Self::deferred_history_cleanups`] whose deletion request carried
     /// one, so the deferred history batch and its completion carry it.
@@ -3536,9 +3595,9 @@ pub struct State {
     /// unaffected snapshots keep their bytes.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub deferred_history_cleanup_references: BTreeMap<Key, i64>,
+    pub deferred_history_cleanup_references: SharedMap<Key, i64>,
     /// One-way latch (#3273): this partition has applied a
     /// `HistoryCleanupDeferral` record. See
     /// `Engine::resource_deletion_deferred_history_ever_used`. Omitted while
@@ -3567,8 +3626,8 @@ pub struct State {
     /// `serde(default)`: older snapshots carry none.
     #[cfg_attr(feature = "serde", serde(default))]
     pub deleted_resource_archive: DeletedResourceArchive,
-    pub instances: BTreeMap<Key, ProcessInstance>,
-    pub jobs: BTreeMap<Key, Job>,
+    pub instances: SharedMap<Key, ProcessInstance>,
+    pub jobs: SharedMap<Key, Job>,
     /// The **settlement ledger** (#1181): for each *leased* job, every recorded
     /// settlement — the lease token (per-activation fence) and the outcome it
     /// produced. A replayed `CompleteJob`/`FailJob`/`ThrowJobError` bearing a
@@ -3585,9 +3644,9 @@ pub struct State {
     /// written before #1181 load with an empty ledger.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub settled_jobs: BTreeMap<Key, Vec<JobSettlement>>,
+    pub settled_jobs: SharedMap<Key, Vec<JobSettlement>>,
     /// The **routed-delivery ledger** (#1497): the source-minted
     /// `delivery_key` of every routed cross-partition follow-up this partition
     /// applied (`OpenMessageSubscription` / `CorrelateMessageSubscription` /
@@ -3621,6 +3680,18 @@ pub struct State {
         )
     )]
     pub cluster_variables: crate::cluster_vars::ClusterVariableState,
+    /// The **global user-task listeners** (#3277): replicated configuration
+    /// merged into every user task's listener chain. Derived only from the
+    /// `GlobalTaskListenerCreated` / `Updated` / `Deleted` events.
+    /// `serde(default)`: snapshots written before #3277 load with none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(
+            default,
+            skip_serializing_if = "crate::global_listeners::GlobalTaskListenerState::is_unused"
+        )
+    )]
+    pub global_task_listeners: crate::global_listeners::GlobalTaskListenerState,
     /// **Identity** (ADR 0071, #2701): users, groups, roles, tenants,
     /// mapping rules, authorizations and memberships. Replicated engine
     /// state, folded only from [`crate::Event::IdentityChanged`].
@@ -3636,19 +3707,19 @@ pub struct State {
     /// User tasks created for `userTask` elements, keyed by user-task key. A
     /// completed task is retained (transitioned to [`UserTaskState::Completed`])
     /// as an audit trail.
-    pub user_tasks: BTreeMap<Key, UserTask>,
+    pub user_tasks: SharedMap<Key, UserTask>,
     /// All incidents ever raised, keyed by incident key, retained after
     /// resolution as an audit trail (each carries its [`IncidentState`]).
-    pub incidents: BTreeMap<Key, Incident>,
+    pub incidents: SharedMap<Key, Incident>,
     /// Armed and fired timers, keyed by timer key. A fired timer is retained
     /// (transitioned to [`TimerState::Triggered`]) so a clock tick never fires
     /// it twice.
-    pub timers: BTreeMap<Key, Timer>,
+    pub timers: SharedMap<Key, Timer>,
     /// Open and settled message subscriptions, keyed by subscription key. A
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so a later message never
     /// correlates it twice.
-    pub message_subscriptions: BTreeMap<Key, MessageSubscription>,
+    pub message_subscriptions: SharedMap<Key, MessageSubscription>,
     /// Messages **buffered** with a time-to-live (#1874), keyed by message key,
     /// awaiting a subscription to open before their deadline. Derived only from
     /// [`crate::Event::MessageBuffered`] / [`crate::Event::BufferedMessageCorrelated`]
@@ -3656,18 +3727,18 @@ pub struct State {
     /// before #1874 load with an empty buffer.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub buffered_messages: BTreeMap<Key, BufferedMessage>,
+    pub buffered_messages: SharedMap<Key, BufferedMessage>,
     /// Partition-0 deliveries of buffered publications with a `message_id`
     /// (#1943), keyed by message key → deadline. Derived only from
     /// [`crate::Event::MessageDeliveryRecorded`]. `serde(default)`: snapshots
     /// written before it load empty.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub delivered_messages: BTreeMap<Key, u64>,
+    pub delivered_messages: SharedMap<Key, u64>,
     /// Message-start locks held on this partition (#2137, Zeebe
     /// `MessageCorrelationKeyCheck`): `process_id` → `correlation_key` → the
     /// message key whose start holds it. Derived only from
@@ -3675,9 +3746,9 @@ pub struct State {
     /// [`crate::Event::MessageStartLockReleased`].
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub message_start_locks: BTreeMap<String, BTreeMap<String, Key>>,
+    pub message_start_locks: SharedMap<String, SharedMap<String, Key>>,
     /// Keyed cross-partition start dispatches this (sender) partition
     /// emitted but whose delivery the target has not yet acknowledged (#2404):
     /// `delivery_key` → the exact [`crate::Event::StartInstanceDispatched`].
@@ -3691,9 +3762,9 @@ pub struct State {
     /// snapshots written before #2404 load with none.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub pending_start_dispatches: BTreeMap<Key, crate::Event>,
+    pub pending_start_dispatches: SharedMap<Key, crate::Event>,
     /// Message starts waiting for a held lock (#2137), in publish order:
     /// `process_id` → `correlation_key` → queue. Derived only from
     /// [`crate::Event::MessageStartDeferred`] /
@@ -3701,9 +3772,9 @@ pub struct State {
     /// common removal (the queue head: released in publish order) is O(1).
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub message_start_deferred: BTreeMap<String, BTreeMap<String, DeferredStartQueue>>,
+    pub message_start_deferred: SharedMap<String, SharedMap<String, DeferredStartQueue>>,
     /// Expiry index of [`State::message_start_deferred`] (#2204):
     /// `(deadline, message key)` → the `(process_id, correlation_key)` queues
     /// holding it, so the TTL sweep costs `O(expired × log n)` instead of a
@@ -3714,22 +3785,32 @@ pub struct State {
     /// `MessageStartDeferredRemoved` appliers. In-memory only: rebuilt by
     /// [`State::rebuild_message_expiry_indexes`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub deferred_starts_by_deadline: BTreeMap<(u64, Key), BTreeSet<(String, String)>>,
+    pub deferred_starts_by_deadline: SharedMap<(u64, Key), SharedSet<(String, String)>>,
     /// Deadline of each deferred start, by `(process_id, correlation_key,
     /// message key)` (#2204): locates its
     /// [`State::deferred_starts_by_deadline`] entry on removal (the removal
     /// event carries no deadline). Same maintenance as that index.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub deferred_start_deadlines: BTreeMap<(String, String, Key), u64>,
+    pub deferred_start_deadlines: SharedMap<(String, String, Key), u64>,
+    /// Index of pending [`FanoutContinuation::DeferredStartDrain`]s (#3645):
+    /// `(process_id, correlation_key)` → the continuation's key in
+    /// [`State::pending_fanouts`]. Makes "is a drain pending for this queue"
+    /// `O(log n)` — both for deduplicating a continuation and for reserving
+    /// the queue against a publication that would overtake it. Maintained
+    /// only by the `FanoutContinuationRecorded` / `FanoutContinuationCleared`
+    /// appliers. In-memory only: rebuilt by
+    /// [`State::rebuild_message_expiry_indexes`] on snapshot restore.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub deferred_start_drains: SharedMap<(String, String), Key>,
     /// Instances on this partition holding a message-start lock (#2137),
     /// keyed by instance key: released when the instance ends. Derived from
     /// [`crate::Event::MessageStartEventCorrelated`] (with a lock partition)
     /// and removed by the release events.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub message_start_lock_holders: BTreeMap<Key, MessageStartLockHolder>,
+    pub message_start_lock_holders: SharedMap<Key, MessageStartLockHolder>,
     /// Index of buffered messages carrying a `messageId` (#1874), keyed by
     /// `(message_name, correlation_key, message_id)` → message key (Zeebe's
     /// messageId column family). Makes publish-time dedup `O(log n)` instead
@@ -3738,7 +3819,7 @@ pub struct State {
     /// [`State::remove_buffered_message`]. In-memory only: rebuilt by
     /// [`State::rebuild_buffered_message_id_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub buffered_message_ids: BTreeMap<(String, String, String), Key>,
+    pub buffered_message_ids: SharedMap<(String, String, String), Key>,
     /// Index of buffered messages by `(message_name, correlation_key)` →
     /// ordered `(seq, message key)` set (#1874, Zeebe's name + correlation
     /// key message index). A subscription's buffered candidates are read from
@@ -3748,7 +3829,7 @@ pub struct State {
     /// In-memory only: rebuilt by [`State::rebuild_buffered_message_id_index`]
     /// on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub buffered_by_correlation: BTreeMap<(String, String), BTreeSet<(u64, Key)>>,
+    pub buffered_by_correlation: SharedMap<(String, String), SharedSet<(u64, Key)>>,
     /// Expiry index of buffered messages (#2204): ordered
     /// `(deadline, message key)` pairs, so the TTL sweep costs
     /// `O(expired × log n)` instead of a scan of the whole buffer. Maintained
@@ -3756,7 +3837,7 @@ pub struct State {
     /// [`State::remove_buffered_message`]. In-memory only: rebuilt by
     /// [`State::rebuild_buffered_message_id_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub buffered_by_deadline: BTreeSet<(u64, Key)>,
+    pub buffered_by_deadline: SharedSet<(u64, Key)>,
     /// Due index of armed timers (#3215): `(due_at, timer key)` for every
     /// [`State::timers`] entry in [`TimerState::Created`], so the tick
     /// precheck ([`State::has_due_timer`]) is `O(log n)` instead of a scan
@@ -3764,12 +3845,14 @@ pub struct State {
     /// Maintained by [`State::index_timer`] / [`State::deindex_timer`];
     /// in-memory only: rebuilt by [`State::rebuild_armed_timer_index`].
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub armed_timers_by_due: BTreeSet<(u64, Key)>,
+    pub armed_timers_by_due: SharedSet<(u64, Key)>,
     /// Element-instance index of every job, timer and message / signal /
     /// conditional subscription record (#3349): `(element_instance_key,
     /// record key)` pairs, so the per-completion boundary and event
     /// sub-process disarm reads `O(log n + records on that element)` instead
-    /// of scanning every resource ever created. Maintained by the
+    /// of scanning every resource ever created. It also keys every timer,
+    /// subscription and user task by its owning instance (#3010), so instance
+    /// teardown reads only that instance's records. Maintained by the
     /// `State::put_*` writers and [`State::forget_element_resources`];
     /// in-memory only: rebuilt by [`State::rebuild_element_resource_index`].
     #[cfg_attr(feature = "serde", serde(skip))]
@@ -3840,21 +3923,21 @@ pub struct State {
     /// format boundary ([`crate::SNAPSHOT_FORMAT_VERSION`] 6).
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub start_dispatch_watermarks: BTreeMap<u64, Key>,
+    pub start_dispatch_watermarks: SharedMap<u64, Key>,
     /// Open and settled **signal** subscriptions, keyed by subscription key. A
     /// correlated subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) as an audit trail.
-    pub signal_subscriptions: BTreeMap<Key, SignalSubscription>,
+    pub signal_subscriptions: SharedMap<Key, SignalSubscription>,
     /// In-flight chunked fan-outs (#2578), keyed by the signal key of a
     /// broadcast or the instance key of a cancellation. Additive
     /// (`serde(default)`): older snapshots have none.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub pending_fanouts: BTreeMap<Key, FanoutContinuation>,
+    pub pending_fanouts: SharedMap<Key, FanoutContinuation>,
     /// Whether this partition has EVER recorded a chunked fan-out
     /// continuation (#2660): set by applying
     /// [`crate::Event::FanoutContinuationRecorded`], never cleared (sticky
@@ -3908,6 +3991,35 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub adhoc_script_tools_latched: bool,
+    /// Whether this partition has EVER recorded a forced (#3589)
+    /// `CancelInstance` fan-out continuation, the chunked teardown of a
+    /// signal recipient's call-activity descendants under the #3049 fan-out
+    /// teardown continuations. Never cleared (sticky across the
+    /// continuation clearing, compaction and restart), so journal replay
+    /// restores it too. A pre-#3049 build silently drops the unknown
+    /// `forced` flag and would run the descendants' `canceling` listeners
+    /// instead of discarding them, so a snapshot of a latched state is
+    /// written at [`crate::SNAPSHOT_FORMAT_VERSION`] 11, which such a reader
+    /// refuses (`FormatMismatch`); the host also re-derives the
+    /// `fanout-teardown-continuations-v1` peer requirement from it after a
+    /// restart or snapshot install. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub fanout_teardown_latched: bool,
+    /// Whether this partition's journal carries an
+    /// [`crate::Event::FanoutTeardownForced`] replay fence (#3558). Tracked
+    /// apart from `fanout_teardown_latched`: that capability latch is also
+    /// set by a `DeferredStartDrain` record or backfilled on a legacy
+    /// snapshot restore, neither of which journals the fence, so gating the
+    /// fence on it would let a later forced record reach the journal
+    /// unfenced. Set only by applying the fence itself. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub fanout_teardown_fenced: bool,
     /// Whether this partition has EVER applied or staged a process definition
     /// holding an [`crate::model::ElementKind::ReceiveTask`] (#2751). Never
     /// cleared (a deleted definition still sits in a retained snapshot or log
@@ -3920,18 +4032,33 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub receive_task_latched: bool,
+    /// The **usage ledger** (#3278): per-interval, per-tenant counts of
+    /// started root process instances, evaluated decision instances and the
+    /// distinct user-task assignees, folded by the applier from the events
+    /// that create usage. Never pruned with instance history, so
+    /// `getUsageMetrics` keeps counting retained-away instances. Always
+    /// written, so a snapshot round-trips it exactly (a restored follower's
+    /// state equals the live replica's); an older reader ignores the field.
+    /// A snapshot WITHOUT it (written before #3278) restores with unknown
+    /// coverage, so windows before the next recorded usage are reported
+    /// incomplete rather than exact. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default = "crate::state::usage::UsageLedger::unknown_coverage")
+    )]
+    pub usage: crate::state::usage::UsageLedger,
     /// Open and settled **conditional** subscriptions, keyed by subscription key.
     /// A fired interrupting subscription is retained (transitioned to
     /// [`MessageSubscriptionState::Correlated`]) so it never fires twice; a
     /// non-interrupting boundary stays [`MessageSubscriptionState::Open`].
-    pub conditional_subscriptions: BTreeMap<Key, ConditionalSubscription>,
+    pub conditional_subscriptions: SharedMap<Key, ConditionalSubscription>,
     /// Process-level message start subscriptions, keyed by message name. A
     /// correlating message whose name matches creates a new instance.
-    pub message_start_subscriptions: BTreeMap<String, MessageStartSubscription>,
+    pub message_start_subscriptions: SharedMap<String, MessageStartSubscription>,
     /// Process-level timer start events, keyed by timer key. Each creates a new
     /// instance when due; a cycle re-arms, a one-shot is retained with
     /// `due_at = None`.
-    pub start_timers: BTreeMap<Key, StartTimer>,
+    pub start_timers: SharedMap<Key, StartTimer>,
     /// Index of jobs eligible to be *considered* for activation, grouped by job
     /// type and ordered by `(−priority, key)` (priority negated in `i64`, so
     /// every accepted `i32` priority keeps a distinct slot) — highest priority
@@ -3943,7 +4070,7 @@ pub struct State {
     /// system — critical when a large backlog of pending jobs accumulates under
     /// load. It is fully derived from `jobs` and kept in lockstep by
     /// [`resync_job_index`].
-    pub activatable_jobs: BTreeMap<String, BTreeSet<(i64, Key)>>,
+    pub activatable_jobs: SharedMap<String, SharedSet<(i64, Key)>>,
     /// Jobs deferred by a Camunda 8 v2 `retryBackOff` (#933), ordered by their
     /// eligibility deadline (`retry_backoff_until`) then key. A job is a member
     /// iff it is `Created` with a pending (future) backoff. Keeping deferred
@@ -3953,19 +4080,19 @@ pub struct State {
     /// lockstep by [`resync_job_index`]. In-memory only — rebuilt from `jobs` on
     /// snapshot restore, so it needs no serde field.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub deferred_jobs: BTreeSet<(u64, Key)>,
+    pub deferred_jobs: SharedSet<(u64, Key)>,
     /// Reverse index of [`State::deferred_jobs`]: job key → the exact deadline
     /// slot it occupies there. Lets a transition remove or replace a job's
     /// deferred entry in O(log n) without scanning the whole deferred backlog,
     /// and guarantees a re-deferred job never leaves a stale `(old, key)` tuple
     /// behind. In-memory only, rebuilt with `deferred_jobs` on restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub deferred_job_deadlines: BTreeMap<Key, u64>,
+    pub deferred_job_deadlines: SharedMap<Key, u64>,
     /// The keys of all jobs currently in the `Activated` state (holding a lock).
     /// Bounded by the number of concurrently working workers, so it lets
     /// `ExpireJobs` find expired locks in `O(activated)` rather than scanning
     /// every job. Derived from `jobs`, kept in lockstep by [`resync_job_index`].
-    pub activated_jobs: std::collections::BTreeSet<Key>,
+    pub activated_jobs: SharedSet<Key>,
     /// Reverse index of instance key → the keys of every job that instance owns,
     /// regardless of job state. Jobs are only removed from `jobs` in bulk when
     /// their owning instance is evicted, so this index lets eviction drop an
@@ -3974,7 +4101,7 @@ pub struct State {
     /// eviction under sustained overload. Derived from `jobs`: a key is inserted
     /// when a job is created and the whole entry is removed when the instance is
     /// evicted.
-    pub jobs_by_instance: BTreeMap<Key, std::collections::BTreeSet<Key>>,
+    pub jobs_by_instance: SharedMap<Key, SharedSet<Key>>,
     /// Reverse index of process instance key → the keys of its resident
     /// call-activity child instances (#1827). Ending an instance cascades a
     /// cancel to its children; with this index that is `O(its children)`
@@ -3985,7 +4112,7 @@ pub struct State {
     /// writers of `instances` in this crate. In-memory only: rebuilt by
     /// [`State::rebuild_children_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub children_by_parent: BTreeMap<Key, std::collections::BTreeSet<Key>>,
+    pub children_by_parent: SharedMap<Key, SharedSet<Key>>,
     /// Reverse index of agent-instance key → the process instance whose
     /// [`ProcessInstance::agent_instances`] holds it (#3123). Lets
     /// `PATCH /v2/agent-instances/{key}` resolve its agent instance in
@@ -3996,7 +4123,7 @@ pub struct State {
     /// a source of truth. In-memory only: rebuilt by
     /// [`State::rebuild_children_index`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub agent_instance_owners: BTreeMap<Key, Key>,
+    pub agent_instance_owners: SharedMap<Key, Key>,
     /// Per-process-definition **in-flight instance count** (created but not yet
     /// terminal), keyed by BPMN process id. Maintained by [`apply_event`] at
     /// `ProcessInstanceCreated` (+1) and the terminal transitions
@@ -4006,18 +4133,18 @@ pub struct State {
     /// bounds each definition's e2e instance sojourn `W_P = L_P/λ_P`. A definition
     /// drops out of the map once its count returns to zero.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub inflight_by_process: BTreeMap<String, u64>,
+    pub inflight_by_process: SharedMap<String, u64>,
     /// Per-process-definition cumulative **created** count (monotonic), keyed by
     /// BPMN process id. The monitor differences it across ticks to get each
     /// definition's create rate `λ_P` for the Tier-2 throughput-scaled band
     /// `L*_P = W_target·λ_P`.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub created_by_process: BTreeMap<String, u64>,
+    pub created_by_process: SharedMap<String, u64>,
     /// Latest deployed decision requirements graph (parsed `.dmn`), keyed by DRG
     /// id. Versioned per DRG id across deployments, like processes. A fast
     /// latest-by-id index over [`State::decision_requirements_versions`].
     #[cfg_attr(feature = "serde", serde(default))]
-    pub decision_requirements: BTreeMap<String, DeployedDrg>,
+    pub decision_requirements: SharedMap<String, DeployedDrg>,
     /// Every deployed DRG version ever seen, keyed by its unique
     /// decision-requirements key (so historical versions are retained, not
     /// overwritten by a redeploy). A `businessRuleTask` binding pinned to a
@@ -4025,29 +4152,29 @@ pub struct State {
     /// resolves through here. `serde(default)` so pre-retention snapshots
     /// deserialize empty and fall back to the latest-by-id index.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub decision_requirements_versions: BTreeMap<Key, DeployedDrg>,
+    pub decision_requirements_versions: SharedMap<Key, DeployedDrg>,
     /// Latest deployed decision, keyed by decision id, for
     /// `businessRuleTask`/EvaluateDecision lookup. Points at the DRG it belongs
     /// to so required-decision chains resolve. A fast latest-by-id index over
     /// [`State::decision_versions`].
     #[cfg_attr(feature = "serde", serde(default))]
-    pub decisions: BTreeMap<String, DeployedDecision>,
+    pub decisions: SharedMap<String, DeployedDecision>,
     /// Every deployed decision version ever seen, keyed by its unique decision
     /// key, so an EvaluateDecision request pinned to an older decision key can
     /// still resolve the exact version. `serde(default)` for legacy snapshots.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub decision_versions: BTreeMap<Key, DeployedDecision>,
+    pub decision_versions: SharedMap<Key, DeployedDecision>,
     /// Latest deployed form (`form-js` `.form` JSON), keyed by form id. Versioned
     /// per form id across deployments, like processes. The engine does not execute
     /// forms; it retains them so `GetFormByKey` can serve the stored schema. A
     /// fast latest-by-id index over [`State::form_versions`].
     #[cfg_attr(feature = "serde", serde(default))]
-    pub forms: BTreeMap<String, DeployedForm>,
+    pub forms: SharedMap<String, DeployedForm>,
     /// Every deployed form version ever seen, keyed by its unique form key, so a
     /// `userTask` form binding pinned to a specific version resolves the exact
     /// schema. `serde(default)` for legacy snapshots.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub form_versions: BTreeMap<Key, DeployedForm>,
+    pub form_versions: SharedMap<Key, DeployedForm>,
     /// Latest deployed generic resource (any non-BPMN/DMN/form file, e.g. a
     /// Markdown agent prompt), keyed by `resource_id` (the filename). Versioned
     /// per `resource_id` across deployments, like forms. The engine does not
@@ -4055,13 +4182,13 @@ pub struct State {
     /// `searchResources` can serve the stored content. A fast latest-by-id index
     /// over [`State::resource_versions`].
     #[cfg_attr(feature = "serde", serde(default))]
-    pub resources: BTreeMap<String, DeployedResource>,
+    pub resources: SharedMap<String, DeployedResource>,
     /// Every deployed generic-resource version ever seen, keyed by its unique
     /// resource key, so a `zeebe:linkedResource` binding pinned to a specific
     /// version (or an older key) resolves the exact content. `serde(default)`
     /// for legacy snapshots.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub resource_versions: BTreeMap<Key, DeployedResource>,
+    pub resource_versions: SharedMap<Key, DeployedResource>,
     /// Instance key → the [`VariablesLostTombstone`] of its active loss
     /// episode (`Event::VariablesLostQuarantined`), retained as a **replicated dedup
     /// tombstone** (#1574 review). The `VariablesLost` incident record itself
@@ -4080,7 +4207,7 @@ pub struct State {
     /// quarantine still loads (as episode `0`, the episode-blind sentinel);
     /// `serde(default)` alone does not convert an existing numeric value.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub variables_lost_quarantined: BTreeMap<Key, VariablesLostTombstone>,
+    pub variables_lost_quarantined: SharedMap<Key, VariablesLostTombstone>,
     /// Loss reports whose stamped quarantine applied SUPERSEDED
     /// (`Event::OrphanStampSuperseded`) and whose re-stamped retry has not yet
     /// committed (#1608), keyed by instance with the off-heap tier the report
@@ -4095,9 +4222,9 @@ pub struct State {
     /// pre-#1608 shape byte-for-byte.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub pending_orphan_supersedes: BTreeMap<Key, crate::command::OrphanKind>,
+    pub pending_orphan_supersedes: SharedMap<Key, crate::command::OrphanKind>,
     /// Instance key → the loss-episode id of its most recently quarantined
     /// (`VariablesLostQuarantined`) episode (#1608 review). A **replicated**
     /// record that outlives the tombstone (lifted on resolve), so a delayed
@@ -4108,9 +4235,9 @@ pub struct State {
     /// event. Additive; omitted when empty.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub settled_orphan_episodes: BTreeMap<Key, Key>,
+    pub settled_orphan_episodes: SharedMap<Key, Key>,
     /// The most recent instance keys to reach a terminal state
     /// (`ProcessInstanceCompleted` / `ProcessInstanceTerminated`), oldest
     /// first, bounded by [`RECENTLY_TERMINATED_CAP`] (#1574 review). A
@@ -4122,7 +4249,7 @@ pub struct State {
     /// another has already evicted it; both must no-op identically.
     /// `serde(default)`: older snapshots load empty.
     #[cfg_attr(feature = "serde", serde(default))]
-    pub recently_terminated: std::collections::VecDeque<Key>,
+    pub recently_terminated: SharedQueue<Key>,
     /// Total terminal transitions ever applied (`ProcessInstanceCompleted` /
     /// `ProcessInstanceTerminated`) — a **replicated** monotonic epoch
     /// (#1574 review). The [`recently_terminated`](Self::recently_terminated)
@@ -4154,6 +4281,11 @@ pub struct State {
     /// `serde(default)`: older snapshots load strict (`false`).
     #[cfg_attr(feature = "serde", serde(default))]
     pub lenient_completion: bool,
+    /// The partition's exporting phase (#3276), derived only from
+    /// [`crate::Event::ExportingPhaseSet`]. `serde(default)`: older
+    /// snapshots load `Exporting`.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exporting_phase: crate::ExportingPhase,
     /// Retained child outputs of call-activity releases not yet consumed
     /// (#2118), keyed by the parent's call-activity element-instance key.
     /// A **replicated** record derived only from
@@ -4166,9 +4298,9 @@ pub struct State {
     /// Additive; omitted when empty.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub pending_call_releases: BTreeMap<Key, PendingCallRelease>,
+    pub pending_call_releases: SharedMap<Key, PendingCallRelease>,
     /// Reverse index of parent process instance key → the call element
     /// instance keys of its [`State::pending_call_releases`] (#2118). A
     /// terminal parent drops its releases in `O(its releases)` rather than a
@@ -4179,14 +4311,14 @@ pub struct State {
     /// only: rebuilt by [`State::rebuild_pending_call_release_index`] on
     /// snapshot restore, so every replica derives the same index.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub pending_call_releases_by_parent: BTreeMap<Key, std::collections::BTreeSet<Key>>,
+    pub pending_call_releases_by_parent: SharedMap<Key, SharedSet<Key>>,
     /// Reverse index of completed child instance key → the call element
     /// instance key of the [`State::pending_call_releases`] record holding its
     /// output (#2118). A terminated child invalidates its record in
     /// `O(log R)` without needing the child's (possibly evicted) shell.
     /// Derived like [`State::pending_call_releases_by_parent`]; in-memory only.
     #[cfg_attr(feature = "serde", serde(skip))]
-    pub pending_call_releases_by_child: BTreeMap<Key, Key>,
+    pub pending_call_releases_by_child: SharedMap<Key, Key>,
 }
 
 /// One retained call-activity release (#2118): see
@@ -4706,15 +4838,15 @@ impl State {
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct DeletedResourceArchive {
     #[cfg_attr(feature = "serde", serde(default))]
-    pub processes: BTreeMap<Key, DeployedProcess>,
+    pub processes: crate::shared_map::SharedMap<Key, DeployedProcess>,
     #[cfg_attr(feature = "serde", serde(default))]
-    pub drgs: BTreeMap<Key, DeployedDrg>,
+    pub drgs: crate::shared_map::SharedMap<Key, DeployedDrg>,
     #[cfg_attr(feature = "serde", serde(default))]
-    pub decisions: BTreeMap<Key, DeployedDecision>,
+    pub decisions: crate::shared_map::SharedMap<Key, DeployedDecision>,
     #[cfg_attr(feature = "serde", serde(default))]
-    pub forms: BTreeMap<Key, DeployedForm>,
+    pub forms: crate::shared_map::SharedMap<Key, DeployedForm>,
     #[cfg_attr(feature = "serde", serde(default))]
-    pub resources: BTreeMap<Key, DeployedResource>,
+    pub resources: crate::shared_map::SharedMap<Key, DeployedResource>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -4882,7 +5014,7 @@ impl State {
 
     /// The armed-timer due index derived from [`State::timers`]: the single
     /// derivation shared by the rebuild and the drift assertion.
-    fn derive_armed_timer_index(&self) -> BTreeSet<(u64, Key)> {
+    fn derive_armed_timer_index(&self) -> SharedSet<(u64, Key)> {
         self.timers
             .values()
             .filter(|t| t.state == TimerState::Created)
@@ -5073,6 +5205,31 @@ impl State {
         let (by_deadline, deadlines) = self.derive_deferred_start_indexes();
         self.deferred_starts_by_deadline = by_deadline;
         self.deferred_start_deadlines = deadlines;
+        self.deferred_start_drains = self.derive_deferred_start_drains();
+    }
+
+    /// Derives [`State::deferred_start_drains`] from
+    /// [`State::pending_fanouts`] (the single source of truth).
+    pub fn derive_deferred_start_drains(&self) -> SharedMap<(String, String), Key> {
+        let mut out = SharedMap::new();
+        for (key, continuation) in &self.pending_fanouts {
+            if let FanoutContinuation::DeferredStartDrain {
+                process_id,
+                correlation_key,
+                ..
+            } = continuation
+            {
+                out.insert((process_id.clone(), correlation_key.clone()), *key);
+            }
+        }
+        out
+    }
+
+    /// Whether a [`FanoutContinuation::DeferredStartDrain`] is pending for
+    /// `(process_id, correlation_key)` (#3645).
+    pub fn deferred_start_drain_pending(&self, process_id: &str, correlation_key: &str) -> bool {
+        self.deferred_start_drains
+            .contains_key(&(process_id.to_string(), correlation_key.to_string()))
     }
 
     /// Adds one deferred start to both expiry indexes.
@@ -5103,11 +5260,11 @@ impl State {
     fn derive_deferred_start_indexes(
         &self,
     ) -> (
-        BTreeMap<(u64, Key), BTreeSet<(String, String)>>,
-        BTreeMap<(String, String, Key), u64>,
+        SharedMap<(u64, Key), SharedSet<(String, String)>>,
+        SharedMap<(String, String, Key), u64>,
     ) {
-        let mut by_deadline: BTreeMap<(u64, Key), BTreeSet<(String, String)>> = BTreeMap::new();
-        let mut deadlines = BTreeMap::new();
+        let mut by_deadline: SharedMap<(u64, Key), SharedSet<(String, String)>> = SharedMap::new();
+        let mut deadlines = SharedMap::new();
         for (process_id, by_key) in &self.message_start_deferred {
             for (correlation_key, queue) in by_key {
                 for d in queue.iter() {
@@ -5194,20 +5351,60 @@ impl State {
                             job.instance_key,
                             job_key,
                         ));
+                        self.element_resources
+                            .live
+                            .jobs
+                            .remove(&(job.instance_key, job_key));
+                        self.element_resources
+                            .live
+                            .retained_jobs
+                            .remove(&(job.instance_key, job_key));
+                        self.element_resources
+                            .provenance_jobs
+                            .remove(&(job.instance_key, job_key));
+                        if let JobKind::TaskListener { user_task_key, .. } = &job.kind {
+                            self.element_resources
+                                .live
+                                .canceling_listener_jobs
+                                .remove(&(*user_task_key, job_key));
+                        }
                     }
                 }
             }
         }
-        self.user_tasks
-            .retain(|_, t| !victims.contains(&t.instance_key));
-        self.incidents
-            .retain(|_, i| !victims.contains(&i.instance_key));
         let ix = &mut self.element_resources;
+        self.user_tasks.retain(|_, t| {
+            let keep = !victims.contains(&t.instance_key);
+            if !keep {
+                ix.user_tasks.remove(&(t.instance_key, t.key));
+                ix.live.user_tasks.remove(&(t.instance_key, t.key));
+                for slot in &mut ix.live.cancel_slots {
+                    slot.remove(&(t.instance_key, t.key));
+                }
+                ix.live.canceling_user_tasks.remove(&(
+                    t.instance_key,
+                    t.element_instance_key,
+                    t.key,
+                ));
+                ix.live
+                    .canceling_user_task_keys
+                    .remove(&(t.instance_key, t.key));
+            }
+            keep
+        });
+        self.incidents.retain(|_, i| {
+            let keep = !victims.contains(&i.instance_key);
+            if !keep {
+                ix.live.incidents.remove(&(i.instance_key, i.key));
+            }
+            keep
+        });
         self.timers.retain(|_, t| {
             let keep = !victims.contains(&t.instance_key);
             if !keep {
                 ix.timers
                     .remove(&(t.element_instance_key, t.instance_key, t.key));
+                ix.live.timers.remove(&(t.instance_key, t.key));
             }
             keep
         });
@@ -5219,6 +5416,9 @@ impl State {
             if !keep {
                 ix.message_subscriptions
                     .remove(&(s.element_instance_key, s.instance_key, s.key));
+                ix.live
+                    .message_subscriptions
+                    .remove(&(s.instance_key, s.key));
             }
             keep
         });
@@ -5227,6 +5427,9 @@ impl State {
             if !keep {
                 ix.signal_subscriptions
                     .remove(&(s.element_instance_key, s.instance_key, s.key));
+                ix.live
+                    .signal_subscriptions
+                    .remove(&(s.instance_key, s.key));
             }
             keep
         });
@@ -5238,6 +5441,9 @@ impl State {
                     s.instance_key,
                     s.key,
                 ));
+                ix.live
+                    .conditional_subscriptions
+                    .remove(&(s.instance_key, s.key));
             }
             keep
         });
@@ -5563,7 +5769,8 @@ impl State {
                 "index entry {triple:?} is not the newest"
             );
         }
-        let mut by_correlation: BTreeMap<(String, String), BTreeSet<(u64, Key)>> = BTreeMap::new();
+        let mut by_correlation: SharedMap<(String, String), SharedSet<(u64, Key)>> =
+            SharedMap::new();
         for m in self.buffered_messages.values() {
             by_correlation
                 .entry((m.message_name.clone(), m.correlation_key.clone()))
@@ -5574,7 +5781,7 @@ impl State {
             self.buffered_by_correlation, by_correlation,
             "buffered (name, correlation key) index drifted from the buffer"
         );
-        let by_deadline: BTreeSet<(u64, Key)> = self
+        let by_deadline: SharedSet<(u64, Key)> = self
             .buffered_messages
             .values()
             .map(|m| (m.deadline, m.key))
@@ -6194,10 +6401,10 @@ pub fn restore_instance_snapshot(state: &mut State, snapshot: InstanceSnapshot) 
         state.put_conditional_subscription(sub);
     }
     for task in user_tasks {
-        state.user_tasks.insert(task.key, task);
+        state.put_user_task(task);
     }
     for incident in incidents {
-        state.incidents.insert(incident.key, incident);
+        state.put_incident(incident);
     }
     reconcile_incident_index(state, key);
 }
@@ -6280,6 +6487,7 @@ pub(crate) fn resync_job_index(state: &mut State, job_key: Key) {
     } else {
         state.activated_jobs.remove(&job_key);
     }
+    state.resync_live_job(job_key);
 }
 
 /// Which derived job indexes a job belongs to, as a pure function of its state

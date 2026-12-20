@@ -27,6 +27,7 @@ pub mod journal;
 pub mod memory;
 pub mod metrics;
 pub mod migration_progress;
+pub mod offheap_validation;
 pub mod readstore;
 pub mod remote_sink;
 pub mod seglog;

@@ -1255,6 +1255,14 @@ fn build_event_witnesses() -> Vec<Event> {
         scope_id: Some("sub".to_string()),
     };
     let mut out = vec![
+        // The #3026 user-task cancellation instant (#3047): the executed
+        // corpus never cancels a user task, so `canceled_at` is pinned here
+        // with a non-zero instant that a dropped/renamed field would lose.
+        Event::UserTaskCanceled {
+            user_task_key: 125,
+            instance_key: 122,
+            canceled_at: 1_700_000_000_042,
+        },
         // The #1555 event sub-process held payload (a correlated payload
         // parked until the container's start event activates).
         Event::EventSubProcessPayloadHeld {
@@ -1286,6 +1294,10 @@ fn build_event_witnesses() -> Vec<Event> {
         },
         // The #1661 replicated lenient-completion flip (ADR 0066 slice 2).
         Event::LenientCompletionSet { lenient: true },
+        // The #3276 replicated exporting-phase change (pause/resume exporting).
+        Event::ExportingPhaseSet {
+            phase: nanobpmn_engine_core::ExportingPhase::SoftPaused,
+        },
         // The #2118 retained call-activity release output, journaled just
         // before an output-consuming child's completion.
         Event::CallReleaseOutputsRetained {
@@ -1617,6 +1629,12 @@ fn build_event_witnesses() -> Vec<Event> {
             partition: 0,
             key: 40,
         },
+        // #3558: the forced-teardown replay fence, written only by a chunked
+        // forced teardown the executed corpus never exceeds the cap for.
+        Event::FanoutTeardownForced {
+            partition: 0,
+            key: 41,
+        },
         // The #1402 carried-selection frame: a split gateway journals the
         // outgoing-flow indices it picked while ACTIVATING so completion takes
         // exactly those flows. The executed corpus completes its gateways in
@@ -1802,6 +1820,36 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::ClusterVariableDeleted {
             tenant_id: Some("t1".to_string()),
             name: "region".to_string(),
+        },
+        // #3277 global user-task listener lifecycle (additive variants, no
+        // version bump), every field non-default.
+        Event::GlobalTaskListenerCreated {
+            listener: nanobpmn_engine_core::GlobalTaskListener {
+                id: "audit".to_string(),
+                job_type: "audit-job".to_string(),
+                event_types: vec![
+                    nanobpmn_engine_core::GlobalTaskListenerEventType::Creating,
+                    nanobpmn_engine_core::GlobalTaskListenerEventType::Completing,
+                ],
+                retries: 5,
+                after_non_global: true,
+                priority: 7,
+                source: nanobpmn_engine_core::GlobalListenerSource::Configuration,
+            },
+        },
+        Event::GlobalTaskListenerUpdated {
+            listener: nanobpmn_engine_core::GlobalTaskListener {
+                id: "audit".to_string(),
+                job_type: "audit-job-2".to_string(),
+                event_types: vec![nanobpmn_engine_core::GlobalTaskListenerEventType::All],
+                retries: 1,
+                after_non_global: true,
+                priority: -3,
+                source: nanobpmn_engine_core::GlobalListenerSource::Api,
+            },
+        },
+        Event::GlobalTaskListenerDeleted {
+            id: "audit".to_string(),
         },
         // #2447 resource-deletion release outbox (additive variants, no
         // version bump): only a multi-partition engine emits them, so the
@@ -2168,6 +2216,46 @@ fn raft_entry_applied_without_cursor_decodes_with_default() {
             raft_state: "{}".to_string(),
             start_dispatch_rr: 0,
         }
+    );
+}
+
+/// The #3026 additive terminal instants default when absent (#3047): a
+/// pre-#3026 `UserTaskCompleted` / `UserTaskCanceled` record (written by a
+/// previous release, no `completed_at` / `canceled_at`) still decodes, with
+/// `0` (unknown), and a current record round-trips its instant.
+#[test]
+fn pre_3026_user_task_terminal_records_decode_with_zero_instant() {
+    let old_canceled = r#"{"UserTaskCanceled":{"user_task_key":5,"instance_key":4}}"#;
+    assert_eq!(
+        nanobpmn_engine_core::decode_event_json(old_canceled).expect("decode old cancel"),
+        Event::UserTaskCanceled {
+            user_task_key: 5,
+            instance_key: 4,
+            canceled_at: 0
+        }
+    );
+    let old_completed = r#"{"UserTaskCompleted":{"user_task_key":5,"instance_key":4}}"#;
+    assert_eq!(
+        nanobpmn_engine_core::decode_event_json(old_completed).expect("decode old completion"),
+        Event::UserTaskCompleted {
+            user_task_key: 5,
+            instance_key: 4,
+            completed_at: 0
+        }
+    );
+    let current = Event::UserTaskCanceled {
+        user_task_key: 5,
+        instance_key: 4,
+        canceled_at: 9,
+    };
+    let json = serde_json::to_string(&current).expect("encode");
+    assert!(
+        json.contains("\"canceled_at\":9"),
+        "canceled_at not serialized: {json}"
+    );
+    assert_eq!(
+        nanobpmn_engine_core::decode_event_json(&json).expect("decode"),
+        current
     );
 }
 

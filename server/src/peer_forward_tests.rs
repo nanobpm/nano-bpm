@@ -92,6 +92,7 @@ async fn peer_set_dials_lazily_and_forwards() {
         // at the join handshake (#1661).
         num_partitions: 1,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let peers = PeerSet::new(topology);
     assert!(peers.has_peers());
@@ -118,6 +119,7 @@ async fn serve_multi_partition_peer(num_partitions: u64) -> String {
         peers: vec!["http://n0".to_string()],
         num_partitions,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<crate::Journal> = topology
         .local_partitions()
@@ -259,6 +261,7 @@ async fn forwarded_publish_persists_operation_reference_on_the_peer() {
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
@@ -424,6 +427,7 @@ async fn forwarded_create_persists_operation_reference_on_the_peer() {
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
@@ -596,6 +600,7 @@ fn cluster_topology(peers: Vec<String>) -> crate::cluster::Topology {
         peers,
         num_partitions: n,
         replication_factor: 1,
+        observers: Vec::new(),
     }
 }
 
@@ -713,6 +718,7 @@ async fn serve_peer_lenient(lenient: bool) -> String {
             peers: vec!["http://self-unused".into(), "http://other-unused".into()],
             num_partitions: 1,
             replication_factor: 1,
+            observers: Vec::new(),
         },
     );
     for handle in server.engine.all() {
@@ -1066,6 +1072,7 @@ async fn cross_node_publish_forwards_one_message_key_to_every_peer() {
         peers: vec!["http://self".into()],
         num_partitions: 3,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let (n0_base, _n0) = serve_cluster_node(standalone.clone(), 0).await;
     let (n1_base, n1) = serve_cluster_node(standalone, 0).await;
@@ -1168,6 +1175,7 @@ async fn forwarded_instance_mutations_persist_operation_reference_on_the_peer() 
         peers: vec!["http://n0".to_string()],
         num_partitions: 4,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let owned = topology.local_partitions();
     let varstore = Arc::new(crate::varstore::VarStore::open(None).expect("varstore"));
@@ -1328,6 +1336,7 @@ async fn serve_definition_owner(advertise: bool) -> (String, crate::ServerImpl, 
         peers: vec!["http://self".into()],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let (base, owner) = serve_cluster_node(standalone, 0).await;
     owner

@@ -1611,7 +1611,7 @@ fn opening_subscriptions_never_scan_unrelated_buffered_messages() {
         .state()
         .buffered_by_correlation
         .values()
-        .map(BTreeSet::len)
+        .map(crate::shared_map::SharedSet::len)
         .sum();
     assert_eq!(indexed, 501);
     engine.state().assert_buffered_message_id_index_consistent();

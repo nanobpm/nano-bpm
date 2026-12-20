@@ -18,7 +18,13 @@
 //! - `NANOBPMN_NODE_ID` — this node's id (index into `NANOBPMN_NODES`). Default 0.
 //! - `NANOBPMN_RF` — replication factor (default 1). Each partition is hosted by
 //!   `RF` consecutive nodes (the replica set); the first is its leader. RF=1 is
-//!   today's single-homed behaviour. RF is clamped to `[1, num_nodes]`.
+//!   today's single-homed behaviour. RF is clamped to `[1, num_voters]`.
+//! - `NANOBPMN_OBSERVERS` — comma-separated node ids of **observer** nodes
+//!   (ADR 0072, #3577). An observer is a non-voting replica: it never owns or
+//!   leads a partition, never votes, and is an openraft *learner* of every
+//!   partition's group. Placement round-robins only over the voting nodes.
+//!   Unset ⇒ no observers (every node votes — today's behaviour). Every node
+//!   must agree on it; the cluster join handshake refuses a mismatch.
 //!
 //! When `NANOBPMN_NODES` is unset (or one entry) the topology is single-node and
 //! every partition is local — byte-for-byte today's behaviour.
@@ -58,6 +64,51 @@ pub struct Topology {
     /// 1 = single-homed (today's behaviour). Always clamped to `[1, num_nodes]`.
     /// Defaults to 1 (use [`with_rf`](Self::with_rf) or `NANOBPMN_RF` to raise it).
     pub replication_factor: u32,
+    /// Node ids of the non-voting **observer** nodes (ADR 0072), ascending and
+    /// de-duplicated. Observers never own or lead a partition and are learners
+    /// of every partition's group. Empty = every node votes (today's
+    /// behaviour). Build it through [`parse_observers`] so it is canonical.
+    pub observers: Vec<u32>,
+}
+
+/// Parses an `NANOBPMN_OBSERVERS` value (comma-separated node ids) for a
+/// cluster of `num_nodes` nodes into the canonical observer list: ascending,
+/// de-duplicated. Refuses an unparsable or out-of-range id, and a set that
+/// leaves no voting node (a cluster of observers could never elect a leader).
+/// The single parser shared by env config and the join handshake.
+pub fn parse_observers(raw: &str, num_nodes: u32) -> Result<Vec<u32>, String> {
+    let mut out: Vec<u32> = Vec::new();
+    for tok in raw.split(',').map(str::trim).filter(|t| !t.is_empty()) {
+        let id = tok
+            .parse::<u32>()
+            .map_err(|_| format!("NANOBPMN_OBSERVERS: {tok:?} is not a node id"))?;
+        if id >= num_nodes {
+            return Err(format!(
+                "NANOBPMN_OBSERVERS: node id {id} is out of range (the cluster has \
+                 {num_nodes} nodes in NANOBPMN_NODES)"
+            ));
+        }
+        out.push(id);
+    }
+    out.sort_unstable();
+    out.dedup();
+    if !out.is_empty() && out.len() as u32 >= num_nodes {
+        return Err(
+            "NANOBPMN_OBSERVERS: every node is an observer; at least one node must vote"
+                .to_string(),
+        );
+    }
+    Ok(out)
+}
+
+/// The canonical wire form of an observer list (`"1,3"`; empty when none),
+/// advertised on the cluster join handshake so peers can refuse a mismatch.
+pub fn observers_header(observers: &[u32]) -> String {
+    observers
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 impl Topology {
@@ -70,40 +121,93 @@ impl Topology {
             peers: vec![String::new()], // self address unused single-node
             num_partitions: num_partitions.max(1),
             replication_factor: 1,
+            observers: Vec::new(),
         }
     }
 
     /// Builds the topology from environment config. Falls back to a single-node
     /// topology (every partition local) when `NANOBPMN_NODES` is unset or names
     /// a single node, so the default deployment is unchanged.
+    ///
+    /// An invalid `NANOBPMN_OBSERVERS` is ignored here (logged); the server's
+    /// startup path calls [`try_from_env`](Self::try_from_env) and refuses to
+    /// start on it instead.
     pub fn from_env(num_partitions: u64) -> Self {
-        let peers: Vec<String> = match std::env::var("NANOBPMN_NODES") {
-            Ok(v) => v
-                .split(',')
-                .map(|s| s.trim().trim_end_matches('/').to_string())
-                .filter(|s| !s.is_empty())
-                .collect(),
-            Err(_) => Vec::new(),
-        };
-        if peers.len() <= 1 {
-            return Self::single(num_partitions);
+        match Self::try_from_env(num_partitions) {
+            Ok(t) => t,
+            Err((t, e)) => {
+                tracing::error!("{e}");
+                t
+            }
         }
-        let node_id = std::env::var("NANOBPMN_NODE_ID")
-            .ok()
+    }
+
+    /// [`from_env`](Self::from_env), but an invalid `NANOBPMN_OBSERVERS` is an
+    /// error carrying the observer-less topology and the reason.
+    pub fn try_from_env(num_partitions: u64) -> Result<Self, (Self, String)> {
+        let var = |k: &str| std::env::var(k).ok();
+        Self::try_from_config(
+            num_partitions,
+            var("NANOBPMN_NODES").as_deref(),
+            var("NANOBPMN_NODE_ID").as_deref(),
+            var("NANOBPMN_OBSERVERS").as_deref().unwrap_or_default(),
+            var("NANOBPMN_RF").as_deref(),
+        )
+    }
+
+    /// [`try_from_env`](Self::try_from_env) over explicit raw values (the env
+    /// vars `NANOBPMN_NODES`, `NANOBPMN_NODE_ID`, `NANOBPMN_OBSERVERS`,
+    /// `NANOBPMN_RF`), so the parsing is testable without mutating the
+    /// process environment. The observer setting is validated on EVERY
+    /// topology, single-node included.
+    pub fn try_from_config(
+        num_partitions: u64,
+        nodes: Option<&str>,
+        node_id: Option<&str>,
+        observers_raw: &str,
+        rf: Option<&str>,
+    ) -> Result<Self, (Self, String)> {
+        let peers: Vec<String> = nodes
+            .map(|v| {
+                v.split(',')
+                    .map(|s| s.trim().trim_end_matches('/').to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if peers.len() <= 1 {
+            let single = Self::single(num_partitions);
+            return match parse_observers(observers_raw, single.num_nodes()) {
+                Ok(_) => Ok(single),
+                Err(e) => Err((single, e)),
+            };
+        }
+        let node_id = node_id
             .and_then(|v| v.trim().parse::<u32>().ok())
             .filter(|id| (*id as usize) < peers.len())
             .unwrap_or(0);
         let num_nodes = peers.len() as u32;
-        let replication_factor = std::env::var("NANOBPMN_RF")
-            .ok()
+        let observers = parse_observers(observers_raw, num_nodes);
+        let num_voters = num_nodes
+            .saturating_sub(observers.as_ref().map_or(0, |o| o.len() as u32))
+            .max(1);
+        let replication_factor = rf
             .and_then(|v| v.trim().parse::<u32>().ok())
             .unwrap_or(1)
-            .clamp(1, num_nodes.max(1));
-        Self {
+            .clamp(1, num_voters);
+        let mut t = Self {
             node_id,
             peers,
             num_partitions: num_partitions.max(1),
             replication_factor,
+            observers: Vec::new(),
+        };
+        match observers {
+            Ok(observers) => {
+                t.observers = observers;
+                Ok(t)
+            }
+            Err(e) => Err((t, e)),
         }
     }
 
@@ -117,10 +221,49 @@ impl Topology {
         self.peers.len() <= 1
     }
 
+    /// Whether node `id` is a non-voting observer (ADR 0072).
+    pub fn is_observer(&self, id: u32) -> bool {
+        self.observers.binary_search(&id).is_ok()
+    }
+
+    /// Whether THIS node is a non-voting observer (ADR 0072).
+    pub fn is_local_observer(&self) -> bool {
+        self.is_observer(self.node_id)
+    }
+
+    /// Number of voting nodes (every node that is not an observer). Never 0:
+    /// [`parse_observers`] refuses an all-observer set.
+    pub fn num_voters(&self) -> u32 {
+        self.num_nodes()
+            .saturating_sub(self.observers.len() as u32)
+            .max(1)
+    }
+
+    /// The `k`-th voting node (0-based, ascending node id), skipping observers.
+    /// `k` is taken modulo [`num_voters`](Self::num_voters). With no observers
+    /// this is `k % num_nodes` — today's placement.
+    fn nth_voter(&self, k: u64) -> u32 {
+        let k = k % u64::from(self.num_voters());
+        let mut seen = 0u64;
+        let mut id = 0u32;
+        while id < self.num_nodes() {
+            if !self.is_observer(id) {
+                if seen == k {
+                    return id;
+                }
+                seen += 1;
+            }
+            id += 1;
+        }
+        0
+    }
+
     /// The id of the node that owns partition `p`. Deterministic round-robin
-    /// (`p % num_nodes`) so every node agrees with no coordination.
+    /// over the VOTING nodes (`voters[p % num_voters]`) so every node agrees
+    /// with no coordination and an observer never owns a partition (ADR 0072).
+    /// With no observers this is `p % num_nodes`.
     pub fn owner_of(&self, partition: u64) -> u32 {
-        (partition % self.num_nodes() as u64) as u32
+        self.nth_voter(partition)
     }
 
     /// Whether this node owns partition `p`.
@@ -142,12 +285,20 @@ impl Topology {
         self.peers.get(id as usize).map(String::as_str)
     }
 
-    /// The effective replication factor, clamped to `[1, num_nodes]`. A literal
+    /// The effective replication factor, clamped to `[1, num_voters]`. A literal
     /// `Topology` may carry any `replication_factor`; this is the value the
     /// placement functions actually use (you can never have more replicas than
     /// nodes, and never fewer than one).
     pub fn effective_rf(&self) -> u32 {
-        self.replication_factor.clamp(1, self.num_nodes().max(1))
+        self.replication_factor.clamp(1, self.num_voters())
+    }
+
+    /// True when some partition has a replica besides its leader: a follower
+    /// (`RF > 1`) or an observer learner (ADR 0072). Gates every
+    /// leader→replica cleanup signal (retirement digests, watermarks), so an
+    /// RF=1 cluster with observers still reaps its observers' replica state.
+    pub fn has_remote_replicas(&self) -> bool {
+        self.effective_rf() > 1 || !self.observers.is_empty()
     }
 
     /// The replica set of partition `p`: the `RF` consecutive nodes
@@ -155,12 +306,28 @@ impl Topology {
     /// num_nodes`. The first entry is the partition's leader at RF=1 and the
     /// initial/preferred leader at higher RF. Deterministic, so every node
     /// computes the same set with no coordination. At RF=1 this is just
-    /// `[owner_of(p)]` — today's single-homed placement.
+    /// `[owner_of(p)]` — today's single-homed placement. The ring is the
+    /// VOTING nodes only: an observer is never in a replica set (it is a
+    /// learner of every group instead, see [`learners_of`](Self::learners_of)).
     pub fn replicas_of(&self, p: u64) -> Vec<u32> {
-        let n = self.num_nodes().max(1);
-        let rf = self.effective_rf();
-        let owner = self.owner_of(p);
-        (0..rf).map(|i| (owner + i) % n).collect()
+        let rf = u64::from(self.effective_rf());
+        (0..rf).map(|i| self.nth_voter(p.wrapping_add(i))).collect()
+    }
+
+    /// The observer nodes that join partition `p`'s Raft group as non-voting
+    /// learners (ADR 0072): every observer, for every partition. Disjoint from
+    /// [`replicas_of`](Self::replicas_of). Empty without observers.
+    pub fn learners_of(&self, _p: u64) -> Vec<u32> {
+        self.observers.clone()
+    }
+
+    /// Every node that hosts a member of partition `p`'s group: the replica set
+    /// (voters, or leader + async learners in `leader-durable`) followed by the
+    /// observer learners.
+    pub fn members_of(&self, p: u64) -> Vec<u32> {
+        let mut m = self.replicas_of(p);
+        m.extend(self.learners_of(p));
+        m
     }
 
     /// The node currently considered the leader of partition `p`. Today this is
@@ -185,11 +352,56 @@ impl Topology {
             .filter(|p| self.is_replica(*p))
             .collect()
     }
+
+    /// The partitions this node hosts a Raft member for: its replica
+    /// partitions, plus EVERY partition when it is an observer (a learner of
+    /// every group, ADR 0072). The hosting loop iterates this; failover and
+    /// reclaim keep iterating [`replica_partitions`](Self::replica_partitions),
+    /// so an observer never takes part in them.
+    pub fn hosted_partitions(&self) -> Vec<u64> {
+        if self.is_local_observer() {
+            (0..self.num_partitions).collect()
+        } else {
+            self.replica_partitions()
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn single_node_topology_still_validates_observers() {
+        for (nodes, obs) in [
+            (None, "0"),
+            (None, "x"),
+            (Some("http://a"), "0"),
+            (Some("http://a"), "1"),
+        ] {
+            assert!(
+                Topology::try_from_config(4, nodes, None, obs, None).is_err(),
+                "NANOBPMN_OBSERVERS={obs:?} with nodes {nodes:?} must be refused"
+            );
+        }
+        let t = Topology::try_from_config(4, None, None, "", None).expect("default is valid");
+        assert!(t.is_single_node() && t.observers.is_empty());
+    }
+
+    #[test]
+    fn observers_count_as_remote_replicas_even_at_rf1() {
+        let nodes = Some("http://a,http://b,http://c");
+        let t = Topology::try_from_config(4, nodes, Some("0"), "", None).expect("valid");
+        assert!(!t.has_remote_replicas(), "RF=1 without observers has none");
+        let t = Topology::try_from_config(4, nodes, Some("0"), "2", None).expect("valid");
+        assert_eq!(t.effective_rf(), 1);
+        assert!(
+            t.has_remote_replicas(),
+            "an observer is a remote replica of every partition"
+        );
+        let t = Topology::try_from_config(4, nodes, Some("0"), "", Some("2")).expect("valid");
+        assert!(t.has_remote_replicas());
+    }
 
     #[test]
     fn single_node_owns_everything() {
@@ -212,6 +424,7 @@ mod tests {
             peers: peers.clone(),
             num_partitions: 7,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         assert_eq!(node(0).local_partitions(), vec![0, 3, 6]);
         assert_eq!(node(1).local_partitions(), vec![1, 4]);
@@ -231,6 +444,7 @@ mod tests {
             peers: vec!["http://n0".into(), "http://n1".into()],
             num_partitions: 2,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         assert_eq!(t.peer_addr(1), Some("http://n1"));
         assert_eq!(t.peer_addr(9), None);
@@ -246,6 +460,7 @@ mod tests {
             peers: peers.clone(),
             num_partitions: 7,
             replication_factor: 1,
+            observers: Vec::new(),
         };
         for id in 0..3 {
             let t = node(id);
@@ -268,6 +483,7 @@ mod tests {
             peers,
             num_partitions: 6,
             replication_factor: 3,
+            observers: Vec::new(),
         };
         assert_eq!(t.replicas_of(0), vec![0, 1, 2]);
         assert_eq!(t.replicas_of(1), vec![1, 2, 0]);
@@ -291,6 +507,7 @@ mod tests {
             peers: peers.clone(),
             num_partitions: 4,
             replication_factor: 9,
+            observers: Vec::new(),
         };
         assert_eq!(over.effective_rf(), 2);
         assert_eq!(over.replicas_of(0), vec![0, 1]);
@@ -299,8 +516,97 @@ mod tests {
             peers,
             num_partitions: 4,
             replication_factor: 0,
+            observers: Vec::new(),
         };
         assert_eq!(zero.effective_rf(), 1);
         assert_eq!(zero.replicas_of(1), vec![zero.owner_of(1)]);
+    }
+
+    fn observer_topology(node_id: u32, rf: u32) -> Topology {
+        // 3 voters (0, 1, 3) + 1 observer (2), deliberately not the last id.
+        Topology {
+            node_id,
+            peers: vec!["a".into(), "b".into(), "c".into(), "d".into()],
+            num_partitions: 7,
+            replication_factor: rf,
+            observers: vec![2],
+        }
+    }
+
+    #[test]
+    fn an_observer_never_owns_leads_or_replicates() {
+        for rf in 1..=4 {
+            let t = observer_topology(0, rf);
+            assert_eq!(t.num_voters(), 3);
+            assert!(t.effective_rf() <= 3, "RF is clamped to the voters");
+            for p in 0..7u64 {
+                assert_ne!(t.owner_of(p), 2, "observer owns p{p} at RF {rf}");
+                assert_ne!(t.leader_of(p), 2, "observer leads p{p} at RF {rf}");
+                let replicas = t.replicas_of(p);
+                assert!(
+                    !replicas.contains(&2),
+                    "observer votes on p{p}: {replicas:?}"
+                );
+                assert_eq!(replicas.len() as u32, t.effective_rf());
+                let mut dedup = replicas.clone();
+                dedup.sort_unstable();
+                dedup.dedup();
+                assert_eq!(dedup.len(), replicas.len(), "no duplicate replicas");
+                assert_eq!(t.learners_of(p), vec![2]);
+                assert_eq!(t.members_of(p).last(), Some(&2));
+            }
+            let obs = observer_topology(2, rf);
+            assert!(obs.is_local_observer());
+            assert!(obs.local_partitions().is_empty());
+            assert!(obs.replica_partitions().is_empty());
+            assert_eq!(obs.hosted_partitions(), (0..7).collect::<Vec<_>>());
+        }
+    }
+
+    #[test]
+    fn observer_placement_round_robins_over_voters() {
+        let t = observer_topology(0, 1);
+        let owners: Vec<u32> = (0..7).map(|p| t.owner_of(p)).collect();
+        assert_eq!(owners, vec![0, 1, 3, 0, 1, 3, 0]);
+        assert_eq!(observer_topology(3, 1).local_partitions(), vec![2, 5]);
+        assert_eq!(t.replicas_of(2), vec![3]);
+        let rf3 = observer_topology(0, 3);
+        assert_eq!(rf3.replicas_of(1), vec![1, 3, 0]);
+    }
+
+    #[test]
+    fn no_observers_is_todays_placement() {
+        // Equivalence with the pre-ADR-0072 formula for every shape up to a bound.
+        for n in 1..=5u32 {
+            for rf in 0..=6u32 {
+                let t = Topology {
+                    node_id: 0,
+                    peers: (0..n).map(|i| i.to_string()).collect(),
+                    num_partitions: 11,
+                    replication_factor: rf,
+                    observers: Vec::new(),
+                };
+                let old_rf = rf.clamp(1, n);
+                for p in 0..11u64 {
+                    let owner = (p % u64::from(n)) as u32;
+                    assert_eq!(t.owner_of(p), owner);
+                    let old: Vec<u32> = (0..old_rf).map(|i| (owner + i) % n).collect();
+                    assert_eq!(t.replicas_of(p), old);
+                    assert!(t.learners_of(p).is_empty());
+                }
+                assert_eq!(t.hosted_partitions(), t.replica_partitions());
+            }
+        }
+    }
+
+    #[test]
+    fn observers_parse_canonically_and_refuse_bad_sets() {
+        assert_eq!(parse_observers("", 3), Ok(vec![]));
+        assert_eq!(parse_observers(" 2, 1,2 ,", 4), Ok(vec![1, 2]));
+        assert!(parse_observers("x", 3).is_err());
+        assert!(parse_observers("3", 3).is_err(), "out of range");
+        assert!(parse_observers("0,1,2", 3).is_err(), "no voter left");
+        assert_eq!(observers_header(&[1, 2]), "1,2");
+        assert_eq!(observers_header(&[]), "");
     }
 }

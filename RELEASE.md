@@ -4,7 +4,7 @@ This repo ships **three release trains**, each with its own tag scheme, workflow
 
 | # | Product | Tag | Workflow | Destination |
 |---|---------|-----|----------|-------------|
-| 1 | Nano gateway (`nanobpm-gateway-rest-server`) + ProcessOS binaries + `@nanobpm/engine-wasm` (in-browser engine, same version) | `v*` | `publish-c8ctl-binaries.yml`, `publish-processos-binaries.yml`, `release-bojtos-npm.yml` | Gateway: the immutable `nanobpmn-<tag>` release of `jwulf/c8ctl-plugin-nano`, which then cuts its own plugin release. ProcessOS: this repo's `v*` release, mirrored to S3. engine-wasm: npmjs.com (see [`docs/releasing-bojtos-npm.md`](docs/releasing-bojtos-npm.md)) |
+| 1 | Nano gateway (`nanobpm-gateway-rest-server`) + `@nanobpm/engine-wasm` (in-browser engine) + `@nanobpm/engine-testkit` (assertion DSL), all at the same version | `v*` | `publish-c8ctl-binaries.yml`, `publish-release-notes.yml`, `release-bojtos-npm.yml`, `release-engine-testkit-npm.yml` | Gateway: the `nanobpmn-<tag>` release of `jwulf/c8ctl-plugin-nano` (immutable once published only while that repo has immutable releases enabled, see Prerequisites; the publish script itself never replaces an asset), which then cuts its own plugin release. Release notes: this repo's `v*` release. engine-wasm: npmjs.com (see [`docs/releasing-bojtos-npm.md`](docs/releasing-bojtos-npm.md)) |
 | 2 | `@nanobpm/nano-bernd` (embedded engine, npm) | `nano-bernd-npm-v*` | `release-nano-bernd-npm.yml` | npmjs.com |
 | 3 | `io.github.jwulf:nano-bernd` (embedded engine, JVM) | `nano-bernd-jvm-v*` | `release-nano-bernd-jvm.yml` | Maven Central |
 
@@ -20,7 +20,7 @@ Details on each are in the per-package `RELEASING.md` (see below); this document
 
 The trains share one `nano_engine` codebase (compiled to native for #1, wasm for #2–#4) but move at different cadences:
 
-- **Gateway + ProcessOS** (`v*`) is the engine's own SemVer. Bump on any user-visible change to the gateway server or ProcessOS binary.
+- **Gateway** (`v*`) is the engine's own SemVer. Bump on any user-visible change to the gateway server.
 - **nano-bernd** (`nano-bernd-{npm,jvm}-v*`) is versioned by the **FFI ABI** its host wraps, not by the engine crate:
   - **Major**: ABI break.
   - **Minor**: additive ABI change (this is why the current release is `0.2.0` — ABI v1 → v2 added the job worker surface).
@@ -28,6 +28,7 @@ The trains share one `nano_engine` codebase (compiled to native for #1, wasm for
 - The two `nano-bernd` packages (npm + JVM) **always share a version** — they're two hosts wrapping the same wasm blob. Never release one without the other.
 
 - **engine-wasm** shares the gateway version (#1871): `server vX.Y.Z` ⇔ `@nanobpm/engine-wasm X.Y.Z`, published from the same `v*` tag. Its version is stamped from `server/Cargo.toml` at build time; `engine-wasm/pkg.package.json` carries none. A running server reports it as `nano.engineWasmVersion` in `GET /v2/topology`.
+- **engine-testkit** shares the gateway version too (#3833): `server vX.Y.Z` ⇔ `@nanobpm/engine-testkit X.Y.Z`, published from the same `v*` tag. Its `package.json` carries only the placeholder `0.0.0-engine`; the release workflow stamps the version from `server/Cargo.toml`.
 
 The versions are independent — bumping one does not require bumping another.
 
@@ -35,11 +36,12 @@ The versions are independent — bumping one does not require bumping another.
 
 Each train has its own credentials, documented in place:
 
-- **Gateway/ProcessOS**: no long-lived publish credential (#2288). Plugin-repo writes use a DEDICATED plugin-release GitHub App installed only on `jwulf/c8ctl-plugin-nano` (not the shared release-automation App, so a leak of that key grants no plugin write access): its client ID is the `PLUGIN_RELEASE_APP_CLIENT_ID` variable and its key the `PLUGIN_RELEASE_APP_PRIVATE_KEY` secret, both on the protected `gateway-release` environment (deployment rule restricted to `v*` tags). Separately, the `AWS_RELEASE_ROLE_ARN` variable names the IAM role the S3 mirror assumes through GitHub OIDC (trust restricted to the protected `release` environment of this repo; restrict that environment's deployment rule and `v*` tag creation to release operators). See the header comments in `.github/workflows/publish-{c8ctl,processos}-binaries.yml`. The old `C8CTL_PLUGIN_REPO_TOKEN`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets are unused: delete them and revoke the PAT and IAM key.
+- **Gateway**: no long-lived publish credential (#2288). Plugin-repo writes use a DEDICATED plugin-release GitHub App installed only on `jwulf/c8ctl-plugin-nano` (not the shared release-automation App, so a leak of that key grants no plugin write access): its client ID is the `PLUGIN_RELEASE_APP_CLIENT_ID` variable and its key the `PLUGIN_RELEASE_APP_PRIVATE_KEY` secret, both on the protected `gateway-release` environment (deployment rule restricted to `v*` tags). Restrict `v*` tag creation to release operators. See the header comments in `.github/workflows/publish-c8ctl-binaries.yml`. The old `C8CTL_PLUGIN_REPO_TOKEN`, `AWS_ACCESS_KEY_ID` and `AWS_SECRET_ACCESS_KEY` secrets and the `AWS_RELEASE_ROLE_ARN` variable are unused: delete them and revoke the PAT and IAM key.
+- **Gateway: immutable releases on the plugin repo** (#2460): enable *Immutable releases* in the settings of `jwulf/c8ctl-plugin-nano`. `scripts/publish-release-assets.sh` never replaces an asset, but only that setting stops anyone else holding write access from changing a published release's assets or tag. Without it, "immutable" in this document means "never replaced by our workflows", nothing more.
 - **npm nano-bernd**: no secret — publishing uses npm OIDC trusted publishing (a Trusted Publisher configured on npmjs.com, no `NPM_TOKEN`); see [`clients/nano-bernd/RELEASING.md`](clients/nano-bernd/RELEASING.md).
 - **JVM nano-bernd**: `CENTRAL_USERNAME`, `CENTRAL_PASSWORD`, `GPG_PRIVATE_KEY`, `GPG_PASSPHRASE` — see [`clients/nano-bernd-jvm/RELEASING.md`](clients/nano-bernd-jvm/RELEASING.md).
 
-You don't check these by hand: `make release-tags` runs a **pre-flight** (`scripts/release-preflight.mjs`, #2522) that derives every `vars.*` / `secrets.*` name the about-to-run release workflows reference, together with the `environment:` of the job using it, from the workflow files themselves, so there is no separate list to keep in sync. Through `gh api` it then checks that each name exists on that environment, at repo level or at org level. It refuses to tag if anything is missing, and lists each missing name, where to set it and which workflow needs it. It reads names only, never values, and listing secrets needs repo admin. To run it by hand: `node scripts/release-preflight.mjs` checks every release workflow, and `--workflow <file.yml>` checks one. A reference the workflow deliberately tolerates being unset (it skips the step) carries a trailing `# release-preflight: optional` comment. CI (`scripts/release-preflight.test.mjs`) fails if a release workflow references a credential the derivation cannot see, such as `secrets[...]`, `toJSON(secrets)`, `secrets: inherit` or a dynamic `environment:`.
+You don't check these by hand: `make release-tags` runs a **pre-flight** (`scripts/release-preflight.mjs`, #2522) that derives every `vars.*` / `secrets.*` name the about-to-run release workflows reference, together with the `environment:` of the job using it, from the workflow files themselves, so there is no separate list to keep in sync. Through `gh api` it then checks that each name exists on that environment, at repo level or at org level. It refuses to tag if anything is missing, and lists each missing name, where to set it and which workflow needs it. It reads names only, never values, and listing secrets needs repo admin. It parses the workflows with a real YAML parser (the `yaml` package, #2559), so quoting, escapes, block and flow scalars and comments are read exactly as GitHub reads them; run `npm ci --prefix scripts` once before using it by hand (`make release-tags` does this for you). To run it by hand: `node scripts/release-preflight.mjs` checks every release workflow, and `--workflow <file.yml>` checks one. A reference the workflow deliberately tolerates being unset (it skips the step) carries a trailing `# release-preflight: optional` comment. CI (`scripts/release-preflight.test.mjs`) fails if a release workflow references a credential the derivation cannot see, such as `secrets[...]`, `toJSON(secrets)`, `secrets: inherit`, a dynamic `environment:`, a YAML anchor, alias or tag, or YAML that does not parse.
 
 ## Security gate
 
@@ -74,7 +76,7 @@ Do this from a clean `main` after all release-worthy PRs have merged.
 
 ### 1. Bump versions in a single PR
 
-- **Gateway/ProcessOS**: bump the workspace/`server/Cargo.toml` (and `processos/Cargo.toml`) `version = "…"` fields. This is also the `@nanobpm/engine-wasm` version (#1871); refresh `console/package-lock.json`'s recorded `../engine-wasm/pkg` version with `make console-wasm && (cd console && npm install)`.
+- **Gateway**: bump the workspace/`server/Cargo.toml` `version = "…"` fields. This is also the `@nanobpm/engine-wasm` version (#1871); refresh `console/package-lock.json`'s recorded `../engine-wasm/pkg` version with `make console-wasm && (cd console && npm install)`.
 - **nano-bernd npm**: bump `clients/nano-bernd/package.json` `"version"`, then run `npm install` in that directory so `package-lock.json` stays in sync.
 - **nano-bernd JVM**: bump `clients/nano-bernd-jvm/pom.xml` `<version>`.
 
@@ -202,7 +204,7 @@ with a `distributed` kind), never by an out-of-log install.
 Gateway release bodies are derived, never pasted (#2520). Draft the notes in
 `docs/releases/v<version>.md` (for example [`docs/releases/v0.16.0.md`](docs/releases/v0.16.0.md))
 in the release PR, with a "Breaking changes / Upgrade notes" section first.
-`publish-processos-binaries.yml` creates the `v*` release with the body
+`publish-release-notes.yml` creates the `v*` release with the body
 `node scripts/release-notes.mjs body v<version>` renders: the draft (its `# `
 title line and HTML comments stripped), then one `UPGRADE BOUNDARY` line per
 entry the ledger `engine-core/examples/determinism/upgrade-boundaries.json`
@@ -296,7 +298,7 @@ spurious boundary permanently.
 ### 3. Watch the workflows
 
 - <https://github.com/nanobpm/nano-bpm/actions/workflows/publish-c8ctl-binaries.yml>
-- <https://github.com/nanobpm/nano-bpm/actions/workflows/publish-processos-binaries.yml>
+- <https://github.com/nanobpm/nano-bpm/actions/workflows/publish-release-notes.yml>
 - <https://github.com/nanobpm/nano-bpm/actions/workflows/release-nano-bernd-npm.yml>
 - <https://github.com/nanobpm/nano-bpm/actions/workflows/release-nano-bernd-jvm.yml>
 - <https://github.com/nanobpm/nano-bpm/actions/workflows/release-bojtos-npm.yml>
@@ -305,7 +307,7 @@ Typical durations:
 - npm nano-bernd: 3–5 min.
 - JVM nano-bernd: 10–20 min (Central Portal validation dominates).
 - engine-wasm: 5–10 min.
-- Gateway + ProcessOS: 15–40 min (matrix cross-compilation).
+- Gateway: 15–40 min (matrix cross-compilation).
 
 ### 3a. Pull-request dry runs of the gateway build (#2451, #2974)
 
@@ -321,10 +323,10 @@ Tag pushes and `workflow_dispatch` always build the full release matrix.
 ### 4. Verify
 
 - **Gateway binaries**: the workflow uploads them, with `SHA256SUMS`, to the immutable `nanobpmn-<tag>` release of `jwulf/c8ctl-plugin-nano` (#2288; earlier versions used a rolling `binaries` release). It then merges a `fix(binary): bundle nanobpmn <version>` PR that bumps `nanobpmn-binary.json`, and that PR triggers the plugin's semantic-release to publish its own version (for example v0.0.24 shipped as plugin **v1.69.4**). Check: `gh api repos/jwulf/c8ctl-plugin-nano/contents/nanobpmn-binary.json -q .content | base64 -d`. These binaries are not mirrored to S3.
-- **ProcessOS binaries**: <https://github.com/nanobpm/nano-bpm/releases> — assets on the tag, with `SHA256SUMS`. S3 at `s3://sitapati-storage/processos/<tag>/`.
-- **Integrity (#2288)**: every gateway and ProcessOS binary has a build-provenance attestation. Verify a download against its release tag and publishing workflow, so an attestation from another release does not pass: `gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/<tag> --signer-workflow nanobpm/nano-bpm/.github/workflows/<publish-c8ctl-binaries|publish-processos-binaries>.yml`, and the complete set: download every asset, confirm the file names match the `SHA256SUMS` entries exactly (no extra, no missing), then run `sha256sum --check --strict SHA256SUMS` (never `--ignore-missing`, which passes an incomplete set and ignores unlisted files).
-- **Release gates (#2288)**: the publish jobs fail closed: `scripts/verify-release-dir.sh` checks the exact `SHA256SUMS` set, the checksums and each binary's pinned attestation before anything is published, and `scripts/verify-published-release.sh` re-downloads the published (never draft) release, re-runs those checks and requires its `SHA256SUMS` to match the locally verified build set byte for byte before the plugin marker (gateway) or the S3 mirror (ProcessOS) points at it. The S3 mirror uploads only that verified copy.
-- **npm**: `npm view @nanobpm/nano-bernd version` and `npm view @nanobpm/engine-wasm version` → should be the new versions. Each package page shows a **Provenance** badge linking to the publishing workflow run (#2288).
+- **Release notes**: <https://github.com/nanobpm/nano-bpm/releases> — the `v*` release body.
+- **Integrity (#2288)**: every gateway binary has a build-provenance attestation. Verify a download against its release tag and publishing workflow, so an attestation from another release does not pass: `gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/<tag> --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml`, and the complete set: download every asset, confirm the file names match the `SHA256SUMS` entries exactly (no extra, no missing), then run `sha256sum --check --strict SHA256SUMS` (never `--ignore-missing`, which passes an incomplete set and ignores unlisted files).
+- **Release gates (#2288)**: the publish jobs fail closed: `scripts/verify-release-dir.sh` checks the exact `SHA256SUMS` set, the checksums and each binary's pinned attestation before anything is published, and `scripts/verify-published-release.sh` re-downloads the published (never draft) release, re-runs those checks and requires its `SHA256SUMS` to match the locally verified build set byte for byte before the plugin marker points at it.
+- **npm**: `npm view @nanobpm/nano-bernd version` `npm view @nanobpm/engine-wasm version` and `npm view @nanobpm/engine-testkit version` → should be the new versions. Each package page shows a **Provenance** badge linking to the publishing workflow run (#2288).
 - **Maven Central**: <https://central.sonatype.com> shows the new version immediately; <https://search.maven.org/artifact/io.github.jwulf/nano-bernd> propagates within ~30 min. Test with `mvn dependency:get -Dartifact=io.github.jwulf:nano-bernd:0.2.0`.
 
 ## Releasing only some trains

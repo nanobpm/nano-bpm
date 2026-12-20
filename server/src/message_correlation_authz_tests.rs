@@ -155,6 +155,7 @@ async fn correlation_authz_waits_for_every_peer() {
         ],
         num_partitions: 1,
         replication_factor: 2,
+        observers: Vec::new(),
     };
     let legacy: Vec<&str> = LOCAL_CLUSTER_FEATURES
         .iter()
@@ -283,6 +284,7 @@ async fn a_refused_message_start_after_an_unmatched_hash_partition_is_forbidden(
         peers: vec!["http://127.0.0.1:1".to_string()],
         num_partitions: 2,
         replication_factor: 1,
+        observers: Vec::new(),
     };
     let journals: Vec<Journal> = (0..2).map(Journal::in_memory_partition).collect();
     let server = build_server_in_memory(journals, topology);

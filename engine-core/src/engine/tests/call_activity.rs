@@ -3035,14 +3035,17 @@ fn a_call_activity_journals_the_child_seed_inline_before_the_child_activation() 
 // scan probe the engine carries is summed — a deterministic op count, not a
 // wall-clock — and compared at a 10x larger backlog.
 //
-// Limitation: the probes count SCANS, not entries examined. A whole-map scan
-// adds 1 whatever the map's size, so this guard catches a growing NUMBER of
-// scans but not a fixed number of O(backlog) scans. Teardown today does 4
-// whole-map resource scans per completion (`InstanceResources::collect`);
-// per-instance indexes plus an entries-examined probe are tracked in
-// https://github.com/nanobpm/nano-bpm/issues/3010.
+// The probes also feed `entries_examined` (#3010), which adds the size of
+// every read: a whole-map scan adds the map's length, so even a fixed number
+// of O(backlog) scans makes the cost grow with the backlog and fails the
+// ratchet (`the_cost_ratchet_turns_red_on_a_full_backlog_scan` proves it).
 fn single_task_drain_scan_cost(backlog: usize) -> usize {
+    single_task_drain_cost(backlog, false)
+}
+
+fn single_task_drain_cost(backlog: usize, inject_backlog_scan: bool) -> usize {
     let mut engine = Engine::new();
+    engine.inject_backlog_scan.set(inject_backlog_scan);
     deploy_orch_calling_leaf(&mut engine);
     for _ in 0..backlog {
         engine
@@ -3056,15 +3059,7 @@ fn single_task_drain_scan_cost(backlog: usize) -> usize {
         .filter(|i| i.state == ProcessInstanceState::Active)
         .count();
     assert_eq!(active_before, backlog);
-    for probe in [
-        &engine.user_task_scan_count,
-        &engine.scope_scan_count,
-        &engine.resource_scan_count,
-        &engine.cascade_scan_count,
-        &engine.buffer_scan_count,
-    ] {
-        probe.set(0);
-    }
+    reset_probes(&engine);
     let jobs = engine.activate_jobs("leaf-job", "w", 1, 30_000, 0);
     assert_eq!(jobs.len(), 1);
     engine
@@ -3083,23 +3078,116 @@ fn single_task_drain_scan_cost(backlog: usize) -> usize {
         backlog - 1,
         "one completion ends one instance"
     );
+    probed_cost(&engine)
+}
+
+fn reset_probes(engine: &Engine) {
+    for probe in [
+        &engine.user_task_scan_count,
+        &engine.scope_scan_count,
+        &engine.resource_scan_count,
+        &engine.cascade_scan_count,
+        &engine.buffer_scan_count,
+        &engine.entries_examined,
+    ] {
+        probe.set(0);
+    }
+}
+
+/// Every test-only probe summed: scan counts plus entries examined (#3010).
+fn probed_cost(engine: &Engine) -> usize {
     engine.user_task_scan_count.get()
         + engine.scope_scan_count.get()
         + engine.resource_scan_count.get()
         + engine.cascade_scan_count.get()
         + engine.buffer_scan_count.get()
+        + engine.entries_examined.get()
+}
+
+// #3010: a terminate end event tears the instance down through
+// `discard_instance_token_events` → `instance_resources`, which reads the
+// instance's live resources from the per-instance indexes, so its cost must
+// not grow with the backlog of other instances' jobs.
+fn terminate_end_cost(backlog: usize, inject_backlog_scan: bool) -> usize {
+    let mut engine = Engine::new();
+    engine.inject_backlog_scan.set(inject_backlog_scan);
+    let def = ProcessBuilder::new("term")
+        .start_event("s")
+        .service_task("work", "term-job")
+        .terminate_end_event("kill")
+        .connect("s", "work")
+        .connect("work", "kill")
+        .build()
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    for _ in 0..backlog {
+        engine
+            .apply_command(Command::create_instance("term"))
+            .unwrap();
+    }
+    reset_probes(&engine);
+    let jobs = engine.activate_jobs("term-job", "w", 1, 30_000, 0);
+    assert_eq!(jobs.len(), 1);
+    let victim = jobs[0].instance_key;
+    engine
+        .apply_command(Command::complete_job(jobs[0].key))
+        .unwrap();
+    assert_eq!(
+        engine.state.instances[&victim].state,
+        ProcessInstanceState::Completed
+    );
+    probed_cost(&engine)
+}
+
+#[test]
+fn per_terminate_end_cost_does_not_grow_with_the_backlog() {
+    let small = terminate_end_cost(100, false);
+    let large = terminate_end_cost(1_000, false);
+    assert!(
+        within_cost_ratchet(small, large),
+        "per-terminate-end cost grew with the backlog: {small} at 100 \
+         pending vs {large} at 1,000"
+    );
+}
+
+#[test]
+fn the_terminate_end_ratchet_turns_red_on_a_full_backlog_scan() {
+    let small = terminate_end_cost(100, true);
+    let large = terminate_end_cost(1_000, true);
+    assert!(
+        !within_cost_ratchet(small, large),
+        "an injected full-backlog scan must fail the ratchet: {small} at 100 \
+         pending vs {large} at 1,000"
+    );
+}
+
+/// k = 2 with a +2 floor so a constant cost still passes, while a cost that
+/// grows with the backlog (more scans, or bigger ones) fails.
+fn within_cost_ratchet(small: usize, large: usize) -> bool {
+    large <= small.saturating_mul(2).saturating_add(2)
 }
 
 #[test]
 fn per_completion_cost_does_not_grow_with_the_backlog() {
     let small = single_task_drain_scan_cost(100);
     let large = single_task_drain_scan_cost(1_000);
-    // k = 2 with a +2 floor so a constant scan count still passes, while a
-    // scan count that grows with the backlog fails (scans, not entries — see
-    // the limitation note on `single_task_drain_scan_cost`).
     assert!(
-        large <= small.saturating_mul(2).saturating_add(2),
-        "per-completion scan cost grew with the backlog: {small} at 100 \
+        within_cost_ratchet(small, large),
+        "per-completion cost grew with the backlog: {small} at 100 \
+         pending vs {large} at 1,000"
+    );
+}
+
+// #3010: the ratchet must see a FIXED number of whole-backlog scans, which
+// the scan counters alone could not. Inject one full job-map scan per
+// teardown read and require the ratchet to fail.
+#[test]
+fn the_cost_ratchet_turns_red_on_a_full_backlog_scan() {
+    let small = single_task_drain_cost(100, true);
+    let large = single_task_drain_cost(1_000, true);
+    assert!(
+        !within_cost_ratchet(small, large),
+        "an injected full-backlog scan must fail the ratchet: {small} at 100 \
          pending vs {large} at 1,000"
     );
 }

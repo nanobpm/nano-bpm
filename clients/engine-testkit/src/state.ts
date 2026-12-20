@@ -5,13 +5,14 @@
 
 /** A process instance's externally-visible lifecycle state — the small set the
  *  instance matchers key on. Mirrors the engine's REST projection. */
-export type ProcessInstanceState = "ACTIVE" | "COMPLETED" | "TERMINATED";
+export type ProcessInstanceState = "ACTIVE" | "COMPLETED" | "TERMINATED" | "SUSPENDED";
 
 /** Map the engine's process-instance `state` string onto the transport-agnostic
  *  {@link ProcessInstanceState}, mirroring the engine's REST projection: the
  *  transient `Terminating` drain state has already discarded its tokens and is on
  *  its way to `Terminated`, so it projects as `TERMINATED` externally (parity
- *  with `process_instance_state_enum` in the engine server). Case-insensitive —
+ *  with `process_instance_state_enum` in the engine server). An operator-suspended
+ *  instance (`Suspended`) projects as `SUSPENDED`. Case-insensitive —
  *  the snapshot spells the state mixed-case (e.g. "Active"). Returns `undefined`
  *  for an unrecognized value, which callers skip. */
 export function wasmStateToProcessInstanceState(
@@ -23,6 +24,8 @@ export function wasmStateToProcessInstanceState(
       return "ACTIVE";
     case "COMPLETED":
       return "COMPLETED";
+    case "SUSPENDED":
+      return "SUSPENDED";
     case "TERMINATED":
     case "TERMINATING":
       return "TERMINATED";

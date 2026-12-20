@@ -55,8 +55,8 @@ test('xwin entries run `cargo xwin clippy --target <msvc>`', () => {
 
 test('the live matrix lints Windows-only code (no #1372 freeze left)', () => {
   // cfg(windows) / not(unix) code is compiled by a Windows-target entry in
-  // BOTH crates that ship Windows binaries, so it can no longer rot unseen.
-  for (const dir of ['processos', 'server']) {
+  // every crate that ships Windows binaries, so it can no longer rot unseen.
+  for (const dir of ['server']) {
     assert.ok(
       loadMatrix().entries.some((e) => e.dir === dir && e.target === 'x86_64-pc-windows-msvc'),
       `${dir} has a Windows clippy entry`,

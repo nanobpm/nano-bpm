@@ -6,7 +6,7 @@
 //! `model` from importing `engine`, or `event` from importing `state::apply`
 //! again. The layering is therefore held by a checked-in table plus this test,
 //! exactly like the repo's other structural guards (golden serde-drift,
-//! `scripts/merge-gates.test.mjs`, the `processos` spec-parity test):
+//! `scripts/merge-gates.test.mjs`):
 //! the table below is the **single source of truth**, and CI fails on any edge
 //! that does not respect it.
 //!
@@ -65,6 +65,7 @@ use std::path::{Path, PathBuf};
 /// follows `use crate::` (e.g. a crate-root re-export like `crate::Engine`) is
 /// not a module edge and is ignored.
 const MODULES: &[&str] = &[
+    "shared_map",
     "model",
     "xml",
     "json",
@@ -74,6 +75,7 @@ const MODULES: &[&str] = &[
     "feel",
     "dmn",
     "cluster_vars",
+    "global_listeners",
     "identity",
     "state",
     "event",
@@ -92,8 +94,11 @@ const MODULES: &[&str] = &[
 /// returned for a non-module, which the caller never looks up.
 fn module_level(module: &str) -> Option<u32> {
     Some(match module {
+        // The persistent collection backing `State` (#3220): a leaf with no
+        // crate dependencies.
+        "shared_map" => 0,
         "model" | "xml" | "json" | "read_query" | "temporal" | "caller" => 0,
-        "feel" | "dmn" | "cluster_vars" | "identity" => 1,
+        "feel" | "dmn" | "cluster_vars" | "global_listeners" | "identity" => 1,
         "state" => 2,
         "event" => 3,
         "command" | "agent" | "lease" => 4,

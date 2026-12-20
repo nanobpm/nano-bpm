@@ -1,0 +1,626 @@
+//! `agent_wait` search family handlers (ADR 0073, epic #3641).
+//!
+//! Moved verbatim out of `main.rs`; `main.rs` (and the generated API trait
+//! impl in `stub_impls.rs`) only dispatch here. A family migration onto the
+//! read-model query layer edits this file, never `main.rs`.
+
+#[allow(
+    unused_imports,
+    reason = "handlers moved verbatim from main.rs share its imports"
+)]
+use crate::*;
+
+/// The largest chunk the keyset wait-states read asks for at once (#3756):
+/// a residual filter that rejects most rows widens the chunks up to this,
+/// so one chunk never holds a read connection for an unbounded scan.
+const WAIT_STATE_MAX_CHUNK: usize = 1_024;
+
+/// The wait-state sources `wants` selects.
+fn wait_kinds(wants: &dyn Fn(models::WaitStateTypeEnum) -> bool) -> readstore::OpenWaitKinds {
+    use models::WaitStateTypeEnum as T;
+    readstore::OpenWaitKinds {
+        job: wants(T::Job),
+        message: wants(T::Message),
+        user_task: wants(T::UserTask),
+        timer: wants(T::Timer),
+        signal: wants(T::Signal),
+        condition: wants(T::Condition),
+    }
+}
+
+/// Whether the keyset read selects exactly the rows `filter` matches (#3756),
+/// so the narrow index count is the exact `totalItems`: no filter, or only a
+/// bare `processInstanceKey` (the instance scope) and a bare
+/// `waitStateType` (the source kinds). Destructured without `..`, so a new
+/// filter field must be classified here.
+fn wait_filter_is_exact(filter: Option<&models::ElementInstanceWaitStateFilter>) -> bool {
+    let Some(models::ElementInstanceWaitStateFilter {
+        element_instance_key,
+        process_instance_key,
+        root_process_instance_key,
+        element_id,
+        element_type,
+        wait_state_type,
+    }) = filter
+    else {
+        return true;
+    };
+    element_instance_key.is_none()
+        && root_process_instance_key.is_none()
+        && element_id.is_none()
+        && element_type.is_none()
+        && match process_instance_key {
+            None => true,
+            // Key scoping parses the key as `u64`, but the residual matcher
+            // compares the original string, so only a canonical decimal key
+            // (no leading zeros, no sign) selects exactly the matches.
+            Some(models::ProcessInstanceKeyFilterProperty::ProcessInstanceKey(k)) => {
+                is_canonical_key(&k.0)
+            }
+            Some(_) => false,
+        }
+        && matches!(
+            wait_state_type,
+            None | Some(models::WaitStateTypeFilterProperty::WaitStateTypeEnum(_))
+        )
+}
+
+/// Whether `key` is the canonical decimal form of a `u64` (#3756): the
+/// string a parsed key renders back to, so a string comparison against it
+/// agrees with the numeric scope.
+fn is_canonical_key(key: &str) -> bool {
+    key.parse::<u64>().is_ok_and(|n| n.to_string() == key)
+}
+
+/// `(totalItems, hasMoreTotalItems)` of a residual-filtered keyset page
+/// (#3756): the matches seen are only a lower bound when rows follow the page
+/// (`more`) or precede it (`after_cursor`, earlier pages were not counted).
+fn residual_page_total(seen: usize, more: bool, after_cursor: bool) -> (i64, bool) {
+    let seen = i64::try_from(seen).unwrap_or(i64::MAX);
+    (seen.saturating_add(i64::from(more)), more || after_cursor)
+}
+
+impl ServerImpl {
+    /// Every open wait state in the read model whose type `wants` accepts —
+    /// the single collector behind `searchElementInstanceWaitStates` (when
+    /// its read cannot be paged in SQL) and
+    /// `getProcessInstanceWaitStateStatistics` (#3206). It scans every job,
+    /// subscription, user task and timer across all instances, or — with
+    /// `instance` set — only that process instance's rows, read through the
+    /// `instance_key` indexes so a per-instance poll never loads the retained
+    /// history of every other instance.
+    pub(crate) fn collect_wait_states(
+        &self,
+        wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
+        instance: Option<u64>,
+    ) -> Vec<WaitState> {
+        let kinds = wait_kinds(wants);
+        let mut rows: Vec<readstore::OpenWait> = Vec::new();
+        // Only open rows are read (the open-row partial indexes, #3634).
+        if kinds.job {
+            rows.extend(
+                self.store
+                    .open_jobs(instance)
+                    .into_iter()
+                    .map(readstore::OpenWait::Job),
+            );
+        }
+        if kinds.message {
+            let subs = match instance {
+                Some(k) => self.store.message_subscriptions_of_instance(k),
+                None => self.store.message_subscriptions(),
+            };
+            rows.extend(subs.into_iter().map(readstore::OpenWait::Message));
+        }
+        if kinds.user_task {
+            rows.extend(
+                self.store
+                    .open_user_tasks(instance)
+                    .into_iter()
+                    .map(readstore::OpenWait::UserTask),
+            );
+        }
+        if kinds.timer || kinds.signal || kinds.condition {
+            let waits = match instance {
+                Some(k) => self.store.event_waits_of_instance(k),
+                None => self.store.event_waits(),
+            };
+            rows.extend(waits.into_iter().map(readstore::OpenWait::Event));
+        }
+        rows.into_iter()
+            .filter_map(|row| self.wait_state_of(row, kinds))
+            .collect()
+    }
+
+    /// The wait state one open source row projects, or `None` when the row
+    /// is not a wait state of a selected type — the single projection of
+    /// both the in-memory collector and the SQL-paged read (#3756).
+    pub(crate) fn wait_state_of(
+        &self,
+        row: readstore::OpenWait,
+        kinds: readstore::OpenWaitKinds,
+    ) -> Option<WaitState> {
+        // `elementType` and `tenantId` are resolved from the element-instance
+        // read model (the jobs/subscriptions rows do not carry them) by a
+        // primary-key lookup per open wait state (#3634) — never by loading
+        // every element instance into a map, which on a long-lived engine is
+        // the whole retained history.
+        let resolve = |eik: u64, fallback_element_id: &str| -> (String, String, String) {
+            match self.store.element_instance(eik) {
+                Some(ei) => (
+                    ei.element_type,
+                    if ei.tenant_id.is_empty() {
+                        "<default>".to_string()
+                    } else {
+                        ei.tenant_id
+                    },
+                    ei.element_id,
+                ),
+                None => (
+                    "UNKNOWN".to_string(),
+                    "<default>".to_string(),
+                    fallback_element_id.to_string(),
+                ),
+            }
+        };
+        match row {
+            // JOB wait states: an element instance parked on an
+            // activatable/locked job (`Created`/`Activated`). Failed/terminal
+            // jobs are not wait states.
+            readstore::OpenWait::Job(job) => {
+                use nanobpmn_engine_core::JobState;
+                if !kinds.job || !matches!(job.state, JobState::Created | JobState::Activated) {
+                    return None;
+                }
+                let (element_type, tenant_id, element_id) =
+                    resolve(job.element_instance_key, &job.element_id);
+                let (job_kind, listener_event_type_enum) = job_kind_enums(&job.kind);
+                // `listenerEventType` is only meaningful for listener jobs.
+                let listener_event_type = if matches!(job_kind, models::JobKindEnum::BpmnElement) {
+                    types::Nullable::Null
+                } else {
+                    types::Nullable::Present(listener_event_type_enum)
+                };
+                Some(WaitState {
+                    element_instance_key: job.element_instance_key,
+                    source_key: job.key,
+                    process_instance_key: job.instance_key,
+                    element_id,
+                    element_type,
+                    tenant_id,
+                    details: models::JobWaitStateDetails::new(
+                        models::JobKey(job.key.to_string()),
+                        job.job_type.clone(),
+                        job_kind,
+                        listener_event_type,
+                        types::Nullable::Present(job.retries),
+                    )
+                    .into(),
+                })
+            }
+            // MESSAGE wait states: an element instance parked on an open
+            // message subscription. Correlation key is null for start events
+            // (never tracked here) so an empty stored key projects as null.
+            readstore::OpenWait::Message(sub) => {
+                if !kinds.message {
+                    return None;
+                }
+                let (element_type, tenant_id, element_id) =
+                    resolve(sub.element_instance_key, &sub.element_id);
+                let correlation_key = if sub.correlation_key.is_empty() {
+                    types::Nullable::Null
+                } else {
+                    types::Nullable::Present(sub.correlation_key.clone())
+                };
+                Some(WaitState {
+                    element_instance_key: sub.element_instance_key,
+                    source_key: sub.subscription_key,
+                    process_instance_key: sub.instance_key,
+                    element_id,
+                    element_type,
+                    tenant_id,
+                    details: models::MessageWaitStateDetails::new(
+                        sub.message_name.clone(),
+                        correlation_key,
+                    )
+                    .into(),
+                })
+            }
+            // USER_TASK wait states: an element instance parked on an open
+            // (native) user task. Two distinct things share the word "task"
+            // here, so keep them separate: the underlying `user_tasks`
+            // read-model *row* and the derived wait-state *view* projected
+            // from it. Canonical Camunda lifecycle — the row is inserted on
+            // `UserTaskCreated` and transitions to a terminal state
+            // (`COMPLETED`/`CANCELED`) on completion/cancellation; the row is
+            // retained with that terminal state, it is not deleted. The
+            // derived wait-state view exists only while the row is still
+            // `Created`, so an *open* park is exactly a row in `Created` and
+            // terminal rows contribute nothing. The park carries the
+            // user-task element instance's own `elementId`/`elementType:
+            // USER_TASK`, plus `taskKey` (and `dueDate` when the task
+            // declared one).
+            readstore::OpenWait::UserTask(task) => {
+                use nanobpmn_engine_core::UserTaskState;
+                if !kinds.user_task || task.state != UserTaskState::Created {
+                    return None;
+                }
+                let (element_type, tenant_id, element_id) =
+                    resolve(task.element_instance_key, &task.element_id);
+                let due_date = task
+                    .due_date
+                    .as_deref()
+                    .and_then(|s| s.parse::<chrono::DateTime<chrono::Utc>>().ok())
+                    .map(types::Nullable::Present)
+                    .unwrap_or(types::Nullable::Null);
+                let details = models::UserTaskWaitStateDetails::new(
+                    models::UserTaskKey(task.key.to_string()),
+                    due_date,
+                );
+                Some(WaitState {
+                    element_instance_key: task.element_instance_key,
+                    source_key: task.key,
+                    process_instance_key: task.instance_key,
+                    element_id,
+                    element_type,
+                    tenant_id,
+                    details: details.into(),
+                })
+            }
+            // TIMER / SIGNAL / CONDITION wait states: an element instance
+            // parked on (or guarded by a boundary for) an armed timer or an
+            // open signal / conditional subscription. Engine timers are
+            // one-shot (no cycles), so `repetitions` is always null; a
+            // conditional fires on any change to a variable it references,
+            // so `events` is empty (= all events).
+            readstore::OpenWait::Event(wait) => {
+                let details: models::WaitStateDetails = match wait.wait_type {
+                    readstore::EventWaitType::Timer if kinds.timer => {
+                        models::TimerWaitStateDetails::new(
+                            wait.due_at_ms
+                                .map(|d| types::Nullable::Present(d as i64))
+                                .unwrap_or(types::Nullable::Null),
+                            types::Nullable::Null,
+                        )
+                        .into()
+                    }
+                    readstore::EventWaitType::Signal if kinds.signal => {
+                        models::SignalWaitStateDetails::new(wait.detail.clone()).into()
+                    }
+                    readstore::EventWaitType::Condition if kinds.condition => {
+                        models::ConditionWaitStateDetails::new(wait.detail.clone(), Vec::new())
+                            .into()
+                    }
+                    _ => return None,
+                };
+                let (element_type, tenant_id, element_id) =
+                    resolve(wait.element_instance_key, &wait.element_id);
+                Some(WaitState {
+                    element_instance_key: wait.element_instance_key,
+                    source_key: wait.wait_key,
+                    process_instance_key: wait.instance_key,
+                    element_id,
+                    element_type,
+                    tenant_id,
+                    details,
+                })
+            }
+        }
+    }
+
+    /// Searches element-instance wait states: element instances currently parked
+    /// waiting on an external interaction. Three sources feed it — active jobs
+    /// (`JOB`, waiting for a worker) from the jobs read model, open message
+    /// subscriptions (`MESSAGE`, waiting for a correlated message) from the
+    /// message-subscription read model, and open native user tasks (`USER_TASK`,
+    /// waiting for a human) from the user-task read model. A concrete
+    /// `waitStateType` filter skips the sources it excludes (see `wants` below).
+    /// `rootProcessInstanceKey` resolves to the
+    /// top-level ancestor by walking the `parentProcessInstanceKey` chain (issue
+    /// #977) — a top-level instance roots to its own key, a call-activity child
+    /// (issue #808) to the true top-level instance; see `element_instance_result`.
+    /// Local read-model scan, matching the other
+    /// `search*` endpoints.
+    pub(crate) async fn search_element_instance_wait_states_impl(
+        &self,
+        body: &Option<models::ElementInstanceWaitStateQuery>,
+    ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
+        use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+
+        let filter = body.as_ref().and_then(|q| q.filter.as_ref());
+
+        // Whether a wait-state source can contribute any row under the current
+        // `waitStateType` filter. This endpoint is polled, and each source below
+        // performs a full cross-shard read-model scan, so a concrete
+        // `waitStateType` (e.g. `MESSAGE`) would otherwise still scan the jobs and
+        // user-task stores only to discard every row post-collection. The guard
+        // reuses `match_wait_state_type` — the same predicate the post-collection
+        // filter applies — so type matching stays a single source of truth (no
+        // duplicated enum logic to drift), and it short-circuits every source
+        // uniformly rather than special-casing one.
+        let wants = |t: models::WaitStateTypeEnum| {
+            filter.is_none_or(|f| query::match_wait_state_type(&f.wait_state_type, &t.to_string()))
+        };
+
+        // Push the key scope into the read (#3634, #3643): a
+        // `processInstanceKey` / `elementInstanceKey` / `rootProcessInstanceKey`
+        // equality (or `$in`) filter reads only the named instances' (or root
+        // trees') rows through the `instance_key` indexes instead of every
+        // open wait state. The post-collection filter below still applies the
+        // full predicate, so this only narrows what is read, never the result.
+        let scope = wait_state_scope(
+            filter,
+            |eik| self.store.element_instance(eik).map(|ei| ei.instance_key),
+            |pik| self.store.process_instance(pik).is_some(),
+            |pik| self.store.child_process_instance_keys(pik),
+        );
+
+        // One memoised root resolver for both the filter and projection passes,
+        // so a wait state's root chain is walked once even though the two passes
+        // each ask for it.
+        let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
+        let matches = |ws: &WaitState| match filter {
+            None => true,
+            Some(f) => {
+                query::match_element_instance_key(
+                    &f.element_instance_key,
+                    &ws.element_instance_key.to_string(),
+                ) && query::match_process_instance_key(
+                    &f.process_instance_key,
+                    &ws.process_instance_key.to_string(),
+                ) && (
+                    // Only resolve the (potentially multi-hop, per-row) root
+                    // chain when a `rootProcessInstanceKey` filter is actually
+                    // present — a `None` filter matches every row regardless,
+                    // so resolving here would force a parent-chain lookup for
+                    // every wait state before pagination for nothing (#977
+                    // review). The paged projection below still resolves roots
+                    // for the rows it returns.
+                    f.root_process_instance_key.is_none()
+                        || query::match_process_instance_key(
+                            &f.root_process_instance_key,
+                            &roots
+                                .root_process_instance_key(ws.process_instance_key)
+                                .to_string(),
+                        )
+                ) && query::match_element_id(&f.element_id, &ws.element_id)
+                    && query::match_wait_state_element_type(&f.element_type, &ws.element_type)
+                    && query::match_wait_state_type(
+                        &f.wait_state_type,
+                        wait_state_type_of(&ws.details),
+                    )
+            }
+        };
+        let project = |ws: WaitState| {
+            // `bpmnProcessId` is the owning instance's process id; resolved
+            // only for the returned page, like the root key.
+            let bpmn_process_id = self
+                .store
+                .process_instance(ws.process_instance_key)
+                .map(|pi| pi.process_id)
+                .unwrap_or_default();
+            models::ElementInstanceWaitStateResult::new(
+                types::Nullable::Present(models::ProcessInstanceKey(
+                    roots
+                        .root_process_instance_key(ws.process_instance_key)
+                        .to_string(),
+                )),
+                models::ProcessInstanceKey(ws.process_instance_key.to_string()),
+                models::ElementInstanceKey(ws.element_instance_key.to_string()),
+                ws.element_id,
+                wait_state_element_type(&ws.element_type),
+                ws.tenant_id,
+                bpmn_process_id,
+                ws.details,
+            )
+        };
+
+        let page_request = body.as_ref().and_then(|q| q.page.as_ref());
+        let sort_requested = body
+            .as_ref()
+            .and_then(|q| q.sort.as_ref())
+            .is_some_and(|s| !s.is_empty());
+
+        // #3756: in the default order (no sort; the order is the
+        // `(elementInstanceKey, source key)` tiebreak) a first page or a
+        // forward cursor page is read as keyset pages of the open sources,
+        // through their wait-order indexes on the pooled read connections:
+        // the read is O(page), not O(open wait states), and each chunk
+        // releases its connection before the next one is taken.
+        if !sort_requested
+            && let Some((after, limit)) =
+                page_or_400!(query::keyset_window::<(u64, u64)>(page_request), Resp)
+        {
+            let kinds = wait_kinds(&wants);
+            let instances = scope.as_deref();
+            let mut items: Vec<WaitState> = Vec::new();
+            let mut cursor = after;
+            let mut more = false;
+            // The first chunk is the page plus its look-ahead row; a residual
+            // filter that rejects rows widens later chunks (bounded).
+            let mut chunk = limit.saturating_add(1);
+            loop {
+                let rows = self
+                    .store
+                    .open_waits_page(&readstore::OpenWaitQuery {
+                        instances,
+                        kinds,
+                        after: cursor,
+                        limit: chunk,
+                    })
+                    .map_err(|_| ())?;
+                let exhausted = rows.len() < chunk;
+                for row in rows {
+                    cursor = Some(row.order_key());
+                    let Some(ws) = self.wait_state_of(row, kinds) else {
+                        continue;
+                    };
+                    if !matches(&ws) {
+                        continue;
+                    }
+                    if items.len() == limit {
+                        more = true;
+                        break;
+                    }
+                    items.push(ws);
+                }
+                if more || exhausted {
+                    break;
+                }
+                chunk = chunk
+                    .saturating_mul(2)
+                    .min(WAIT_STATE_MAX_CHUNK.max(limit + 1));
+            }
+            // Exact total from the narrow index counts when SQL selects
+            // exactly the matches; otherwise counting would need the full
+            // scan this path avoids, so the total is the lower bound seen,
+            // flagged by `hasMoreTotalItems`.
+            let (total, has_more_total) = if wait_filter_is_exact(filter) {
+                let total = self
+                    .store
+                    .count_open_waits(instances, kinds)
+                    .map_err(|_| ())?;
+                (i64::try_from(total).unwrap_or(i64::MAX), false)
+            } else {
+                residual_page_total(items.len(), more, after.is_some())
+            };
+            let mut response = query::page_response(
+                total,
+                items
+                    .first()
+                    .map(|ws| (ws.element_instance_key, ws.source_key)),
+                items
+                    .last()
+                    .map(|ws| (ws.element_instance_key, ws.source_key)),
+            );
+            response.has_more_total_items = has_more_total;
+            let items = items.into_iter().map(project).collect();
+            return Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(
+                models::ElementInstanceWaitStateQueryResult::new(response, items),
+            ));
+        }
+
+        // Push the key scope into the read (#3634, #3643): a
+        // `processInstanceKey` / `elementInstanceKey` / `rootProcessInstanceKey`
+        // equality (or `$in`) filter reads only the named instances' (or root
+        // trees') rows through the `instance_key` indexes instead of every
+        // open wait state. The post-collection filter below still applies the
+        // full predicate, so this only narrows what is read, never the result.
+        let states: Vec<WaitState> = match scope {
+            Some(instances) => instances
+                .into_iter()
+                .flat_map(|k| self.collect_wait_states(&wants, Some(k)))
+                .collect(),
+            None => self.collect_wait_states(&wants, None),
+        };
+        let mut matched: Vec<WaitState> = states.into_iter().filter(|ws| matches(ws)).collect();
+
+        // Sort by the requested fields (the shared search sort); the element
+        // instance key tiebreaks, so the default (no sort) order is unchanged
+        // and cursor pagination stays stable.
+        let sort = query::sort_keys(
+            body.as_ref().and_then(|q| q.sort.as_ref()),
+            |r: &models::ElementInstanceWaitStateQuerySortRequest| (r.field.clone(), r.order),
+        );
+        query::sort_items(
+            &mut matched,
+            &sort,
+            |ws, field| match field {
+                "processInstanceKey" => query::SortVal::Num(ws.process_instance_key as i128),
+                "rootProcessInstanceKey" => query::SortVal::Num(
+                    roots.root_process_instance_key(ws.process_instance_key) as i128,
+                ),
+                "elementId" => query::SortVal::Str(ws.element_id.clone()),
+                "elementInstanceKey" => query::SortVal::Num(ws.element_instance_key as i128),
+                _ => query::SortVal::Num(ws.element_instance_key as i128),
+            },
+            |ws| (ws.element_instance_key, ws.source_key),
+        );
+        let sorted: Vec<((u64, u64), WaitState)> = matched
+            .into_iter()
+            .map(|ws| ((ws.element_instance_key, ws.source_key), ws))
+            .collect();
+        let page = page_or_400!(query::paginate(sorted, page_request), Resp);
+        let items: Vec<models::ElementInstanceWaitStateResult> =
+            page.items.into_iter().map(project).collect();
+
+        Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(
+            models::ElementInstanceWaitStateQueryResult::new(page.response, items),
+        ))
+    }
+
+    /// `POST /v2/agent-instances/search` — filter, sort and paginate agent
+    /// instances from the S4 read model (mirrors `search_element_instances_impl`).
+    pub(crate) async fn search_agent_instances_impl(
+        &self,
+        body: &Option<models::AgentInstanceSearchQuery>,
+    ) -> Result<apis::agent_instance::SearchAgentInstancesResponse, ()> {
+        use apis::agent_instance::SearchAgentInstancesResponse as Resp;
+
+        // The search reads SQLite synchronously and waits on each shard's
+        // search-connection mutex, so it runs on a blocking worker, never on a
+        // Tokio worker (#3398): a burst of searches cannot starve unrelated
+        // routes. The semaphore bounds how many blocking workers it occupies,
+        // and a search whose client disconnects while queued never runs.
+        static AGENT_SEARCH_PERMITS: tokio::sync::Semaphore =
+            tokio::sync::Semaphore::const_new(AGENT_SEARCH_CONCURRENCY);
+        let body = body.clone();
+        let result = Arc::clone(&self.store)
+            .agent_search_cancellable(
+                &AGENT_SEARCH_PERMITS,
+                move |snapshot| {
+                    // Only the SQL-bound page runs inside the shard snapshots.
+                    Ok(nanobpmn_search::agent::search_agent_instance_page(
+                        body.as_ref(),
+                        |pushdown| snapshot.summaries(pushdown),
+                        |keys| snapshot.by_keys(keys),
+                    ))
+                },
+                // The REST projection runs after they are released (#3657),
+                // still on the blocking worker.
+                |page| {
+                    page.and_then(|page| {
+                        page.into_result()
+                            .map_err(nanobpmn_search::SearchError::Projection)
+                    })
+                },
+            )
+            .await
+            .map_err(|_| ())?
+            .ok_or(())?;
+        let result = match result {
+            Ok(result) => result,
+            Err(nanobpmn_search::SearchError::InvalidCursor(e)) => {
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    crate::invalid_cursor_problem(&e),
+                ));
+            }
+            Err(_) => return Err(()),
+        };
+        Ok(Resp::Status200_TheAgentInstanceSearchResult(result))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{is_canonical_key, residual_page_total};
+
+    #[test]
+    fn only_canonical_decimal_keys_are_exact() {
+        assert!(is_canonical_key("123"));
+        assert!(is_canonical_key("0"));
+        assert!(!is_canonical_key("000123"));
+        assert!(!is_canonical_key("+123"));
+        assert!(!is_canonical_key(""));
+        assert!(!is_canonical_key("12a"));
+    }
+
+    #[test]
+    fn residual_total_is_a_lower_bound_after_a_cursor() {
+        // Final forward page of eight matches at limit 3: two seen, none
+        // after, but six on earlier pages — the total is not exact.
+        assert_eq!(residual_page_total(2, false, true), (2, true));
+        assert_eq!(residual_page_total(3, true, false), (4, true));
+        assert_eq!(residual_page_total(2, false, false), (2, false));
+    }
+}

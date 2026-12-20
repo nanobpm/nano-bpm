@@ -450,7 +450,7 @@ pub fn new_document(
         )));
     }
     if let Some(k) = &process_instance_key
-        && k.parse::<i64>().is_err()
+        && !is_long_key(k)
     {
         return Err(DocumentError::InvalidInput(format!(
             "processInstanceKey '{k}' is not a valid key."
@@ -473,6 +473,21 @@ pub fn new_document(
         process_instance_key,
         custom_properties: meta.custom_properties.unwrap_or_default(),
     })
+}
+
+/// Longest `LongKey` (spec/keys.yaml `maxLength`).
+pub const MAX_LONG_KEY_LEN: usize = 25;
+
+/// `LongKey` (spec/keys.yaml): `^-?[0-9]+$`, at most [`MAX_LONG_KEY_LEN`]
+/// characters, and within the signed 64-bit (Java `long`) range. Parsing as
+/// `i64` alone also admits `+5` and arbitrarily many leading zeros, which the
+/// schema rejects.
+pub fn is_long_key(k: &str) -> bool {
+    let digits = k.strip_prefix('-').unwrap_or(k);
+    k.len() <= MAX_LONG_KEY_LEN
+        && !digits.is_empty()
+        && digits.bytes().all(|b| b.is_ascii_digit())
+        && k.parse::<i64>().is_ok()
 }
 
 /// `ProcessDefinitionId` (spec/identifiers.yaml): `^[\p{L}_][\p{L}\p{N}_\-\.]*$`.

@@ -7,8 +7,8 @@
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::{
-    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, fanout,
-    fanout_budget, gate_activated, install_stage, limit_error_message, message_start_lock,
+    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, exporting_phase,
+    fanout, fanout_budget, gate_activated, install_stage, limit_error_message, message_start_lock,
     migration, opens_start_chain, publication_decision, resource_deletion, start_admission,
     start_dispatch, start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
     RunToCompletion, Step, StepDriver,
@@ -461,6 +461,8 @@ impl Engine {
         }
         self.buffer_scan_from = 0;
         self.pending_lock_releases.clear();
+        self.deferred_drain_memo = (0, 0);
+        self.deferred_drain_drops = 0;
         self.buffer_requeue.clear();
         self.pending_correlation_ack = None;
         self.buffer_candidates.clear();
@@ -767,6 +769,38 @@ impl Engine {
                     self.emit(&mut log, Event::ClusterVariableDeleted { tenant_id, name });
                 } else if !distributed {
                     return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
+                }
+                // else: an idempotent fan-out copy, already absent here.
+            }
+
+            Command::CreateGlobalTaskListener {
+                listener,
+                distributed,
+            } => {
+                // Zeebe `GlobalListenerCreateProcessor`: a duplicate id is
+                // rejected on the authoritative partition; a distributed copy
+                // upserts the already-validated record.
+                if !distributed && self.state.global_task_listeners.get(&listener.id).is_some() {
+                    return Err(EngineError::GlobalTaskListenerAlreadyExists { id: listener.id });
+                }
+                self.emit(&mut log, Event::GlobalTaskListenerCreated { listener });
+            }
+
+            Command::UpdateGlobalTaskListener { mut listener } => {
+                // The source is fixed at creation; captured in the committing
+                // turn so the event carries the complete post-update record.
+                let Some(existing) = self.state.global_task_listeners.get(&listener.id) else {
+                    return Err(EngineError::GlobalTaskListenerNotFound { id: listener.id });
+                };
+                listener.source = existing.source;
+                self.emit(&mut log, Event::GlobalTaskListenerUpdated { listener });
+            }
+
+            Command::DeleteGlobalTaskListener { id, distributed } => {
+                if self.state.global_task_listeners.get(&id).is_some() {
+                    self.emit(&mut log, Event::GlobalTaskListenerDeleted { id });
+                } else if !distributed {
+                    return Err(EngineError::GlobalTaskListenerNotFound { id });
                 }
                 // else: an idempotent fan-out copy, already absent here.
             }
@@ -1245,6 +1279,7 @@ impl Engine {
                         update: None,
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1265,6 +1300,7 @@ impl Engine {
                             user_task_key,
                             instance_key,
                             assignee: Some(assignee),
+                            assigned_at: self.assignment_instant(),
                         },
                     );
                 }
@@ -1299,6 +1335,7 @@ impl Engine {
                         update: None,
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1319,6 +1356,7 @@ impl Engine {
                             user_task_key,
                             instance_key,
                             assignee: None,
+                            assigned_at: self.assignment_instant(),
                         },
                     );
                 }
@@ -1371,6 +1409,7 @@ impl Engine {
                         }),
                         variables: std::collections::BTreeMap::new(),
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -1438,6 +1477,7 @@ impl Engine {
                         update: None,
                         variables,
                         corrections: crate::model::UserTaskCorrections::default(),
+                        chain: Vec::new(),
                     };
                     for event in self.start_task_listener_chain(
                         user_task_key,
@@ -3159,7 +3199,22 @@ impl Engine {
                         .state
                         .message_start_locks
                         .get(&process_id)
-                        .is_some_and(|m| m.contains_key(&correlation_key));
+                        .is_some_and(|m| m.contains_key(&correlation_key))
+                        // #3645 (r4979433946): a pending drain reserves the
+                        // queue, so a publication never overtakes the older
+                        // deferred starts still behind its dead prefix.
+                        // r4980592719: only while the queue still holds
+                        // entries — expiry may empty it between chunks,
+                        // leaving a stale drain that reserves nothing.
+                        || (self
+                            .state
+                            .deferred_start_drain_pending(&process_id, &correlation_key)
+                            && self
+                                .state
+                                .message_start_deferred
+                                .get(&process_id)
+                                .and_then(|m| m.get(&correlation_key))
+                                .is_some_and(|q| !q.is_empty()));
                     let decision = message_start_lock::publish_decision(
                         correlation_key.is_empty(),
                         lock_held,
@@ -5839,6 +5894,12 @@ impl Engine {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
                 }
             }
+            Command::SetExportingPhase { phase } => {
+                // Idempotent (#3276): a repeat of the current phase is a no-op.
+                if exporting_phase::phase_changes(self.state.exporting_phase, phase) {
+                    self.emit(&mut log, Event::ExportingPhaseSet { phase });
+                }
+            }
             Command::ActivateDeploymentInstallStaging {} => {
                 // One-way (#2387): the latch is recorded once; a repeat is a
                 // no-op, so a re-proposal after a lost ack is harmless.
@@ -6151,6 +6212,7 @@ impl Engine {
                 continue;
             }
             self.debug_assert_join_bookkeeping_coherent(log);
+            self.drain_watch.settle();
             return None;
         }
     }
@@ -7064,7 +7126,7 @@ impl Engine {
                 let instance_key = task.instance_key;
                 let element_instance_key = task.element_instance_key;
                 let element_id = task.element_id.clone();
-                let listeners = self.task_listeners_of(instance_key, &element_id, event_type);
+                let listeners = self.in_flight_task_listeners(user_task_key, event_type);
                 match listeners.get(index).cloned() {
                     Some(listener) => (
                         vec![self.mint_task_listener_job(
@@ -7480,7 +7542,34 @@ impl Engine {
         // (soft) activation is unreplicated by design (ADR 0002), so an
         // UNSTAMPED soft job records NO deadline — never read the replica-local
         // soft lock here, or replicas diverge.
-        let event = match event {
+        let delivery_key = if Self::needs_delivery_key(&event) {
+            self.mint_key()
+        } else {
+            0
+        };
+        let event = self.normalize_emission(event, delivery_key);
+        self.emit_normalized(log, event);
+    }
+
+    /// Whether [`Self::emit`] mints a delivery key for `event` (#1497): a
+    /// routable `MessageSubscriptionClosing` not yet carrying one.
+    pub(super) fn needs_delivery_key(event: &Event) -> bool {
+        matches!(
+            event,
+            Event::MessageSubscriptionClosing {
+                delivery_key: 0,
+                ..
+            }
+        )
+    }
+
+    /// The record [`Self::emit`] journals for `event` — terminal deadlines,
+    /// audit references and the delivery key (`delivery_key`, minted by the
+    /// caller when [`Self::needs_delivery_key`]) applied. The single
+    /// normalisation shared by `emit` and the byte-sizing of a teardown
+    /// before it runs (#3589), so the two cannot drift.
+    pub(super) fn normalize_emission(&self, event: Event, delivery_key: Key) -> Event {
+        match event {
             Event::JobCompleted {
                 job_key,
                 instance_key,
@@ -7568,10 +7657,16 @@ impl Engine {
                 element_id,
                 message_name,
                 correlation_key,
-                delivery_key: self.mint_key(),
+                delivery_key,
             },
             other => other,
-        };
+        }
+    }
+
+    /// [`Self::emit`] for an already-normalised record: applies it and runs
+    /// its side effects (agent-history settlement, agent cleanup, lock
+    /// release).
+    fn emit_normalized(&mut self, log: &mut Vec<Event>, event: Event) {
         let resolution = match &event {
             Event::JobCompleted {
                 job_key,
@@ -7626,6 +7721,7 @@ impl Engine {
             }
         }
         let ended = event.terminal_instance_key();
+        self.note_drain_candidate(&event, resolution.as_ref().map(|r| r.1));
         let verify_spill_index = self.spill_index_test_baseline();
         let scope_watch = self.scope_watch_before(&event);
         self.stranded_before_apply(&event);
@@ -7645,6 +7741,43 @@ impl Engine {
         }
         if let Some((instance_key, job_key, lease, commit)) = resolution {
             self.settle_job_history(log, instance_key, job_key, &lease, commit);
+        }
+    }
+
+    /// Marks the element instance an incident resolution or a job settlement
+    /// acts on as a drain candidate (#3562). The drain sweep skips a
+    /// sub-process parked on an incident or hosting a job, so lifting either
+    /// can make it newly drained without any scope change the watch observes.
+    fn note_drain_candidate(&mut self, event: &Event, settled_job: Option<Key>) {
+        // A resumed instance was skipped by every sweep while suspended, so
+        // anything drained meanwhile was never swept: fall back to the full
+        // scan for it in this window.
+        if let Event::ProcessInstanceResumed { instance_key } = event {
+            self.drain_watch.untrack(*instance_key);
+            return;
+        }
+        let target = match (event, settled_job) {
+            (
+                Event::IncidentResolved {
+                    incident_key,
+                    instance_key,
+                    ..
+                },
+                _,
+            ) => self
+                .state
+                .incidents
+                .get(incident_key)
+                .map(|i| (*instance_key, i.element_instance_key)),
+            (_, Some(job_key)) => self
+                .state
+                .jobs
+                .get(&job_key)
+                .map(|j| (j.instance_key, j.element_instance_key)),
+            _ => None,
+        };
+        if let Some((instance_key, element_instance_key)) = target {
+            self.drain_watch.note(instance_key, element_instance_key);
         }
     }
 

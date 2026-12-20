@@ -113,6 +113,8 @@ impl Gen {
         // #2404: the post-latch corpus also latches the start-dispatch
         // acknowledgement protocol, exactly as the runner replays it.
         engine.set_start_dispatch_ack(runtime.event_gateway_runtime());
+        // #3080: and names an identical redeployment's reused definition.
+        engine.set_deployment_reused_definition(runtime.event_gateway_runtime());
         Self {
             engine,
             now: T0,
@@ -479,7 +481,7 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         .connect("calc", "e")
         .build()
         .expect("floats");
-    g.push(Command::DeployProcess(floats));
+    g.push(Command::DeployProcess(floats.clone()));
 
     let timers = ProcessBuilder::new("timers")
         .start_event("s")
@@ -1353,6 +1355,13 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "tenant_id": null, "name": "region", "distributed": false
     }}));
     g.push(Command::SetLenientCompletion { lenient: true });
+    // #3276: the replicated exporting phase (pause, then resume).
+    g.push(Command::SetExportingPhase {
+        phase: nanobpmn_engine_core::ExportingPhase::Paused,
+    });
+    g.push(Command::SetExportingPhase {
+        phase: nanobpmn_engine_core::ExportingPhase::Exporting,
+    });
     // #2387: the staged-install upgrade latch (one-way, idempotent).
     g.push(Command::ActivateDeploymentInstallStaging {});
     g.push(Command::ActivateDeploymentInstallStaging {});
@@ -1697,6 +1706,41 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     g.push_json(json!({"SettleStartInstanceDispatch": {
         "delivery_key": nanobpmn_engine_core::compose_key(1, 2404)
     }}));
+
+    // #3277: global user-task listener CRUD (replicated configuration).
+    g.scenario("global-task-listeners");
+    g.push_json(json!({"CreateGlobalTaskListener": {
+        "listener": {"id": "audit", "jobType": "audit-job", "eventTypes": ["all"],
+            "retries": 3, "afterNonGlobal": false, "priority": 5, "source": "API"},
+        "distributed": false
+    }}));
+    g.push_json(json!({"UpdateGlobalTaskListener": {
+        "listener": {"id": "audit", "jobType": "audit-job-2", "eventTypes": ["completing"],
+            "retries": 1, "afterNonGlobal": true, "priority": 0, "source": "API"}
+    }}));
+    g.push_json(json!({"DeleteGlobalTaskListener": {"id": "audit", "distributed": false}}));
+
+    // ---- Identical redeployment (#3080) -------------------------------------
+    // Redeploying the unchanged `floats` process (never revised) emits no `ProcessDeployed`.
+    // Under the replicated `deployment-reused-definition-v1` mark (the
+    // post-latch corpus) its `DeploymentCreated` names the reused definition;
+    // in the pre-latch corpus head journals exactly the previous release's
+    // record. Last in the corpus, so the key it mints shifts no other entry.
+    g.scenario("identical-redeployment");
+    let marked = g.engine.deployment_reused_definition();
+    let redeploy = g.push(Command::DeployProcess(floats));
+    if g.exclude.is_empty() {
+        let reused = find(
+            &redeploy,
+            "DeploymentCreated",
+            "reused_process_definition_key",
+        );
+        assert_eq!(
+            reused.is_some(),
+            marked,
+            "only a marked identical redeployment names its definition: {redeploy:?}"
+        );
+    }
 
     let outcomes = std::mem::take(&mut g.outcomes);
     let labels = std::mem::take(&mut g.labels);
