@@ -19785,10 +19785,18 @@ impl ServerImpl {
         let (events, commit) = self
             .engine
             .by_key(key)
-            .with(move |journal| {
+            // #3850: `try_with`, not `with` — a dead engine actor answers the
+            // retryable 503 instead of unwinding this request task.
+            .try_with(move |journal| {
                 journal.apply_command_ref_at(command, now_millis(), operation_reference)
             })
             .await
+            .ok_or_else(|| {
+                (
+                    503,
+                    "the partition engine is unavailable; retry the request".to_string(),
+                )
+            })?
             .map_err(|error| crate::raft::engine_error_status(&error))?;
         // Mirror the Raft path: wait for durability, then route any
         // cross-partition subscription follow-ups the command produced and record
@@ -45289,6 +45297,10 @@ mod process_instance_deletion_tests;
 /// `POST /v2/resources/{resourceKey}/deletion` (#1954).
 #[cfg(test)]
 mod resource_deletion_tests;
+
+/// #3850: non-Raft commands on a dead engine actor answer 503.
+#[cfg(test)]
+mod dead_actor_command_tests;
 
 /// Definition a correlated subscription is reported against (#2045): the
 /// consumption-time snapshot when its definition still resolves, else the
