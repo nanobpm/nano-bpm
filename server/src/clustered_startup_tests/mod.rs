@@ -23189,6 +23189,62 @@ async fn handoff_is_withheld_when_an_existing_receivers_reservation_fails() {
     .await;
 }
 
+/// #3479 review: a returning owner that already formed epoch 2 itself (a
+/// fresh promotion before a restart) must not inherit the incumbent's
+/// epoch-1 group as `(2, owner)` again: it reserves past its own watermark,
+/// and the hand-off names that higher epoch on both sides.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn handoff_steps_past_a_lineage_the_requester_already_formed() {
+    let (node0, node1, node2, mut handles, owner_addr) = boot_handoff_incumbent().await;
+    node0.promotion_formed_epoch.lock().unwrap().insert(0, 2);
+    node1.handle_handoff_request(0, 0, owner_addr).await;
+    let mut leads = false;
+    for _ in 0..300 {
+        if node0.i_lead_raft(0) {
+            leads = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(leads, "the returning owner inherits the group");
+    assert_eq!(
+        node1.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((3, 0)),
+        "the incumbent fences the hand-off above the owner's formed epoch"
+    );
+    assert_eq!(
+        node0.promotion_epoch.lock().unwrap().get(&0).copied(),
+        Some((3, 0)),
+        "the owner adopts the higher hand-off epoch"
+    );
+    for node in [&node0, &node1, &node2] {
+        for p in 0..3u64 {
+            if let Some(part) = node.raft_registry().get(p) {
+                part.raft.shutdown().await.ok();
+            }
+        }
+    }
+    for h in handles.drain(..) {
+        h.abort();
+    }
+}
+
+#[test]
+fn handoff_reservation_epoch_steps_past_formed_and_reuses_own_reservation() {
+    // Nothing formed, or formed below the offer: take the offer.
+    assert_eq!(crate::handoff_reservation_epoch(2, None, None), 2);
+    assert_eq!(crate::handoff_reservation_epoch(2, Some(1), None), 2);
+    // Formed at or above the offer (fresh promotion, then restart): step past.
+    assert_eq!(crate::handoff_reservation_epoch(2, Some(2), None), 3);
+    assert_eq!(crate::handoff_reservation_epoch(2, Some(5), Some(4)), 6);
+    // An idempotent retry of our own reservation reuses it.
+    assert_eq!(crate::handoff_reservation_epoch(2, Some(3), Some(3)), 3);
+    assert_eq!(
+        crate::handoff_reservation_epoch(2, Some(u64::MAX), None),
+        u64::MAX
+    );
+}
+
 /// #3479 review: a requester that does not advertise
 /// `FEATURE_HANDOFF_RESERVATION` (a mixed-version cluster) cannot confirm its
 /// reservation, so the incumbent declines the hand-off rather than fall back

@@ -2640,6 +2640,10 @@ pub struct ServerImpl {
     /// epoch)`. Cleared when a hand-off for the partition starts, so only a
     /// confirmation for THIS attempt lets `perform_handoff` transfer the vote.
     handoff_reserved: Arc<std::sync::Mutex<std::collections::HashMap<u64, (u64, u64)>>>,
+    /// Requester side (#3479 review): the hand-off epoch this node last
+    /// reserved per partition, so a retry of the same hand-off reuses it
+    /// instead of stepping past its own reservation.
+    handoff_reservation: Arc<std::sync::Mutex<std::collections::HashMap<u64, u64>>>,
     /// Test hook: make the requester's durable hand-off reservation fail.
     #[cfg(test)]
     fail_handoff_reservation: Arc<std::sync::atomic::AtomicBool>,
@@ -3477,6 +3481,7 @@ impl ServerImpl {
                 .unwrap_or(false),
             handoff_gated: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             handoff_reserved: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
+            handoff_reservation: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             #[cfg(test)]
             fail_handoff_reservation: Arc::new(std::sync::atomic::AtomicBool::new(false)),
             handoff_write_pause_ms: Arc::new(std::sync::atomic::AtomicU64::new(
@@ -27528,11 +27533,16 @@ impl ServerImpl {
         // caught-up receiver whose reservation failed never confirms, so the
         // vote is never transferred to a node a restart could let reuse the
         // hand-off lineage.
-        let reserved_epoch = incumbent_epoch.saturating_add(1);
+        // The requester may reserve ABOVE `incumbent + 1` when it already
+        // formed that lineage itself (a fresh promotion before a restart): the
+        // hand-off then names the requester's higher epoch, never a reused one.
+        let min_epoch = incumbent_epoch.saturating_add(1);
         let confirm_deadline = std::time::Instant::now() + self.handoff_catchup_ceiling();
-        loop {
-            if self.handoff_reservation_confirmed(partition, requester_node, reserved_epoch) {
-                break;
+        let new_epoch = loop {
+            if let Some(e) =
+                self.handoff_reservation_confirmed(partition, requester_node, min_epoch)
+            {
+                break e;
             }
             if !self.i_lead_raft(partition) {
                 return Err((false, "lost leadership awaiting reservation".to_string()));
@@ -27544,14 +27554,12 @@ impl ServerImpl {
                 ));
             }
             tokio::time::sleep(HANDOFF_LAG_POLL).await;
-        }
-        // Durably reserve the hand-off identity `(incumbent + 1, requester)`
+        };
+        // Durably reserve the hand-off identity `(new_epoch, requester)`
         // BEFORE it can become active (#3479 review): fail closed if the
         // formed-epoch watermark cannot be persisted, so no restart can let a
         // fresh self-promotion reuse the epoch the inherited log carries.
-        if let Err(e) =
-            self.note_assigned_promotion_epoch(partition, incumbent_epoch.saturating_add(1))
-        {
+        if let Err(e) = self.note_assigned_promotion_epoch(partition, new_epoch) {
             return Err((false, format!("persist hand-off promotion epoch: {e}")));
         }
         // Transfer the vote to the requester. retain=true demotes us to a learner
@@ -27563,9 +27571,8 @@ impl ServerImpl {
             let joint = part.in_joint_config();
             return Err((joint, format!("change_membership: {e}")));
         }
-        // Advance our fence to (incumbent + 1, requester) so a later stale
+        // Advance our fence to (new_epoch, requester) so a later stale
         // Promote/SolicitPromotions naming us can't re-adopt and undo the transfer.
-        let new_epoch = incumbent_epoch + 1;
         {
             let mut map = self
                 .promotion_epoch
@@ -27602,18 +27609,19 @@ impl ServerImpl {
         // not join as a receiver, so the incumbent's catch-up cannot complete
         // and the vote is never transferred to a node whose watermark a
         // restart could lose.
-        let reserved_epoch = incumbent_epoch.saturating_add(1);
-        let accepted = accepted
-            && self
-                .reserve_handoff_epoch(partition, reserved_epoch)
-                .is_ok();
-        if !accepted {
+        let reserved_epoch = if accepted {
+            self.reserve_handoff_epoch(partition, incumbent_epoch.saturating_add(1))
+                .ok()
+        } else {
+            None
+        };
+        let Some(reserved_epoch) = reserved_epoch else {
             self.handoff_pending
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .remove(&partition);
             return;
-        }
+        };
         // Rebuild as a receiver ONLY when we don't already have a receiver in
         // place: either we hold no member for the partition, or we still lead a
         // competing group (which would reject the incumbent's log). If we are
@@ -27655,9 +27663,11 @@ impl ServerImpl {
         }
     }
 
-    /// Requester side: durably reserve the hand-off promotion epoch (a test
-    /// hook can force the failure path).
-    fn reserve_handoff_epoch(&self, partition: u64, epoch: u64) -> std::io::Result<()> {
+    /// Requester side: durably reserve the hand-off promotion epoch, at least
+    /// `offered` but above any lineage this node already formed (#3479 review;
+    /// see [`handoff_reservation_epoch`]), and return it (a test hook can force
+    /// the failure path).
+    fn reserve_handoff_epoch(&self, partition: u64, offered: u64) -> std::io::Result<u64> {
         #[cfg(test)]
         if self
             .fail_handoff_reservation
@@ -27665,7 +27675,21 @@ impl ServerImpl {
         {
             return Err(std::io::Error::other("injected reservation failure"));
         }
-        self.note_assigned_promotion_epoch(partition, epoch)
+        let mut prior = self
+            .handoff_reservation
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut formed = self
+            .promotion_formed_epoch
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let marker = raft_log_dir_for(partition).map(|d| promotion_formed_epoch_marker(&d));
+        let retained =
+            restart_safe_formed_epoch(formed.get(&partition).copied(), marker.as_deref())?;
+        let epoch = handoff_reservation_epoch(offered, retained, prior.get(&partition).copied());
+        record_assigned_promotion_epoch(&mut formed, partition, epoch, marker.as_deref())?;
+        prior.insert(partition, epoch);
+        Ok(epoch)
     }
 
     /// Incumbent side: the returning owner `requester_node` confirmed it
@@ -27687,19 +27711,19 @@ impl ServerImpl {
             .insert(partition, (requester_node, epoch));
     }
 
-    /// Whether `requester_node` confirmed reserving exactly `epoch` for the
-    /// in-flight hand-off of `partition`.
+    /// The epoch `requester_node` confirmed reserving for the in-flight
+    /// hand-off of `partition`, if it is at least `min_epoch`.
     fn handoff_reservation_confirmed(
         &self,
         partition: u64,
         requester_node: u64,
-        epoch: u64,
-    ) -> bool {
+        min_epoch: u64,
+    ) -> Option<u64> {
         self.handoff_reserved
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(&partition)
-            .is_some_and(|&(r, e)| r == requester_node && e == epoch)
+            .and_then(|&(r, e)| (r == requester_node && e >= min_epoch).then_some(e))
     }
 
     /// Whether `requester_node` advertises
@@ -44258,6 +44282,25 @@ fn record_assigned_promotion_epoch(
     match marker {
         Some(marker) => persist_promotion_formed_epoch(marker, target),
         None => Ok(()),
+    }
+}
+
+/// The hand-off epoch a requester reserves (#3479 review): the incumbent's
+/// `offered` epoch (`incumbent + 1`), unless the requester's retained
+/// formed-epoch watermark already reaches it. Then the requester formed that
+/// lineage itself (a fresh promotion before a restart), so it steps past it,
+/// except when the watermark is its own earlier reservation for this hand-off
+/// (an idempotent retry reuses it).
+fn handoff_reservation_epoch(offered: u64, retained: Option<u64>, prior: Option<u64>) -> u64 {
+    match retained {
+        Some(w) if w >= offered => {
+            if prior == Some(w) {
+                w
+            } else {
+                w.saturating_add(1)
+            }
+        }
+        _ => offered,
     }
 }
 
