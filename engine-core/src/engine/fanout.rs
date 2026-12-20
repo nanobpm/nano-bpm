@@ -136,13 +136,56 @@ impl Engine {
         if self.state.pending_fanouts.is_empty() {
             return false;
         }
+        self.scope_teardown_halts_through_callers(instance_key, element_instance_key, None)
+    }
+
+    /// The one halt check shared by command, signal and whole-instance
+    /// admission (#3612 review): element `element_instance_key` of
+    /// `instance_key` is halted when a pending scope teardown covers it
+    /// directly, or covers the call activity that (transitively) called its
+    /// instance. A callee the teardown has not registered yet (a byte or
+    /// record cap cut the chunk) is thus halted too and cannot complete
+    /// between chunks. `skip_subscription` is the signal recipient whose own
+    /// teardown continuation is judged by the caller instead.
+    fn scope_teardown_halts_through_callers(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+        skip_subscription: Option<Key>,
+    ) -> bool {
+        let mut current = Some((instance_key, element_instance_key));
+        let mut hops = 0usize;
+        while let Some((ik, eik)) = current {
+            if self.scope_teardown_halts_directly(ik, eik, skip_subscription) {
+                return true;
+            }
+            hops = hops.saturating_add(1);
+            if hops > self.state.instances.len() {
+                return false;
+            }
+            current = self.state.instances.get(&ik).and_then(|i| {
+                i.parent_process_instance_key
+                    .zip(i.parent_element_instance_key)
+            });
+        }
+        false
+    }
+
+    fn scope_teardown_halts_directly(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+        skip_subscription: Option<Key>,
+    ) -> bool {
         self.state.pending_fanouts.values().any(|c| match c {
             state::FanoutContinuation::ScopeTeardown {
                 instance_key: ik,
                 scope_element_instance_key: scope,
+                subscription_key,
                 ..
             } => {
-                *ik == instance_key
+                Some(*subscription_key) != skip_subscription
+                    && *ik == instance_key
                     && (*scope == element_instance_key
                         || self.is_ancestor_element_instance(
                             instance_key,
@@ -161,40 +204,39 @@ impl Engine {
     /// broadcast that started the teardown (#3559 review): another
     /// same-name broadcast must not take the trigger out from under it.
     fn signal_recipient_halted(&self, s: &state::SignalSubscription, broadcast: Key) -> bool {
-        self.state.pending_fanouts.values().any(|c| match c {
-            state::FanoutContinuation::ScopeTeardown {
-                instance_key,
-                scope_element_instance_key: scope,
-                subscription_key,
-                signal_key,
-                ..
-            } => {
-                if *subscription_key == s.key {
-                    return *signal_key != 0 && *signal_key != broadcast;
-                }
-                *instance_key == s.instance_key
-                    && (*scope == s.element_instance_key
-                        || self.is_ancestor_element_instance(
-                            s.instance_key,
-                            *scope,
-                            s.element_instance_key,
-                        ))
-            }
-            _ => false,
-        })
+        let own = self.state.pending_fanouts.values().any(|c| {
+            matches!(c, state::FanoutContinuation::ScopeTeardown {
+                subscription_key, signal_key, ..
+            } if *subscription_key == s.key && *signal_key != 0 && *signal_key != broadcast)
+        });
+        own || self.scope_teardown_halts_through_callers(
+            s.instance_key,
+            s.element_instance_key,
+            Some(s.key),
+        )
     }
 
-    /// Whether `instance_key` has any same-instance scope teardown pending
-    /// (#3559). Whole-instance commands (modify, migrate) are rejected
+    /// Whether `instance_key` has any scope teardown pending (#3559): in the
+    /// instance itself, or halting the call activity that called it (#3612
+    /// review). Whole-instance commands (modify, migrate) are rejected
     /// while one is: they could recreate or move the halted elements.
     pub(super) fn scope_teardown_pending_in(&self, instance_key: Key) -> bool {
-        self.state.pending_fanouts.values().any(|c| {
+        let own = self.state.pending_fanouts.values().any(|c| {
             matches!(
                 c,
                 state::FanoutContinuation::ScopeTeardown { instance_key: ik, .. }
                     if *ik == instance_key
             )
-        })
+        });
+        own || self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| {
+                i.parent_process_instance_key
+                    .zip(i.parent_element_instance_key)
+            })
+            .is_some_and(|(pik, peik)| self.scope_teardown_halts(pik, peik))
     }
 
     /// Whether element instance `element_instance_key` of `instance_key`

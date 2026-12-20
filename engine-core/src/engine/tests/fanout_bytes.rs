@@ -2441,3 +2441,87 @@ fn a_fitting_scope_with_a_call_activity_is_not_double_charged() {
         assert!(engine.state().pending_fanouts.is_empty(), "{shape}");
     }
 }
+
+/// #3612 review (PRRT_kwDOS5PLLs7Gonkl): when the byte cap stops a scope
+/// teardown before it registers every callee, the callees it has not
+/// reached yet are still halted between chunks: their elements accept no
+/// command and fire no trigger, and whole-instance commands are refused,
+/// because the halt is inherited through the calling call activity.
+#[test]
+fn an_unregistered_callee_of_a_halted_scope_is_halted_between_chunks() {
+    let def = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .sub_process("sub", "sub_start")
+        .start_event("sub_start")
+        .parallel_gateway("fork")
+        .call_activity("call1", "wide-child")
+        .call_activity("call2", "wide-child")
+        .end_event("e1")
+        .end_event("e2")
+        .end_event("end")
+        .end_event("after")
+        .connect("start", "sub")
+        .connect("sub", "end")
+        .connect("sub_start", "fork")
+        .connect("fork", "call1")
+        .connect("fork", "call2")
+        .connect("call1", "e1")
+        .connect("call2", "e2")
+        .contained_in("sub_start", "sub")
+        .contained_in("fork", "sub")
+        .contained_in("call1", "sub")
+        .contained_in("call2", "sub")
+        .contained_in("e1", "sub")
+        .contained_in("e2", "sub")
+        .signal_boundary_event("sig", "sub", "all-clear")
+        .connect("sig", "after")
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(1);
+    engine.set_fanout_byte_budget(2 * 1024);
+    engine.set_fanout_teardown_continuations(true);
+    engine
+        .apply_command(Command::DeployProcess(wide_child()))
+        .unwrap();
+    engine.apply_command(Command::DeployProcess(def)).unwrap();
+    engine
+        .apply_command(Command::create_instance_with(
+            "await-signal",
+            BTreeMap::new(),
+        ))
+        .unwrap();
+    engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+    assert_eq!(scope_teardown_keys(&engine).len(), 1, "chunked");
+    let callees: Vec<Key> = engine
+        .state()
+        .instances
+        .iter()
+        .filter(|(_, i)| i.parent_process_instance_key.is_some())
+        .map(|(k, _)| *k)
+        .collect();
+    assert_eq!(callees.len(), 2);
+    let unregistered: Vec<Key> = callees
+        .iter()
+        .copied()
+        .filter(|k| !engine.cancel_is_pending(*k))
+        .collect();
+    assert!(
+        !unregistered.is_empty(),
+        "the cap leaves a callee unregistered (the interleaving under test)"
+    );
+    for callee in unregistered {
+        assert!(engine.scope_teardown_pending_in(callee), "{callee}");
+        let tasks: Vec<Key> = engine
+            .state()
+            .user_tasks
+            .values()
+            .filter(|t| t.instance_key == callee)
+            .map(|t| t.element_instance_key)
+            .collect();
+        assert!(!tasks.is_empty());
+        for eik in tasks {
+            assert!(engine.element_is_halted(callee, eik), "{callee}/{eik}");
+        }
+    }
+}
