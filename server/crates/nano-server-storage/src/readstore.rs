@@ -1569,6 +1569,23 @@ impl ReadModel {
             .sum()
     }
 
+    /// [`Self::reconcile_orphaned_active`], but the absence-strike settlement
+    /// of previously sweep-retired rows is limited to keys of the `collected`
+    /// partitions (#3723): an uncollected partition contributes nothing to
+    /// `live`, so its still-running rows must not accumulate strikes.
+    pub fn reconcile_orphaned_active_scoped(
+        &self,
+        candidates: &OrphanCandidates,
+        live: &std::collections::BTreeSet<Key>,
+        collected: &std::collections::BTreeSet<u64>,
+    ) -> usize {
+        self.shards
+            .iter()
+            .zip(candidates.per_shard.iter())
+            .map(|(s, keys)| s.reconcile_orphaned_active_scoped(keys, live, Some(collected)))
+            .sum()
+    }
+
     /// #3707 boot repair: routes each engine-live key to its owning shard and
     /// restores a `Completed` row the orphan sweep retired while the instance
     /// was still running. See [`ReadStore::restore_live_completed`].

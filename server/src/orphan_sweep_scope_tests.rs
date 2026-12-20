@@ -38,3 +38,14 @@ fn restore_delta_inverts_reconcile_delta() {
     assert_eq!(restore_inflight_delta(true, 3), 3);
     assert_eq!(restore_inflight_delta(false, 3), 0);
 }
+
+#[test]
+fn recovering_or_repair_pending_partitions_are_not_reconciled() {
+    // A recovery receiver awaiting the leader's snapshot has a diverged journal.
+    assert!(!partition_reconcile_ready(true, false));
+    // A recovered partition whose deferred `restore_live_completed` repair has
+    // not run yet must not be judged before its repair.
+    assert!(!partition_reconcile_ready(false, true));
+    assert!(!partition_reconcile_ready(true, true));
+    assert!(partition_reconcile_ready(false, false));
+}

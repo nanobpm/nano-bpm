@@ -3597,9 +3597,14 @@ fn sweep_retired_pending_sql() -> String {
 /// orphan sweep retired whose key is still absent from the engine's `live`
 /// set, and settles those that reach [`SWEEP_SETTLE_STRIKES`], making them
 /// authoritatively settled (and so evictable) like an engine terminal.
+///
+/// With `scope = Some(partitions)`, only rows whose key belongs to one of
+/// those partitions are judged (#3723): a partition whose live set was not
+/// collected contributes nothing to `live`, so its rows prove nothing.
 fn settle_absent_sweep_retired(
     tx: &rusqlite::Transaction,
     live: &std::collections::BTreeSet<Key>,
+    scope: Option<&std::collections::BTreeSet<u64>>,
 ) -> rusqlite::Result<()> {
     let retired: Vec<(i64, i64)> = {
         let mut stmt = tx.prepare(&sweep_retired_pending_sql())?;
@@ -3607,6 +3612,9 @@ fn settle_absent_sweep_retired(
         rows.collect::<rusqlite::Result<Vec<(i64, i64)>>>()?
     };
     for (k, strikes) in retired {
+        if scope.is_some_and(|scope| !scope.contains(&partition_of(k as Key))) {
+            continue;
+        }
         if live.contains(&(k as Key)) {
             if strikes > 1 {
                 tx.cexecute(
@@ -7567,6 +7575,19 @@ impl ReadStore {
         candidates: &[Key],
         live: &std::collections::BTreeSet<Key>,
     ) -> usize {
+        self.reconcile_orphaned_active_scoped(candidates, live, None)
+    }
+
+    /// [`Self::reconcile_orphaned_active`], with the settlement of earlier
+    /// sweep-retired rows limited to the `scope` partitions when given
+    /// (#3723): rows of a partition whose live set was not collected must not
+    /// accumulate absence strikes.
+    pub fn reconcile_orphaned_active_scoped(
+        &self,
+        candidates: &[Key],
+        live: &std::collections::BTreeSet<Key>,
+        scope: Option<&std::collections::BTreeSet<u64>>,
+    ) -> usize {
         let orphans: Vec<i64> = candidates
             .iter()
             .filter(|k| !live.contains(k))
@@ -7587,7 +7608,7 @@ impl ReadStore {
         // retention could never reclaim it; the long grace keeps a slow but
         // still-running instance restorable by its next activation. A row reactivated after `live` was captured is Active with
         // the marker cleared, so the `state`/marker guard leaves it alone.
-        if settle_absent_sweep_retired(&tx, live).is_err() {
+        if settle_absent_sweep_retired(&tx, live, scope).is_err() {
             return 0;
         }
         let completed = instance_state_code(ProcessInstanceState::Completed);
@@ -21881,6 +21902,55 @@ mod definition_xml_tests {
         assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
         assert!(store.process_instance(20).is_none());
         assert!(store.process_instance(21).is_some());
+    }
+
+    /// #3723: settlement of earlier sweep-retired rows is scoped to the
+    /// partitions whose live set was collected. A retired row on an
+    /// uncollected partition (absent from `live` only because its partition
+    /// was not read) never accumulates strikes, so it never becomes evictable
+    /// while its instance may still be running.
+    #[test]
+    fn scoped_settlement_skips_retired_rows_of_uncollected_partitions() {
+        let store = ReadStore::open(None).unwrap();
+        // Key 25 lives on partition 0 (a plain local key).
+        store.export(&[&created_event(25)]).unwrap();
+        // A newer genuine completion, kept by the `max_keep = 1` budget below.
+        store
+            .export(&[
+                &created_event(26),
+                &Event::ProcessInstanceCompleted { instance_key: 26 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let p0: std::collections::BTreeSet<u64> = [super::partition_of(25)].into_iter().collect();
+        // Retire it while its partition WAS collected.
+        assert_eq!(
+            store.reconcile_orphaned_active_scoped(
+                &store.active_instance_candidates(),
+                &none,
+                Some(&p0)
+            ),
+            1
+        );
+        // Many later sweeps that did NOT collect its partition: no strikes.
+        let other: std::collections::BTreeSet<u64> = [super::partition_of(25).wrapping_add(1)]
+            .into_iter()
+            .collect();
+        for _ in 0..2 * super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active_scoped(&[], &none, Some(&other));
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        // An empty scope (e.g. boot under Raft) never settles either.
+        let empty = std::collections::BTreeSet::new();
+        for _ in 0..2 * super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active_scoped(&[], &none, Some(&empty));
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        // Once its partition is collected again, absence counts as before.
+        for _ in 0..super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active_scoped(&[], &none, Some(&p0));
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
     }
 
     /// #3724 review: a live observation resets the absence count, so isolated
