@@ -566,6 +566,44 @@ impl DeepthiHandle {
         self.try_with_priority(Priority::High, f).await
     }
 
+    /// #3723 review: bounded [`try_with`](DeepthiHandle::try_with). Returns
+    /// `None` when the actor is dead OR has not STARTED the job within
+    /// `bound`. On timeout the queued job is cancelled before it can run, so a
+    /// caller holding a lifecycle lease may release it knowing the closure
+    /// will never execute later without that fence. If the job already began
+    /// when the bound elapses, it is waited for (it is running, not stalled in
+    /// the queue) so its effects stay inside the caller's lease.
+    pub async fn try_with_within<R, F>(&self, bound: std::time::Duration, f: F) -> Option<R>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
+        const PENDING: u8 = 0;
+        const RUNNING: u8 = 1;
+        const CANCELLED: u8 = 2;
+        let state = Arc::new(std::sync::atomic::AtomicU8::new(PENDING));
+        let job_state = Arc::clone(&state);
+        let mut fut = Box::pin(self.try_with_priority(Priority::High, move |journal| {
+            job_state
+                .compare_exchange(PENDING, RUNNING, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+                .then(|| f(journal))
+        }));
+        match tokio::time::timeout(bound, fut.as_mut()).await {
+            Ok(r) => r.flatten(),
+            Err(_) => {
+                if state
+                    .compare_exchange(PENDING, CANCELLED, Ordering::AcqRel, Ordering::Acquire)
+                    .is_ok()
+                {
+                    None
+                } else {
+                    fut.await.flatten()
+                }
+            }
+        }
+    }
+
     /// Fallible [`with_low`](DeepthiHandle::with_low): like
     /// [`try_with`](DeepthiHandle::try_with) but at [`Priority::Low`], for
     /// off-hot-path reads that must answer an error rather than panic when the
@@ -846,6 +884,37 @@ mod tests {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("condition not met within 3s");
+    }
+
+    /// #3723 review: a job still queued behind a stalled actor when the bound
+    /// elapses is cancelled and never runs after the caller gave up.
+    #[tokio::test]
+    async fn try_with_within_cancels_a_job_the_stalled_actor_never_started() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let stats = Arc::clone(h.stats());
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_journal| {
+            let _ = gate_rx.recv();
+        });
+        let ran = Arc::new(AtomicBool::new(false));
+        let ran2 = Arc::clone(&ran);
+        let r = h
+            .try_with_within(Duration::from_millis(50), move |_j| {
+                ran2.store(true, Ordering::SeqCst);
+            })
+            .await;
+        assert!(r.is_none(), "timed out");
+        gate_tx.send(()).expect("release gate");
+        h.spawn_job(|_journal| {});
+        wait_until(|| stats.jobs.load(Ordering::Relaxed) >= 3);
+        assert!(
+            !ran.load(Ordering::SeqCst),
+            "cancelled job must not run late"
+        );
+        assert_eq!(
+            h.try_with_within(Duration::from_secs(5), |_j| 7).await,
+            Some(7)
+        );
     }
 
     /// #1855: a caller cancelled before its reply is delivered must not let the

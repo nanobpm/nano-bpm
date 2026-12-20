@@ -29530,8 +29530,11 @@ impl ServerImpl {
             let inflight = Arc::clone(&self.inflight);
             // The gauge delta is published inside the engine closure, before a
             // restored instance can complete and its exporter decrement run.
+            // Bounded and cancel-before-start (#3723 review): a stalled actor
+            // must not pin the lifecycle lease, and a timed-out repair never
+            // runs later without it. The partition stays pending.
             let Some((restored, complete)) = handle
-                .try_with(move |journal| {
+                .try_with_within(ENGINE_HEALTH_PROBE_BOUND, move |journal| {
                     let mut complete = true;
                     let restored = restore_then_publish(&inflight, adjusts, || {
                         let mut live = std::collections::BTreeSet::new();
@@ -29544,7 +29547,7 @@ impl ServerImpl {
                 })
                 .await
             else {
-                // Dead engine actor: leave the partition pending for a later pass.
+                // Dead or stalled engine actor: leave the partition pending.
                 continue;
             };
             if !complete {
@@ -29601,8 +29604,9 @@ impl ServerImpl {
             if !partition_reconcile_ready(false, repair_pending) {
                 continue;
             }
+            // Bounded (#3723 review): a stalled actor leaves `p` uncollected.
             let Some((keys, held)) = handle
-                .try_with(move |journal| {
+                .try_with_within(ENGINE_HEALTH_PROBE_BOUND, move |journal| {
                     let mut s = std::collections::BTreeSet::new();
                     journal.collect_live_instance_keys(&mut s);
                     let mut r = std::collections::BTreeSet::new();
@@ -29613,7 +29617,7 @@ impl ServerImpl {
                 })
                 .await
             else {
-                // Dead engine actor: not collected, so none of its rows retire.
+                // Dead or stalled actor: not collected, so none of its rows retire.
                 continue;
             };
             collected.insert(p);
