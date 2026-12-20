@@ -22,13 +22,14 @@ pub mod resources;
 pub mod testing;
 
 pub use compiler::{
-    CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, compile, eval_predicate,
-    like_matches, validate, value_cmp,
+    CompiledQuery, Cursor, PageDirection, Predicate, QuerySpec, Sort, WhereClauses, compile,
+    eval_predicate, like_matches, predicate_clauses, validate, value_cmp,
 };
 pub use error::ReadModelError;
 pub use field::{ALL_OPS, ColumnType, FieldDecl, INDEX_PREFIX, IndexDecl, Op, ResourceDecl, Value};
 pub use read::{
-    Page, QueryStats, RESIDUAL_CHUNK, ReadOptions, RowBudget, explain, merge_key_pages, select_page,
+    Page, QueryStats, RESIDUAL_CHUNK, ReadOptions, RowBudget, count_matching, cursor_sort_value,
+    explain, merge_key_pages, select_page,
 };
 /// The SQL driver the layer speaks, re-exported so family code and tests in
 /// downstream crates use the same `rusqlite` the store links.
