@@ -2560,6 +2560,18 @@ pub struct ServerImpl {
     /// review finding). Orphans of the failed partition are retained until the
     /// next boot retries recovery and the sweep.
     gc_recovery_incomplete: Arc<AtomicBool>,
+    /// #3723: whether every hosted partition's live set is authoritative, so
+    /// the read-model orphan sweep may judge rows against it. `true` from
+    /// construction without Raft (the journals were replayed synchronously);
+    /// under Raft it is set only at the end of a `raft_bootstrap` in which every
+    /// member hosted successfully. Until then the sweep is a no-op, so a
+    /// pending or failed recovery can never retire running instances.
+    orphan_sweep_authoritative: Arc<AtomicBool>,
+    /// #3723: hosted Raft partitions whose post-recovery repair
+    /// (`restore_live_completed`) has not run yet because the member was still
+    /// a recovery receiver awaiting the leader's snapshot. The orphan sweep
+    /// excludes them until their repair has run under the engine fence.
+    raft_repair_pending: Arc<std::sync::Mutex<std::collections::BTreeSet<u64>>>,
     /// How the per-job activation lock is replicated ([`ActivationPolicy`], from
     /// `NANOBPMN_REPLICATE_ACTIVATION`). Resolved once at startup; the per-partition
     /// answer is [`Self::replicate_activation_for`].
@@ -3085,11 +3097,22 @@ impl ServerImpl {
         // set (hot ∪ cold across every replayed partition) and mark every Active
         // read row absent from it as Completed, then seed the gauge from the
         // reconciled (true) count.
-        let reconcile_candidates = store.active_instance_candidates();
+        //
+        // #3723: fail closed. Only partitions whose journal is replayed HERE are
+        // judged, and under Raft not even those: their authoritative state is
+        // restored asynchronously in `raft_bootstrap`, so a live set read now is
+        // incomplete and would retire running instances. The runtime sweep
+        // (`reconcile_orphans_once`) reconciles them once hosted.
+        let mut reconcile_candidates = store.active_instance_candidates();
         let mut live_keys: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
-        for journal in journals.iter() {
-            journal.collect_live_instance_keys(&mut live_keys);
+        let mut collected: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        if !raft_enabled() {
+            for journal in journals.iter() {
+                journal.collect_live_instance_keys(&mut live_keys);
+                collected.insert(journal.partition_id());
+            }
         }
+        reconcile_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
         // #1604: capture any cross-partition `Opening` subscriptions whose
         // canonical target partition did not durably receive the open before a
         // crash, and pre-register them on the publication gate BEFORE this
@@ -3103,7 +3126,8 @@ impl ServerImpl {
         let recovered_pending_opens =
             boot_pending_subscription_opens(&journals, topology.num_partitions, raft_enabled());
         let recovered_gate_guard = publication_gate.register(&recovered_pending_opens);
-        let reconciled = store.reconcile_orphaned_active(&reconcile_candidates, &live_keys);
+        let reconciled =
+            store.reconcile_orphaned_active_scoped(&reconcile_candidates, &live_keys, &collected);
         if reconciled > 0 {
             tracing::info!(
                 reconciled,
@@ -3506,6 +3530,8 @@ impl ServerImpl {
             raft_replicas: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             spill_config,
             gc_recovery_incomplete: Arc::new(AtomicBool::new(false)),
+            orphan_sweep_authoritative: Arc::new(AtomicBool::new(!raft_enabled())),
+            raft_repair_pending: Arc::new(std::sync::Mutex::new(std::collections::BTreeSet::new())),
             activation_policy,
             activation_guards,
             lease_digest,
@@ -4779,12 +4805,17 @@ impl ServerImpl {
         for feature in inbound_requirements {
             self.peers.require_feature(feature).await;
         }
+        // #3723: the leader's commit, recorded below only if Raft accepts the
+        // request, so a fresh receiver joins the orphan sweep only once
+        // applied through it.
+        let leader_commit = crate::raft::RaftPartition::leader_commit_of(&req);
         let dispatch_timer = crate::metrics::RaftRpcStageTimer::start("follower", "dispatch");
         let resp = dispatch_timer.finish(
             crate::raft_net::dispatch(&part.raft, req)
                 .await
                 .map_err(|e| (500u16, format!("raft dispatch failed: {e}"))),
         )?;
+        part.observe_leader_commit(leader_commit, &resp);
         if is_snapshot {
             let _required = self.required_cluster_features().await;
         }
@@ -5791,6 +5822,52 @@ fn boot_gauge_plan(remote_mode: bool, live_total: usize) -> BootGaugePlan {
     }
 }
 
+/// Whether an orphan-sweep candidate belongs to a partition whose live set the
+/// sweep collected (#3723). Keys embed their minting partition, so a candidate
+/// from a partition the sweep could not read (no engine handle this pass) is
+/// never judged against an incomplete live set and retired while still running.
+fn orphan_candidate_in_collected(key: Key, collected: &std::collections::BTreeSet<u64>) -> bool {
+    collected.contains(&nanobpmn_engine_core::partition_of(key))
+}
+
+/// #3723: a partition joins the orphan reconcile only once its live set is
+/// authoritative: not a Raft recovery receiver awaiting the leader's snapshot,
+/// and with its deferred `restore_live_completed` repair already run.
+fn partition_reconcile_ready(recovering: bool, repair_pending: bool) -> bool {
+    !recovering && !repair_pending
+}
+
+/// `candidates` scoped to the partitions the sweep collected (#3723).
+fn scope_orphan_candidates(
+    candidates: Vec<Key>,
+    collected: &std::collections::BTreeSet<u64>,
+) -> Vec<Key> {
+    candidates
+        .into_iter()
+        .filter(|k| orphan_candidate_in_collected(*k, collected))
+        .collect()
+}
+
+/// Whether the runtime orphan sweep may run (#3723): only once every hosted
+/// partition's live set is authoritative, no member recovery failed, and the
+/// node is quiescent.
+fn orphan_sweep_admitted(
+    authoritative: bool,
+    recovery_incomplete: bool,
+    processing: usize,
+) -> bool {
+    authoritative && !recovery_incomplete && processing == 0
+}
+
+/// The gauge delta for `restored` rows healed back to `Active` (#3723), the
+/// inverse of [`reconcile_inflight_delta`].
+fn restore_inflight_delta(adjusts_gauge: bool, restored: usize) -> i64 {
+    -reconcile_inflight_delta(adjusts_gauge, restored)
+}
+
+#[cfg(test)]
+mod orphan_sweep_scope_tests;
+
 /// The gauge delta for `reconciled` retired orphan rows (#2634), per
 /// [`BootGaugePlan::reconcile_adjusts_gauge`].
 fn reconcile_inflight_delta(reconcile_adjusts_gauge: bool, reconciled: usize) -> i64 {
@@ -5812,6 +5889,21 @@ fn boot_inflight_delta(apply_boot_delta: bool, delta: i64) -> i64 {
 /// delta) and by the reconciliation sweep (orphan retirement), which are
 /// concurrent writers of the same gauge; a compare-exchange loop lets both
 /// compose without losing an update, while still clamping at zero defensively.
+/// Runs `restore` and publishes its gauge delta immediately, in the same
+/// critical section (#3723): callers run it on the engine thread so no restored
+/// instance can complete (and decrement the gauge) before the increment lands.
+fn restore_then_publish(
+    gauge: &AtomicUsize,
+    adjusts_gauge: bool,
+    restore: impl FnOnce() -> usize,
+) -> usize {
+    let restored = restore();
+    if restored > 0 {
+        inflight_saturating_add_signed(gauge, restore_inflight_delta(adjusts_gauge, restored));
+    }
+    restored
+}
+
 fn inflight_saturating_add_signed(gauge: &AtomicUsize, delta: i64) {
     let mut cur = gauge.load(Ordering::Relaxed);
     loop {
@@ -26451,6 +26543,11 @@ impl ServerImpl {
             // member failed to host (its live set would not be authoritative).
             server.gc_offheap_orphans_once().await;
 
+            // #3723: every hosted member is now recovered, so the hosted live
+            // sets are authoritative. Run the boot repair deferred from
+            // construction, then admit the runtime orphan sweep.
+            server.settle_raft_orphan_reconcile().await;
+
             // #933: re-arm the process-local `retryBackOff` wakes only NOW,
             // after every hosted member restored its durable Raft snapshot — a
             // scan at spawn time races this bootstrap and would miss deadlines
@@ -29907,9 +30004,11 @@ impl ServerImpl {
             // backlog, run on the engine thread: holding the single writer IS
             // the fence that keeps the live-set capture and the deletes atomic
             // against creates/spills on this partition.
+            // A dead engine actor answers `None`: skip it rather than panic.
             collected += handle
-                .with(|journal| journal.gc_offheap_orphans_locked())
-                .await;
+                .try_with(|journal| journal.gc_offheap_orphans_locked())
+                .await
+                .unwrap_or(0);
         }
         if collected > 0 {
             tracing::info!(
@@ -29935,10 +30034,204 @@ impl ServerImpl {
     /// add the exporter uses, so a genuinely in-flight completion that races the
     /// sweep (idempotent under the read model's `WHERE state = 0` guard) can never
     /// double-count. Returns the number of rows reconciled.
+    /// #3723: once Raft bootstrap has hosted every member, heal rows an earlier
+    /// sweep retired as `Completed` while the engine still runs them (the boot
+    /// repair construction defers under Raft), then admit the orphan sweep.
+    /// A failed member recovery leaves the sweep barred and skips the repair.
+    async fn settle_raft_orphan_reconcile(&self) {
+        if self.gc_recovery_incomplete.load(Ordering::Relaxed) {
+            tracing::error!(
+                "read-model reconcile disabled: a hosted partition's recovery failed at boot, \
+                 so its live set is not authoritative (#3723)"
+            );
+            return;
+        }
+        let num = self.engine.topology().num_partitions;
+        {
+            let mut pending = self
+                .raft_repair_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            pending.extend(0..num);
+        }
+        self.repair_pending_partitions().await;
+        self.orphan_sweep_authoritative
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// Whether partition `p`'s hosted state is authoritative for the read-model
+    /// reconcile: not a Raft receiver (recovery or fresh) still awaiting the
+    /// leader's state (#3723), whose live set is diverged or empty.
+    fn partition_live_set_authoritative(&self, p: u64) -> bool {
+        partition_reconcile_ready(
+            self.raft_registry()
+                .get(p)
+                .is_some_and(|part| part.awaiting_leader_state()),
+            false,
+        )
+    }
+
+    /// #3723 review: binds partition `p`'s reconcile readiness to ONE engine
+    /// lifecycle generation. Takes the engine's lifecycle lock SHARED (bounded:
+    /// a rebuild holding it exclusive skips `p` this pass) and only then
+    /// validates that the handle is still `p`'s current engine and the hosted
+    /// member is authoritative. A rebuild retires the member and swaps the
+    /// journal under the lock EXCLUSIVE, so while the returned guard is held
+    /// the validated state cannot be torn down: the caller keeps it across
+    /// the actor work (capture or repair) and any bookkeeping that follows.
+    async fn lease_authoritative_partition(
+        &self,
+        p: u64,
+    ) -> Option<(
+        DeepthiHandle,
+        Arc<nano_server_runtime::deepthi::LifecycleShared>,
+    )> {
+        let handle = self.engine_handle_for(p)?;
+        let guard = tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
+            .await
+            .ok()?;
+        let current = self
+            .engine_handle_for(p)
+            .is_some_and(|h| h.same_lifecycle(&handle));
+        if handle.is_poisoned() || !current || !self.partition_live_set_authoritative(p) {
+            return None;
+        }
+        Some((handle, Arc::new(guard)))
+    }
+
+    /// #3723: runs the deferred `restore_live_completed` repair for every
+    /// pending partition that is now hosted and recovered. The live-set capture
+    /// and the repair run together ON the partition's engine thread: holding
+    /// the single writer fences engine progress, so an instance cannot reach a
+    /// terminal state (and have it projected as `Completed`) between the
+    /// capture and the restore, which would otherwise flip a genuine
+    /// completion back to `Active`.
+    async fn repair_pending_partitions(&self) {
+        let pending: Vec<u64> = self
+            .raft_repair_pending
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .iter()
+            .copied()
+            .collect();
+        let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
+        for p in pending {
+            // Held through the repair AND the pending removal (#3723 review).
+            let Some((handle, lifecycle)) = self.lease_authoritative_partition(p).await else {
+                continue;
+            };
+            let store = Arc::clone(&self.store);
+            let inflight = Arc::clone(&self.inflight);
+            // The gauge delta is published inside the engine closure, before a
+            // restored instance can complete and its exporter decrement run.
+            // Bounded and cancel-before-start (#3723 review): a stalled actor
+            // must not pin the lifecycle lease, and a timed-out repair never
+            // runs later without it. The partition stays pending.
+            let Some((restored, complete)) = handle
+                .try_with_within(ENGINE_HEALTH_PROBE_BOUND, &lifecycle, move |journal| {
+                    let mut complete = true;
+                    let restored = restore_then_publish(&inflight, adjusts, || {
+                        let mut live = std::collections::BTreeSet::new();
+                        journal.collect_live_instance_keys(&mut live);
+                        let (n, ok) = store.try_restore_live_completed(&live);
+                        complete = ok;
+                        n
+                    });
+                    (restored, complete)
+                })
+                .await
+            else {
+                // Dead or stalled engine actor: leave the partition pending.
+                continue;
+            };
+            if !complete {
+                // A storage error rolled a shard's repair back: keep the
+                // partition pending (and out of the sweep) and retry.
+                tracing::warn!(
+                    partition = p,
+                    restored,
+                    "read-model reconcile: deferred live-completion repair failed; will retry"
+                );
+                continue;
+            }
+            self.raft_repair_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .remove(&p);
+            if restored > 0 {
+                tracing::info!(
+                    partition = p,
+                    restored,
+                    "read-model reconcile: restored engine-live instances wrongly retired as Completed"
+                );
+            }
+        }
+    }
+
+    /// The live (and, if `want_resident`, resident) instance keys of every
+    /// partition this node hosts with an authoritative live set (not a Raft
+    /// recovery receiver, not awaiting its deferred repair), plus the
+    /// partitions actually collected.
+    async fn collect_hosted_live_sets(
+        &self,
+        want_resident: bool,
+    ) -> (
+        std::collections::BTreeSet<Key>,
+        std::collections::BTreeSet<Key>,
+        std::collections::BTreeSet<u64>,
+    ) {
+        let num = self.engine.topology().num_partitions;
+        let mut live = std::collections::BTreeSet::new();
+        let mut resident = std::collections::BTreeSet::new();
+        let mut collected = std::collections::BTreeSet::new();
+        for p in 0..num {
+            // Held through the capture (#3723 review): readiness and the
+            // collected live set belong to the same engine generation.
+            let Some((handle, lifecycle)) = self.lease_authoritative_partition(p).await else {
+                continue;
+            };
+            let repair_pending = self
+                .raft_repair_pending
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains(&p);
+            if !partition_reconcile_ready(false, repair_pending) {
+                continue;
+            }
+            // Bounded (#3723 review): a stalled actor leaves `p` uncollected.
+            let Some((keys, held)) = handle
+                .try_with_within(ENGINE_HEALTH_PROBE_BOUND, &lifecycle, move |journal| {
+                    let mut s = std::collections::BTreeSet::new();
+                    journal.collect_live_instance_keys(&mut s);
+                    let mut r = std::collections::BTreeSet::new();
+                    if want_resident {
+                        journal.collect_resident_instance_keys(&mut r);
+                    }
+                    (s, r)
+                })
+                .await
+            else {
+                // Dead or stalled actor: not collected, so none of its rows retire.
+                continue;
+            };
+            collected.insert(p);
+            live.extend(keys);
+            resident.extend(held);
+        }
+        (live, resident, collected)
+    }
+
     async fn reconcile_orphans_once(&self) -> usize {
-        if self.processing.load(Ordering::Relaxed) != 0 {
+        if !orphan_sweep_admitted(
+            self.orphan_sweep_authoritative.load(Ordering::Relaxed),
+            self.gc_recovery_incomplete.load(Ordering::Relaxed),
+            self.processing.load(Ordering::Relaxed),
+        ) {
             return 0;
         }
+        // #3723: heal partitions whose deferred repair was waiting on snapshot
+        // recovery before they are judged by the sweep.
+        self.repair_pending_partitions().await;
         // #2634: snapshot the remote indexes' candidates BEFORE collecting the
         // live set, so a key created after this point is never retired.
         let remote_indexes: Vec<RemoteInflight> = self
@@ -29955,29 +30248,16 @@ impl ServerImpl {
         // set, so a row a concurrent snapshot-adoption reconcile inserts after
         // this point (a new running instance) is never retired as an orphan.
         let sqlite_candidates = self.store.active_instance_candidates();
-        let num = self.engine.topology().num_partitions;
-        let mut live: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
-        // Every instance the engine still holds in any state (live plus
-        // resident terminal shells awaiting their exported terminal).
-        let mut resident: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
-        for p in 0..num {
-            let Some(handle) = self.engine_handle_for(p) else {
-                continue;
-            };
-            let (keys, held) = handle
-                .with(move |journal| {
-                    let mut s = std::collections::BTreeSet::new();
-                    journal.collect_live_instance_keys(&mut s);
-                    let mut r = std::collections::BTreeSet::new();
-                    if want_resident {
-                        journal.collect_resident_instance_keys(&mut r);
-                    }
-                    (s, r)
-                })
-                .await;
-            live.extend(keys);
-            resident.extend(held);
-        }
+        // #3723: a partition with no handle this sweep contributes NOTHING to
+        // `live`, so its running instances would look orphaned; candidates are
+        // scoped to the collected partitions below (fail closed per partition).
+        let (live, resident, collected) = self.collect_hosted_live_sets(want_resident).await;
+        let mut sqlite_candidates = sqlite_candidates;
+        sqlite_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
+        let remote_candidates: Vec<Vec<Key>> = remote_candidates
+            .into_iter()
+            .map(|c| scope_orphan_candidates(c, &collected))
+            .collect();
         // Read each exporter queue AFTER `resident`: an empty queue then proves
         // every terminal enqueued before (incl. ones whose shell a snapshot
         // adoption evicted) has been applied to the index.
@@ -29985,7 +30265,13 @@ impl ServerImpl {
             0usize,
             |acc, ((index, queued), candidates)| {
                 let drained = exporter_queue_drained(queued.as_deref());
-                acc.saturating_add(index.retire_absent(candidates, &live, &resident, drained))
+                acc.saturating_add(index.retire_absent(
+                    candidates,
+                    &live,
+                    &resident,
+                    drained,
+                    &|k| orphan_candidate_in_collected(k, &collected),
+                ))
             },
         );
         if remote_retired > 0 {
@@ -30000,9 +30286,9 @@ impl ServerImpl {
                  (terminal never exported, e.g. dropped by an adopted snapshot)"
             );
         }
-        let reconciled = self
-            .store
-            .reconcile_orphaned_active(&sqlite_candidates, &live);
+        let reconciled =
+            self.store
+                .reconcile_orphaned_active_scoped(&sqlite_candidates, &live, &collected);
         if reconciled > 0 {
             let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
             inflight_saturating_add_signed(
