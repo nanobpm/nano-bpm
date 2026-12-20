@@ -23,7 +23,7 @@ pub const ROUTES: &[SearchRoute] = &[
         probe: |s| {
             // A failing read must fail the benchmark, never pass as "no rows".
             let rows = s
-                .with_read_conn(|c| layer::correlations(c, Vec::new(), CANDIDATE_BUDGET))
+                .with_read_conn(|c| layer::correlations(c, Vec::new(), CANDIDATE_BUDGET, false))
                 .expect("correlated message subscriptions read");
             let joined = rows
                 .iter()

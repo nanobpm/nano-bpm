@@ -155,6 +155,9 @@ pub(crate) enum NarrowFilter {
     /// The pushed filter admits more than `budget` rows on one shard: the
     /// caller must narrow it (HTTP 400).
     Budget(usize),
+    /// The filter's value lists together exceed the per-statement bound
+    /// (`MAX_CANDIDATE_PARAMS`): rejected before any read (HTTP 400).
+    TooManyValues(String),
     /// The read model could not be read (HTTP 500, detail logged only).
     Read(ReadModelError),
 }
@@ -162,6 +165,9 @@ pub(crate) enum NarrowFilter {
 fn narrow(e: ReadModelError) -> NarrowFilter {
     match e {
         ReadModelError::RowBudgetExceeded { budget } => NarrowFilter::Budget(budget),
+        ReadModelError::InvalidValue { field, reason } if reason == layer::TOO_MANY_VALUES => {
+            NarrowFilter::TooManyValues(field)
+        }
         other => NarrowFilter::Read(other),
     }
 }
@@ -177,6 +183,13 @@ impl NarrowFilter {
                 format!(
                     "The message subscription filter matches more than {budget} rows; \
                      narrow it with an equality filter (e.g. processInstanceKey or messageName)"
+                ),
+            )),
+            Self::TooManyValues(field) => Ok(rejection(
+                ProblemKind::InvalidArgument,
+                format!(
+                    "The message subscription filter lists too many values in total \
+                     (largest list: {field}); split the search into smaller requests"
                 ),
             )),
             Self::Read(e) => {
@@ -465,6 +478,7 @@ impl ServerImpl {
         pushed: &Pushed,
         with_message_key: bool,
         budget: usize,
+        instance_scoped_only: bool,
     ) -> Result<Vec<readstore::CorrelatedMessageSubscriptionRow>, NarrowFilter> {
         let Some(preds) = pushed.predicates("subscriptionKey", with_message_key) else {
             return Ok(Vec::new());
@@ -473,7 +487,9 @@ impl ServerImpl {
         for (_, shard) in self.store.shards() {
             rows.extend(
                 shard
-                    .with_read_conn(|c| layer::correlations(c, preds.clone(), budget))
+                    .with_read_conn(|c| {
+                        layer::correlations(c, preds.clone(), budget, instance_scoped_only)
+                    })
                     .map_err(narrow)?,
             );
         }
@@ -518,7 +534,7 @@ impl ServerImpl {
             u64,
             readstore::CorrelatedMessageSubscriptionRow,
         > = std::collections::BTreeMap::new();
-        for row in self.correlation_rows(pushed, false, budget)? {
+        for row in self.correlation_rows(pushed, false, budget, true)? {
             if row.element_instance_key == 0 || open_keys.contains(&row.subscription_key) {
                 continue;
             }
@@ -750,11 +766,12 @@ impl ServerImpl {
         use apis::message_subscription::SearchCorrelatedMessageSubscriptionsResponse as Resp;
 
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
-        let rows = match self.correlation_rows(&Pushed::correlated(filter), true, CANDIDATE_BUDGET)
-        {
-            Ok(rows) => rows,
-            Err(n) => return Ok(narrow_response!(n, Resp)),
-        };
+        let rows =
+            match self.correlation_rows(&Pushed::correlated(filter), true, CANDIDATE_BUDGET, false)
+            {
+                Ok(rows) => rows,
+                Err(n) => return Ok(narrow_response!(n, Resp)),
+            };
         let lookups = instances_by_key(&self.store, rows.iter().map(|r| r.instance_key)).and_then(
             |instances| {
                 correlation_snapshots(

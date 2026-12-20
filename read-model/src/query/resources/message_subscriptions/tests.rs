@@ -184,7 +184,7 @@ fn candidate_readers_return_exactly_the_matching_rows_in_key_order() {
             assert_eq!(got, want, "{p:?}");
         }
         for p in predicates(&CORRELATED_MESSAGE_SUBSCRIPTIONS) {
-            let got = correlations(c, vec![p.clone()], 1000)?;
+            let got = correlations(c, vec![p.clone()], 1000, false)?;
             let rowids: Vec<i64> = snapshot(c, &CORRELATED_MESSAGE_SUBSCRIPTIONS)
                 .into_iter()
                 .filter(|r| {
@@ -232,7 +232,7 @@ fn every_declared_filter_is_served_by_an_index_never_a_table_scan() {
         c.execute_batch("ANALYZE")?;
         for resource in RESOURCES {
             for p in predicates(resource) {
-                let (sql, params) = candidate_sql(resource, vec![p.clone()], 10)?;
+                let (sql, params) = candidate_sql(resource, vec![p.clone()], 10, None)?;
                 let plan = crate::query::read::explain(c, &sql, &params)?;
                 assert!(
                     !plan_scans(&plan, resource.table),
@@ -259,7 +259,7 @@ fn a_filter_wider_than_the_budget_fails_closed() {
             Err(ReadModelError::RowBudgetExceeded { budget: 10 })
         ));
         assert!(matches!(
-            correlations(c, vec![], 10),
+            correlations(c, vec![], 10, false),
             Err(ReadModelError::RowBudgetExceeded { budget: 10 })
         ));
         // One match over the budget fails closed ...
@@ -268,12 +268,15 @@ fn a_filter_wider_than_the_budget_fails_closed() {
             Err(ReadModelError::RowBudgetExceeded { .. })
         ));
         assert!(matches!(
-            correlations(c, vec![], N as usize - 1),
+            correlations(c, vec![], N as usize - 1, false),
             Err(ReadModelError::RowBudgetExceeded { .. })
         ));
         // ... while exactly `budget` matches fit.
         assert_eq!(open_subscriptions(c, vec![], N as usize)?.len(), N as usize);
-        assert_eq!(correlations(c, vec![], N as usize)?.len(), N as usize);
+        assert_eq!(
+            correlations(c, vec![], N as usize, false)?.len(),
+            N as usize
+        );
         Ok(())
     });
 }
@@ -283,7 +286,7 @@ fn unfiltered_candidate_reads_need_no_temporary_sort() {
     with_seeded(|c| {
         c.execute_batch("ANALYZE")?;
         for resource in RESOURCES {
-            let (sql, params) = candidate_sql(resource, vec![], 10)?;
+            let (sql, params) = candidate_sql(resource, vec![], 10, None)?;
             let plan = crate::query::read::explain(c, &sql, &params)?;
             assert!(
                 !plan.iter().any(|l| l.contains("TEMP B-TREE")),
@@ -363,4 +366,80 @@ fn process_instances_by_keys_returns_only_present_keys() {
             Ok::<_, ReadModelError>(())
         })
         .unwrap();
+}
+
+#[test]
+fn a_multi_value_in_never_sorts_before_the_limit() {
+    // A secondary-index `$in` yields no global key order: the limit must
+    // bound the read before any ordering (no TEMP B-TREE in the plan).
+    with_seeded(|c| {
+        c.execute_batch("ANALYZE")?;
+        for resource in RESOURCES {
+            for f in resource.fields {
+                let p = Predicate::new(f.name, Op::In, vec![sample(f, 0), sample(f, 3)]);
+                let (sql, params) = candidate_sql(resource, vec![p], 10, None)?;
+                let plan = crate::query::read::explain(c, &sql, &params)?;
+                assert!(
+                    !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "{} {}: {plan:?}",
+                    resource.name,
+                    f.name
+                );
+            }
+        }
+        Ok(())
+    });
+}
+
+#[test]
+fn filter_lists_over_the_parameter_bound_in_combination_are_rejected() {
+    // Each list alone fits; together (plus LIMIT) they exceed the bound.
+    let half = MAX_CANDIDATE_PARAMS / 2 + 1;
+    let ints = |n: usize| (0..n as i64).map(Value::Int).collect::<Vec<_>>();
+    let preds = vec![
+        Predicate::new("messageSubscriptionKey", Op::In, ints(half)),
+        Predicate::new("processInstanceKey", Op::In, ints(half)),
+    ];
+    let err = candidate_sql(&MESSAGE_SUBSCRIPTIONS, preds.clone(), 10, None);
+    assert!(
+        matches!(&err, Err(ReadModelError::InvalidValue { reason, .. }) if *reason == TOO_MANY_VALUES),
+        "{err:?}"
+    );
+    with_seeded(|c| {
+        assert!(matches!(
+            open_subscriptions(c, preds, 10),
+            Err(ReadModelError::InvalidValue { reason, .. }) if reason == TOO_MANY_VALUES
+        ));
+        // Exactly at the bound still reads.
+        let at = vec![Predicate::new(
+            "messageSubscriptionKey",
+            Op::In,
+            ints(MAX_CANDIDATE_PARAMS - 1),
+        )];
+        assert!(open_subscriptions(c, at, 10_000).is_ok());
+        Ok(())
+    });
+}
+
+#[test]
+fn instance_scoped_history_excludes_start_correlations_before_the_budget() {
+    with_seeded(|c| {
+        let all = correlations(c, vec![], 10_000, false)?;
+        let starts = all.iter().filter(|r| r.element_instance_key == 0).count();
+        c.execute(
+            "UPDATE correlated_message_subscriptions SET element_instance_key = 0 \
+             WHERE rowid = (SELECT MIN(rowid) FROM correlated_message_subscriptions)",
+            [],
+        )?;
+        let total = all.len();
+        // The start row no longer counts: a budget of total-1-starts fits.
+        let scoped = correlations(c, vec![], total - 1 - starts, true)?;
+        assert!(scoped.iter().all(|r| r.element_instance_key != 0));
+        assert_eq!(scoped.len(), total - 1 - starts);
+        assert!(matches!(
+            correlations(c, vec![], total - 1 - starts, false),
+            Err(ReadModelError::RowBudgetExceeded { .. })
+        ));
+        Ok(())
+    });
 }

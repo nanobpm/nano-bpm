@@ -153,18 +153,49 @@ const fn index(
 /// Bound on `?` parameters per keyed fetch statement.
 const FETCH_CHUNK: usize = 500;
 
+/// Most `?` parameters one candidate statement may bind (the filter values
+/// plus `LIMIT`): SQLite's portable `SQLITE_MAX_VARIABLE_NUMBER` floor, so
+/// the bound holds on every build (native and wasm). A filter whose lists
+/// together exceed it is rejected as invalid input before any statement is
+/// prepared; no list is ever truncated.
+pub const MAX_CANDIDATE_PARAMS: usize = 999;
+
+/// The [`ReadModelError::InvalidValue`] reason for a filter over
+/// [`MAX_CANDIDATE_PARAMS`]: callers map exactly this to a 400.
+pub const TOO_MANY_VALUES: &str = "filter lists exceed the bound on values per search";
+
+/// The `history` correlations of instance-scoped subscriptions only: a
+/// message-start correlation carries `element_instance_key = 0`.
+const INSTANCE_SCOPED: &str = "element_instance_key <> 0";
+
 /// The phase-1 key-selection statement for `resource` under `predicates`:
-/// the compiled `WHERE` (every predicate pushed; a residual is an error) in
-/// the table's **native** key order, `LIMIT ?` = `budget + 1` (the last
-/// bound parameter). Native order keeps an unfiltered read off a temporary
-/// sort: `rowid` (history, projection order, never negative) and the open
-/// table's `INTEGER PRIMARY KEY` are both read in storage order. The open
-/// read's signed order is not the API order; the gateway sorts in memory.
+/// the compiled `WHERE` (every predicate pushed; a residual is an error,
+/// `extra` an optional fixed conjunct) with `LIMIT ?` = `budget + 1` (the
+/// last bound parameter) and **no** `ORDER BY`: the limit applies before any
+/// ordering, so a multi-value `$in` over a secondary index never sorts every
+/// match. A read past the budget is rejected anyway, and one that fits is
+/// complete, so [`candidate_keys`] orders the bounded keys in memory
+/// (`rowid` for history = projection order; signed key for open rows).
 pub(crate) fn candidate_sql(
     resource: &ResourceDecl,
     predicates: Vec<Predicate>,
     budget: usize,
+    extra: Option<&str>,
 ) -> Result<(String, Vec<Value>), ReadModelError> {
+    let bound: usize = predicates
+        .iter()
+        .map(|p| p.values.len())
+        .fold(1, usize::saturating_add);
+    if bound > MAX_CANDIDATE_PARAMS {
+        return Err(ReadModelError::InvalidValue {
+            field: predicates
+                .iter()
+                .max_by_key(|p| p.values.len())
+                .map(|p| p.field.clone())
+                .unwrap_or_default(),
+            reason: TOO_MANY_VALUES,
+        });
+    }
     let spec = QuerySpec {
         predicates,
         ..QuerySpec::default()
@@ -180,7 +211,11 @@ pub(crate) fn candidate_sql(
         .sql
         .rfind(" ORDER BY ")
         .map_or(q.sql.as_str(), |at| &q.sql[..at]);
-    let sql = format!("{head} ORDER BY {} LIMIT ?", resource.key_column);
+    let sql = match extra {
+        None => format!("{head} LIMIT ?"),
+        Some(c) if head.contains(" WHERE ") => format!("{head} AND {c} LIMIT ?"),
+        Some(c) => format!("{head} WHERE {c} LIMIT ?"),
+    };
     // `compile` already bound the LIMIT (`budget + 1`) as the last parameter.
     Ok((sql, q.params))
 }
@@ -194,8 +229,9 @@ fn candidate_keys(
     resource: &ResourceDecl,
     predicates: Vec<Predicate>,
     budget: usize,
+    extra: Option<&str>,
 ) -> Result<Vec<i64>, ReadModelError> {
-    let (sql, params) = candidate_sql(resource, predicates, budget)?;
+    let (sql, params) = candidate_sql(resource, predicates, budget, extra)?;
     let mut stmt = conn.prepare_cached(&sql)?;
     let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
     let mut keys = Vec::new();
@@ -205,6 +241,7 @@ fn candidate_keys(
         }
         keys.push(r.get::<_, i64>(0)?);
     }
+    keys.sort_unstable();
     Ok(keys)
 }
 
@@ -246,7 +283,7 @@ pub fn open_subscriptions(
     predicates: Vec<Predicate>,
     budget: usize,
 ) -> Result<Vec<MessageSubscriptionRow>, ReadModelError> {
-    let keys = candidate_keys(conn, &MESSAGE_SUBSCRIPTIONS, predicates, budget)?;
+    let keys = candidate_keys(conn, &MESSAGE_SUBSCRIPTIONS, predicates, budget, None)?;
     fetch_by_keys(
         conn,
         &format!("SELECT {MESSAGE_SUBSCRIPTION_COLS}, subscription_key FROM {OPEN}"),
@@ -258,13 +295,23 @@ pub fn open_subscriptions(
 }
 
 /// The correlations matching `predicates`, in projection (`rowid`) order,
-/// under `budget` (see [`candidate_keys`]).
+/// under `budget` (see [`candidate_keys`]). With `instance_scoped_only`,
+/// message-start correlations (`element_instance_key = 0`) are excluded in
+/// SQL, before the budget is charged (settled-subscription searches).
 pub fn correlations(
     conn: &Connection,
     predicates: Vec<Predicate>,
     budget: usize,
+    instance_scoped_only: bool,
 ) -> Result<Vec<CorrelatedMessageSubscriptionRow>, ReadModelError> {
-    let keys = candidate_keys(conn, &CORRELATED_MESSAGE_SUBSCRIPTIONS, predicates, budget)?;
+    let extra = instance_scoped_only.then_some(INSTANCE_SCOPED);
+    let keys = candidate_keys(
+        conn,
+        &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+        predicates,
+        budget,
+        extra,
+    )?;
     fetch_by_keys(
         conn,
         &format!("SELECT {CORRELATED_MESSAGE_SUBSCRIPTION_COLS}, rowid FROM {HIST}"),
