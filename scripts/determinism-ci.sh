@@ -23,7 +23,9 @@ set -euo pipefail
 # Bash clears errexit inside $(...) by default, so a failing producer inside a
 # command substitution would be masked by a later successful command (e.g. the
 # digest printf). Make every substitution inherit errexit (bash >= 4.4).
-shopt -s inherit_errexit 2>/dev/null || true
+# shellcheck source=scripts/lib-require-bash.sh
+. "$(dirname "${BASH_SOURCE[0]}")/lib-require-bash.sh"
+shopt -s inherit_errexit
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 ENGINE="$ROOT/engine-core"
