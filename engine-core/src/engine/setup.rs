@@ -744,6 +744,14 @@ impl Engine {
     }
 
     /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-control-v1` (#3429): an exporting-phase change was ever
+    /// applied here, so a peer without the feature would install a paused
+    /// snapshot and ignore its phase. One-way (kept after a resume).
+    pub fn exporting_control_required(&self) -> bool {
+        self.state.exporting_control_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
         self.state.message_correlation_ack_v2_latched
@@ -760,6 +768,11 @@ impl Engine {
     /// The partition's replicated exporting phase (#3276).
     pub fn exporting_phase(&self) -> crate::ExportingPhase {
         self.state.exporting_phase
+    }
+
+    /// The revision of the last applied exporting-phase change (#3427).
+    pub fn exporting_revision(&self) -> u64 {
+        self.state.exporting_revision
     }
 
     /// Whether the REPLICATED lenient-completion flag has been committed (#1661).

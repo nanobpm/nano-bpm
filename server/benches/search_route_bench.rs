@@ -10,7 +10,17 @@
 //! 2. the concurrent-load check: while the heaviest route (and each route in
 //!    `LOAD_PROBES`) runs in a loop on
 //!    another thread, every in-budget route and a keyed point read must still
-//!    meet their budgets, so one heavy search cannot stall the other routes.
+//!    meet their budgets, so one heavy search cannot stall the other routes;
+//! 3. the mixed concurrent-load check (#3843): the [`MIXED_LOAD`] heaviest
+//!    benchmarked routes run together, each looping on its own thread, while
+//!    the same in-budget routes and point read are measured, so latency that
+//!    only appears when several heavy searches contend is caught too.
+//!
+//! Besides each route's unfiltered first page, the realistic request shapes
+//! (`request_shapes/`: filters plus a `searchAfter` second page) are
+//! budgeted alone and re-checked under every load. Shapes are required: a
+//! read error, empty result or missed second page on any timed invocation
+//! fails the run.
 //!
 //! Bounded for CI: a fixed iteration count, no retries, and a wall-clock
 //! deadline (`NANOBPMN_BENCH_DEADLINE_S`, default 1800), enforced by a
@@ -27,6 +37,8 @@
     reason = "non-production target (benchmark)"
 )]
 
+#[path = "request_shapes/mod.rs"]
+mod request_shapes;
 #[path = "search_routes/mod.rs"]
 mod search_routes;
 
@@ -35,6 +47,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nanobpmn_read_model::ReadStore;
+use request_shapes::{RequestShape, SHAPES};
 use search_routes::{FAMILIES, ProbeOutcome, SearchRoute, fixture};
 
 /// Probe runs per route; the median is compared with the budget.
@@ -64,15 +77,36 @@ fn spawn_watchdog(limit: Duration) {
 }
 
 fn median(route: &SearchRoute, store: &ReadStore) -> (Duration, ProbeOutcome) {
+    median_of(route.probe, store)
+}
+
+fn median_of(probe: fn(&ReadStore) -> ProbeOutcome, store: &ReadStore) -> (Duration, ProbeOutcome) {
     let mut times = Vec::with_capacity(ITERATIONS);
     let mut outcome = ProbeOutcome::default();
     for _ in 0..ITERATIONS {
         let t = Instant::now();
-        outcome = (route.probe)(store);
+        outcome = probe(store);
         times.push(t.elapsed());
     }
     times.sort();
     (times[ITERATIONS / 2], outcome)
+}
+
+/// Median of a required request shape. Every timed invocation must succeed:
+/// an `Err` (read error, empty result, missed continuation) is a failure.
+fn shape_median(
+    shape: &RequestShape,
+    store: &ReadStore,
+) -> Result<(Duration, ProbeOutcome), String> {
+    let mut times = Vec::with_capacity(ITERATIONS);
+    let mut outcome = ProbeOutcome::default();
+    for _ in 0..ITERATIONS {
+        let t = Instant::now();
+        outcome = (shape.probe)(store).map_err(|e| format!("{}: {e}", shape.name))?;
+        times.push(t.elapsed());
+    }
+    times.sort();
+    Ok((times[ITERATIONS / 2], outcome))
 }
 
 /// A keyed point read through the request-path accessor
@@ -100,7 +134,7 @@ fn main() {
     println!("fixture {scale:?} built in {:?}", t.elapsed());
 
     let mut failures = Vec::new();
-    let mut heaviest: Option<(Duration, SearchRoute)> = None;
+    let mut ranked: Vec<(Duration, SearchRoute)> = Vec::new();
     println!(
         "{:<22} {:<38} {:>10} {:>8} {:>12} {:>9}  status",
         "family", "route", "median_ms", "budget", "scanned", "returned"
@@ -146,11 +180,41 @@ fn main() {
                 out.rows_scanned,
                 out.rows_returned
             );
-            if heaviest.is_none_or(|(d, _)| med > d) {
-                heaviest = Some((med, *route));
-            }
+            ranked.push((med, *route));
         }
     }
+
+    // Realistic request shapes, alone.
+    for shape in SHAPES {
+        let (med, out) = match shape_median(shape, &store) {
+            Ok(r) => r,
+            Err(e) => {
+                println!("{:<61} FAILED: {e}", shape.name);
+                failures.push(e);
+                continue;
+            }
+        };
+        let over = med > Duration::from_millis(shape.budget_ms);
+        if over {
+            failures.push(format!(
+                "{}: median {med:?} > budget {}ms",
+                shape.name, shape.budget_ms
+            ));
+        }
+        println!(
+            "{:<61} {:>10} {:>8} {:>12} {:>9}  {}",
+            shape.name,
+            med.as_millis(),
+            shape.budget_ms,
+            out.rows_scanned,
+            out.rows_returned,
+            if over { "OVER BUDGET" } else { "ok" }
+        );
+    }
+
+    // Heaviest first (stable, so ties keep registry order).
+    ranked.sort_by_key(|r| std::cmp::Reverse(r.0));
+    let heaviest = ranked.first().copied();
 
     // Concurrent-load check: under the heaviest route, and under every
     // route named in `LOAD_PROBES` (#3830) whatever its rank, so a search
@@ -165,7 +229,12 @@ fn main() {
         }
     }
     for heavy in loads {
-        under_load(heavy, &store, &unbenchmarked, &mut failures);
+        under_load(&[heavy], &store, &unbenchmarked, &mut failures);
+    }
+    // Mixed concurrent load: the heaviest routes contend together.
+    let mixed: Vec<SearchRoute> = ranked.iter().take(MIXED_LOAD).map(|(_, r)| *r).collect();
+    if mixed.len() > 1 {
+        under_load(&mixed, &store, &unbenchmarked, &mut failures);
     }
     if !unbenchmarked.is_empty() {
         println!(
@@ -189,46 +258,63 @@ fn main() {
 /// check, whether or not they are the heaviest (#3830).
 const LOAD_PROBES: &[&str] = &["searchElementInstanceWaitStates"];
 
-/// While `heavy` runs in a loop on another thread, every other in-budget
-/// route and a keyed point read must still meet their budgets.
+/// How many of the heaviest benchmarked routes run together as the mixed
+/// concurrent load (#3843).
+const MIXED_LOAD: usize = 3;
+
+/// While every route in `heavy` runs in a loop on its own thread, every
+/// other in-budget route, every realistic request shape and a keyed point
+/// read must still meet their budgets.
 fn under_load(
-    heavy: SearchRoute,
+    heavy: &[SearchRoute],
     store: &Arc<ReadStore>,
     unbenchmarked: &[&'static str],
     failures: &mut Vec<String>,
 ) {
+    let label = heavy
+        .iter()
+        .map(|h| h.operation_id)
+        .collect::<Vec<_>>()
+        .join(" + ");
     let stop = Arc::new(AtomicBool::new(false));
-    // Heavy probe runs begun / completed by the worker.
-    let begun = Arc::new(AtomicU64::new(0));
-    let completed = Arc::new(AtomicU64::new(0));
-    let worker = {
-        let (store, stop, begun, completed) = (
-            Arc::clone(store),
-            Arc::clone(&stop),
-            Arc::clone(&begun),
-            Arc::clone(&completed),
-        );
-        std::thread::spawn(move || {
-            // Checked after each run, so at least one run always starts.
-            loop {
-                begun.fetch_add(1, Ordering::SeqCst);
-                (heavy.probe)(&store);
-                completed.fetch_add(1, Ordering::SeqCst);
-                if stop.load(Ordering::SeqCst) {
-                    break;
+    let mut workers = Vec::with_capacity(heavy.len());
+    for h in heavy {
+        let h = *h;
+        // Heavy probe runs begun / completed by this worker.
+        let begun = Arc::new(AtomicU64::new(0));
+        let completed = Arc::new(AtomicU64::new(0));
+        let handle = {
+            let (store, stop, begun, completed) = (
+                Arc::clone(store),
+                Arc::clone(&stop),
+                Arc::clone(&begun),
+                Arc::clone(&completed),
+            );
+            std::thread::spawn(move || {
+                // Checked after each run, so at least one run always starts.
+                loop {
+                    begun.fetch_add(1, Ordering::SeqCst);
+                    (h.probe)(&store);
+                    completed.fetch_add(1, Ordering::SeqCst);
+                    if stop.load(Ordering::SeqCst) {
+                        break;
+                    }
                 }
-            }
-        })
-    };
-    // Measure only once the heavy search is actually executing (the
+            })
+        };
+        workers.push((h, begun, completed, handle));
+    }
+    // Measure only once every heavy search is actually executing (each
     // worker has begun a run); the watchdog bounds this wait.
-    while begun.load(Ordering::SeqCst) == 0 {
-        std::thread::yield_now();
+    for (_, begun, _, _) in &workers {
+        while begun.load(Ordering::SeqCst) == 0 {
+            std::thread::yield_now();
+        }
     }
     let mut checked = 0;
     for route in FAMILIES.iter().flat_map(|f| f.routes) {
         if route.expected_over_budget
-            || route.operation_id == heavy.operation_id
+            || heavy.iter().any(|h| h.operation_id == route.operation_id)
             || unbenchmarked.contains(&route.operation_id)
         {
             continue;
@@ -237,8 +323,24 @@ fn under_load(
         checked += 1;
         if med > Duration::from_millis(route.budget_ms) {
             failures.push(format!(
-                "under load from {}: {} median {med:?} > budget {}ms",
-                heavy.operation_id, route.operation_id, route.budget_ms
+                "under load from {label}: {} median {med:?} > budget {}ms",
+                route.operation_id, route.budget_ms
+            ));
+        }
+    }
+    for shape in SHAPES {
+        let med = match shape_median(shape, store) {
+            Ok((med, _)) => med,
+            Err(e) => {
+                failures.push(format!("under load from {label}: {e}"));
+                continue;
+            }
+        };
+        checked += 1;
+        if med > Duration::from_millis(shape.budget_ms) {
+            failures.push(format!(
+                "under load from {label}: {} median {med:?} > budget {}ms",
+                shape.name, shape.budget_ms
             ));
         }
     }
@@ -247,18 +349,24 @@ fn under_load(
     let point = points[ITERATIONS / 2];
     if point > POINT_READ_BUDGET {
         failures.push(format!(
-            "under load from {}: point read median {point:?} > {POINT_READ_BUDGET:?}",
-            heavy.operation_id
+            "under load from {label}: point read median {point:?} > {POINT_READ_BUDGET:?}"
         ));
     }
-    // The worker had begun a run before the first measurement and only
-    // leaves its loop after `stop`, so the heavy probe was executing for
+    // Every worker had begun a run before the first measurement and only
+    // leaves its loop after `stop`, so every heavy probe was executing for
     // the whole measurement window.
     stop.store(true, Ordering::SeqCst);
-    worker.join().unwrap();
-    let runs = completed.load(Ordering::SeqCst);
+    let mut runs = Vec::with_capacity(workers.len());
+    for (h, _, completed, handle) in workers {
+        handle.join().unwrap();
+        runs.push(format!(
+            "{} {}x",
+            h.operation_id,
+            completed.load(Ordering::SeqCst)
+        ));
+    }
     println!(
-        "concurrent load: {} ran {runs}x; {checked} in-budget route(s) + point read ({point:?}) checked",
-        heavy.operation_id
+        "concurrent load: {}; {checked} in-budget route(s)/shape(s) + point read ({point:?}) checked",
+        runs.join(", ")
     );
 }

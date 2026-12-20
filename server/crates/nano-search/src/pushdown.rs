@@ -52,31 +52,6 @@ fn process_instance_state_pushdown(
     )
 }
 
-/// `searchElementInstances`: `elementInstanceKey` and `processInstanceKey`
-/// (top-level fields only; the `$or` clauses are left to the matcher).
-pub fn element_instance_pushdown(f: &models::ElementInstanceFilter) -> RowPushdown {
-    RowPushdown {
-        keys: query::key_candidates(f.element_instance_key.as_ref().map(|k| vec![k.0.clone()])),
-        instance_keys: query::key_candidates(
-            f.process_instance_key.as_ref().map(|k| vec![k.0.clone()]),
-        ),
-        definition_keys: f.process_definition_key.as_ref().map(|k| vec![k.0.clone()]),
-        states: None,
-    }
-}
-
-/// `searchJobs`: `jobKey` and `processInstanceKey`.
-pub fn job_pushdown(f: &models::JobFilter) -> RowPushdown {
-    RowPushdown {
-        keys: query::key_candidates(query::job_key_candidates(&f.job_key)),
-        instance_keys: query::key_candidates(query::process_instance_key_candidates(
-            &f.process_instance_key,
-        )),
-        definition_keys: query::process_definition_key_candidates(&f.process_definition_key),
-        states: None,
-    }
-}
-
 /// `searchIncidents`: `incidentKey` and `processInstanceKey`.
 pub fn incident_pushdown(f: &models::IncidentFilter) -> RowPushdown {
     RowPushdown {
@@ -193,22 +168,10 @@ mod tests {
     }
 
     #[test]
-    fn element_instance_pushes_top_level_fields_only() {
-        let p = element_instance_pushdown(&de(serde_json::json!({
-            "processInstanceKey": "5",
-            "$or": [{"elementInstanceKey": "9"}],
-        })));
-        assert_eq!(p.keys, None, "an $or clause must not narrow the scan");
-        assert_eq!(p.instance_keys, Some(vec![5]));
-    }
-
-    #[test]
-    fn job_and_incident_push_keys() {
-        let p = job_pushdown(&de(serde_json::json!({
-            "jobKey": {"$eq": "3", "$in": ["3", "4"]},
+    fn incident_pushes_keys() {
+        let p = incident_pushdown(&de(serde_json::json!({
             "processInstanceKey": {"$in": ["1", "not-a-key"]},
         })));
-        assert_eq!(p.keys, Some(vec![3]));
         // A non-numeric candidate can match no row and is dropped.
         assert_eq!(p.instance_keys, Some(vec![1]));
         let p = incident_pushdown(&de(serde_json::json!({

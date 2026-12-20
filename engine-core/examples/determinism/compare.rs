@@ -296,6 +296,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("enforcement_policy_fenced", FieldRule::Exact),
     ("identity_revision_latched", FieldRule::Exact),
     ("receive_task_latched", FieldRule::Exact),
+    ("exporting_control_latched", FieldRule::Exact),
     ("usage", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),
@@ -356,6 +357,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("terminal_epoch", FieldRule::TerminalEpoch),
     ("lenient_completion", FieldRule::Exact),
     ("exporting_phase", FieldRule::Exact),
+    ("exporting_revision", FieldRule::Exact),
     ("pending_call_releases", FieldRule::EntityMap),
 ];
 

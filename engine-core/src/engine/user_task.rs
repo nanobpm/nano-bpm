@@ -369,20 +369,14 @@ impl Engine {
                     // (#3464): the task is cancelled now; once no other task
                     // still runs a chain deferred on the same interruption,
                     // the boundary interrupts its element and takes its flow.
-                    let others: Vec<bool> = self
-                        .state
-                        .user_tasks
-                        .values()
-                        .filter(|t| t.instance_key == instance_key && t.key != user_task_key)
-                        .map(|t| {
-                            t.pending.as_ref().is_some_and(|p| {
-                                p.event_type == crate::model::TaskListenerEventType::Canceling
-                                    && p.interrupting_boundary.as_ref().is_some_and(|d| {
-                                        d.element_instance_key == deferral.element_instance_key
-                                    })
-                            })
-                        })
-                        .collect();
+                    // The deferred-chain index answers in O(log n) whether
+                    // another chain still defers on it (#3738); the kernel
+                    // decides from that dense flag.
+                    let others = [self.state.other_deferred_boundary_chain(
+                        instance_key,
+                        deferral.element_instance_key,
+                        user_task_key,
+                    )];
                     if super::boundary_canceling_gate::last_deferred_chain(&others) {
                         steps.push(Step::InterruptViaBoundary {
                             instance_key,

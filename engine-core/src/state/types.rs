@@ -4392,6 +4392,23 @@ pub struct State {
     /// snapshots load `Exporting`.
     #[cfg_attr(feature = "serde", serde(default))]
     pub exporting_phase: crate::ExportingPhase,
+    /// The revision of the last applied exporting-phase request (#3427),
+    /// derived only from [`crate::Event::ExportingPhaseSet`]; an older
+    /// request is ignored. `serde(default)`: older snapshots load 0.
+    #[cfg_attr(feature = "serde", serde(default))]
+    pub exporting_revision: u64,
+    /// Whether this partition has EVER applied an
+    /// [`crate::Event::ExportingPhaseSet`] (#3429). Never cleared (sticky
+    /// across a resume, log purge, compaction and restart), so the host
+    /// re-derives the `exporting-control-v1` peer requirement from it after a
+    /// restart or snapshot install: an older peer would install a paused
+    /// snapshot and ignore its phase. Read through
+    /// [`Self::exporting_control_required`]. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub exporting_control_latched: bool,
     /// Retained child outputs of call-activity releases not yet consumed
     /// (#2118), keyed by the parent's call-activity element-instance key.
     /// A **replicated** record derived only from
@@ -5495,6 +5512,12 @@ impl State {
                 ix.live
                     .canceling_user_task_keys
                     .remove(&(t.instance_key, t.key));
+                if let Some((ik, eik)) = super::element_index::deferred_boundary_chain(t) {
+                    ix.live.deferred_boundary_chains.remove(&(ik, eik, t.key));
+                    ix.live
+                        .deferred_boundary_chains_by_task
+                        .remove(&(t.key, ik, eik));
+                }
             }
             keep
         });

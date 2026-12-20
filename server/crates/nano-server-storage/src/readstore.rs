@@ -1571,6 +1571,23 @@ impl ReadModel {
             .sum()
     }
 
+    /// [`Self::reconcile_orphaned_active`], but the absence-strike settlement
+    /// of previously sweep-retired rows is limited to keys of the `collected`
+    /// partitions (#3723): an uncollected partition contributes nothing to
+    /// `live`, so its still-running rows must not accumulate strikes.
+    pub fn reconcile_orphaned_active_scoped(
+        &self,
+        candidates: &OrphanCandidates,
+        live: &std::collections::BTreeSet<Key>,
+        collected: &std::collections::BTreeSet<u64>,
+    ) -> usize {
+        self.shards
+            .iter()
+            .zip(candidates.per_shard.iter())
+            .map(|(s, keys)| s.reconcile_orphaned_active_scoped(keys, live, Some(collected)))
+            .sum()
+    }
+
     /// #3707 boot repair: routes each engine-live key to its owning shard and
     /// restores a `Completed` row the orphan sweep retired while the instance
     /// was still running. See [`ReadStore::restore_live_completed`].
@@ -1586,6 +1603,32 @@ impl ReadModel {
             .zip(per_shard.iter())
             .map(|(s, keys)| s.restore_live_completed(keys))
             .sum()
+    }
+
+    /// [`Self::restore_live_completed`], reporting whether EVERY shard's
+    /// repair committed (#3723): `(restored, complete)`. `restored` counts the
+    /// rows of the shards that did commit; `complete == false` means at least
+    /// one shard hit a storage error and rolled back, so the caller must keep
+    /// the repair pending and retry (the repair is idempotent).
+    pub fn try_restore_live_completed(
+        &self,
+        live: &std::collections::BTreeSet<Key>,
+    ) -> (usize, bool) {
+        let mut per_shard: Vec<Vec<Key>> = vec![Vec::new(); self.shards.len()];
+        for &k in live {
+            if let Some(&i) = self.slot_by_partition.get(&partition_of(k)) {
+                per_shard[i].push(k);
+            }
+        }
+        let mut restored = 0usize;
+        let mut complete = true;
+        for (s, keys) in self.shards.iter().zip(per_shard.iter()) {
+            match s.try_restore_live_completed(keys) {
+                Ok(n) => restored = restored.saturating_add(n),
+                Err(_) => complete = false,
+            }
+        }
+        (restored, complete)
     }
 
     /// Every shard's `Active` row keys, grouped by owning shard — the retire
@@ -1662,6 +1705,15 @@ impl OrphanCandidates {
     /// Whether no candidate was captured.
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    /// Keeps only the candidates `keep` accepts (#3723): the orphan sweep
+    /// drops every key whose partition's live set it could not collect, so an
+    /// unavailable partition can never make its running instances look orphaned.
+    pub fn retain(&mut self, keep: impl Fn(Key) -> bool) {
+        for shard in &mut self.per_shard {
+            shard.retain(|k| keep(*k));
+        }
     }
 }
 

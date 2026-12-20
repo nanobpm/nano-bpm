@@ -1811,6 +1811,16 @@ impl State {
             || !self.identity.entity_revisions.is_empty()
     }
 
+    /// Whether this state depends on `exporting-control-v1` (#3429): the
+    /// sticky latch, or a non-default phase/revision (covers a state restored
+    /// from a snapshot written before the latch existed). One-way: kept after
+    /// a resume, so a peer that ignores the phase is never admitted again.
+    pub fn exporting_control_required(&self) -> bool {
+        self.exporting_control_latched
+            || self.exporting_phase != crate::ExportingPhase::Exporting
+            || self.exporting_revision != 0
+    }
+
     /// Whether this state depends on `receive-task-v1` (#2751): the sticky
     /// latch, or a deployed definition holding a receive task (covers a state
     /// restored from a snapshot written before the latch existed). One-way.

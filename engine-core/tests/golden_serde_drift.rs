@@ -1234,6 +1234,20 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
         "the snapshot must persist the subscription's starting message key"
     );
 
+    // #3429: a pause then resume leaves the phase `Exporting` but latches
+    // `exporting_control_latched`, so the drift guard pins the sticky latch.
+    for phase in [
+        nanobpmn_engine_core::ExportingPhase::Paused,
+        nanobpmn_engine_core::ExportingPhase::Exporting,
+    ] {
+        journal.extend(
+            engine
+                .apply_command_at(Command::SetExportingPhase { phase, revision: 0 }, T0)
+                .expect("set exporting phase"),
+        );
+    }
+    assert!(engine.exporting_control_required());
+
     let snapshot = engine.snapshot();
     (snapshot, journal)
 }
@@ -1298,6 +1312,7 @@ fn build_event_witnesses() -> Vec<Event> {
         // The #3276 replicated exporting-phase change (pause/resume exporting).
         Event::ExportingPhaseSet {
             phase: nanobpmn_engine_core::ExportingPhase::SoftPaused,
+            revision: 7,
         },
         // The #2118 retained call-activity release output, journaled just
         // before an output-consuming child's completion.
