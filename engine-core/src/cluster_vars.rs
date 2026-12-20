@@ -19,6 +19,7 @@
 use std::collections::BTreeMap;
 
 use crate::model::Value;
+use crate::shared_map::SharedMap;
 
 /// The tenant id every single-tenant process instance runs under. Cluster
 /// variables scoped to this tenant (plus all `global` ones) are visible to the
@@ -122,28 +123,31 @@ fn is_zero(n: &u64) -> bool {
 }
 
 /// A revision per `(tenant, name)` cluster-variable key (`None` tenant =
-/// global), in canonical order (#3606).
+/// global), in canonical order (#3606). Both levels are [`SharedMap`]s, so
+/// `Engine::snapshot()`'s `State` clone stays O(1) here too: revisions and
+/// tombstones accumulate with configuration history, and a deep copy would
+/// make snapshot work grow with it.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 #[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
 pub struct ScopedRevisions {
     /// Global-scoped keys, by name.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub global: BTreeMap<String, u64>,
+    pub global: SharedMap<String, u64>,
     /// Tenant-scoped keys, by tenant id then name.
     #[cfg_attr(
         feature = "serde",
-        serde(default, skip_serializing_if = "BTreeMap::is_empty")
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
-    pub tenants: BTreeMap<String, BTreeMap<String, u64>>,
+    pub tenants: SharedMap<String, SharedMap<String, u64>>,
 }
 
 impl ScopedRevisions {
     /// `true` when no key holds a revision.
     pub fn is_empty(&self) -> bool {
-        self.global.is_empty() && self.tenants.values().all(BTreeMap::is_empty)
+        self.global.is_empty() && self.tenants.values().all(SharedMap::is_empty)
     }
 
     /// The revision held for `(tenant, name)`, or `0` (the legacy revision)

@@ -982,7 +982,11 @@ impl ServerImpl {
             return self.apply_cluster_variable_local(p, command).await;
         };
         let link = self.peer_link(node).await?;
-        match link.apply_cluster_variable(p, command).await {
+        let deadline = crate::config_distribution::forward_deadline(p, &command);
+        match link
+            .apply_cluster_variable_within(p, command, deadline)
+            .await
+        {
             Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
                 .map_err(|e| (502, format!("malformed cluster-variable reply: {e}"))),
             Ok(r) => Err((r.status, peer_detail(&r))),
@@ -1019,7 +1023,12 @@ impl ServerImpl {
         if authoritative {
             // #3606: the write recorded a pending distribution in the same
             // proposal; drain it now (the resumer retries what this misses).
-            self.distribute_pending().await?;
+            crate::config_distribution::bounded_step(
+                crate::config_distribution::AUTHORITATIVE_DRAIN_BOUND,
+                "the configuration distribution",
+                self.distribute_pending(),
+            )
+            .await?;
         }
         Ok(record)
     }

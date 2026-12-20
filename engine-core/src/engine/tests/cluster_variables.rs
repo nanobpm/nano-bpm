@@ -744,3 +744,38 @@ fn legacy_copy_and_authoritative_write_are_not_fenced() {
         "{events:?}"
     );
 }
+
+/// PR #3702 review: the distributor reads a bounded page of the backlog
+/// inside the partition-0 actor. Each page is a prefix of the full canonical
+/// list, never longer than its limit, and acknowledging a page exposes the
+/// next one, so paging drains the whole backlog.
+#[test]
+fn pending_distribution_pages_are_bounded_prefixes_that_drain() {
+    let mut p0 = Engine::new();
+    for i in 0..5 {
+        p0.apply_command(create(None, &format!("g{i}"), Value::Int(i), false))
+            .unwrap();
+        p0.apply_command(create(Some("t1"), &format!("t{i}"), Value::Int(i), false))
+            .unwrap();
+    }
+    let all = p0.pending_distributions();
+    assert_eq!(all.len(), 10);
+    assert!(p0.pending_distributions_page(0).is_empty());
+    for limit in [1, 3, 10, 11] {
+        let page = p0.pending_distributions_page(limit);
+        assert_eq!(page.len(), limit.min(all.len()));
+        assert_eq!(page.as_slice(), &all[..page.len()]);
+    }
+    let mut drained = 0;
+    loop {
+        let page = p0.pending_distributions_page(3);
+        if page.is_empty() {
+            break;
+        }
+        for d in &page {
+            p0.apply_command(d.acknowledgement()).unwrap();
+        }
+        drained += page.len();
+    }
+    assert_eq!(drained, 10);
+}

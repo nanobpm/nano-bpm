@@ -767,7 +767,21 @@ impl Engine {
     /// every partition but 0 (only authoritative writes record pending
     /// distributions).
     pub fn pending_distributions(&self) -> Vec<PendingDistribution> {
+        self.pending_distributions_page(usize::MAX)
+    }
+
+    /// At most `limit` of [`Self::pending_distributions`], in the same
+    /// canonical order (cluster variables first, then listeners). The
+    /// distributor runs this inside the partition-0 actor, so it reads a
+    /// bounded page: a backlog that piled up behind an unavailable recipient
+    /// is never copied whole in one synchronous actor turn (PR #3702
+    /// review). Records stop being collected — and their payloads cloned —
+    /// once the page is full.
+    pub fn pending_distributions_page(&self, limit: usize) -> Vec<PendingDistribution> {
         let mut out = Vec::new();
+        if limit == 0 {
+            return out;
+        }
         let vars = &self.state.cluster_variables;
         let scoped = vars.pending.global.keys().map(|name| (None, name)).chain(
             vars.pending.tenants.iter().flat_map(|(tenant, names)| {
@@ -775,6 +789,9 @@ impl Engine {
             }),
         );
         for (tenant, name) in scoped {
+            if out.len() >= limit {
+                return out;
+            }
             let revision = vars.revisions.get(tenant, name);
             let tenant_id = tenant.map(str::to_string);
             let copy = match vars.get(tenant, name) {
@@ -805,6 +822,9 @@ impl Engine {
         }
         let listeners = &self.state.global_task_listeners;
         for id in listeners.pending.keys() {
+            if out.len() >= limit {
+                return out;
+            }
             let revision = listeners.revision_of(id);
             let copy = match listeners.get(id) {
                 Some(l) => Command::CreateGlobalTaskListener {

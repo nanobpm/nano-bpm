@@ -37,6 +37,9 @@ const STRUCTS: &[(&str, &str)] = &[
         include_str!("../src/cluster_vars.rs"),
         "ClusterVariableState",
     ),
+    // Nested in `ClusterVariableState` (`revisions` / `pending`, #3606): its
+    // tombstones grow with configuration history.
+    (include_str!("../src/cluster_vars.rs"), "ScopedRevisions"),
     (include_str!("../src/identity/mod.rs"), "IdentityState"),
     (
         include_str!("../src/global_listeners.rs"),

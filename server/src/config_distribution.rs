@@ -47,6 +47,65 @@ pub(crate) const DISTRIBUTION_RESUME_INTERVAL: std::time::Duration =
 /// returned success, so a timed-out copy leaves it pending for the resumer.
 pub(crate) const DISTRIBUTION_STEP_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
+/// Upper bound on the distribution an authoritative write drains before it
+/// answers. Past it the write still succeeds on partition 0 — only its
+/// reply becomes a retryable 503 — and the record stays pending for the
+/// resumer. Bounding it lets a forwarded write's deadline
+/// ([`authoritative_forward_deadline`]) be derived rather than guessed.
+pub(crate) const AUTHORITATIVE_DRAIN_BOUND: std::time::Duration =
+    std::time::Duration::from_secs(10);
+
+/// How many pending records one distributor page reads inside the
+/// partition-0 actor: a backlog behind an unavailable recipient is copied
+/// at most a page at a time, never whole in one synchronous actor turn.
+pub(crate) const DISTRIBUTION_PAGE: usize = 32;
+
+/// Upper bound on the pages one drain reads, so a stream of concurrent
+/// writes cannot keep a drain running indefinitely; what is left stays
+/// pending for the next drain or the resumer.
+pub(crate) const DISTRIBUTION_MAX_PAGES: usize = 64;
+
+/// The deadline for forwarding a command on partition `p` to its leader.
+/// An authoritative partition-0 write answers only after its distribution
+/// drained (bounded by [`AUTHORITATIVE_DRAIN_BOUND`]), so the plain write
+/// forward deadline would report a committed write as failed, and a
+/// retried CREATE would then answer 409 (PR #3702 review). Everything else
+/// keeps the plain deadline.
+pub(crate) fn forward_deadline(p: u64, command: &Command) -> std::time::Duration {
+    let base = nano_server_raft::peer::fast_forward_timeout();
+    if p == 0 && is_authoritative_config_write(command) {
+        authoritative_forward_deadline(base)
+    } else {
+        base
+    }
+}
+
+/// `base` plus the drain an authoritative write waits for.
+pub(crate) fn authoritative_forward_deadline(base: std::time::Duration) -> std::time::Duration {
+    base.saturating_add(AUTHORITATIVE_DRAIN_BOUND)
+}
+
+/// The capability verdict for sending a revisioned copy of partition `p` to
+/// `node`: an incompatible recipient is a retryable 503 that leaves the
+/// distribution pending.
+pub(crate) fn distribution_capability(
+    p: u64,
+    node: impl std::fmt::Display,
+    supported: bool,
+) -> Result<(), (u16, String)> {
+    if supported {
+        Ok(())
+    } else {
+        Err((
+            503,
+            format!(
+                "partition {p}'s leader {node} does not support configuration distribution \
+                 yet (rolling upgrade in progress); the distribution stays pending"
+            ),
+        ))
+    }
+}
+
 /// Runs one distribution step under `bound`; a timeout is a retryable 503.
 pub(crate) async fn bounded_step<T>(
     bound: std::time::Duration,
@@ -115,23 +174,31 @@ impl ServerImpl {
             // durable, and fails closed when the writer is gone. Nothing is
             // distributed unless it does, so no recipient ever persists a
             // revision partition 0 could lose on restart.
-            let Some((pending, barrier)) = tokio::time::timeout(
-                crate::ENGINE_HEALTH_PROBE_BOUND,
-                handle.try_with(|j| {
-                    let pending = j.engine().pending_distributions();
-                    let barrier = (!pending.is_empty()).then(|| j.barrier());
-                    (pending, barrier)
-                }),
-            )
-            .await
-            .ok()
-            .flatten() else {
-                return Err((
-                    503,
-                    "partition 0's pending distributions could not be read".to_string(),
-                ));
-            };
-            if let Some(barrier) = barrier {
+            let partitions = self.engine.partition_count() as u64;
+            let mut acknowledged = 0;
+            // Page by page (PR #3702 review): each actor turn copies at most
+            // `DISTRIBUTION_PAGE` records; acknowledging a page clears it, so
+            // the next read sees what is still pending.
+            for _ in 0..DISTRIBUTION_MAX_PAGES {
+                let Some((pending, barrier)) = tokio::time::timeout(
+                    crate::ENGINE_HEALTH_PROBE_BOUND,
+                    handle.try_with(|j| {
+                        let pending = j.engine().pending_distributions_page(DISTRIBUTION_PAGE);
+                        let barrier = (!pending.is_empty()).then(|| j.barrier());
+                        (pending, barrier)
+                    }),
+                )
+                .await
+                .ok()
+                .flatten() else {
+                    return Err((
+                        503,
+                        "partition 0's pending distributions could not be read".to_string(),
+                    ));
+                };
+                let Some(barrier) = barrier else {
+                    break;
+                };
                 let durable =
                     tokio::time::timeout(crate::ENGINE_HEALTH_PROBE_BOUND, barrier.wait_durable())
                         .await
@@ -144,12 +211,10 @@ impl ServerImpl {
                             .to_string(),
                     ));
                 }
-            }
-            let partitions = self.engine.partition_count() as u64;
-            let mut acknowledged = 0;
-            for distribution in pending {
-                self.distribute_one(&distribution, partitions).await?;
-                acknowledged += 1;
+                for distribution in pending {
+                    self.distribute_one(&distribution, partitions).await?;
+                    acknowledged += 1;
+                }
             }
             Ok(acknowledged)
         })
@@ -167,6 +232,13 @@ impl ServerImpl {
             Command::CreateGlobalTaskListener { .. } | Command::DeleteGlobalTaskListener { .. }
         );
         for p in 1..partitions {
+            // A remote recipient must understand revisioned copies: a
+            // previous-release binary answers 200 but discards the revision
+            // and tombstone, so acknowledging after it would clear a record
+            // no partition holds correctly (PR #3702 review). The write path
+            // checks this up front; the resumer reaches here directly, so the
+            // check lives where every copy is sent. The record stays pending.
+            self.require_distribution_capable(p).await?;
             let copy = distribution.copy.clone();
             let applied = bounded_step(DISTRIBUTION_STEP_BOUND, "the copy", async {
                 if is_listener {
@@ -207,6 +279,23 @@ impl ServerImpl {
             },
         )
         .await
+    }
+
+    /// `Err(503)` unless partition `p` is local, or its leader advertises
+    /// [`falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION`].
+    ///
+    /// [`falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION`]: crate::falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION
+    async fn require_distribution_capable(&self, p: u64) -> Result<(), (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        let Some(node) = self.route_by_leader(key) else {
+            return Ok(());
+        };
+        let link = self.peer_link(node).await?;
+        distribution_capability(
+            p,
+            node,
+            link.supports(crate::falcon::cluster_join::FEATURE_CONFIG_DISTRIBUTION),
+        )
     }
 
     /// Re-drives partition 0's pending distributions in the background on
@@ -273,6 +362,49 @@ mod tests {
         assert_eq!(r.map_err(|(s, _)| s), Err(503));
         let next = supervised_attempt(tokio::spawn(async { Ok::<u64, (u16, String)>(1) })).await;
         assert_eq!(next, Ok(1));
+    }
+
+    /// PR #3702 review: a recipient leader on a previous release must not
+    /// receive a copy it would accept and silently strip of its revision.
+    #[test]
+    fn incapable_recipient_leaves_the_distribution_pending() {
+        assert_eq!(distribution_capability(1, 7, true), Ok(()));
+        let err = distribution_capability(2, 7, false).unwrap_err();
+        assert_eq!(err.0, 503);
+        assert!(err.1.contains("stays pending"), "{}", err.1);
+    }
+
+    /// PR #3702 review: a forwarded authoritative write waits for its
+    /// distribution drain, so its deadline covers the drain bound; every
+    /// other forward keeps the plain deadline.
+    #[test]
+    fn authoritative_forward_deadline_covers_the_drain() {
+        let base = std::time::Duration::from_millis(2500);
+        let deadline = authoritative_forward_deadline(base);
+        assert!(deadline >= base + AUTHORITATIVE_DRAIN_BOUND);
+        let write = Command::DeleteClusterVariable {
+            tenant_id: None,
+            name: "a".into(),
+            distributed: false,
+            revision: 0,
+        };
+        let copy = Command::DeleteClusterVariable {
+            tenant_id: None,
+            name: "a".into(),
+            distributed: true,
+            revision: 3,
+        };
+        let plain = nano_server_raft::peer::fast_forward_timeout();
+        assert_eq!(
+            forward_deadline(0, &write),
+            authoritative_forward_deadline(plain)
+        );
+        assert_eq!(forward_deadline(1, &write), plain);
+        assert_eq!(forward_deadline(0, &copy), plain);
+        assert_eq!(
+            authoritative_forward_deadline(std::time::Duration::MAX),
+            std::time::Duration::MAX
+        );
     }
 
     #[tokio::test]
