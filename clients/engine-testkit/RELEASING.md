@@ -38,21 +38,23 @@ On <https://www.npmjs.com/package/@nanobpm/engine-testkit> → **Settings** →
 | Workflow filename    | `release-engine-testkit-npm.yml`  |
 | Environment          | *(leave blank)*                   |
 
-After this, every `engine-testkit-npm-v*` tag publishes automatically with no
+After this, every engine `v*` release tag publishes it automatically with no
 secret. Provenance stays disabled (it requires a public source repository).
 
 ## Cutting a release
 
-1. Update `clients/engine-testkit/package.json` `"version"` to the new release version.
-2. Run `npm install` in `clients/engine-testkit/` so `package-lock.json` stays in sync (CI verifies).
-3. Merge to `main`.
-4. Tag from `main`:
-   ```bash
-   git tag engine-testkit-npm-v0.1.0
-   git push origin engine-testkit-npm-v0.1.0
-   ```
-5. The `release-engine-testkit-npm` workflow runs automatically. It will:
-   - Verify the tag matches `package.json`.
-   - `npm run build` (tsc) + `npm test`.
-   - `npm publish --access public` — publishes the tarball to npm.
-6. Verify on <https://www.npmjs.com/package/@nanobpm/engine-testkit>.
+There is no separate release. Since #3833, `@nanobpm/engine-testkit` ships
+with the engine, at the engine's version: `server vX.Y.Z` <=>
+`@nanobpm/engine-testkit X.Y.Z`, published from the same `v*` tag as the
+gateway and `@nanobpm/engine-wasm` (see [`RELEASE.md`](../../RELEASE.md)).
+
+- `package.json` carries only the placeholder version `0.0.0-engine`
+  (`ENGINE_TESTKIT_PLACEHOLDER_VERSION` in `scripts/release-tags.mjs`; a test
+  fails on anything else). Never bump it by hand.
+- On the `v*` tag, the `release-engine-testkit-npm` workflow checks the tag
+  against `server/Cargo.toml`, stamps that version into `package.json`, then
+  builds, tests and publishes (`--tag latest`).
+- Verify on <https://www.npmjs.com/package/@nanobpm/engine-testkit>.
+
+Versions up to 0.2.0 were released on their own `engine-testkit-npm-v*` train,
+which is retired.
