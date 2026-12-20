@@ -160,6 +160,83 @@ pub(crate) fn is_authoritative_config_write(command: &Command) -> bool {
     }
 }
 
+/// The largest distributed copy an AUTHORITATIVE create/update of
+/// configuration can produce on partition 0 (PR #3702 review): the copy adds
+/// `distributed: true` and a revision to the record, and an update's copy is a
+/// full create carrying the record's kind. Sized with the maximal revision and
+/// the longest kind, so a write whose copy could never fit a recipient's
+/// replicated command limit is refused BEFORE partition 0 commits it (else
+/// the copy is rejected for size forever and the key stays pending, blocking
+/// the records queued behind it). `None` for anything that produces no
+/// create copy (deletes, copies, acknowledgements).
+pub(crate) fn worst_case_distributed_copy(command: &Command) -> Option<Command> {
+    match command {
+        Command::CreateClusterVariable {
+            tenant_id,
+            name,
+            value,
+            metadata,
+            distributed: false,
+            ..
+        }
+        | Command::UpdateClusterVariable {
+            tenant_id,
+            name,
+            value,
+            metadata,
+        } => Some(Command::CreateClusterVariable {
+            tenant_id: tenant_id.clone(),
+            name: name.clone(),
+            value: value.clone(),
+            kind: nanobpmn_engine_core::ClusterVariableKind::SecretReference,
+            metadata: metadata.clone(),
+            distributed: true,
+            revision: u64::MAX,
+        }),
+        Command::CreateGlobalTaskListener {
+            listener,
+            distributed: false,
+            ..
+        }
+        | Command::UpdateGlobalTaskListener { listener } => {
+            Some(Command::CreateGlobalTaskListener {
+                listener: listener.clone(),
+                distributed: true,
+                revision: u64::MAX,
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Refuses (413) an authoritative configuration write whose distributed copy
+/// would exceed `limit`, the replicated command limit, when there is any
+/// other partition to copy it to. See [`worst_case_distributed_copy`].
+pub(crate) fn check_distributed_copy_fits(
+    command: &Command,
+    partition_count: u64,
+    caller: Option<nanobpmn_engine_core::CallerClaims>,
+    limit: u64,
+) -> Result<(), (u16, String)> {
+    if partition_count <= 1 {
+        return Ok(());
+    }
+    let Some(copy) = worst_case_distributed_copy(command) else {
+        return Ok(());
+    };
+    match crate::raft::oversized_replicated_command(&copy, caller, limit) {
+        Some(need) => Err((
+            413,
+            format!(
+                "the configuration record's distributed copy (~{need} bytes) exceeds the \
+                 replicated command limit of {limit} bytes (derived from \
+                 NANOBPMN_RAFT_MAX_RPC_BYTES)"
+            ),
+        )),
+        None => Ok(()),
+    }
+}
+
 impl ServerImpl {
     /// Drains partition 0's pending distributions (see the module docs):
     /// applies each pending copy on every other partition, then acknowledges
@@ -395,6 +472,98 @@ fn drain_outcome(drained: bool, acknowledged: usize) -> Result<usize, (u16, Stri
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn var_create(value: &str) -> Command {
+        Command::CreateClusterVariable {
+            tenant_id: None,
+            name: "v".into(),
+            value: nanobpmn_engine_core::Value::Str(value.into()),
+            kind: Default::default(),
+            metadata: Default::default(),
+            distributed: false,
+            revision: 0,
+        }
+    }
+
+    /// PR #3702 review: an authoritative create that itself fits the command
+    /// limit exactly is refused when its distributed copy (revision + flag)
+    /// would not, so partition 0 never commits a record it cannot distribute.
+    #[test]
+    fn create_whose_copy_exceeds_the_limit_is_refused_at_the_boundary() {
+        let command = var_create(&"x".repeat(4000));
+        let own = crate::raft::oversized_replicated_command(&command, None, 0).unwrap();
+        let copy = worst_case_distributed_copy(&command).unwrap();
+        let need = crate::raft::oversized_replicated_command(&copy, None, 0).unwrap();
+        assert!(
+            need > own,
+            "the copy is larger than the authoritative write"
+        );
+        // The write alone fits; its copy does not: refused.
+        let err = check_distributed_copy_fits(&command, 2, None, own).unwrap_err();
+        assert_eq!(err.0, 413);
+        assert_eq!(
+            check_distributed_copy_fits(&command, 2, None, need - 1)
+                .unwrap_err()
+                .0,
+            413
+        );
+        assert!(check_distributed_copy_fits(&command, 2, None, need).is_ok());
+        // A single partition has nothing to copy to.
+        assert!(check_distributed_copy_fits(&command, 1, None, own).is_ok());
+    }
+
+    /// Every authoritative create/update shape sizes a copy; deletes, copies
+    /// and acknowledgements do not.
+    #[test]
+    fn worst_case_copy_covers_every_authoritative_create_and_update() {
+        assert!(worst_case_distributed_copy(&var_create("a")).is_some());
+        let update = Command::UpdateClusterVariable {
+            tenant_id: Some("t".into()),
+            name: "v".into(),
+            value: nanobpmn_engine_core::Value::Null,
+            metadata: Default::default(),
+        };
+        assert!(matches!(
+            worst_case_distributed_copy(&update),
+            Some(Command::CreateClusterVariable {
+                distributed: true,
+                revision: u64::MAX,
+                ..
+            })
+        ));
+        let listener = nanobpmn_engine_core::GlobalTaskListener {
+            id: "l".into(),
+            job_type: "j".into(),
+            event_types: Vec::new(),
+            retries: 3,
+            after_non_global: false,
+            priority: 0,
+            source: Default::default(),
+        };
+        let listener_copy = listener.clone();
+        let create = Command::CreateGlobalTaskListener {
+            listener: listener.clone(),
+            distributed: false,
+            revision: 0,
+        };
+        assert!(worst_case_distributed_copy(&create).is_some());
+        assert!(
+            worst_case_distributed_copy(&Command::UpdateGlobalTaskListener { listener }).is_some()
+        );
+        let copy = Command::CreateGlobalTaskListener {
+            listener: listener_copy,
+            distributed: true,
+            revision: 3,
+        };
+        assert!(worst_case_distributed_copy(&copy).is_none());
+        let delete = Command::DeleteClusterVariable {
+            tenant_id: None,
+            name: "v".into(),
+            distributed: false,
+            revision: 0,
+        };
+        assert!(worst_case_distributed_copy(&delete).is_none());
+    }
 
     /// PR #3702 review: a backlog the last distributing page cleared exactly
     /// is drained (the check-only read finds it empty), not a 503.

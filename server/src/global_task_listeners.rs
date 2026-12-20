@@ -234,6 +234,12 @@ impl ServerImpl {
         if global_listener_target(&command).is_none() {
             return Err((500, "not a global-listener command".to_string()));
         }
+        crate::config_distribution::check_distributed_copy_fits(
+            &command,
+            self.engine.partition_count() as u64,
+            nano_server_raft::caller::current(),
+            crate::raft::replicated_command_limit_bytes(),
+        )?;
         // Partition 0 commits and distributes it (#3606, `config_distribution`).
         let record = self.apply_global_task_listener_on(0, command).await?;
         Ok(record)

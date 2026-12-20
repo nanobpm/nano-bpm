@@ -964,6 +964,12 @@ impl ServerImpl {
         }
         let (tenant, name) = cluster_variable_target(&command)
             .ok_or_else(|| (500, "not a cluster-variable command".to_string()))?;
+        crate::config_distribution::check_distributed_copy_fits(
+            &command,
+            self.engine.partition_count() as u64,
+            nano_server_raft::caller::current(),
+            crate::raft::replicated_command_limit_bytes(),
+        )?;
         // Partition 0 commits the write and, on the node that writes it,
         // distributes it to every other partition (#3606: revisioned copies,
         // pending until acknowledged — see `config_distribution`).
