@@ -2276,7 +2276,14 @@ pub enum Event {
     /// [`crate::Command::SetExportingPhase`]. Engine state, so every replica
     /// holds the same phase at the same log index and a snapshot or replay
     /// restores it. Additive variant (old journals never contain it).
-    ExportingPhaseSet { phase: crate::ExportingPhase },
+    ///
+    /// `revision` (#3427) is the request revision the partition applied; it
+    /// fences older requests. `serde(default)`: an older record decodes at 0.
+    ExportingPhaseSet {
+        phase: crate::ExportingPhase,
+        #[cfg_attr(feature = "serde", serde(default))]
+        revision: u64,
+    },
     /// A completing call-activity child's output was retained for its
     /// parent's release (#2118). Written just before the child's
     /// `ProcessInstanceCompleted` (which drops the child's variables, ADR

@@ -60,3 +60,28 @@ fn exporting_phase_aggregate_is_unanimous() {
     kani::cover!(unanimous && n == 3 && phases[0] == ExportingPhase::Paused);
     kani::cover!(!unanimous);
 }
+
+/// #3427: `applies` never accepts a revision older than the applied one and
+/// always accepts a newer one, over the full `u64` range. `cover!`s keep the
+/// stale, newer and equal branches non-vacuous.
+#[kani::proof]
+fn exporting_phase_revision_is_monotonic() {
+    let current = any_phase();
+    let requested = any_phase();
+    let cur: u64 = kani::any();
+    let rev: u64 = kani::any();
+    let ok = applies(current, cur, requested, rev);
+    if rev < cur {
+        assert!(!ok);
+    }
+    if rev > cur {
+        assert!(ok);
+    }
+    if rev == cur {
+        assert!(ok == (rev == 0 && current != requested));
+    }
+    kani::cover!(rev < cur);
+    kani::cover!(rev > cur && current == requested);
+    kani::cover!(rev == cur && ok);
+    kani::cover!(rev == cur && rev != 0 && current != requested);
+}

@@ -3224,8 +3224,12 @@ async fn handle_client_frame_body(
             corr,
             partition,
             phase,
+            revision,
         } => {
-            let reply = match server.exporting_phase_local(partition, phase).await {
+            let reply = match server
+                .exporting_phase_local(partition, phase, revision)
+                .await
+            {
                 Ok(phase) => ServerFrame::CommandResult {
                     corr,
                     status: 200,
