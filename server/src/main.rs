@@ -44024,22 +44024,26 @@ fn record_assigned_promotion_epoch(
     // Raise the in-memory watermark first, so it holds even when the marker
     // cannot be read or written.
     let in_memory = formed.get(&p).copied();
-    formed.insert(p, in_memory.unwrap_or(0).max(epoch));
     let durable = match marker {
-        Some(_) => restart_safe_formed_epoch(None, marker)?,
+        Some(_) => match restart_safe_formed_epoch(None, marker) {
+            Ok(d) => d,
+            Err(e) => {
+                formed.insert(p, in_memory.unwrap_or(0).max(epoch));
+                return Err(e);
+            }
+        },
         None => in_memory,
     };
-    if let Some(f) = durable
-        && f > epoch
-    {
-        let cur = formed.get(&p).copied().unwrap_or(0);
-        formed.insert(p, cur.max(f));
-    }
-    if durable.is_some_and(|f| f >= epoch) {
+    // Persist the HIGHEST retained watermark, never just `epoch`: a stale
+    // lower-epoch record after a failed higher-epoch write must not leave
+    // the marker below the in-memory value (#3479 review).
+    let target = in_memory.unwrap_or(0).max(epoch).max(durable.unwrap_or(0));
+    formed.insert(p, target);
+    if durable.is_some_and(|f| f >= target) {
         return Ok(());
     }
     match marker {
-        Some(marker) => persist_promotion_formed_epoch(marker, epoch),
+        Some(marker) => persist_promotion_formed_epoch(marker, target),
         None => Ok(()),
     }
 }

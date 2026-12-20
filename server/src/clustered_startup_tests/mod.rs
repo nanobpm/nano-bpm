@@ -27703,6 +27703,25 @@ fn assigned_epoch_write_failure_is_persisted_on_healthy_retry() {
     );
 }
 
+/// #3479 review: after a failed higher-epoch write, a delayed lower-epoch
+/// record must persist the retained (higher) watermark, not its own epoch.
+#[test]
+fn lower_epoch_record_after_failed_write_persists_highest_watermark() {
+    let dir = tempfile::tempdir().unwrap();
+    let blocker = dir.path().join("raft");
+    std::fs::write(&blocker, b"").unwrap();
+    let marker = promotion_formed_epoch_marker(&blocker.join("p0"));
+    let mut formed = std::collections::HashMap::new();
+    assert!(record_assigned_promotion_epoch(&mut formed, 0, 4, Some(&marker)).is_err());
+    std::fs::remove_file(&blocker).unwrap();
+    record_assigned_promotion_epoch(&mut formed, 0, 3, Some(&marker)).unwrap();
+    assert_eq!(formed.get(&0), Some(&4));
+    assert_eq!(
+        restart_safe_formed_epoch(None, Some(&marker)).unwrap(),
+        Some(4)
+    );
+}
+
 /// #3479 review: a peer promotion adopted before a queued self-promotion
 /// takes the rebuild lock aborts it — the registered group is not replaced
 /// and the peer's register and adoption mark stand.
