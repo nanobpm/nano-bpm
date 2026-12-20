@@ -398,3 +398,59 @@ fn an_initially_assigned_task_at_clock_zero_counts_and_stays_complete() {
         "a timed creation must not mark the ledger incomplete"
     );
 }
+
+/// #3531: a journal holding a legacy `UserTaskAssigned` (written by a previous
+/// release, without `assigned_at`) replays through the journal decoder into
+/// the same ledger the live engine built: the untimed assignee is flagged
+/// unaccounted (incomplete), never placed in 1970 or dropped silently, and a
+/// later timed assignment still counts.
+#[cfg(feature = "serde")]
+#[test]
+fn legacy_assignment_journal_replays_to_the_live_ledger() {
+    let mut engine = Engine::new();
+    engine.now = 2 * USAGE_BUCKET_MS + 9;
+    let mut journal = engine
+        .apply_command(Command::DeployProcess(approval()))
+        .unwrap();
+    let created = engine
+        .apply_command(Command::create_instance("approval"))
+        .unwrap();
+    let task = user_task_of(&created);
+    journal.extend(created);
+    engine.set_usage_assigned_at(false);
+    journal.extend(
+        engine
+            .apply_command(Command::assign_user_task(task, "ann"))
+            .unwrap(),
+    );
+    engine.set_usage_assigned_at(true);
+    engine.now = 5 * USAGE_BUCKET_MS + 1;
+    journal.extend(
+        engine
+            .apply_command(Command::assign_user_task(task, "bob"))
+            .unwrap(),
+    );
+
+    // Round-trip every record through its on-disk form, as recovery reads it.
+    let mut legacy_records = 0;
+    let decoded: Vec<Event> = journal
+        .iter()
+        .map(|e| {
+            let json = serde_json::to_string(e).expect("encodes");
+            if matches!(e, Event::UserTaskAssigned { assigned_at: 0, .. }) {
+                assert!(!json.contains("assigned_at"), "legacy shape: {json}");
+                legacy_records += 1;
+            }
+            crate::decode_event_json(&json).expect("decodes")
+        })
+        .collect();
+    assert_eq!(legacy_records, 1, "the journal carries the legacy record");
+
+    let replayed = Engine::replay_partition(0, decoded);
+    let ledger = &replayed.state().usage;
+    assert_eq!(ledger, &engine.state().usage, "replay rebuilds the ledger");
+    let totals = ledger.totals(0, u64::MAX - 1);
+    assert!(totals.incomplete, "the untimed assignee is unaccounted");
+    assert!(!totals.overall().assignees.contains("ann"));
+    assert!(totals.overall().assignees.contains("bob"));
+}
