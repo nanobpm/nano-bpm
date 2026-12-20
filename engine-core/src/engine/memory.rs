@@ -1631,37 +1631,49 @@ impl Engine {
 /// fail closed) rather than fail mid-decode. Before any script tool the
 /// snapshot keeps the version the earlier latches pick.
 ///
-/// Version `12` is written once the state depends on revisioned
+/// Version `13` is written once the state depends on revisioned
 /// configuration distribution (`State::config_distribution_required`,
-/// #3606). A pre-#3606 build would silently drop the cluster-variable and
-/// global-listener `revision` / `revisions` / `pending` fields (unknown
-/// fields) and so lose tombstones and pending distributions; this matters
-/// most after the version-fenced log entries were compacted away, when only
-/// the snapshot remains. Writing v12 makes such a build refuse the snapshot
-/// as `FormatMismatch` and fall back to replay, which fails closed. Before
-/// any revisioned configuration write the snapshot keeps the version the
-/// earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 12;
+/// #3606), whatever other latch is set. A pre-#3606 build would silently drop
+/// the cluster-variable and global-listener `revision` / `revisions` /
+/// `pending` fields (unknown fields) and so lose tombstones and pending
+/// distributions; this matters most after the version-fenced log entries were
+/// compacted away, when only the snapshot remains. Writing v13 makes such a
+/// build refuse the snapshot as `FormatMismatch` and fall back to replay,
+/// which fails closed.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 13;
 
-/// The snapshot format version written once a forced teardown continuation
-/// was recorded but no revisioned configuration write ever applied (#3606):
-/// the newest format a pre-#3606 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
-pub const PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION: u32 = 11;
+/// The snapshot format version written once the partition has applied or
+/// staged the enforcement policy (`State::enforcement_policy_required`,
+/// #3455) but no revisioned configuration write ever applied (#3606): the
+/// newest format a pre-#3606 build reads. v0.21 through v0.24.1 read up to version `10` (and the
+/// releases before #3455 up to `11`); those before v0.24.1 decode the policy
+/// but run no per-command check: a node downgraded onto such a snapshot would
+/// apply attributed commands unchecked. Writing v12 makes every one of them
+/// refuse the snapshot as `FormatMismatch`. That rejection alone does not
+/// refuse the downgrade: the fallback is journal replay, and the engine events
+/// it replays carry no Raft cluster-version stamp. The downgrade is refused
+/// separately by the retained Raft log, whose policy-bearing entries carry a
+/// cluster version those releases refuse on log reload (fail closed). Version
+/// `8` is therefore no longer written; this build still reads it.
+pub const PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION: u32 = 12;
 
-/// Version `11` is written once the partition has recorded a forced
-/// teardown continuation (`State::fanout_teardown_latched`, #3558). A
-/// pre-#3049 build silently drops the unknown `forced` flag of a
-/// `CancelInstance` continuation and would run the torn-down descendants'
-/// `canceling` listeners; writing v11 makes it refuse the snapshot as a
-/// typed `FormatMismatch` instead. Its migrate-by-replay fallback is fenced
-/// too: the journal carries an [`crate::Event::FanoutTeardownForced`] before
-/// the first forced record, a variant such a build rejects as
-/// `UnknownVariant` (fail closed). Before any forced teardown the snapshot
-/// keeps the version the earlier latches pick.
-///
+/// The snapshot format version written once the partition has recorded a
+/// forced teardown continuation (`State::fanout_teardown_latched`, #3558) but
+/// the enforcement policy was never applied or staged (#3455): the newest
+/// format a release before #3455 reads. A pre-#3049 build silently drops the
+/// unknown `forced` flag of a `CancelInstance` continuation and would run the
+/// torn-down descendants' `canceling` listeners; writing v11 makes it refuse
+/// the snapshot as a typed `FormatMismatch` instead. Its migrate-by-replay
+/// fallback is fenced too: the journal carries an
+/// [`crate::Event::FanoutTeardownForced`] before the first forced record, a
+/// variant such a build rejects as `UnknownVariant` (fail closed). See
+/// [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION: u32 = 11;
+
 /// The snapshot format version written once a script-task ad-hoc tool was
-/// deployed or staged but no forced teardown continuation was ever recorded
-/// (#3558): the newest format a pre-#3049 build reads.
+/// deployed or staged but neither a forced teardown continuation (#3558) nor
+/// the enforcement policy (#3455) ever was: the newest format a pre-#3049
+/// build reads. See [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION: u32 = 10;
 
 /// The snapshot format version written once identity revisions were
@@ -1669,9 +1681,11 @@ pub const PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION: u32 = 10;
 /// format a pre-#2906 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION: u32 = 9;
 
-/// The snapshot format version written once the enforcement policy was
-/// applied or staged but identity revisions never were (#2803): the newest
-/// format a pre-#2803 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+/// The snapshot format version written by #2827 through #2906 once the
+/// enforcement policy was applied or staged but identity revisions never
+/// were: the newest format a pre-#2803 build reads. No longer written (the
+/// policy now writes [`SNAPSHOT_FORMAT_VERSION`], #3455) but still read. See
+/// [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION: u32 = 8;
 
 /// The snapshot format version written once a fan-out continuation was
@@ -1692,14 +1706,14 @@ pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 /// The snapshot format version to WRITE for a snapshot whose state has the
 /// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a revisioned
 /// configuration write was ever applied (#3606), else
-/// [`PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION`] once a forced teardown
-/// continuation was ever recorded (#3558), else
+/// [`PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION`] once the enforcement
+/// policy was ever applied or staged (#3455), else
+/// [`PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION`] once a forced
+/// teardown continuation was ever recorded (#3558), else
 /// [`PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION`] once a script-task
 /// ad-hoc tool was ever deployed or staged (#2906), else
 /// [`PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION`] once the state depends
 /// on identity revisions (#2803), else
-/// [`PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION`] once the enforcement
-/// policy was ever applied or staged (#2827), else
 /// [`PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION`] once a fan-out
 /// continuation was ever recorded (#2660), else
 /// [`PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION`] once
@@ -1720,14 +1734,14 @@ pub const fn snapshot_format_version(
 ) -> u32 {
     if config_distribution_latched {
         SNAPSHOT_FORMAT_VERSION
-    } else if fanout_teardown_latched {
+    } else if enforcement_policy_latched {
         PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+    } else if fanout_teardown_latched {
+        PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
     } else if adhoc_script_tools_latched {
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
     } else if identity_revision_latched {
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
-    } else if enforcement_policy_latched {
-        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
     } else if fanout_continuations_latched {
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     } else if start_dispatch_ack_latched {

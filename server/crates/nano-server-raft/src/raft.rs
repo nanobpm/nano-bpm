@@ -417,25 +417,7 @@ impl Serialize for ReplicatedCommand {
             fanout_teardown_continuations: self.fanout_teardown_continuations,
             deployment_reused_definition: self.deployment_reused_definition,
             usage_assigned_at: self.usage_assigned_at,
-            cluster_version: cluster_version_for(
-                self.start_dispatch_ack,
-                self.stored_value_bounds,
-                self.start_admission_shed,
-                self.stored_value_bounds_v2,
-                self.fanout_bounds,
-                self.caller.is_some(),
-                self.command.carries_enforcement_policy(),
-                self.adhoc_tool_boundaries,
-                self.command.carries_identity_revision(),
-                self.adhoc_script_tools,
-                self.command.carries_receive_task(),
-                self.fanout_byte_bounds,
-                self.fanout_teardown_continuations,
-                self.deployment_reused_definition,
-                self.usage_assigned_at,
-                self.command.carries_synchronous_correlation(),
-                self.command.carries_distribution_revision(),
-            ),
+            cluster_version: self.cluster_version_latches().stamp(),
             entry_version: self.entry_version,
         }
         .serialize(serializer)
@@ -590,7 +572,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// higher version instead of silently ignoring the unknown latch flag(s) it
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
-/// A future one-way latch bumps this and [`cluster_version_for`] together.
+/// A future one-way latch bumps this and [`ClusterVersionLatches::stamp`] together.
 pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CONFIG_DISTRIBUTION;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
@@ -660,19 +642,30 @@ pub const CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION: u32 = 13;
 /// (#3606, derived by `Command::carries_distribution_revision`): a
 /// revisioned distributed cluster-variable / global-listener copy, or a
 /// distribution acknowledgement. A binary supporting at most
-/// [`CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ`] would drop the unknown
+/// [`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`] would drop the unknown
 /// `revision` when reloading a committed-but-unapplied copy and apply it
 /// last-writer-wins (silently losing the ordering), so the stamp makes it
 /// fail closed on log reload instead; the outbound capability gate protects
 /// only replication. Content-derived, so a legacy entry keeps its stamp.
-pub const CLUSTER_VERSION_CONFIG_DISTRIBUTION: u32 = 17;
-/// Serialized size of `,"cluster_version":17` (#3606): charged whenever an
+pub const CLUSTER_VERSION_CONFIG_DISTRIBUTION: u32 = 18;
+/// Serialized size of `,"cluster_version":18` (#3606): charged whenever an
 /// entry carries a distribution, an upper bound whatever other latch is set.
 const CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
 /// (#3080): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
 const DEPLOYMENT_REUSED_DEFINITION_FIELD_BYTES: u64 = 57;
+/// The cluster version of an entry carrying the replicated authorization
+/// enforcement policy, from the release that ENFORCES it per command (#3455).
+/// Releases v0.21 through v0.24.1 support at most
+/// [`CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS`] and accept the previous policy stamp
+/// ([`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY`]); the pre-enforcement ones
+/// among them decode the policy but run no per-command check. Stamping every
+/// policy-bearing entry past them makes a node downgraded onto such a log fail
+/// closed on log reload instead of applying attributed commands unchecked.
+/// Policy-bearing entries committed under the previous stamp still decode
+/// here (see [`ClusterVersionLatches::accepts`]).
+pub const CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2: u32 = 17;
 /// Serialized size of `,"adhoc_script_tools":true,"cluster_version":12`
 /// (#2906): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -746,9 +739,10 @@ pub const CLUSTER_VERSION_FANOUT_BYTE_BOUNDS: u32 = 10;
 /// (#2584): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
 const FANOUT_BYTE_BOUNDS_FIELD_BYTES: u64 = 47;
-/// Serialized size of `,"cluster_version":7` (#2827): charged whenever an
-/// entry carries the policy, an upper bound whatever other latch is set.
-const AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES: u64 = 20;
+/// Serialized size of `,"cluster_version":17` (#2827, #3455): charged
+/// whenever an entry carries the policy, an upper bound whatever other latch
+/// is set.
+const AUTHZ_ENFORCEMENT_POLICY_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// Serialized size of `,"cluster_version":6` plus `,"caller":` (#2700): the
 /// fixed part of an attributed entry's charge; the claims are measured.
 const CALLER_FIELD_BYTES: u64 = 20 + 10;
@@ -757,68 +751,102 @@ fn is_base_cluster_version(version: &u32) -> bool {
     *version == CLUSTER_VERSION_BASE
 }
 
-/// The cluster version an entry with these one-way latch flags is stamped
-/// with (#2404): the single derivation used when encoding an entry and when
-/// validating a decoded one, so the stamp cannot drift from the flags.
-#[allow(
-    clippy::too_many_arguments,
-    reason = "one flag per cluster-version latch, each read in precedence order"
-)]
-pub fn cluster_version_for(
-    start_dispatch_ack: bool,
-    stored_value_bounds: bool,
-    start_admission_shed: bool,
-    stored_value_bounds_v2: bool,
-    fanout_bounds: bool,
-    caller_attributed: bool,
-    enforcement_policy: bool,
-    adhoc_tool_boundaries: bool,
-    identity_revision: bool,
-    adhoc_script_tools: bool,
-    receive_task: bool,
-    fanout_byte_bounds: bool,
-    fanout_teardown_continuations: bool,
-    deployment_reused_definition: bool,
-    usage_assigned_at: bool,
-    synchronous_correlation: bool,
-    distribution_revision: bool,
-) -> u32 {
-    if distribution_revision {
-        CLUSTER_VERSION_CONFIG_DISTRIBUTION
-    } else if synchronous_correlation {
-        CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ
-    } else if fanout_teardown_continuations {
-        CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS
-    } else if usage_assigned_at {
-        CLUSTER_VERSION_USAGE_ASSIGNED_AT
-    } else if deployment_reused_definition {
-        CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
-    } else if adhoc_script_tools {
-        CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
-    } else if identity_revision {
-        CLUSTER_VERSION_IDENTITY_REVISION
-    } else if fanout_byte_bounds {
-        CLUSTER_VERSION_FANOUT_BYTE_BOUNDS
-    } else if receive_task {
-        CLUSTER_VERSION_RECEIVE_TASK
-    } else if adhoc_tool_boundaries {
-        CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
-    } else if enforcement_policy {
-        CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
-    } else if caller_attributed {
-        CLUSTER_VERSION_CALLER_ATTRIBUTION
-    } else if fanout_bounds {
-        CLUSTER_VERSION_FANOUT_BOUNDS
-    } else if stored_value_bounds_v2 {
-        CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2
-    } else if start_admission_shed {
-        CLUSTER_VERSION_START_ADMISSION_SHED
-    } else if stored_value_bounds {
-        CLUSTER_VERSION_STORED_VALUE_BOUNDS
-    } else if start_dispatch_ack {
-        CLUSTER_VERSION_START_DISPATCH_ACK
-    } else {
-        CLUSTER_VERSION_BASE
+/// The one-way latch flags that decide an entry's cluster version (#2404),
+/// by name: built once per entry, then used both to stamp it on encode and to
+/// validate (and report) the stamp on decode, so the writer and the reader
+/// cannot disagree on which flag is which.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ClusterVersionLatches {
+    pub start_dispatch_ack: bool,
+    pub stored_value_bounds: bool,
+    pub start_admission_shed: bool,
+    pub stored_value_bounds_v2: bool,
+    pub fanout_bounds: bool,
+    pub caller_attributed: bool,
+    pub enforcement_policy: bool,
+    pub adhoc_tool_boundaries: bool,
+    pub identity_revision: bool,
+    pub adhoc_script_tools: bool,
+    pub receive_task: bool,
+    pub fanout_byte_bounds: bool,
+    pub fanout_teardown_continuations: bool,
+    pub deployment_reused_definition: bool,
+    pub usage_assigned_at: bool,
+    pub synchronous_correlation: bool,
+    pub distribution_revision: bool,
+}
+
+impl ClusterVersionLatches {
+    /// The cluster version an entry with these latches is stamped with: the
+    /// single derivation used when encoding an entry and when validating a
+    /// decoded one, so the stamp cannot drift from the flags.
+    pub fn stamp(&self) -> u32 {
+        if self.distribution_revision {
+            // #3606: a configuration distribution outranks every latch,
+            // the policy included.
+            CLUSTER_VERSION_CONFIG_DISTRIBUTION
+        } else if self.enforcement_policy {
+            // #3455: the newest stamp, so every release that does not enforce
+            // the policy (or predates this stamp) refuses the entry on reload.
+            CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2
+        } else {
+            self.pre_enforcement_stamp()
+        }
+    }
+
+    /// The stamp releases before #3455 wrote for a policy-bearing entry,
+    /// still accepted on reload so a log committed before the upgrade keeps
+    /// loading; `None` when the entry carries no policy.
+    pub fn legacy_stamp(&self) -> Option<u32> {
+        (self.enforcement_policy && !self.distribution_revision)
+            .then(|| self.pre_enforcement_stamp())
+    }
+
+    /// Whether a decoded entry's `found` stamp is legal for these latches:
+    /// [`Self::stamp`] or [`Self::legacy_stamp`]. The single validation rule.
+    pub fn accepts(&self, found: u32) -> bool {
+        found == self.stamp() || self.legacy_stamp() == Some(found)
+    }
+
+    /// The stamp releases before #3455 wrote: the policy ranks between the
+    /// caller attribution and the ad-hoc tool boundaries. Still written for
+    /// every entry without the policy.
+    fn pre_enforcement_stamp(&self) -> u32 {
+        if self.synchronous_correlation {
+            CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ
+        } else if self.fanout_teardown_continuations {
+            CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS
+        } else if self.usage_assigned_at {
+            CLUSTER_VERSION_USAGE_ASSIGNED_AT
+        } else if self.deployment_reused_definition {
+            CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
+        } else if self.adhoc_script_tools {
+            CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS
+        } else if self.identity_revision {
+            CLUSTER_VERSION_IDENTITY_REVISION
+        } else if self.fanout_byte_bounds {
+            CLUSTER_VERSION_FANOUT_BYTE_BOUNDS
+        } else if self.receive_task {
+            CLUSTER_VERSION_RECEIVE_TASK
+        } else if self.adhoc_tool_boundaries {
+            CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
+        } else if self.enforcement_policy {
+            CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY
+        } else if self.caller_attributed {
+            CLUSTER_VERSION_CALLER_ATTRIBUTION
+        } else if self.fanout_bounds {
+            CLUSTER_VERSION_FANOUT_BOUNDS
+        } else if self.stored_value_bounds_v2 {
+            CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2
+        } else if self.start_admission_shed {
+            CLUSTER_VERSION_START_ADMISSION_SHED
+        } else if self.stored_value_bounds {
+            CLUSTER_VERSION_STORED_VALUE_BOUNDS
+        } else if self.start_dispatch_ack {
+            CLUSTER_VERSION_START_DISPATCH_ACK
+        } else {
+            CLUSTER_VERSION_BASE
+        }
     }
 }
 
@@ -834,6 +862,29 @@ pub fn cluster_version_error(found: u32) -> String {
 }
 
 impl ReplicatedCommand {
+    /// This entry's cluster-version latches, by name (#2404).
+    fn cluster_version_latches(&self) -> ClusterVersionLatches {
+        ClusterVersionLatches {
+            start_dispatch_ack: self.start_dispatch_ack,
+            stored_value_bounds: self.stored_value_bounds,
+            start_admission_shed: self.start_admission_shed,
+            stored_value_bounds_v2: self.stored_value_bounds_v2,
+            fanout_bounds: self.fanout_bounds,
+            caller_attributed: self.caller.is_some(),
+            enforcement_policy: self.command.carries_enforcement_policy(),
+            adhoc_tool_boundaries: self.adhoc_tool_boundaries,
+            identity_revision: self.command.carries_identity_revision(),
+            adhoc_script_tools: self.adhoc_script_tools,
+            receive_task: self.command.carries_receive_task(),
+            fanout_byte_bounds: self.fanout_byte_bounds,
+            fanout_teardown_continuations: self.fanout_teardown_continuations,
+            deployment_reused_definition: self.deployment_reused_definition,
+            usage_assigned_at: self.usage_assigned_at,
+            synchronous_correlation: self.command.carries_synchronous_correlation(),
+            distribution_revision: self.command.carries_distribution_revision(),
+        }
+    }
+
     /// Approximate serialized size of the whole replicated item — the command
     /// AND its envelope metadata. The single size estimate the propose batcher
     /// uses for `NANOBPMN_RAFT_MAX_ENTRY_BYTES` accounting, so a cascade that
@@ -1276,26 +1327,27 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                         `stored_value_bounds`"
                 .to_string());
         }
-        let expected_cluster_version = cluster_version_for(
-            wire.start_dispatch_ack,
-            wire.stored_value_bounds,
-            wire.start_admission_shed,
-            wire.stored_value_bounds_v2,
-            wire.fanout_bounds,
-            wire.caller.is_some(),
-            legacy_command.command.carries_enforcement_policy(),
-            wire.adhoc_tool_boundaries,
-            legacy_command.command.carries_identity_revision(),
-            wire.adhoc_script_tools,
-            legacy_command.command.carries_receive_task(),
-            wire.fanout_byte_bounds,
-            wire.fanout_teardown_continuations,
-            wire.deployment_reused_definition,
-            wire.usage_assigned_at,
-            legacy_command.command.carries_synchronous_correlation(),
-            legacy_command.command.carries_distribution_revision(),
-        );
-        if wire.cluster_version != expected_cluster_version {
+        let latches = ClusterVersionLatches {
+            start_dispatch_ack: wire.start_dispatch_ack,
+            stored_value_bounds: wire.stored_value_bounds,
+            start_admission_shed: wire.start_admission_shed,
+            stored_value_bounds_v2: wire.stored_value_bounds_v2,
+            fanout_bounds: wire.fanout_bounds,
+            caller_attributed: wire.caller.is_some(),
+            enforcement_policy: legacy_command.command.carries_enforcement_policy(),
+            adhoc_tool_boundaries: wire.adhoc_tool_boundaries,
+            identity_revision: legacy_command.command.carries_identity_revision(),
+            adhoc_script_tools: wire.adhoc_script_tools,
+            receive_task: legacy_command.command.carries_receive_task(),
+            fanout_byte_bounds: wire.fanout_byte_bounds,
+            fanout_teardown_continuations: wire.fanout_teardown_continuations,
+            deployment_reused_definition: wire.deployment_reused_definition,
+            usage_assigned_at: wire.usage_assigned_at,
+            synchronous_correlation: legacy_command.command.carries_synchronous_correlation(),
+            distribution_revision: legacy_command.command.carries_distribution_revision(),
+        };
+        if !latches.accepts(wire.cluster_version) {
+            let expected_cluster_version = latches.stamp();
             return Err(format!(
                 "replicated entry cluster version {} does not match its latch flags \
                  (expected {expected_cluster_version})",
@@ -17672,20 +17724,23 @@ mod tests {
         }
     }
 
-    /// #2827 previous-release decoder regression: an entry carrying the
-    /// replicated authorization enforcement policy (the command itself, or
-    /// an install of its record) is stamped
-    /// `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` whatever latch or caller is
-    /// also set, so a release supporting at most
-    /// `CLUSTER_VERSION_CALLER_ATTRIBUTION` refuses it on log reload (roll
-    /// forward only), and this build round-trips it and refuses a stripped
-    /// stamp.
+    /// #2827 / #3455 previous-release decoder regression: an entry carrying
+    /// the replicated authorization enforcement policy (the command itself,
+    /// or an install of its record) is stamped
+    /// `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` whatever latch or caller
+    /// is also set, so every release that does not enforce the policy per
+    /// command (v0.21 through v0.24.1 support at most
+    /// `CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS`) refuses it on log reload instead
+    /// of applying attributed commands unchecked. This build round-trips it,
+    /// still reloads the entry under the stamp the previous releases wrote,
+    /// and refuses a stripped or otherwise forged stamp.
     #[test]
     fn enforcement_policy_entry_is_rejected_by_previous_release_decoder() {
         use nanobpmn_engine_core::identity::{
             IdentityCommand, IdentityRecord, authz::AuthorizationPolicy,
         };
-        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CALLER_ATTRIBUTION;
+        /// The newest cluster version v0.21 through v0.24.1 apply.
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_ADHOC_SCRIPT_TOOLS;
         let policy = AuthorizationPolicy {
             authorizations_enabled: true,
             multi_tenancy_checks_enabled: true,
@@ -17695,6 +17750,7 @@ mod tests {
                 .as_u64()
                 .unwrap_or(0) as u32
         };
+        let stamp = |version: u32| format!(r#","cluster_version":{version}"#);
         let carriers = [
             Command::Identity {
                 command: IdentityCommand::SetEnforcementPolicy(policy),
@@ -17711,7 +17767,7 @@ mod tests {
             },
         ];
         for command in carriers {
-            for mask in 0u8..64 {
+            for mask in 0u16..4096 {
                 let mut entry = ReplicatedCommand::new(command.clone(), 1);
                 entry.start_dispatch_ack = mask & 1 != 0;
                 entry.stored_value_bounds = mask & 2 != 0;
@@ -17726,23 +17782,98 @@ mod tests {
                     entry.caller =
                         Some(nanobpmn_engine_core::CallerClaims::user("oidc:corp:alice"));
                 }
+                if mask & 64 != 0 {
+                    entry.enable_adhoc_tool_boundaries();
+                }
+                if mask & 128 != 0 {
+                    entry.enable_fanout_byte_bounds();
+                }
+                if mask & 256 != 0 {
+                    entry.enable_adhoc_script_tools();
+                }
+                // The fully upgraded propose batcher marks every entry
+                // (#3080): stamp 13 must not override the policy stamp.
+                if mask & 512 != 0 {
+                    entry.enable_deployment_reused_definition();
+                }
+                // The batcher marks these two policy carriers as well
+                // (#3278, #3049): stamps 14 / 15 must not override 16.
+                if mask & 1024 != 0 {
+                    entry.enable_usage_assigned_at();
+                }
+                if mask & 2048 != 0 {
+                    entry.enable_fanout_teardown_continuations();
+                }
                 let json = serde_json::to_string(&entry).unwrap();
                 assert_eq!(
                     cluster_version(&json),
-                    CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY,
+                    CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2,
                     "{json}"
                 );
                 assert!(cluster_version(&json) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+                // A node downgraded to a previous release refuses it on reload.
+                assert!(
+                    cluster_version_error(cluster_version(&json))
+                        .contains("downgrading is not supported")
+                );
                 let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
                 assert_eq!(back.command, entry.command);
-                let forged = json.replace(
-                    &format!(r#","cluster_version":{CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY}"#),
-                    "",
+                assert_eq!(
+                    back.deployment_reused_definition, entry.deployment_reused_definition,
+                    "{json}"
                 );
+                assert_eq!(back.usage_assigned_at, entry.usage_assigned_at, "{json}");
+                assert_eq!(
+                    back.fanout_teardown_continuations, entry.fanout_teardown_continuations,
+                    "{json}"
+                );
+                let current = stamp(CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2);
+                let forged = json.replace(&current, "");
                 assert!(
                     serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
                     "{forged}"
                 );
+                // The stamp a previous release wrote for this entry still
+                // reloads here (a log committed before the upgrade), and no
+                // other stamp does.
+                let previous = entry
+                    .cluster_version_latches()
+                    .legacy_stamp()
+                    .expect("a policy-bearing entry has a legacy stamp");
+                // A reused-definition mark (#3080) postdates v0.24.1: a
+                // pre-#3455 build carrying it stamped the policy entry 13.
+                if entry.fanout_teardown_continuations {
+                    assert_eq!(
+                        previous, CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS,
+                        "{json}"
+                    );
+                } else if entry.usage_assigned_at {
+                    assert_eq!(previous, CLUSTER_VERSION_USAGE_ASSIGNED_AT, "{json}");
+                }
+                let previous_bound = if entry.fanout_teardown_continuations {
+                    CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS
+                } else if entry.usage_assigned_at {
+                    CLUSTER_VERSION_USAGE_ASSIGNED_AT
+                } else if entry.deployment_reused_definition {
+                    CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
+                } else {
+                    PREVIOUS_SUPPORTED_CLUSTER_VERSION
+                };
+                assert!(previous <= previous_bound, "{json}");
+                let legacy = json.replace(&current, &stamp(previous));
+                let back: ReplicatedCommand =
+                    serde_json::from_str(&legacy).unwrap_or_else(|e| panic!("{legacy}: {e}"));
+                assert_eq!(back.command, entry.command);
+                for other in 1..=SUPPORTED_CLUSTER_VERSION {
+                    if other == previous || other == CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2 {
+                        continue;
+                    }
+                    let forged = json.replace(&current, &stamp(other));
+                    assert!(
+                        serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                        "{forged}"
+                    );
+                }
             }
         }
         // Identity content without the policy keeps its previous stamp.
@@ -17756,9 +17887,125 @@ mod tests {
         );
         let json = serde_json::to_string(&plain).unwrap();
         assert!(
-            cluster_version(&json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+            cluster_version(&json) <= CLUSTER_VERSION_CALLER_ATTRIBUTION,
             "{json}"
         );
+        // An entry without the policy cannot borrow the policy stamp.
+        let forged = json.replacen(
+            '{',
+            &format!(r#"{{"cluster_version":{CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2},"#),
+            1,
+        );
+        assert!(
+            serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+            "{forged}"
+        );
+    }
+
+    /// #3455: policy-bearing entries exactly as v0.24.1 stamped them still
+    /// reload. The legacy stamps are fixed literals (7, 11, 12), not derived
+    /// from the decoder's own precedence helper, so a precedence change that
+    /// would strand an existing log fails here.
+    #[test]
+    fn v0_24_1_policy_entry_stamps_still_reload() {
+        use nanobpmn_engine_core::identity::{
+            IdentityCommand, IdentityRecord, authz::AuthorizationPolicy,
+        };
+        let policy = AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: true,
+        };
+        let identity = |stamp_revisions| Command::Identity {
+            command: IdentityCommand::SetEnforcementPolicy(policy),
+            local_users_enabled: false,
+            stamp_revisions,
+        };
+        let install = |revision| Command::InstallDeployment {
+            events: vec![Event::IdentityChanged {
+                revision,
+                record: IdentityRecord::EnforcementPolicySet(policy),
+            }],
+            stage: Default::default(),
+            fragment: None,
+        };
+        let current = r#""cluster_version":17"#;
+        // (command, script-tools mark, the literal stamp v0.24.1 wrote)
+        let fixtures: [(Command, bool, &str); 6] = [
+            (identity(false), false, r#""cluster_version":7"#),
+            (install(0), false, r#""cluster_version":7"#),
+            (identity(true), false, r#""cluster_version":11"#),
+            (install(3), false, r#""cluster_version":11"#),
+            (identity(false), true, r#""cluster_version":12"#),
+            (install(0), true, r#""cluster_version":12"#),
+        ];
+        for (command, script_tools, legacy) in fixtures {
+            let mut entry = ReplicatedCommand::new(command.clone(), 1);
+            if script_tools {
+                entry.enable_adhoc_script_tools();
+            }
+            let json = serde_json::to_string(&entry).unwrap();
+            assert!(json.contains(current), "{json}");
+            let old = json.replace(current, legacy);
+            let back: ReplicatedCommand =
+                serde_json::from_str(&old).unwrap_or_else(|e| panic!("{old}: {e}"));
+            assert_eq!(back.command, command, "{old}");
+        }
+    }
+
+    /// #3455: an install carrying both a receive-task definition and the
+    /// enforcement policy is stamped 14, and still reloads under the stamp a
+    /// previous release wrote for it (9, the receive-task latch, when no
+    /// higher-priority legacy flag is set). Any other stamp is refused.
+    #[test]
+    fn receive_task_and_policy_install_stamps_14_and_reloads_legacy_9() {
+        use nanobpmn_engine_core::identity::{IdentityRecord, authz::AuthorizationPolicy};
+        let process = nanobpmn_engine_core::bpmn::parse_bpmn(
+            r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+            <bpmn:message id="M" name="go"><bpmn:extensionElements><zeebe:subscription correlationKey="=k" /></bpmn:extensionElements></bpmn:message>
+            <bpmn:process id="p"><bpmn:startEvent id="s" /><bpmn:receiveTask id="r" messageRef="M" />
+            <bpmn:sequenceFlow id="f" sourceRef="s" targetRef="r" /></bpmn:process></bpmn:definitions>"#,
+        )
+        .unwrap()
+        .remove(0);
+        let policy = AuthorizationPolicy {
+            authorizations_enabled: true,
+            multi_tenancy_checks_enabled: true,
+        };
+        let command = Command::InstallDeployment {
+            events: vec![
+                Event::ProcessDeployed {
+                    deployment_key: 1,
+                    process_definition_key: 2,
+                    version: 1,
+                    process,
+                },
+                Event::IdentityChanged {
+                    revision: 0,
+                    record: IdentityRecord::EnforcementPolicySet(policy),
+                },
+            ],
+            stage: Default::default(),
+            fragment: None,
+        };
+        assert!(command.carries_receive_task());
+        assert!(command.carries_enforcement_policy());
+        let entry = ReplicatedCommand::new(command.clone(), 1);
+        let latches = entry.cluster_version_latches();
+        assert_eq!(latches.stamp(), CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2);
+        assert_eq!(latches.legacy_stamp(), Some(CLUSTER_VERSION_RECEIVE_TASK));
+        let json = serde_json::to_string(&entry).unwrap();
+        let current = r#""cluster_version":17"#;
+        assert!(json.contains(current), "{json}");
+        for other in 1..=SUPPORTED_CLUSTER_VERSION {
+            let forged = json.replace(current, &format!(r#""cluster_version":{other}"#));
+            let decoded = serde_json::from_str::<ReplicatedCommand>(&forged);
+            if other == 9 || other == 17 {
+                let back = decoded.unwrap_or_else(|e| panic!("{forged}: {e}"));
+                assert_eq!(back.command, command, "{forged}");
+            } else {
+                assert!(decoded.is_err(), "{forged}");
+            }
+        }
     }
 
     /// Boots a 3-voter p0 group over `transport` with a fan-out test ceiling
@@ -17948,6 +18195,10 @@ mod tests {
         );
         assert_eq!(
             CLUSTER_VERSION_CONFIG_DISTRIBUTION,
+            CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2 + 1
+        );
+        assert_eq!(
+            CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2,
             CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ + 1
         );
         assert_eq!(
@@ -17991,10 +18242,11 @@ mod tests {
             CLUSTER_VERSION_CALLER_ATTRIBUTION + 1
         );
         assert_eq!(
-            cluster_version_for(
-                false, false, false, false, true, false, false, false, false, false, false, false,
-                false, false, false, false, false
-            ),
+            ClusterVersionLatches {
+                fanout_bounds: true,
+                ..Default::default()
+            }
+            .stamp(),
             CLUSTER_VERSION_FANOUT_BOUNDS
         );
         let doc_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -18135,7 +18387,7 @@ mod tests {
     }
 
     /// #3606 previous-release decoder regression: a release supporting at
-    /// most `CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ` drops the unknown
+    /// most `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` drops the unknown
     /// `revision` of a distributed copy (and cannot decode an
     /// acknowledgement), so an entry carrying a distribution must be stamped
     /// `CLUSTER_VERSION_CONFIG_DISTRIBUTION` (the old decoder refuses it on
@@ -18146,7 +18398,7 @@ mod tests {
     #[test]
     fn config_distribution_entry_is_rejected_by_previous_release_decoder() {
         use nanobpmn_engine_core::DistributionTarget;
-        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ;
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2;
         let cluster_version = |json: &str| -> u32 {
             serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
                 .as_u64()
@@ -18287,8 +18539,15 @@ mod tests {
                 }
                 let unmarked = serde_json::to_string(&entry).unwrap();
                 assert!(!unmarked.contains("adhoc_tool_boundaries"), "{unmarked}");
+                // #3455: the policy outranks every latch, marked or not.
+                let policy = entry.command.carries_enforcement_policy();
+                let marked_version = if policy {
+                    CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2
+                } else {
+                    CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES
+                };
                 assert!(
-                    cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+                    policy || cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
                     "{unmarked}"
                 );
                 let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
@@ -18300,24 +18559,18 @@ mod tests {
                     marked.contains(r#""adhoc_tool_boundaries":true"#),
                     "{marked}"
                 );
-                assert_eq!(
-                    cluster_version(&marked),
-                    CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES,
-                    "{marked}"
-                );
+                assert_eq!(cluster_version(&marked), marked_version, "{marked}");
                 assert!(cluster_version(&marked) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
                 // The mark's charge covers the bytes it adds to the entry.
                 assert!(
-                    entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                    entry.approx_bytes() - unmarked_bytes
+                        >= (marked.len() as u64).saturating_sub(unmarked.len() as u64),
                     "{marked}"
                 );
                 let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
                 assert!(back.adhoc_tool_boundaries);
                 assert_eq!(back.command, entry.command);
-                let forged = marked.replace(
-                    &format!(r#","cluster_version":{CLUSTER_VERSION_ADHOC_TOOL_BOUNDARIES}"#),
-                    "",
-                );
+                let forged = marked.replace(&format!(r#","cluster_version":{marked_version}"#), "");
                 assert!(
                     serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
                     "{forged}"

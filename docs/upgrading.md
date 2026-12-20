@@ -26,25 +26,79 @@ in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
 that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
 request field on job commands is still accepted.
 
-## Cluster version 17: ordered configuration distribution (#3606)
+## Cluster version 18: ordered configuration distribution (#3606)
 
-The release that ships #3606 bumps the supported cluster version to **17**
+The release that ships #3606 bumps the supported cluster version to **18**
 (`CLUSTER_VERSION_CONFIG_DISTRIBUTION`, capability
 `config-distribution-v1`). Distributed copies of cluster variables and global
 task listeners now carry an authoritative revision, and partition 0
-acknowledges each finished distribution. The previous release would drop the
+acknowledges each finished distribution. Once a revisioned configuration
+write has applied, snapshots are written at format **13**, which the
+previous release refuses. The previous release would drop the
 revision and apply a copy last-writer-wins.
 
 - **While any member runs the previous release**, the transport does not
   replicate a distribution-carrying entry to it.
 - **An entry carrying a distribution** (a revisioned copy or an
-  acknowledgement) carries cluster version 17. Other entries keep their
+  acknowledgement) carries cluster version 18. Other entries keep their
   previous stamp.
 - **Entries already in the log** keep their previous shape on replay.
 
 After the first such entry commits, a previous-release binary refuses to
 start on that log instead of silently losing the ordering. Roll the whole
 cluster forward.
+
+## Cluster version 17: authorization enforcement policy stamp (#3455)
+
+The release that ships #3455 bumps the supported cluster version to **17**
+(`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`, capability
+`authz-enforcement-policy-v3`) and the snapshot format to **12**. Releases
+v0.21 through v0.24.0 decode the replicated authorization enforcement policy
+but do not check commands against it, so a node downgraded to one of them
+would apply commands its peers refuse. This release fences the policy so that
+cannot happen:
+
+- **Every new entry that carries the policy** (the policy command, or an
+  install of its record) carries cluster version 17. v0.21 through v0.24.1
+  refuse such an entry on log reload. Entries written by an earlier release
+  under the previous stamp (7) still reload.
+- **Once a partition has applied or staged the policy**, its snapshots are
+  written at format 12, which those releases refuse. Snapshots written by
+  them at format 8 are still read.
+- **While any voter advertises only `authz-enforcement-policy-v2` or
+  older** (v0.24.1 and earlier), or is unreachable, the policy command is
+  refused with a retryable `503`. This readiness check covers voters only:
+  configured observers are skipped, so an offline or older observer does not
+  block enabling the policy. Replication and rejoin fencing do cover every
+  member, observers included: a policy-bearing entry or snapshot is never
+  sent to a member that does not advertise `-v3`, and once the policy is in
+  force such a member can no longer join. Roll the whole cluster forward before enabling enforcement.
+- **An older leader refuses the policy mid-roll too.** This release
+  advertises only `authz-enforcement-policy-v3`, not the older `-v2` / `-v1`
+  tokens. A v0.24.1 (or earlier) leader accepts the policy command only
+  while every peer advertises its own token, so once any member runs this
+  release, that leader refuses it. The policy can be set only after every
+  current voter and observer advertises `-v3`, whichever member leads.
+- **A cluster that already applied the policy on an earlier release cannot
+  roll.** The first upgraded node recovers the policy from its log and
+  requires `authz-enforcement-policy-v3` from every peer, which the remaining
+  older members do not advertise, and those members' leaders no longer admit
+  the upgraded node, which advertises only `-v3`. A mixed cluster loses
+  quorum. Upgrade such a cluster with a **coordinated full-cluster restart**:
+  stop every node, upgrade all of them, then start them together. Clusters
+  that have never set the policy roll as usual.
+- **Scope.** The fence covers only entries stamped 17 and snapshots
+  written at format 12. A successful restart on this release does not by
+  itself write either: a coordinated restart of a cluster that enforced the
+  policy on v0.24.1 can keep running on its older entries (stamp 7) and
+  format-8 snapshots, which v0.24.1 still reloads. The two fences differ:
+  an older binary refuses to read a format-12 snapshot, but that alone does
+  not block a downgrade, because recovery can still fall back to a
+  compatible engine journal. Only a version-17 entry still present in the
+  Raft log makes an older binary refuse the log on reload.
+  A downgrade after compaction has removed every such entry, and a safe
+  rolling transition for already-enforcing clusters, are tracked in
+  https://github.com/nanobpm/nano-bpm/issues/3597.
 
 ## Cluster version 16: synchronous message correlation authorization (#3454)
 

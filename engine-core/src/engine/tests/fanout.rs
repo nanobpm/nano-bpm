@@ -1635,20 +1635,22 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 
 /// #2660: the format selection is total over the latches and monotonic in
 /// them; the configuration-distribution latch (#3606) alone reaches the
-/// current format, the forced-teardown latch (#3558) alone the one before it,
-/// the script-tool latch (#2906) alone the one before it, the
-/// enforcement-policy latch (#2827) alone an earlier one, the fan-out latch
-/// alone the one before that.
+/// current format whatever else is set, the enforcement-policy latch (#3455)
+/// the one before it whatever else is set, the forced-teardown latch (#3558) alone the
+/// one before it, the script-tool latch (#2906) alone the one before that,
+/// the fan-out latch alone the one before the identity revisions. Version 8
+/// (the #2827 policy format) is no longer written.
 #[test]
 fn snapshot_format_version_orders_the_latches() {
     use crate::{
         snapshot_format_version as v, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
-        PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION as V11,
+        PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION as V12,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
+        PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION as V11,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION as V10,
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V12,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V13,
     };
     for mask in 0u8..128 {
         let (sda, fanout, policy, revision, script, teardown, config) = (
@@ -1661,6 +1663,8 @@ fn snapshot_format_version_orders_the_latches() {
             mask & 64 != 0,
         );
         let expected = if config {
+            V13
+        } else if policy {
             V12
         } else if teardown {
             V11
@@ -1668,8 +1672,6 @@ fn snapshot_format_version_orders_the_latches() {
             V10
         } else if revision {
             V9
-        } else if policy {
-            V8
         } else if fanout {
             V7
         } else if sda {
@@ -1677,13 +1679,22 @@ fn snapshot_format_version_orders_the_latches() {
         } else {
             V5
         };
-        assert_eq!(
-            v(sda, fanout, policy, revision, script, teardown, config),
-            expected,
-            "{mask:07b}"
-        );
+        let got = v(sda, fanout, policy, revision, script, teardown, config);
+        assert_eq!(got, expected, "{mask:07b}");
+        assert_ne!(got, V8, "{mask:07b}: v8 is read, never written");
     }
-    const { assert!(V5 < V6 && V6 < V7 && V7 < V8 && V8 < V9 && V9 < V10 && V10 < V11 && V11 < V12) };
+    const {
+        assert!(
+            V5 < V6
+                && V6 < V7
+                && V7 < V8
+                && V8 < V9
+                && V9 < V10
+                && V10 < V11
+                && V11 < V12
+                && V12 < V13
+        )
+    };
 }
 
 /// #3558 red/green: recording a forced `CancelInstance` continuation latches
@@ -1705,7 +1716,10 @@ fn forced_teardown_continuation_latches_the_snapshot_fence() {
     let mut unforced = State::default();
     apply(&mut unforced, &record(false));
     assert!(!unforced.fanout_teardown_latched);
-    assert!(unforced.snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+    assert!(
+        unforced.snapshot_format_version()
+            < crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
+    );
 
     let mut forced = State::default();
     apply(&mut forced, &record(true));
@@ -1721,7 +1735,7 @@ fn forced_teardown_continuation_latches_the_snapshot_fence() {
     assert!(forced.fanout_teardown_latched, "the fence is one-way");
     assert_eq!(
         forced.snapshot_format_version(),
-        crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
     );
 }
 
@@ -2706,7 +2720,7 @@ fn deferred_start_drain_latches_the_teardown_fence() {
     assert!(state.fanout_teardown_latched);
     assert_eq!(
         state.snapshot_format_version(),
-        crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
     );
     apply(
         &mut state,
@@ -2718,7 +2732,7 @@ fn deferred_start_drain_latches_the_teardown_fence() {
     assert!(state.fanout_teardown_latched, "the fence is one-way");
     assert_eq!(
         state.snapshot_format_version(),
-        crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
     );
 }
 
@@ -2754,7 +2768,7 @@ fn restore_backfills_teardown_latch_from_pending_continuations() {
     assert!(restored.state().fanout_teardown_latched);
     assert_eq!(
         restored.state().snapshot_format_version(),
-        crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
     );
 }
 
@@ -2794,7 +2808,7 @@ fn scope_teardown_latches_the_teardown_fence() {
     assert!(state.fanout_teardown_latched, "the fence is one-way");
     assert_eq!(
         state.snapshot_format_version(),
-        crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+        crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
     );
 }
 
