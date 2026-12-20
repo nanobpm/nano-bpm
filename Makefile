@@ -456,7 +456,7 @@ console-dev: ## Run the console frontend dev server (Vite); proxies /console/api
 
 .PHONY: run
 run: $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Run the stub server (PORT overrides the default 8080)
-	cd "$(PROJECT_ROOT)/server" && cargo run
+	cd "$(PROJECT_ROOT)/server" && cargo run --bin nanobpm-gateway-rest-server
 
 .PHONY: server-test
 server-test: $(GENERATED_DIR)/Cargo.toml $(STUB_IMPLS) $(RESPONSE_CONTRACT) ## Test the stub server (incl. journal-replay e2e tests)
