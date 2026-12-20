@@ -46,6 +46,10 @@ pub struct Scale {
     pub incidents: u64,
     /// Incidents left `ACTIVE`, spread evenly through the key range.
     pub open_incidents: u64,
+    /// Open message subscriptions (waiting catch events / receive tasks).
+    pub message_subscriptions: u64,
+    /// Correlation history: correlated message subscription rows.
+    pub correlated_message_subscriptions: u64,
 }
 
 impl Scale {
@@ -63,6 +67,8 @@ impl Scale {
         audited_user_tasks: 20_000,
         incidents: 50_000,
         open_incidents: 500,
+        message_subscriptions: 2_000,
+        correlated_message_subscriptions: 100_000,
     };
 
     /// A tiny shape with the same proportions, for tests.
@@ -78,6 +84,8 @@ impl Scale {
         audited_user_tasks: 20,
         incidents: 50,
         open_incidents: 5,
+        message_subscriptions: 20,
+        correlated_message_subscriptions: 100,
     };
 
     /// `NANOBPMN_BENCH_SCALE=smoke` selects [`Scale::SMOKE`]; anything else
@@ -104,6 +112,14 @@ pub const INCIDENT_BASE: i64 = 8 << 40;
 /// Decision definition / requirements keys (the decision search probes).
 pub const DECISION_BASE: i64 = 9 << 40;
 pub const DRG_BASE: i64 = 10 << 40;
+/// Message subscription keys (open and correlated share the key space: a
+/// correlated row's `subscription_key` is a closed subscription's key).
+pub const MSUB_BASE: i64 = 11 << 40;
+/// Message keys of the correlation history.
+pub const MESSAGE_BASE: i64 = 12 << 40;
+
+/// Distinct message names subscriptions spread over.
+pub const MESSAGE_NAMES: u64 = 24;
 
 /// Decision definitions and requirements graphs seeded (definitions are a
 /// small, scale-independent set in production too).
@@ -298,6 +314,53 @@ pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
                 T0_MS + i as i64 * 30,
                 format!("process-{def}"),
                 (1_000 + def).to_string(),
+            ])?;
+        }
+        let mut msub = tx.prepare(
+            "INSERT INTO message_subscriptions (business_id, subscription_key, instance_key, \
+             element_instance_key, element_id, message_name, correlation_key, created_at_ms) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        )?;
+        for i in 0..scale.message_subscriptions {
+            let pi_key = instance_of(i, scale);
+            msub.execute(params![
+                if i % 4 == 0 {
+                    Some(format!("biz-{i}"))
+                } else {
+                    None
+                },
+                MSUB_BASE + i as i64,
+                pi_key,
+                EI_BASE + (i % scale.element_instances.max(1)) as i64,
+                format!("catch-{}", i % 6),
+                format!("message-{}", i % MESSAGE_NAMES),
+                format!("corr-{i}"),
+                T0_MS + i as i64 * 500,
+            ])?;
+        }
+        let mut corr = tx.prepare(
+            "INSERT INTO correlated_message_subscriptions (business_id, message_key, \
+             subscription_key, instance_key, element_instance_key, element_id, message_name, \
+             correlation_key, correlation_time_ms, partition_id, subscription_business_id, \
+             subscription_business_id_captured) \
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1, ?1, 1)",
+        )?;
+        for i in 0..scale.correlated_message_subscriptions {
+            let pi_key = instance_of(i, scale);
+            corr.execute(params![
+                if i % 4 == 0 {
+                    Some(format!("biz-{i}"))
+                } else {
+                    None
+                },
+                MESSAGE_BASE + i as i64,
+                MSUB_BASE + (scale.message_subscriptions + i) as i64,
+                pi_key,
+                EI_BASE + (i % scale.element_instances.max(1)) as i64,
+                format!("catch-{}", i % 6),
+                format!("message-{}", i % MESSAGE_NAMES),
+                format!("corr-closed-{i}"),
+                T0_MS + i as i64 * 200,
             ])?;
         }
     }
