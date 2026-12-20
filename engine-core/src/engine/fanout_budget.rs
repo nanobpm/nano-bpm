@@ -172,6 +172,48 @@ pub fn admit_listener_start(spent: u64, budget: Option<u64>, emitted: usize) -> 
     }
 }
 
+/// How many of a scope-teardown chunk's members (#3559) to terminate, given
+/// each member's measured teardown bytes in emission order (`member_bytes`)
+/// and the chunk `budget`: the longest prefix whose total fits the budget,
+/// and always at least the first member (progress: one member whose own
+/// teardown exceeds the budget still goes, alone). Zero only when there is
+/// no member. Total.
+/// The engine walks members one at a time through
+/// [`scope_teardown_member_fits`]; this whole-chunk form is its specification
+/// for the tests and proofs.
+#[cfg(any(test, kani))]
+pub fn plan_scope_teardown_chunk(member_bytes: &[u64], budget: u64) -> usize {
+    let mut spent: u64 = 0;
+    let mut taken: usize = 0;
+    let mut i: usize = 0;
+    while i < member_bytes.len() {
+        let bytes = match member_bytes.get(i) {
+            Some(b) => *b,
+            None => return taken,
+        };
+        if !scope_teardown_member_fits(spent, bytes, budget, taken) {
+            return taken;
+        }
+        spent = spent.saturating_add(bytes);
+        taken = taken.saturating_add(1);
+        i = i.saturating_add(1);
+    }
+    taken
+}
+
+/// The per-member step of [`plan_scope_teardown_chunk`] (#3559): whether a
+/// member whose teardown measures `bytes` joins a chunk that has already
+/// `taken` members and `spent` bytes. The first member always goes
+/// (progress); a later one only while the total fits `budget` (an
+/// overflowing total fits no budget). Lets the engine walk members one at a
+/// time, materializing nothing past the first that does not fit. Total.
+pub fn scope_teardown_member_fits(spent: u64, bytes: u64, budget: u64, taken: usize) -> bool {
+    if taken == 0 {
+        return true;
+    }
+    matches!(spent.checked_add(bytes), Some(t) if t <= budget)
+}
+
 /// How many of `len` candidates a truncating fan-out processes under `cap`
 /// (zero treated as one, like [`plan_chunk`]). Total.
 pub fn truncate(len: usize, cap: usize) -> usize {
