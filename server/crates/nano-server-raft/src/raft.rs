@@ -17698,7 +17698,7 @@ mod tests {
             },
         ];
         for command in carriers {
-            for mask in 0u16..1024 {
+            for mask in 0u16..4096 {
                 let mut entry = ReplicatedCommand::new(command.clone(), 1);
                 entry.start_dispatch_ack = mask & 1 != 0;
                 entry.stored_value_bounds = mask & 2 != 0;
@@ -17727,6 +17727,14 @@ mod tests {
                 if mask & 512 != 0 {
                     entry.enable_deployment_reused_definition();
                 }
+                // The batcher marks these two policy carriers as well
+                // (#3278, #3049): stamps 14 / 15 must not override 16.
+                if mask & 1024 != 0 {
+                    entry.enable_usage_assigned_at();
+                }
+                if mask & 2048 != 0 {
+                    entry.enable_fanout_teardown_continuations();
+                }
                 let json = serde_json::to_string(&entry).unwrap();
                 assert_eq!(
                     cluster_version(&json),
@@ -17745,6 +17753,11 @@ mod tests {
                     back.deployment_reused_definition, entry.deployment_reused_definition,
                     "{json}"
                 );
+                assert_eq!(back.usage_assigned_at, entry.usage_assigned_at, "{json}");
+                assert_eq!(
+                    back.fanout_teardown_continuations, entry.fanout_teardown_continuations,
+                    "{json}"
+                );
                 let current = stamp(CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2);
                 let forged = json.replace(&current, "");
                 assert!(
@@ -17760,7 +17773,19 @@ mod tests {
                     .expect("a policy-bearing entry has a legacy stamp");
                 // A reused-definition mark (#3080) postdates v0.24.1: a
                 // pre-#3455 build carrying it stamped the policy entry 13.
-                let previous_bound = if entry.deployment_reused_definition {
+                if entry.fanout_teardown_continuations {
+                    assert_eq!(
+                        previous, CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS,
+                        "{json}"
+                    );
+                } else if entry.usage_assigned_at {
+                    assert_eq!(previous, CLUSTER_VERSION_USAGE_ASSIGNED_AT, "{json}");
+                }
+                let previous_bound = if entry.fanout_teardown_continuations {
+                    CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS
+                } else if entry.usage_assigned_at {
+                    CLUSTER_VERSION_USAGE_ASSIGNED_AT
+                } else if entry.deployment_reused_definition {
                     CLUSTER_VERSION_DEPLOYMENT_REUSED_DEFINITION
                 } else {
                     PREVIOUS_SUPPORTED_CLUSTER_VERSION
