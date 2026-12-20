@@ -571,6 +571,15 @@ pub(crate) mod incidents_layer {
                         descending: k.descending,
                     }))
                 }
+                // Honoured by the in-memory pipeline (`incident_sort_val`),
+                // which `None` routes the search to.
+                "state"
+                | "errorType"
+                | "elementId"
+                | "jobKey"
+                | "processDefinitionId"
+                | "processDefinitionKey"
+                | "tenantId" => None,
                 _ => None,
             },
             _ => None,
