@@ -43,11 +43,14 @@ cannot happen:
 - **Once a partition has applied or staged the policy**, its snapshots are
   written at format 12, which those releases refuse. Snapshots written by
   them at format 8 are still read.
-- **While any member advertises only `authz-enforcement-policy-v2` or
-  older** (v0.24.1 and earlier), the policy command is refused with a
-  retryable `503`, and a policy-bearing entry or snapshot is never sent to
-  that member. Once the policy is in force, such a member can no longer
-  join. Roll the whole cluster forward before enabling enforcement.
+- **While any voter advertises only `authz-enforcement-policy-v2` or
+  older** (v0.24.1 and earlier), or is unreachable, the policy command is
+  refused with a retryable `503`. This readiness check covers voters only:
+  configured observers are skipped, so an offline or older observer does not
+  block enabling the policy. Replication and rejoin fencing do cover every
+  member, observers included: a policy-bearing entry or snapshot is never
+  sent to a member that does not advertise `-v3`, and once the policy is in
+  force such a member can no longer join. Roll the whole cluster forward before enabling enforcement.
 - **An older leader refuses the policy mid-roll too.** This release
   advertises only `authz-enforcement-policy-v3`, not the older `-v2` / `-v1`
   tokens. A v0.24.1 (or earlier) leader accepts the policy command only

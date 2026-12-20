@@ -214,9 +214,11 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   attributed commands unchecked. v0.24.1 does enforce it per command, but it
   supports at most cluster version 12 and so also rejects stamp 16 on reload.
   Entries committed under the original legacy stamp, `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), still reload. The
-  command is refused 503 until every peer advertises
-  `authz-enforcement-policy-v3`, and such an entry never replicates to a peer
-  that does not. `-v2` marks a binary that enforces the policy per command
+  command is refused 503 until every voter advertises
+  `authz-enforcement-policy-v3` (`PeerSet::all_peers_support` skips
+  configured observers, so an offline or older observer does not block it),
+  and such an entry never replicates to any peer, observers included, that
+  does not. `-v2` marks a binary that enforces the policy per command
   (#2828) and `-v3` one that also reads the #3455 stamp and snapshot format;
   v0.21–v0.24.0 advertise only `-v1` (decode, no checks) and v0.24.1 `-v1` and
   `-v2`, so enforcement cannot be enabled, nor a policy-bearing log
