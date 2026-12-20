@@ -1954,11 +1954,13 @@ impl PeerLink {
         &self,
         partition: u64,
         phase: Option<nanobpmn_engine_core::ExportingPhase>,
+        revision: u64,
     ) -> Result<PeerResult, PeerError> {
         self.request_within(fast_forward_timeout(), |corr| ClientFrame::ExportingPhase {
             corr,
             partition,
             phase,
+            revision,
         })
         .await
     }

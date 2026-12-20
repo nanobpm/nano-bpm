@@ -1299,6 +1299,7 @@ fn build_event_witnesses() -> Vec<Event> {
         // The #3276 replicated exporting-phase change (pause/resume exporting).
         Event::ExportingPhaseSet {
             phase: nanobpmn_engine_core::ExportingPhase::SoftPaused,
+            revision: 7,
         },
         // The #2118 retained call-activity release output, journaled just
         // before an output-consuming child's completion.

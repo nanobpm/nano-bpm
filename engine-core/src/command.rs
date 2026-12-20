@@ -1446,7 +1446,16 @@ pub enum Command {
     /// the same log index. Idempotent: emits
     /// [`crate::Event::ExportingPhaseSet`] only when the phase changes. Never
     /// rejected. Additive brand-new variant.
-    SetExportingPhase { phase: crate::ExportingPhase },
+    ///
+    /// `revision` (#3427) orders concurrent requests: a partition ignores a
+    /// revision older than the one it last applied (see
+    /// [`crate::engine::exporting_phase::applies`]), so a stale fan-out cannot
+    /// overwrite a newer one. `serde(default)`: an older record decodes at 0.
+    SetExportingPhase {
+        phase: crate::ExportingPhase,
+        #[cfg_attr(feature = "serde", serde(default))]
+        revision: u64,
+    },
     /// Record on the DEPLOYMENT partition (0) that this cluster has crossed
     /// the staged-deployment-install upgrade boundary (#2387). Proposed by
     /// partition 0's leader the first time it stages an install unit, so the
@@ -2419,11 +2428,17 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
-            Command::SetExportingPhase { phase } => h.str(match phase {
-                crate::ExportingPhase::Exporting => "exporting",
-                crate::ExportingPhase::Paused => "paused",
-                crate::ExportingPhase::SoftPaused => "soft_paused",
-            }),
+            Command::SetExportingPhase { phase, revision } => {
+                h.str(match phase {
+                    crate::ExportingPhase::Exporting => "exporting",
+                    crate::ExportingPhase::Paused => "paused",
+                    crate::ExportingPhase::SoftPaused => "soft_paused",
+                });
+                // Revision 0 (legacy) keeps its pre-#3427 hash.
+                if *revision != 0 {
+                    h.key(*revision);
+                }
+            }
             Command::ActivateDeploymentInstallStaging {} => {}
             Command::RecoverStrandedCompletions {
                 instance_keys,

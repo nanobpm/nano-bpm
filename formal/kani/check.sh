@@ -48,6 +48,7 @@ ALL_HARNESSES=(
   definition_suspension_seed_never_drops_state
   exporting_phase_watermark_respects_hold
   exporting_phase_aggregate_is_unanimous
+  exporting_phase_revision_is_monotonic
   install_stage_step_total_and_exact
   install_stage_staged_total_fits_exact
   install_stage_fragment_step_never_publishes_partial

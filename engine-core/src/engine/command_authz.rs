@@ -486,7 +486,13 @@ impl Engine {
         caller: Option<&crate::CallerClaims>,
     ) -> Result<crate::ExportingPhase, EngineError> {
         let current = self.exporting_phase();
-        self.preflight_authorization(&Command::SetExportingPhase { phase: current }, caller)?;
+        self.preflight_authorization(
+            &Command::SetExportingPhase {
+                phase: current,
+                revision: 0,
+            },
+            caller,
+        )?;
         Ok(current)
     }
 
