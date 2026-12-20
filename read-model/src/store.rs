@@ -9517,11 +9517,11 @@ fn map_variable(r: &rusqlite::Row) -> rusqlite::Result<VariableRow> {
 }
 
 /// Column list for `element_instances` selects, shared by scan and point lookup.
-const ELEMENT_INSTANCE_COLS: &str = "element_instance_key, instance_key, process_definition_id, \
+pub(crate) const ELEMENT_INSTANCE_COLS: &str = "element_instance_key, instance_key, process_definition_id, \
      process_definition_key, element_id, element_name, element_type, state, start_date_ms, \
      end_date_ms, scope_key, incident_key, has_incident, tenant_id";
 
-fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRow> {
+pub(crate) fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRow> {
     Ok(ElementInstanceRow {
         element_instance_key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
