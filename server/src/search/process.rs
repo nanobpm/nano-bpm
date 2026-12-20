@@ -39,13 +39,21 @@ fn key_value(k: u64) -> i64 {
 /// layer path fetches without re-checking.
 fn fetch_selected<R>(
     keys: &[u64],
+    selected: &[Value],
     fetch: impl Fn(u64) -> Option<R>,
     matches: impl Fn(&R) -> bool,
+    sort_value: impl Fn(&R) -> Option<Value>,
 ) -> Option<Vec<R>> {
+    if keys.len() != selected.len() {
+        return None;
+    }
     let mut rows = Vec::with_capacity(keys.len());
-    for k in keys {
+    for (k, want) in keys.iter().zip(selected) {
         let row = fetch(*k)?;
-        if !matches(&row) {
+        // A row whose sort value changed since selection would leave the
+        // page out of order (and move the end cursor), so it fails closed
+        // to the reference exactly like a row that no longer matches.
+        if !matches(&row) || sort_value(&row).as_ref() != Some(want) {
             return None;
         }
         rows.push(row);
@@ -311,6 +319,8 @@ fn keyset_request(
 /// `(totalItems, hasMoreTotalItems)` the keyset read can state.
 struct KeyPage {
     keys: Vec<u64>,
+    /// Each key's sort value as selected (the key itself in key order).
+    sort_values: Vec<Value>,
     total: i64,
     has_more_total: bool,
 }
@@ -343,6 +353,7 @@ impl ServerImpl {
         let inexact = page.has_more || after_cursor;
         Some(KeyPage {
             keys: page.items.into_iter().map(key_of).collect(),
+            sort_values: page.rows.into_iter().map(|c| c.sort_value).collect(),
             total: seen.saturating_add(i64::from(page.has_more)),
             has_more_total: inexact,
         })
@@ -426,6 +437,7 @@ impl ServerImpl {
                     })
                 }
             };
+            let sort_field = sort.as_ref().map(|s| s.field.clone());
             let spec = QuerySpec {
                 predicates,
                 sort,
@@ -442,8 +454,13 @@ impl ServerImpl {
                 )
                 && let Some(rows) = fetch_selected(
                     &page.keys,
+                    &page.sort_values,
                     |k| self.store.process_instance(k),
                     instance_matches,
+                    |r| match &sort_field {
+                        Some(f) => instance_sort_value(r, f),
+                        None => Some(Value::Int(key_value(r.key))),
+                    },
                 )
             {
                 let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
@@ -578,6 +595,7 @@ impl ServerImpl {
                 })
             }
         };
+        let sort_field = sort.as_ref().map(|s| s.field.clone());
         let spec = QuerySpec {
             predicates,
             sort,
@@ -597,8 +615,13 @@ impl ServerImpl {
         // that is missing or fails the filter sends the request to it.
         let rows = fetch_selected(
             &page.keys,
+            &page.sort_values,
             |k| self.store.process_definition_by_key(k),
             |row| filter.is_none_or(|f| definition_matches(f, row)),
+            |row| match &sort_field {
+                Some(f) => definition_sort_value(row, f),
+                None => Some(Value::Int(key_value(row.key))),
+            },
         )?;
         let mut response = query::page_response(
             page.total,

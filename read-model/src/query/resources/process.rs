@@ -120,8 +120,11 @@ pub const PROCESS_DEFINITIONS: ResourceDecl = ResourceDecl {
 pub const RESOURCES: &[ResourceDecl] = &[PROCESS_INSTANCES, PROCESS_DEFINITIONS];
 
 /// Indexes the family's fields need; applied idempotently at store open.
-/// `processDefinitionKey` and `state` are served by the schema's
-/// `idx_process_instances_definition` / `idx_process_instances_state`.
+/// Each pushed-down equality filter has an index leading with its column
+/// and ending in the `(key < 0), key` default order, so a filtered default
+/// page also reads `LIMIT` rows instead of sorting every match (the schema's
+/// single-column `idx_process_instances_definition` /
+/// `idx_process_instances_state` cannot order the page).
 ///
 /// Every sort the layer can compile is served end to end by an index, so a
 /// page reads `LIMIT` rows instead of sorting a whole equal-value group: the
@@ -185,10 +188,28 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["has_incident DESC", "(key < 0)", "key"],
         where_clause: None,
     },
+    // REST `ACTIVE` / `SUSPENDED`: `state = 0 AND suspended = ?`.
     IndexDecl {
-        name: "qx_process_instances_suspended",
+        name: "qx_process_instances_suspended_state_unsigned_key",
         table: "process_instances",
-        columns: &["(suspended_date_ms IS NOT NULL)"],
+        columns: &[
+            "(suspended_date_ms IS NOT NULL)",
+            "state",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_state_unsigned_key",
+        table: "process_instances",
+        columns: &["state", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_definition_key_unsigned_key",
+        table: "process_instances",
+        columns: &["process_definition_key", "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
@@ -223,9 +244,9 @@ pub const INDEXES: &[IndexDecl] = &[
         where_clause: None,
     },
     IndexDecl {
-        name: "qx_process_definitions_id_version",
+        name: "qx_process_definitions_suspended_unsigned_key",
         table: "process_definitions",
-        columns: &["process_id", "version"],
+        columns: &["suspended", "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {

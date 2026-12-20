@@ -495,7 +495,12 @@ fn fetch_selected_refuses_a_row_that_stopped_matching() {
     // key -> state as seen at fetch time; key 2 completed after selection.
     let fetched = |k: u64| Some((k, if k == 2 { "COMPLETED" } else { "ACTIVE" }));
     let active = |r: &(u64, &str)| r.1 == "ACTIVE";
-    assert_eq!(fetch_selected(&[1, 2, 3], fetched, active), None);
+    assert_eq!(
+        fetch_selected(&[1, 2, 3], &ints(&[1, 2, 3]), fetched, active, |r| Some(
+            Value::Int(r.0 as i64)
+        )),
+        None
+    );
 }
 
 /// A row deleted between selection and fetch must not silently shorten the
@@ -503,14 +508,69 @@ fn fetch_selected_refuses_a_row_that_stopped_matching() {
 #[test]
 fn fetch_selected_refuses_a_row_deleted_after_selection() {
     let fetched = |k: u64| (k != 2).then_some(k);
-    assert_eq!(fetch_selected(&[1, 2, 3], fetched, |_| true), None);
+    assert_eq!(
+        fetch_selected(
+            &[1, 2, 3],
+            &ints(&[1, 2, 3]),
+            fetched,
+            |_| true,
+            |r| Some(Value::Int(*r as i64))
+        ),
+        None
+    );
 }
 
 /// Unchanged rows come back in selection order.
 #[test]
 fn fetch_selected_keeps_selection_order_when_nothing_changed() {
     assert_eq!(
-        fetch_selected(&[3, 1, 2], Some, |_: &u64| true),
+        fetch_selected(
+            &[3, 1, 2],
+            &ints(&[3, 1, 2]),
+            Some,
+            |_: &u64| true,
+            |r| Some(Value::Int(*r as i64))
+        ),
         Some(vec![3, 1, 2])
+    );
+}
+
+fn ints(v: &[i64]) -> Vec<Value> {
+    v.iter().map(|i| Value::Int(*i)).collect()
+}
+
+/// `hasIncident ASC`, unfiltered: rows 1..3 were selected with
+/// `hasIncident = false`, then row 1 raised an incident before the fetch.
+/// The row still matches the (empty) filter, but accepting it would return
+/// `[true, false, false]` out of order and move the end cursor, so the page
+/// is abandoned to the reference.
+#[test]
+fn fetch_selected_refuses_a_row_whose_sort_value_changed() {
+    let fetched = |k: u64| Some((k, k == 1));
+    let has_incident = |r: &(u64, bool)| Some(Value::Int(i64::from(r.1)));
+    assert_eq!(
+        fetch_selected(
+            &[1, 2, 3],
+            &ints(&[0, 0, 0]),
+            fetched,
+            |_| true,
+            has_incident
+        ),
+        None
+    );
+}
+
+/// A selection whose sort values do not line up with its keys is refused.
+#[test]
+fn fetch_selected_refuses_a_misaligned_selection() {
+    assert_eq!(
+        fetch_selected(
+            &[1, 2],
+            &ints(&[1]),
+            Some,
+            |_: &u64| true,
+            |r| Some(Value::Int(*r as i64))
+        ),
+        None
     );
 }

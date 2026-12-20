@@ -226,10 +226,23 @@ const INSTANCE_FILTER_INDEX: &[(&str, &[&str])] = &[
     ),
     (
         "processDefinitionKey",
-        &["idx_process_instances_definition"],
+        // `$in` may seek the single-column schema index per value.
+        &[
+            "qx_process_instances_definition_key_unsigned_key",
+            "idx_process_instances_definition",
+        ],
     ),
-    ("state", &["idx_process_instances_state"]),
-    ("suspended", &["qx_process_instances_suspended"]),
+    (
+        "state",
+        &[
+            "qx_process_instances_state_unsigned_key",
+            "idx_process_instances_state",
+        ],
+    ),
+    (
+        "suspended",
+        &["qx_process_instances_suspended_state_unsigned_key"],
+    ),
     (
         "hasIncident",
         &[
@@ -344,6 +357,61 @@ fn definition_id_filter_sorted_by_start_date_reads_the_composite_index() {
         );
         // Bounded work: no sort at all (not even of the key tie-break).
         assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
+    }
+}
+
+/// Default-order pages filtered by `state`, `processDefinitionKey`, or REST
+/// `ACTIVE` / `SUSPENDED` (`state = 0 AND suspended = ?`) read an index that
+/// serves both the filter and the `(key < 0), key` order: no temporary sort,
+/// so the work is bounded by `LIMIT`, not by the matching history.
+#[test]
+fn filtered_default_order_pages_read_an_ordered_index() {
+    let store = instance_store(&instances());
+    let cases: Vec<(Vec<Predicate>, &str)> = vec![
+        (
+            vec![pred("state", Op::Eq, vec![Value::Int(0)])],
+            "qx_process_instances_state_unsigned_key",
+        ),
+        (
+            vec![pred(
+                "processDefinitionKey",
+                Op::Eq,
+                vec![Value::Text("1".into())],
+            )],
+            "qx_process_instances_definition_key_unsigned_key",
+        ),
+        (
+            vec![
+                pred("state", Op::Eq, vec![Value::Int(0)]),
+                pred("suspended", Op::Eq, vec![Value::Int(1)]),
+            ],
+            "qx_process_instances_suspended_state_unsigned_key",
+        ),
+        (
+            vec![
+                pred("state", Op::Eq, vec![Value::Int(0)]),
+                pred("suspended", Op::Eq, vec![Value::Int(0)]),
+            ],
+            "qx_process_instances_suspended_state_unsigned_key",
+        ),
+    ];
+    for (predicates, index) in cases {
+        for direction in [PageDirection::After, PageDirection::Before] {
+            let spec = QuerySpec {
+                predicates: predicates.clone(),
+                direction,
+                limit: 50,
+                ..QuerySpec::default()
+            };
+            let plan = store
+                .with_read_conn(|c| explain_spec(c, &PROCESS_INSTANCES, &spec))
+                .unwrap();
+            assert!(plan_uses_index(&plan, index), "{predicates:?}: {plan:?}");
+            assert!(
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{predicates:?} {direction:?}: {plan:?}"
+            );
+        }
     }
 }
 
@@ -471,7 +539,7 @@ fn process_definition_filters_read_their_index() {
                 // per-id maximum by a seek on the (id, version) index. The
                 // table is bounded by deployments, not by run volume.
                 assert!(
-                    plan_uses_index(&plan, "qx_process_definitions_id_version")
+                    plan_uses_index(&plan, "idx_process_definitions_id_version")
                         || (p.field == "processDefinitionId"
                             && (plan_uses_index(&plan, "qx_process_definitions_process_id")
                                 || plan_uses_index(
@@ -482,8 +550,19 @@ fn process_definition_filters_read_their_index() {
                     "{p:?}: {plan:?}"
                 );
             }
-            "suspended" => {}
+            "suspended" => assert!(
+                plan_uses_index(&plan, "qx_process_definitions_suspended_unsigned_key"),
+                "{p:?}: {plan:?}"
+            ),
             other => panic!("unexpected field {other}"),
+        }
+        // An `$in` merges several ranges (and a key seek is bounded by its
+        // list); an equality filter must read its rows already in order.
+        if p.op == Op::Eq && p.field != "processDefinitionKey" {
+            assert!(
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{p:?}: {plan:?}"
+            );
         }
         if p.field == "processDefinitionId" {
             assert!(!plan_scans(&plan, "process_definitions"), "{p:?}: {plan:?}");
