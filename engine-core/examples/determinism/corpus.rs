@@ -767,6 +767,9 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
     // continuation finds nothing pending and applies as a no-op (a duplicate
     // proposal after the chain cleared, e.g. across a leader change).
     g.push_ok_json(json!({"ContinueFanout": {"key": 1}}));
+    // #3597: the corpus never enables the enforcement policy, so the leader's
+    // downgrade fence applies as a no-op.
+    g.push_ok_json(json!("FenceEnforcementPolicy"));
     g.push_json(json!({"CorrelateMessage": {
         "message_name": "kickoff", "correlation_key": "", "variables": {}
     }}));

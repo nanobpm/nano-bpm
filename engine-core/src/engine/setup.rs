@@ -127,6 +127,7 @@ impl Engine {
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
@@ -613,6 +614,26 @@ impl Engine {
         self.message_correlation_ack_v2_envelope = enabled;
     }
 
+    /// Whether this engine fences the enforcement policy inline (#3597):
+    /// records [`Event::EnforcementPolicyFenced`] at the end of any command
+    /// once the partition depends on the policy. Only a host whose every
+    /// replica is this binary may set it (a single node): a Raft group
+    /// fences through a replicated [`crate::Command::FenceEnforcementPolicy`]
+    /// instead, once every voter reads the #3455 format. Not replicated
+    /// state; defaults to `false`.
+    pub fn set_enforcement_policy_fence_inline(&mut self, enabled: bool) {
+        self.enforcement_policy_fence_inline = enabled;
+    }
+
+    /// Records the one-time enforcement-policy downgrade fence (#3597) when
+    /// the partition depends on the policy and is not fenced yet.
+    pub(super) fn emit_enforcement_policy_fence(&mut self, log: &mut Vec<Event>) {
+        if !self.state.enforcement_policy_fenced && self.state.enforcement_policy_required() {
+            let partition = self.partition_id;
+            self.emit(log, Event::EnforcementPolicyFenced { partition });
+        }
+    }
+
     /// Records the one-time v2 activation latch (#2037).
     pub(super) fn emit_message_correlation_ack_v2_activation(&mut self, log: &mut Vec<Event>) {
         if self.message_correlation_ack_v2_envelope
@@ -1026,6 +1047,7 @@ impl Engine {
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),

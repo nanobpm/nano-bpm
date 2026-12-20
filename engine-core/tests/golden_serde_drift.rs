@@ -1646,6 +1646,10 @@ fn build_event_witnesses() -> Vec<Event> {
             partition: 0,
             key: 41,
         },
+        // #3597: the enforcement-policy downgrade fence, written once per
+        // partition by the Raft leader's fence command or inline on a single
+        // node; the executed corpus never enables the policy.
+        Event::EnforcementPolicyFenced { partition: 0 },
         // The #1402 carried-selection frame: a split gateway journals the
         // outgoing-flow indices it picked while ACTIVATING so completion takes
         // exactly those flows. The executed corpus completes its gateways in

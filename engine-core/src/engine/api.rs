@@ -236,7 +236,8 @@ impl Engine {
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
             | Command::SetExportingPhase { .. }
-            | Command::ActivateDeploymentInstallStaging {} => false,
+            | Command::ActivateDeploymentInstallStaging {}
+            | Command::FenceEnforcementPolicy => false,
         }
     }
 
@@ -328,7 +329,8 @@ impl Engine {
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
             | Command::SetExportingPhase { .. }
-            | Command::ActivateDeploymentInstallStaging {} => false,
+            | Command::ActivateDeploymentInstallStaging {}
+            | Command::FenceEnforcementPolicy => false,
         }
     }
 

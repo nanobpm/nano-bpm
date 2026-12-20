@@ -760,6 +760,14 @@ pub enum Command {
     /// already-finished `key`s apply as a no-op, so a duplicate proposal
     /// (e.g. across a leader change) never runs a chunk twice.
     ContinueFanout { key: Key },
+    /// Move this partition to the #3455 enforcement-policy stamp and
+    /// snapshot format (#3597): records
+    /// [`crate::Event::EnforcementPolicyFenced`] once, when the partition
+    /// depends on the policy ([`crate::state::State::enforcement_policy_required`])
+    /// and is not fenced yet; otherwise a no-op. Internal: a Raft leader's
+    /// tick proposes it once every voter advertises
+    /// `authz-enforcement-policy-v3`. One-way.
+    FenceEnforcementPolicy,
     /// Evaluate root-level **conditional start events** (#932, Zeebe
     /// `ConditionalEvaluation:EVALUATE`, `POST /v2/conditionals/evaluation`).
     ///
@@ -1969,7 +1977,8 @@ impl Command {
             Command::DeployDecisionRequirements(_)
             | Command::DeployForms(_)
             | Command::DeployGenericResources(_)
-            | Command::EvaluateConditionalStartEvents { .. } => {}
+            | Command::EvaluateConditionalStartEvents { .. }
+            | Command::FenceEnforcementPolicy => {}
             Command::DeleteDecisionInstance {
                 instance_key,
                 decision_evaluation_key,
@@ -2429,6 +2438,7 @@ impl Command {
             Command::CorrelateMessage { .. } => "correlate_message",
             Command::BroadcastSignal { .. } => "broadcast_signal",
             Command::ContinueFanout { .. } => "continue_fanout",
+            Command::FenceEnforcementPolicy => "fence_enforcement_policy",
             Command::EvaluateConditionalStartEvents { .. } => "evaluate_conditional_start_events",
             Command::OpenMessageSubscription { .. } => "open_message_subscription",
             Command::CorrelateMessageSubscription { .. } => "correlate_message_subscription",
@@ -2591,7 +2601,8 @@ impl Command {
             | Command::SetExportingPhase { .. }
             | Command::ActivateDeploymentInstallStaging { .. }
             | Command::RecoverStrandedCompletions { .. }
-            | Command::ContinueFanout { .. } => {}
+            | Command::ContinueFanout { .. }
+            | Command::FenceEnforcementPolicy => {}
         }
     }
 

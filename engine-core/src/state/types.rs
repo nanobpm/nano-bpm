@@ -4111,6 +4111,21 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub fanout_teardown_fenced: bool,
+    /// Whether this partition's journal carries an
+    /// [`crate::Event::EnforcementPolicyFenced`] downgrade fence (#3597):
+    /// the one-way switch from the pre-#3455 policy stamp and snapshot
+    /// format (still readable by v0.24.1, written during a rolling upgrade)
+    /// to the #3455 ones. Set only by applying the fence itself. A snapshot
+    /// of a fenced state is written at
+    /// [`crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`]
+    /// (or newer), which every pre-#3455 reader refuses; the host requires
+    /// `authz-enforcement-policy-v3` (not `-v2`) of its peers once set.
+    /// Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub enforcement_policy_fenced: bool,
     /// Whether this partition has EVER applied or staged a process definition
     /// holding an [`crate::model::ElementKind::ReceiveTask`] (#2751). Never
     /// cleared (a deleted definition still sits in a retained snapshot or log
