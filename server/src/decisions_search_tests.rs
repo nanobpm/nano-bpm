@@ -197,3 +197,100 @@ async fn decision_requirements_search_layer_matches_in_memory_path() {
         walk(&server, false, "decisionRequirementsKey", f).await;
     }
 }
+
+/// The seeded server's definition catalog as replication seed events.
+async fn mirror_events(server: &ServerImpl) -> Vec<Event> {
+    let handle = server.engine_handle_for(0).expect("partition 0");
+    handle
+        .try_with(|journal| observer_definition_mirror_events(journal.engine().state()))
+        .await
+        .expect("engine reachable")
+}
+
+/// `server` re-pointed at `store`: the same handlers over another read model.
+fn with_store(store: readstore::ReadModel) -> ServerImpl {
+    ServerImpl {
+        store: std::sync::Arc::new(store),
+        ..ServerImpl::default()
+    }
+}
+
+/// The ids of every item of a default page.
+async fn default_ids(server: &ServerImpl, defs_route: bool) -> Vec<(String, i64)> {
+    let body = json!({ "page": { "limit": 100 } });
+    let (items, _) = if defs_route {
+        defs(server, body).await
+    } else {
+        reqs(server, body).await
+    };
+    let id = if defs_route {
+        "decisionDefinitionId"
+    } else {
+        "decisionRequirementsId"
+    };
+    let mut ids: Vec<(String, i64)> = items
+        .iter()
+        .map(|i| {
+            (
+                i[id].as_str().unwrap_or_default().to_owned(),
+                i["version"].as_i64().unwrap_or_default(),
+            )
+        })
+        .collect();
+    ids.sort();
+    ids
+}
+
+/// A shard-less observer serves definitions from its mirror: the default
+/// page must not answer an empty 200 while the mirror is populated.
+#[tokio::test(flavor = "multi_thread")]
+async fn observer_default_search_reads_definition_mirror() {
+    let server = seeded().await;
+    let model = readstore::ReadModel::from_shards(Vec::new());
+    model
+        .replace_definition_mirror(&mirror_events(&server).await)
+        .expect("mirror");
+    let observer = with_store(model);
+    for defs_route in [true, false] {
+        assert_eq!(
+            default_ids(&observer, defs_route).await,
+            default_ids(&server, defs_route).await,
+            "defs_route={defs_route}"
+        );
+    }
+}
+
+/// Across owned shards a lagging shard still holds a superseded version:
+/// the default page answers only the latest version per id.
+#[tokio::test(flavor = "multi_thread")]
+async fn multi_shard_default_search_keeps_latest_version_per_id() {
+    let server = seeded().await;
+    let events = mirror_events(&server).await;
+    let all: Vec<&Event> = events.iter().collect();
+    // A shard that has applied only the first deployment round.
+    let stale: Vec<&Event> = events
+        .iter()
+        .filter(|e| match e {
+            Event::DecisionRequirementsDeployed { version, .. }
+            | Event::DecisionDeployed { version, .. } => *version == 1,
+            _ => true,
+        })
+        .collect();
+    let (fresh_shard, stale_shard) = (
+        std::sync::Arc::new(readstore::ReadStore::open(None).expect("open")),
+        std::sync::Arc::new(readstore::ReadStore::open(None).expect("open")),
+    );
+    readstore::ProjectionSink::export(&*fresh_shard, &all).expect("export");
+    readstore::ProjectionSink::export(&*stale_shard, &stale).expect("export");
+    let multi = with_store(readstore::ReadModel::from_shards(vec![
+        (0, fresh_shard),
+        (1, stale_shard),
+    ]));
+    for defs_route in [true, false] {
+        assert_eq!(
+            default_ids(&multi, defs_route).await,
+            default_ids(&server, defs_route).await,
+            "defs_route={defs_route}"
+        );
+    }
+}

@@ -69,12 +69,19 @@ pub(crate) enum LayerRead {
 impl ServerImpl {
     fn decisions_layer_page(
         &self,
+        route: &str,
         resource: &layer::ResourceDecl,
         predicates: Option<Vec<Predicate>>,
         sort_requested: bool,
         page: Option<&models::SearchQueryPageRequest>,
     ) -> LayerRead {
-        if sort_requested {
+        // Exactly one owned shard: definitions are replicated to every
+        // shard, so with several the per-shard pages would need the
+        // latest-version-per-id reconciliation the loaders do before
+        // filtering; a shard-less observer reads its definition mirror,
+        // which `select_keys` does not consult. Both take the in-memory
+        // path, which does both.
+        if sort_requested || self.store.shard_count() != 1 {
             return LayerRead::Fallback;
         }
         let (after, limit) = match query::keyset_window::<u64>(page) {
@@ -113,12 +120,14 @@ impl ServerImpl {
             budget: RowBudget(DECISION_ROW_BUDGET),
             explain: false,
         };
-        let Ok((page, _stats)) = self
+        let started = std::time::Instant::now();
+        let Ok((page, stats)) = self
             .store
             .select_keys(resource, &spec, opts, &mut |_, _, _| Ok(true))
         else {
             return LayerRead::Failed;
         };
+        crate::search::observe_query(route, &stats, started.elapsed());
         let keys: Vec<u64> = page
             .items
             .iter()
@@ -301,6 +310,7 @@ impl ServerImpl {
             .and_then(|q| q.sort.as_ref())
             .is_some_and(|s| !s.is_empty());
         match self.decisions_layer_page(
+            "searchDecisionDefinitions",
             &DECISION_DEFINITIONS,
             decision_definition_predicates(filter),
             sort_requested,
@@ -308,15 +318,20 @@ impl ServerImpl {
         ) {
             LayerRead::Page(page) => {
                 // Phase 2: wide rows for the returned page only.
-                let items = page
+                // A key replaced by a concurrent redeployment between the
+                // phases would silently drop a row while the cursor and
+                // total stay: re-answer the whole page in memory instead.
+                let rows: Option<Vec<_>> = page
                     .keys
                     .iter()
-                    .filter_map(|k| self.store.decision_definition_by_key(*k))
-                    .map(|row| decision_definition_result(&row))
+                    .map(|k| self.store.decision_definition_by_key(*k))
                     .collect();
-                return Ok(Resp::Status200_TheDecisionDefinitionSearchResult(
-                    models::DecisionDefinitionSearchQueryResult::new(page.response, items),
-                ));
+                if let Some(rows) = rows {
+                    let items = rows.iter().map(decision_definition_result).collect();
+                    return Ok(Resp::Status200_TheDecisionDefinitionSearchResult(
+                        models::DecisionDefinitionSearchQueryResult::new(page.response, items),
+                    ));
+                }
             }
             LayerRead::BadCursor(e) => {
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(
@@ -422,6 +437,7 @@ impl ServerImpl {
             .and_then(|q| q.sort.as_ref())
             .is_some_and(|s| !s.is_empty());
         match self.decisions_layer_page(
+            "searchDecisionRequirements",
             &DECISION_REQUIREMENTS,
             decision_requirements_predicates(filter),
             sort_requested,
@@ -429,15 +445,20 @@ impl ServerImpl {
         ) {
             LayerRead::Page(page) => {
                 // Phase 2: wide rows for the returned page only.
-                let items = page
+                // A key replaced by a concurrent redeployment between the
+                // phases would silently drop a row while the cursor and
+                // total stay: re-answer the whole page in memory instead.
+                let rows: Option<Vec<_>> = page
                     .keys
                     .iter()
-                    .filter_map(|k| self.store.decision_requirements_by_key(*k))
-                    .map(|row| decision_requirements_result(&row))
+                    .map(|k| self.store.decision_requirements_by_key(*k))
                     .collect();
-                return Ok(Resp::Status200_TheDecisionRequirementsSearchResult(
-                    models::DecisionRequirementsSearchQueryResult::new(page.response, items),
-                ));
+                if let Some(rows) = rows {
+                    let items = rows.iter().map(decision_requirements_result).collect();
+                    return Ok(Resp::Status200_TheDecisionRequirementsSearchResult(
+                        models::DecisionRequirementsSearchQueryResult::new(page.response, items),
+                    ));
+                }
             }
             LayerRead::BadCursor(e) => {
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(

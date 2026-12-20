@@ -142,52 +142,83 @@ const DD: &str = "decision_definitions";
 const DR: &str = "decision_requirements";
 
 /// Indexes the family's fields need; applied idempotently at store open.
-/// Each ends in the resource key, so a filtered key-ordered page is one index
-/// range walk. The id columns are the tables' TEXT primary keys, already
+/// Each ends in the compiler's unsigned key order `((key < 0), key)`, so a
+/// filtered or unfiltered default page is one index range walk with no
+/// temporary sort; the plain key indexes serve point reads. The id columns are the tables' TEXT primary keys, already
 /// served by SQLite's unique autoindex.
 pub const INDEXES: &[IndexDecl] = &[
     idx("qx_decision_definitions_key", DD, &["decision_key"]),
     idx(
+        "qx_decision_definitions_key_order",
+        DD,
+        &["(decision_key < 0)", "decision_key"],
+    ),
+    idx(
         "qx_decision_definitions_name",
         DD,
-        &["name", "decision_key"],
+        &["name", "(decision_key < 0)", "decision_key"],
     ),
     idx(
         "qx_decision_definitions_version",
         DD,
-        &["version", "decision_key"],
+        &["version", "(decision_key < 0)", "decision_key"],
     ),
     idx(
         "qx_decision_definitions_drg_key",
         DD,
-        &["decision_requirements_key", "decision_key"],
+        &[
+            "decision_requirements_key",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
     ),
     idx(
         "qx_decision_definitions_drg_id",
         DD,
-        &["decision_requirements_id", "decision_key"],
+        &[
+            "decision_requirements_id",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
     ),
     idx(
         "qx_decision_definitions_drg_name",
         DD,
-        &["decision_requirements_name", "decision_key"],
+        &[
+            "decision_requirements_name",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
     ),
     idx(
         "qx_decision_definitions_drg_version",
         DD,
-        &["decision_requirements_version", "decision_key"],
+        &[
+            "decision_requirements_version",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
     ),
     idx("qx_decision_requirements_key", DR, &["drg_key"]),
-    idx("qx_decision_requirements_name", DR, &["name", "drg_key"]),
+    idx(
+        "qx_decision_requirements_key_order",
+        DR,
+        &["(drg_key < 0)", "drg_key"],
+    ),
+    idx(
+        "qx_decision_requirements_name",
+        DR,
+        &["name", "(drg_key < 0)", "drg_key"],
+    ),
     idx(
         "qx_decision_requirements_version",
         DR,
-        &["version", "drg_key"],
+        &["version", "(drg_key < 0)", "drg_key"],
     ),
     idx(
         "qx_decision_requirements_resource",
         DR,
-        &["resource_name", "drg_key"],
+        &["resource_name", "(drg_key < 0)", "drg_key"],
     ),
 ];
 
@@ -221,6 +252,16 @@ mod tests {
                 let plan = store
                     .with_read_conn(|c| explain_spec(c, res, &spec))
                     .unwrap();
+                // A unique column (the key, the id primary key) selects at
+                // most one row, so its sort is trivial.
+                let unique =
+                    f.column == res.key_column || matches!(f.column, "decision_id" | "drg_id");
+                assert!(
+                    unique || !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                    "{} {}: default page must not sort: {plan:?}",
+                    res.name,
+                    f.name
+                );
                 assert!(
                     !plan_scans(&plan, res.table),
                     "{} {}: {plan:?}",
@@ -239,6 +280,27 @@ mod tests {
                     f.name
                 );
             }
+        }
+    }
+
+    /// An unfiltered default page walks the unsigned key-order index: no
+    /// temporary sort of every candidate before the LIMIT.
+    #[test]
+    fn unfiltered_default_page_needs_no_sort() {
+        let store = ReadStore::open(None).unwrap();
+        for res in RESOURCES {
+            let spec = QuerySpec {
+                limit: 20,
+                ..QuerySpec::default()
+            };
+            let plan = store
+                .with_read_conn(|c| explain_spec(c, res, &spec))
+                .unwrap();
+            assert!(
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{}: {plan:?}",
+                res.name
+            );
         }
     }
 
