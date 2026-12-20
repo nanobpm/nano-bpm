@@ -185,6 +185,7 @@ impl Engine {
             inline_drain_finalize: true,
             remote_buffered_delivery_envelope: false,
             event_gateway_runtime_envelope: true,
+            boundary_canceling_listeners_envelope: true,
             activations_this_run: BTreeMap::new(),
             budget_roots: BTreeMap::new(),
             message_start_budget_root: None,
@@ -1631,19 +1632,45 @@ impl Engine {
 /// fail closed) rather than fail mid-decode. Before any script tool the
 /// snapshot keeps the version the earlier latches pick.
 ///
+/// Version `11` is written once the partition has recorded a forced
+/// teardown continuation (`State::fanout_teardown_latched`, #3558) but
+/// neither later latch: see
+/// [`PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION`].
+///
 /// Version `12` is written once the partition has applied or staged the
 /// enforcement policy (`State::enforcement_policy_required`, #3455), whatever
-/// other latch is set. v0.21 through v0.24.1 read up to version `10` (and the
-/// releases before #3455 up to `11`); those before v0.24.1 decode the policy
-/// but run no per-command check: a node downgraded onto such a snapshot would
-/// apply attributed commands unchecked. Writing v12 makes every one of them
-/// refuse the snapshot as `FormatMismatch`. That rejection alone does not
-/// refuse the downgrade: the fallback is journal replay, and the engine events
-/// it replays carry no Raft cluster-version stamp. The downgrade is refused
+/// older latch is set, but not the boundary latch: see
+/// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `13` is written once the partition has recorded the
+/// `boundary-canceling-listeners-v1` latch
+/// (`State::boundary_canceling_listeners_latched`, #3464), whatever other
+/// latch is set. The payload then may carry a user task's
+/// `PendingUserTaskTransition::interrupting_boundary`, which a pre-#3464
+/// build would silently drop (with the latch), so completing a restored
+/// canceling listener would cancel the task without ever taking the
+/// boundary's flow. Writing v13 makes such a build refuse the snapshot as
+/// `FormatMismatch` and fall back to replay, which rejects the unknown
+/// `BoundaryCancelingListenersActivated` variant (fail closed). Before the
+/// latch the snapshot keeps the version the earlier latches pick.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 13;
+
+/// The snapshot format version written once the partition has applied or
+/// staged the enforcement policy (`State::enforcement_policy_required`,
+/// #3455), whatever older latch is set, but never recorded the boundary
+/// `canceling`-listener latch (#3464): the newest format a pre-#3464 build
+/// reads. v0.21 through v0.24.1 read up to version `10` (and the releases
+/// before #3455 up to `11`); those before v0.24.1 decode the policy but run
+/// no per-command check: a node downgraded onto such a snapshot would apply
+/// attributed commands unchecked. Writing v12 makes every one of them refuse
+/// the snapshot as `FormatMismatch`. That rejection alone does not refuse the
+/// downgrade: the fallback is journal replay, and the engine events it
+/// replays carry no Raft cluster-version stamp. The downgrade is refused
 /// separately by the retained Raft log, whose policy-bearing entries carry a
-/// cluster version those releases refuse on log reload (fail closed). Version
-/// `8` is therefore no longer written; this build still reads it.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 12;
+/// cluster version those releases refuse on log reload (fail closed).
+/// Version `8` is therefore no longer written; this build still reads it.
+/// See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION: u32 = 12;
 
 /// The snapshot format version written once the partition has recorded a
 /// forced teardown continuation (`State::fanout_teardown_latched`, #3558) but
@@ -1655,7 +1682,7 @@ pub const SNAPSHOT_FORMAT_VERSION: u32 = 12;
 /// fallback is fenced too: the journal carries an
 /// [`crate::Event::FanoutTeardownForced`] before the first forced record, a
 /// variant such a build rejects as `UnknownVariant` (fail closed). See
-/// [`SNAPSHOT_FORMAT_VERSION`].
+/// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION: u32 = 11;
 
 /// The snapshot format version written once a script-task ad-hoc tool was
@@ -1692,8 +1719,10 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the enforcement
-/// policy was ever applied or staged (#3455), else
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the
+/// `boundary-canceling-listeners-v1` latch is recorded (#3464), else
+/// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`] once the
+/// enforcement policy was ever applied or staged (#3455), else
 /// [`PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION`] once a forced
 /// teardown continuation was ever recorded (#3558), else
 /// [`PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION`] once a script-task
@@ -1716,9 +1745,12 @@ pub const fn snapshot_format_version(
     identity_revision_latched: bool,
     adhoc_script_tools_latched: bool,
     fanout_teardown_latched: bool,
+    boundary_canceling_listeners_latched: bool,
 ) -> u32 {
-    if enforcement_policy_latched {
+    if boundary_canceling_listeners_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if enforcement_policy_latched {
+        PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
     } else if fanout_teardown_latched {
         PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
     } else if adhoc_script_tools_latched {
@@ -1746,6 +1778,7 @@ impl State {
             self.identity_revision_required(),
             self.adhoc_script_tools_latched,
             self.fanout_teardown_latched,
+            self.boundary_canceling_listeners_latched,
         )
     }
 
