@@ -94,6 +94,19 @@ impl ServerImpl {
         wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
         instance: Option<u64>,
     ) -> Vec<WaitState> {
+        self.collect_wait_states_counted(wants, instance).0
+    }
+
+    /// [`collect_wait_states`](Self::collect_wait_states) plus the number of
+    /// raw source rows read — counted **before** the projection drops rows
+    /// that are not a selected wait state (e.g. event waits of an unselected
+    /// kind, read because any event kind was selected), so a search's
+    /// scanned-row metric reports what was actually read (#3830).
+    pub(crate) fn collect_wait_states_counted(
+        &self,
+        wants: &dyn Fn(models::WaitStateTypeEnum) -> bool,
+        instance: Option<u64>,
+    ) -> (Vec<WaitState>, usize) {
         let kinds = wait_kinds(wants);
         let mut rows: Vec<readstore::OpenWait> = Vec::new();
         // Only open rows are read (the open-row partial indexes, #3634).
@@ -127,9 +140,12 @@ impl ServerImpl {
             };
             rows.extend(waits.into_iter().map(readstore::OpenWait::Event));
         }
-        rows.into_iter()
+        let read = rows.len();
+        let states = rows
+            .into_iter()
             .filter_map(|row| self.wait_state_of(row, kinds))
-            .collect()
+            .collect();
+        (states, read)
     }
 
     /// The wait state one open source row projects, or `None` when the row
@@ -476,9 +492,9 @@ impl ServerImpl {
             // filter that rejects rows widens later chunks (bounded).
             let mut chunk = limit.saturating_add(1);
             loop {
-                let rows = self
+                let (rows, read) = self
                     .store
-                    .open_waits_page(&readstore::OpenWaitQuery {
+                    .open_waits_page_counted(&readstore::OpenWaitQuery {
                         instances,
                         kinds,
                         after: cursor,
@@ -486,7 +502,9 @@ impl ServerImpl {
                     })
                     .map_err(|_| ())?;
                 let exhausted = rows.len() < chunk;
-                scanned.fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
+                // Rows read before the per-source and per-shard merges
+                // truncated them to the chunk (#3830).
+                scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
                 for row in rows {
                     cursor = Some(row.order_key());
                     let Some(ws) = self.wait_state_of(row, kinds) else {
@@ -543,14 +561,25 @@ impl ServerImpl {
         // trees') rows through the `instance_key` indexes instead of every
         // open wait state. The post-collection filter below still applies the
         // full predicate, so this only narrows what is read, never the result.
-        let states: Vec<WaitState> = match scope {
-            Some(instances) => instances
-                .into_iter()
-                .flat_map(|k| self.collect_wait_states(&wants, Some(k)))
-                .collect(),
-            None => self.collect_wait_states(&wants, None),
-        };
-        scanned.fetch_add(states.len(), std::sync::atomic::Ordering::Relaxed);
+        // Count the raw source rows read, before projection drops the rows
+        // that are not a selected wait state (#3830).
+        let mut states: Vec<WaitState> = Vec::new();
+        let mut read = 0usize;
+        match scope {
+            Some(instances) => {
+                for k in instances {
+                    let (s, n) = self.collect_wait_states_counted(&wants, Some(k));
+                    states.extend(s);
+                    read = read.saturating_add(n);
+                }
+            }
+            None => {
+                let (s, n) = self.collect_wait_states_counted(&wants, None);
+                states = s;
+                read = n;
+            }
+        }
+        scanned.fetch_add(read, std::sync::atomic::Ordering::Relaxed);
         let mut matched: Vec<WaitState> = states.into_iter().filter(|ws| matches(ws)).collect();
 
         // Sort by the requested fields (the shared search sort); the element
