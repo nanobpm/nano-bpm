@@ -10,6 +10,7 @@ mod rf3_harness;
 mod signal_broadcast_rf3;
 mod staged_install_rf3;
 mod start_dispatch_rf3;
+mod usage_metrics_rf3;
 
 // Generous poll budget for cluster-test *preconditions* that gate on
 // background raft replication shipping a leader-durable create to a
@@ -16524,6 +16525,28 @@ fn cluster_variable_writes_refused_on_untagged_multi_partition_journal() {
     check_cluster_variable_journal_mode(false, 3).expect("segmented / in-memory ok");
 }
 
+/// #3276: exporting-phase writes fail closed on the untagged multi-partition
+/// legacy journal (`ExportingPhaseSet` has no partition key, so recovery would
+/// route every phase to partition 0), and soft pause is refused everywhere.
+#[test]
+fn exporting_phase_writes_refused_on_untagged_multi_partition_journal_and_soft_pause() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    for phase in [P::Paused, P::Exporting] {
+        let (status, msg) = check_exporting_phase_request(phase, true, 3)
+            .expect_err("untagged multi-partition refused");
+        assert_eq!(status, 503);
+        assert!(msg.contains("NANOBPMN_JOURNAL_SEGMENTED=0"), "{msg}");
+        check_exporting_phase_request(phase, true, 1).expect("single-partition legacy ok");
+        check_exporting_phase_request(phase, false, 3).expect("segmented / in-memory ok");
+    }
+    for (legacy, partitions) in [(false, 1), (false, 3), (true, 1), (true, 3)] {
+        let (status, msg) = check_exporting_phase_request(P::SoftPaused, legacy, partitions)
+            .expect_err("soft pause refused");
+        assert_eq!(status, 503);
+        assert!(msg.contains("soft pause"), "{msg}");
+    }
+}
+
 #[test]
 fn raft_refuses_unsegmented_journal() {
     // #1405: a Raft node on the legacy unsegmented journal fails at startup.
@@ -27156,6 +27179,67 @@ async fn an_incomplete_seed_merge_is_not_acknowledged_until_refreshed() {
     }
 }
 
+/// #3276 review: the exporting-control rolling-upgrade gate checks EVERY
+/// cluster member, not just static partition owners: with one partition at
+/// RF 3 this node owns it alone, yet a replica lacking the feature still
+/// applies the record, so the write is refused (503).
+#[tokio::test]
+async fn exporting_control_gate_checks_every_replica_not_just_owners() {
+    use nano_falcon_protocol::cluster_join::FEATURE_EXPORTING_CONTROL as F;
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let topology = || cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+            "http://127.0.0.1:3".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 3,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![Journal::in_memory()], topology());
+    server.peers.seed_link_with_features(1, &[F]).await;
+    server.peers.seed_link_with_features(2, &[]).await;
+    let err = server
+        .set_exporting_phase_everywhere(P::Paused)
+        .await
+        .expect_err("a non-owner replica lacking the feature must refuse");
+    assert_eq!(err.0, 503, "{err:?}");
+}
+
+/// #3276 review: `GET /v2/exporting` confirms leadership (a bounded Raft
+/// read barrier) before reading the phase, so a former leader reached
+/// through stale routing cannot serve a phase its successor changed. An
+/// unconfirmed barrier fails closed with a retryable 503.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_exporting_status_read_requires_leadership_barrier() {
+    use std::sync::atomic::Ordering;
+    let (n0, n1, n2, serve) =
+        boot_rf3_intake_cluster_with(false, false, None, None, Vec::new()).await;
+    let nodes = [&n0, &n1, &n2];
+    rf3_transfer_leadership(nodes, 0, 0).await;
+    n0.exporting_phase_local(0, None)
+        .await
+        .expect("the confirmed leader serves the phase");
+    n0.fail_reconcile_barrier_for_test
+        .store(true, Ordering::SeqCst);
+    let err = n0
+        .exporting_phase_local(0, None)
+        .await
+        .expect_err("an unconfirmed leader must not serve the phase");
+    assert_eq!(err.0, 503, "retryable: {err:?}");
+    n0.fail_reconcile_barrier_for_test
+        .store(false, Ordering::SeqCst);
+    // A follower that is not the leader fails the barrier on its own.
+    let err = n1
+        .exporting_phase_local(0, None)
+        .await
+        .expect_err("a non-leader must not serve the phase locally");
+    assert_eq!(err.0, 503, "{err:?}");
+    parity_shutdown(nodes, serve).await;
+}
+
 /// #3634 differential: pushing `processInstanceKey` / `elementInstanceKey`
 /// into the read (scoped collection) returns exactly what the full-scan path
 /// returned — the unscoped result filtered by the same key matchers — in the
@@ -27301,6 +27385,161 @@ async fn scoped_wait_state_search_matches_the_full_scan() {
             assert_eq!(paged, want, "paged filter {f}");
         }
     }
+}
+
+/// #3756 differential: the keyset read (default order, first or forward
+/// cursor page) returns exactly the in-memory path's rows in the same order
+/// — the in-memory path forced by an explicit `elementInstanceKey ASC` sort,
+/// whose order is the same — for every filter shape, paged at several sizes;
+/// and its `totalItems` is exact whenever the filter is SQL-exact.
+#[tokio::test]
+async fn keyset_wait_state_search_matches_the_in_memory_path() {
+    use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+    let server = ServerImpl::default();
+    let proc = ProcessBuilder::new("guarded")
+        .start_event("s")
+        .service_task("work", "w")
+        .timer_boundary_event("deadline", "work", 3_600_000)
+        .end_event("e")
+        .end_event("late")
+        .connect("s", "work")
+        .connect("work", "e")
+        .connect("deadline", "late")
+        .build()
+        .expect("valid boundary-timer process");
+    let mut names = std::collections::HashMap::new();
+    names.insert("guarded".to_string(), "guarded.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![proc],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    let mut pis = Vec::new();
+    for _ in 0..4 {
+        let (k, _) = server
+            .create_for_stream(Some("guarded".into()), None, Default::default())
+            .await
+            .expect("create instance");
+        pis.push(k.to_string());
+    }
+    let all = loop_until_wait_states(&server, None, 8).await;
+    assert_eq!(all.len(), 8, "a JOB and a TIMER per instance: {all:?}");
+    let eis: Vec<String> = all
+        .iter()
+        .map(|w| w.element_instance_key.0.clone())
+        .collect();
+
+    let search = |q: serde_json::Value| {
+        let q: models::ElementInstanceWaitStateQuery =
+            serde_json::from_value(q).expect("valid query");
+        let server = &server;
+        async move {
+            let Resp::Status200_TheElementInstanceWaitStateSearchResult(r) = server
+                .search_element_instance_wait_states_impl(&Some(q))
+                .await
+                .expect("wait-state search returns")
+            else {
+                panic!("expected 200");
+            };
+            r
+        }
+    };
+    let id = |w: &models::ElementInstanceWaitStateResult| {
+        (w.element_instance_key.0.clone(), ws_type(w).to_string())
+    };
+    let in_memory = serde_json::json!([{"field": "elementInstanceKey", "order": "ASC"}]);
+
+    // (filter, whether its keyset total is exact)
+    let filters = vec![
+        (serde_json::json!(null), true),
+        (serde_json::json!({}), true),
+        (serde_json::json!({"processInstanceKey": pis[1]}), true),
+        (serde_json::json!({"processInstanceKey": "12345"}), true),
+        (serde_json::json!({"waitStateType": "JOB"}), true),
+        (
+            serde_json::json!({"waitStateType": "TIMER", "processInstanceKey": pis[2]}),
+            true,
+        ),
+        (
+            serde_json::json!({"waitStateType": {"$in": ["TIMER", "MESSAGE"]}}),
+            false,
+        ),
+        (
+            serde_json::json!({"waitStateType": {"$neq": "TIMER"}}),
+            false,
+        ),
+        (
+            serde_json::json!({"processInstanceKey": {"$in": [pis[0], pis[3]]}}),
+            false,
+        ),
+        (
+            serde_json::json!({"processInstanceKey": {"$neq": pis[0]}}),
+            false,
+        ),
+        (serde_json::json!({"elementInstanceKey": eis[2]}), false),
+        (serde_json::json!({"rootProcessInstanceKey": pis[3]}), false),
+        (serde_json::json!({"elementId": "work"}), false),
+        (serde_json::json!({"elementId": "nope"}), false),
+        (
+            serde_json::json!({"elementType": "SERVICE_TASK", "waitStateType": "JOB"}),
+            false,
+        ),
+    ];
+    for (f, exact) in filters {
+        let want = search(serde_json::json!({"filter": f, "sort": in_memory})).await;
+        let want_ids: Vec<_> = want.items.iter().map(id).collect();
+        let got = search(serde_json::json!({"filter": f})).await;
+        assert_eq!(
+            got.items.iter().map(id).collect::<Vec<_>>(),
+            want_ids,
+            "filter {f}"
+        );
+        if exact {
+            assert_eq!(got.page.total_items, want.page.total_items, "filter {f}");
+            assert!(!got.page.has_more_total_items, "filter {f}");
+        }
+        for limit in [1, 2, 3] {
+            let mut paged = Vec::new();
+            let mut after: Option<String> = None;
+            for _ in 0..20 {
+                let mut page = serde_json::json!({"limit": limit});
+                if let Some(a) = &after {
+                    page["after"] = serde_json::json!(a);
+                }
+                let r = search(serde_json::json!({"filter": f, "page": page})).await;
+                if exact {
+                    assert_eq!(r.page.total_items, want.page.total_items, "filter {f}");
+                } else {
+                    // A lower bound, flagged while more rows may match.
+                    assert!(r.page.total_items >= r.items.len() as i64, "filter {f}");
+                }
+                if r.items.is_empty() {
+                    break;
+                }
+                paged.extend(r.items.iter().map(id));
+                after = match r.page.end_cursor {
+                    types::Nullable::Present(c) => Some(c),
+                    types::Nullable::Null => break,
+                };
+            }
+            assert_eq!(paged, want_ids, "paged filter {f} limit {limit}");
+        }
+    }
+    // A cursor this search never issued is still a 400.
+    let q: models::ElementInstanceWaitStateQuery =
+        serde_json::from_value(serde_json::json!({"page": {"after": "bm90LWEtY3Vyc29y"}}))
+            .expect("valid query");
+    assert!(matches!(
+        server
+            .search_element_instance_wait_states_impl(&Some(q))
+            .await,
+        Ok(Resp::Status400_TheProvidedDataIsNotValid(_))
+    ));
 }
 
 /// #3620 review: the observer definition mirror carries every deletion

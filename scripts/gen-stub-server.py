@@ -85,6 +85,8 @@ OVERRIDES: dict[tuple[str, str], str] = {
     ("process_instance", "get_process_instance_wait_state_statistics"): "self.get_process_instance_wait_state_statistics_impl(path_params).await",
     ("exporting", "get_exporting_status"): "self.get_exporting_status_impl().await",
     ("system", "get_usage_metrics"): "self.get_usage_metrics_impl(query_params).await",
+    ("exporting", "pause_exporting"): "self.pause_exporting_impl(query_params).await",
+    ("exporting", "resume_exporting"): "self.resume_exporting_impl().await",
     ("clock", "reset_clock"): "self.reset_clock_impl().await",
     ("process_definition", "get_process_definition_statistics"): "self.get_process_definition_statistics_impl(path_params, body).await",
     ("process_definition", "get_process_definition_instance_statistics"): "self.get_process_definition_instance_statistics_impl(body).await",

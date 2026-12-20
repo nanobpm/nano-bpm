@@ -1416,6 +1416,13 @@ pub enum Command {
     /// a no-op — lenience can never be cleared, so no replica can strand a
     /// leader-local activation its peers never saw.
     SetLenientCompletion { lenient: bool },
+    /// Set this partition's exporting phase (#3276, Zeebe `pauseExporting` /
+    /// `resumeExporting`): see [`crate::ExportingPhase`]. Proposed through
+    /// every partition's own replicated log, so every replica changes phase at
+    /// the same log index. Idempotent: emits
+    /// [`crate::Event::ExportingPhaseSet`] only when the phase changes. Never
+    /// rejected. Additive brand-new variant.
+    SetExportingPhase { phase: crate::ExportingPhase },
     /// Record on the DEPLOYMENT partition (0) that this cluster has crossed
     /// the staged-deployment-install upgrade boundary (#2387). Proposed by
     /// partition 0's leader the first time it stages an install unit, so the
@@ -2371,6 +2378,11 @@ impl Command {
             | Command::QuarantineOffheapOrphan { instance_key, .. }
             | Command::QuarantineColdOrphan { instance_key } => h.key(*instance_key),
             Command::SetLenientCompletion { lenient } => h.str(if *lenient { "1" } else { "0" }),
+            Command::SetExportingPhase { phase } => h.str(match phase {
+                crate::ExportingPhase::Exporting => "exporting",
+                crate::ExportingPhase::Paused => "paused",
+                crate::ExportingPhase::SoftPaused => "soft_paused",
+            }),
             Command::ActivateDeploymentInstallStaging {} => {}
             Command::RecoverStrandedCompletions {
                 instance_keys,
@@ -2539,6 +2551,7 @@ impl Command {
             Command::QuarantineOffheapOrphan { .. } => "quarantine_offheap_orphan",
             Command::QuarantineColdOrphan { .. } => "quarantine_cold_orphan",
             Command::SetLenientCompletion { .. } => "set_lenient_completion",
+            Command::SetExportingPhase { .. } => "set_exporting_phase",
             Command::ActivateDeploymentInstallStaging {} => "activate_deployment_install_staging",
             Command::RecoverStrandedCompletions { .. } => "recover_stranded_completions",
         }
@@ -2669,6 +2682,7 @@ impl Command {
             | Command::QuarantineOffheapOrphan { .. }
             | Command::QuarantineColdOrphan { .. }
             | Command::SetLenientCompletion { .. }
+            | Command::SetExportingPhase { .. }
             | Command::ActivateDeploymentInstallStaging { .. }
             | Command::RecoverStrandedCompletions { .. }
             | Command::ContinueFanout { .. } => {}

@@ -8,8 +8,8 @@ use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
 use super::distribution_guard;
 use super::{
-    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, fanout,
-    fanout_budget, gate_activated, install_stage, limit_error_message, message_start_lock,
+    adhoc_inner_instance_id, boundary, check_business_id, definition_suspension, exporting_phase,
+    fanout, fanout_budget, gate_activated, install_stage, limit_error_message, message_start_lock,
     migration, opens_start_chain, publication_decision, resource_deletion, start_admission,
     start_dispatch, start_message_guard, step_guard, Drive, Engine, EngineError, Paused,
     RunToCompletion, Step, StepDriver,
@@ -6003,6 +6003,12 @@ impl Engine {
                 // strand a leader-local activation it never saw.
                 if lenient {
                     self.emit(&mut log, Event::LenientCompletionSet { lenient });
+                }
+            }
+            Command::SetExportingPhase { phase } => {
+                // Idempotent (#3276): a repeat of the current phase is a no-op.
+                if exporting_phase::phase_changes(self.state.exporting_phase, phase) {
+                    self.emit(&mut log, Event::ExportingPhaseSet { phase });
                 }
             }
             Command::ActivateDeploymentInstallStaging {} => {

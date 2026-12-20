@@ -183,6 +183,7 @@ fn event_never_affects_spillability(event: &Event) -> bool {
             | Event::MessageBuffered { .. }
             | Event::CallerAttributed { .. }
             | Event::LenientCompletionSet { .. }
+            | Event::ExportingPhaseSet { .. }
             | Event::ClusterVariableCreated { .. }
             | Event::ClusterVariableUpdated { .. }
             | Event::ClusterVariableDeleted { .. }

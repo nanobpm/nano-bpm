@@ -203,7 +203,7 @@ registerJourney(agenticHire);
 
 /** Bounded run-log + observation tail kept per project across context refreshes. */
 interface RunTail {
-  es?: EventSource;
+  es?: { close(): void };
   log: string;
   marker: string;
   lastPollMs: number;
@@ -241,10 +241,19 @@ async function ensureTail(name: string, running: boolean): Promise<RunTail> {
   }
   if (running && !tail.es) {
     const { projectLogs } = await import("../../api");
-    tail.es = projectLogs(name, (line) => {
-      const t = tails.get(name);
-      if (t) t.log = clip(t.log + line.text + "\n");
-    });
+    tail.es = projectLogs(
+      name,
+      (line) => {
+        const t = tails.get(name);
+        if (t) t.log = clip(t.log + line.text + "\n");
+      },
+      {
+        onReset: () => {
+          const t = tails.get(name);
+          if (t) t.log = "";
+        },
+      },
+    );
   } else if (!running && tail.es) {
     tail.es.close();
     tail.es = undefined;

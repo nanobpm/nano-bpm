@@ -401,3 +401,47 @@ fn raw_direct_job_apply_is_only_reached_through_the_bounded_owner() {
         "the raw direct apply is called outside apply_job_command_direct_bounded"
     );
 }
+
+/// #3806: a Raft proposal that never completes is reported as the proposal
+/// stage, not as a journal-writer stall.
+#[tokio::test(start_paused = true)]
+async fn stalled_raft_proposal_names_the_proposal_stage() {
+    let stuck = tokio::spawn(std::future::pending::<Result<u8, (u16, String)>>());
+    let _ = crate::falcon::take_last_ack_timeout_stage();
+    let outcome = super::bound_job_proposal(stuck, std::time::Duration::from_secs(1)).await;
+    assert_eq!(outcome.unwrap_err().0, 503);
+    assert_eq!(
+        crate::falcon::take_last_ack_timeout_stage(),
+        Some(crate::falcon::JobAckStage::RaftProposal)
+    );
+}
+
+/// #3806: a blocked direct-path actor round-trip is reported as the actor
+/// stage, not as a journal-writer stall.
+#[tokio::test(start_paused = true)]
+async fn stalled_actor_round_trip_names_the_actor_stage() {
+    let _ = crate::falcon::take_last_ack_timeout_stage();
+    let outcome = super::bound_direct_job_round_trip(
+        std::future::pending(),
+        std::time::Duration::from_secs(1),
+    )
+    .await;
+    assert_eq!(
+        outcome.err(),
+        Some(crate::falcon::JOB_COMMAND_ACK_TIMED_OUT)
+    );
+    assert_eq!(
+        crate::falcon::take_last_ack_timeout_stage(),
+        Some(crate::falcon::JobAckStage::ActorRoundTrip)
+    );
+}
+
+/// #3806: a durable write whose post-durability effects panic still reads as
+/// durable: the reply never depends on the effects.
+#[tokio::test(start_paused = true)]
+async fn panicking_effects_do_not_unmake_a_durable_write() {
+    let (tx, rx) = oneshot::channel::<()>();
+    tx.send(()).unwrap();
+    let reply = super::run_after_durable(Commit::from_ack(rx), || panic!("effects panicked"));
+    assert!(await_job_command_durable(reply).await.is_ok());
+}

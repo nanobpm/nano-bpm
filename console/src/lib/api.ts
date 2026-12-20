@@ -1,3 +1,4 @@
+import { openLogTail, type LogTail, type LogTailHandlers } from "./logTail";
 // Hand-written helpers for console surfaces that are intentionally NOT part of
 // the spec-first console API (spec-console/console-api.yaml → src/gen). These
 // cover streaming (SSE), binary/zip downloads, and the cross-origin Camunda
@@ -513,24 +514,19 @@ export interface ProjectLogLine {
   text: string;
 }
 
-/// Opens an SSE stream of a project's run/compile log lines. `onLine` is called
-/// for each line (history is replayed first, then live). Returns the
-/// `EventSource`; the caller is responsible for `.close()`.
+/// Opens a resilient SSE tail of a project's run/compile log lines (see
+/// `openLogTail`): `onLine` is called for each line (history is replayed first,
+/// then live), `onReset` on every (re)connect before the replay. The caller is
+/// responsible for `.close()`.
 export function projectLogs(
   name: string,
   onLine: (line: ProjectLogLine) => void,
-): EventSource {
-  const src = new EventSource(
+  hooks: Omit<LogTailHandlers<ProjectLogLine>, "onLine"> = {},
+): LogTail {
+  return openLogTail<ProjectLogLine>(
     `/console/api/projects/${encodeURIComponent(name)}/logs`,
+    { ...hooks, onLine },
   );
-  src.addEventListener("log", (ev) => {
-    try {
-      onLine(JSON.parse((ev as MessageEvent).data) as ProjectLogLine);
-    } catch {
-      /* ignore malformed line */
-    }
-  });
-  return src;
 }
 
 // --- Live consumers panel (issue #404) --------------------------------------

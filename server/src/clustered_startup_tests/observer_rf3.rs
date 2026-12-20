@@ -1218,3 +1218,390 @@ fn observer_learner_reconcile_scans_every_partition_an_observer_hosts() {
         topo(0).replica_partitions()
     );
 }
+
+// ---------------------------------------------------------------------------
+// #3719: former-voter demotion across a durable restart, and a partitioned
+// stale observer that still believes it votes — in both replication modes,
+// with the observer reconciliation running on its own production schedule.
+// ---------------------------------------------------------------------------
+
+/// The configured observer of the [`FormerVoterGroup`].
+const FORMER_VOTER: u32 = 2;
+
+/// Partition 0 hosted on three served nodes, each with a DURABLE Raft log
+/// under its own directory, formed with voters `{0, 1, 2}` although node 2 is
+/// a configured observer: the state of a former voter reconfigured as an
+/// observer (#3620 item 2). Node 0 leads.
+struct FormerVoterGroup {
+    nodes: Vec<ServerImpl>,
+    dirs: Vec<tempfile::TempDir>,
+    handles: Vec<tokio::task::JoinHandle<()>>,
+}
+
+async fn host_durable_p0(
+    node: &ServerImpl,
+    dir: &std::path::Path,
+) -> Arc<crate::raft::RaftPartition> {
+    let part = Arc::new(
+        crate::raft::RaftPartition::bootstrap_member(
+            u64::from(node.engine.topology().node_id),
+            0,
+            DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+            node.raft_transport(),
+            Some(dir.to_path_buf()),
+            false,
+        )
+        .await
+        .expect("host a durable p0 member"),
+    );
+    node.raft_registry().insert(part.clone());
+    part
+}
+
+async fn boot_former_voter_group(mode: ReplicationMode) -> FormerVoterGroup {
+    let mut listeners = Vec::new();
+    let mut ports = Vec::new();
+    for i in 0..3u32 {
+        let l = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .unwrap_or_else(|_| panic!("bind node {i}"));
+        ports.push(l.local_addr().expect("addr").port());
+        listeners.push(l);
+    }
+    let peers: Vec<String> = ports
+        .iter()
+        .map(|p| crate::test_peer_url::peer_url(*p))
+        .collect();
+    let mut nodes: Vec<ServerImpl> = (0..3u32)
+        .map(|node_id| {
+            let topology = cluster::Topology {
+                node_id,
+                peers: peers.clone(),
+                num_partitions: 4,
+                replication_factor: 2,
+                observers: vec![FORMER_VOTER],
+            };
+            let journals: Vec<Journal> = topology
+                .local_partitions()
+                .iter()
+                .map(|p| Journal::in_memory_partition(*p))
+                .collect();
+            build_server_in_memory(journals, topology)
+        })
+        .collect();
+    for node in &mut nodes {
+        node.replication_mode = mode;
+    }
+    let mut handles = Vec::new();
+    for server in &nodes {
+        let listener = listeners.remove(0);
+        let registry = falcon::Registry::new();
+        falcon::spawn_dispatcher(server.clone(), registry.clone());
+        let app = peer_facing_app(server.clone(), registry);
+        handles.push(tokio::spawn(async move {
+            axum::serve(listener, app).await.ok();
+        }));
+    }
+    let dirs: Vec<tempfile::TempDir> = (0..3)
+        .map(|_| tempfile::tempdir().expect("raft log dir"))
+        .collect();
+    let mut parts = Vec::new();
+    for (node, dir) in nodes.iter().zip(&dirs) {
+        parts.push(host_durable_p0(node, dir.path()).await);
+    }
+    let mut members = std::collections::BTreeMap::new();
+    for (i, url) in peers.iter().enumerate() {
+        members.insert(i as u64, openraft::BasicNode::new(url.clone()));
+    }
+    parts[0].initialize(members).await.expect("form group");
+    assert!(
+        eventually(|| leader_view(&nodes[0], 0) == Some(0)).await,
+        "node 0 leads p0"
+    );
+    assert!(
+        eventually(|| nodes.iter().all(|n| is_voter(n, 0, FORMER_VOTER))).await,
+        "setup: every member holds the membership naming the observer a voter"
+    );
+    FormerVoterGroup {
+        nodes,
+        dirs,
+        handles,
+    }
+}
+
+fn p0_part(node: &ServerImpl) -> Arc<crate::raft::RaftPartition> {
+    node.raft_registry().get(0).expect("node hosts p0")
+}
+
+fn is_voter(node: &ServerImpl, p: u64, n: u32) -> bool {
+    node.raft_registry().get(p).is_some_and(|part| {
+        let m = part.raft.metrics().borrow().membership_config.clone();
+        m.membership().voter_ids().any(|v| v == u64::from(n))
+    })
+}
+
+fn is_learner(node: &ServerImpl, p: u64, n: u32) -> bool {
+    node.raft_registry().get(p).is_some_and(|part| {
+        let m = part.raft.metrics().borrow().membership_config.clone();
+        m.membership().learner_ids().any(|l| l == u64::from(n))
+    })
+}
+
+fn voters_of(node: &ServerImpl, p: u64) -> Vec<u64> {
+    node.raft_registry().get(p).map_or_else(Vec::new, |part| {
+        part.raft
+            .metrics()
+            .borrow()
+            .membership_config
+            .membership()
+            .voter_ids()
+            .collect()
+    })
+}
+
+/// Starts the production observer reconciliation loop on every node, with
+/// the action the production gate picks for `mode` (raft on, observers set),
+/// on a short period so the test does not wait the full production interval.
+fn spawn_scheduled_reconcile(
+    nodes: &[ServerImpl],
+    mode: ReplicationMode,
+) -> Vec<tokio::task::JoinHandle<()>> {
+    let action = crate::observer_reconcile_action(true, true, mode)
+        .expect("the reconciliation runs with observers in both modes");
+    nodes
+        .iter()
+        .map(|n| n.spawn_observer_reconcile_loop(action, std::time::Duration::from_millis(100)))
+        .collect()
+}
+
+/// Waits until `node`'s own p0 member has applied `leader`'s last log entry.
+async fn applies_leader_log(node: &ServerImpl, leader: &ServerImpl) {
+    let idx = p0_part(leader).raft.metrics().borrow().last_log_index;
+    p0_part(node)
+        .raft
+        .wait(Some(std::time::Duration::from_secs(30)))
+        .applied_index_at_least(idx, "the member applies the leader's log")
+        .await
+        .unwrap_or_else(|e| panic!("p0 up to {idx:?}: {e}"));
+}
+
+async fn shutdown_former_voter_group(g: FormerVoterGroup, loops: Vec<tokio::task::JoinHandle<()>>) {
+    for h in loops {
+        h.abort();
+    }
+    for node in &g.nodes {
+        if let Some(part) = node.raft_registry().get(0) {
+            part.raft.shutdown().await.ok();
+        }
+    }
+    for h in g.handles {
+        h.abort();
+    }
+    drop(g.dirs);
+}
+
+/// (1) The scheduled reconciliation demotes a former voter; restarted from
+/// its durable log it recovers the LEARNER membership (so the observer
+/// startup guard admits it), rejoins and catches up, and is not counted in
+/// quorum: with the other voter cut off, a write does not commit.
+async fn demoted_former_voter_restarts_and_rejoins_as_learner(mode: ReplicationMode) {
+    let g = boot_former_voter_group(mode).await;
+    let nodes = &g.nodes;
+    p0_part(&nodes[0])
+        .propose(deploy_cmd("before-demotion"), 1_000)
+        .await
+        .expect("commit before demotion");
+    let loops = spawn_scheduled_reconcile(nodes, mode);
+    assert!(
+        eventually(|| !is_voter(&nodes[0], 0, FORMER_VOTER)
+            && is_learner(&nodes[0], 0, FORMER_VOTER)
+            && !is_voter(&nodes[FORMER_VOTER as usize], 0, FORMER_VOTER))
+        .await,
+        "{mode:?}: the scheduled reconcile demotes the former voter to a learner, \
+         and the demotion reaches it"
+    );
+    assert_eq!(voters_of(&nodes[0], 0), vec![0, 1]);
+    applies_leader_log(&nodes[FORMER_VOTER as usize], &nodes[0]).await;
+
+    // Restart the former voter from its durable log.
+    let observer = &nodes[FORMER_VOTER as usize];
+    p0_part(observer).raft.shutdown().await.expect("stop");
+    let restarted = host_durable_p0(observer, g.dirs[FORMER_VOTER as usize].path()).await;
+    // The same read the observer startup guard makes (#3719: not the
+    // metrics, which can still be the empty initial snapshot here).
+    let recovered = restarted
+        .effective_voter_ids()
+        .await
+        .expect("read the recovered membership");
+    assert_eq!(
+        recovered,
+        vec![0, 1],
+        "{mode:?}: the durable log recovers the post-demotion membership"
+    );
+    assert_eq!(
+        crate::observer_membership_guard(u64::from(FORMER_VOTER), 0, &restarted).await,
+        Ok(()),
+        "{mode:?}: the observer startup guard admits the restarted learner"
+    );
+    assert!(eventually(|| is_learner(observer, 0, FORMER_VOTER)).await);
+
+    // It rejoins: new writes reach it, and it never votes or leads.
+    p0_part(&nodes[0])
+        .propose(deploy_cmd("after-restart"), 2_000)
+        .await
+        .expect("commit after the restart");
+    applies_leader_log(observer, &nodes[0]).await;
+    assert!(!is_voter(&nodes[0], 0, FORMER_VOTER));
+    assert_ne!(leader_view(observer, 0), Some(u64::from(FORMER_VOTER)));
+
+    // Not counted in quorum: leader + the learner alone cannot commit.
+    nodes[0].peers.fail_node(1).await;
+    nodes[1].peers.fail_node(0).await;
+    let stalled = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        p0_part(&nodes[0]).propose(deploy_cmd("without-voter-1"), 3_000),
+    )
+    .await;
+    assert!(
+        !matches!(stalled, Ok(Ok(_))),
+        "{mode:?}: a write commits without voter 1, so the learner counted in quorum"
+    );
+    assert_ne!(leader_view(observer, 0), Some(u64::from(FORMER_VOTER)));
+    nodes[0].peers.heal_node(1).await;
+    nodes[1].peers.heal_node(0).await;
+
+    shutdown_former_voter_group(g, loops).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn demoted_former_voter_restarts_as_learner_in_quorum_mode() {
+    demoted_former_voter_restarts_and_rejoins_as_learner(ReplicationMode::Quorum).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn demoted_former_voter_restarts_as_learner_in_leader_durable_mode() {
+    demoted_former_voter_restarts_and_rejoins_as_learner(ReplicationMode::LeaderDurable).await;
+}
+
+/// The production observer startup guard refuses an UNDEMOTED former voter
+/// restarted from its durable log. It runs immediately after
+/// `bootstrap_member` returns, the window where `metrics()` can still be the
+/// empty initial snapshot (#3719): a guard reading metrics would see no
+/// voters and admit it.
+async fn undemoted_former_voter_restart_is_refused(mode: ReplicationMode) {
+    let g = boot_former_voter_group(mode).await;
+    let observer = &g.nodes[FORMER_VOTER as usize];
+    p0_part(observer).raft.shutdown().await.expect("stop");
+    let restarted = host_durable_p0(observer, g.dirs[FORMER_VOTER as usize].path()).await;
+    let verdict = crate::observer_membership_guard(u64::from(FORMER_VOTER), 0, &restarted).await;
+    assert!(
+        verdict.as_ref().is_err_and(|e| e.contains("VOTER")),
+        "{mode:?}: the guard must refuse a recovered voting membership, got {verdict:?}"
+    );
+    shutdown_former_voter_group(g, Vec::new()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undemoted_former_voter_restart_is_refused_in_quorum_mode() {
+    undemoted_former_voter_restart_is_refused(ReplicationMode::Quorum).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undemoted_former_voter_restart_is_refused_in_leader_durable_mode() {
+    undemoted_former_voter_restart_is_refused(ReplicationMode::LeaderDurable).await;
+}
+
+/// (2) The former voter is partitioned off before the scheduled
+/// reconciliation demotes it, so it keeps the stale voting membership. While
+/// cut off it campaigns, but it never leads or wins an election; once healed
+/// it learns the demotion and stays a learner.
+async fn stale_observer_never_leads(mode: ReplicationMode) {
+    let g = boot_former_voter_group(mode).await;
+    let nodes = &g.nodes;
+    let observer = &nodes[FORMER_VOTER as usize];
+    for i in 0..2u32 {
+        nodes[i as usize].peers.fail_node(FORMER_VOTER).await;
+        observer.peers.fail_node(i).await;
+    }
+    let loops = spawn_scheduled_reconcile(nodes, mode);
+    assert!(
+        eventually(|| !is_voter(&nodes[0], 0, FORMER_VOTER)).await,
+        "{mode:?}: the voters demote the cut-off observer"
+    );
+    assert_eq!(voters_of(&nodes[0], 0), vec![0, 1]);
+    assert!(
+        is_voter(observer, 0, FORMER_VOTER),
+        "{mode:?}: setup: the cut-off observer still believes it votes"
+    );
+    p0_part(&nodes[0])
+        .propose(deploy_cmd("while-stale"), 1_000)
+        .await
+        .expect("the voters commit without the stale observer");
+
+    // Push it to campaign: it must not win, and no one follows it.
+    for _ in 0..3 {
+        p0_part(observer).raft.trigger().elect().await.ok();
+        for _ in 0..50 {
+            assert_ne!(
+                leader_view(observer, 0),
+                Some(u64::from(FORMER_VOTER)),
+                "{mode:?}: the stale observer leads"
+            );
+            for voter in &nodes[..2] {
+                assert_ne!(
+                    leader_view(voter, 0),
+                    Some(u64::from(FORMER_VOTER)),
+                    "{mode:?}: a voter follows the stale observer"
+                );
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+    }
+
+    // Heal: its election attempts still fail (its log is behind), and it
+    // learns the demotion from the leader.
+    for i in 0..2u32 {
+        nodes[i as usize].peers.heal_node(FORMER_VOTER).await;
+        observer.peers.heal_node(i).await;
+    }
+    p0_part(observer).raft.trigger().elect().await.ok();
+    let mut demoted = false;
+    for _ in 0..1500 {
+        for n in nodes {
+            assert_ne!(
+                leader_view(n, 0),
+                Some(u64::from(FORMER_VOTER)),
+                "{mode:?}: the healed stale observer wins an election"
+            );
+        }
+        let leader = leader_view(&nodes[0], 0);
+        if leader.is_some_and(|l| l < 2)
+            && leader_view(observer, 0) == leader
+            && !is_voter(observer, 0, FORMER_VOTER)
+            && is_learner(observer, 0, FORMER_VOTER)
+        {
+            demoted = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    assert!(
+        demoted,
+        "{mode:?}: the healed observer follows a voter and learns its demotion"
+    );
+    let leader = &nodes[leader_view(&nodes[0], 0).expect("leader") as usize];
+    applies_leader_log(observer, leader).await;
+    assert!(!is_voter(leader, 0, FORMER_VOTER));
+
+    shutdown_former_voter_group(g, loops).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_observer_never_leads_in_quorum_mode() {
+    stale_observer_never_leads(ReplicationMode::Quorum).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn stale_observer_never_leads_in_leader_durable_mode() {
+    stale_observer_never_leads(ReplicationMode::LeaderDurable).await;
+}

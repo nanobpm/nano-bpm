@@ -50,6 +50,7 @@ pub mod connectors;
 use nano_data_envelope as envelope_scan;
 pub mod extensions;
 mod history;
+pub mod log_tail;
 use history::{
     ArchiveCompletenessDto, ArchiveLocationDto, archived_instance_detail, ms_to_rfc3339,
 };
@@ -5057,7 +5058,8 @@ enum LogStreamState {
 async fn worker_logs(
     Path(name): Path<String>,
     session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, log_tail::TooManyLogTails> {
+    let permit = log_tail::admit()?;
     let sup = workers::supervisor();
     let history = sup.log_history(&name).await;
     let rx = sup.subscribe(&name).await;
@@ -5074,7 +5076,8 @@ async fn worker_logs(
             }
         },
     );
-    Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default())
+    let stream = log_tail::bound(stream, permit, log_tail::MAX_LIFETIME);
+    Ok(Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default()))
 }
 
 fn log_event(line: &workers::LogLine) -> Event {
@@ -8629,7 +8632,8 @@ enum ProjLogState {
 async fn project_logs(
     Path(name): Path<String>,
     session: Option<axum::Extension<nano_server_net::security::session::SessionHandle>>,
-) -> Sse<impl Stream<Item = Result<Event, Infallible>>> {
+) -> Result<Sse<impl Stream<Item = Result<Event, Infallible>>>, log_tail::TooManyLogTails> {
+    let permit = log_tail::admit()?;
     let sup = projects::supervisor();
     let history = sup.log_history(&name).await;
     let rx = sup.subscribe(&name).await;
@@ -8645,7 +8649,8 @@ async fn project_logs(
             }
         },
     );
-    Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default())
+    let stream = log_tail::bound(stream, permit, log_tail::MAX_LIFETIME);
+    Ok(Sse::new(session_bound(stream, session)).keep_alive(KeepAlive::default()))
 }
 
 fn proj_log_event(line: &projects::LogLine) -> Event {
@@ -9451,6 +9456,7 @@ mod session_bound_sse_tests {
             ("connectors.rs", include_str!("connectors.rs")),
             ("extensions.rs", include_str!("extensions.rs")),
             ("history.rs", include_str!("history.rs")),
+            ("log_tail.rs", include_str!("log_tail.rs")),
             ("local_operator.rs", include_str!("local_operator.rs")),
             ("projects.rs", include_str!("projects.rs")),
             ("pty.rs", include_str!("pty.rs")),
@@ -9487,6 +9493,27 @@ mod session_bound_sse_tests {
                 }
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod log_tail_guard_tests {
+    /// #3822: every log-tail SSE route admits through `log_tail::admit` and is
+    /// bounded by `log_tail::bound`, so a new `/logs` route cannot ship unbounded.
+    #[test]
+    fn every_log_route_is_bounded() {
+        let src = include_str!("lib.rs");
+        let needle = concat!("/logs\"", ", get(");
+        let routes = src.matches(needle).count();
+        assert!(routes >= 2, "expected the worker and project log routes");
+        assert_eq!(
+            src.matches(concat!("log_tail::", "admit()?")).count(),
+            routes
+        );
+        assert_eq!(
+            src.matches(concat!("log_tail::", "bound(stream")).count(),
+            routes
+        );
     }
 }
 

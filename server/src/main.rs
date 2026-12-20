@@ -28,6 +28,7 @@ macro_rules! page_or_400 {
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
+mod exporting_gate;
 mod forwarded_evaluation_dedupe;
 mod identity_api;
 mod identity_forward;
@@ -2778,6 +2779,9 @@ pub struct ServerImpl {
     /// distributions (#3606, `config_distribution`): the write path and the
     /// background resumer share one distributor.
     config_distribution: Arc<tokio::sync::Mutex<()>>,
+    /// Serializes this gateway's exporting pause/resume fan-outs (#3276), so
+    /// two concurrent requests never interleave their per-partition writes.
+    exporting_phase_writes: Arc<tokio::sync::Mutex<()>>,
     /// The secret provider trusted `camunda.secrets.<name>` references resolve
     /// against at job activation (#1640, env-pointer store — ADR 0027 §5).
     /// `None` unless the operator opted in via
@@ -3488,6 +3492,7 @@ impl ServerImpl {
             deferred_history_cleanup_retries: Arc::default(),
             cluster_variable_writes: Arc::new(tokio::sync::Mutex::new(())),
             config_distribution: Arc::new(tokio::sync::Mutex::new(())),
+            exporting_phase_writes: Arc::new(tokio::sync::Mutex::new(())),
             secret_store: secrets::store_from_env(),
             resource_deletion_proposal_limit: write_forward_timeout(),
             usage_page_snapshot: Arc::default(),
@@ -5799,23 +5804,31 @@ fn spawn_exporter(
         .name("nanobpmn-exporter".into())
         .spawn(move || {
             let mut since_prune = 0usize;
+            // #3276: the exporting-phase gate holds every batch after a hard
+            // pause (boot tail included) until the matching resume.
+            let mut gate = exporting_gate::ExportingGate::new(store.as_ref());
             // Boot-tail redelivery (#2634) runs here, ahead of every live
             // batch, so it never blocks startup. Its outcome is applied exactly
-            // like a live batch's.
-            let boot = redeliver_boot_tail(partition, boot_tail, store.as_ref());
+            // like a live batch's. A boot-tail segment held by a hard pause is
+            // redelivered the same way once the resume releases it.
+            let deliver_boot = |tail: Vec<Event>, since_prune: &mut usize| {
+                let boot = redeliver_boot_tail(partition, tail, store.as_ref());
+                let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
+                if delta != 0 {
+                    inflight_saturating_add_signed(&inflight, delta);
+                }
+                store.outcome_published();
+                if !boot.terminal_keys.is_empty() {
+                    instances_changed.notify_waiters();
+                    *since_prune += boot.terminal_keys.len();
+                    retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
+                }
+            };
+            let boot_now = gate.boot(boot_tail, store.as_ref());
+            deliver_boot(boot_now, &mut since_prune);
             // #2634 review: only now may the reconcile sweep inspect this
             // sink's in-flight index (it held tail-completed keys until here).
             store.boot_redelivered();
-            let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
-            if delta != 0 {
-                inflight_saturating_add_signed(&inflight, delta);
-            }
-            store.outcome_published();
-            if !boot.terminal_keys.is_empty() {
-                instances_changed.notify_waiters();
-                since_prune += boot.terminal_keys.len();
-                retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
-            }
             // Exporter profiling (NANOBPMN_EXPORTER_PROFILE): every 5 s log the
             // projection rate, busy%, and — critically — the share of busy time
             // spent inside `store.export` (the single SQLite writer). If busy≈100%
@@ -5837,9 +5850,13 @@ fn spawn_exporter(
                 let before_recv = std::time::Instant::now();
                 let first = match carried.take() {
                     Some(marker) => marker,
-                    None => match rx.recv() {
-                        Ok(first) => first,
-                        Err(_) => break,
+                    None => match gate.recv(&rx, store.as_ref()) {
+                        Some(exporting_gate::GateItem::Batch(first)) => first,
+                        Some(exporting_gate::GateItem::Boot(tail)) => {
+                            deliver_boot(tail, &mut since_prune);
+                            continue;
+                        }
+                        None => break,
                     },
                 };
                 if profile {
@@ -5847,7 +5864,7 @@ fn spawn_exporter(
                 }
                 let before_batch = std::time::Instant::now();
                 let mut batch = vec![first];
-                while let Ok(next) = rx.try_recv() {
+                while let Some(next) = gate.try_recv_batch(&rx, store.as_ref()) {
                     if next.adopted_state.is_some() {
                         carried = Some(next);
                         break;
@@ -6151,7 +6168,7 @@ fn record_deletion_coverage_boundary(
     dir: &std::path::Path,
     partition: u64,
 ) {
-    record_deletion_coverage_boundary_with(store, partition, || {
+    let _settled = record_deletion_coverage_boundary_with(store, partition, || {
         nano_server_storage::history_cold::manifest_entry_count(dir, partition)
     });
 }
@@ -6162,21 +6179,21 @@ fn record_deletion_coverage_boundary_with(
     store: &std::sync::Weak<ReadStore>,
     partition: u64,
     count: impl FnOnce() -> std::io::Result<u64>,
-) {
+) -> bool {
     let Some(strong) = store.upgrade() else {
-        return;
+        return true;
     };
     let pending = strong.instance_history_deletion_boundary_pending();
     drop(strong);
     match pending {
         Ok(true) => {}
-        Ok(false) => return,
+        Ok(false) => return true,
         Err(e) => {
             tracing::warn!(
                 partition,
                 "history deletion coverage: boundary check failed: {e}"
             );
-            return;
+            return false;
         }
     }
     let recorded = count()
@@ -6190,17 +6207,40 @@ fn record_deletion_coverage_boundary_with(
             None => Ok((n, false)),
         });
     match recorded {
-        Ok((entries, true)) => tracing::info!(
-            partition,
-            entries,
-            "history deletion coverage: append-order boundary recorded"
-        ),
-        Ok((_, false)) => {}
-        Err(e) => tracing::warn!(
-            partition,
-            "history deletion coverage: recording the boundary failed: {e}"
-        ),
+        Ok((entries, true)) => {
+            tracing::info!(
+                partition,
+                entries,
+                "history deletion coverage: append-order boundary recorded"
+            );
+            true
+        }
+        Ok((_, false)) => true,
+        Err(e) => {
+            tracing::warn!(
+                partition,
+                "history deletion coverage: recording the boundary failed: {e}"
+            );
+            false
+        }
     }
+}
+
+/// The deletion-coverage boundary sink of an exporter archive target
+/// (#3621): records the manifest entry count nano-exporter measured under the
+/// partition lock of an epoch reservation, which fenced every earlier
+/// writer's append (a pre-upgrade request still in flight cannot land past
+/// it). A cold read's listing is not fenced, so it never records the
+/// boundary of an exporter archive; an exporter without the handshake leaves
+/// coverage pending.
+fn exporter_deletion_coverage_sink(
+    store: &Arc<ReadStore>,
+    partition: u64,
+) -> nano_server_storage::history_archive::BoundarySink {
+    let store = Arc::downgrade(store);
+    Box::new(move |entries| {
+        record_deletion_coverage_boundary_with(&store, partition, || Ok(entries))
+    })
 }
 
 /// Records the deletion-coverage boundary (#3046) on its own thread
@@ -6371,6 +6411,7 @@ fn spawn_adaptive_pruner(
                 .map(|a| {
                     a.with_max_body(history_archive_max_body())
                         .with_owner_check(owner_check)
+                        .with_boundary_sink(exporter_deletion_coverage_sink(&store, partition))
                 })
                 .and_then(|a| BoundedArchive::exporter(a, history_archive_timeout(), unix_now_ms)),
         } {
@@ -6391,8 +6432,9 @@ fn spawn_adaptive_pruner(
     // #3046: a shard whose deletion coverage started in this build awaits
     // its append-order boundary. This pruner holds the directory archive's
     // writer lock and has appended nothing yet, so the manifest's entry count
-    // now is exactly the pre-upgrade extent. Other targets record it at the
-    // first cold read instead (a later, still sound, count).
+    // now is exactly the pre-upgrade extent. An exporter target records it
+    // from the epoch-reservation handshake instead (#3621,
+    // `exporter_deletion_coverage_sink`); its cold-read listing is unfenced.
     let boundary_dir = match archive_target {
         Some(ArchiveTarget::Dir(dir)) if archive.is_some() => Some(dir.clone()),
         _ => None,
@@ -6629,9 +6671,13 @@ fn problem(title: &str, status: u16, detail: String) -> models::ProblemDetail {
 /// `falcon::job_command_reply` — so the arms cannot drift back to the
 /// fail-open `Commit::wait` (which resolves when the writer vanishes unacked).
 async fn await_job_command_durable(commit: Commit) -> Result<(), models::ProblemDetail> {
-    crate::falcon::await_job_ack(commit, crate::falcon::job_ack_timeout())
-        .await
-        .map_err(|detail| rejection(ProblemKind::Unavailable, detail.to_string()))
+    crate::falcon::await_job_ack(
+        commit,
+        crate::falcon::job_ack_timeout(),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .map_err(|detail| rejection(ProblemKind::Unavailable, detail.to_string()))
 }
 
 /// Awaits a detached Raft job-command proposal for at most `limit` (#3270).
@@ -6641,13 +6687,23 @@ async fn bound_job_proposal<T>(
     proposal: tokio::task::JoinHandle<Result<T, (u16, String)>>,
     limit: std::time::Duration,
 ) -> Result<T, (u16, String)> {
+    let started = std::time::Instant::now();
     match tokio::time::timeout(limit, proposal).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(join)) => Err((
             503,
             format!("job command proposal failed: {join}; retry it."),
         )),
-        Err(_) => Err((503, crate::falcon::note_job_ack_timeout(limit).to_string())),
+        Err(_) => Err((
+            503,
+            crate::falcon::note_job_ack_timeout(
+                crate::falcon::JobAckStage::RaftProposal,
+                limit,
+                started.elapsed(),
+                std::time::Duration::ZERO,
+            )
+            .to_string(),
+        )),
     }
 }
 
@@ -6677,6 +6733,7 @@ async fn bound_direct_job_round_trip(
     // (request cancelled after the owner's send, before the receive): it must
     // never drop a Pending `Commit` (#1855).
     let mut rx = DirectOutcomeReceiver(rx);
+    let started = std::time::Instant::now();
     match tokio::time::timeout(limit, &mut rx.0).await {
         Ok(Ok(outcome)) => Ok(outcome),
         Ok(Err(_)) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
@@ -6686,7 +6743,12 @@ async fn bound_direct_job_round_trip(
             rx.0.close();
             match rx.0.try_recv() {
                 Ok(outcome) => Ok(outcome),
-                Err(_) => Err(crate::falcon::note_job_ack_timeout(limit)),
+                Err(_) => Err(crate::falcon::note_job_ack_timeout(
+                    crate::falcon::JobAckStage::ActorRoundTrip,
+                    limit,
+                    started.elapsed(),
+                    std::time::Duration::ZERO,
+                )),
             }
         }
     }
@@ -6721,17 +6783,17 @@ type JobEffects = Box<dyn FnOnce(&[Event]) + Send + 'static>;
 /// Attaches `effects` to the writer's ack (#3270): they run exactly once, on a
 /// detached task, when — and only when — the write behind `commit` becomes
 /// durable, however late. Returns the commit the request awaits with its
-/// bounded reply wait, which turns durable only once the effects ran. A reply
-/// that times out (503) cuts short only the client answer, never the effects
-/// of a write that turns durable afterwards.
+/// bounded reply wait. That commit turns durable as soon as the write does,
+/// BEFORE the effects run (#3806): an effect that panics or blocks must never
+/// make an already-durable write read as not durable or hang its reply. A reply
+/// that times out (503) cuts short only the client answer, never the effects of
+/// a write that turns durable afterwards.
 fn run_after_durable(commit: Commit, effects: impl FnOnce() + Send + 'static) -> Commit {
-    // The caller's half resolves only AFTER the effects ran, so a 204 reply
-    // always observes them; a 503 timeout merely stops watching.
     let (done, observed) = tokio::sync::oneshot::channel();
     nano_server_storage::caller_scope::spawn(async move {
         if commit.wait_durable().await {
-            effects();
             let _ = done.send(());
+            effects();
         }
     });
     Commit::from_ack(observed)
@@ -6762,6 +6824,22 @@ mod await_job_command_durable_tests;
 /// The 400 body for a page cursor the search did not issue.
 pub(crate) fn invalid_cursor_problem(e: &query::InvalidCursor) -> models::ProblemDetail {
     rejection(ProblemKind::InvalidArgument, e.detail())
+}
+
+/// Maps a failed exporting pause / resume (#3276) onto its REST problem:
+/// `Ok` for the `500` variant, `Err` for the `503` one. An authorization
+/// refusal (`403`, the engine's `EXPORTER:PAUSE` check, possibly relayed by
+/// the partition leader) keeps its `FORBIDDEN` problem under the `500`
+/// variant, which [`engine_forbidden`] answers as `403` — it must never
+/// become a retryable `503`.
+fn exporting_phase_error(
+    (status, detail): (u16, String),
+) -> Result<models::ProblemDetail, models::ProblemDetail> {
+    match status {
+        403 => Ok(rejection(ProblemKind::Forbidden, detail)),
+        500 => Ok(problem("Internal error", 500, detail)),
+        _ => Err(rejection(ProblemKind::Unavailable, detail)),
+    }
 }
 
 fn rejection(kind: ProblemKind, detail: String) -> models::ProblemDetail {
@@ -25602,20 +25680,11 @@ impl ServerImpl {
                         // initialized group, learner reconcile sees a member),
                         // so it could still vote or lead. Refuse to start
                         // until the voter→observer migration is done.
-                        if topology.is_local_observer() {
-                            let voters: Vec<u64> = part
-                                .raft
-                                .metrics()
-                                .borrow()
-                                .membership_config
-                                .membership()
-                                .voter_ids()
-                                .collect();
-                            if let Some(e) =
-                                observer_recovered_as_voter(topology.node_id as u64, p, &voters)
-                            {
-                                refuse_to_start(&e);
-                            }
+                        if topology.is_local_observer()
+                            && let Err(e) =
+                                observer_membership_guard(topology.node_id as u64, p, &part).await
+                        {
+                            refuse_to_start(&e);
                         }
                         server.raft_registry().insert(Arc::new(part));
                         tracing::info!(
@@ -26111,11 +26180,24 @@ impl ServerImpl {
         ) else {
             return;
         };
+        self.spawn_observer_reconcile_loop(action, OBSERVER_RECONCILE_INTERVAL);
+    }
+
+    /// The loop [`Self::spawn_observer_learner_reconcile`] runs once its
+    /// env/mode gate decided `action`: every `interval`, reconcile each hosted
+    /// partition this node leads. Split from the gate so the in-process
+    /// cluster tests run the production schedule itself (#3719).
+    fn spawn_observer_reconcile_loop(
+        &self,
+        action: ObserverReconcile,
+        interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let topology = self.engine.topology().clone();
         let server = self.clone();
         tokio::spawn(async move {
             let me = u64::from(topology.node_id);
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                tokio::time::sleep(interval).await;
                 for p in observer_learner_reconcile_partitions(&topology) {
                     let leads = server.raft.get(p).is_some_and(|part| {
                         part.raft.metrics().borrow().current_leader == Some(me)
@@ -26133,7 +26215,7 @@ impl ServerImpl {
                     }
                 }
             }
-        });
+        })
     }
 
     /// ADR 0072 (#3620): an observer owns no read-model shard, so definition
@@ -29777,6 +29859,13 @@ impl ServerImpl {
     /// Partition 0's bounded linearizable read barrier: `true` once this
     /// leader has applied every entry committed before its term.
     async fn partition0_read_barrier(&self) -> bool {
+        self.partition_read_barrier(0).await
+    }
+
+    /// Partition `p`'s bounded linearizable read barrier: `true` once this
+    /// node is confirmed (quorum round-trip) as `p`'s leader and has applied
+    /// every entry committed before its term.
+    async fn partition_read_barrier(&self, p: u64) -> bool {
         #[cfg(test)]
         if self
             .fail_reconcile_barrier_for_test
@@ -29784,7 +29873,7 @@ impl ServerImpl {
         {
             return false;
         }
-        let Some(part) = self.raft.get(0) else {
+        let Some(part) = self.raft.get(p) else {
             return false;
         };
         matches!(
@@ -35023,18 +35112,200 @@ impl ServerImpl {
         Ok(totals)
     }
 
-    /// `GET /v2/exporting` (#3206): the physical tenant's exporting phase.
-    /// Nano does not serve `pauseExporting` / `resumeExporting` (501, #3206
-    /// follow-up), so its exporter — the read-model projection — never
-    /// pauses and the phase is always `EXPORTING`.
+    /// `GET /v2/exporting` (#3206, #3276): the physical tenant's exporting
+    /// phase, aggregated over every partition's replicated phase
+    /// ([`nanobpmn_engine_core::aggregate_exporting_phases`]): a single phase
+    /// only when every partition reports it, else `MIXED`.
     async fn get_exporting_status_impl(
         &self,
     ) -> Result<apis::exporting::GetExportingStatusResponse, ()> {
+        use apis::exporting::GetExportingStatusResponse as Resp;
+        use nanobpmn_engine_core::AggregatedExportingPhase as A;
+        let mut phases = Vec::new();
+        for p in 0..self.engine.partition_count() as u64 {
+            match self.exporting_phase_on(p, None).await {
+                Ok(phase) => phases.push(phase),
+                // A `403` (no `EXPORTER:PAUSE`, #3276 review) stays FORBIDDEN
+                // and reveals no phase; anything else is unavailability.
+                Err(e) => {
+                    return Ok(match exporting_phase_error(e) {
+                        Ok(p) => {
+                            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p)
+                        }
+                        Err(p) => Resp::Status503_TheServiceIsCurrentlyUnavailable(p),
+                    });
+                }
+            }
+        }
+        let code = match nanobpmn_engine_core::aggregate_exporting_phases(&phases) {
+            A::Exporting => models::ExportingStatusCode::Exporting,
+            A::Paused => models::ExportingStatusCode::Paused,
+            A::SoftPaused => models::ExportingStatusCode::SoftPaused,
+            A::Mixed => models::ExportingStatusCode::Mixed,
+        };
         Ok(
-            apis::exporting::GetExportingStatusResponse::Status200_TheCurrentExportingStatusOfThePhysicalTenant(
-                models::ExportingStatusResponse::new(models::ExportingStatusCode::Exporting),
+            Resp::Status200_TheCurrentExportingStatusOfThePhysicalTenant(
+                models::ExportingStatusResponse::new(code),
             ),
         )
+    }
+
+    /// `POST /v2/exporting/pause[?soft=true]` (#3276).
+    async fn pause_exporting_impl(
+        &self,
+        query_params: &models::PauseExportingQueryParams,
+    ) -> Result<apis::exporting::PauseExportingResponse, ()> {
+        use apis::exporting::PauseExportingResponse as Resp;
+        let phase = if query_params.soft.unwrap_or(false) {
+            nanobpmn_engine_core::ExportingPhase::SoftPaused
+        } else {
+            nanobpmn_engine_core::ExportingPhase::Paused
+        };
+        Ok(match self.set_exporting_phase_everywhere(phase).await {
+            Ok(()) => Resp::Status204_ExportingWasSuccessfullyPaused,
+            Err(e) => match exporting_phase_error(e) {
+                Ok(p) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p),
+                Err(p) => Resp::Status503_TheServiceIsCurrentlyUnavailable(p),
+            },
+        })
+    }
+
+    /// `POST /v2/exporting/resume` (#3276).
+    async fn resume_exporting_impl(&self) -> Result<apis::exporting::ResumeExportingResponse, ()> {
+        use apis::exporting::ResumeExportingResponse as Resp;
+        Ok(
+            match self
+                .set_exporting_phase_everywhere(nanobpmn_engine_core::ExportingPhase::Exporting)
+                .await
+            {
+                Ok(()) => Resp::Status204_ExportingWasSuccessfullyResumed,
+                Err(e) => match exporting_phase_error(e) {
+                    Ok(p) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p),
+                    Err(p) => Resp::Status503_TheServiceIsCurrentlyUnavailable(p),
+                },
+            },
+        )
+    }
+
+    /// Sets `phase` on EVERY partition (#3276), each through its own
+    /// replicated log ([`Command::SetExportingPhase`]), like Zeebe's
+    /// cluster-wide pause/resume. Refused (503) before any partition is
+    /// touched while a peer does not advertise
+    /// [`falcon::cluster_join::FEATURE_EXPORTING_CONTROL`] (rolling upgrade).
+    /// Idempotent per partition, so an interrupted fan-out converges on retry
+    /// (the status reads `MIXED` until it does).
+    async fn set_exporting_phase_everywhere(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+    ) -> Result<(), (u16, String)> {
+        check_exporting_phase_request(
+            phase,
+            legacy_journal_in_use(),
+            self.engine.partition_count() as u64,
+        )?;
+        let _serialized = self.exporting_phase_writes.lock().await;
+        // Every cluster member, not just static partition owners: with one
+        // partition at RF 3 the owner set is this node alone, yet every
+        // replica applies the record.
+        if !self
+            .peers
+            .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_CONTROL)
+            .await
+        {
+            return Err((
+                503,
+                "exporting control unavailable: a cluster member is unreachable or does not \
+                 support replicated exporting control yet (rolling upgrade in progress)"
+                    .to_string(),
+            ));
+        }
+        for p in 0..self.engine.partition_count() as u64 {
+            self.exporting_phase_on(p, Some(phase)).await?;
+        }
+        Ok(())
+    }
+
+    /// Sets (`Some`) and/or reads the replicated exporting phase of global
+    /// partition `p` (#3276): locally when this node leads it, else through
+    /// the leader's `ExportingPhase` peer frame. Returns the phase after the
+    /// (optional) change.
+    async fn exporting_phase_on(
+        &self,
+        p: u64,
+        phase: Option<nanobpmn_engine_core::ExportingPhase>,
+    ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        let Some(node) = self.route_by_leader(key) else {
+            return self.exporting_phase_local(p, phase).await;
+        };
+        let link = self.peer_link(node).await?;
+        match link.exporting_phase(p, phase).await {
+            Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
+                .map_err(|e| (502, format!("malformed exporting-phase reply: {e}"))),
+            Ok(r) => Err((r.status, peer_detail(&r))),
+            Err(e) => Err((503, e.to_string())),
+        }
+    }
+
+    /// The local half of [`Self::exporting_phase_on`], also the handler of the
+    /// intra-cluster `ExportingPhase` frame: applies the change through the
+    /// partition's replicated funnel, then reads the partition's phase.
+    pub(crate) async fn exporting_phase_local(
+        &self,
+        p: u64,
+        phase: Option<nanobpmn_engine_core::ExportingPhase>,
+    ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+        let key = nanobpmn_engine_core::compose_key(p, 0);
+        if let Some(phase) = phase {
+            // Re-checked on the node that PERSISTS the record: a forwarded
+            // `ExportingPhase` frame lands here too (single funnel).
+            check_exporting_phase_request(
+                phase,
+                legacy_journal_in_use(),
+                self.engine.partition_count() as u64,
+            )?;
+            let (_events, commit) = self
+                .apply_partition_command_durable_ref(
+                    key,
+                    Command::SetExportingPhase { phase },
+                    None,
+                )
+                .await?;
+            commit.wait().await;
+            return Ok(phase);
+        }
+        // A former leader reached through stale routing must not serve a
+        // phase its successor already changed: confirm leadership first.
+        if self.raft_replicated() && !self.partition_read_barrier(p).await {
+            return Err((
+                503,
+                format!("exporting status unavailable: leadership of partition {p} not confirmed"),
+            ));
+        }
+        let Some(handle) = self.engine_handle_for(p) else {
+            return Err((503, format!("partition {p} is not hosted on this node")));
+        };
+        // #3276 review: reading the phase needs the same `EXPORTER:PAUSE`
+        // as changing it (`spec/exporting.yaml`). Checked here, on the node
+        // that serves the phase, so the gateway read and a forwarded
+        // `ExportingPhase` frame (which carries the original caller) are
+        // both covered; a refused caller learns nothing about the phase.
+        let caller = nano_server_storage::caller_scope::engine_caller();
+        // `try_with`, not `with`: an engine actor that dies mid-recovery must
+        // surface as 503, never unwind the HTTP request or peer reader.
+        handle
+            .try_with(move |j| {
+                j.engine()
+                    .authorized_exporting_phase(caller.as_ref())
+                    .map_err(|e| (e.problem_kind().status(), e.to_string()))
+            })
+            .await
+            .unwrap_or_else(|| {
+                Err((
+                    503,
+                    format!("exporting status unavailable: partition {p} engine is unavailable"),
+                ))
+            })
     }
 
     /// `POST /v2/clock/reset` (#3206): reset the engine clock to system time.
@@ -39946,6 +40217,23 @@ fn missing_failover_members(members: &[u32], me: u32, present: &[u64]) -> Vec<u3
 /// (`me`) appears among partition `p`'s recovered VOTERS — its durable log is
 /// from when it was a voting member, and restarting it as an observer does
 /// not demote it. Pure, so the decision is unit-tested.
+/// The observer startup guard (ADR 0072, #3719): reads the membership `part`
+/// recovered from the Raft core's own state (not `metrics()`, which can still
+/// be the empty initial snapshot right after `bootstrap_member`) and fails if
+/// it names this observer a voter, or if it cannot be read.
+async fn observer_membership_guard(
+    me: u64,
+    p: u64,
+    part: &crate::raft::RaftPartition,
+) -> Result<(), String> {
+    let voters = part.effective_voter_ids().await.map_err(|e| {
+        format!(
+            "observer node {me} cannot read its recovered Raft membership for partition {p}: {e}"
+        )
+    })?;
+    observer_recovered_as_voter(me, p, &voters).map_or(Ok(()), Err)
+}
+
 fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String> {
     voters.contains(&me).then(|| {
         format!(
@@ -39998,6 +40286,9 @@ fn observer_reconcile_action(
 fn observer_learner_reconcile_partitions(topology: &cluster::Topology) -> Vec<u64> {
     topology.hosted_partitions()
 }
+
+/// Period of the observer reconciliation loop (ADR 0072).
+const OBSERVER_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2000);
 
 /// Upper bound on one partition's observer-demotion membership change (#3620).
 const OBSERVER_DEMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
@@ -40104,6 +40395,42 @@ fn check_cluster_variable_journal_mode(
                 "cluster variables unavailable: the journal is unsegmented \
                  (NANOBPMN_JOURNAL_SEGMENTED=0) with {partitions} partitions, and that legacy \
                  format cannot attribute a replicated cluster-variable record to the partition \
+                 that committed it — enable segmented journals (unset \
+                 NANOBPMN_JOURNAL_SEGMENTED or set it to 1) or run single-partition"
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Admission check for a replicated exporting-phase change (#3276), run
+/// before any partition is written and again on the persisting node.
+///
+/// - Soft pause is refused: its "export but do not acknowledge" semantics are
+///   not yet safe against compaction and snapshot recovery (follow-ups linked
+///   from the PR), so it is a hard 503 rather than a half-working mode.
+/// - A legacy unsegmented multi-partition journal is refused, for the same
+///   reason as [`check_cluster_variable_journal_mode`]: `ExportingPhaseSet`
+///   carries no partition key, so `demux_legacy_shared_log` would route every
+///   partition's phase to partition 0 on restart.
+fn check_exporting_phase_request(
+    phase: nanobpmn_engine_core::ExportingPhase,
+    legacy_journal: bool,
+    partitions: u64,
+) -> Result<(), (u16, String)> {
+    if phase == nanobpmn_engine_core::ExportingPhase::SoftPaused {
+        return Err((
+            503,
+            "soft pause (soft=true) is not supported yet: use a hard pause".to_string(),
+        ));
+    }
+    if legacy_journal && partitions > 1 {
+        return Err((
+            503,
+            format!(
+                "exporting control unavailable: the journal is unsegmented \
+                 (NANOBPMN_JOURNAL_SEGMENTED=0) with {partitions} partitions, and that legacy \
+                 format cannot attribute a replicated exporting-phase record to the partition \
                  that committed it — enable segmented journals (unset \
                  NANOBPMN_JOURNAL_SEGMENTED or set it to 1) or run single-partition"
             ),
@@ -41307,7 +41634,7 @@ async fn main() {
                         // Never delete a segment the read model has not yet
                         // projected: bound compaction by the exporter watermark
                         // as well as the snapshot.
-                        let watermark = covered.min(store.exported_position() as u64);
+                        let watermark = covered.min(store.compaction_watermark());
                         // Compaction archives (decodes + deflates) whole sealed
                         // segments: blocking file I/O that can run for minutes
                         // under a large backlog, so it runs on the blocking pool,
@@ -41689,8 +42016,11 @@ async fn main() {
                 // Publish the resident variable-payload gauge (~1 Hz): an O(N)
                 // per-partition scan at Low priority, decisive attribution of the
                 // burst balloon (resident variables vs in-flight pipeline copies).
-                if tick.is_multiple_of(4) {
-                    metrics::set_resident_var_bytes(engine.resident_variable_bytes_total().await);
+                // A dead partition actor yields `None` (#3670): skip the sample.
+                if tick.is_multiple_of(4)
+                    && let Some(bytes) = engine.resident_variable_bytes_total().await
+                {
+                    metrics::set_resident_var_bytes(bytes);
                 }
                 metrics::set_raft_live_batches(crate::raft::live_batches());
                 metrics::set_raft_live_batch_bytes(crate::raft::live_batch_bytes());
@@ -42594,7 +42924,32 @@ async fn main() {
                     monitor_server.active_worker_cap.load(Ordering::Relaxed) as i64,
                 );
 
-                let activatable = monitor_server.engine.activatable_job_counts().await;
+                // Engine-actor (deepthi) heartbeat per owned partition: the
+                // dead/wedged/idle discriminator for the sustained-load
+                // completion-freeze. Published BEFORE the fallible aggregates
+                // below, so a dead actor (which makes them skip the tick, #3670)
+                // still reports `nanobpm_actor_alive` = 0 instead of a stale 1.
+                let mut any_actor_alive = false;
+                for handle in monitor_server.engine.all() {
+                    let s = handle.stats();
+                    let alive = s.alive.load(std::sync::atomic::Ordering::Relaxed);
+                    any_actor_alive |= alive;
+                    crate::metrics::set_actor_stats(
+                        s.partition,
+                        alive,
+                        s.jobs.load(std::sync::atomic::Ordering::Relaxed),
+                        s.current_job_ms(),
+                        s.hi_depth.load(std::sync::atomic::Ordering::Relaxed),
+                        s.lo_depth.load(std::sync::atomic::Ordering::Relaxed),
+                        s.busy_nanos.load(std::sync::atomic::Ordering::Relaxed),
+                    );
+                }
+
+                // A dead partition actor makes the Low-priority aggregates answer
+                // `None` (#3670): skip this tick instead of unwinding the monitor.
+                let Some(activatable) = monitor_server.engine.activatable_job_counts().await else {
+                    continue;
+                };
                 // Refresh the runnable (task-job) backlog the admission gate and
                 // backlog governor read: the total count of task jobs the engine
                 // holds (Created + Activated), summed across owned partitions.
@@ -42604,7 +42959,9 @@ async fn main() {
                 // still seen (activatable alone would miss it). The governor can
                 // pull the cap toward the knee without ever shedding a legitimately
                 // parked population.
-                let runnable = monitor_server.engine.job_backlog().await;
+                let Some(runnable) = monitor_server.engine.job_backlog().await else {
+                    continue;
+                };
                 monitor_server
                     .runnable_backlog
                     .store(runnable, Ordering::Relaxed);
@@ -42754,25 +43111,6 @@ async fn main() {
                 // place (never reimplemented in TypeScript). Console builds only.
                 #[cfg(feature = "console")]
                 crate::provisioning::tick();
-
-                // Engine-actor (deepthi) heartbeat per owned partition: the
-                // dead/wedged/idle discriminator for the sustained-load
-                // completion-freeze.
-                let mut any_actor_alive = false;
-                for handle in monitor_server.engine.all() {
-                    let s = handle.stats();
-                    let alive = s.alive.load(std::sync::atomic::Ordering::Relaxed);
-                    any_actor_alive |= alive;
-                    crate::metrics::set_actor_stats(
-                        s.partition,
-                        alive,
-                        s.jobs.load(std::sync::atomic::Ordering::Relaxed),
-                        s.current_job_ms(),
-                        s.hi_depth.load(std::sync::atomic::Ordering::Relaxed),
-                        s.lo_depth.load(std::sync::atomic::Ordering::Relaxed),
-                        s.busy_nanos.load(std::sync::atomic::Ordering::Relaxed),
-                    );
-                }
 
                 // Drain-stall admission guard (options 3+4): derive the drain
                 // throughput (completions/s) and read the active backlog, fold them
@@ -45791,6 +46129,9 @@ fn usage_coverage_start_time(coverage_starts_at: u64) -> Option<chrono::DateTime
         .ok()
         .and_then(chrono::DateTime::from_timestamp_millis)
 }
+
+#[cfg(test)]
+mod exporting_phase_error_tests;
 
 // Per-family search handlers (ADR 0073). Declared last so every
 // `macro_rules!` above is in textual scope for the moved handlers.

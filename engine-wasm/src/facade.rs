@@ -159,6 +159,13 @@ pub(crate) const FACADE: &[(&str, Facade)] = &[
              the clock backwards)",
         ),
     ),
+    (
+        "deployParsed",
+        Facade::Kept(
+            "deploys a pre-parsed ParsedDefinitions handle (#3827); POST /deployments \
+             takes XML text and cannot carry a wasm-side parsed handle",
+        ),
+    ),
     // --- kept: no handle() route yet ----------------------------------------
     ("correlateMessage", Facade::Kept(NO_ROUTE)),
     ("publishMessage", Facade::Kept(NO_ROUTE)),
