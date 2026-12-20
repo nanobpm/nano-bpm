@@ -439,3 +439,83 @@ async fn cursor_replaced_by_redeploy_is_rejected_on_every_path() {
         );
     }
 }
+
+/// A search's status and JSON body, whatever it answers.
+async fn answer(server: &ServerImpl, defs_route: bool, body: J) -> (u16, J) {
+    if defs_route {
+        let q = serde_json::from_value(body).expect("valid query");
+        match server.search_decision_definitions_impl(&Some(q)).await {
+            Ok(DefSearch::Status200_TheDecisionDefinitionSearchResult(r)) => {
+                (200, serde_json::to_value(&r).expect("json"))
+            }
+            Ok(DefSearch::Status400_TheProvidedDataIsNotValid(r)) => {
+                (400, serde_json::to_value(&r).expect("json"))
+            }
+            _ => panic!("unexpected answer"),
+        }
+    } else {
+        let q = serde_json::from_value(body).expect("valid query");
+        match server.search_decision_requirements_impl(&Some(q)).await {
+            Ok(ReqSearch::Status200_TheDecisionRequirementsSearchResult(r)) => {
+                (200, serde_json::to_value(&r).expect("json"))
+            }
+            Ok(ReqSearch::Status400_TheProvidedDataIsNotValid(r)) => {
+                (400, serde_json::to_value(&r).expect("json"))
+            }
+            _ => panic!("unexpected answer"),
+        }
+    }
+}
+
+/// An `after` cursor on a filter that can match no row answers the same on
+/// the default keyset path and the in-memory sort: the cursor's row is
+/// absent, so both reject it.
+#[tokio::test(flavor = "multi_thread")]
+async fn unmatchable_filter_with_cursor_answers_alike_on_every_path() {
+    let server = seeded().await;
+    let (_, dp) = defs(&server, json!({ "page": { "limit": 1 } })).await;
+    let (_, rp) = reqs(&server, json!({ "page": { "limit": 1 } })).await;
+    let dc = dp["endCursor"].as_str().expect("cursor").to_owned();
+    let rc = rp["endCursor"].as_str().expect("cursor").to_owned();
+    let cases = [
+        (
+            true,
+            &dc,
+            "decisionDefinitionKey",
+            json!({ "isLatestVersion": false }),
+        ),
+        (
+            true,
+            &dc,
+            "decisionDefinitionKey",
+            json!({ "tenantId": "other" }),
+        ),
+        (
+            false,
+            &rc,
+            "decisionRequirementsKey",
+            json!({ "tenantId": "other" }),
+        ),
+    ];
+    for (defs_route, cursor, key, filter) in cases {
+        let page = json!({ "limit": 1, "after": cursor });
+        let layer = answer(
+            &server,
+            defs_route,
+            json!({ "filter": filter, "page": page }),
+        )
+        .await;
+        let mem = answer(
+            &server,
+            defs_route,
+            json!({
+                "filter": filter,
+                "page": page,
+                "sort": [{ "field": key, "order": "ASC" }],
+            }),
+        )
+        .await;
+        assert_eq!(layer, mem, "{filter} defs_route={defs_route}");
+        assert_eq!(layer.0, 400, "{filter} defs_route={defs_route}");
+    }
+}

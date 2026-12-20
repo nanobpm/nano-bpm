@@ -93,8 +93,14 @@ impl ServerImpl {
             Err(e) => return LayerRead::BadCursor(e),
         };
         // A filter that can match no row (a non-key key, a non-default
-        // tenant, `isLatestVersion: false`) answers an empty page.
+        // tenant, `isLatestVersion: false`) answers an empty page — unless an
+        // `after` cursor was given: no row can match, so the cursor's row is
+        // gone, and `query::paginate` rejects a missing cursor (one policy on
+        // every path).
         let Some(predicates) = predicates else {
+            if after.is_some() {
+                return LayerRead::BadCursor(query::InvalidCursor { field: "after" });
+            }
             return LayerRead::Page(LayerPage {
                 keys: Vec::new(),
                 response: query::page_response::<u64>(0, None, None),
