@@ -1503,6 +1503,16 @@ enum CorrelateError {
     /// before anything applied (#2609): its 4xx status and detail. Answered
     /// with that rejection, never as an unknown outcome or a retryable 503.
     Rejected(u16, String),
+    /// A synchronous correlation (#3454) whose targets did not all reach a
+    /// definite outcome: one partition may have correlated (or started an
+    /// instance) while another refused or failed. Neither a success nor a
+    /// definite rejection, and not blindly retryable (a retry could correlate
+    /// twice): an unknown outcome, answered as a 500.
+    PartialCorrelation,
+    /// A synchronous correlation (#3454 review) that could not reach a target
+    /// partition while nothing correlated or may have applied anywhere: a
+    /// definite non-delivery, answered as a retryable 503 (never a 404).
+    CorrelationUndelivered,
 }
 
 /// The Zeebe message-buffering options of one publication (#1874, #1943):
@@ -1522,6 +1532,15 @@ pub(crate) struct MessageBuffering {
     /// partition 0 checks the ORIGINAL window at the point of correlation /
     /// instance start, however late the delivery applies. `None` otherwise.
     pub(crate) deadline: Option<u64>,
+    /// A synchronous `POST /messages/correlation` (#3454), not a
+    /// publication: carried onto `CorrelateMessage::synchronous_correlation`
+    /// so each partition authorizes the caller against the process of what
+    /// it matches there (not `MESSAGE:CREATE`). Every target therefore
+    /// applies ATTRIBUTED (each partition's requirement differs, so an
+    /// accepted first target vouches for none of the others), and it is
+    /// sent only to a peer advertising
+    /// [`FEATURE_MESSAGE_CORRELATION_AUTHZ`](nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ).
+    pub(crate) synchronous_correlation: bool,
 }
 
 impl MessageBuffering {
@@ -1582,6 +1601,7 @@ impl MessageBuffering {
             time_to_live: self.resume_ttl(remaining_ttl),
             message_id: self.message_id.clone(),
             deadline: deadline.or(self.deadline),
+            synchronous_correlation: self.synchronous_correlation,
         }
     }
 
@@ -1637,6 +1657,15 @@ impl std::fmt::Display for CorrelateError {
                 "a matching subscription open is still being routed; retry the publication",
             ),
             Self::Rejected(_, detail) => f.write_str(detail),
+            Self::PartialCorrelation => f.write_str(
+                "the message correlation has an unknown outcome: a partition may have \
+                 correlated it while another refused or failed; check the process \
+                 instances before retrying",
+            ),
+            Self::CorrelationUndelivered => f.write_str(
+                "the message correlation could not reach every target partition and \
+                 nothing correlated; retry the correlation",
+            ),
         }
     }
 }
@@ -3052,6 +3081,15 @@ impl ServerImpl {
                 live = live_keys.len(),
                 "read-model reconcile: marked orphaned Active rows Completed at boot \
                  (stranded creates whose terminal event was never projected)"
+            );
+        }
+        // #3707: heal rows an earlier sweep retired as `Completed` while the
+        // engine still ran them (including pre-upgrade ones with no marker).
+        let restored = store.restore_live_completed(&live_keys);
+        if restored > 0 {
+            tracing::info!(
+                restored,
+                "read-model reconcile: restored engine-live instances wrongly retired as Completed"
             );
         }
         let inflight_seed = store.active_instance_count();
@@ -13255,8 +13293,11 @@ impl ServerImpl {
         // carries it, so even a first-attempt delivery that applies late is
         // checked against the ORIGINAL window, never one restarted there.
         let buffered_deadline = std::sync::Mutex::new(buffering.deadline);
-        let (events, applied, failed, rejected) =
-            apply_publish_targets(targets, message_key, |target, key| {
+        let (events, applied, failed, rejected) = apply_publish_targets(
+            targets,
+            message_key,
+            buffering.synchronous_correlation,
+            |target, key| {
                 let command = Command::CorrelateMessage {
                     message_name: name.to_string(),
                     correlation_key: correlation_key.to_string(),
@@ -13269,6 +13310,7 @@ impl ServerImpl {
                     time_to_live: buffering.time_to_live,
                     message_id: buffering.message_id.clone(),
                     deadline: *buffered_deadline.lock().unwrap_or_else(|e| e.into_inner()),
+                    synchronous_correlation: buffering.synchronous_correlation,
                 };
                 let duplicate_of = &duplicate_of;
                 let retry_mismatch = &retry_mismatch;
@@ -13302,8 +13344,9 @@ impl ServerImpl {
                     }
                     applied
                 }
-            })
-            .await;
+            },
+        )
+        .await;
         let duplicate_of = duplicate_of.into_inner().unwrap_or_else(|e| e.into_inner());
         let retry_mismatch = retry_mismatch
             .into_inner()
@@ -13393,18 +13436,11 @@ impl ServerImpl {
             outcome.resumed_key,
             message_key,
         );
-        let instance = events.iter().find_map(|e| match e {
-            Event::MessageCorrelated { instance_key, .. } => Some(*instance_key),
-            // A cross-partition correlation: the instance advanced on its own
-            // partition via the routed continuation, but the match was recorded
-            // here as a remote correlation.
-            Event::RemoteMessageCorrelation { instance_key, .. } => Some(*instance_key),
-            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
-            _ => None,
-        });
+        let instance = correlated_instance_of(events);
         Ok(LocalPublish {
             message_key,
             instance,
+            correlated: correlation_delivered(events),
             deadline: buffered_deadline_of(events),
             applied: outcome.applied,
             failed: outcome.failed,
@@ -13431,6 +13467,11 @@ impl ServerImpl {
     /// (#1600): threaded through the local apply AND carried on every peer
     /// fan-out frame, so the records a publish produces on ANY node's
     /// partitions carry it.
+    ///
+    /// Test-only: the REST correlation endpoint goes through
+    /// [`Self::publish_message_cluster`] to carry
+    /// [`MessageBuffering::synchronous_correlation`] (#3454).
+    #[cfg(test)]
     async fn correlate_message_cluster(
         &self,
         name: String,
@@ -13514,6 +13555,9 @@ impl ServerImpl {
         let mut completed: std::collections::HashSet<u64> = std::collections::HashSet::new();
         let mut pre_key: Option<u64> = None;
         let mut pre_instance: Option<u64> = None;
+        // Whether any target delivered the message (#3454): an instance OR a
+        // dispatched start (see `correlation_delivered`).
+        let mut correlated = false;
         let hash_partition = nanobpmn_engine_core::subscription_partition(
             &correlation_key,
             self.engine.topology().num_partitions,
@@ -13671,6 +13715,7 @@ impl ServerImpl {
                             buffering.time_to_live,
                             buffering.message_id.clone(),
                             buffering.deadline,
+                            buffering.synchronous_correlation,
                         )
                         .await
                         .map_err(|e| {
@@ -13710,6 +13755,7 @@ impl ServerImpl {
                     if res.status == 200 && (key.is_some() || inst.is_some()) {
                         pre_key = key;
                         pre_instance = inst;
+                        correlated |= peer_reply_correlated(body);
                         pre_deadline = field(PEER_MESSAGE_DEADLINE_FIELD);
                         applied = true;
                         break;
@@ -13781,6 +13827,7 @@ impl ServerImpl {
                         }
                         pre_key = local.message_key;
                         pre_instance = local.instance;
+                        correlated |= local.correlated;
                         pre_deadline = local.deadline;
                     }
                 }
@@ -13835,8 +13882,17 @@ impl ServerImpl {
                 // publication's answer (#2609). After a pre-flight already
                 // delivered the hash partition it is a partial delivery,
                 // which stays the ambiguous failure it always was.
+                // A synchronous correlation (#3454) whose earlier targets
+                // applied without correlating anything (and none failed)
+                // delivered nothing either: the refusal stands, rather than
+                // the 404 of an empty match.
+                correlated |= local.correlated;
+                let correlated_nothing = buffering.synchronous_correlation
+                    && pre_instance.is_none()
+                    && !correlated
+                    && !local.failed;
                 let partial_rejection = match local.rejected {
-                    Some((status, detail)) if completed.is_empty() => {
+                    Some((status, detail)) if completed.is_empty() || correlated_nothing => {
                         return Err(CorrelateError::Rejected(status, detail));
                     }
                     rejected => rejected.is_some(),
@@ -13853,6 +13909,9 @@ impl ServerImpl {
             };
         let mut message_key = pre_key.or(local_key);
         let mut instance = pre_instance.or(local_instance);
+        // Whether a peer send this publication made had an ambiguous outcome
+        // (a non-200 / failed reply after the frame left this node).
+        let mut remote_ambiguous = false;
 
         if self.peers.has_peers() {
             let topology = self.engine.topology();
@@ -13908,8 +13967,7 @@ impl ServerImpl {
                 // attempt: only those not already completed. Keyed by node so
                 // one send carries exactly the partitions that node is expected
                 // to write.
-                let mut sends: std::collections::BTreeMap<u32, Vec<u64>> =
-                    std::collections::BTreeMap::new();
+                let mut assignments: Vec<(u32, u64)> = Vec::new();
                 let owed = target_partitions
                     .iter()
                     .filter(|p| !completed.contains(p))
@@ -13938,8 +13996,14 @@ impl ServerImpl {
                         // help, and re-resolving below waits for the local view.
                         continue;
                     }
-                    sends.entry(node).or_default().push(p);
+                    assignments.push((node, p));
                 }
+                // A synchronous correlation sends one partition per request, so
+                // each acknowledgement proves exactly the partition it carried
+                // applied: a grouped send to a peer leading only one of them
+                // would let its key falsely complete the other (#3454 review).
+                let sends =
+                    publish_fanout_group_sends(&assignments, buffering.synchronous_correlation);
                 let remote_targets = sends.len();
                 let mut delivered = false;
                 // Retry is only safe when every remote outcome this attempt is
@@ -13953,6 +14017,9 @@ impl ServerImpl {
                 // have exported records under a key it never returned, so a
                 // healthy peer must not mint a second one (PR #1786 review).
                 let mut ambiguous = local_failed;
+                // Recorded across attempts so a synchronous correlation can
+                // report a partial outcome (#3454 review).
+                let ambiguous_before = ambiguous;
                 for (node, partitions) in &sends {
                     if !publish_fanout_may_send(message_key, ambiguous) {
                         // An earlier send may have committed under a key we
@@ -13979,7 +14046,9 @@ impl ServerImpl {
                         // an earlier send), the rest continues an accepted
                         // publication and is sent unattributed (#2828 review).
                         Ok(link) => match continue_if_accepted(
-                            !completed.is_empty(),
+                            // A synchronous correlation is authorized on
+                            // every partition it reaches (#3454).
+                            !completed.is_empty() && !buffering.synchronous_correlation,
                             link.publish_message(
                                 name.clone(),
                                 correlation_key.clone(),
@@ -13994,6 +14063,7 @@ impl ServerImpl {
                                 buffering.time_to_live,
                                 buffering.message_id.clone(),
                                 buffering.deadline,
+                                buffering.synchronous_correlation,
                             ),
                         )
                         .await
@@ -14025,6 +14095,7 @@ impl ServerImpl {
                                         .and_then(|v| v.as_str())
                                         .and_then(|s| s.parse::<u64>().ok());
                                 }
+                                correlated |= peer_reply_correlated(body);
                                 if instance.is_none() {
                                     instance = body
                                         .and_then(|b| b.get("correlatedInstanceKey"))
@@ -14054,11 +14125,21 @@ impl ServerImpl {
                             // anywhere (#2609): the publication applied
                             // nowhere, so answer the rejection rather than an
                             // ambiguous outcome.
+                            // A synchronous correlation (#3454) that correlated
+                            // nothing yet delivered nothing either: a peer's
+                            // refusal (403: the caller lacks the process it
+                            // matched there) stands.
                             Ok(res)
-                                if is_definite_rejection(res.status)
+                                if (is_definite_rejection(res.status)
                                     && message_key.is_none()
                                     && instance.is_none()
-                                    && completed.is_empty() =>
+                                    && completed.is_empty())
+                                    || (buffering.synchronous_correlation
+                                        && (is_definite_rejection(res.status)
+                                            || res.status == 403)
+                                        && instance.is_none()
+                                        && !correlated
+                                        && !ambiguous) =>
                             {
                                 return Err(peer_publish_rejection(
                                     res.status,
@@ -14072,8 +14153,12 @@ impl ServerImpl {
                                     res.status
                                 )
                             }
+                            // A pre-send failure (outbound-queue admission,
+                            // lane down) reached nobody: a known non-delivery
+                            // that leaves the partitions owed and retryable,
+                            // not an ambiguous outcome (#3454 review).
                             Err(e) => {
-                                ambiguous = true;
+                                ambiguous |= e.outcome_unknown();
                                 tracing::warn!("message fan-out to node {node} failed: {e}")
                             }
                         },
@@ -14082,6 +14167,7 @@ impl ServerImpl {
                         }
                     }
                 }
+                remote_ambiguous |= ambiguous && !ambiguous_before;
                 // A partition this node writes itself was applied by the local
                 // correlate above; nothing is owed remotely for it.
                 let all_resolved = target_partitions.iter().all(|p| {
@@ -14106,7 +14192,9 @@ impl ServerImpl {
                 // links to the addressed nodes so the next attempt redials, wait
                 // for this node's leader view to catch up, and re-resolve the
                 // write nodes.
-                for &node in sends.keys() {
+                let addressed: std::collections::BTreeSet<u32> =
+                    sends.iter().map(|(n, _)| *n).collect();
+                for node in addressed {
                     self.peers.drop_link(node).await;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -14126,6 +14214,38 @@ impl ServerImpl {
                      answering a retryable error"
                 );
                 return Err(CorrelateError::SubscriptionOpenPending);
+            }
+        }
+        // A synchronous correlation must not answer success (nor 404) while
+        // a target refused or failed: one partition may already have
+        // correlated, so the outcome is unknown (#3454 review).
+        // A target is resolved only once it PROVABLY applied (locally or on a
+        // peer) — being this node's best-known writer is not enough: during a
+        // local leadership gap the local apply skipped it (`NotHere`), with or
+        // without peers, so it was never checked (#3454 review).
+        let unresolved_targets =
+            !buffered_publication_undelivered(hash_partition, &completed).is_empty();
+        match synchronous_correlation_verdict(
+            buffering.synchronous_correlation,
+            local_failed,
+            remote_ambiguous,
+            unresolved_targets,
+            correlated || instance.is_some(),
+        ) {
+            SyncCorrelationVerdict::Settled => {}
+            SyncCorrelationVerdict::Unknown => {
+                tracing::warn!(
+                    "message correlation: a target refused, failed or was never checked \
+                     after the correlation was dispatched; answering an unknown outcome"
+                );
+                return Err(CorrelateError::PartialCorrelation);
+            }
+            SyncCorrelationVerdict::Undelivered => {
+                tracing::warn!(
+                    "message correlation: a target partition was never checked and nothing \
+                     correlated; answering a retryable error"
+                );
+                return Err(CorrelateError::CorrelationUndelivered);
             }
         }
         Ok((message_key, instance))
@@ -14150,14 +14270,20 @@ impl ServerImpl {
         operation_reference: Option<i64>,
         signal_key: Option<u64>,
     ) -> KeyedApply {
-        let out = apply_keyed_targets(partitions, signal_key, signal_key_of, |target, key| {
-            let command = Command::BroadcastSignal {
-                signal_name: signal_name.clone(),
-                variables: variables.clone(),
-                signal_key: key,
-            };
-            self.apply_routed_command(target, command, operation_reference)
-        })
+        let out = apply_keyed_targets(
+            partitions,
+            signal_key,
+            signal_key_of,
+            false,
+            |target, key| {
+                let command = Command::BroadcastSignal {
+                    signal_name: signal_name.clone(),
+                    variables: variables.clone(),
+                    signal_key: key,
+                };
+                self.apply_routed_command(target, command, operation_reference)
+            },
+        )
         .await;
         // A correlated token may advance onto a catch whose subscription lives
         // on another partition. Those follow-ups are NOT routed here: this
@@ -17616,6 +17742,7 @@ impl ServerImpl {
             }
         };
         let buffering = MessageBuffering {
+            synchronous_correlation: false,
             time_to_live,
             message_id: body.message_id.clone(),
             deadline: None,
@@ -17657,11 +17784,25 @@ impl ServerImpl {
                     detail,
                 )));
             }
-            Err(e @ CorrelateError::SubscriptionOpenPending) => {
+            Err(
+                e @ (CorrelateError::SubscriptionOpenPending
+                | CorrelateError::CorrelationUndelivered),
+            ) => {
                 return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                     ProblemKind::Unavailable,
                     e.to_string(),
                 )));
+            }
+            // A target refused or failed after another may have correlated
+            // (#3454 review): an unknown outcome, never a 200 or a 404.
+            Err(e @ CorrelateError::PartialCorrelation) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Unknown correlation outcome",
+                        500,
+                        e.to_string(),
+                    )),
+                );
             }
             // An out-of-range businessId (the only engine correlation failure).
             Err(e @ CorrelateError::Engine(_)) => {
@@ -17797,6 +17938,31 @@ impl ServerImpl {
         ))
     }
 
+    /// Rolling-upgrade gate of correlation authorization (#3454): a
+    /// synchronous correlation always carries
+    /// `CorrelateMessage::synchronous_correlation`, which a peer without
+    /// [`FEATURE_MESSAGE_CORRELATION_AUTHZ`](nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ)
+    /// would authorize as a publication. Until every peer advertises it the
+    /// correlation is refused 503 (retryable), whatever the policy: deciding
+    /// from a policy read here would race an enforcement change landing
+    /// before the command applies, so it is never sent without the flag.
+    async fn correlation_authz_ready(&self) -> Result<(), String> {
+        if self
+            .peers
+            .all_peers_support(
+                nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_AUTHZ,
+            )
+            .await
+        {
+            return Ok(());
+        }
+        Err(
+            "message correlation unavailable: a peer does not support correlation \
+             authorization yet (rolling upgrade in progress) or is unreachable"
+                .to_string(),
+        )
+    }
+
     /// Correlates a message to a matching open subscription. Unlike
     /// [`Self::publish_message_impl`], returns 404 when nothing correlates, and
     /// reports the first correlated process instance.
@@ -17812,17 +17978,37 @@ impl ServerImpl {
         let body_name = body.name.clone();
         // `MessageCorrelationRequest` has no `operationReference` in the synced
         // spec yet (it arrives with the camunda#67491 re-sync) — `None` here.
+        // #3454: authorized against the matched process, not
+        // `MESSAGE:CREATE`.
+        if let Err(detail) = self.correlation_authz_ready().await {
+            return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
+                ProblemKind::Unavailable,
+                detail,
+            )));
+        }
         let (message_key, correlated_instance) = match self
-            .correlate_message_cluster(
+            .publish_message_cluster(
                 body_name,
                 correlation_key,
                 variables,
                 body.business_id.clone(),
                 None,
+                MessageBuffering {
+                    synchronous_correlation: true,
+                    ..MessageBuffering::default()
+                },
             )
             .await
         {
             Ok(correlated) => correlated,
+            // The caller lacks the matched process's permission (#3454),
+            // refused by a partition that applied nothing.
+            Err(CorrelateError::Rejected(403, detail)) => {
+                return Ok(Resp::Status403_Forbidden(rejection(
+                    ProblemKind::Forbidden,
+                    detail,
+                )));
+            }
             // A definite refusal by a partition that applied nothing (#2609).
             Err(CorrelateError::Rejected(_, detail)) => {
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
@@ -17830,11 +18016,25 @@ impl ServerImpl {
                     detail,
                 )));
             }
-            Err(e @ CorrelateError::SubscriptionOpenPending) => {
+            Err(
+                e @ (CorrelateError::SubscriptionOpenPending
+                | CorrelateError::CorrelationUndelivered),
+            ) => {
                 return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                     ProblemKind::Unavailable,
                     e.to_string(),
                 )));
+            }
+            // A target refused or failed after another may have correlated
+            // (#3454 review): an unknown outcome, never a 200 or a 404.
+            Err(e @ CorrelateError::PartialCorrelation) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                        "Unknown correlation outcome",
+                        500,
+                        e.to_string(),
+                    )),
+                );
             }
             // An out-of-range businessId (the only engine correlation failure).
             Err(e @ CorrelateError::Engine(_)) => {
@@ -38538,6 +38738,86 @@ fn message_key_of(events: &[Event]) -> Option<u64> {
     })
 }
 
+/// The verdict a synchronous correlation (#3454) answers once its fan-out ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncCorrelationVerdict {
+    /// Every target reached a definite outcome: answer the gathered result.
+    Settled,
+    /// A target refused or failed (or was never checked) after something may
+    /// have correlated: an unknown outcome (500), never a 200 or a 404.
+    Unknown,
+    /// A target was never checked and nothing correlated or may have applied
+    /// anywhere: a definite, retryable non-delivery (503), never a 404.
+    Undelivered,
+}
+
+/// Pure decision for a synchronous correlation's final verdict (#3454
+/// review). A publication (`synchronous_correlation == false`) keeps its
+/// existing semantics. `unresolved_targets`: a target partition that did not
+/// provably apply, locally or on a peer (a failed dial, a pre-send queue
+/// failure, a non-leader 200 no-op, a local `NotHere` during a leadership
+/// gap). `correlated_any`: something correlated
+/// (locally or on a peer).
+fn synchronous_correlation_verdict(
+    synchronous_correlation: bool,
+    local_failed: bool,
+    remote_ambiguous: bool,
+    unresolved_targets: bool,
+    correlated_any: bool,
+) -> SyncCorrelationVerdict {
+    if !synchronous_correlation {
+        return SyncCorrelationVerdict::Settled;
+    }
+    if local_failed || remote_ambiguous {
+        return SyncCorrelationVerdict::Unknown;
+    }
+    if unresolved_targets {
+        return if correlated_any {
+            SyncCorrelationVerdict::Unknown
+        } else {
+            SyncCorrelationVerdict::Undelivered
+        };
+    }
+    SyncCorrelationVerdict::Settled
+}
+
+/// Whether a peer's `PublishMessage` reply body reports delivery (#3454):
+/// a correlated instance key, or [`PEER_MESSAGE_CORRELATED_FIELD`].
+fn peer_reply_correlated(body: Option<&serde_json::Value>) -> bool {
+    body.is_some_and(|b| {
+        b.get("correlatedInstanceKey")
+            .is_some_and(|v| v.as_str().is_some())
+            || b.get(PEER_MESSAGE_CORRELATED_FIELD)
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false)
+    })
+}
+
+/// Whether `events` delivered a message to anything (#3454): a correlated
+/// instance, or a message start dispatched to another partition
+/// ([`Event::StartInstanceDispatched`], which carries no local instance and
+/// so is invisible to [`correlated_instance_of`]). The one test a
+/// synchronous correlation uses before reporting a later refusal as definite.
+fn correlation_delivered(events: &[Event]) -> bool {
+    correlated_instance_of(events).is_some()
+        || events
+            .iter()
+            .any(|e| matches!(e, Event::StartInstanceDispatched { .. }))
+}
+
+/// The first instance a `CorrelateMessage`'s events correlated to: an open
+/// subscription's (`MessageCorrelated`), a cross-partition correlation
+/// recorded here (`RemoteMessageCorrelation`: the instance advanced on its own
+/// partition via the routed continuation), or one a message start created.
+fn correlated_instance_of(events: &[Event]) -> Option<u64> {
+    events.iter().find_map(|e| match e {
+        Event::MessageCorrelated { instance_key, .. }
+        | Event::RemoteMessageCorrelation { instance_key, .. }
+        | Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+        _ => None,
+    })
+}
+
 /// The broadcast's signal key from a `BroadcastSignal`'s events: the heading
 /// [`Event::SignalBroadcast`] carries it (#2168). `None` when no local
 /// partition applied the broadcast.
@@ -44474,6 +44754,28 @@ fn publish_fanout_may_rotate(owed: usize) -> bool {
     owed == 1
 }
 
+/// Groups the fan-out's `(node, partition)` assignments into sends. Grouped by
+/// node normally; one send per partition when `per_partition` (a synchronous
+/// correlation, #3454 review), so a reply never completes a partition it did
+/// not prove applied.
+fn publish_fanout_group_sends(
+    assignments: &[(u32, u64)],
+    per_partition: bool,
+) -> Vec<(u32, Vec<u64>)> {
+    let mut sends: Vec<(u32, Vec<u64>)> = Vec::new();
+    for &(node, p) in assignments {
+        if !per_partition && let Some(entry) = sends.iter_mut().find(|(n, _)| *n == node) {
+            entry.1.push(p);
+            continue;
+        }
+        sends.push((node, vec![p]));
+    }
+    sends
+}
+
+#[cfg(test)]
+mod publish_fanout_group_sends_tests;
+
 /// The cluster publish fan-out's attempt budget (#2228 review): at least
 /// `base`, and at least one full rotation over the largest replica set.
 fn publish_fanout_attempt_budget(base: usize, replica_counts: &[usize]) -> usize {
@@ -44519,17 +44821,30 @@ fn publish_fanout_should_retry(
 async fn apply_publish_targets<F, Fut>(
     targets: Vec<u64>,
     message_key: Option<u64>,
+    reauthorize_each: bool,
     apply: F,
 ) -> (Vec<Event>, Vec<u64>, bool, Option<(u16, String)>)
 where
     F: FnMut(u64, Option<u64>) -> Fut,
     Fut: std::future::Future<Output = RoutedApply>,
 {
-    let out = apply_keyed_targets(targets, message_key, message_key_of, apply).await;
+    let out = apply_keyed_targets(
+        targets,
+        message_key,
+        message_key_of,
+        reauthorize_each,
+        apply,
+    )
+    .await;
     // A rejection after an apply, or after an ambiguous failure (which may
     // have committed, e.g. a 503 with a supplied key — #3001 review), leaves
     // the publication possibly delivered: never report it as a rejection.
-    let partial = out.rejected.is_some() && (!out.applied.is_empty() || !out.failed.is_empty());
+    // A synchronous correlation (`reauthorize_each`, #3454) whose applied
+    // targets correlated nothing delivered nothing, so a later partition's
+    // refusal (its caller lacks the matched process's permission) stands.
+    let delivered =
+        !out.applied.is_empty() && !(reauthorize_each && !correlation_delivered(&out.events));
+    let partial = out.rejected.is_some() && (delivered || !out.failed.is_empty());
     let rejected = if partial { None } else { out.rejected };
     (
         out.events,
@@ -44566,6 +44881,12 @@ struct PublishApply {
 pub(crate) struct LocalPublish {
     pub(crate) message_key: Option<u64>,
     pub(crate) instance: Option<u64>,
+    /// Whether the apply delivered the message to anything (#3454): it
+    /// correlated an instance OR dispatched a message start to another
+    /// partition ([`correlation_delivered`]). A dispatched start returns no
+    /// instance key, so `instance.is_none()` alone does not prove a
+    /// synchronous correlation delivered nothing.
+    pub(crate) correlated: bool,
     /// The absolute deadline the hash partition fixed when it buffered the
     /// publication here (#1943 review), if it did.
     pub(crate) deadline: Option<u64>,
@@ -44582,6 +44903,12 @@ pub(crate) struct LocalPublish {
 /// (#1943 review), the one spelling the peer handler writes and the
 /// originating gateway's pre-flight reads.
 pub(crate) const PEER_MESSAGE_DEADLINE_FIELD: &str = "messageDeadline";
+
+/// The peer `PublishMessage` reply field carrying [`LocalPublish::correlated`]
+/// (#3454), the one spelling the peer handler writes and the originating
+/// gateway reads. Absent (an older peer) reads as `false`; such a peer never
+/// receives a synchronous correlation (it lacks the capability).
+pub(crate) const PEER_MESSAGE_CORRELATED_FIELD: &str = "correlated";
 
 /// The publication key a local apply reports (#1943 review): the key its
 /// events minted; else, when a target applied without minting (a resumed
@@ -44673,6 +45000,7 @@ async fn apply_keyed_targets<F, Fut>(
     targets: Vec<u64>,
     mut key: Option<u64>,
     key_of: fn(&[Event]) -> Option<u64>,
+    reauthorize_each: bool,
     mut apply: F,
 ) -> KeyedApply
 where
@@ -44690,8 +45018,14 @@ where
         // (internal, never re-checked): a policy or grant change between two
         // applies must not refuse delivery after part of it committed. This
         // rests on this request's own progress, never on a (possibly
-        // client-supplied) key.
-        let outcome = continue_if_accepted(!out.applied.is_empty(), apply(target, key)).await;
+        // client-supplied) key. A synchronous message correlation
+        // (`reauthorize_each`, #3454) is authorized per partition against
+        // what that partition matches, so every target stays attributed.
+        let outcome = continue_if_accepted(
+            !out.applied.is_empty() && !reauthorize_each,
+            apply(target, key),
+        )
+        .await;
         match outcome {
             RoutedApply::Applied(events) => {
                 if key.is_none() {
@@ -44701,7 +45035,11 @@ where
                 out.events.extend(events)
             }
             RoutedApply::NotHere => {}
-            RoutedApply::Failed(status, message) if is_definite_rejection(status) => {
+            // A synchronous correlation's 403 (#3454) is the engine's
+            // authorization refusal, decided before anything applied.
+            RoutedApply::Failed(status, message)
+                if is_definite_rejection(status) || (reauthorize_each && status == 403) =>
+            {
                 tracing::debug!("keyed apply on partition {target} rejected ({status}): {message}");
                 out.rejected = Some((status, message));
                 break;
@@ -45217,6 +45555,10 @@ mod shared_shutdown_tests;
 #[cfg(test)]
 #[path = "audit_log_tests.rs"]
 mod audit_log_tests;
+
+#[cfg(test)]
+#[path = "message_correlation_authz_tests.rs"]
+mod message_correlation_authz_tests;
 #[cfg(test)]
 #[path = "rest_parity_3206_tests.rs"]
 mod rest_parity_3206_tests;

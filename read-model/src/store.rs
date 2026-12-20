@@ -43,7 +43,7 @@ pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pag
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 46;
+const SCHEMA_VERSION: i64 = 47;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -246,7 +246,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 7288126838018602682;
+const SCHEMA_FINGERPRINT: i64 = -5495950097464573780;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -354,7 +354,13 @@ CREATE TABLE process_instances (
     parent_process_instance_key INTEGER,
     parent_element_instance_key INTEGER,
     suspended_date_ms INTEGER,
-    end_date_ms INTEGER
+    end_date_ms INTEGER,
+    -- #3707: non-zero while the row's terminal state was INFERRED by the
+    -- orphan sweep (`reconcile_orphaned_active`), not projected from an engine
+    -- terminal event; the value counts the sweeps that found the key absent
+    -- from the engine's live set. Only such a row may be restored to Active
+    -- by a new activation.
+    sweep_retired INTEGER NOT NULL DEFAULT 0
 );
 -- Backs the call-activity descendant walk of history deletion (#1948).
 CREATE INDEX idx_process_instances_parent ON process_instances(parent_process_instance_key);
@@ -368,6 +374,10 @@ CREATE INDEX idx_process_instances_state ON process_instances(state);
 -- scanning every instance.
 CREATE INDEX idx_process_instances_suspended ON process_instances(suspended_date_ms)
     WHERE suspended_date_ms IS NOT NULL;
+-- Partial index over sweep-retired rows only (#3707): every orphan sweep
+-- reads them, and must not scan the retained terminal history to do so.
+CREATE INDEX idx_process_instances_sweep_retired ON process_instances(sweep_retired)
+    WHERE sweep_retired != 0;
 CREATE TABLE jobs (
     business_id            TEXT,
     key                    INTEGER PRIMARY KEY,
@@ -444,7 +454,11 @@ CREATE TABLE incidents (
     job_key                INTEGER,
     created_at_ms          INTEGER NOT NULL,
     process_definition_id  TEXT NOT NULL,
-    process_definition_key TEXT NOT NULL
+    process_definition_key TEXT NOT NULL,
+    -- #3707: 1 while the incident's Resolved state was INFERRED by the orphan
+    -- sweep, not projected from an engine `IncidentResolved`. Such an incident
+    -- is reopened when its instance is restored to Active.
+    sweep_resolved         INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE meta (k TEXT PRIMARY KEY, v INTEGER NOT NULL);
 -- A ProcessDefinitionSuspensionChanged projected BEFORE its definition's
@@ -3513,6 +3527,131 @@ fn terminal_state_predicate(column: &str) -> String {
     let [completed, terminated] = TERMINAL_INSTANCE_STATE_CODES;
     format!("{column} IN ({completed}, {terminated})")
 }
+/// Like [`terminal_state_predicate`], but excludes rows the orphan sweep
+/// retired (`sweep_retired != 0`, #3707): their terminal state is inferred and
+/// may be undone by a later activation, which needs the row and its elements.
+/// Every eviction selection uses this, so a recoverable retirement is never
+/// pruned before it is authoritatively settled.
+#[cfg(feature = "native")]
+fn evictable_terminal_predicate(column: &str) -> String {
+    format!(
+        "{} AND sweep_retired <= 0",
+        terminal_state_predicate(column)
+    )
+}
+
+/// #3707: reopens the incidents the orphan sweep closed on `instance_key`
+/// and re-derives the instance's `has_incident`, for an instance being
+/// restored to Active. Incidents the engine resolved are never reopened.
+fn reopen_sweep_resolved_incidents(
+    tx: &rusqlite::Transaction,
+    instance_key: i64,
+) -> rusqlite::Result<()> {
+    let reopened = tx.cexecute(
+        "UPDATE incidents SET state = ?2, sweep_resolved = 0 \
+         WHERE instance_key = ?1 AND sweep_resolved = 1",
+        params![instance_key, incident_state_code(IncidentState::Active)],
+    )?;
+    if reopened > 0 {
+        tx.cexecute(
+            "UPDATE process_instances SET has_incident = 1 WHERE key = ?1",
+            params![instance_key],
+        )?;
+    }
+    Ok(())
+}
+
+/// #3707: how many orphan sweeps must find a sweep-retired key absent from
+/// the engine's live set before its retirement is settled (and so becomes
+/// evictable). Sweeps run about once a minute; the grace must outlast the
+/// longest wait a still-running instance can sit through between visible
+/// activations (e.g. a five-minute polling timer) many times over, so a later
+/// activation can still restore it. A key seen live again resets its count
+/// to `1` (still restorable): only consecutive absences settle a retirement,
+/// so isolated misses of a long-waiting live instance never add up (#3724
+/// review).
+const SWEEP_SETTLE_STRIKES: i64 = 60;
+
+/// #3707: the `sweep_retired` marker of a row whose sweep retirement is
+/// settled (evictable, no longer restorable by an activation) but whose
+/// terminal state is still inferred, not engine-confirmed. Positive values
+/// count absent sweeps of a still-restorable retirement; `0` means the state
+/// is authoritative.
+const SWEEP_SETTLED: i64 = -1;
+
+/// #3707: selects the still-restorable sweep retirements. SQLite does not
+/// infer the partial index's `sweep_retired != 0` predicate from
+/// `sweep_retired > 0`, so the query restates it and names the index; a full
+/// scan of retained terminal rows under the projection write gate would grow
+/// with retention (#3724 review).
+fn sweep_retired_pending_sql() -> String {
+    format!(
+        "SELECT key, sweep_retired FROM process_instances \
+         INDEXED BY idx_process_instances_sweep_retired \
+         WHERE sweep_retired != 0 AND sweep_retired > 0 AND {}",
+        terminal_state_predicate("state")
+    )
+}
+
+/// #3707: counts one more absent observation on every terminal row a previous
+/// orphan sweep retired whose key is still absent from the engine's `live`
+/// set, and settles those that reach [`SWEEP_SETTLE_STRIKES`], making them
+/// authoritatively settled (and so evictable) like an engine terminal.
+fn settle_absent_sweep_retired(
+    tx: &rusqlite::Transaction,
+    live: &std::collections::BTreeSet<Key>,
+) -> rusqlite::Result<()> {
+    let retired: Vec<(i64, i64)> = {
+        let mut stmt = tx.prepare(&sweep_retired_pending_sql())?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?;
+        rows.collect::<rusqlite::Result<Vec<(i64, i64)>>>()?
+    };
+    for (k, strikes) in retired {
+        if live.contains(&(k as Key)) {
+            if strikes > 1 {
+                tx.cexecute(
+                    "UPDATE process_instances SET sweep_retired = 1 WHERE key = ?1 AND sweep_retired > 0",
+                    params![k],
+                )?;
+            }
+            continue;
+        }
+        let next = strikes.saturating_add(1);
+        if next < SWEEP_SETTLE_STRIKES {
+            tx.cexecute(
+                "UPDATE process_instances SET sweep_retired = ?2 WHERE key = ?1 AND sweep_retired > 0",
+                params![k, next],
+            )?;
+            continue;
+        }
+        // Settled, but the terminal state is still only inferred: keep that
+        // provenance (`SWEEP_SETTLED`) so a later authoritative termination
+        // can still correct the inferred `Completed` (#3707 review).
+        tx.cexecute(
+            "UPDATE process_instances SET sweep_retired = ?2 WHERE key = ?1 AND sweep_retired > 0",
+            params![k, SWEEP_SETTLED],
+        )?;
+        // Incident provenance (`sweep_resolved`) is kept too: settlement is
+        // still inferred, and the boot repair can restore a settled row whose
+        // key is live, which must reopen its outstanding incidents (#3724
+        // review). Only an authoritative terminal or eviction settles them.
+    }
+    Ok(())
+}
+
+/// #3707: an authoritative terminal state settles the sweep's inferred
+/// incident closures, so they are never reopened by a replayed activation.
+fn settle_sweep_resolved_incidents(
+    tx: &rusqlite::Transaction,
+    instance_key: i64,
+) -> rusqlite::Result<()> {
+    tx.cexecute(
+        "UPDATE incidents SET sweep_resolved = 0 WHERE instance_key = ?1 AND sweep_resolved = 1",
+        params![instance_key],
+    )?;
+    Ok(())
+}
+
 fn instance_state_from(code: i64) -> ProcessInstanceState {
     match code {
         1 => ProcessInstanceState::Completed,
@@ -5117,7 +5256,7 @@ fn prune_oldest_terminal_gated(
     }
     let select = format!(
         "SELECT key FROM process_instances WHERE {} ORDER BY key ASC LIMIT ?1",
-        terminal_state_predicate("state")
+        evictable_terminal_predicate("state")
     );
     // #2291: the terminal-archive re-capture runs under the SAME write-lock
     // critical section as the eviction that relies on it, so no exporter write
@@ -5176,7 +5315,7 @@ fn prune_oldest_terminal_gated(
         let mut ins = tx.prepare(&format!(
             "INSERT INTO _evict(key) SELECT key FROM process_instances \
              WHERE key = ?1 AND {}",
-            terminal_state_predicate("state")
+            evictable_terminal_predicate("state")
         ))?;
         for (k, digest) in keys.iter().zip(&digests) {
             if archive_line_digest(&archive_line_for_instance(&tx, *k)?) == *digest {
@@ -7071,7 +7210,7 @@ impl ReadStore {
                SELECT key FROM process_instances WHERE {} \
                ORDER BY key DESC LIMIT -1 OFFSET ?1 \
              ) ORDER BY key ASC LIMIT ?2",
-            terminal_state_predicate("state")
+            evictable_terminal_predicate("state")
         );
         // #2291: re-capture the candidates into the terminal archive before the
         // gated delete (outside the transaction: it ATTACHes).
@@ -7433,9 +7572,6 @@ impl ReadStore {
             .filter(|k| !live.contains(k))
             .map(|k| *k as i64)
             .collect();
-        if orphans.is_empty() {
-            return 0;
-        }
         // Lock order write lock → `conn` (#2921 review): never write on the
         // main connection outside the shared write gate.
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -7444,13 +7580,23 @@ impl ReadStore {
             Ok(t) => t,
             Err(_) => return 0,
         };
+        // #3707: count another absent observation on rows an EARLIER sweep
+        // retired, settling those absent for `SWEEP_SETTLE_STRIKES` sweeps. A
+        // genuine orphan's terminal event never reaches this projection, so
+        // without this its `sweep_retired` marker would never clear and
+        // retention could never reclaim it; the long grace keeps a slow but
+        // still-running instance restorable by its next activation. A row reactivated after `live` was captured is Active with
+        // the marker cleared, so the `state`/marker guard leaves it alone.
+        if settle_absent_sweep_retired(&tx, live).is_err() {
+            return 0;
+        }
         let completed = instance_state_code(ProcessInstanceState::Completed);
         let resolved = incident_state_code(IncidentState::Resolved);
         let active_inc = incident_state_code(IncidentState::Active);
         let mut reconciled = 0usize;
         for k in &orphans {
             if let Ok(1) = tx.cexecute(
-                "UPDATE process_instances SET state = ?2, has_incident = 0, \
+                "UPDATE process_instances SET state = ?2, has_incident = 0, sweep_retired = 1, \
                  end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND state = 0",
                 params![*k, completed, now_ms() as i64],
             ) {
@@ -7459,7 +7605,8 @@ impl ReadStore {
             // Close any still-open incident so the reconciled instance does not
             // surface as having an open incident.
             let _ = tx.cexecute(
-                "UPDATE incidents SET state = ?2 WHERE instance_key = ?1 AND state = ?3",
+                "UPDATE incidents SET state = ?2, sweep_resolved = 1 \
+                 WHERE instance_key = ?1 AND state = ?3",
                 params![*k, resolved, active_inc],
             );
         }
@@ -7469,6 +7616,48 @@ impl ReadStore {
         // #2836: republish the scrape snapshot after retiring orphans.
         self.count_active_on(&conn);
         reconciled
+    }
+
+    /// #3707 upgrade repair: restores every `Completed` row whose key the
+    /// engine still holds live (`live` = hot ∪ cold keys, authoritative at
+    /// boot) back to `Active`. The engine evicts an instance the instant it
+    /// reaches a terminal state, so a live key's `Completed` row can only be
+    /// one the orphan sweep retired while it was still running, including
+    /// rows retired before `sweep_retired` existed (the additive migration
+    /// leaves those at 0). Historical completions are never touched: they
+    /// are absent from `live`. Returns the number of rows restored.
+    pub fn restore_live_completed(&self, live: &[Key]) -> usize {
+        if live.is_empty() {
+            return 0;
+        }
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = match conn.transaction() {
+            Ok(t) => t,
+            Err(_) => return 0,
+        };
+        let active = instance_state_code(ProcessInstanceState::Active);
+        let completed = instance_state_code(ProcessInstanceState::Completed);
+        let mut restored = 0usize;
+        for k in live {
+            if let Ok(1) = tx.cexecute(
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0, end_date_ms = NULL \
+                 WHERE key = ?1 AND state = ?3",
+                params![*k as i64, active, completed],
+            ) {
+                restored += 1;
+                if reopen_sweep_resolved_incidents(&tx, *k as i64).is_err() {
+                    return 0;
+                }
+            }
+        }
+        if tx.commit().is_err() {
+            return 0;
+        }
+        if restored > 0 {
+            self.count_active_on(&conn);
+        }
+        restored
     }
 
     /// One page of process instances, newest first (`key DESC` — keys are
@@ -9620,11 +9809,11 @@ fn map_variable(r: &rusqlite::Row) -> rusqlite::Result<VariableRow> {
 }
 
 /// Column list for `element_instances` selects, shared by scan and point lookup.
-const ELEMENT_INSTANCE_COLS: &str = "element_instance_key, instance_key, process_definition_id, \
+pub(crate) const ELEMENT_INSTANCE_COLS: &str = "element_instance_key, instance_key, process_definition_id, \
      process_definition_key, element_id, element_name, element_type, state, start_date_ms, \
      end_date_ms, scope_key, incident_key, has_incident, tenant_id";
 
-fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRow> {
+pub(crate) fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRow> {
     Ok(ElementInstanceRow {
         element_instance_key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
@@ -10596,8 +10785,19 @@ fn reconcile_retained_instances(
     let completed_job = job_state_code(JobState::Completed);
     for inst in state.instances.values() {
         let code = instance_state_code(inst.state);
+        // #3707 review: the adopted state is authoritative, so it also clears
+        // the sweep's retirement marker, even when the state already matches.
+        // Otherwise a swept row the snapshot confirms completed stays
+        // restorable, and replaying an old activation would reopen it. The
+        // sweep's inferred end date goes with the marker, so the terminal-date
+        // fallback below supplies the snapshot's instead (#3724 review).
         tx.cexecute(
-            "UPDATE process_instances SET state = ?2 WHERE key = ?1 AND state != ?2",
+            "UPDATE process_instances SET end_date_ms = NULL WHERE key = ?1 AND sweep_retired != 0",
+            params![inst.key as i64],
+        )?;
+        tx.cexecute(
+            "UPDATE process_instances SET state = ?2, sweep_retired = 0 \
+             WHERE key = ?1 AND (state != ?2 OR sweep_retired != 0)",
             params![inst.key as i64, code],
         )?;
         // A terminal instance carries its end instant; a running one none.
@@ -10610,6 +10810,7 @@ fn reconcile_retained_instances(
                 now_ms as i64
             ],
         )?;
+        settle_sweep_resolved_incidents(tx, inst.key as i64)?;
         reconcile_instance_fields(tx, state, prov, inst, known)?;
         // An element the snapshot no longer holds open ended on the leader:
         // a completed instance's elements completed, otherwise they were
@@ -12970,7 +13171,8 @@ fn set_user_task_terminal(
 
 /// The instance key when `event` is a terminal event whose row is still in a
 /// state `project_event` finishes: Active for a completion, Active or
-/// Terminating for a termination (#3708). `None` for a re-delivered terminal.
+/// Terminating for a termination (#3708), or any sweep-retired row (#3707).
+/// `None` for a re-delivered terminal.
 fn terminal_transition_key(
     tx: &rusqlite::Transaction,
     event: &Event,
@@ -12988,15 +13190,19 @@ fn terminal_transition_key(
         ),
         _ => return Ok(None),
     };
-    let state: Option<i64> = tx
+    // A sweep-retired row (pending or settled marker) is terminal only by
+    // inference; the engine's terminal event is its first authoritative one,
+    // so it is a genuine transition for archive capture and engine
+    // retirement (#3707 review). The gauge delta is unaffected.
+    let row: Option<(i64, i64)> = tx
         .query_row(
-            "SELECT state FROM process_instances WHERE key = ?1",
+            "SELECT state, sweep_retired FROM process_instances WHERE key = ?1",
             params![instance_key as i64],
-            |r| r.get(0),
+            |r| Ok((r.get(0)?, r.get(1)?)),
         )
         .optional()?;
-    Ok(state
-        .filter(|s| states.iter().any(|t| instance_state_code(*t) == *s))
+    Ok(row
+        .filter(|(s, swept)| *swept != 0 || states.iter().any(|t| instance_state_code(*t) == *s))
         .map(|_| instance_key))
 }
 
@@ -13181,6 +13387,15 @@ fn project_event(
         }
 
         Event::ProcessInstanceCompleted { instance_key } => {
+            // #3707: an engine terminal event makes the row's terminal state
+            // authoritative, so a sweep-inferred retirement is no longer
+            // restorable by a later (replayed) activation.
+            tx.cexecute(
+                "UPDATE process_instances SET sweep_retired = 0, \
+                 end_date_ms = MAX(?2, start_date_ms) WHERE key = ?1 AND sweep_retired != 0",
+                params![*instance_key as i64, now_ms as i64],
+            )?;
+            settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
             // `AND state = 0` (Active): only a genuine Active->terminal transition
             // updates a row (1 change => delta -1); a re-delivered completion
             // finds the row already terminal (0 changes) and must not move the
@@ -13210,6 +13425,23 @@ fn project_event(
         }
 
         Event::ProcessInstanceTerminated { instance_key } => {
+            // #3707: an engine terminal event makes the row's terminal state
+            // authoritative, so a sweep-inferred retirement is no longer
+            // restorable by a later (replayed) activation. The sweep inferred
+            // `Completed`; the engine says `Terminated`, so correct the state
+            // in the same statement that clears the marker (the marker is
+            // still visible to the guard). The gauge is not moved: the sweep
+            // already took the row out of the in-flight count.
+            tx.cexecute(
+                "UPDATE process_instances SET state = ?2, has_incident = 0, sweep_retired = 0, \
+                 end_date_ms = MAX(?3, start_date_ms) WHERE key = ?1 AND sweep_retired != 0",
+                params![
+                    *instance_key as i64,
+                    instance_state_code(ProcessInstanceState::Terminated),
+                    now_ms as i64
+                ],
+            )?;
+            settle_sweep_resolved_incidents(tx, *instance_key as i64)?;
             // `AND state = 0`: count a genuine Active->Terminated transition only
             // (see ProcessInstanceCompleted).
             let transitioned = tx.cexecute(
@@ -13279,9 +13511,14 @@ fn project_event(
             // stays in the in-flight gauge, so `delta` is unchanged. The
             // nullable `suspended_date_ms` column is the single source of truth
             // from which the derived `Suspended` state and `suspendedDate` value
-            // are both read (see `map_instance`).
+            // are both read (see `map_instance`). A row the orphan sweep
+            // retired (`sweep_retired != 0`, #3707) also records it: the
+            // engine is still running it, and the derived state reads the
+            // timestamp only once the row is restored to `Active`, so a boot
+            // repair or activation restores it as Suspended, not Active.
             tx.cexecute(
-                "UPDATE process_instances SET suspended_date_ms = ?2 WHERE key = ?1 AND state = 0",
+                "UPDATE process_instances SET suspended_date_ms = ?2 \
+                 WHERE key = ?1 AND (state = 0 OR sweep_retired != 0)",
                 params![*instance_key as i64, *at as i64],
             )?;
         }
@@ -13307,6 +13544,33 @@ fn project_event(
             scope,
             ..
         } => {
+            // #3707: a brand-new element activation proves the engine is still
+            // running this instance. If its row was retired as `Completed`
+            // without the engine ever completing it (the orphan sweep inferred
+            // termination from the instance's absence in the live set), restore
+            // it to `Active`, otherwise it reads `COMPLETED` while timers keep
+            // firing and tasks keep completing. Only a genuinely new element
+            // row counts: a re-delivered activation of an already-projected
+            // element never resurrects a finished instance. And only a row the
+            // sweep retired (`sweep_retired != 0`) is eligible: a missing element
+            // row does not prove a new activation after a snapshot seed or a
+            // terminal-archive recovery, so an authoritatively completed
+            // instance is never reopened by a replayed old activation.
+            if tx.cexecute(
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0, end_date_ms = NULL \
+                 WHERE key = ?1 AND state = ?3 AND sweep_retired > 0 AND NOT EXISTS \
+                 (SELECT 1 FROM element_instances WHERE element_instance_key = ?4)",
+                params![
+                    *instance_key as i64,
+                    instance_state_code(ProcessInstanceState::Active),
+                    instance_state_code(ProcessInstanceState::Completed),
+                    *element_instance_key as i64,
+                ],
+            )? == 1
+            {
+                delta = 1;
+                reopen_sweep_resolved_incidents(tx, *instance_key as i64)?;
+            }
             // A token parked in `ACTIVATING` on an activation-time incident
             // never emits `ElementActivated`, so stamp its scope here. `0` is
             // ambiguous (root scope, or a legacy record predating the field)
@@ -14638,7 +14902,7 @@ fn project_event(
             operation_reference: _,
         } => {
             tx.cexecute(
-                "UPDATE incidents SET state = ?2 WHERE key = ?1",
+                "UPDATE incidents SET state = ?2, sweep_resolved = 0 WHERE key = ?1",
                 params![
                     *incident_key as i64,
                     incident_state_code(IncidentState::Resolved)
@@ -16067,6 +16331,13 @@ impl AgentSearchSnapshot<'_, '_> {
         let out = read(&snapshot);
         drop(tx);
         out
+    }
+
+    /// Every shard's connection, each inside this snapshot's read
+    /// transaction: reads issued on them (a query-layer key page, a count, a
+    /// cursor lookup) see the same commit as [`Self::by_keys`].
+    pub fn connections(&self) -> rusqlite::Result<Vec<&Connection>> {
+        self.guards.iter().map(|g| g.conn()).collect()
     }
 
     /// Phase one over every shard: the candidate summary rows (unordered).
@@ -21251,6 +21522,762 @@ mod definition_xml_tests {
         assert_eq!(store.active_instance_count(), 1);
     }
 
+    /// #3707: a running instance wrongly retired as `Completed` by the orphan
+    /// sweep (the engine kept running it) is restored to `Active` by its next
+    /// new element activation, and the active gauge follows. A re-delivered
+    /// activation of an already-projected element never resurrects a finished
+    /// instance.
+    #[test]
+    fn new_element_activation_restores_an_instance_retired_while_running() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let activating = |ei: u64| Event::ElementActivating {
+            instance_key: 10,
+            element_instance_key: ei,
+            element_id: "waitPoll".to_string(),
+            scope: 10,
+            race: None,
+        };
+        let state = |store: &ReadStore| store.process_instance(10).map(|r| r.state);
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(10), &activating(100)])
+            .unwrap();
+        // The sweep misses the instance in the live set and retires it.
+        let live = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            1
+        );
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+        assert_eq!(store.active_instance_count(), 0);
+
+        // A re-delivery of the already-projected element is not evidence.
+        store.export(&[&activating(100)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+
+        // The engine fires the next poll timer: a new element activation.
+        store.export(&[&activating(101)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Active));
+        assert_eq!(store.active_instance_count(), 1);
+        // A running instance carries no end date: the sweep's inferred one
+        // is cleared with the restoration.
+        assert_eq!(store.process_instance(10).unwrap().end_date_ms, None);
+        // A further activation does not double-count.
+        store.export(&[&activating(102)]).unwrap();
+        assert_eq!(store.active_instance_count(), 1);
+
+        // A genuinely completed or terminated instance is never resurrected by a
+        // re-delivered activation.
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 10 }])
+            .unwrap();
+        store.export(&[&activating(102)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+        assert_eq!(store.active_instance_count(), 0);
+        // Not even a never-projected element key reopens it now: the engine's
+        // terminal event made the completion authoritative.
+        store.export(&[&activating(103)]).unwrap();
+        assert_eq!(state(&store), Some(ProcessInstanceState::Completed));
+        assert_eq!(store.active_instance_count(), 0);
+    }
+
+    /// #3707 review: a missing element row does not prove a new activation.
+    /// After a snapshot seed (open tokens only) or a terminal-archive recovery
+    /// (no element history), replaying an OLD activation of an authoritatively
+    /// completed or terminated instance finds no element row. It must never
+    /// reopen the instance: only a sweep-retired row is restorable.
+    #[test]
+    fn replayed_activation_never_reopens_an_authoritatively_terminal_instance() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let activating = |pi: u64, ei: u64| Event::ElementActivating {
+            instance_key: pi,
+            element_instance_key: ei,
+            element_id: "waitPoll".to_string(),
+            scope: pi,
+            race: None,
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &Event::ProcessInstanceCompleted { instance_key: 10 },
+                &created_event(11),
+                &Event::ProcessInstanceTerminated { instance_key: 11 },
+            ])
+            .unwrap();
+        // Element keys never projected: what a seed or archive recovery leaves.
+        store
+            .export(&[&activating(10, 500), &activating(11, 501)])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(
+            store.process_instance(11).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), 0);
+
+        // A sweep-retired row whose genuine completion is then re-delivered is
+        // authoritative too.
+        store.export(&[&created_event(12)]).unwrap();
+        let live = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            1
+        );
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 12 }])
+            .unwrap();
+        store.export(&[&activating(12, 502)]).unwrap();
+        assert_eq!(
+            store.process_instance(12).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 0);
+    }
+
+    /// #3707 review: an adopted snapshot that confirms a swept instance
+    /// completed is authoritative. It clears the retirement marker, so a
+    /// replayed old activation (whose element row is absent) never reopens it.
+    #[test]
+    fn snapshot_confirming_completion_clears_the_sweep_marker() {
+        use nanobpmn_engine_core::{Command, Engine, Event, ProcessInstanceState};
+
+        let mut engine = Engine::new();
+        let def: ProcessDefinition = ProcessBuilder::new("p")
+            .start_event("s")
+            .service_task("t", "w")
+            .end_event("e")
+            .connect("s", "t")
+            .connect("t", "e")
+            .build()
+            .unwrap();
+        let mut events: Vec<Event> = Vec::new();
+        events.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        events.extend(engine.apply_command(Command::create_instance("p")).unwrap());
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let job = *engine.state().jobs.keys().next().unwrap();
+
+        let store = ReadStore::open(None).unwrap();
+        let refs: Vec<&Event> = events.iter().collect();
+        store.export(&refs).unwrap();
+        // The sweep misses the instance and retires it, inferring an end date.
+        super::test_clock::set(Some(1_000_000_000_000));
+        let live = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+            1
+        );
+        assert_eq!(
+            store.process_instance(inst).and_then(|r| r.end_date_ms),
+            Some(1_000_000_000_000)
+        );
+        super::test_clock::set(Some(1_000_000_500_000));
+
+        // The leader completes it; the follower sees that only in a snapshot.
+        engine
+            .apply_command(Command::activate_jobs("w", "worker", 1, 60_000, 1))
+            .unwrap();
+        engine.apply_command(Command::complete_job(job)).unwrap();
+        assert_eq!(
+            engine.state().instances.get(&inst).map(|i| i.state),
+            Some(ProcessInstanceState::Completed),
+            "precondition: the snapshot retains the completed instance"
+        );
+        store.reconcile_from_engine_state(engine.state()).unwrap();
+        // #3724 review: the sweep's inferred end date is replaced by the
+        // snapshot reconciliation's terminal-date fallback.
+        assert_eq!(
+            store.process_instance(inst).and_then(|r| r.end_date_ms),
+            Some(1_000_000_500_000)
+        );
+        super::test_clock::set(None);
+
+        // A replayed old activation, element row absent, must not reopen it.
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: inst,
+                element_instance_key: 9_999_999,
+                element_id: "t".to_string(),
+                scope: inst,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(inst).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 0);
+    }
+
+    /// #3707 review: a running instance retired as `Completed` before the
+    /// `sweep_retired` marker existed (the migration leaves it at 0) is healed
+    /// at boot from the engine's authoritative live set; a historical
+    /// completion absent from the live set is never reopened.
+    #[test]
+    fn boot_repair_restores_pre_upgrade_swept_running_instances() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &created_event(11),
+                &Event::ProcessInstanceCompleted { instance_key: 11 },
+            ])
+            .unwrap();
+        // The pre-upgrade sweep's footprint: Completed, marker unset.
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute(
+                "UPDATE process_instances SET state = ?2, sweep_retired = 0, \
+                 end_date_ms = start_date_ms WHERE key = ?1",
+                rusqlite::params![
+                    10i64,
+                    super::instance_state_code(ProcessInstanceState::Completed)
+                ],
+            )
+            .unwrap();
+        store.count_active_on(&store.conn.lock().unwrap());
+        assert_eq!(store.active_instance_count(), 0);
+
+        // The engine still holds 10 live; 11 is a genuine completion.
+        assert_eq!(store.restore_live_completed(&[10, 99]), 1);
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+        assert_eq!(store.process_instance(10).unwrap().end_date_ms, None);
+        assert_eq!(
+            store.process_instance(11).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.active_instance_count(), 1);
+        // Idempotent.
+        assert_eq!(store.restore_live_completed(&[10]), 0);
+        assert_eq!(store.active_instance_count(), 1);
+    }
+
+    /// #3707 review: a genuine completion or termination arriving after the
+    /// sweep retired the row replaces the sweep's inferred end date with the
+    /// engine's terminal instant (the `state = 0` update skips the row).
+    #[test]
+    fn terminal_event_after_sweep_replaces_inferred_end_date() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        for (terminal, want) in [
+            (
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+                ProcessInstanceState::Completed,
+            ),
+            (
+                Event::ProcessInstanceTerminated { instance_key: 10 },
+                ProcessInstanceState::Terminated,
+            ),
+        ] {
+            let store = ReadStore::open(None).unwrap();
+            store.export(&[&created_event(10)]).unwrap();
+            let live = std::collections::BTreeSet::new();
+            assert_eq!(
+                store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+                1
+            );
+            // Pin the sweep's inferred end date to a sentinel below any clock
+            // reading, so the terminal event's own instant is observable.
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .execute(
+                    "UPDATE process_instances SET start_date_ms = 0, end_date_ms = 1 WHERE key = 10",
+                    [],
+                )
+                .unwrap();
+            store.export(&[&terminal]).unwrap();
+            let row = store.process_instance(10).unwrap();
+            assert_eq!(row.state, want);
+            let end = row.end_date_ms.unwrap();
+            assert!(
+                end > 1,
+                "terminal event must restamp the end date, got {end}"
+            );
+        }
+    }
+
+    /// #3707 review: a terminal event that settles a sweep-retired row is the
+    /// row's first authoritative terminal, so it must report the key (archive
+    /// capture, engine retirement) exactly once, without moving the gauge the
+    /// sweep already moved. Covers both pending and settled sweep markers.
+    #[test]
+    fn terminal_event_after_sweep_reports_key_once() {
+        for settled in [false, true] {
+            for terminal in [
+                Event::ProcessInstanceCompleted { instance_key: 10 },
+                Event::ProcessInstanceTerminated { instance_key: 10 },
+            ] {
+                let store = ReadStore::open(None).unwrap();
+                store.export(&[&created_event(10)]).unwrap();
+                let live = std::collections::BTreeSet::new();
+                assert_eq!(
+                    store.reconcile_orphaned_active(&store.active_instance_candidates(), &live),
+                    1
+                );
+                if settled {
+                    store
+                        .conn
+                        .lock()
+                        .unwrap()
+                        .execute(
+                            "UPDATE process_instances SET sweep_retired = ?1 WHERE key = 10",
+                            rusqlite::params![crate::store::SWEEP_SETTLED],
+                        )
+                        .unwrap();
+                }
+                let first = store.export(&[&terminal]).unwrap();
+                assert_eq!(first.terminal_keys, vec![10]);
+                assert_eq!(first.inflight_delta, 0);
+                let again = store.export(&[&terminal]).unwrap();
+                assert!(again.terminal_keys.is_empty());
+                assert_eq!(again.inflight_delta, 0);
+            }
+        }
+    }
+
+    /// #3707 review: a sweep-retired row must survive terminal pruning until
+    /// it is authoritatively settled, or the next activation finds no row to
+    /// restore. Covers sweep -> prune -> activation.
+    /// #3707 review: a genuine orphan (its terminal never reaches this
+    /// projection) must not stay sweep-retired forever, or retention can never
+    /// reclaim it. A later sweep that again finds it absent from the engine's
+    /// live set settles it, making it evictable; a key that is live is not.
+    #[test]
+    fn repeat_sweep_settles_still_absent_sweep_retired_rows() {
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[&created_event(20), &created_event(21)])
+            .unwrap();
+        // 22: an authoritative completion, the newest evictable row, which
+        // `max_keep = 1` retains, so any other evictable row is pruned.
+        store
+            .export(&[
+                &created_event(22),
+                &Event::ProcessInstanceCompleted { instance_key: 22 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none),
+            2
+        );
+        // Both are recoverable after the first sweep: nothing is evictable.
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        // Later sweeps: 20 stays absent (genuine orphan); 21 shows up live.
+        // Neither is settled before the grace of `SWEEP_SETTLE_STRIKES` sweeps.
+        let live: std::collections::BTreeSet<u64> = [21].into_iter().collect();
+        for _ in 1..super::SWEEP_SETTLE_STRIKES - 1 {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+        assert!(store.process_instance(20).is_none());
+        assert!(store.process_instance(21).is_some());
+    }
+
+    /// #3724 review: a live observation resets the absence count, so isolated
+    /// misses of a long-waiting live instance, separated by live sightings,
+    /// never settle its retirement (which would make it evictable and no
+    /// longer restorable).
+    #[test]
+    fn alternating_missing_and_live_sweeps_never_settle() {
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(23)]).unwrap();
+        store
+            .export(&[
+                &created_event(24),
+                &Event::ProcessInstanceCompleted { instance_key: 24 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let live: std::collections::BTreeSet<u64> = [23].into_iter().collect();
+        for _ in 0..2 * super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &live);
+        }
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        // Still restorable by an activation.
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 23,
+                element_instance_key: 923,
+                element_id: "late".to_string(),
+                scope: 23,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(23).map(|r| r.state),
+            Some(nanobpmn_engine_core::ProcessInstanceState::Active)
+        );
+    }
+
+    /// #3707 review: the engine terminating an instance the orphan sweep had
+    /// retired as `Completed` corrects it to `Terminated` without moving the
+    /// active gauge; a re-delivered termination changes nothing.
+    #[test]
+    fn terminated_after_sweep_retirement_reports_terminated() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(40)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        assert_eq!(
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none),
+            1
+        );
+        assert_eq!(
+            store.process_instance(40).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        let gauge = store.active_instance_count();
+        let term = Event::ProcessInstanceTerminated { instance_key: 40 };
+        store.export(&[&term]).unwrap();
+        assert_eq!(
+            store.process_instance(40).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), gauge);
+        store.export(&[&term]).unwrap();
+        assert_eq!(
+            store.process_instance(40).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), gauge);
+    }
+
+    /// #3707 review: a termination arriving after the sweep retirement was
+    /// settled (sweep -> settlement -> termination) still corrects the
+    /// inferred `Completed` to `Terminated`, without moving the gauge, and
+    /// the settled row stays evictable.
+    #[test]
+    fn terminated_after_settled_sweep_retirement_reports_terminated() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(41)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        for _ in 0..=super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        }
+        let gauge = store.active_instance_count();
+        store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 41 }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(41).map(|r| r.state),
+            Some(ProcessInstanceState::Terminated)
+        );
+        assert_eq!(store.active_instance_count(), gauge);
+    }
+
+    /// #3707 review: a settled sweep retirement is not restorable by an
+    /// activation, but is still evictable.
+    #[test]
+    fn settled_sweep_retirement_is_not_restored_by_activation() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(42)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        for _ in 0..=super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        }
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 42,
+                element_instance_key: 902,
+                element_id: "late".to_string(),
+                scope: 42,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(42).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        ); // Evictable: a newer authoritative completion is kept, 42 is pruned.
+        store
+            .export(&[
+                &created_event(44),
+                &Event::ProcessInstanceCompleted { instance_key: 44 },
+            ])
+            .unwrap();
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 1);
+        assert!(store.process_instance(42).is_none());
+    }
+
+    /// #3707 review: a suspension projected after a sweep retirement is kept,
+    /// so the boot repair restores the row as Suspended (sweep -> suspend ->
+    /// boot repair), not Active.
+    #[test]
+    fn suspend_after_sweep_retirement_survives_boot_repair() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(43)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        store
+            .export(&[&Event::ProcessInstanceSuspended {
+                instance_key: 43,
+                at: 1_700_000_000_000,
+            }])
+            .unwrap();
+        // Still reads as the inferred terminal until restored.
+        assert_eq!(
+            store.process_instance(43).map(|r| r.state),
+            Some(ProcessInstanceState::Completed)
+        );
+        assert_eq!(store.restore_live_completed(&[43]), 1);
+        let row = store.process_instance(43).unwrap();
+        assert_eq!(row.state, ProcessInstanceState::Suspended);
+        assert_eq!(row.suspended_date_ms, Some(1_700_000_000_000));
+    }
+
+    /// #3707 review: a still-running instance whose wait outlasts several
+    /// sweeps (a five-minute polling timer vs. one-minute sweeps) stays
+    /// restorable: repeated absent sweeps short of the grace do not settle it.
+    #[test]
+    fn repeated_absent_sweeps_keep_retired_row_restorable() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store.export(&[&created_event(30)]).unwrap();
+        let none = std::collections::BTreeSet::new();
+        for _ in 0..6 {
+            store.reconcile_orphaned_active(&store.active_instance_candidates(), &none);
+        }
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 30,
+                element_instance_key: 901,
+                element_id: "waitPoll".to_string(),
+                scope: 30,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(30).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+    }
+
+    #[test]
+    fn terminal_pruning_spares_sweep_retired_rows_until_settled() {
+        use nanobpmn_engine_core::ProcessInstanceState;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &created_event(11),
+                &Event::ProcessInstanceCompleted { instance_key: 11 },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
+        // Only the authoritative completion (11) is evictable: keeping one spares it.
+        assert_eq!(store.prune_terminal_instances(1, 0).unwrap().count, 0);
+        let mut conn = store.conn.lock().unwrap();
+        let evicted = super::prune_oldest_terminal(
+            &mut conn,
+            10,
+            None,
+            &store.write_lock,
+            super::ARCHIVE_HOOK_MAX_BYTES,
+        )
+        .unwrap()
+        .count;
+        drop(conn);
+        assert_eq!(evicted, 1);
+        assert!(store.process_instance(11).is_none());
+        assert!(store.process_instance(10).is_some());
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 10,
+                element_instance_key: 900,
+                element_id: "waitPoll".to_string(),
+                scope: 10,
+                race: None,
+            }])
+            .unwrap();
+        assert_eq!(
+            store.process_instance(10).map(|r| r.state),
+            Some(ProcessInstanceState::Active)
+        );
+        // Once authoritatively settled, it is evictable again.
+        store
+            .export(&[&Event::ProcessInstanceCompleted { instance_key: 10 }])
+            .unwrap();
+        let mut conn = store.conn.lock().unwrap();
+        assert_eq!(
+            super::prune_oldest_terminal(
+                &mut conn,
+                10,
+                None,
+                &store.write_lock,
+                super::ARCHIVE_HOOK_MAX_BYTES
+            )
+            .unwrap()
+            .count,
+            1
+        );
+    }
+
+    /// #3707 review: restoring a swept instance reopens the incidents the
+    /// sweep closed (an outstanding incident on a parallel branch), on both
+    /// the activation path and the boot repair, but never one the engine
+    /// resolved.
+    #[test]
+    fn restoring_a_swept_instance_reopens_sweep_resolved_incidents() {
+        use nanobpmn_engine_core::{IncidentState, ProcessInstanceState};
+        let raised = |inc: u64, pi: u64| Event::IncidentRaised {
+            incident_key: inc,
+            instance_key: pi,
+            element_instance_key: inc + 1000,
+            element_id: "t".to_string(),
+            kind: nanobpmn_engine_core::IncidentKind::JobNoRetries,
+            reason: "boom".to_string(),
+            job_key: None,
+            created_at: 5,
+            redrive: None,
+        };
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &raised(1, 10),
+                &raised(2, 10),
+                &Event::IncidentResolved {
+                    incident_key: 2,
+                    instance_key: 10,
+                    job_key: None,
+                    resolved_at: 6,
+                    operation_reference: None,
+                },
+                &created_event(20),
+                &raised(3, 20),
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 2);
+        assert!(!store.process_instance(10).unwrap().has_incident);
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Resolved);
+
+        // Activation path.
+        store
+            .export(&[&Event::ElementActivating {
+                instance_key: 10,
+                element_instance_key: 900,
+                element_id: "waitPoll".to_string(),
+                scope: 10,
+                race: None,
+            }])
+            .unwrap();
+        let row = store.process_instance(10).unwrap();
+        assert_eq!(row.state, ProcessInstanceState::Active);
+        assert!(row.has_incident);
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Active);
+        assert_eq!(store.incident(2).unwrap().state, IncidentState::Resolved);
+
+        // Boot-repair path.
+        assert_eq!(store.restore_live_completed(&[20]), 1);
+        assert!(store.process_instance(20).unwrap().has_incident);
+        assert_eq!(store.incident(3).unwrap().state, IncidentState::Active);
+    }
+
+    /// #3724 review: settlement keeps the sweep's incident provenance, so a
+    /// settled retirement restored at boot (its key is live) reopens the
+    /// outstanding incident instead of reporting `hasIncident: false`.
+    #[test]
+    fn settled_sweep_retirement_restored_at_boot_reopens_incident() {
+        use nanobpmn_engine_core::{IncidentState, ProcessInstanceState};
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &Event::IncidentRaised {
+                    incident_key: 1,
+                    instance_key: 10,
+                    element_instance_key: 1001,
+                    element_id: "t".to_string(),
+                    kind: nanobpmn_engine_core::IncidentKind::JobNoRetries,
+                    reason: "boom".to_string(),
+                    job_key: None,
+                    created_at: 5,
+                    redrive: None,
+                },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
+        for _ in 0..super::SWEEP_SETTLE_STRIKES {
+            store.reconcile_orphaned_active(&[], &none);
+        }
+        let settled: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT sweep_retired FROM process_instances WHERE key = 10",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(settled, super::SWEEP_SETTLED);
+        assert_eq!(store.restore_live_completed(&[10]), 1);
+        let row = store.process_instance(10).unwrap();
+        assert_eq!(row.state, ProcessInstanceState::Active);
+        assert!(row.has_incident);
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Active);
+    }
+
+    /// #3707 review: an authoritative terminal event settles the sweep's
+    /// incident closures, so a later restore path never reopens them.
+    #[test]
+    fn terminal_event_settles_sweep_resolved_incidents() {
+        use nanobpmn_engine_core::IncidentState;
+        let store = ReadStore::open(None).unwrap();
+        store
+            .export(&[
+                &created_event(10),
+                &Event::IncidentRaised {
+                    incident_key: 1,
+                    instance_key: 10,
+                    element_instance_key: 1001,
+                    element_id: "t".to_string(),
+                    kind: nanobpmn_engine_core::IncidentKind::JobNoRetries,
+                    reason: "boom".to_string(),
+                    job_key: None,
+                    created_at: 5,
+                    redrive: None,
+                },
+            ])
+            .unwrap();
+        let none = std::collections::BTreeSet::new();
+        let candidates = store.active_instance_candidates();
+        assert_eq!(store.reconcile_orphaned_active(&candidates, &none), 1);
+        store
+            .export(&[&Event::ProcessInstanceTerminated { instance_key: 10 }])
+            .unwrap();
+        // Even a forced restore cannot reopen a settled closure.
+        {
+            let mut conn = store.conn.lock().unwrap();
+            let tx = conn.transaction().unwrap();
+            super::reopen_sweep_resolved_incidents(&tx, 10).unwrap();
+            tx.commit().unwrap();
+        }
+        assert_eq!(store.incident(1).unwrap().state, IncidentState::Resolved);
+    }
+
     #[test]
     fn reconcile_orphaned_active_retires_rows_absent_from_the_live_set() {
         use nanobpmn_engine_core::ProcessInstanceState;
@@ -23361,6 +24388,24 @@ mod definition_xml_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    #[test]
+    fn sweep_retired_pending_query_uses_the_partial_index() {
+        let store = super::ReadStore::open(None).unwrap();
+        let conn = store.conn.lock().unwrap();
+        let sql = format!("EXPLAIN QUERY PLAN {}", super::sweep_retired_pending_sql());
+        let mut stmt = conn.prepare(&sql).unwrap();
+        let plan = stmt
+            .query_map([], |r| r.get::<_, String>(3))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect::<Vec<_>>()
+            .join(" | ");
+        assert!(
+            plan.contains("idx_process_instances_sweep_retired"),
+            "sweep settle query must use the partial index, got: {plan}"
+        );
     }
 
     #[test]
@@ -37699,6 +38744,146 @@ mod open_wait_rows_tests {
                 ),
                 keys(want)
             );
+        }
+    }
+}
+
+/// #3707: an end event inside an embedded sub-process (one parallel branch)
+/// must not mark the process instance COMPLETED while a sibling branch's
+/// sub-process still runs.
+#[cfg(test)]
+mod embedded_subprocess_end_keeps_instance_active {
+    use std::collections::BTreeMap;
+
+    use nanobpmn_engine_core::{Command, Engine, Event, JobState, ProcessInstanceState, Value};
+
+    use super::ReadStore;
+
+    const XML: &str = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="p" isExecutable="true">
+        <bpmn:startEvent id="s" />
+        <bpmn:parallelGateway id="fork" />
+        <bpmn:subProcess id="n0">
+          <bpmn:startEvent id="n0_s" />
+          <bpmn:subProcess id="n0_w">
+            <bpmn:startEvent id="n0_ws" />
+            <bpmn:parallelGateway id="n0_wfork" />
+            <bpmn:serviceTask id="n0_task">
+              <bpmn:extensionElements><zeebe:taskDefinition type="work" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:endEvent id="n0_wend"><bpmn:terminateEventDefinition /></bpmn:endEvent>
+            <bpmn:intermediateCatchEvent id="n0_be">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT1H</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:endEvent id="n0_beend" />
+            <bpmn:sequenceFlow id="n0_wf" sourceRef="n0_ws" targetRef="n0_wfork" />
+            <bpmn:sequenceFlow id="n0_w0" sourceRef="n0_wfork" targetRef="n0_task" />
+            <bpmn:sequenceFlow id="n0_wl" sourceRef="n0_wfork" targetRef="n0_be" />
+            <bpmn:sequenceFlow id="n0_w1" sourceRef="n0_task" targetRef="n0_wend" />
+            <bpmn:sequenceFlow id="n0_w2" sourceRef="n0_be" targetRef="n0_beend" />
+          </bpmn:subProcess>
+          <bpmn:endEvent id="n0_end" />
+          <bpmn:sequenceFlow id="n0_f1" sourceRef="n0_s" targetRef="n0_w" />
+          <bpmn:sequenceFlow id="n0_f2" sourceRef="n0_w" targetRef="n0_end" />
+        </bpmn:subProcess>
+        <bpmn:subProcess id="n9">
+          <bpmn:startEvent id="n9_s" />
+          <bpmn:subProcess id="n9_probeLoop">
+            <bpmn:startEvent id="n9_ls" />
+            <bpmn:exclusiveGateway id="n9_merge" />
+            <bpmn:serviceTask id="n9_probe">
+              <bpmn:extensionElements><zeebe:taskDefinition type="probe" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:exclusiveGateway id="n9_done" default="n9_again" />
+            <bpmn:intermediateCatchEvent id="n9_waitPoll">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT5M</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:endEvent id="n9_lend" />
+            <bpmn:sequenceFlow id="n9_l1" sourceRef="n9_ls" targetRef="n9_merge" />
+            <bpmn:sequenceFlow id="n9_l2" sourceRef="n9_merge" targetRef="n9_probe" />
+            <bpmn:sequenceFlow id="n9_l3" sourceRef="n9_probe" targetRef="n9_done" />
+            <bpmn:sequenceFlow id="n9_yes" sourceRef="n9_done" targetRef="n9_lend">
+              <bpmn:conditionExpression>=ready = true</bpmn:conditionExpression>
+            </bpmn:sequenceFlow>
+            <bpmn:sequenceFlow id="n9_again" sourceRef="n9_done" targetRef="n9_waitPoll" />
+            <bpmn:sequenceFlow id="n9_l4" sourceRef="n9_waitPoll" targetRef="n9_merge" />
+          </bpmn:subProcess>
+          <bpmn:endEvent id="n9_end" />
+          <bpmn:sequenceFlow id="n9_f1" sourceRef="n9_s" targetRef="n9_probeLoop" />
+          <bpmn:sequenceFlow id="n9_f2" sourceRef="n9_probeLoop" targetRef="n9_end" />
+        </bpmn:subProcess>
+        <bpmn:parallelGateway id="join" />
+        <bpmn:endEvent id="e" />
+        <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="fork" />
+        <bpmn:sequenceFlow id="f2" sourceRef="fork" targetRef="n0" />
+        <bpmn:sequenceFlow id="f3" sourceRef="fork" targetRef="n9" />
+        <bpmn:sequenceFlow id="f4" sourceRef="n0" targetRef="join" />
+        <bpmn:sequenceFlow id="f5" sourceRef="n9" targetRef="join" />
+        <bpmn:sequenceFlow id="f6" sourceRef="join" targetRef="e" />
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+    fn state_of(store: &ReadStore, inst: u64) -> ProcessInstanceState {
+        store
+            .process_instances()
+            .into_iter()
+            .find(|p| p.key == inst)
+            .unwrap()
+            .state
+    }
+
+    #[test]
+    fn instance_stays_active_after_one_branch_subprocess_ends() {
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(XML)
+            .unwrap()
+            .remove(0);
+        let mut engine = Engine::new();
+        let store = ReadStore::open(None).unwrap();
+        let export = |evs: Vec<Event>| {
+            let refs: Vec<&Event> = evs.iter().collect();
+            store.export(&refs).unwrap();
+        };
+        export(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        export(engine.apply_command(Command::create_instance("p")).unwrap());
+        let inst = *engine.state().instances.keys().next().unwrap();
+        let mut now = 0u64;
+        for round in 0..4 {
+            for ty in ["work", "probe"] {
+                let evs = engine
+                    .apply_command(Command::activate_jobs(ty, "w", 10, 600_000, 1))
+                    .unwrap();
+                let keys: Vec<u64> = engine
+                    .state()
+                    .jobs
+                    .values()
+                    .filter(|j| j.job_type == ty && j.state == JobState::Activated)
+                    .map(|j| j.key)
+                    .collect();
+                export(evs);
+                for k in keys {
+                    let mut vars = BTreeMap::new();
+                    vars.insert("ready".to_string(), Value::Bool(false));
+                    export(
+                        engine
+                            .apply_command(Command::complete_job_with(k, vars))
+                            .unwrap(),
+                    );
+                    assert_eq!(
+                        engine.state().instances[&inst].state,
+                        ProcessInstanceState::Active,
+                        "engine, round {round} after {ty}"
+                    );
+                    assert_eq!(
+                        state_of(&store, inst),
+                        ProcessInstanceState::Active,
+                        "read model, round {round} after {ty}"
+                    );
+                }
+            }
+            now += 301_000;
+            export(engine.trigger_timers(now));
+            assert_eq!(state_of(&store, inst), ProcessInstanceState::Active);
         }
     }
 }

@@ -2622,6 +2622,7 @@ async fn handle_client_frame_body(
             time_to_live,
             message_id,
             deadline,
+            synchronous_correlation,
         } => {
             // Only an OMITTED key selects the minting path: a present but
             // unparseable key is a corrupt publication identity and must be
@@ -2641,6 +2642,7 @@ async fn handle_client_frame_body(
             let crate::LocalPublish {
                 message_key,
                 instance,
+                correlated,
                 deadline: message_deadline,
                 failed: local_failed,
                 rejected,
@@ -2659,6 +2661,7 @@ async fn handle_client_frame_body(
                         time_to_live,
                         message_id,
                         deadline,
+                        synchronous_correlation,
                     },
                 )
                 .await
@@ -2705,6 +2708,9 @@ async fn handle_client_frame_body(
                     // The buffered publication's absolute deadline (#1943
                     // review), so the originator's partition-0 delivery keeps it.
                     (crate::PEER_MESSAGE_DEADLINE_FIELD): message_deadline.map(|d| d.to_string()),
+                    // Delivery including a dispatched start (#3454), so the
+                    // originator never reports a later refusal as definite.
+                    (crate::PEER_MESSAGE_CORRELATED_FIELD): correlated,
                 })),
             });
         }
@@ -5512,6 +5518,7 @@ mod registry_tests {
         let registry = Registry::new();
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, business_id: String| ClientFrame::PublishMessage {
+            synchronous_correlation: false,
             corr,
             name: "m".into(),
             correlation_key: "k".into(),
@@ -5562,6 +5569,7 @@ mod registry_tests {
         let registry = Registry::new();
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, message_key: Option<String>| ClientFrame::PublishMessage {
+            synchronous_correlation: false,
             corr,
             name: "m".into(),
             correlation_key: "k".into(),
@@ -5608,6 +5616,7 @@ mod registry_tests {
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, time_to_live: Option<u64>, message_id: Option<&str>| {
             ClientFrame::PublishMessage {
+                synchronous_correlation: false,
                 corr,
                 name: "m".into(),
                 correlation_key: "k".into(),

@@ -649,7 +649,7 @@ impl Engine {
                     && (with_lease || job.lease_token.is_none())
                     // A suspended instance makes no progress: its jobs are
                     // not activatable until it is resumed (Camunda parity).
-                    && !self.instance_is_halted(job.instance_key)
+                    && !self.element_is_halted(job.instance_key, job.element_instance_key)
             })
         };
         // Ready set: already in activation order, so its first `max_jobs`

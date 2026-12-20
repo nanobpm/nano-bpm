@@ -16947,6 +16947,7 @@ mod tests {
         for i in 0..5 {
             journal
                 .apply_synced(Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: format!("nobody-{i}"),
                     correlation_key: "c".into(),
                     variables: BTreeMap::new(),
@@ -19539,5 +19540,128 @@ mod start_admission_tests {
             "fires once pressure clears: {events:?}"
         );
         assert!(!journal.has_due_timers(u64::MAX), "one-shot fired");
+    }
+}
+
+/// #3707: a running instance whose first parallel branch's embedded
+/// sub-process has ended, while a sibling sub-process polls on a timer, must
+/// stay in the engine's live set through every spill/rehydrate cycle — the
+/// read model retires any `Active` row absent from it as `Completed`.
+#[cfg(test)]
+mod issue_3707_live_set {
+    use std::{collections::BTreeMap, sync::Arc};
+
+    use nanobpmn_engine_core::{Command, Event, Key, Value};
+
+    use super::Journal;
+
+    const XML: &str = r#"<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+      <bpmn:process id="p" isExecutable="true">
+        <bpmn:startEvent id="s" />
+        <bpmn:parallelGateway id="fork" />
+        <bpmn:subProcess id="n0">
+          <bpmn:startEvent id="n0_s" />
+          <bpmn:serviceTask id="n0_work">
+            <bpmn:extensionElements><zeebe:taskDefinition type="work" /></bpmn:extensionElements>
+          </bpmn:serviceTask>
+          <bpmn:endEvent id="n0_end" />
+          <bpmn:sequenceFlow id="n0_f1" sourceRef="n0_s" targetRef="n0_work" />
+          <bpmn:sequenceFlow id="n0_f2" sourceRef="n0_work" targetRef="n0_end" />
+        </bpmn:subProcess>
+        <bpmn:subProcess id="n9">
+          <bpmn:startEvent id="n9_s" />
+          <bpmn:subProcess id="n9_probeLoop">
+            <bpmn:startEvent id="n9_ls" />
+            <bpmn:exclusiveGateway id="n9_merge" />
+            <bpmn:serviceTask id="n9_probe">
+              <bpmn:extensionElements><zeebe:taskDefinition type="probe" /></bpmn:extensionElements>
+            </bpmn:serviceTask>
+            <bpmn:exclusiveGateway id="n9_done" default="n9_again" />
+            <bpmn:intermediateCatchEvent id="n9_waitPoll">
+              <bpmn:timerEventDefinition><bpmn:timeDuration>PT5M</bpmn:timeDuration></bpmn:timerEventDefinition>
+            </bpmn:intermediateCatchEvent>
+            <bpmn:endEvent id="n9_lend" />
+            <bpmn:sequenceFlow id="n9_l1" sourceRef="n9_ls" targetRef="n9_merge" />
+            <bpmn:sequenceFlow id="n9_l2" sourceRef="n9_merge" targetRef="n9_probe" />
+            <bpmn:sequenceFlow id="n9_l3" sourceRef="n9_probe" targetRef="n9_done" />
+            <bpmn:sequenceFlow id="n9_yes" sourceRef="n9_done" targetRef="n9_lend">
+              <bpmn:conditionExpression>=ready = true</bpmn:conditionExpression>
+            </bpmn:sequenceFlow>
+            <bpmn:sequenceFlow id="n9_again" sourceRef="n9_done" targetRef="n9_waitPoll" />
+            <bpmn:sequenceFlow id="n9_l4" sourceRef="n9_waitPoll" targetRef="n9_merge" />
+          </bpmn:subProcess>
+          <bpmn:endEvent id="n9_end" />
+          <bpmn:sequenceFlow id="n9_f1" sourceRef="n9_s" targetRef="n9_probeLoop" />
+          <bpmn:sequenceFlow id="n9_f2" sourceRef="n9_probeLoop" targetRef="n9_end" />
+        </bpmn:subProcess>
+        <bpmn:parallelGateway id="join" />
+        <bpmn:endEvent id="e" />
+        <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="fork" />
+        <bpmn:sequenceFlow id="f2" sourceRef="fork" targetRef="n0" />
+        <bpmn:sequenceFlow id="f3" sourceRef="fork" targetRef="n9" />
+        <bpmn:sequenceFlow id="f4" sourceRef="n0" targetRef="join" />
+        <bpmn:sequenceFlow id="f5" sourceRef="n9" targetRef="join" />
+        <bpmn:sequenceFlow id="f6" sourceRef="join" targetRef="e" />
+      </bpmn:process>
+    </bpmn:definitions>"#;
+
+    fn assert_live(journal: &Journal, inst: Key, at: &str) {
+        let mut live = std::collections::BTreeSet::new();
+        journal.collect_live_instance_keys(&mut live);
+        assert!(
+            live.contains(&inst),
+            "{at}: running instance missing from the live set"
+        );
+    }
+
+    #[test]
+    fn running_instance_stays_live_across_spill_cycles() {
+        let mut journal = Journal::in_memory();
+        let store = Arc::new(crate::varspill::VarSpillStore::open(None).expect("store"));
+        journal.set_cold_spill(store, 1, 0);
+        let def = nanobpmn_engine_core::bpmn::parse_bpmn(XML)
+            .unwrap()
+            .remove(0);
+        let _ = journal.apply_synced(Command::DeployProcess(def)).unwrap();
+        let events = journal.apply_synced(Command::create_instance("p")).unwrap();
+        let inst = events.iter().find_map(|e| e.instance_key()).unwrap();
+        let mut now = 0u64;
+        for round in 0..4 {
+            for ty in ["work", "probe"] {
+                journal.force_cold_spill_all();
+                assert_live(&journal, inst, &format!("round {round} before {ty}"));
+                let evs = journal
+                    .apply_synced(Command::activate_jobs(ty, "w", 10, 600_000, 1))
+                    .unwrap();
+                let keys: Vec<Key> = evs
+                    .iter()
+                    .filter_map(|e| match e {
+                        Event::JobActivated { job_key, .. } => Some(*job_key),
+                        _ => None,
+                    })
+                    .collect();
+                for k in keys {
+                    journal.force_cold_spill_all();
+                    let mut vars = BTreeMap::new();
+                    vars.insert("ready".to_string(), Value::Bool(false));
+                    let evs = journal
+                        .apply_synced(Command::complete_job_with(k, vars))
+                        .unwrap();
+                    assert!(
+                        !evs.iter()
+                            .any(|e| matches!(e, Event::ProcessInstanceCompleted { .. })),
+                        "round {round} {ty}: engine completed the instance"
+                    );
+                    assert_live(&journal, inst, &format!("round {round} after {ty}"));
+                    journal.force_cold_spill_all();
+                    assert_live(&journal, inst, &format!("round {round} after {ty} spill"));
+                }
+            }
+            now += 301_000;
+            journal.force_cold_spill_all();
+            let _ = journal.trigger_timers(now).unwrap();
+            assert_live(&journal, inst, &format!("round {round} after timer"));
+        }
     }
 }

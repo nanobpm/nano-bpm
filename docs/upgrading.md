@@ -26,9 +26,9 @@ in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
 that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
 request field on job commands is still accepted.
 
-## Cluster version 16: ordered configuration distribution (#3606)
+## Cluster version 17: ordered configuration distribution (#3606)
 
-The release that ships #3606 bumps the supported cluster version to **16**
+The release that ships #3606 bumps the supported cluster version to **17**
 (`CLUSTER_VERSION_CONFIG_DISTRIBUTION`, capability
 `config-distribution-v1`). Distributed copies of cluster variables and global
 task listeners now carry an authoritative revision, and partition 0
@@ -38,13 +38,24 @@ revision and apply a copy last-writer-wins.
 - **While any member runs the previous release**, the transport does not
   replicate a distribution-carrying entry to it.
 - **An entry carrying a distribution** (a revisioned copy or an
-  acknowledgement) carries cluster version 16. Other entries keep their
+  acknowledgement) carries cluster version 17. Other entries keep their
   previous stamp.
 - **Entries already in the log** keep their previous shape on replay.
 
 After the first such entry commits, a previous-release binary refuses to
 start on that log instead of silently losing the ordering. Roll the whole
 cluster forward.
+
+## Cluster version 16: synchronous message correlation authorization (#3454)
+
+The release that ships #3454 bumps the supported cluster version to **16**
+(`CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ`, capability
+`message-correlation-authz-v1`). `POST /messages/correlation` is authorized
+against the process it matches, not as a publication. The leader replicates
+such a correlation only once every member advertises the capability, and the
+entry carries cluster version 16. After the first one commits, a
+previous-release binary refuses to start on that log instead of replaying it
+under the publication permission. Roll the whole cluster forward.
 
 ## Cluster version 13: reused definition on identical redeployment (#3080)
 
