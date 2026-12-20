@@ -27,6 +27,7 @@ fn pending_server(name: &str, key: &str) -> (ServerImpl, crate::publication_gate
             correlation_key: key.into(),
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 4,
+            process_id: None,
         }])
         .expect("an opening registers");
     (server, guard)

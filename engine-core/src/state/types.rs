@@ -2486,6 +2486,17 @@ pub struct MessageSubscription {
         serde(default, skip_serializing_if = "Option::is_none")
     )]
     pub start_message_key: Option<Key>,
+    /// The subscribing instance's BPMN process id (#3595), so the message
+    /// partition can authorize a synchronous correlation against it while
+    /// the instance lives on another partition. `None` on a record written
+    /// before #3595 or routed while a peer lacked the capability (the
+    /// check then fails closed to a wildcard grant). Additive
+    /// (`serde(default)`, omitted when `None`).
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "Option::is_none")
+    )]
+    pub process_id: Option<String>,
     /// The buffered delivery this (message-partition, canonical) subscription
     /// sent to a REMOTE instance and is awaiting the instance partition's
     /// acknowledgement for (#1949, Zeebe `CORRELATING`): the in-flight

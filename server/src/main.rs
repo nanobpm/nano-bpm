@@ -3741,6 +3741,7 @@ fn pending_subscription_opens_from_journals(
                 kind: sub.kind.clone(),
                 delivery_key: sub.key,
                 start_message_key: sub.start_message_key,
+                process_id: sub.process_id.clone(),
             });
         }
     }
@@ -15086,7 +15087,8 @@ impl ServerImpl {
         let mut work: std::collections::VecDeque<Event> = events.into();
         let mut all_delivered = true;
         while let Some(event) = work.pop_front() {
-            let Some((target, command)) = Self::route_event(&event, num_partitions) else {
+            let Some((target, command)) = self.route_event_gated(&event, num_partitions).await
+            else {
                 continue;
             };
             self.failed_opens.note_routing(&event);
@@ -15376,6 +15378,32 @@ impl ServerImpl {
         } else {
             1
         }
+    }
+
+    /// [`Self::route_event`] under the rolling-upgrade gate of the canonical
+    /// subscription's process id (#3595): the id rides on a routed open only
+    /// while every peer advertises
+    /// [`FEATURE_SUBSCRIPTION_PROCESS_ID`](nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID),
+    /// so every replica of the message partition records the same subscription
+    /// (an open without it fails closed to a wildcard grant).
+    async fn route_event_gated(
+        &self,
+        event: &Event,
+        num_partitions: u64,
+    ) -> Option<(u64, Command)> {
+        let (target, mut command) = Self::route_event(event, num_partitions)?;
+        if let Command::OpenMessageSubscription { process_id, .. } = &mut command
+            && process_id.is_some()
+            && !self
+                .peers
+                .all_peers_support(
+                    nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID,
+                )
+                .await
+        {
+            *process_id = None;
+        }
+        Some((target, command))
     }
 
     /// Derives the `(target partition, command)` a cross-partition follow-up event
@@ -16035,7 +16063,7 @@ impl ServerImpl {
         operation_reference: Option<i64>,
     ) -> (u16, String) {
         let num_partitions = self.engine.topology().num_partitions;
-        let Some((target, command)) = Self::route_event(&event, num_partitions) else {
+        let Some((target, command)) = self.route_event_gated(&event, num_partitions).await else {
             return (400, "event is not a routable subscription follow-up".into());
         };
         match self
