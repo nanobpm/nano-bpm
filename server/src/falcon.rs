@@ -86,6 +86,21 @@ const REAPER_INTERVAL_MS: u64 = 5_000;
 const DEFAULT_JOB_LOCK_MS: u64 = 60_000;
 /// Bound on the per-connection outbound frame buffer (slow-consumer guard).
 const OUTBOUND_CHANNEL_CAP: usize = 1024;
+
+/// Bound on correlated replies parked waiting for writer room on one
+/// connection (#3899). A reader that keeps writing commands but stops reading
+/// replies is closed past this bound, never answered by a dropped result.
+const REPLY_OVERFLOW_CAP: usize = 4096;
+
+/// Whether `frame` answers a caller's correlated request (#3899) and so must
+/// never be dropped by the slow-consumer guard.
+fn is_correlated_reply(frame: &ServerFrame) -> bool {
+    match frame {
+        ServerFrame::CommandResult { corr, .. } => *corr != 0,
+        ServerFrame::CommandResultSlice { .. } => true,
+        _ => false,
+    }
+}
 /// Default global cap on concurrently open public `/falcon` connections
 /// (#2302). Overridable via `NANOBPMN_FALCON_MAX_CONNECTIONS`.
 const DEFAULT_MAX_CONNECTIONS: usize = 4096;
@@ -299,16 +314,65 @@ struct Connection {
     last_seen_ms: AtomicU64,
     /// Fired to break the reader loop when the connection is reaped as a phantom.
     shutdown: Notify,
+    /// Correlated replies currently waiting for writer room because the
+    /// outbound buffer was full when they were sent (#3899). Bounded by
+    /// [`REPLY_OVERFLOW_CAP`]; past it the connection is closed rather than a
+    /// result dropped.
+    reply_overflow: Arc<AtomicUsize>,
 }
 
 impl Connection {
-    /// Enqueues a server frame, dropping it if the socket buffer is full (a slow
-    /// consumer) or the connection is gone. Returns whether it was enqueued.
+    /// Enqueues a server frame. An uncorrelated frame (a push, heartbeat or
+    /// credit grant) is dropped if the socket buffer is full (a slow consumer)
+    /// or the connection is gone; it is re-sent or self-heals later.
+    ///
+    /// A correlated reply (`CommandResult` / `CommandResultSlice` with a
+    /// non-zero `corr`) is NEVER silently dropped (#3899): the caller is
+    /// waiting on it and cannot tell "applied" from "not applied" without it.
+    /// On a full buffer it waits for writer room on a detached task; if more
+    /// than [`REPLY_OVERFLOW_CAP`] replies are already waiting (a client that
+    /// stopped reading), the connection is closed so the client observes a
+    /// disconnect instead of a missing result. Returns whether the frame was
+    /// enqueued or handed to the overflow task.
     fn send(&self, frame: ServerFrame) -> bool {
         if self.closed.load(Ordering::Relaxed) {
             return false;
         }
-        self.tx.try_send(frame).is_ok()
+        let frame = match self.tx.try_send(frame) {
+            Ok(()) => return true,
+            Err(mpsc::error::TrySendError::Closed(_)) => return false,
+            Err(mpsc::error::TrySendError::Full(frame)) => frame,
+        };
+        if !is_correlated_reply(&frame) {
+            return false;
+        }
+        self.send_reply_overflow(frame)
+    }
+
+    /// The full-buffer path of a correlated reply (see [`send`](Self::send)).
+    fn send_reply_overflow(&self, frame: ServerFrame) -> bool {
+        let pending = self.reply_overflow.fetch_add(1, Ordering::AcqRel);
+        let runtime = tokio::runtime::Handle::try_current();
+        let (true, Ok(runtime)) = (pending < REPLY_OVERFLOW_CAP, runtime) else {
+            self.reply_overflow.fetch_sub(1, Ordering::AcqRel);
+            crate::metrics::record_stream_frame("reply_overflow_close");
+            tracing::warn!(
+                conn = self.id,
+                pending,
+                "falcon: correlated replies backed up past the overflow bound; closing the connection rather than dropping a command result"
+            );
+            self.closed.store(true, Ordering::Relaxed);
+            self.shutdown.notify_one();
+            return false;
+        };
+        crate::metrics::record_stream_frame("reply_overflow");
+        let tx = self.tx.clone();
+        let overflow = self.reply_overflow.clone();
+        runtime.spawn(async move {
+            let _ = tx.send(frame).await;
+            overflow.fetch_sub(1, Ordering::AcqRel);
+        });
+        true
     }
 
     /// Delivers the reply to an already-committed write (#3690): waits for
@@ -1081,6 +1145,7 @@ async fn handle_socket(
         disconnected: tokio::sync::watch::channel(false).0,
         wants_redispatch: Arc::new(AtomicBool::new(false)),
         last_seen_ms: AtomicU64::new(now_millis()),
+        reply_overflow: Arc::new(AtomicUsize::new(0)),
         shutdown: Notify::new(),
     });
     registry.register(conn.clone());
@@ -4938,6 +5003,7 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)
@@ -5089,6 +5155,7 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         })
     }
@@ -5117,6 +5184,7 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
 
@@ -5447,9 +5515,69 @@ mod registry_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)
+    }
+
+    /// #3899: a correlated `CommandResult` is never dropped by a full outbound
+    /// buffer. Under a large drain the dispatcher keeps the buffer full of
+    /// activations, so a reply that went through the drop-on-full path (e.g. a
+    /// timed-out job command's 503 for a command that applied later) was lost
+    /// and the worker saw "no commandResult; outcome unknown".
+    #[tokio::test]
+    async fn correlated_command_result_survives_a_full_outbound_buffer() {
+        let (conn, mut rx) = test_connection_with_rx(77, 2);
+        assert!(conn.send(ServerFrame::Heartbeat));
+        assert!(conn.send(ServerFrame::Heartbeat));
+        // Buffer full: an uncorrelated frame is shed (slow-consumer guard)...
+        assert!(!conn.send(ServerFrame::Heartbeat));
+        // ...but a correlated command result is still delivered.
+        conn.send(ServerFrame::CommandResult {
+            corr: 9,
+            status: 503,
+            body: None,
+        });
+        let mut got = false;
+        for _ in 0..3 {
+            match tokio::time::timeout(Duration::from_secs(5), rx.recv()).await {
+                Ok(Some(ServerFrame::CommandResult { corr: 9, .. })) => {
+                    got = true;
+                    break;
+                }
+                Ok(Some(_)) => {}
+                _ => break,
+            }
+        }
+        assert!(got, "the correlated reply was dropped by a full buffer");
+        assert!(!conn.closed.load(Ordering::Relaxed));
+    }
+
+    /// #3899: when a client stops reading so long that overflowed replies pile
+    /// up past the bound, the connection is closed (the client sees the
+    /// disconnect) instead of silently dropping a result.
+    #[tokio::test]
+    async fn reply_overflow_past_the_bound_closes_the_connection() {
+        let (conn, _rx) = test_connection_with_rx(78, 1);
+        assert!(conn.send(ServerFrame::Heartbeat));
+        for corr in 1..=(REPLY_OVERFLOW_CAP as u64) {
+            assert!(conn.send(ServerFrame::CommandResult {
+                corr,
+                status: 200,
+                body: None,
+            }));
+        }
+        assert!(!conn.closed.load(Ordering::Relaxed));
+        assert!(!conn.send(ServerFrame::CommandResult {
+            corr: u64::MAX,
+            status: 200,
+            body: None,
+        }));
+        assert!(
+            conn.closed.load(Ordering::Relaxed),
+            "overflow must close, not drop"
+        );
     }
 
     #[tokio::test(start_paused = true)]
@@ -7938,6 +8066,7 @@ mod limits_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)
@@ -9012,6 +9141,7 @@ mod subscription_caller_tests {
             disconnected: tokio::sync::watch::channel(false).0,
             wants_redispatch: Arc::new(AtomicBool::new(false)),
             last_seen_ms: AtomicU64::new(0),
+            reply_overflow: Arc::new(AtomicUsize::new(0)),
             shutdown: Notify::new(),
         });
         (conn, rx)
