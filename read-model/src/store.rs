@@ -8432,6 +8432,14 @@ impl ReadStore {
     }
 
     fn event_waits_scoped(&self, instance: Option<Key>) -> Vec<EventWaitRow> {
+        self.event_waits_counted(instance).0
+    }
+
+    /// The open event waits (of one instance, or all) plus the number of raw
+    /// SQL rows read — counted **before** rows with an unrecognised
+    /// `wait_type` are dropped, so a scanned-row metric reports what was
+    /// actually read (#3830 review).
+    pub fn event_waits_counted(&self, instance: Option<Key>) -> (Vec<EventWaitRow>, usize) {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let filter = instance_filter(instance);
         let mut stmt = conn
@@ -8445,7 +8453,14 @@ impl ReadStore {
                 map_event_wait,
             )
             .or_corrupt("query event_waits");
-        rows.filter_map(|r| r.ok().flatten()).collect()
+        let mut read = 0usize;
+        let waits = rows
+            .filter_map(|r| {
+                read = read.saturating_add(1);
+                r.ok().flatten()
+            })
+            .collect();
+        (waits, read)
     }
 
     /// All correlated (historical) message subscriptions in this shard.
@@ -34369,6 +34384,27 @@ mod history_deletion_tests {
         assert!(store.user_tasks_of_instance(20).is_empty());
         assert!(store.element_instances_of_instance(20).is_empty());
         assert!(store.message_subscriptions_of_instance(20).is_empty());
+    }
+
+    /// #3830 review: the counted event-wait reader counts every raw row read,
+    /// including ones with an unrecognised `wait_type` it drops.
+    #[test]
+    fn event_waits_counted_includes_unrecognised_wait_types() {
+        let store = ReadStore::open(None).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO event_waits (wait_key, wait_type, instance_key, \
+                 element_instance_key, element_id, detail) VALUES \
+                 (1, 'LEGACY', 10, 11, 't', ''), (2, 'LEGACY', 20, 21, 't', ''), \
+                 (3, 'TIMER', 20, 22, 't', '')",
+            )
+            .unwrap();
+        }
+        let (all, read) = store.event_waits_counted(None);
+        assert_eq!((all.len(), read), (1, 3));
+        let (one, read) = store.event_waits_counted(Some(20));
+        assert_eq!((one.len(), read), (1, 2));
     }
 
     /// #3206 review: a still-running instance is not in the terminal
