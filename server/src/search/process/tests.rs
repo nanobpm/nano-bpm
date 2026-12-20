@@ -1,0 +1,405 @@
+//! Differential tests (ADR 0073, epic #3641): the process-family searches on
+//! the query layer return exactly the in-memory reference's items, order and
+//! cursor pages for every declared filter operator and sort.
+#![allow(clippy::unwrap_used, clippy::expect_used, reason = "test module")]
+
+use nanobpmn_engine_core::Event;
+
+use super::*;
+
+fn xml(id: &str) -> String {
+    format!(
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="d" targetNamespace="t">
+  <bpmn:process id="{id}" isExecutable="true">
+    <bpmn:startEvent id="s"/>
+  </bpmn:process>
+</bpmn:definitions>"#
+    )
+}
+
+/// Instances 1..=40 over definitions a/b/c, mixed states and start dates.
+async fn seeded() -> ServerImpl {
+    let server = ServerImpl::default();
+    // `ServerImpl::default` seeds the `demo` definition through a detached
+    // commit whose projection lands asynchronously; wait for it so the
+    // fixture is fixed before any comparison reads it.
+    let mut waited = 0;
+    while !server
+        .store
+        .process_definitions()
+        .iter()
+        .any(|d| d.process_id == "demo")
+    {
+        assert!(waited < 5000, "demo definition never projected");
+        tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+        waited += 1;
+    }
+    let shard = &server.store.shards()[0].1;
+    let mut events: Vec<Event> = Vec::new();
+    let defs = [
+        ("a", 1, 101u64),
+        ("a", 2, 102),
+        ("b", 1, 103),
+        ("c", 1, 104),
+        ("c", 2, 105),
+        ("c", 3, 106),
+    ];
+    for (i, (id, version, key)) in defs.iter().enumerate() {
+        events.push(Event::ProcessDeployed {
+            deployment_key: 900 + i as u64,
+            process_definition_key: *key,
+            version: *version,
+            process: parse_bpmn(&xml(id)).unwrap().remove(0),
+        });
+    }
+    for k in 1u64..=40 {
+        let (id, version, def) = defs[(k as usize * 7) % defs.len()];
+        events.push(Event::ProcessInstanceCreated {
+            instance_key: k,
+            process_id: id.to_string(),
+            variables: std::collections::BTreeMap::new(),
+            // Duplicated start dates exercise the key tiebreak.
+            created_at: 1_700_000_000_000 + (k % 9) * 1000,
+            tags: Vec::new(),
+            business_id: None,
+            process_definition_key: def,
+            version,
+            parent_process_instance_key: None,
+            parent_element_instance_key: None,
+        });
+        match k % 5 {
+            0 => events.push(Event::ProcessInstanceCompleted { instance_key: k }),
+            1 => events.push(Event::ProcessInstanceTerminated { instance_key: k }),
+            2 => events.push(Event::ProcessInstanceSuspended {
+                instance_key: k,
+                at: 1_700_000_900_000,
+            }),
+            3 if k % 3 == 0 => events.push(Event::ProcessInstanceTerminating { instance_key: k }),
+            _ => {}
+        }
+    }
+    let refs: Vec<&Event> = events.iter().collect();
+    shard.export(&refs).unwrap();
+    server
+}
+
+fn cursor_page(
+    after: Option<String>,
+    before: Option<String>,
+    limit: u16,
+) -> models::SearchQueryPageRequest {
+    match before {
+        Some(b) => models::SearchQueryPageRequest::CursorBackwardPagination(
+            models::CursorBackwardPagination {
+                before: Some(b),
+                limit: Some(limit),
+            },
+        ),
+        None => models::SearchQueryPageRequest::CursorForwardPagination(
+            models::CursorForwardPagination {
+                after,
+                limit: Some(limit),
+            },
+        ),
+    }
+}
+
+fn cursor_str(c: &types::Nullable<String>) -> Option<String> {
+    match c {
+        types::Nullable::Present(s) => Some(s.clone()),
+        types::Nullable::Null => None,
+    }
+}
+
+async fn instances(
+    server: &ServerImpl,
+    q: models::ProcessInstanceSearchQuery,
+) -> models::ProcessInstanceSearchQueryResult {
+    match server.search_process_instances_impl(&Some(q)).await {
+        Ok(apis::process_instance::SearchProcessInstancesResponse::Status200_TheProcessInstanceSearchResult(r)) => r,
+        other => panic!("expected 200, got {other:?}"),
+    }
+}
+
+/// Walks every page forward, then backward from the last page, and checks
+/// both walks reproduce the reference order.
+async fn check_instances(
+    server: &ServerImpl,
+    filter: Option<models::ProcessInstanceFilter>,
+    sort: Option<Vec<models::ProcessInstanceSearchQuerySortRequest>>,
+) {
+    let all = models::ProcessInstanceSearchQuery {
+        filter: filter.clone(),
+        sort: sort.clone(),
+        page: Some(cursor_page(None, None, 1000)),
+    };
+    let expected: Vec<String> = nanobpmn_search::process_instance::search_process_instances(
+        &server.read_source(),
+        Some(&all),
+    )
+    .unwrap()
+    .items
+    .into_iter()
+    .map(|i| i.process_instance_key.0)
+    .collect();
+    let label = format!("{filter:?} {sort:?}");
+
+    let mut got = Vec::new();
+    let mut after = None;
+    let mut pages = Vec::new();
+    loop {
+        let r = instances(
+            server,
+            models::ProcessInstanceSearchQuery {
+                filter: filter.clone(),
+                sort: sort.clone(),
+                page: Some(cursor_page(after.clone(), None, 3)),
+            },
+        )
+        .await;
+        if r.items.is_empty() {
+            break;
+        }
+        if after.is_none() && r.items.len() < 3 {
+            assert_eq!(r.page.total_items, expected.len() as i64, "{label}");
+            assert!(!r.page.has_more_total_items, "{label}");
+        }
+        assert!(r.page.total_items >= r.items.len() as i64, "{label}");
+        got.extend(r.items.iter().map(|i| i.process_instance_key.0.clone()));
+        after = cursor_str(&r.page.end_cursor);
+        pages.push(r);
+    }
+    assert_eq!(got, expected, "forward walk: {label}");
+
+    let mut back = Vec::new();
+    if let Some(last) = pages.last() {
+        let mut before = cursor_str(&last.page.start_cursor);
+        back.extend(
+            last.items
+                .iter()
+                .rev()
+                .map(|i| i.process_instance_key.0.clone()),
+        );
+        while let Some(b) = before.clone() {
+            let r = instances(
+                server,
+                models::ProcessInstanceSearchQuery {
+                    filter: filter.clone(),
+                    sort: sort.clone(),
+                    page: Some(cursor_page(None, Some(b), 3)),
+                },
+            )
+            .await;
+            if r.items.is_empty() {
+                break;
+            }
+            back.extend(
+                r.items
+                    .iter()
+                    .rev()
+                    .map(|i| i.process_instance_key.0.clone()),
+            );
+            before = cursor_str(&r.page.start_cursor);
+        }
+    }
+    back.reverse();
+    assert_eq!(back, expected, "backward walk: {label}");
+}
+
+fn sorts() -> Vec<Option<Vec<models::ProcessInstanceSearchQuerySortRequest>>> {
+    let mut out = vec![None];
+    for field in [
+        "processInstanceKey",
+        "processDefinitionId",
+        "startDate",
+        "hasIncident",
+        "processDefinitionVersion",
+    ] {
+        for order in [models::SortOrderEnum::Asc, models::SortOrderEnum::Desc] {
+            out.push(Some(vec![
+                serde_json::from_value(serde_json::json!({
+                    "field": field,
+                    "order": order,
+                }))
+                .unwrap(),
+            ]));
+        }
+    }
+    out
+}
+
+fn instance_filters() -> Vec<models::ProcessInstanceFilter> {
+    let f = |v: serde_json::Value| -> models::ProcessInstanceFilter {
+        serde_json::from_value(v).unwrap()
+    };
+    vec![
+        f(serde_json::json!({})),
+        f(serde_json::json!({"processInstanceKey": "7"})),
+        f(serde_json::json!({"processInstanceKey": {"$eq": "8"}})),
+        f(serde_json::json!({"processInstanceKey": {"$in": ["3", "9", "27", "999"]}})),
+        f(serde_json::json!({"processDefinitionId": "a"})),
+        f(serde_json::json!({"processDefinitionId": {"$in": ["b", "c"]}})),
+        f(serde_json::json!({"processDefinitionKey": "104"})),
+        f(serde_json::json!({"processDefinitionKey": {"$in": ["101", "106"]}})),
+        f(serde_json::json!({"processDefinitionVersion": 2})),
+        f(serde_json::json!({"processDefinitionVersion": {"$in": [1, 3]}})),
+        f(serde_json::json!({"state": "ACTIVE"})),
+        f(serde_json::json!({"state": "SUSPENDED"})),
+        f(serde_json::json!({"state": "COMPLETED"})),
+        f(serde_json::json!({"state": "TERMINATED"})),
+        f(serde_json::json!({"state": {"$in": ["COMPLETED", "TERMINATED"]}})),
+        f(serde_json::json!({"state": {"$in": ["ACTIVE", "COMPLETED"]}})),
+        f(serde_json::json!({"hasIncident": false})),
+        f(serde_json::json!({"hasIncident": true})),
+        f(serde_json::json!({"processDefinitionId": "c", "state": "ACTIVE"})),
+        // Not declared: answered by the reference fallback.
+        f(serde_json::json!({"processDefinitionId": {"$like": "*a*"}})),
+    ]
+}
+
+#[tokio::test]
+async fn instance_search_on_layer_matches_reference() {
+    let server = seeded().await;
+    for filter in instance_filters() {
+        for sort in sorts() {
+            check_instances(&server, Some(filter.clone()), sort).await;
+        }
+    }
+    check_instances(&server, None, None).await;
+}
+
+#[tokio::test]
+async fn instance_cursor_outside_the_filter_is_rejected() {
+    let server = seeded().await;
+    let filter: models::ProcessInstanceFilter =
+        serde_json::from_value(serde_json::json!({"processDefinitionId": "a"})).unwrap();
+    let outside = server
+        .store
+        .process_instances()
+        .into_iter()
+        .find(|r| r.process_definition_id != "a")
+        .unwrap();
+    let r = server
+        .search_process_instances_impl(&Some(models::ProcessInstanceSearchQuery {
+            filter: Some(filter),
+            sort: None,
+            page: Some(cursor_page(
+                Some(query::encode_cursor(outside.key)),
+                None,
+                3,
+            )),
+        }))
+        .await;
+    assert!(
+        matches!(
+            r,
+            Ok(apis::process_instance::SearchProcessInstancesResponse::Status400_TheProvidedDataIsNotValid(_))
+        ),
+        "{r:?}"
+    );
+}
+
+async fn definitions(
+    server: &ServerImpl,
+    q: models::ProcessDefinitionSearchQuery,
+) -> models::ProcessDefinitionSearchQueryResult {
+    match server.search_process_definitions_impl(&Some(q)).await {
+        Ok(apis::process_definition::SearchProcessDefinitionsResponse::Status200_TheProcessDefinitionSearchResult(r)) => r,
+        other => panic!("expected 200, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn definition_search_on_layer_matches_reference() {
+    let server = seeded().await;
+    let filters: Vec<serde_json::Value> = vec![
+        serde_json::json!({}),
+        serde_json::json!({"processDefinitionId": "c"}),
+        serde_json::json!({"processDefinitionId": {"$in": ["a", "b"]}}),
+        serde_json::json!({"processDefinitionKey": "105"}),
+        serde_json::json!({"version": 1}),
+        serde_json::json!({"state": "ACTIVE"}),
+        serde_json::json!({"state": "SUSPENDED"}),
+        serde_json::json!({"isLatestVersion": true}),
+    ];
+    let sort_fields = ["processDefinitionKey", "processDefinitionId", "version"];
+    for fv in filters {
+        let filter: models::ProcessDefinitionFilter = serde_json::from_value(fv).unwrap();
+        let mut sort_options: Vec<Option<Vec<models::ProcessDefinitionSearchQuerySortRequest>>> =
+            vec![None];
+        for field in sort_fields {
+            for order in ["ASC", "DESC"] {
+                sort_options.push(Some(vec![
+                    serde_json::from_value(serde_json::json!({"field": field, "order": order}))
+                        .unwrap(),
+                ]));
+            }
+        }
+        for sort in sort_options {
+            let keys = query::sort_keys(
+                sort.as_ref(),
+                |r: &models::ProcessDefinitionSearchQuerySortRequest| (r.field.clone(), r.order),
+            );
+            let rows = server.store.process_definitions();
+            let mut matched: Vec<&readstore::ProcessDefinitionRow> = rows
+                .iter()
+                .filter(|d| definition_matches(&filter, d))
+                .collect();
+            query::sort_items(&mut matched, &keys, definition_sort_val, |d| d.key);
+            let expected: Vec<String> = matched.iter().map(|d| d.key.to_string()).collect();
+
+            let mut got = Vec::new();
+            let mut after = None;
+            loop {
+                let r = definitions(
+                    &server,
+                    models::ProcessDefinitionSearchQuery {
+                        filter: Some(filter.clone()),
+                        sort: sort.clone(),
+                        page: Some(cursor_page(after.clone(), None, 2)),
+                    },
+                )
+                .await;
+                if r.items.is_empty() {
+                    break;
+                }
+                got.extend(r.items.iter().map(|d| d.process_definition_key.0.clone()));
+                after = cursor_str(&r.page.end_cursor);
+            }
+            assert_eq!(got, expected, "{filter:?} {sort:?}");
+        }
+    }
+}
+
+/// The declared searches are answered by the keyset read (whose total past a
+/// partial page is a flagged lower bound), not the full-load reference.
+#[tokio::test]
+async fn declared_searches_run_on_the_layer() {
+    let server = seeded().await;
+    let filter: models::ProcessInstanceFilter =
+        serde_json::from_value(serde_json::json!({"state": "COMPLETED"})).unwrap();
+    let r = instances(
+        &server,
+        models::ProcessInstanceSearchQuery {
+            filter: Some(filter),
+            sort: None,
+            page: Some(cursor_page(None, None, 3)),
+        },
+    )
+    .await;
+    assert_eq!(r.items.len(), 3);
+    assert!(r.page.has_more_total_items);
+    assert_eq!(r.page.total_items, 4);
+
+    let r = definitions(
+        &server,
+        models::ProcessDefinitionSearchQuery {
+            filter: None,
+            sort: None,
+            page: Some(cursor_page(None, None, 2)),
+        },
+    )
+    .await;
+    assert!(r.page.has_more_total_items);
+}
