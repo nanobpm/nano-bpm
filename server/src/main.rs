@@ -6641,9 +6641,13 @@ fn problem(title: &str, status: u16, detail: String) -> models::ProblemDetail {
 /// `falcon::job_command_reply` — so the arms cannot drift back to the
 /// fail-open `Commit::wait` (which resolves when the writer vanishes unacked).
 async fn await_job_command_durable(commit: Commit) -> Result<(), models::ProblemDetail> {
-    crate::falcon::await_job_ack(commit, crate::falcon::job_ack_timeout())
-        .await
-        .map_err(|detail| rejection(ProblemKind::Unavailable, detail.to_string()))
+    crate::falcon::await_job_ack(
+        commit,
+        crate::falcon::job_ack_timeout(),
+        std::time::Duration::ZERO,
+    )
+    .await
+    .map_err(|detail| rejection(ProblemKind::Unavailable, detail.to_string()))
 }
 
 /// Awaits a detached Raft job-command proposal for at most `limit` (#3270).
@@ -6653,13 +6657,23 @@ async fn bound_job_proposal<T>(
     proposal: tokio::task::JoinHandle<Result<T, (u16, String)>>,
     limit: std::time::Duration,
 ) -> Result<T, (u16, String)> {
+    let started = std::time::Instant::now();
     match tokio::time::timeout(limit, proposal).await {
         Ok(Ok(outcome)) => outcome,
         Ok(Err(join)) => Err((
             503,
             format!("job command proposal failed: {join}; retry it."),
         )),
-        Err(_) => Err((503, crate::falcon::note_job_ack_timeout(limit).to_string())),
+        Err(_) => Err((
+            503,
+            crate::falcon::note_job_ack_timeout(
+                crate::falcon::JobAckStage::RaftProposal,
+                limit,
+                started.elapsed(),
+                std::time::Duration::ZERO,
+            )
+            .to_string(),
+        )),
     }
 }
 
@@ -6689,6 +6703,7 @@ async fn bound_direct_job_round_trip(
     // (request cancelled after the owner's send, before the receive): it must
     // never drop a Pending `Commit` (#1855).
     let mut rx = DirectOutcomeReceiver(rx);
+    let started = std::time::Instant::now();
     match tokio::time::timeout(limit, &mut rx.0).await {
         Ok(Ok(outcome)) => Ok(outcome),
         Ok(Err(_)) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
@@ -6698,7 +6713,12 @@ async fn bound_direct_job_round_trip(
             rx.0.close();
             match rx.0.try_recv() {
                 Ok(outcome) => Ok(outcome),
-                Err(_) => Err(crate::falcon::note_job_ack_timeout(limit)),
+                Err(_) => Err(crate::falcon::note_job_ack_timeout(
+                    crate::falcon::JobAckStage::ActorRoundTrip,
+                    limit,
+                    started.elapsed(),
+                    std::time::Duration::ZERO,
+                )),
             }
         }
     }
@@ -6733,17 +6753,17 @@ type JobEffects = Box<dyn FnOnce(&[Event]) + Send + 'static>;
 /// Attaches `effects` to the writer's ack (#3270): they run exactly once, on a
 /// detached task, when — and only when — the write behind `commit` becomes
 /// durable, however late. Returns the commit the request awaits with its
-/// bounded reply wait, which turns durable only once the effects ran. A reply
-/// that times out (503) cuts short only the client answer, never the effects
-/// of a write that turns durable afterwards.
+/// bounded reply wait. That commit turns durable as soon as the write does,
+/// BEFORE the effects run (#3806): an effect that panics or blocks must never
+/// make an already-durable write read as not durable or hang its reply. A reply
+/// that times out (503) cuts short only the client answer, never the effects of
+/// a write that turns durable afterwards.
 fn run_after_durable(commit: Commit, effects: impl FnOnce() + Send + 'static) -> Commit {
-    // The caller's half resolves only AFTER the effects ran, so a 204 reply
-    // always observes them; a 503 timeout merely stops watching.
     let (done, observed) = tokio::sync::oneshot::channel();
     nano_server_storage::caller_scope::spawn(async move {
         if commit.wait_durable().await {
-            effects();
             let _ = done.send(());
+            effects();
         }
     });
     Commit::from_ack(observed)
