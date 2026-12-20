@@ -127,6 +127,13 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["instance_key", "state", "(key < 0)", "key"],
         where_clause: None,
     },
+    // `elementInstanceKey` and `state` together, for the same reason.
+    IndexDecl {
+        name: "qx_incidents_element_instance_state_key",
+        table: "incidents",
+        columns: &["element_instance_key", "state", "(key < 0)", "key"],
+        where_clause: None,
+    },
     // A `state` filter combined with each supported sort: the state prefix
     // keeps `ORDER BY … LIMIT` an index read instead of a sort of every
     // incident in that state.
@@ -433,6 +440,44 @@ mod tests {
             if !index.is_empty() {
                 assert!(plan_uses_index(&plan, index), "{}: {plan:?}", p.field);
             }
+        }
+    }
+
+    /// A scope key combined with `state` must constrain the index lookup on
+    /// both columns, so the capped count never walks the scope's
+    /// other-state history.
+    #[test]
+    fn scope_and_state_filters_both_constrain_the_index_lookup() {
+        let s = store();
+        let active = Predicate::new("state", Op::Eq, vec![Value::Int(INCIDENT_STATE_ACTIVE)]);
+        let cases = [
+            (
+                Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]),
+                "qx_incidents_instance_state_key",
+                "instance_key=? AND state=?",
+            ),
+            (
+                Predicate::new("elementInstanceKey", Op::Eq, vec![Value::Int(1007)]),
+                "qx_incidents_element_instance_state_key",
+                "element_instance_key=? AND state=?",
+            ),
+        ];
+        for (scope, index, constraint) in cases {
+            let spec = QuerySpec {
+                predicates: vec![scope.clone(), active.clone()],
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let plan = s
+                .with_read_conn(|c| explain_spec(c, &INCIDENTS, &spec))
+                .unwrap();
+            assert!(plan_uses_index(&plan, index), "{}: {plan:?}", scope.field);
+            assert!(
+                plan.iter()
+                    .any(|l| l.contains(index) && l.contains(constraint)),
+                "{}: {plan:?}",
+                scope.field
+            );
         }
     }
 
