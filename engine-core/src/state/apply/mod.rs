@@ -485,6 +485,10 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         Event::LenientCompletionSet { lenient } => {
             state.lenient_completion |= *lenient;
         }
+        // Replicated exporting phase (#3276).
+        Event::ExportingPhaseSet { phase } => {
+            state.exporting_phase = *phase;
+        }
         // A retained call-activity release (#2118).
         Event::CallReleaseOutputsRetained {
             instance_key,

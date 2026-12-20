@@ -764,6 +764,7 @@ fn message_started_chain(id: &str, len: usize) -> ProcessDefinition {
 
 fn publish_go(key: &str, hold: bool) -> Command {
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "go".into(),
         correlation_key: key.into(),
         variables: vars(&[("hold", Value::Bool(hold))]),

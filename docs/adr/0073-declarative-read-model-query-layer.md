@@ -134,7 +134,27 @@ generated API trait impl dispatches to the `*_impl` methods. A family migration 
 **(d) `pushdown.rs`.** Migrations stop calling it from their own handler module but never delete
 its code; `remove-loaders-guard` removes what is dead.
 
-**(e) Route registry and benchmark** live in the server workspace (`metrics-bench`).
+**(e) Route registry and benchmark** live in the server workspace (`metrics-bench`). `server/`
+is a binary-only package, so neither the test nor the bench imports the router:
+
+- `server/benches/search_routes/{agent_wait,decisions,element_instances,jobs,message_subscriptions,process,remaining}.rs`
+  (+ `mod.rs`) list each family's routes: `operationId`, method, path, `budget_ms`,
+  `expected_over_budget` and a `probe` (the read the handler issues, run on the fixture). Shared
+  by `#[path]` with the test and the bench. A family migration replaces its probes with the
+  query-layer read and flips `expected_over_budget` off.
+- `server/tests/search_route_registry.rs` derives the server's search route set from the OpenAPI
+  spec (`spec/*.yaml`, which the generated router is built from) joined with the `*_impl` fns of
+  each `server/src/search/<family>.rs` (operation `fooBar` dispatches to `foo_bar_impl`), and
+  asserts it equals the registry per family.
+- `server/benches/search_route_bench.rs` (`make bench-search-routes`, nightly workflow
+  `search-route-bench-nightly.yml`) builds the deterministic fixture
+  `read-model/benches/fixture/` (smoke-tested by `read-model/tests/nwf_fixture.rs`), checks each
+  route's median against its budget, then re-checks every in-budget route and a keyed point read
+  while the heaviest route runs on another thread.
+- Handlers report each query through `crate::search::observe_query(operation_id, &QueryStats,
+  elapsed)`: metrics `nanobpm_search_rows_scanned_total`, `nanobpm_search_rows_returned_total` and
+  `nanobpm_search_query_seconds`, labelled `route`, plus a WARN with route and plan at or above
+  `NANOBPMN_SLOW_QUERY_WARN_MS` (default 500 ms).
 
 ### Handler-to-family table (as moved out of `server/src/main.rs`)
 

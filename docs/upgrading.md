@@ -26,6 +26,7 @@ in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
 that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
 request field on job commands is still accepted.
 
+<<<<<<< HEAD
 ## Cluster version 16: canceling listeners before an interrupting timer boundary (#3464)
 
 The release that ships #3464 bumps the supported cluster version to **16**
@@ -46,6 +47,18 @@ synchronously.
 After the first marked entry commits, or a format-12 snapshot is written, a
 previous-release binary refuses to start on that data. Roll the whole cluster
 forward.
+=======
+## Cluster version 16: synchronous message correlation authorization (#3454)
+
+The release that ships #3454 bumps the supported cluster version to **16**
+(`CLUSTER_VERSION_MESSAGE_CORRELATION_AUTHZ`, capability
+`message-correlation-authz-v1`). `POST /messages/correlation` is authorized
+against the process it matches, not as a publication. The leader replicates
+such a correlation only once every member advertises the capability, and the
+entry carries cluster version 16. After the first one commits, a
+previous-release binary refuses to start on that log instead of replaying it
+under the publication permission. Roll the whole cluster forward.
+>>>>>>> 064214fdd7306771587095a3c5c5a79dd67c2dcc
 
 ## Cluster version 13: reused definition on identical redeployment (#3080)
 

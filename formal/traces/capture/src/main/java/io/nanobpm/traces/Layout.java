@@ -9,6 +9,7 @@ import java.util.ArrayDeque;
 import java.util.ArrayList;
 import java.util.Deque;
 import java.util.HashMap;
+import java.util.HashSet;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Locale;
@@ -40,12 +41,13 @@ import org.xml.sax.SAXException;
 final class Layout {
 
   private static final String BPMN = "http://www.omg.org/spec/BPMN/20100524/MODEL";
-  private static final Pattern DIAGRAM =
-      Pattern.compile(
-          "<([\\w.-]+:)?BPMNDiagram\\b(?:[^>]*/>|[\\s\\S]*?</\\1?BPMNDiagram\\s*>)\\s*");
-  /** CDATA sections and comments: their text is content, never markup. */
+  private static final String BPMN_DI = "http://www.omg.org/spec/BPMN/20100524/DI";
+  private static final Pattern DIAGRAM_START =
+      Pattern.compile("<([\\w.-]+:)?BPMNDiagram(?=[\\s/>])");
+  /** CDATA sections, comments and processing instructions: their text is never markup. */
   private static final Pattern OPAQUE =
-      Pattern.compile("<!\\[CDATA\\[[\\s\\S]*?(?:]]>|$)|<!--[\\s\\S]*?(?:-->|$)");
+      Pattern.compile(
+          "<!\\[CDATA\\[[\\s\\S]*?(?:]]>|$)|<!--[\\s\\S]*?(?:-->|$)|<\\?[\\s\\S]*?(?:\\?>|$)");
   private static final Pattern DEFINITIONS_END =
       Pattern.compile("</([\\w.-]+:)?definitions\\s*>");
 
@@ -74,6 +76,38 @@ final class Layout {
   private static final int POOL_LABEL = 30;
 
   private Layout() {}
+
+  /**
+   * Allocates ids for generated DI elements that are unique in the document: every id the model
+   * keeps is reserved, and {@code <base>} gets a numeric suffix when it is already taken (so a
+   * model with nodes {@code start} and {@code start_di} never yields two {@code start_di}).
+   */
+  private static final class Ids {
+    private final Set<String> taken = new HashSet<>();
+
+    Ids(final Document doc) {
+      reserve(doc.getDocumentElement());
+    }
+
+    private void reserve(final Element e) {
+      if (e.hasAttribute("id")) {
+        taken.add(e.getAttribute("id"));
+      }
+      for (Node n = e.getFirstChild(); n != null; n = n.getNextSibling()) {
+        if (n instanceof Element c) {
+          reserve(c);
+        }
+      }
+    }
+
+    String next(final String base) {
+      String id = base;
+      for (int i = 2; !taken.add(id); i++) {
+        id = base + "_" + i;
+      }
+      return id;
+    }
+  }
 
   /** A laid-out node: its bounds, relative to its container until {@link #offset}. */
   private static final class Box {
@@ -104,70 +138,44 @@ final class Layout {
   }
 
   /**
-   * Returns {@code xml} with complete BPMN DI covering every flow node and flow: one diagram for
-   * a collaboration, otherwise one diagram per process (each process keeps its own plane).
+   * Returns {@code xml} with complete BPMN DI covering every flow node and flow: one diagram per
+   * collaboration (its pools around the processes its participants reference, black-box pools
+   * below, and its message flows), then one diagram per process no participant references.
    */
   static String addDi(final String xml) throws IOException {
     final Document doc = parse(xml);
-    final Map<String, Box> boxes = new HashMap<>();
-    int planeY = 0;
+    final String stripped = stripDiagrams(xml);
+    // Reserve the ids the output keeps (the old diagrams are dropped, so theirs are free).
+    final Ids ids = new Ids(parse(stripped));
     final List<Element> processes = children(doc.getDocumentElement(), Set.of("process"));
     if (processes.isEmpty()) {
       throw new IOException("no bpmn:process to lay out");
     }
-    final List<StringBuilder> shapes = new ArrayList<>();
-    final List<List<Element>> flows = new ArrayList<>();
-    final List<Box> roots = new ArrayList<>();
+    final Map<String, Element> byId = new LinkedHashMap<>();
     for (final Element process : processes) {
+      byId.put(process.getAttribute("id"), process);
+    }
+    final Set<String> pooled = new HashSet<>();
+    final StringBuilder di = new StringBuilder();
+    for (final Element c : children(doc.getDocumentElement(), Set.of("collaboration"))) {
+      final StringBuilder shapes = new StringBuilder();
+      final StringBuilder edges = new StringBuilder();
+      collaboration(c, byId, pooled, shapes, edges, ids);
+      diagram(di, ids, c.getAttribute("id"), shapes, edges);
+    }
+    for (final Element process : processes) {
+      if (pooled.contains(process.getAttribute("id"))) {
+        continue;
+      }
+      final Map<String, Box> boxes = new HashMap<>();
       final List<Element> own = new ArrayList<>();
       final Box root = layoutContainer(process, boxes, own);
-      root.offset(PAD, PAD + planeY);
-      roots.add(root);
-      planeY += root.h + GAP_Y;
-      final StringBuilder sb = new StringBuilder();
-      for (final Box c : root.children) {
-        emitShapes(c, sb);
-      }
-      shapes.add(sb);
-      flows.add(own);
+      root.offset(PAD, PAD);
+      final StringBuilder shapes = new StringBuilder();
+      final StringBuilder edges = new StringBuilder();
+      processDi(root, own, boxes, shapes, edges, ids);
+      diagram(di, ids, root.id, shapes, edges);
     }
-    final List<StringBuilder> edges = new ArrayList<>();
-    for (final List<Element> own : flows) {
-      final StringBuilder sb = new StringBuilder();
-      for (final Element f : own) {
-        final Box s = boxes.get(f.getAttribute("sourceRef"));
-        final Box t = boxes.get(f.getAttribute("targetRef"));
-        if (s == null || t == null) {
-          throw new IOException(
-              "sequence flow " + f.getAttribute("id") + " joins an element that is not laid out");
-        }
-        sb.append(edge(f.getAttribute("id"), s, t));
-      }
-      edges.add(sb);
-    }
-    final StringBuilder di = new StringBuilder();
-    final List<Element> collaborations =
-        children(doc.getDocumentElement(), Set.of("collaboration"));
-    if (!collaborations.isEmpty()) {
-      final StringBuilder allShapes = new StringBuilder();
-      final StringBuilder allEdges = new StringBuilder();
-      collaboration(collaborations, processes, roots, boxes, planeY, allShapes, allEdges);
-      for (int i = 0; i < shapes.size(); i++) {
-        allShapes.append(shapes.get(i));
-        allEdges.append(edges.get(i));
-      }
-      diagram(di, "", collaborations.get(0).getAttribute("id"), allShapes, allEdges);
-    } else {
-      for (int i = 0; i < processes.size(); i++) {
-        diagram(
-            di,
-            i == 0 ? "" : "_" + (i + 1),
-            processes.get(i).getAttribute("id"),
-            shapes.get(i),
-            edges.get(i));
-      }
-    }
-    final String stripped = stripDiagrams(xml);
     final int end = closingDefinitions(stripped);
     if (end < 0) {
       throw new IOException("no closing definitions tag");
@@ -175,66 +183,103 @@ final class Layout {
     return stripped.substring(0, end) + di + stripped.substring(end);
   }
 
+  /** The shapes and sequence-flow edges of a laid-out process, already at its final offset. */
+  private static void processDi(
+      final Box root,
+      final List<Element> own,
+      final Map<String, Box> boxes,
+      final StringBuilder shapes,
+      final StringBuilder edges,
+      final Ids ids)
+      throws IOException {
+    for (final Box c : root.children) {
+      emitShapes(c, shapes, ids);
+    }
+    for (final Element f : own) {
+      final Box s = boxes.get(f.getAttribute("sourceRef"));
+      final Box t = boxes.get(f.getAttribute("targetRef"));
+      if (s == null || t == null) {
+        throw new IOException(
+            "sequence flow " + f.getAttribute("id") + " joins an element that is not laid out");
+      }
+      edges.append(edge(f.getAttribute("id"), s, t, ids));
+    }
+  }
+
   /**
-   * Emits a pool per participant (around its process's layout, or below everything for a
-   * black-box pool) and an edge per message flow, for every collaboration in the model.
+   * Emits one collaboration's diagram content: a pool around each referenced process, laid out
+   * afresh for this plane (so a process two collaborations share is drawn completely in both, and
+   * recorded in {@code pooled} so it gets no standalone diagram), a black-box pool below them for
+   * each participant without a process, and an edge per message flow.
    */
   private static void collaboration(
-      final List<Element> collaborations,
-      final List<Element> processes,
-      final List<Box> roots,
-      final Map<String, Box> boxes,
-      final int startY,
+      final Element c,
+      final Map<String, Element> processes,
+      final Set<String> pooled,
       final StringBuilder shapes,
-      final StringBuilder edges)
+      final StringBuilder edges,
+      final Ids ids)
       throws IOException {
-    final Map<String, Box> byProcess = new HashMap<>();
-    for (int i = 0; i < processes.size(); i++) {
-      byProcess.put(processes.get(i).getAttribute("id"), roots.get(i));
-    }
-    int y = startY;
-    final List<Element> messageFlows = new ArrayList<>();
-    for (final Element c : collaborations) {
-      for (final Element p : children(c, Set.of("participant"))) {
-        final Box root = byProcess.remove(p.getAttribute("processRef"));
-        final Box pool = new Box(p.getAttribute("id"), "participant");
-        if (root != null) {
-          pool.x = root.x - POOL_LABEL;
-          pool.y = root.y;
-          pool.w = root.w + POOL_LABEL;
-          pool.h = root.h;
-        } else {
-          pool.x = PAD - POOL_LABEL;
-          pool.y = PAD + y;
-          pool.w = 600;
-          pool.h = 60;
-          y += pool.h + GAP_Y;
-        }
-        boxes.put(pool.id, pool);
-        shapes
-            .append("      <bpmndi:BPMNShape id=\"")
-            .append(pool.id)
-            .append("_di\" bpmnElement=\"")
-            .append(pool.id)
-            .append("\" isHorizontal=\"true\">\n        ")
-            .append(bounds(pool.x, pool.y, pool.w, pool.h))
-            .append("\n      </bpmndi:BPMNShape>\n");
+    final Map<String, Box> boxes = new HashMap<>();
+    final List<Element> participants = children(c, Set.of("participant"));
+    final List<Element> blackBoxes = new ArrayList<>();
+    int y = 0;
+    for (final Element p : participants) {
+      final Element process = processes.get(p.getAttribute("processRef"));
+      if (process == null) {
+        blackBoxes.add(p);
+        continue;
       }
-      messageFlows.addAll(children(c, Set.of("messageFlow")));
+      pooled.add(process.getAttribute("id"));
+      final List<Element> own = new ArrayList<>();
+      final Box root = layoutContainer(process, boxes, own);
+      root.offset(PAD, PAD + y);
+      y += root.h + GAP_Y;
+      pool(p, root.x - POOL_LABEL, root.y, root.w + POOL_LABEL, root.h, boxes, shapes, ids);
+      processDi(root, own, boxes, shapes, edges, ids);
     }
-    for (final Element f : messageFlows) {
+    for (final Element p : blackBoxes) {
+      pool(p, PAD - POOL_LABEL, PAD + y, 600, 60, boxes, shapes, ids);
+      y += 60 + GAP_Y;
+    }
+    for (final Element f : children(c, Set.of("messageFlow"))) {
       final Box s = boxes.get(f.getAttribute("sourceRef"));
       final Box t = boxes.get(f.getAttribute("targetRef"));
       if (s == null || t == null) {
         throw new IOException(
             "message flow " + f.getAttribute("id") + " joins an element that is not laid out");
       }
-      edges.append(messageEdge(f.getAttribute("id"), s, t));
+      edges.append(messageEdge(f.getAttribute("id"), s, t, ids));
     }
   }
 
+  private static void pool(
+      final Element p,
+      final int x,
+      final int y,
+      final int w,
+      final int h,
+      final Map<String, Box> boxes,
+      final StringBuilder shapes,
+      final Ids ids) {
+    final Box pool = new Box(p.getAttribute("id"), "participant");
+    pool.x = x;
+    pool.y = y;
+    pool.w = w;
+    pool.h = h;
+    boxes.put(pool.id, pool);
+    shapes
+        .append("      <bpmndi:BPMNShape id=\"")
+        .append(ids.next(pool.id + "_di"))
+        .append("\" bpmnElement=\"")
+        .append(pool.id)
+        .append("\" isHorizontal=\"true\">\n        ")
+        .append(bounds(pool.x, pool.y, pool.w, pool.h))
+        .append("\n      </bpmndi:BPMNShape>\n");
+  }
+
   /** A vertical message-flow edge between two shapes in different pools. */
-  private static String messageEdge(final String id, final Box s, final Box t) {
+  private static String messageEdge(final String id, final Box s, final Box t, final Ids ids) {
     final boolean down = t.y >= s.y + s.h;
     final int sx = s.x + s.w / 2;
     final int sy = down ? s.y + s.h : s.y;
@@ -242,8 +287,8 @@ final class Layout {
     final int ty = down ? t.y : t.y + t.h;
     final StringBuilder e =
         new StringBuilder("      <bpmndi:BPMNEdge id=\"")
-            .append(id)
-            .append("_di\" bpmnElement=\"")
+            .append(ids.next(id + "_di"))
+            .append("\" bpmnElement=\"")
             .append(id)
             .append("\">\n");
     final int[][] pts =
@@ -273,7 +318,7 @@ final class Layout {
     return last;
   }
 
-  private static List<int[]> opaqueRanges(final String xml) {
+  static List<int[]> opaqueRanges(final String xml) {
     final List<int[]> opaque = new ArrayList<>();
     final Matcher o = OPAQUE.matcher(xml);
     while (o.find()) {
@@ -284,17 +329,17 @@ final class Layout {
 
   private static void diagram(
       final StringBuilder di,
-      final String suffix,
+      final Ids ids,
       final String owner,
       final CharSequence shapes,
       final CharSequence edges) {
     di.append("  <bpmndi:BPMNDiagram xmlns:bpmndi=\"http://www.omg.org/spec/BPMN/20100524/DI\"")
         .append(" xmlns:dc=\"http://www.omg.org/spec/DD/20100524/DC\"")
-        .append(" xmlns:di=\"http://www.omg.org/spec/DD/20100524/DI\" id=\"nano_harvest_diagram")
-        .append(suffix)
+        .append(" xmlns:di=\"http://www.omg.org/spec/DD/20100524/DI\" id=\"")
+        .append(ids.next("nano_harvest_diagram"))
         .append("\">\n")
-        .append("    <bpmndi:BPMNPlane id=\"nano_harvest_plane")
-        .append(suffix)
+        .append("    <bpmndi:BPMNPlane id=\"")
+        .append(ids.next("nano_harvest_plane"))
         .append("\" bpmnElement=\"")
         .append(owner)
         .append("\">\n")
@@ -310,7 +355,7 @@ final class Layout {
   static String stripDiagrams(final String xml) {
     final List<int[]> opaque = opaqueRanges(xml);
     final StringBuilder out = new StringBuilder();
-    final Matcher m = DIAGRAM.matcher(xml);
+    final Matcher m = DIAGRAM_START.matcher(xml);
     int from = 0;
     int search = 0;
     while (search < xml.length() && m.find(search)) {
@@ -319,11 +364,173 @@ final class Layout {
         search = inside[1];
         continue;
       }
+      final int tagEnd = Scenarios.tagEnd(xml, m.end());
+      if (tagEnd < 0) {
+        break;
+      }
+      // Only BPMN DI diagrams: an element named BPMNDiagram in another namespace (a vendor
+      // extension) is model content and is kept verbatim.
+      final String qualifier = m.group(1);
+      final String prefix =
+          qualifier == null ? "" : qualifier.substring(0, qualifier.length() - 1);
+      if (!BPMN_DI.equals(namespaceAt(xml, opaque, m.start(), prefix))) {
+        search = tagEnd + 1;
+        continue;
+      }
+      int end =
+          xml.charAt(tagEnd - 1) == '/' ? tagEnd + 1 : elementEnd(xml, opaque, tagEnd + 1);
+      if (end < 0) {
+        break;
+      }
+      while (end < xml.length() && Character.isWhitespace(xml.charAt(end))) {
+        end++;
+      }
       out.append(xml, from, m.start());
-      from = m.end();
-      search = m.end();
+      from = end;
+      search = end;
     }
     return out.append(xml, from, xml.length()).toString();
+  }
+
+  /**
+   * The namespace {@code prefix} ("" for the default namespace) resolves to in the start tag at
+   * {@code pos}: the declarations of that tag and of every enclosing start tag, innermost first.
+   * Returns null when the prefix is undeclared.
+   */
+  private static String namespaceAt(
+      final String xml, final List<int[]> opaque, final int pos, final String prefix) {
+    final Deque<Map<String, String>> scopes = new ArrayDeque<>();
+    int i = 0;
+    while (true) {
+      final int lt = xml.indexOf('<', i);
+      if (lt < 0 || lt > pos) {
+        return null;
+      }
+      final int[] in = enclosing(opaque, lt);
+      if (in != null) {
+        i = in[1];
+        continue;
+      }
+      final int end = Scenarios.tagEnd(xml, lt + 1);
+      if (end < 0) {
+        return null;
+      }
+      i = end + 1;
+      final char c = lt + 1 < xml.length() ? xml.charAt(lt + 1) : 0;
+      if (c == '!' || c == '?') {
+        continue;
+      }
+      if (c == '/') {
+        scopes.poll();
+        continue;
+      }
+      final Map<String, String> decls = namespaceDeclarations(xml, lt + 1, end);
+      if (lt == pos) {
+        scopes.push(decls);
+        for (final Map<String, String> scope : scopes) {
+          if (scope.containsKey(prefix)) {
+            return scope.get(prefix);
+          }
+        }
+        return null;
+      }
+      if (xml.charAt(end - 1) != '/') {
+        scopes.push(decls);
+      }
+    }
+  }
+
+  /**
+   * The end of the element whose start tag closes just before {@code from}: past the closing tag
+   * that brings element depth back to zero, counting every nested element (whatever its name or
+   * namespace) in real markup only. Returns -1 when the element is unclosed.
+   */
+  static int elementEnd(final String xml, final List<int[]> opaque, final int from) {
+    int depth = 1;
+    int i = from;
+    while (true) {
+      final int lt = xml.indexOf('<', i);
+      if (lt < 0) {
+        return -1;
+      }
+      final int[] in = enclosing(opaque, lt);
+      if (in != null) {
+        i = in[1];
+        continue;
+      }
+      final int end = Scenarios.tagEnd(xml, lt + 1);
+      if (end < 0) {
+        return -1;
+      }
+      i = end + 1;
+      final char c = lt + 1 < xml.length() ? xml.charAt(lt + 1) : 0;
+      if (c == '!' || c == '?') {
+        continue;
+      }
+      if (c == '/') {
+        if (--depth == 0) {
+          return i;
+        }
+      } else if (xml.charAt(end - 1) != '/') {
+        depth++;
+      }
+    }
+  }
+
+  /**
+   * The namespace declarations of the start tag spanning {@code [from, end)} (from just after the
+   * {@code <}), read by consuming whole attribute assignments so text inside a quoted value is never
+   * mistaken for a declaration. URIs are reference-decoded.
+   */
+  static Map<String, String> namespaceDeclarations(final String xml, final int from, final int end) {
+    final Map<String, String> decls = new HashMap<>();
+    int i = from;
+    while (i < end && !isNameEnd(xml.charAt(i))) {
+      i++;
+    }
+    while (i < end) {
+      while (i < end && Character.isWhitespace(xml.charAt(i))) {
+        i++;
+      }
+      final int nameStart = i;
+      while (i < end && !isNameEnd(xml.charAt(i)) && xml.charAt(i) != '=') {
+        i++;
+      }
+      final String name = xml.substring(nameStart, i);
+      while (i < end && Character.isWhitespace(xml.charAt(i))) {
+        i++;
+      }
+      if (i >= end || xml.charAt(i) != '=') {
+        if (i == nameStart) {
+          i++;
+        }
+        continue;
+      }
+      i++;
+      while (i < end && Character.isWhitespace(xml.charAt(i))) {
+        i++;
+      }
+      if (i >= end || (xml.charAt(i) != '"' && xml.charAt(i) != '\'')) {
+        continue;
+      }
+      final char quote = xml.charAt(i);
+      final int close = xml.indexOf(quote, i + 1);
+      if (close < 0 || close > end) {
+        break;
+      }
+      final String value = Scenarios.decode(xml.substring(i + 1, close));
+      i = close + 1;
+      if (name.equals("xmlns")) {
+        decls.put("", value);
+      } else if (name.startsWith("xmlns:")) {
+        decls.put(name.substring(6), value);
+      }
+    }
+    return decls;
+  }
+
+  private static boolean isNameEnd(final char c) {
+    return Character.isWhitespace(c) || c == '>' || c == '/';
   }
 
   private static int[] enclosing(final List<int[]> ranges, final int pos) {
@@ -517,10 +724,10 @@ final class Layout {
     }
   }
 
-  private static void emitShapes(final Box b, final StringBuilder out) {
+  private static void emitShapes(final Box b, final StringBuilder out, final Ids ids) {
     out.append("      <bpmndi:BPMNShape id=\"")
-        .append(b.id)
-        .append("_di\" bpmnElement=\"")
+        .append(ids.next(b.id + "_di"))
+        .append("\" bpmnElement=\"")
         .append(b.id)
         .append('"');
     if (CONTAINERS.contains(b.tag)) {
@@ -528,10 +735,10 @@ final class Layout {
     }
     out.append(">\n        ").append(bounds(b.x, b.y, b.w, b.h)).append("\n      </bpmndi:BPMNShape>\n");
     for (final Box c : b.children) {
-      emitShapes(c, out);
+      emitShapes(c, out, ids);
     }
     for (final Box c : b.boundaries) {
-      emitShapes(c, out);
+      emitShapes(c, out, ids);
     }
   }
 
@@ -541,7 +748,7 @@ final class Layout {
   }
 
   /** An orthogonal edge: out of the source's right (or bottom) side into the target's left. */
-  private static String edge(final String id, final Box s, final Box t) {
+  private static String edge(final String id, final Box s, final Box t, final Ids ids) {
     final boolean boundary = "boundaryEvent".equals(s.tag);
     final int sx = boundary ? s.x + s.w / 2 : s.x + s.w;
     final int sy = boundary ? s.y + s.h : s.y + s.h / 2;
@@ -559,8 +766,8 @@ final class Layout {
     pts.add(new int[] {tx, ty});
     final StringBuilder e =
         new StringBuilder("      <bpmndi:BPMNEdge id=\"")
-            .append(id)
-            .append("_di\" bpmnElement=\"")
+            .append(ids.next(id + "_di"))
+            .append("\" bpmnElement=\"")
             .append(id)
             .append("\">\n");
     for (final int[] p : pts) {

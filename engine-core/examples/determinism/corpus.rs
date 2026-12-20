@@ -1356,6 +1356,13 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
         "tenant_id": null, "name": "region", "distributed": false
     }}));
     g.push(Command::SetLenientCompletion { lenient: true });
+    // #3276: the replicated exporting phase (pause, then resume).
+    g.push(Command::SetExportingPhase {
+        phase: nanobpmn_engine_core::ExportingPhase::Paused,
+    });
+    g.push(Command::SetExportingPhase {
+        phase: nanobpmn_engine_core::ExportingPhase::Exporting,
+    });
     // #2387: the staged-install upgrade latch (one-way, idempotent).
     g.push(Command::ActivateDeploymentInstallStaging {});
     g.push(Command::ActivateDeploymentInstallStaging {});

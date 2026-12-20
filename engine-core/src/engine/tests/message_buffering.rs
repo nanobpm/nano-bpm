@@ -7,6 +7,7 @@ use super::*;
 
 fn publish(name: &str, key: &str, ttl: Option<u64>, id: Option<&str>) -> Command {
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: name.into(),
         correlation_key: key.into(),
         variables: vars(&[("paid", Value::Bool(true))]),
@@ -562,6 +563,7 @@ fn publish_with(
     message_key: Option<Key>,
 ) -> Command {
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: name.into(),
         correlation_key: key.into(),
         variables,

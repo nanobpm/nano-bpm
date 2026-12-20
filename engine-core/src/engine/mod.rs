@@ -41,6 +41,7 @@ pub(crate) mod drain_watch;
 pub(crate) mod equal_write;
 mod event_gateway_trigger;
 mod event_subprocess;
+pub mod exporting_phase;
 mod expression;
 mod fanout;
 mod fanout_budget;

@@ -4010,6 +4010,15 @@ pub struct LegacyCatchUp {
     pub redeliver: Vec<Event>,
 }
 
+/// Whether boot catch-up must leave `tail` to the exporter's exporting-phase
+/// gate (#3276) instead of projecting it directly.
+fn tail_is_phase_gated(shard: &crate::readstore::ReadStore, tail: &[&Event]) -> bool {
+    shard.exporting_state().0 == nanobpmn_engine_core::ExportingPhase::Paused
+        || tail
+            .iter()
+            .any(|e| matches!(e, Event::ExportingPhaseSet { .. }))
+}
+
 /// The single canonical routing of a `Resume` tail: project locally, or return
 /// an owned copy for redelivery through the sink.
 fn route_tail(
@@ -4018,6 +4027,13 @@ fn route_tail(
     route: TailRoute,
 ) -> rusqlite::Result<Vec<Event>> {
     match route {
+        // #3276: a tail the exporting phase may gate — the shard is paused, or
+        // the tail crosses a phase change — is handed to the exporter thread,
+        // whose gate holds everything after a hard pause, never projected at
+        // boot behind the pause's back.
+        TailRoute::Local if tail_is_phase_gated(shard, tail) => {
+            Ok(tail.iter().map(|e| (*e).clone()).collect())
+        }
         TailRoute::Local => {
             shard.export(tail)?;
             Ok(Vec::new())

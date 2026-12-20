@@ -598,3 +598,25 @@
         nano extension. The earliest instant from which every node's usage
         ledger is known to be complete, when the response is `incomplete`.
         Absent when the coverage start is unknown on some partition.
+
+# --- getExportingStatus: leader-confirmed limitation (#3740) ----------------
+#
+# nanobpmn currently reads each partition's leader phase after a read barrier;
+# follower replicas are not yet consulted. Document that limitation here rather
+# than as a direct edit to the byte-identical vendored spec/.
+- file: exporting.yaml
+  target: paths./exporting.get
+  merge:
+    description: |
+      Returns the exporting status of the physical tenant, aggregated over every replica of
+      every one of its partitions.
+
+      Because pause and resume are applied to all replicas, the status is only a single phase
+      if every replica reports that phase; otherwise it is `MIXED`, which means a pause or
+      resume is still in flight or was only partially applied. Backup tooling should treat
+      only `PAUSED` and `SOFT_PAUSED` as confirmation that exporting is paused.
+
+      Current limitation: the status is currently leader-confirmed (quorum-committed): each
+      partition's leader phase is read after a read barrier, and follower replicas are not
+      yet consulted, so `MIXED` from a lagging follower is not reported. Every-replica
+      aggregation is tracked in https://github.com/nanobpm/nano-bpm/issues/3740.

@@ -1025,6 +1025,7 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
     let correlated = engine
         .apply_command_at(
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "esp-msg".into(),
                 correlation_key: "7".into(),
                 variables: payload,
@@ -1293,6 +1294,10 @@ fn build_event_witnesses() -> Vec<Event> {
         },
         // The #1661 replicated lenient-completion flip (ADR 0066 slice 2).
         Event::LenientCompletionSet { lenient: true },
+        // The #3276 replicated exporting-phase change (pause/resume exporting).
+        Event::ExportingPhaseSet {
+            phase: nanobpmn_engine_core::ExportingPhase::SoftPaused,
+        },
         // The #2118 retained call-activity release output, journaled just
         // before an output-consuming child's completion.
         Event::CallReleaseOutputsRetained {

@@ -106,6 +106,9 @@ mod sdk_conformance_tests;
 )]
 mod search_parity_tests;
 
+mod parsed;
+pub use parsed::ParsedDefinitions;
+
 /// A simulated engine instance bound to one modeler session.
 #[wasm_bindgen]
 pub struct TestEngine {
@@ -191,6 +194,17 @@ impl TestEngine {
             #[cfg(feature = "read-model")]
             document_seq: 0,
         }
+    }
+
+    /// Deploy definitions parsed once by `ParsedDefinitions.parse` (#3827), so
+    /// many engines can share one parse. Returns
+    /// `{ "processIds": [...], "snapshot": {...} }` — the same shape as a BPMN
+    /// `deploy` — or throws a JS error carrying the deploy failure.
+    #[wasm_bindgen(js_name = deployParsed)]
+    pub fn deploy_parsed(&mut self, parsed: &ParsedDefinitions) -> Result<String, JsValue> {
+        self.guard_paused()?;
+        let defs: Vec<nanobpmn_engine_core::ProcessDefinition> = parsed.defs.as_ref().clone();
+        self.deploy_definitions(defs)
     }
 
     /// The current virtual clock (milliseconds).
@@ -435,6 +449,7 @@ impl TestEngine {
         self.guard_paused()?;
         let variables = parse_vars(variables_json)?;
         self.apply(Command::CorrelateMessage {
+            synchronous_correlation: false,
             message_name: message_name.to_string(),
             correlation_key: correlation_key.to_string(),
             variables,
@@ -852,16 +867,7 @@ impl TestEngine {
         // `<process>`, so it fails the BPMN parse and falls back to the DMN
         // parser — no fragile up-front content sniffing on the happy path.
         match parse_bpmn(xml) {
-            Ok(defs) => {
-                let ids: Vec<String> = defs.iter().map(|d| d.id.clone()).collect();
-                self.apply(Command::DeployResources(defs))
-                    .map_err(|e| engine_err("deploy error", &e))?;
-                let snapshot = self.snapshot_value(None);
-                to_json(&serde_json::json!({
-                    "processIds": ids,
-                    "snapshot": snapshot,
-                }))
-            }
+            Ok(defs) => self.deploy_definitions(defs),
             Err(bpmn_err) => match nanobpmn_engine_core::dmn::parse_dmn(xml) {
                 Ok(drg) => to_json(&self.deploy_decision_drg(drg)?),
                 // Neither parser accepted it: report the error for the format the
@@ -1567,6 +1573,22 @@ impl TestEngine {
             "decisionKey": decision_key.to_string(),
             "decisionEvaluationKey": evaluation_key.to_string(),
             "output": value_to_json(decision_output),
+        }))
+    }
+
+    /// Deploy already-parsed BPMN definitions: the shared tail of `deploy` and
+    /// `deployParsed`.
+    fn deploy_definitions(
+        &mut self,
+        defs: Vec<nanobpmn_engine_core::ProcessDefinition>,
+    ) -> Result<String, JsValue> {
+        let ids: Vec<String> = defs.iter().map(|d| d.id.clone()).collect();
+        self.apply(Command::DeployResources(defs))
+            .map_err(|e| engine_err("deploy error", &e))?;
+        let snapshot = self.snapshot_value(None);
+        to_json(&serde_json::json!({
+            "processIds": ids,
+            "snapshot": snapshot,
         }))
     }
 
@@ -2723,6 +2745,47 @@ mod tests {
             replayed.engine.fanout_bounds(),
             fresh.engine.fanout_bounds()
         );
+    }
+
+    /// #3827: one parse deploys into many engines, matching a plain BPMN
+    /// deploy, and identical XML hits the content-hash cache.
+    #[test]
+    fn deploy_parsed_shares_one_parse_across_engines() {
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL" id="d" targetNamespace="t">
+  <bpmn:process id="p3827" isExecutable="true">
+    <bpmn:startEvent id="s"/><bpmn:sequenceFlow id="f" sourceRef="s" targetRef="e"/><bpmn:endEvent id="e"/>
+  </bpmn:process>
+</bpmn:definitions>"#;
+        let a = ParsedDefinitions::parse_inner(xml).unwrap();
+        let before = parsed::cache_len();
+        let b = ParsedDefinitions::parse_inner(xml).unwrap();
+        assert_eq!(
+            parsed::cache_len(),
+            before,
+            "identical XML must hit the cache"
+        );
+        assert!(std::rc::Rc::ptr_eq(&a.defs, &b.defs));
+        assert_eq!(a.process_ids(), r#"["p3827"]"#);
+        let mut plain = TestEngine::new();
+        let expected = parse(&plain.deploy(xml).unwrap());
+        let expected_events = parse(&plain.events().unwrap());
+        assert_eq!(expected["processIds"], serde_json::json!(["p3827"]));
+        for _ in 0..3 {
+            let mut engine = TestEngine::new();
+            let out = parse(&engine.deploy_parsed(&a).unwrap());
+            assert_eq!(out, expected, "response must match a plain deploy");
+            assert_eq!(
+                parse(&engine.events().unwrap()),
+                expected_events,
+                "emitted events must match a plain deploy"
+            );
+            // The definition is registered: an instance can start from it.
+            assert!(engine
+                .create_instance("p3827", "{}", None, None, None)
+                .is_ok());
+        }
+        assert!(ParsedDefinitions::parse_inner("<nope/>").is_err());
     }
 
     fn parse(s: &str) -> J {

@@ -64,6 +64,12 @@ pub const FEATURE_CLUSTER_VARIABLES: &str = "cluster-variables-v1";
 /// only when every voter and learner advertises this.
 pub const FEATURE_GLOBAL_LISTENERS: &str = "global-listeners-v1";
 
+/// Replicated exporting control (#3276): this binary decodes and applies
+/// `Command::SetExportingPhase` / `Event::ExportingPhaseSet` and serves the
+/// intra-cluster `ExportingPhase` frame. A gateway pauses or resumes exporting
+/// only when every peer advertises it (ADR 0066 rolling-upgrade gate).
+pub const FEATURE_EXPORTING_CONTROL: &str = "exporting-control-v1";
+
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
 /// leader stamps claims only while EVERY other member advertises this, so a
@@ -544,12 +550,24 @@ pub const FEATURE_USAGE_METRICS: &str = "usage-metrics-v1";
 /// array, so a gateway pages only peers advertising this.
 pub const FEATURE_PAGED_INSTANCE_FACTS: &str = "paged-instance-facts-v1";
 
+/// Synchronous message-correlation authorization (#3454): this binary
+/// decodes `CorrelateMessage::synchronous_correlation` and the
+/// `PublishMessage` frame's `synchronousCorrelation`, and authorizes such a
+/// correlation against the process of what it matches
+/// (`UPDATE_PROCESS_INSTANCE` / `CREATE_PROCESS_INSTANCE`) instead of
+/// `MESSAGE:CREATE`. An older binary ignores the flag and would authorize the
+/// same entry as a publication, diverging under an enforcing policy, so an
+/// entry or frame carrying it never ships to a peer that does not advertise
+/// this, and the gateway sets it only while every peer does.
+pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_REPLICATED_LENIENT_COMPLETION,
     FEATURE_CLUSTER_VARIABLES,
     FEATURE_GLOBAL_LISTENERS,
+    FEATURE_EXPORTING_CONTROL,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,
@@ -604,6 +622,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
+    FEATURE_MESSAGE_CORRELATION_AUTHZ,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

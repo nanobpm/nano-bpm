@@ -1602,6 +1602,7 @@ async fn handle_client_frame_body(
         ClientFrame::ForwardAgentInstance { .. } => "forward_agent_instance",
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
+        ClientFrame::ExportingPhase { .. } => "exporting_phase",
         ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
@@ -2100,6 +2101,7 @@ async fn handle_client_frame_body(
             } else {
                 crate::metrics::record_complete_outcome("route_local");
                 let vars = to_engine_vars(variables);
+                let started = Instant::now();
                 if !server.raft_replicated() {
                     pipeline_job_command(
                         conn,
@@ -2114,6 +2116,7 @@ async fn handle_client_frame_body(
                                 business_id,
                             )
                             .await,
+                        started,
                     );
                 } else {
                     // Under Raft, `complete_job_for_stream` awaits the full quorum
@@ -2132,7 +2135,7 @@ async fn handle_client_frame_body(
                                 business_id,
                             )
                             .await;
-                        pipeline_job_command(&conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome, started);
                     });
                 }
             }
@@ -2177,6 +2180,7 @@ async fn handle_client_frame_body(
                 let retries = retries.unwrap_or(0);
                 let error_message = error_message.unwrap_or_default();
                 let vars = to_engine_vars(variables);
+                let started = Instant::now();
                 if !server.raft_replicated() {
                     let outcome = server
                         .fail_job_for_stream_with_lease(
@@ -2188,7 +2192,7 @@ async fn handle_client_frame_body(
                             vars,
                         )
                         .await;
-                    pipeline_job_command(conn, corr, outcome);
+                    pipeline_job_command(conn, corr, outcome, started);
                 } else {
                     let server = server.clone();
                     let conn = conn.clone();
@@ -2203,7 +2207,7 @@ async fn handle_client_frame_body(
                                 vars,
                             )
                             .await;
-                        pipeline_job_command(&conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome, started);
                     });
                 }
             }
@@ -2244,6 +2248,7 @@ async fn handle_client_frame_body(
             } else {
                 let error_message = error_message.unwrap_or_default();
                 let vars = to_engine_vars(variables);
+                let started = Instant::now();
                 if !server.raft_replicated() {
                     let outcome = server
                         .throw_error_for_stream_with_lease(
@@ -2254,7 +2259,7 @@ async fn handle_client_frame_body(
                             vars,
                         )
                         .await;
-                    pipeline_job_command(conn, corr, outcome);
+                    pipeline_job_command(conn, corr, outcome, started);
                 } else {
                     let server = server.clone();
                     let conn = conn.clone();
@@ -2268,7 +2273,7 @@ async fn handle_client_frame_body(
                                 vars,
                             )
                             .await;
-                        pipeline_job_command(&conn, corr, outcome);
+                        pipeline_job_command(&conn, corr, outcome, started);
                     });
                 }
             }
@@ -2617,6 +2622,7 @@ async fn handle_client_frame_body(
             time_to_live,
             message_id,
             deadline,
+            synchronous_correlation,
         } => {
             // Only an OMITTED key selects the minting path: a present but
             // unparseable key is a corrupt publication identity and must be
@@ -2636,6 +2642,7 @@ async fn handle_client_frame_body(
             let crate::LocalPublish {
                 message_key,
                 instance,
+                correlated,
                 deadline: message_deadline,
                 failed: local_failed,
                 rejected,
@@ -2654,6 +2661,7 @@ async fn handle_client_frame_body(
                         time_to_live,
                         message_id,
                         deadline,
+                        synchronous_correlation,
                     },
                 )
                 .await
@@ -2700,6 +2708,9 @@ async fn handle_client_frame_body(
                     // The buffered publication's absolute deadline (#1943
                     // review), so the originator's partition-0 delivery keeps it.
                     (crate::PEER_MESSAGE_DEADLINE_FIELD): message_deadline.map(|d| d.to_string()),
+                    // Delivery including a dispatched start (#3454), so the
+                    // originator never reports a later refusal as definite.
+                    (crate::PEER_MESSAGE_CORRELATED_FIELD): correlated,
                 })),
             });
         }
@@ -3101,6 +3112,27 @@ async fn handle_client_frame_body(
                 },
             };
             conn.send(reply);
+        }
+        ClientFrame::ExportingPhase {
+            corr,
+            partition,
+            phase,
+        } => {
+            let reply = match server.exporting_phase_local(partition, phase).await {
+                Ok(phase) => ServerFrame::CommandResult {
+                    corr,
+                    status: 200,
+                    body: Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
+                },
+                Err((status, message)) => ServerFrame::CommandResult {
+                    corr,
+                    status,
+                    body: Some(Value::String(message)),
+                },
+            };
+            // A committed phase change: wait for writer room, never drop the
+            // reply (a dropped one turns a successful pause into a 503).
+            conn.send_committed(reply).await;
         }
         ClientFrame::ApplyResourceDeletion {
             corr,
@@ -3596,7 +3628,12 @@ async fn handle_client_frame_body(
 ///   and are replied inline (synchronous failure, no durability concern).
 ///
 /// See README.md "Stream durability: pipelined group commit".
-fn pipeline_job_command(conn: &Arc<Connection>, corr: u64, outcome: crate::JobStreamOutcome) {
+fn pipeline_job_command(
+    conn: &Arc<Connection>,
+    corr: u64,
+    outcome: crate::JobStreamOutcome,
+    started: Instant,
+) {
     match outcome {
         Ok((_events, commit)) => {
             // Settlement accounting and poller wakes are NOT run here: they ride
@@ -3604,8 +3641,12 @@ fn pipeline_job_command(conn: &Arc<Connection>, corr: u64, outcome: crate::JobSt
             // (`ServerImpl::stream_job_effects`, #3270), so a write that turns
             // durable after this reply timed out still settles exactly once.
             let conn = conn.clone();
+            // Time already spent before the durability wait (the actor
+            // round-trip or Raft proposal), so a timeout WARN shows both
+            // stages of a 60 s burst separately (#3806).
+            let before_durable = started.elapsed();
             nano_server_raft::caller::spawn(async move {
-                let (status, body) = job_command_reply(commit).await;
+                let (status, body) = job_command_reply(commit, before_durable).await;
                 // Committed: wait for writer room, never drop (#3690).
                 conn.send_committed(ServerFrame::CommandResult { corr, status, body })
                     .await;
@@ -3632,8 +3673,11 @@ pub(crate) const JOB_COMMAND_NOT_DURABLE: &str =
 /// retryable `503`, so a success reply always implies a journaled event (an
 /// at-least-once retry of an applied command is answered by the idempotent
 /// settlement replay, #1181).
-pub(crate) async fn job_command_reply(commit: Commit) -> (u16, Option<Value>) {
-    match await_job_ack(commit, job_ack_timeout()).await {
+pub(crate) async fn job_command_reply(
+    commit: Commit,
+    before_durable: Duration,
+) -> (u16, Option<Value>) {
+    match await_job_ack(commit, job_ack_timeout(), before_durable).await {
         Ok(()) => (200, None),
         Err(detail) => (503, Some(Value::String(detail.to_string()))),
     }
@@ -3674,27 +3718,103 @@ fn parse_job_ack_timeout(raw: Option<&str>) -> Duration {
 /// otherwise the retryable `503` detail. Bounded by `limit`, so a writer that
 /// stops answering yields a visible WARN (naming the writer's stage) and a
 /// retryable error instead of a waiter that hangs forever.
-pub(crate) async fn await_job_ack(commit: Commit, limit: Duration) -> Result<(), &'static str> {
+pub(crate) async fn await_job_ack(
+    commit: Commit,
+    limit: Duration,
+    before_durable: Duration,
+) -> Result<(), &'static str> {
+    let waited = Instant::now();
     match commit.wait_durable_within(limit).await {
         DurableWait::Durable => Ok(()),
         DurableWait::NotDurable => Err(JOB_COMMAND_NOT_DURABLE),
-        DurableWait::TimedOut => Err(note_job_ack_timeout(limit)),
+        DurableWait::TimedOut => Err(note_job_ack_timeout(
+            JobAckStage::DurableWrite,
+            limit,
+            waited.elapsed(),
+            before_durable,
+        )),
     }
 }
 
+/// Which bounded wait of a job command timed out (#3806). One limit
+/// ([`job_ack_timeout`]) covers several distinct waits; the timeout WARN names
+/// the one that expired so it never points at the journal writer when no write
+/// had reached it yet.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum JobAckStage {
+    /// The direct-path (non-Raft) engine actor round-trip: no write has been
+    /// handed to the journal writer yet.
+    ActorRoundTrip,
+    /// The Raft proposal (commit + apply): no local journal write is pending
+    /// on the caller's behalf yet.
+    RaftProposal,
+    /// The journal writer's durability ack for an applied write.
+    DurableWrite,
+}
+
+impl JobAckStage {
+    /// The `stage` label logged on the timeout WARN.
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::ActorRoundTrip => "actor_round_trip",
+            Self::RaftProposal => "raft_proposal",
+            Self::DurableWrite => "durable_write",
+        }
+    }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The stage of the last ack timeout noted on this thread (test probe).
+    static LAST_ACK_TIMEOUT_STAGE: std::cell::Cell<Option<JobAckStage>> =
+        const { std::cell::Cell::new(None) };
+}
+
+/// The stage of the last ack timeout noted on this thread, clearing it.
+#[cfg(test)]
+pub(crate) fn take_last_ack_timeout_stage() -> Option<JobAckStage> {
+    LAST_ACK_TIMEOUT_STAGE.with(std::cell::Cell::take)
+}
+
+fn millis(d: Duration) -> u64 {
+    u64::try_from(d.as_millis()).unwrap_or(u64::MAX)
+}
+
 /// Records one job-command ack timeout (#3270) — the counter plus a WARN naming
-/// the writer's stage — and returns the retryable `503` detail. Shared by the
-/// direct-path durability wait ([`await_job_ack`]) and the Raft proposal wait
-/// (`propose_job_command_bounded`), so both timeouts are equally visible.
-pub(crate) fn note_job_ack_timeout(limit: Duration) -> &'static str {
-    let (stage, for_) = crate::journal::writer_stage();
+/// the wait that expired (#3806) — and returns the retryable `503` detail.
+/// `elapsed` is the time spent in that wait; `before_durable` the time spent
+/// before a durability wait started (zero for the other stages). The journal
+/// writer's stage is logged only for [`JobAckStage::DurableWrite`]: in the
+/// other stages no write has reached the writer, so its (`Idle`) stage would
+/// point away from the real stall.
+pub(crate) fn note_job_ack_timeout(
+    stage: JobAckStage,
+    limit: Duration,
+    elapsed: Duration,
+    before_durable: Duration,
+) -> &'static str {
     crate::metrics::record_job_ack_timeout();
-    tracing::warn!(
-        limit_ms = u64::try_from(limit.as_millis()).unwrap_or(u64::MAX),
-        writer_stage = ?stage,
-        writer_stage_ms = u64::try_from(for_.as_millis()).unwrap_or(u64::MAX),
-        "job command durability ack timed out; answering 503 (retryable) (#3270)"
-    );
+    #[cfg(test)]
+    LAST_ACK_TIMEOUT_STAGE.with(|last| last.set(Some(stage)));
+    if stage == JobAckStage::DurableWrite {
+        let (writer_stage, for_) = crate::journal::writer_stage();
+        tracing::warn!(
+            stage = stage.as_str(),
+            limit_ms = millis(limit),
+            elapsed_ms = millis(elapsed),
+            before_durable_ms = millis(before_durable),
+            writer_stage = ?writer_stage,
+            writer_stage_ms = millis(for_),
+            "job command ack timed out; answering 503 (retryable) (#3270)"
+        );
+    } else {
+        tracing::warn!(
+            stage = stage.as_str(),
+            limit_ms = millis(limit),
+            elapsed_ms = millis(elapsed),
+            "job command ack timed out; answering 503 (retryable) (#3270)"
+        );
+    }
     JOB_COMMAND_ACK_TIMED_OUT
 }
 
@@ -4855,7 +4975,12 @@ mod registry_tests {
     async fn owner_side_job_reply_waits_for_a_full_writer_queue() {
         let (conn, mut rx) = reply_test_connection(1);
         assert!(conn.send(ServerFrame::Heartbeat), "fill the queue");
-        pipeline_job_command(&conn, 11, Ok((Arc::new(Vec::new()), Commit::ready())));
+        pipeline_job_command(
+            &conn,
+            11,
+            Ok((Arc::new(Vec::new()), Commit::ready())),
+            Instant::now(),
+        );
         tokio::time::sleep(std::time::Duration::from_millis(50)).await;
         assert!(matches!(rx.recv().await, Some(ServerFrame::Heartbeat)));
         let reply = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
@@ -5393,6 +5518,7 @@ mod registry_tests {
         let registry = Registry::new();
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, business_id: String| ClientFrame::PublishMessage {
+            synchronous_correlation: false,
             corr,
             name: "m".into(),
             correlation_key: "k".into(),
@@ -5443,6 +5569,7 @@ mod registry_tests {
         let registry = Registry::new();
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, message_key: Option<String>| ClientFrame::PublishMessage {
+            synchronous_correlation: false,
             corr,
             name: "m".into(),
             correlation_key: "k".into(),
@@ -5489,6 +5616,7 @@ mod registry_tests {
         let (conn, mut rx) = test_connection_with_rx(7, 8);
         let publish = |corr: u64, time_to_live: Option<u64>, message_id: Option<&str>| {
             ClientFrame::PublishMessage {
+                synchronous_correlation: false,
                 corr,
                 name: "m".into(),
                 correlation_key: "k".into(),
@@ -8903,8 +9031,14 @@ mod job_command_reply_tests {
     async fn acked_write_replies_200() {
         let (tx, rx) = oneshot::channel();
         tx.send(()).unwrap();
-        assert_eq!(job_command_reply(Commit::from_ack(rx)).await, (200, None));
-        assert_eq!(job_command_reply(Commit::ready()).await, (200, None));
+        assert_eq!(
+            job_command_reply(Commit::from_ack(rx), std::time::Duration::ZERO).await,
+            (200, None)
+        );
+        assert_eq!(
+            job_command_reply(Commit::ready(), std::time::Duration::ZERO).await,
+            (200, None)
+        );
     }
 
     /// The defect class: `Commit::wait` resolves when the writer vanishes
@@ -8918,8 +9052,14 @@ mod job_command_reply_tests {
             503,
             Some(Value::String(JOB_COMMAND_NOT_DURABLE.to_string())),
         );
-        assert_eq!(job_command_reply(Commit::from_ack(rx)).await, expected);
-        assert_eq!(job_command_reply(Commit::failed()).await, expected);
+        assert_eq!(
+            job_command_reply(Commit::from_ack(rx), std::time::Duration::ZERO).await,
+            expected
+        );
+        assert_eq!(
+            job_command_reply(Commit::failed(), std::time::Duration::ZERO).await,
+            expected
+        );
     }
 
     /// #3270 defect class: a write the writer never answers (neither acked nor
@@ -8931,8 +9071,13 @@ mod job_command_reply_tests {
         let (_held_tx, rx) = oneshot::channel::<()>();
         let before = crate::metrics::job_ack_timeouts();
         let limit = std::time::Duration::from_secs(30);
-        let result = super::await_job_ack(Commit::from_ack(rx), limit).await;
+        let result =
+            super::await_job_ack(Commit::from_ack(rx), limit, std::time::Duration::ZERO).await;
         assert_eq!(result, Err(super::JOB_COMMAND_ACK_TIMED_OUT));
+        assert_eq!(
+            super::take_last_ack_timeout_stage(),
+            Some(super::JobAckStage::DurableWrite)
+        );
         assert!(crate::metrics::job_ack_timeouts() > before);
     }
 
@@ -8941,7 +9086,8 @@ mod job_command_reply_tests {
     #[tokio::test(start_paused = true)]
     async fn stream_reply_for_an_unanswered_write_is_bounded() {
         let (_held_tx, rx) = oneshot::channel::<()>();
-        let (status, body) = job_command_reply(Commit::from_ack(rx)).await;
+        let (status, body) =
+            job_command_reply(Commit::from_ack(rx), std::time::Duration::ZERO).await;
         assert_eq!(status, 503);
         assert_eq!(
             body,
