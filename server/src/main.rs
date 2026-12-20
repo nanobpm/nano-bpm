@@ -25634,20 +25634,11 @@ impl ServerImpl {
                         // initialized group, learner reconcile sees a member),
                         // so it could still vote or lead. Refuse to start
                         // until the voter→observer migration is done.
-                        if topology.is_local_observer() {
-                            let voters: Vec<u64> = part
-                                .raft
-                                .metrics()
-                                .borrow()
-                                .membership_config
-                                .membership()
-                                .voter_ids()
-                                .collect();
-                            if let Some(e) =
-                                observer_recovered_as_voter(topology.node_id as u64, p, &voters)
-                            {
-                                refuse_to_start(&e);
-                            }
+                        if topology.is_local_observer()
+                            && let Err(e) =
+                                observer_membership_guard(topology.node_id as u64, p, &part).await
+                        {
+                            refuse_to_start(&e);
                         }
                         server.raft_registry().insert(Arc::new(part));
                         tracing::info!(
@@ -26143,11 +26134,24 @@ impl ServerImpl {
         ) else {
             return;
         };
+        self.spawn_observer_reconcile_loop(action, OBSERVER_RECONCILE_INTERVAL);
+    }
+
+    /// The loop [`Self::spawn_observer_learner_reconcile`] runs once its
+    /// env/mode gate decided `action`: every `interval`, reconcile each hosted
+    /// partition this node leads. Split from the gate so the in-process
+    /// cluster tests run the production schedule itself (#3719).
+    fn spawn_observer_reconcile_loop(
+        &self,
+        action: ObserverReconcile,
+        interval: std::time::Duration,
+    ) -> tokio::task::JoinHandle<()> {
+        let topology = self.engine.topology().clone();
         let server = self.clone();
         tokio::spawn(async move {
             let me = u64::from(topology.node_id);
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(2000)).await;
+                tokio::time::sleep(interval).await;
                 for p in observer_learner_reconcile_partitions(&topology) {
                     let leads = server.raft.get(p).is_some_and(|part| {
                         part.raft.metrics().borrow().current_leader == Some(me)
@@ -26165,7 +26169,7 @@ impl ServerImpl {
                     }
                 }
             }
-        });
+        })
     }
 
     /// ADR 0072 (#3620): an observer owns no read-model shard, so definition
@@ -39973,6 +39977,23 @@ fn missing_failover_members(members: &[u32], me: u32, present: &[u64]) -> Vec<u3
 /// (`me`) appears among partition `p`'s recovered VOTERS — its durable log is
 /// from when it was a voting member, and restarting it as an observer does
 /// not demote it. Pure, so the decision is unit-tested.
+/// The observer startup guard (ADR 0072, #3719): reads the membership `part`
+/// recovered from the Raft core's own state (not `metrics()`, which can still
+/// be the empty initial snapshot right after `bootstrap_member`) and fails if
+/// it names this observer a voter, or if it cannot be read.
+async fn observer_membership_guard(
+    me: u64,
+    p: u64,
+    part: &crate::raft::RaftPartition,
+) -> Result<(), String> {
+    let voters = part.effective_voter_ids().await.map_err(|e| {
+        format!(
+            "observer node {me} cannot read its recovered Raft membership for partition {p}: {e}"
+        )
+    })?;
+    observer_recovered_as_voter(me, p, &voters).map_or(Ok(()), Err)
+}
+
 fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String> {
     voters.contains(&me).then(|| {
         format!(
@@ -40025,6 +40046,9 @@ fn observer_reconcile_action(
 fn observer_learner_reconcile_partitions(topology: &cluster::Topology) -> Vec<u64> {
     topology.hosted_partitions()
 }
+
+/// Period of the observer reconciliation loop (ADR 0072).
+const OBSERVER_RECONCILE_INTERVAL: std::time::Duration = std::time::Duration::from_millis(2000);
 
 /// Upper bound on one partition's observer-demotion membership change (#3620).
 const OBSERVER_DEMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
