@@ -1779,23 +1779,32 @@ mod enforcement_policy {
         }
     }
 
-    /// #2827 review: the policy is a one-way snapshot fence. A state that
-    /// ever applied OR merely staged (uncommitted install unit) the policy
-    /// writes the current snapshot format, which a pre-#2827 reader refuses
-    /// instead of dropping `enforcement`; a policy-free state keeps the
-    /// earlier format, and the latch survives snapshot restore.
+    /// #2827 review / #3455: the policy is a one-way snapshot fence. A state
+    /// that ever applied OR merely staged (uncommitted install unit) the
+    /// policy writes the current snapshot format, which every pre-enforcement
+    /// reader (v0.21 through v0.24.1 read at most v10) refuses instead of
+    /// dropping `enforcement` or applying commands unchecked; a policy-free
+    /// state keeps an earlier format, and the latch survives snapshot
+    /// restore.
     #[test]
     fn the_policy_fences_the_snapshot_format() {
         let fresh = Engine::new();
         assert!(!fresh.enforcement_policy_required());
         assert!(fresh.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+        // The newest format a release before #3455 reads.
+        const {
+            assert!(
+                crate::PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
+                    < crate::SNAPSHOT_FORMAT_VERSION
+            )
+        };
 
         let mut applied = Engine::new();
         ok(&mut applied, set(AUTHZ));
         assert!(applied.enforcement_policy_required());
         assert_eq!(
             applied.state().snapshot_format_version(),
-            crate::PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+            crate::SNAPSHOT_FORMAT_VERSION
         );
 
         let mut staged = Engine::new();
@@ -1816,7 +1825,7 @@ mod enforcement_policy {
         assert!(staged.enforcement_policy_required());
         assert_eq!(
             staged.state().snapshot_format_version(),
-            crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
+            crate::SNAPSHOT_FORMAT_VERSION
         );
         #[cfg(feature = "serde")]
         {
@@ -1824,7 +1833,7 @@ mod enforcement_policy {
             assert!(restored.enforcement_policy_required());
             assert_eq!(
                 restored.state().snapshot_format_version(),
-                crate::PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
+                crate::SNAPSHOT_FORMAT_VERSION
             );
         }
     }
