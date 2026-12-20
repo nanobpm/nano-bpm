@@ -329,7 +329,9 @@ impl KeepAliveConn {
 /// each on its own job type, asserting every poll is held for the full window
 /// and keeps the socket alive.
 fn run_long_poll_cycles(conns: Vec<KeepAliveConn>, cycles: usize, request_timeout_ms: u64) {
-    let min_hold = Duration::from_millis(request_timeout_ms * 9 / 10);
+    // The client clock spans the whole request, so it can only overstate the
+    // server's hold: require the full window.
+    let min_hold = Duration::from_millis(request_timeout_ms);
     let handles: Vec<_> = conns
         .into_iter()
         .enumerate()
@@ -349,6 +351,12 @@ fn run_long_poll_cycles(conns: Vec<KeepAliveConn>, cycles: usize, request_timeou
                          before its {request_timeout_ms} ms requestTimeout (hot-loop risk)"
                     );
                 }
+                // A gateway that answers without `Connection: close` but then
+                // drops the socket would pass the loop above; prove the socket
+                // still serves a request after the last poll.
+                let resp = conn.request("GET", "/v2/topology", None);
+                assert_eq!(resp.status, 200, "poll {i} follow-up: {}", resp.body);
+                resp.assert_keeps_alive(&format!("poll {i} follow-up"));
             })
         })
         .collect();
