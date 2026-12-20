@@ -68,3 +68,39 @@ fn restore_gauge_lands_before_a_later_completion_decrement() {
     assert_eq!(restore_then_publish(&gauge, false, || 4), 4);
     assert_eq!(gauge.load(Ordering::Relaxed), 0);
 }
+
+/// #3723 review: a rebuild (lifecycle lock EXCLUSIVE) in flight between the
+/// readiness check and the actor capture must keep the partition out of the
+/// collected set, and a collection in flight must hold off the rebuild.
+#[tokio::test]
+async fn collection_is_bound_to_one_engine_lifecycle_generation() {
+    let server = crate::subscription_placement_tests::single_node_multi_partition();
+    let handles = server.engine.all();
+    assert!(handles.len() > 1);
+    let rebuild = handles[1].lifecycle_exclusive().await;
+    let (_, _, collected) = server.collect_hosted_live_sets(false).await;
+    assert!(collected.contains(&0));
+    assert!(
+        !collected.contains(&1),
+        "a partition mid-rebuild must not be collected"
+    );
+    drop(rebuild);
+    let (_, _, collected) = server.collect_hosted_live_sets(false).await;
+    assert!(collected.contains(&1));
+
+    // While a lease is held, a rebuild cannot take the lifecycle exclusive.
+    let (handle, lease) = server
+        .lease_authoritative_partition(1)
+        .await
+        .expect("partition 1 is authoritative");
+    assert!(
+        tokio::time::timeout(
+            std::time::Duration::from_millis(100),
+            handle.lifecycle_exclusive()
+        )
+        .await
+        .is_err(),
+        "a rebuild must wait for the in-flight capture/repair"
+    );
+    drop(lease);
+}

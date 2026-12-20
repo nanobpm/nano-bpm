@@ -29480,6 +29480,31 @@ impl ServerImpl {
         )
     }
 
+    /// #3723 review: binds partition `p`'s reconcile readiness to ONE engine
+    /// lifecycle generation. Takes the engine's lifecycle lock SHARED (bounded:
+    /// a rebuild holding it exclusive skips `p` this pass) and only then
+    /// validates that the handle is still `p`'s current engine and the hosted
+    /// member is authoritative. A rebuild retires the member and swaps the
+    /// journal under the lock EXCLUSIVE, so while the returned guard is held
+    /// the validated state cannot be torn down: the caller keeps it across
+    /// the actor work (capture or repair) and any bookkeeping that follows.
+    async fn lease_authoritative_partition(
+        &self,
+        p: u64,
+    ) -> Option<(DeepthiHandle, nano_server_runtime::deepthi::LifecycleShared)> {
+        let handle = self.engine_handle_for(p)?;
+        let guard = tokio::time::timeout(ENGINE_HEALTH_PROBE_BOUND, handle.lifecycle_shared())
+            .await
+            .ok()?;
+        let current = self
+            .engine_handle_for(p)
+            .is_some_and(|h| h.same_lifecycle(&handle));
+        if handle.is_poisoned() || !current || !self.partition_live_set_authoritative(p) {
+            return None;
+        }
+        Some((handle, guard))
+    }
+
     /// #3723: runs the deferred `restore_live_completed` repair for every
     /// pending partition that is now hosted and recovered. The live-set capture
     /// and the repair run together ON the partition's engine thread: holding
@@ -29497,12 +29522,10 @@ impl ServerImpl {
             .collect();
         let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
         for p in pending {
-            let Some(handle) = self.engine_handle_for(p) else {
+            // Held through the repair AND the pending removal (#3723 review).
+            let Some((handle, _lifecycle)) = self.lease_authoritative_partition(p).await else {
                 continue;
             };
-            if !self.partition_live_set_authoritative(p) {
-                continue;
-            }
             let store = Arc::clone(&self.store);
             let inflight = Arc::clone(&self.inflight);
             // The gauge delta is published inside the engine closure, before a
@@ -29565,7 +29588,9 @@ impl ServerImpl {
         let mut resident = std::collections::BTreeSet::new();
         let mut collected = std::collections::BTreeSet::new();
         for p in 0..num {
-            let Some(handle) = self.engine_handle_for(p) else {
+            // Held through the capture (#3723 review): readiness and the
+            // collected live set belong to the same engine generation.
+            let Some((handle, _lifecycle)) = self.lease_authoritative_partition(p).await else {
                 continue;
             };
             let repair_pending = self
@@ -29573,8 +29598,7 @@ impl ServerImpl {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .contains(&p);
-            if !partition_reconcile_ready(!self.partition_live_set_authoritative(p), repair_pending)
-            {
+            if !partition_reconcile_ready(false, repair_pending) {
                 continue;
             }
             let Some((keys, held)) = handle
