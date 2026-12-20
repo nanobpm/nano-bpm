@@ -460,6 +460,10 @@ pub(crate) mod incidents_layer {
 
     /// Most keys fetched per statement (inside the pushdown `$in` limit).
     const FETCH_CHUNK: usize = 500;
+    /// Upper bound on page-selection reads per search (the first plus
+    /// refills after revalidation drops rows), so a stream of concurrent
+    /// resolutions cannot make one request loop unboundedly.
+    const MAX_REFILLS: usize = 4;
 
     #[derive(Debug)]
     pub(crate) enum LayerError {
@@ -680,39 +684,60 @@ pub(crate) mod incidents_layer {
             &mut no_residual,
         )?;
 
-        // Narrow: the page's keys, then fetch only their rows.
-        let keys: Vec<u64> = if limit == 0 {
-            Vec::new()
-        } else {
+        // Narrow: the page's keys, then fetch only their rows. Key selection
+        // and the fetch are separate reads, so a row can change in between (an
+        // `ACTIVE` incident resolved meanwhile). Every fetched row is
+        // re-checked against the request's filter and a row that no longer
+        // matches is dropped, never served in a state the filter excludes.
+        // When that leaves the page short while the selection had more rows,
+        // selection resumes after the last selected row (bounded refill reads),
+        // so a revalidation drop never ends paging early with a null cursor.
+        let mut rows: Vec<IncidentRow> = Vec::new();
+        let mut cursor = cursor;
+        let mut refills = 0usize;
+        while limit > 0 && rows.len() < limit && refills < MAX_REFILLS {
+            refills += 1;
+            let want = limit - rows.len();
             let spec = QuerySpec {
-                predicates,
-                sort,
-                cursor,
+                predicates: predicates.clone(),
+                sort: sort.clone(),
+                cursor: cursor.clone(),
                 direction,
-                limit,
+                limit: want,
             };
             let (page, page_stats) = store.select_keys(
                 &INCIDENTS,
                 &spec,
                 ReadOptions {
-                    budget: RowBudget(limit + 2),
+                    budget: RowBudget(want + 2),
                     explain: false,
                 },
                 &mut no_residual,
             )?;
             stats.rows_scanned += page_stats.rows_scanned;
             stats.statements += page_stats.statements;
-            page.items.into_iter().map(|k| k as u64).collect()
-        };
-        // Key selection and this fetch are separate reads, so a row can change
-        // in between (an `ACTIVE` incident resolved meanwhile). Re-check every
-        // fetched row against the request's filter: a row that no longer
-        // matches is dropped, never served in a state the filter excludes.
-        let rows: Vec<IncidentRow> = fetch(store, &keys)
-            .into_iter()
-            .filter(|r| filter.is_none_or(|f| incident::match_incident_filter(r, f)))
-            .collect();
-        stats.rows_scanned += rows.len() as u64;
+            let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
+            let fetched = fetch(store, &keys);
+            // Resume after the last *selected* row, matching or not; a
+            // selected row that vanished entirely ends the refill.
+            let last = keys
+                .last()
+                .and_then(|k| fetched.iter().find(|r| r.key == *k));
+            let next = last.map(|r| Cursor {
+                sort_value: sort_value(r, &sort),
+                key: r.key as i64,
+            });
+            stats.rows_scanned += fetched.len() as u64;
+            rows.extend(
+                fetched
+                    .into_iter()
+                    .filter(|r| filter.is_none_or(|f| incident::match_incident_filter(r, f))),
+            );
+            if !page.has_more || next.is_none() {
+                break;
+            }
+            cursor = next;
+        }
         stats.rows_returned = rows.len() as u64;
 
         let mut response = query::page_response(
@@ -997,7 +1022,7 @@ mod incidents_layer_tests {
             json!({ "limit": 5 }),
         );
         let (res, _) = incidents_layer::search(&racy, Some(&q)).unwrap().unwrap();
-        assert_eq!(racy.calls.get(), 2, "count + page selection");
+        assert!(racy.calls.get() >= 2, "count + page selection (+ refill)");
         let v = serde_json::to_value(res).unwrap();
         let items = v["items"].as_array().unwrap();
         assert!(!items.is_empty());
@@ -1005,5 +1030,28 @@ mod incidents_layer_tests {
             assert_eq!(it["state"], "ACTIVE", "{it}");
             assert_ne!(it["incidentKey"], "1", "{it}");
         }
+    }
+
+    /// With `limit: 1`, resolving the only selected row must not end paging:
+    /// the page refills from the next ACTIVE incident and keeps a cursor.
+    #[test]
+    fn active_one_row_page_refills_when_its_only_row_is_resolved() {
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 1,
+            calls: std::cell::Cell::new(0),
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 1 }),
+        );
+        let (res, _) = incidents_layer::search(&racy, Some(&q)).unwrap().unwrap();
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert_eq!(items.len(), 1, "{v}");
+        assert_eq!(items[0]["state"], "ACTIVE");
+        assert_ne!(items[0]["incidentKey"], "1");
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
     }
 }
