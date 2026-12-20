@@ -27,16 +27,23 @@ test('bootstrap extension cache is restored before the cold build, keyed indepen
   assert.ok(restoreIdx >= 0 && buildIdx > restoreIdx);
   const r = steps[restoreIdx];
   assert.match(r.uses, /^actions\/cache\/restore@/);
-  // The whole extension closure, not just the plugin's own group: its Maven
-  // SCM, Plexus and commons deps and parent POMs live outside com/soebes.
-  for (const g of ['com/soebes', 'org/apache/maven', 'org/apache/apache', 'org/apache/commons', 'commons-lang', 'org/codehaus/plexus']) {
-    assert.ok(r.with.path.split('\n').some((l) => l.trim() === `~/.m2/repository/${g}`), `bootstrap cache misses ${g}`);
-  }
+  // The closure lives in its own local repository, derived by Maven from the
+  // pinned extensions.xml, never a hand-listed set of ~/.m2 groups (#3758).
+  assert.equal(r.with.path, '~/.cache/nano-zeebe-maven-bootstrap');
+  assert.doesNotMatch(r.with.path, /\.m2\/repository/);
+  const installIdx = steps.findIndex((s) => /maven-bootstrap\.sh install ~\/\.cache\/nano-zeebe-maven-bootstrap/.test(s.run ?? ''));
+  assert.ok(installIdx > restoreIdx && installIdx < buildIdx, 'closure must be installed before the cold build');
+  assert.match(steps[installIdx].if, /steps\.bootstrap\.outputs\.cache-hit == 'true'/);
   assert.doesNotMatch(r.with.key, /zeebe-pin|hashFiles/);
   const save = steps.find((s) => /actions\/cache\/save@/.test(s.uses ?? '') && s.with?.key === r.with.key);
   assert.ok(save, 'bootstrap cache must be saved under the same key');
   assert.equal(save.with.path, r.with.path, 'save and restore must cover the same closure');
   assert.match(save.if, /refs\/heads\/main/);
+  // Seeded then verified offline (completeness proof) before the save.
+  const saveIdx = steps.indexOf(save);
+  const seed = steps.findIndex((s) => /maven-bootstrap\.sh seed ~\/\.cache\/nano-zeebe-maven-bootstrap\n[^\n]*maven-bootstrap\.sh verify ~\/\.cache\/nano-zeebe-maven-bootstrap/.test(s.run ?? ''));
+  assert.ok(seed > buildIdx && seed < saveIdx, 'closure must be seeded and verified offline before it is saved');
+  assert.equal(steps[seed].if, save.if);
   // Seeded on a full-cache hit too: neither step may be gated on the pin cache.
   assert.doesNotMatch(r.if ?? '', /steps\.restore\./);
   assert.doesNotMatch(save.if, /steps\.restore\./);
@@ -46,4 +53,10 @@ test('CI runs this guard', () => {
   const ci = readFileSync(join(root, '.github/workflows/ci.yml'), 'utf8');
   assert.match(ci, /run: node --test scripts\/zeebe-traces-bootstrap\.test\.mjs/);
   assert.match(ci, /- 'scripts\/zeebe-traces-bootstrap\.test\.mjs'/);
+});
+
+test('maven-bootstrap.sh derives the closure and verifies it offline', () => {
+  const sh = readFileSync(join(root, 'formal/traces/maven-bootstrap.sh'), 'utf8');
+  assert.match(sh, /cp "\$src\/\.mvn\/extensions\.xml"/);
+  assert.match(sh, /verify\)\n[^\n]*mvnw[^\n]* -o -Dmaven\.repo\.local="\$dir" validate/);
 });
