@@ -114,3 +114,34 @@ test('check.sh records setup-failed when toolchain setup fails (#2437)', () => {
     rmSync(dir, { recursive: true, force: true });
   }
 });
+
+// Guard (#2916): `cargo kani setup` downloads its bundle with one curl; a
+// "Connection reset by peer" filed a harness as setup-failed. Network setup
+// steps go through a bounded retry; the proof itself is never retried.
+function netRetry(script) {
+  return execFileSync('bash', ['-c', `source "${join(root, 'formal/kani/net-retry.sh')}"; ${script}`], {
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+  }).trim();
+}
+
+test('net_retry recovers from transient failures and is bounded (#2916)', () => {
+  const dir = mkdtempSync(join(tmpdir(), 'kani-retry-'));
+  try {
+    const c = join(dir, 'count');
+    const flaky = `n=$(cat "${c}" 2>/dev/null || echo 0); n=$((n+1)); echo $n > "${c}"; [ $n -ge 3 ]`;
+    assert.equal(netRetry(`net_retry 4 0 bash -c '${flaky}' && cat "${c}"`), '3');
+    rmSync(c, { force: true });
+    assert.equal(netRetry(`net_retry 2 0 bash -c '${flaky}' || echo gave-up; cat "${c}"`), 'gave-up\n2');
+    assert.equal(netRetry(`NET_RETRY_BEFORE='echo x >> "${dir}/b"' net_retry 3 0 false; wc -l < "${dir}/b"`).trim(), '2');
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('check.sh retries the kani install and bundle download, not the proof (#2916)', () => {
+  const sh = readFileSync(join(root, 'formal/kani/check.sh'), 'utf8');
+  assert.match(sh, /net_retry \d+ \d+ cargo install --locked kani-verifier/);
+  assert.match(sh, /net_retry \d+ \d+ cargo kani setup/);
+  assert.equal((sh.match(/net_retry \d/g) || []).length, 2, 'only the two network setup steps may retry');
+});
