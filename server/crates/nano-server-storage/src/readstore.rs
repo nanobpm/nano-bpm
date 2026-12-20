@@ -1094,6 +1094,20 @@ impl ReadModel {
             .collect()
     }
 
+    /// The open event waits (of one instance, or all) across every shard plus
+    /// the raw rows read, counted before unrecognised wait types are dropped
+    /// (#3830 review).
+    pub fn event_waits_counted(&self, instance: Option<Key>) -> (Vec<EventWaitRow>, usize) {
+        let mut waits = Vec::new();
+        let mut read = 0usize;
+        for s in &self.shards {
+            let (w, n) = s.event_waits_counted(instance);
+            waits.extend(w);
+            read = read.saturating_add(n);
+        }
+        (waits, read)
+    }
+
     pub fn event_waits_of_instance(&self, key: Key) -> Vec<EventWaitRow> {
         self.shards
             .iter()
@@ -1108,11 +1122,24 @@ impl ReadModel {
         &self,
         q: &OpenWaitQuery<'_>,
     ) -> Result<Vec<OpenWait>, nanobpmn_read_model::query::ReadModelError> {
+        self.open_waits_page_counted(q).map(|(rows, _)| rows)
+    }
+
+    /// [`open_waits_page`](Self::open_waits_page) plus the source rows read
+    /// across every shard, summed **before** the shards' pages are merged
+    /// and truncated (#3830), so the count is the real read amplification.
+    pub fn open_waits_page_counted(
+        &self,
+        q: &OpenWaitQuery<'_>,
+    ) -> Result<(Vec<OpenWait>, usize), nanobpmn_read_model::query::ReadModelError> {
         let mut pages = Vec::with_capacity(self.shards.len());
+        let mut read = 0usize;
         for shard in &self.shards {
-            pages.push(shard.open_waits_page(q)?);
+            let (page, n) = shard.open_waits_page_counted(q)?;
+            read = read.saturating_add(n);
+            pages.push(page);
         }
-        Ok(merge_open_wait_pages(pages, q.limit))
+        Ok((merge_open_wait_pages(pages, q.limit), read))
     }
 
     /// How many open wait-state rows `instances` / `kinds` select across
