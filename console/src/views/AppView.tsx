@@ -245,25 +245,29 @@ export default function AppView({
   // leaving the app stuck showing "running headless" until a manual remount.
   useEffect(() => {
     if (!name || notFound) return;
-    const src = projectLogs(name, (line) => {
-      setLogs((prev) => {
-        // Cap the buffer at 2000 lines *after* appending: keep the last 1999
-        // before the push so the array settles at exactly 2000, not 2001.
-        const next =
-          prev.length >= 2000 ? prev.slice(prev.length - 1999) : prev.slice();
-        next.push({ ...line, _key: logKeyRef.current++ });
-        return next;
-      });
-      if (line.stream === "sys") scheduleRefresh();
-    });
-    // On (re)connect — including EventSource's automatic reconnect after the
-    // host restarts or the stream drops — reconcile any state changed while we
-    // were disconnected.
-    src.addEventListener("open", scheduleRefresh);
-    return () => {
-      src.removeEventListener("open", scheduleRefresh);
-      src.close();
-    };
+    const src = projectLogs(
+      name,
+      (line) => {
+        setLogs((prev) => {
+          // Cap the buffer at 2000 lines *after* appending: keep the last 1999
+          // before the push so the array settles at exactly 2000, not 2001.
+          const next =
+            prev.length >= 2000 ? prev.slice(prev.length - 1999) : prev.slice();
+          next.push({ ...line, _key: logKeyRef.current++ });
+          return next;
+        });
+        if (line.stream === "sys") scheduleRefresh();
+      },
+      {
+        // Each (re)connect replays the retained history: start afresh.
+        onReset: () => setLogs([]),
+        // On (re)connect — including after the host restarts, the stream drops
+        // or a capped connection is retried — reconcile any state changed while
+        // we were disconnected.
+        onOpen: scheduleRefresh,
+      },
+    );
+    return () => src.close();
   }, [name, notFound, scheduleRefresh]);
 
   // Theme bridge for the embedded app. The app renders in a sandboxed,

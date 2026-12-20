@@ -3,6 +3,7 @@
  */
 package io.nanobpm.traces;
 
+import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertThrows;
 import static org.junit.Assert.assertTrue;
 
@@ -116,5 +117,48 @@ public class ScenariosTest {
     // tokenizer's `local_name` splits on `:` regardless of the prefix's characters).
     final String renamed = MODEL.replace("bpmndi", "bpmn-di");
     Scenarios.requireDi(renamed, DIR);
+  }
+
+  @Test
+  public void rejectsDuplicateIds() {
+    // Two DI shapes sharing an id make every reference to it ambiguous.
+    final String dup = MODEL.replace("id=\"end_di\"", "id=\"start_di\"");
+    assertThrows(IllegalArgumentException.class, () -> Scenarios.requireDi(dup, DIR));
+  }
+
+  @Test
+  public void rejectsDuplicateIdsAfterReferenceDecoding() {
+    // `start&#95;di`, `start&#x5f;di` and `start_di` are one id to an XML parser.
+    for (final String ref : new String[] {"&#95;", "&#x5f;", "&#x5F;"}) {
+      final String dup = MODEL.replace("id=\"end_di\"", "id=\"start" + ref + "di\"");
+      assertThrows(IllegalArgumentException.class, () -> Scenarios.requireDi(dup, DIR));
+    }
+  }
+
+  @Test
+  public void rejectsDuplicateIdsOnExtensionTagsWithAnyQualifiedName() {
+    for (final String tag : new String[] {"x:meta-data", "x:meta.data", "meta-data"}) {
+      final String dup =
+          MODEL.replace("<bpmn:endEvent id=\"end\" />",
+              "<bpmn:endEvent id=\"end\" /><" + tag + " id=\"start_di\"/>");
+      assertThrows(tag, IllegalArgumentException.class, () -> Scenarios.requireDi(dup, DIR));
+    }
+  }
+
+  @Test
+  public void rejectsDuplicateIdsBetweenOverlappingOpaqueMarkers() {
+    // A `<!--` inside a PI or CDATA section opens nothing: the elements after it are real.
+    for (final String open : new String[] {"<?nano <!--?>", "<![CDATA[ <!-- ]]>"}) {
+      final String dup =
+          MODEL.replace("<bpmn:endEvent id=\"end\" />",
+              "<bpmn:endEvent id=\"end\" />" + open + "<bpmn:task id=\"start_di\"/><!-- c -->");
+      assertThrows(open, IllegalArgumentException.class, () -> Scenarios.requireDi(dup, DIR));
+    }
+  }
+
+  @Test
+  public void decodesPredefinedEntitiesAndKeepsUnknownOnes() {
+    assertEquals("a<b>&\"'", Scenarios.decode("a&lt;b&gt;&amp;&quot;&apos;"));
+    assertEquals("x&foo;", Scenarios.decode("x&foo;"));
   }
 }

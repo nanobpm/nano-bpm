@@ -4,7 +4,7 @@ This repo ships **three release trains**, each with its own tag scheme, workflow
 
 | # | Product | Tag | Workflow | Destination |
 |---|---------|-----|----------|-------------|
-| 1 | Nano gateway (`nanobpm-gateway-rest-server`) + `@nanobpm/engine-wasm` (in-browser engine, same version) | `v*` | `publish-c8ctl-binaries.yml`, `publish-release-notes.yml`, `release-bojtos-npm.yml` | Gateway: the `nanobpmn-<tag>` release of `jwulf/c8ctl-plugin-nano` (immutable once published only while that repo has immutable releases enabled, see Prerequisites; the publish script itself never replaces an asset), which then cuts its own plugin release. Release notes: this repo's `v*` release. engine-wasm: npmjs.com (see [`docs/releasing-bojtos-npm.md`](docs/releasing-bojtos-npm.md)) |
+| 1 | Nano gateway (`nanobpm-gateway-rest-server`) + `@nanobpm/engine-wasm` (in-browser engine) + `@nanobpm/engine-testkit` (assertion DSL), all at the same version | `v*` | `publish-c8ctl-binaries.yml`, `publish-release-notes.yml`, `release-bojtos-npm.yml`, `release-engine-testkit-npm.yml` | Gateway: the `nanobpmn-<tag>` release of `jwulf/c8ctl-plugin-nano` (immutable once published only while that repo has immutable releases enabled, see Prerequisites; the publish script itself never replaces an asset), which then cuts its own plugin release. Release notes: this repo's `v*` release. engine-wasm: npmjs.com (see [`docs/releasing-bojtos-npm.md`](docs/releasing-bojtos-npm.md)) |
 | 2 | `@nanobpm/nano-bernd` (embedded engine, npm) | `nano-bernd-npm-v*` | `release-nano-bernd-npm.yml` | npmjs.com |
 | 3 | `io.github.jwulf:nano-bernd` (embedded engine, JVM) | `nano-bernd-jvm-v*` | `release-nano-bernd-jvm.yml` | Maven Central |
 
@@ -28,6 +28,7 @@ The trains share one `nano_engine` codebase (compiled to native for #1, wasm for
 - The two `nano-bernd` packages (npm + JVM) **always share a version** — they're two hosts wrapping the same wasm blob. Never release one without the other.
 
 - **engine-wasm** shares the gateway version (#1871): `server vX.Y.Z` ⇔ `@nanobpm/engine-wasm X.Y.Z`, published from the same `v*` tag. Its version is stamped from `server/Cargo.toml` at build time; `engine-wasm/pkg.package.json` carries none. A running server reports it as `nano.engineWasmVersion` in `GET /v2/topology`.
+- **engine-testkit** shares the gateway version too (#3833): `server vX.Y.Z` ⇔ `@nanobpm/engine-testkit X.Y.Z`, published from the same `v*` tag. Its `package.json` carries only the placeholder `0.0.0-engine`; the release workflow stamps the version from `server/Cargo.toml`.
 
 The versions are independent — bumping one does not require bumping another.
 
@@ -325,7 +326,7 @@ Tag pushes and `workflow_dispatch` always build the full release matrix.
 - **Release notes**: <https://github.com/nanobpm/nano-bpm/releases> — the `v*` release body.
 - **Integrity (#2288)**: every gateway binary has a build-provenance attestation. Verify a download against its release tag and publishing workflow, so an attestation from another release does not pass: `gh attestation verify <file> --repo nanobpm/nano-bpm --source-ref refs/tags/<tag> --signer-workflow nanobpm/nano-bpm/.github/workflows/publish-c8ctl-binaries.yml`, and the complete set: download every asset, confirm the file names match the `SHA256SUMS` entries exactly (no extra, no missing), then run `sha256sum --check --strict SHA256SUMS` (never `--ignore-missing`, which passes an incomplete set and ignores unlisted files).
 - **Release gates (#2288)**: the publish jobs fail closed: `scripts/verify-release-dir.sh` checks the exact `SHA256SUMS` set, the checksums and each binary's pinned attestation before anything is published, and `scripts/verify-published-release.sh` re-downloads the published (never draft) release, re-runs those checks and requires its `SHA256SUMS` to match the locally verified build set byte for byte before the plugin marker points at it.
-- **npm**: `npm view @nanobpm/nano-bernd version` and `npm view @nanobpm/engine-wasm version` → should be the new versions. Each package page shows a **Provenance** badge linking to the publishing workflow run (#2288).
+- **npm**: `npm view @nanobpm/nano-bernd version` `npm view @nanobpm/engine-wasm version` and `npm view @nanobpm/engine-testkit version` → should be the new versions. Each package page shows a **Provenance** badge linking to the publishing workflow run (#2288).
 - **Maven Central**: <https://central.sonatype.com> shows the new version immediately; <https://search.maven.org/artifact/io.github.jwulf/nano-bernd> propagates within ~30 min. Test with `mvn dependency:get -Dartifact=io.github.jwulf:nano-bernd:0.2.0`.
 
 ## Releasing only some trains

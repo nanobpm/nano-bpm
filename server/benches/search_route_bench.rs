@@ -7,7 +7,8 @@
 //!    number of times and compares the median against the route's budget. A
 //!    route over budget fails the run unless it is `expected_over_budget`
 //!    (tracked, not failing — it still reads through an unbounded loader);
-//! 2. the concurrent-load check: while the heaviest route runs in a loop on
+//! 2. the concurrent-load check: while the heaviest route (and each route in
+//!    `LOAD_PROBES`) runs in a loop on
 //!    another thread, every in-budget route and a keyed point read must still
 //!    meet their budgets, so one heavy search cannot stall the other routes.
 //!
@@ -151,72 +152,20 @@ fn main() {
         }
     }
 
-    // Concurrent-load check.
-    if let Some((_, heavy)) = heaviest {
-        let stop = Arc::new(AtomicBool::new(false));
-        // Heavy probe runs begun / completed by the worker.
-        let begun = Arc::new(AtomicU64::new(0));
-        let completed = Arc::new(AtomicU64::new(0));
-        let worker = {
-            let (store, stop, begun, completed) = (
-                Arc::clone(&store),
-                Arc::clone(&stop),
-                Arc::clone(&begun),
-                Arc::clone(&completed),
-            );
-            std::thread::spawn(move || {
-                // Checked after each run, so at least one run always starts.
-                loop {
-                    begun.fetch_add(1, Ordering::SeqCst);
-                    (heavy.probe)(&store);
-                    completed.fetch_add(1, Ordering::SeqCst);
-                    if stop.load(Ordering::SeqCst) {
-                        break;
-                    }
-                }
-            })
-        };
-        // Measure only once the heavy search is actually executing (the
-        // worker has begun a run); the watchdog bounds this wait.
-        while begun.load(Ordering::SeqCst) == 0 {
-            std::thread::yield_now();
+    // Concurrent-load check: under the heaviest route, and under every
+    // route named in `LOAD_PROBES` (#3830) whatever its rank, so a search
+    // that is cheap on its own is still checked as a background load.
+    let mut loads: Vec<SearchRoute> = heaviest.map(|(_, h)| h).into_iter().collect();
+    for route in FAMILIES.iter().flat_map(|f| f.routes) {
+        if LOAD_PROBES.contains(&route.operation_id)
+            && !unbenchmarked.contains(&route.operation_id)
+            && !loads.iter().any(|l| l.operation_id == route.operation_id)
+        {
+            loads.push(*route);
         }
-        let mut checked = 0;
-        for route in FAMILIES.iter().flat_map(|f| f.routes) {
-            if route.expected_over_budget
-                || route.operation_id == heavy.operation_id
-                || unbenchmarked.contains(&route.operation_id)
-            {
-                continue;
-            }
-            let (med, _) = median(route, &store);
-            checked += 1;
-            if med > Duration::from_millis(route.budget_ms) {
-                failures.push(format!(
-                    "under load from {}: {} median {med:?} > budget {}ms",
-                    heavy.operation_id, route.operation_id, route.budget_ms
-                ));
-            }
-        }
-        let mut points: Vec<Duration> = (0..ITERATIONS).map(|_| point_read(&store)).collect();
-        points.sort();
-        let point = points[ITERATIONS / 2];
-        if point > POINT_READ_BUDGET {
-            failures.push(format!(
-                "under load from {}: point read median {point:?} > {POINT_READ_BUDGET:?}",
-                heavy.operation_id
-            ));
-        }
-        // The worker had begun a run before the first measurement and only
-        // leaves its loop after `stop`, so the heavy probe was executing for
-        // the whole measurement window.
-        stop.store(true, Ordering::SeqCst);
-        worker.join().unwrap();
-        let runs = completed.load(Ordering::SeqCst);
-        println!(
-            "concurrent load: {} ran {runs}x; {checked} in-budget route(s) + point read ({point:?}) checked",
-            heavy.operation_id
-        );
+    }
+    for heavy in loads {
+        under_load(heavy, &store, &unbenchmarked, &mut failures);
     }
     if !unbenchmarked.is_empty() {
         println!(
@@ -234,4 +183,82 @@ fn main() {
         }
         std::process::exit(1);
     }
+}
+
+/// Routes that also run as the background load of the concurrent-load
+/// check, whether or not they are the heaviest (#3830).
+const LOAD_PROBES: &[&str] = &["searchElementInstanceWaitStates"];
+
+/// While `heavy` runs in a loop on another thread, every other in-budget
+/// route and a keyed point read must still meet their budgets.
+fn under_load(
+    heavy: SearchRoute,
+    store: &Arc<ReadStore>,
+    unbenchmarked: &[&'static str],
+    failures: &mut Vec<String>,
+) {
+    let stop = Arc::new(AtomicBool::new(false));
+    // Heavy probe runs begun / completed by the worker.
+    let begun = Arc::new(AtomicU64::new(0));
+    let completed = Arc::new(AtomicU64::new(0));
+    let worker = {
+        let (store, stop, begun, completed) = (
+            Arc::clone(store),
+            Arc::clone(&stop),
+            Arc::clone(&begun),
+            Arc::clone(&completed),
+        );
+        std::thread::spawn(move || {
+            // Checked after each run, so at least one run always starts.
+            loop {
+                begun.fetch_add(1, Ordering::SeqCst);
+                (heavy.probe)(&store);
+                completed.fetch_add(1, Ordering::SeqCst);
+                if stop.load(Ordering::SeqCst) {
+                    break;
+                }
+            }
+        })
+    };
+    // Measure only once the heavy search is actually executing (the
+    // worker has begun a run); the watchdog bounds this wait.
+    while begun.load(Ordering::SeqCst) == 0 {
+        std::thread::yield_now();
+    }
+    let mut checked = 0;
+    for route in FAMILIES.iter().flat_map(|f| f.routes) {
+        if route.expected_over_budget
+            || route.operation_id == heavy.operation_id
+            || unbenchmarked.contains(&route.operation_id)
+        {
+            continue;
+        }
+        let (med, _) = median(route, store);
+        checked += 1;
+        if med > Duration::from_millis(route.budget_ms) {
+            failures.push(format!(
+                "under load from {}: {} median {med:?} > budget {}ms",
+                heavy.operation_id, route.operation_id, route.budget_ms
+            ));
+        }
+    }
+    let mut points: Vec<Duration> = (0..ITERATIONS).map(|_| point_read(store)).collect();
+    points.sort();
+    let point = points[ITERATIONS / 2];
+    if point > POINT_READ_BUDGET {
+        failures.push(format!(
+            "under load from {}: point read median {point:?} > {POINT_READ_BUDGET:?}",
+            heavy.operation_id
+        ));
+    }
+    // The worker had begun a run before the first measurement and only
+    // leaves its loop after `stop`, so the heavy probe was executing for
+    // the whole measurement window.
+    stop.store(true, Ordering::SeqCst);
+    worker.join().unwrap();
+    let runs = completed.load(Ordering::SeqCst);
+    println!(
+        "concurrent load: {} ran {runs}x; {checked} in-budget route(s) + point read ({point:?}) checked",
+        heavy.operation_id
+    );
 }
