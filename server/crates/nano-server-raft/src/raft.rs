@@ -7211,14 +7211,20 @@ impl RaftPartition {
                 });
             (applied, own_term)
         };
+        // A shutdown or divergence-latched member (e.g. a predecessor left
+        // registered while `retire_and_resolve_engine` rebuilds its receiver)
+        // no longer tracks the leader, so it is never authoritative,
+        // whatever it latched before (#3723 review).
+        let defunct = self.is_shutdown() || self.divergence().is_some();
         let awaiting = awaiting_leader_state(
+            defunct,
             self.is_recovering(),
             self.caught_up_with_leader.load(Ordering::SeqCst),
             leader_applied_own_term,
             applied,
             self.leader_commit_seen.load(Ordering::SeqCst),
         );
-        if !awaiting {
+        if !awaiting && !defunct {
             self.caught_up_with_leader.store(true, Ordering::SeqCst);
         }
         awaiting
@@ -19046,15 +19052,18 @@ fn accepted_leader_commit(
 /// entry of its own term; any other member until it has seen an accepted
 /// leader commit and applied through it. `applied` and `leader_commit` are
 /// `index + 1` (`0` = none). Restored or snapshot-first state with no accepted
-/// AppendEntries yet (`leader_commit == 0`) is NOT authoritative.
+/// AppendEntries yet (`leader_commit == 0`) is NOT authoritative. A `defunct`
+/// member (Raft `Shutdown`, or divergence-latched) always awaits, even past
+/// the catch-up latch: it no longer applies the leader's log.
 fn awaiting_leader_state(
+    defunct: bool,
     recovering: bool,
     caught_up: bool,
     leader_applied_own_term: bool,
     applied: u64,
     leader_commit: u64,
 ) -> bool {
-    if recovering {
+    if defunct || recovering {
         return true;
     }
     if caught_up || leader_applied_own_term {
@@ -19072,35 +19081,43 @@ mod awaiting_leader_state_tests {
 
     #[test]
     fn fresh_or_recovering_receivers_await_leader_state() {
-        assert!(awaiting_leader_state(false, false, false, 0, 0));
-        assert!(awaiting_leader_state(true, false, false, 0, 0));
-        assert!(awaiting_leader_state(true, true, true, 5, 5));
+        assert!(awaiting_leader_state(false, false, false, false, 0, 0));
+        assert!(awaiting_leader_state(false, true, false, false, 0, 0));
+        assert!(awaiting_leader_state(false, true, true, true, 5, 5));
     }
 
     #[test]
     fn restored_or_snapshot_first_follower_awaits_a_leader_commit() {
         // Restart before any RPC, or a snapshot delivered before the first
         // AppendEntries: applied > 0 but no leader commit accepted yet.
-        assert!(awaiting_leader_state(false, false, false, 1, 0));
-        assert!(awaiting_leader_state(false, false, false, 500, 0));
+        assert!(awaiting_leader_state(false, false, false, false, 1, 0));
+        assert!(awaiting_leader_state(false, false, false, false, 500, 0));
     }
 
     #[test]
     fn leader_is_confirmed_by_applying_its_own_term() {
-        assert!(!awaiting_leader_state(false, false, true, 7, 0));
-        assert!(awaiting_leader_state(false, false, false, 7, 0));
+        assert!(!awaiting_leader_state(false, false, false, true, 7, 0));
+        assert!(awaiting_leader_state(false, false, false, false, 7, 0));
     }
 
     #[test]
     fn receiver_paused_between_catch_up_batches_still_awaits() {
-        assert!(awaiting_leader_state(false, false, false, 1, 10));
-        assert!(awaiting_leader_state(false, false, false, 9, 10));
-        assert!(!awaiting_leader_state(false, false, false, 10, 10));
+        assert!(awaiting_leader_state(false, false, false, false, 1, 10));
+        assert!(awaiting_leader_state(false, false, false, false, 9, 10));
+        assert!(!awaiting_leader_state(false, false, false, false, 10, 10));
+    }
+
+    #[test]
+    fn defunct_member_awaits_even_after_catch_up_latch() {
+        // Shutdown or divergence-latched: never authoritative, latched or not.
+        assert!(awaiting_leader_state(true, false, true, false, 10, 10));
+        assert!(awaiting_leader_state(true, false, false, true, 10, 10));
+        assert!(awaiting_leader_state(true, false, true, true, 7, 0));
     }
 
     #[test]
     fn caught_up_latch_tolerates_normal_follower_lag() {
-        assert!(!awaiting_leader_state(false, true, false, 9, 10));
+        assert!(!awaiting_leader_state(false, false, true, false, 9, 10));
     }
 
     #[test]
