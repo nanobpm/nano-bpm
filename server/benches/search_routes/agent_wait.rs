@@ -2,7 +2,7 @@
 //!
 //! Probes run the read(s) the handler issues today.
 
-use super::{SEARCH_BUDGET_MS, SearchRoute, outcome};
+use super::{PAGE, SEARCH_BUDGET_MS, SearchRoute, outcome};
 
 pub const ROUTES: &[SearchRoute] = &[
     SearchRoute {
@@ -40,18 +40,34 @@ pub const ROUTES: &[SearchRoute] = &[
         method: "POST",
         path: "/element-instances/wait-states/search",
         budget_ms: SEARCH_BUDGET_MS,
-        expected_over_budget: true,
-        // The shared wait-state collector's JOB source: the open jobs (the
-        // open-row partial index), each resolved to its element instance by
-        // primary key. The subscription / user-task / timer sources are
-        // empty in the fixture.
+        // The default-order first page reads keyset pages of the open
+        // sources (#3756), so it is O(page), not O(open wait states).
+        expected_over_budget: false,
+        // The handler's unfiltered first page (#3756): one keyset chunk of
+        // the open sources (page plus its look-ahead row) through their
+        // wait-order indexes, each row resolved to its element instance by
+        // primary key, and the exact total from the narrow index counts.
         probe: |s| {
-            let jobs = s.open_jobs(None);
-            let resolved = jobs
+            use nanobpmn_read_model::{OpenWaitKinds, OpenWaitQuery};
+            let limit = usize::try_from(PAGE).unwrap_or(usize::MAX);
+            // A failing read must fail the benchmark, never pass as "no rows".
+            let rows = s
+                .open_waits_page(&OpenWaitQuery {
+                    instances: None,
+                    kinds: OpenWaitKinds::ALL,
+                    after: None,
+                    limit: limit.saturating_add(1),
+                })
+                .expect("open wait-states page");
+            let _total = s
+                .count_open_waits(None, OpenWaitKinds::ALL)
+                .expect("open wait-states count");
+            let returned = rows
                 .iter()
-                .filter(|j| s.element_instance(j.element_instance_key).is_some())
+                .take(limit)
+                .filter(|r| s.element_instance(r.order_key().0).is_some())
                 .count();
-            outcome(jobs.len() + resolved, jobs.len())
+            outcome(rows.len(), returned)
         },
     },
 ];

@@ -2074,6 +2074,23 @@ async fn nested_call_activity_chain_surfaces_parent_and_root_keys() {
         "filtering wait states by the top-level root includes the leaf's job"
     );
 
+    // The wait-states route records its per-route metrics (#3830): one more
+    // search adds a query, at least its returned rows, and the rows it read.
+    let route = "searchElementInstanceWaitStates";
+    let (scanned_before, returned_before, queries_before) =
+        crate::metrics::search_query_totals(route);
+    let once = wait_states_until(&server, None, 1).await;
+    let (scanned_after, returned_after, queries_after) = crate::metrics::search_query_totals(route);
+    assert!(queries_after > queries_before, "the search is observed");
+    assert!(
+        returned_after - returned_before >= once.len() as u64,
+        "its returned rows are recorded"
+    );
+    assert!(
+        scanned_after - scanned_before >= once.len() as u64,
+        "its scanned rows are recorded"
+    );
+
     // Element instances under the leaf child report the true root, not the
     // leaf's own instance key.
     let leaf_key: Key = leaf.process_instance_key.0.parse().unwrap();

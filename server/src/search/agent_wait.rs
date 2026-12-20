@@ -327,6 +327,42 @@ impl ServerImpl {
     ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
         use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
 
+        // Per-route metrics + slow-query WARN (#3641, #3830): every source
+        // row read counts as scanned, the page items as returned. A rejected
+        // request (400) is observed too, with zero rows returned.
+        let started = std::time::Instant::now();
+        let scanned = std::sync::atomic::AtomicUsize::new(0);
+        let observe = |returned: usize| {
+            crate::search::observe_query(
+                "searchElementInstanceWaitStates",
+                &nanobpmn_read_model::query::QueryStats {
+                    rows_scanned: scanned.load(std::sync::atomic::Ordering::Relaxed) as u64,
+                    rows_returned: returned as u64,
+                    ..Default::default()
+                },
+                started.elapsed(),
+            );
+        };
+        let response = self
+            .search_element_instance_wait_states_observed(body, &scanned)
+            .await;
+        let returned = match &response {
+            Ok(Resp::Status200_TheElementInstanceWaitStateSearchResult(r)) => r.items.len(),
+            _ => 0,
+        };
+        observe(returned);
+        response
+    }
+
+    /// The wait-states search body; adds every source row it reads to
+    /// `scanned` for the route's metrics.
+    async fn search_element_instance_wait_states_observed(
+        &self,
+        body: &Option<models::ElementInstanceWaitStateQuery>,
+        scanned: &std::sync::atomic::AtomicUsize,
+    ) -> Result<apis::element_instance::SearchElementInstanceWaitStatesResponse, ()> {
+        use apis::element_instance::SearchElementInstanceWaitStatesResponse as Resp;
+
         let filter = body.as_ref().and_then(|q| q.filter.as_ref());
 
         // Whether a wait-state source can contribute any row under the current
@@ -450,6 +486,7 @@ impl ServerImpl {
                     })
                     .map_err(|_| ())?;
                 let exhausted = rows.len() < chunk;
+                scanned.fetch_add(rows.len(), std::sync::atomic::Ordering::Relaxed);
                 for row in rows {
                     cursor = Some(row.order_key());
                     let Some(ws) = self.wait_state_of(row, kinds) else {
@@ -513,6 +550,7 @@ impl ServerImpl {
                 .collect(),
             None => self.collect_wait_states(&wants, None),
         };
+        scanned.fetch_add(states.len(), std::sync::atomic::Ordering::Relaxed);
         let mut matched: Vec<WaitState> = states.into_iter().filter(|ws| matches(ws)).collect();
 
         // Sort by the requested fields (the shared search sort); the element
