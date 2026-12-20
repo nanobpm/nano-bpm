@@ -145,7 +145,7 @@ pub use global_listeners::{
 mod lease;
 pub use caller::CallerClaims;
 pub use engine::exporting_phase::{
-    aggregate as aggregate_exporting_phases,
+    aggregate as aggregate_exporting_phases, applies as exporting_phase_applies,
     compaction_watermark as exporting_compaction_watermark, next_hold as next_exporting_hold,
     AggregatedExportingPhase, ExportingPhase,
 };

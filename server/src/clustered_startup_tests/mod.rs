@@ -16727,10 +16727,39 @@ fn exporting_phase_writes_refused_on_untagged_multi_partition_journal_and_soft_p
 /// stands still or steps back, and follow the clock otherwise.
 #[test]
 fn exporting_revisions_are_strictly_increasing_per_gateway() {
-    assert_eq!(next_exporting_revision(100, 0), 100);
-    assert_eq!(next_exporting_revision(100, 100), 101);
-    assert_eq!(next_exporting_revision(50, 100), 101);
-    assert_eq!(next_exporting_revision(0, u64::MAX), u64::MAX);
+    let r1 = next_exporting_revision(100, 0, 3);
+    assert_eq!(r1, (100 << 16) | 3);
+    let r2 = next_exporting_revision(100, r1, 3);
+    assert!(r2 > r1 && r2 & 0xffff == 3);
+    let r3 = next_exporting_revision(50, r2, 3);
+    assert!(r3 > r2 && r3 & 0xffff == 3);
+    // Saturates instead of overflowing, still carrying the node id.
+    assert_eq!(next_exporting_revision(0, u64::MAX, 3) & 0xffff, 3);
+}
+
+/// #3427 review: two gateways issuing in the same millisecond (each with no
+/// prior revision) never tie, so every partition picks the same winner and
+/// opposing requests cannot leave the cluster `MIXED`.
+#[test]
+fn exporting_revisions_from_different_gateways_never_tie() {
+    use nanobpmn_engine_core::{ExportingPhase as P, exporting_phase_applies};
+    let a = next_exporting_revision(100, 0, 1);
+    let b = next_exporting_revision(100, 0, 2);
+    assert_ne!(a, b);
+    // Partition 0 sees a then b; partition 1 sees b then a.
+    let apply = |first: (P, u64), second: (P, u64)| {
+        let (mut phase, mut rev) = (P::Exporting, 0);
+        for (p, r) in [first, second] {
+            if exporting_phase_applies(phase, rev, p, r) {
+                phase = p;
+                rev = r;
+            }
+        }
+        phase
+    };
+    let pa = (P::Paused, a);
+    let pb = (P::Exporting, b);
+    assert_eq!(apply(pa, pb), apply(pb, pa));
 }
 
 /// #3427: a stale fan-out reaching a partition after a newer one is ignored

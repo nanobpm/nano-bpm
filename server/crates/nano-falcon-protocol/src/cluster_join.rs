@@ -70,6 +70,14 @@ pub const FEATURE_GLOBAL_LISTENERS: &str = "global-listeners-v1";
 /// only when every peer advertises it (ADR 0066 rolling-upgrade gate).
 pub const FEATURE_EXPORTING_CONTROL: &str = "exporting-control-v1";
 
+/// Revision-fenced exporting control (#3427): this binary honours the
+/// `revision` of `Command::SetExportingPhase` (ignores a stale one, records a
+/// newer one even when the phase is unchanged). A binary with only
+/// [`FEATURE_EXPORTING_CONTROL`] discards the revision and would apply the
+/// command differently, so a revision-bearing request is admitted, and a
+/// revision-bearing entry ships, only while every peer advertises this.
+pub const FEATURE_EXPORTING_REVISION: &str = "exporting-revision-v1";
+
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
 /// leader stamps claims only while EVERY other member advertises this, so a
@@ -579,6 +587,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_CLUSTER_VARIABLES,
     FEATURE_GLOBAL_LISTENERS,
     FEATURE_EXPORTING_CONTROL,
+    FEATURE_EXPORTING_REVISION,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,

@@ -35381,7 +35381,8 @@ impl ServerImpl {
     ///
     /// The mutex serializes fan-outs from THIS gateway only. Across gateways
     /// (#3427) each request carries a revision ([`next_exporting_revision`]:
-    /// wall-clock microseconds, strictly increasing per gateway) and every
+    /// wall-clock milliseconds with this node's id in the low bits, so it is
+    /// strictly increasing per gateway and unique across gateways) and every
     /// partition ignores a revision older than the one it last applied, so a
     /// stale fan-out still in flight cannot overwrite a newer one: the
     /// partitions converge on the request with the highest revision.
@@ -35402,6 +35403,10 @@ impl ServerImpl {
             .peers
             .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_CONTROL)
             .await
+            || !self
+                .peers
+                .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_REVISION)
+                .await
         {
             return Err((
                 503,
@@ -35410,7 +35415,11 @@ impl ServerImpl {
                     .to_string(),
             ));
         }
-        let revision = next_exporting_revision(unix_micros_now(), *last_revision);
+        let revision = next_exporting_revision(
+            unix_millis_now(),
+            *last_revision,
+            u64::from(self.engine.topology().node_id),
+        );
         *last_revision = revision;
         for p in 0..self.engine.partition_count() as u64 {
             self.exporting_phase_on(p, Some(phase), revision).await?;
@@ -40678,19 +40687,29 @@ fn check_cluster_variable_journal_mode(
     Ok(())
 }
 
+/// Low bits of an exporting revision reserved for the issuing node's id.
+const EXPORTING_REVISION_NODE_BITS: u32 = 16;
+
 /// The revision of a new exporting pause/resume request (#3427): the
-/// wall-clock time in microseconds, bumped past the last revision this gateway
-/// issued so its own requests are strictly increasing even if the clock steps
-/// back. Across gateways the clock orders the requests (last writer wins);
-/// partitions ignore a revision older than the one they last applied.
-fn next_exporting_revision(now_micros: u64, last: u64) -> u64 {
-    now_micros.max(last.saturating_add(1))
+/// wall-clock time in milliseconds in the high bits and the issuing node's id
+/// in the low [`EXPORTING_REVISION_NODE_BITS`], bumped past the last revision
+/// this gateway issued so its own requests are strictly increasing even if the
+/// clock steps back. The node id makes revisions from different gateways
+/// unique (totally ordered by clock, then node), so two concurrent requests in
+/// the same millisecond never tie: partitions ignore a revision older than
+/// the one they last applied, and every partition picks the same winner.
+fn next_exporting_revision(now_millis: u64, last: u64, node_id: u64) -> u64 {
+    let mask = (1u64 << EXPORTING_REVISION_NODE_BITS) - 1;
+    let node = node_id & mask;
+    let tick = now_millis.max((last >> EXPORTING_REVISION_NODE_BITS).saturating_add(1));
+    let tick = tick.min(u64::MAX >> EXPORTING_REVISION_NODE_BITS);
+    (tick << EXPORTING_REVISION_NODE_BITS) | node
 }
 
-fn unix_micros_now() -> u64 {
+fn unix_millis_now() -> u64 {
     std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| u64::try_from(d.as_micros()).unwrap_or(u64::MAX))
+        .map(|d| u64::try_from(d.as_millis()).unwrap_or(u64::MAX))
         .unwrap_or(0)
 }
 
