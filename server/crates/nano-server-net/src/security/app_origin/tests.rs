@@ -230,15 +230,6 @@ async fn begin(app: &axum::Router, path: &str, jar: Option<&str>) -> (String, St
         }
         (None, None) => panic!("a fresh browser gets a bootstrap credential"),
     };
-    // A browser without a binding gets one at `begin` (#3747).
-    let state = match set_cookie(&r, BIND_COOKIE) {
-        Some(set) => {
-            assert!(set.contains("HttpOnly") && set.contains("Secure"), "{set}");
-            assert!(!set.contains("Domain"), "host-only: {set}");
-            format!("{state}; {}", set.split(';').next().unwrap())
-        }
-        None => state,
-    };
     (location(&r), state)
 }
 
@@ -297,20 +288,7 @@ fn redeem_path(name: &str) -> String {
     format!("{HANDOFF_PREFIX}{name}/redeem")
 }
 
-/// `cookie` plus the browser binding ([`BIND_COOKIE`]) held in `jar`: the
-/// app credential authenticates only alongside it (#3747).
-fn with_binding(cookie: &str, jar: &str) -> String {
-    match jar
-        .split("; ")
-        .find(|c| c.starts_with(&format!("{BIND_COOKIE}=")))
-    {
-        Some(b) => format!("{cookie}; {b}"),
-        None => cookie.to_string(),
-    }
-}
-
-/// Walks the whole handoff for `name` and returns the app cookie and the
-/// browser binding.
+/// Walks the whole handoff for `name` and returns the app cookie.
 async fn hand_off(app: &axum::Router, session_cookie: &str, name: &str) -> String {
     let s = start_handoff(app, session_cookie, name).await;
     let r = send(
@@ -335,7 +313,7 @@ async fn hand_off(app: &axum::Router, session_cookie: &str, name: &str) -> Strin
             for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/;"] {
                 assert!(set.contains(attr), "{set}");
             }
-            with_binding(set.split(';').next().unwrap(), &s.state)
+            set.split(';').next().unwrap().to_string()
         }
         None => s.state.clone(),
     };
@@ -1389,7 +1367,7 @@ fn a_parent_domain_app_cookie_cannot_shadow_or_replace_the_session() {
         redeem(&apps, &t, app, now).unwrap()
     };
     let real = mint(&n.id, "acme");
-    let cookie = |v: &str| hdrs(&[("cookie", &format!("{v}; {BIND_COOKIE}={TEST_BINDING}"))]);
+    let cookie = |v: &str| hdrs(&[("cookie", v)]);
 
     let only = cookie(&format!("{APP_COOKIE}={real}"));
     assert_eq!(apps.lookup_request(&only, "acme").unwrap().0, alice());
@@ -1928,7 +1906,7 @@ async fn overlapping_first_time_handoffs_without_a_cookie_both_authenticate() {
             set[0], set[1],
             "{a}/{b}: overlapping redemptions set one cookie"
         );
-        let jar = with_binding(&set[0], &boot);
+        let jar = set[0].clone();
         // The bootstrap credential alone reaches no app.
         let r = send(
             &app,
@@ -2043,10 +2021,7 @@ fn app_admission_is_pinned_to_the_captured_session() {
     let headers = hdrs(&[
         ("host", APP_HOST),
         ("sec-fetch-site", "same-origin"),
-        (
-            "cookie",
-            &format!("{APP_COOKIE}={id}; {BIND_COOKIE}={TEST_BINDING}"),
-        ),
+        ("cookie", &format!("{APP_COOKIE}={id}")),
     ]);
     let provider = AppSessionProvider {
         sessions: Arc::clone(&apps),
@@ -2176,7 +2151,7 @@ async fn begin_never_hands_out_a_credential_with_grants() {
     .await;
     assert_eq!(r.status(), StatusCode::OK);
     let granted = set_cookie(&r, APP_COOKIE).expect("app credential set at redeem");
-    let granted = with_binding(granted.split(';').next().unwrap(), &state);
+    let granted = granted.split(';').next().unwrap().to_string();
     for (who, c) in [("victim", &granted), ("victim (first)", &jar)] {
         let r = send(&app, get(APP_HOST, "/console/app-view/acme/x", Some(c))).await;
         assert_eq!(r.status(), StatusCode::OK, "{who}");
@@ -2500,7 +2475,7 @@ fn handoff_deadlines_ignore_a_wall_clock_stepped_backward() {
     // Wall time rolled back an hour; elapsed time is past the TTL.
     let rolled = at(5_000 - 3_600, 100 + HANDOFF_TTL_SECS);
     assert_eq!(
-        apps.bind_begin(&h, "acme", None, Some(TEST_BINDING), rolled),
+        apps.bind_begin(&h, "acme", None, rolled),
         Err(BindRefusal::Invalid),
         "expired by elapsed time"
     );
@@ -2508,18 +2483,8 @@ fn handoff_deadlines_ignore_a_wall_clock_stepped_backward() {
     let h = apps
         .mint(&sid, "acme", "https://c.example.com", rolled)
         .unwrap();
-    let Bound {
-        cred: boot,
-        boot: is_boot,
-        ..
-    } = apps
-        .bind_begin(
-            &h,
-            "acme",
-            None,
-            Some(TEST_BINDING),
-            at(5_000 - 3_600, 101 + HANDOFF_TTL_SECS),
-        )
+    let (_, _, boot, is_boot) = apps
+        .bind_begin(&h, "acme", None, at(5_000 - 3_600, 101 + HANDOFF_TTL_SECS))
         .unwrap();
     assert!(is_boot);
     // The first-time bootstrap lapses by elapsed time too.
@@ -2527,10 +2492,7 @@ fn handoff_deadlines_ignore_a_wall_clock_stepped_backward() {
     let h = apps
         .mint(&sid, "acme", "https://c.example.com", later)
         .unwrap();
-    let boot2 = apps
-        .bind_begin(&h, "acme", None, Some(TEST_BINDING), later)
-        .unwrap()
-        .cred;
+    let (_, _, boot2, _) = apps.bind_begin(&h, "acme", None, later).unwrap();
     assert_ne!(boot, boot2, "a lapsed bootstrap is never reused");
 }
 
@@ -2570,30 +2532,13 @@ fn handoff_from(
     existing: Option<&str>,
     now: u64,
 ) -> Result<String, BindRefusal> {
-    let binding = TEST_BINDING;
     let h = apps.mint_at(sid, "acme", console_origin, now).unwrap();
-    let Bound {
-        back, cred, boot, ..
-    } = apps.bind_begin(&h, "acme", existing, Some(binding), Now::same(now))?;
+    let (back, _, cred, boot) = apps.bind_begin(&h, "acme", existing, Now::same(now))?;
     let token = apps.issue_at(&back, sid, "acme", now).unwrap();
     let (granted, _) = if boot {
-        apps.redeem_with(
-            &token,
-            "acme",
-            existing,
-            Some(&cred),
-            Some(binding),
-            Now::same(now),
-        )
+        apps.redeem_with(&token, "acme", existing, Some(&cred), Now::same(now))
     } else {
-        apps.redeem_with(
-            &token,
-            "acme",
-            Some(&cred),
-            None,
-            Some(binding),
-            Now::same(now),
-        )
+        apps.redeem_with(&token, "acme", Some(&cred), None, Now::same(now))
     }
     .unwrap();
     Ok(granted)
@@ -2737,148 +2682,4 @@ async fn sign_in_page_preserves_the_fragment_with_a_hashed_script() {
         "{page}"
     );
     assert!(page.contains("data-base=\"/console/apps/acme\""), "{page}");
-}
-
-/// Runs steps 1–2 of a first-time handoff for console session `sid` at
-/// `console_origin` from a browser presenting binding `binding` (`None`: it
-/// has none); returns the return handle, the bootstrap credential and the
-/// binding the browser ends up with.
-fn first_begin(
-    apps: &AppSessions,
-    sid: &str,
-    console_origin: &str,
-    binding: Option<&str>,
-    now: u64,
-) -> Result<(String, String, String), BindRefusal> {
-    let h = apps.mint_at(sid, "acme", console_origin, now).unwrap();
-    let b = apps.bind_begin(&h, "acme", None, binding, Now::same(now))?;
-    assert!(
-        b.boot,
-        "a browser without an app credential gets a bootstrap"
-    );
-    let bound = b
-        .set_binding
-        .clone()
-        .or(binding.map(str::to_string))
-        .unwrap();
-    Ok((b.back, b.cred, bound))
-}
-
-/// The session a jar of app credential `cred` and binding `binding` acts as.
-fn acts_as(apps: &AppSessions, cred: &str, binding: &str) -> Option<SessionKey> {
-    let h = hdrs(&[(
-        "cookie",
-        &format!("{APP_COOKIE}={cred}; {BIND_COOKIE}={binding}"),
-    )]);
-    apps.lookup_request(&h, "acme").map(|(_, k)| k)
-}
-
-/// #3747 (review): a first-time handoff from a second console hostname is
-/// refused while the browser's binding is claimed by a pending first-time
-/// handoff of another live console session, before either has redeemed.
-#[test]
-fn a_pending_first_time_handoff_claims_the_browser_binding() {
-    let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(10_000)));
-    let a = console.create_at(alice(), None, 1_000).unwrap().id;
-    let b = console.create_at(alice(), None, 1_000).unwrap().id;
-    let apps = AppSessions::new(
-        AppOrigin::parse("https://apps.example.com").unwrap(),
-        Arc::clone(&console),
-    );
-    let (_, _, x) = first_begin(&apps, &a, "https://one.example.com", None, 1_000).unwrap();
-    assert_eq!(
-        first_begin(&apps, &b, "https://two.example.com", Some(&x), 1_001),
-        Err(BindRefusal::OtherConsole("https://one.example.com".into()))
-    );
-    // The same console hostname (another tab) shares it.
-    let c = console.create_at(alice(), None, 1_001).unwrap().id;
-    assert!(first_begin(&apps, &c, "https://one.example.com", Some(&x), 1_001).is_ok());
-    // The claim lapses with its handoffs, or when its session ends.
-    let later = 1_002 + HANDOFF_TTL_SECS;
-    assert!(first_begin(&apps, &b, "https://two.example.com", Some(&x), later).is_ok());
-    let (_, _, y) = first_begin(&apps, &a, "https://one.example.com", None, later).unwrap();
-    console.remove(&a);
-    assert!(first_begin(&apps, &b, "https://two.example.com", Some(&y), later).is_ok());
-}
-
-/// #3747 (review): two first-time handoffs from two console hostnames that
-/// overlap so tightly that neither `begin` saw the other's binding cookie.
-/// Whatever order the redemptions complete in, and whichever cookies the
-/// browser ends up holding, no jar ever acts as the other console's
-/// account: a credential works only alongside its own binding.
-#[test]
-fn overlapping_first_time_handoffs_from_two_origins_never_switch_accounts() {
-    for b_first in [false, true] {
-        let console = Arc::new(SessionStore::new(std::time::Duration::from_secs(10_000)));
-        let a = console.create_at(alice(), None, 1_000).unwrap().id;
-        let b = console.create_at(alice(), None, 1_000).unwrap().id;
-        let apps = AppSessions::new(
-            AppOrigin::parse("https://apps.example.com").unwrap(),
-            Arc::clone(&console),
-        );
-        let ka = SessionKey::of(&a);
-        let kb = SessionKey::of(&b);
-        let (back_a, boot_a, x) =
-            first_begin(&apps, &a, "https://one.example.com", None, 1_000).unwrap();
-        let (back_b, boot_b, y) =
-            first_begin(&apps, &b, "https://two.example.com", None, 1_000).unwrap();
-        assert_ne!(x, y);
-        let ta = apps.issue_at(&back_a, &a, "acme", 1_001).unwrap();
-        let tb = apps.issue_at(&back_b, &b, "acme", 1_001).unwrap();
-        let redeem = |t: &str, existing: Option<&str>, boot: &str, bind: &str| {
-            apps.redeem_with(
-                t,
-                "acme",
-                existing,
-                Some(boot),
-                Some(bind),
-                Now::same(1_002),
-            )
-            .map(|(c, _)| c)
-        };
-        // A redemption carrying another browser binding is refused.
-        let wrong = apps.issue_at(
-            &first_begin(&apps, &a, "https://one.example.com", Some(&x), 1_001)
-                .unwrap()
-                .0,
-            &a,
-            "acme",
-            1_001,
-        );
-        assert!(redeem(&wrong.unwrap(), None, &boot_a, &y).is_none());
-        let (cred_a, cred_b) = if b_first {
-            let cb = redeem(&tb, None, &boot_b, &y).unwrap();
-            // A's request now carries B's credential: setting A's would switch
-            // B's open frame to A, so it is refused.
-            assert!(redeem(&ta, Some(&cb), &boot_a, &x).is_none());
-            (None, Some(cb))
-        } else {
-            // B's redemption was already in flight without A's credential.
-            let ca = redeem(&ta, None, &boot_a, &x).unwrap();
-            let cb = redeem(&tb, None, &boot_b, &y).unwrap();
-            (Some(ca), Some(cb))
-        };
-        for (cred, own) in [(cred_a, ka), (cred_b, kb)] {
-            let Some(cred) = cred else { continue };
-            for bind in [&x, &y] {
-                if let Some(k) = acts_as(&apps, &cred, bind) {
-                    assert_eq!(k, own, "b_first={b_first}: never the other account");
-                }
-            }
-        }
-        assert!(acts_as(&apps, "unknown", &x).is_none());
-    }
-}
-
-/// #3747: the binding cookie is a gateway cookie (never forwarded to an
-/// app) and is host-only, long-lived and HttpOnly.
-#[test]
-fn the_binding_cookie_is_host_only_and_never_forwarded() {
-    assert!(console_login::GATEWAY_COOKIES.contains(&BIND_COOKIE));
-    assert!(BIND_COOKIE.starts_with("__Host-"));
-    let set = bind_cookie("v");
-    for attr in ["HttpOnly", "Secure", "SameSite=Lax", "Path=/;", "Max-Age="] {
-        assert!(set.contains(attr), "{set}");
-    }
-    assert!(!set.contains("Domain"), "{set}");
 }

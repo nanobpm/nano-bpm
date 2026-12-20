@@ -84,18 +84,6 @@ pub const BOOT_COOKIE: &str = "__Host-nano_app_boot";
 /// `GET {HANDOFF_PREFIX}{name}/begin` and `POST {HANDOFF_PREFIX}{name}/redeem`
 /// (app origin). Under the auth prefix, so the gate lets them through; each
 /// checks its own credential.
-/// The stable per-browser binding on the app origin (#3747). Set at the
-/// browser's first `begin` and kept across handoffs, it ties every pending
-/// handoff and every app credential to one browser cookie jar: `begin`
-/// refuses a handoff whose binding is claimed by a pending handoff of another
-/// live console session at another console origin, `redeem` requires the
-/// binding the handoff was bound with, and a credential authenticates only
-/// alongside the binding it was granted under. So overlapping first-time
-/// handoffs from two console hostnames can never leave one console's app
-/// frame holding the other console's account: at worst it holds none.
-pub const BIND_COOKIE: &str = "__Host-nano_app_browser";
-/// How long the binding cookie lives (it carries no authority on its own).
-pub const BIND_MAX_AGE_SECS: u64 = 400 * 24 * 3600;
 pub const HANDOFF_PREFIX: &str = "/console/auth/app-handoff/";
 /// The app-view proxy prefix.
 pub const APP_VIEW_PREFIX: &str = "/console/app-view/";
@@ -278,18 +266,6 @@ pub fn app_cookie(id: &str) -> String {
     format!("{APP_COOKIE}={id}; Path=/; HttpOnly; Secure; SameSite=Lax")
 }
 
-/// The `Set-Cookie` value for browser binding `id` ([`BIND_COOKIE`]).
-pub fn bind_cookie(id: &str) -> String {
-    format!(
-        "{BIND_COOKIE}={id}; Path=/; Max-Age={BIND_MAX_AGE_SECS}; HttpOnly; Secure; SameSite=Lax"
-    )
-}
-
-/// The request's one distinct [`BIND_COOKIE`] value.
-pub fn single_bind_cookie(headers: &HeaderMap) -> Option<&str> {
-    single_cookie(headers, BIND_COOKIE)
-}
-
 /// The `Set-Cookie` value for bootstrap credential `id` ([`BOOT_COOKIE`]).
 pub fn boot_cookie(id: &str) -> String {
     format!("{BOOT_COOKIE}={id}; Path=/; HttpOnly; Secure; SameSite=Lax")
@@ -349,8 +325,6 @@ struct Handoff {
     /// Whether `browser` is a bootstrap credential ([`BOOT_COOKIE`]) rather
     /// than an app credential: `redeem` then mints the app credential.
     boot: bool,
-    /// The digest of the browser binding ([`BIND_COOKIE`]) `begin` saw.
-    binding: Option<[u8; 32]>,
     /// The digest of its current handle (the `begin` handle, the console
     /// return handle, then the redemption token).
     handle: [u8; 32],
@@ -381,30 +355,13 @@ struct Handoffs {
     /// Each reuse extends it by the TTL, so it outlives every handoff bound
     /// to it.
     fresh: HashMap<SessionKey, Fresh>,
-    /// Browser binding digest -> the console session whose pending handoff
-    /// last claimed it (see [`BIND_COOKIE`]). Bounded like `fresh`.
-    claims: HashMap<[u8; 32], Claim>,
     /// The latest monotonic reading seen under the lock (see
     /// [`Handoffs::tick`]).
     mono: u64,
 }
 
-/// A pending handoff's claim on a browser binding.
-#[derive(Debug)]
-struct Claim {
-    session: SessionKey,
-    console_origin: String,
-    /// When it lapses (monotonic): the last claiming handoff's deadline.
-    until: u64,
-}
-
 /// One console session's first-time credentials.
 struct Fresh {
-    /// The browser binding ([`BIND_COOKIE`]) they were handed out under: a
-    /// first-time `begin` of the same console session from a browser without
-    /// one gets this same binding, so overlapping first-time handoffs of one
-    /// console all set one binding cookie.
-    bind: String,
     /// The bootstrap credential `begin` hands out ([`BOOT_COOKIE`]). Only a
     /// `begin` carrying a live handle of the console session can obtain it,
     /// and it authorizes nothing.
@@ -426,7 +383,6 @@ impl std::fmt::Debug for Handoffs {
             .field("by_session", &self.by_session.len())
             .field("expiry", &self.expiry.len())
             .field("fresh", &self.fresh.len())
-            .field("claims", &self.claims.len())
             .field("mono", &self.mono)
             .finish()
     }
@@ -494,11 +450,10 @@ impl Handoffs {
     /// capacity the expired entries are dropped, and when none expired
     /// `candidate` is returned unrecorded (only a later overlapping
     /// first-time handoff then loses its race, as before this cache).
-    fn fresh_boot(&mut self, key: SessionKey, bind: &str, candidate: String, now: u64) -> String {
+    fn fresh_boot(&mut self, key: SessionKey, candidate: String, now: u64) -> String {
         let until = now.saturating_add(HANDOFF_TTL_SECS);
         if let Some(f) = self.fresh.get_mut(&key)
             && f.until > now
-            && f.bind == bind
         {
             f.until = until;
             return f.boot.clone();
@@ -511,7 +466,6 @@ impl Handoffs {
             self.fresh.insert(
                 key,
                 Fresh {
-                    bind: bind.to_string(),
                     boot: candidate.clone(),
                     cred: None,
                     until,
@@ -536,54 +490,6 @@ impl Handoffs {
                 f.cred.get_or_insert(candidate).clone()
             }
             _ => candidate,
-        }
-    }
-
-    /// The binding of console session `key`'s live first-time credentials.
-    fn fresh_binding(&self, key: &SessionKey, now: u64) -> Option<String> {
-        self.fresh
-            .get(key)
-            .filter(|f| f.until > now)
-            .map(|f| f.bind.clone())
-    }
-
-    /// The live claim on binding `binding` by a console session other than
-    /// `key` at a console origin other than `console_origin`.
-    fn foreign_claim(
-        &self,
-        binding: &[u8; 32],
-        key: &SessionKey,
-        console_origin: &str,
-        now: u64,
-    ) -> Option<(SessionKey, String)> {
-        let c = self.claims.get(binding)?;
-        (c.until > now && c.session != *key && c.console_origin != console_origin)
-            .then(|| (c.session, c.console_origin.clone()))
-    }
-
-    /// Records console session `key`'s claim on `binding` until `until`.
-    /// At capacity the lapsed claims are dropped first; when none lapsed
-    /// the claim is not recorded (`redeem`'s binding check still holds).
-    fn claim(
-        &mut self,
-        binding: [u8; 32],
-        key: SessionKey,
-        console_origin: &str,
-        now: u64,
-        until: u64,
-    ) {
-        if !self.claims.contains_key(&binding) && self.claims.len() >= MAX_HANDOFFS {
-            self.claims.retain(|_, c| c.until > now);
-        }
-        if self.claims.contains_key(&binding) || self.claims.len() < MAX_HANDOFFS {
-            self.claims.insert(
-                binding,
-                Claim {
-                    session: key,
-                    console_origin: console_origin.to_string(),
-                    until,
-                },
-            );
         }
     }
 
@@ -622,9 +528,6 @@ struct AppSession {
 struct Owner {
     session: SessionKey,
     console_origin: String,
-    /// The browser binding digest its grants were redeemed under: it
-    /// authenticates only alongside that binding (see [`BIND_COOKIE`]).
-    binding: [u8; 32],
     /// How many grants it holds.
     grants: usize,
 }
@@ -663,7 +566,6 @@ impl Apps {
         cred: [u8; 32],
         session: SessionKey,
         console_origin: &str,
-        binding: [u8; 32],
         app: &str,
     ) {
         // A credential only ever gains grants of one console session: `begin`
@@ -672,12 +574,10 @@ impl Apps {
         let o = self.owners.entry(cred).or_insert_with(|| Owner {
             session,
             console_origin: console_origin.to_string(),
-            binding,
             grants: 0,
         });
         o.session = session;
         o.console_origin = console_origin.to_string();
-        o.binding = binding;
         o.grants = o.grants.saturating_add(1);
         self.by_id.insert(
             id,
@@ -827,7 +727,6 @@ impl AppSessions {
                 stage: Stage::Begun,
                 browser: None,
                 boot: false,
-                binding: None,
                 handle: [0; 32],
             },
         );
@@ -911,7 +810,6 @@ impl AppSessions {
             Now::same(now),
             |h| {
                 h.browser = Some(bound);
-                h.binding = Some(digest(TEST_BINDING));
                 true
             },
         )
@@ -925,9 +823,9 @@ impl AppSessions {
         app: &str,
         now: u64,
     ) -> Option<(String, String, String)> {
-        self.bind_begin(handle, app, None, Some(TEST_BINDING), Now::same(now))
+        self.bind_begin(handle, app, None, Now::same(now))
             .ok()
-            .map(|b| (b.back, b.console_origin, b.cred))
+            .map(|(back, origin, cred, _)| (back, origin, cred))
     }
 
     /// Step 2 (app origin): binds the handoff of `begin` handle `handle` to a
@@ -951,19 +849,14 @@ impl AppSessions {
     /// grants of another live console session started at a different console
     /// origin, the handoff is refused ([`BindRefusal::OtherConsole`]):
     /// replacing the cookie would make an app frame still open in that
-    /// console act as this session's account (#3747). The same refusal
-    /// applies when the browser's `binding` ([`BIND_COOKIE`]) is claimed by a
-    /// pending handoff of such a session, so two overlapping first-time
-    /// handoffs from two console hostnames cannot both proceed in one jar.
+    /// console act as this session's account (#3747).
     pub fn bind_begin(
         &self,
         handle: &str,
         app: &str,
         existing: Option<&str>,
-        binding: Option<&str>,
         now: Now,
-    ) -> Result<Bound, BindRefusal> {
-        let fresh_bind = random_token(32).ok_or(BindRefusal::Invalid)?;
+    ) -> Result<(String, String, String, bool), BindRefusal> {
         let next = random_token(32).ok_or(BindRefusal::Invalid)?;
         let candidate = random_token(32).ok_or(BindRefusal::Invalid)?;
         let old = digest(handle);
@@ -977,25 +870,12 @@ impl AppSessions {
                     && h.app == app
                     && self.console.lookup_key_at(&h.session, now.wall).is_some()
             })
-            .map(|h| (h.session, h.console_origin.clone(), h.expires_at));
-        let Some((key, console_origin, expires_at)) = found else {
+            .map(|h| (h.session, h.console_origin.clone()));
+        let Some((key, console_origin)) = found else {
             t.remove_handle(&old);
             return Err(BindRefusal::Invalid);
         };
-        // A browser without a binding gets its console session's live
-        // first-time one (see [`Fresh::bind`]), else a new one.
-        let (binding, set_binding) = match binding {
-            Some(b) => (b.to_string(), false),
-            None => (t.fresh_binding(&key, mono).unwrap_or(fresh_bind), true),
-        };
-        let bound_to = digest(&binding);
-        if let Some((other_key, other)) = t.foreign_claim(&bound_to, &key, &console_origin, mono)
-            && self.console.lookup_key_at(&other_key, now.wall).is_some()
-        {
-            t.remove_handle(&old);
-            return Err(BindRefusal::OtherConsole(other));
-        }
-        let owned = existing.filter(|b| self.holds_grant_of(b, &key, &bound_to));
+        let owned = existing.filter(|b| self.holds_grant_of(b, &key));
         if owned.is_none()
             && let Some(other) =
                 existing.and_then(|b| self.foreign_owner(b, &key, &console_origin, now.wall))
@@ -1005,27 +885,14 @@ impl AppSessions {
         }
         let (cred, boot) = match owned {
             Some(b) => (b.to_string(), false),
-            None => (t.fresh_boot(key, &binding, candidate, mono), true),
+            None => (t.fresh_boot(key, candidate, mono), true),
         };
-        let until = t
-            .claims
-            .get(&bound_to)
-            .filter(|c| c.session == key && c.until > mono)
-            .map_or(expires_at, |c| c.until.max(expires_at));
-        t.claim(bound_to, key, &console_origin, mono, until);
         let h = t.rekey(&old, digest(&next)).ok_or(BindRefusal::Invalid)?;
         h.browser = Some(digest(&cred));
         h.boot = boot;
-        h.binding = Some(bound_to);
         h.stage = Stage::Bound;
         let origin = h.console_origin.clone();
-        Ok(Bound {
-            back: next,
-            console_origin: origin,
-            cred,
-            boot,
-            set_binding: set_binding.then_some(binding),
-        })
+        Ok((next, origin, cred, boot))
     }
 
     /// The console origin of the live console session other than `key`, at a
@@ -1049,15 +916,8 @@ impl AppSessions {
     /// Whether browser credential `browser` holds a grant of console session
     /// `key` (bounded by [`MAX_APP_SESSIONS_PER_SESSION`]). Lock order:
     /// handoffs, then sessions.
-    /// Only a credential granted under browser binding `binding` counts.
-    fn holds_grant_of(&self, browser: &str, key: &SessionKey, binding: &[u8; 32]) -> bool {
+    fn holds_grant_of(&self, browser: &str, key: &SessionKey) -> bool {
         let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-        if s.owners
-            .get(&digest(browser))
-            .is_none_or(|o| o.binding != *binding)
-        {
-            return false;
-        }
         s.by_session
             .get(key)
             .is_some_and(|q| q.iter().any(|(d, a)| *d == grant_key(browser, a)))
@@ -1077,15 +937,8 @@ impl AppSessions {
     /// its app and its bootstrap credential (tests).
     #[cfg(test)]
     pub(crate) fn redeem_at(&self, token: &str, app: &str, browser: &str, now: u64) -> Option<()> {
-        self.redeem_with(
-            token,
-            app,
-            Some(browser),
-            Some(browser),
-            Some(TEST_BINDING),
-            Now::same(now),
-        )
-        .map(|_| ())
+        self.redeem_with(token, app, Some(browser), Some(browser), Now::same(now))
+            .map(|_| ())
     }
 
     /// Redeems `token` for app `app` from the browser presenting app
@@ -1095,19 +948,14 @@ impl AppSessions {
     /// minted now (shared by every redemption bound to the same bootstrap),
     /// which the browser must be sent. Returns the credential granted and
     /// whether it is new, or `None` when the token is unknown, expired, for
-    /// another app, bound to another browser or another browser binding
-    /// ([`BIND_COOKIE`]), or its console session has ended. A bootstrap
-    /// redemption is also refused while the browser's `existing` credential
-    /// holds the grants of another live console session at another console
-    /// origin: setting a new credential would switch that console's open app
-    /// frame to this account (#3747).
+    /// another app, bound to another browser, or its console session has
+    /// ended.
     pub fn redeem_with(
         &self,
         token: &str,
         app: &str,
         existing: Option<&str>,
         boot: Option<&str>,
-        binding: Option<&str>,
         now: Now,
     ) -> Option<(String, bool)> {
         let candidate = random_token(32)?;
@@ -1117,20 +965,8 @@ impl AppSessions {
         if bound != digest(presented) {
             return None;
         }
-        let bound_to = digest(binding?);
-        if handoff.binding != Some(bound_to) {
-            return None;
-        }
         let key = handoff.session;
         self.console.lookup_key_at(&key, now.wall)?;
-        if handoff.boot
-            && existing.is_some_and(|e| {
-                self.foreign_owner(e, &key, &handoff.console_origin, now.wall)
-                    .is_some()
-            })
-        {
-            return None;
-        }
         let (cred, set) = if handoff.boot {
             let mut t = self.handoffs.lock().unwrap_or_else(|e| e.into_inner());
             let mono = t.tick(now.mono);
@@ -1161,14 +997,7 @@ impl AppSessions {
                 return None;
             }
         }
-        s.add(
-            d,
-            digest(&cred),
-            key,
-            &handoff.console_origin,
-            bound_to,
-            app,
-        );
+        s.add(d, digest(&cred), key, &handoff.console_origin, app);
         drop(s);
         Some((cred, set))
     }
@@ -1199,23 +1028,12 @@ impl AppSessions {
     /// authenticates). A request carrying more than one distinct value is
     /// still ambiguous and none is used, so the credential chosen here is the
     /// one every other reader (the gate and the revocation handle) resolves.
-    ///
-    /// The credential authenticates only alongside the request's one
-    /// [`BIND_COOKIE`] it was granted under (#3747).
     pub fn lookup_request(
         &self,
         headers: &HeaderMap,
         app: &str,
     ) -> Option<(Principal, SessionKey)> {
-        let id = single_app_cookie(headers)?;
-        let binding = digest(single_bind_cookie(headers)?);
-        {
-            let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
-            if s.owners.get(&digest(id))?.binding != binding {
-                return None;
-            }
-        }
-        self.lookup(id, app)
+        self.lookup(single_app_cookie(headers)?, app)
     }
 
     /// [`Self::lookup_at`] now.
@@ -1259,9 +1077,7 @@ impl AppSessions {
         existing: Option<&str>,
         now: u64,
     ) -> Option<(String, String, String, bool)> {
-        self.bind_begin(handle, app, existing, Some(TEST_BINDING), Now::same(now))
-            .ok()
-            .map(|b| (b.back, b.console_origin, b.cred, b.boot))
+        self.bind_begin(handle, app, existing, Now::same(now)).ok()
     }
 
     /// [`Self::issue`] with both clocks at `now` (tests).
@@ -1283,25 +1099,6 @@ impl AppSessions {
         let s = self.sessions.lock().unwrap_or_else(|e| e.into_inner());
         (h.by_token.len(), s.by_id.len())
     }
-}
-
-/// The browser binding the test-only helpers bind and redeem under.
-#[cfg(test)]
-pub(crate) const TEST_BINDING: &str = "test-browser-binding";
-
-/// What `begin` bound a handoff to (see [`AppSessions::bind_begin`]).
-#[derive(Debug, PartialEq, Eq)]
-pub struct Bound {
-    /// The console return handle.
-    pub back: String,
-    /// The console origin to return to.
-    pub console_origin: String,
-    /// The credential bound.
-    pub cred: String,
-    /// Whether `cred` is a bootstrap credential to send ([`BOOT_COOKIE`]).
-    pub boot: bool,
-    /// The browser binding to send ([`BIND_COOKIE`]), when it had none.
-    pub set_binding: Option<String>,
 }
 
 /// Why `begin` refused to bind a handoff (see [`AppSessions::bind_begin`]).
@@ -1539,20 +1336,11 @@ async fn handoff_begin(
     // `Handoffs::fresh`), which authorizes nothing until `redeem`, so
     // overlapping first-time handoffs never change its cookie mid-flight.
     let existing = single_app_cookie(&headers);
-    // The browser's stable binding (see [`BIND_COOKIE`]); a browser without
-    // one (or with several distinct ones) is given one here.
-    let binding = single_bind_cookie(&headers);
     let bound = match q.h.as_deref() {
-        Some(h) => apps.bind_begin(h, &name, existing, binding, Now::current()),
+        Some(h) => apps.bind_begin(h, &name, existing, Now::current()),
         None => Err(BindRefusal::Invalid),
     };
-    let Bound {
-        back,
-        console_origin: console,
-        cred: browser,
-        boot,
-        set_binding,
-    } = match bound {
+    let (back, console, browser, boot) = match bound {
         Ok(b) => b,
         Err(BindRefusal::Invalid) => {
             return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff");
@@ -1565,11 +1353,6 @@ async fn handoff_begin(
         super::console_login::query_encode(&back),
         super::console_login::query_encode(&next)
     ));
-    if let Some(binding) = set_binding
-        && let Ok(v) = HeaderValue::from_str(&bind_cookie(&binding))
-    {
-        resp.headers_mut().append(header::SET_COOKIE, v);
-    }
     if boot && let Ok(v) = HeaderValue::from_str(&boot_cookie(&browser)) {
         resp.headers_mut().append(header::SET_COOKIE, v);
     }
@@ -1609,7 +1392,6 @@ async fn handoff_redeem(
         &name,
         single_app_cookie(&headers),
         single_cookie(&headers, BOOT_COOKIE),
-        single_bind_cookie(&headers),
         Now::current(),
     ) else {
         return refused(StatusCode::UNAUTHORIZED, "invalid or expired handoff token");
