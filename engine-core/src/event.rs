@@ -1946,6 +1946,17 @@ pub enum Event {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         start_message_key: Option<Key>,
+        /// The subscribing instance's BPMN process id (#3595), so the message
+        /// partition can authorize a synchronous correlation against it while
+        /// the instance lives on another partition. `None` on a record written
+        /// before #3595 or routed while a peer lacked the capability (the
+        /// check then fails closed to a wildcard grant). Additive
+        /// (`serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        process_id: Option<String>,
     },
     /// The **instance** partition parked a token on a message catch element whose
     /// canonical subscription lives on another partition (`hash(correlation_key)`,
@@ -1985,6 +1996,17 @@ pub enum Event {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         start_message_key: Option<Key>,
+        /// The subscribing instance's BPMN process id (#3595), so the message
+        /// partition can authorize a synchronous correlation against it while
+        /// the instance lives on another partition. `None` on a record written
+        /// before #3595 or routed while a peer lacked the capability (the
+        /// check then fails closed to a wildcard grant). Additive
+        /// (`serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        process_id: Option<String>,
     },
     /// A published message correlated to an open subscription. For an
     /// intermediate catch event its token is released along the event's outgoing
@@ -2820,6 +2842,17 @@ pub enum Event {
     /// once, when the replicated envelope first enables the capability and no
     /// legacy race state is left. Partition-level; names no instance.
     EventGatewayRuntimeActivated { partition: u64 },
+    /// The `boundary-canceling-listeners-v1` behaviour of #3464 was activated
+    /// on this partition: from this log position on, an interrupting timer
+    /// boundary that fires on an element holding resting user tasks (the
+    /// task itself, or one nested in a sub-process / multi-instance body)
+    /// first runs their `canceling` task listeners and takes its flow when
+    /// the last chain drains. Before it, the boundary interrupts
+    /// synchronously, so a journal without this record replays under the
+    /// previous semantics. Recorded once, just before the first deferral,
+    /// when the replicated envelope enables the capability. Partition-level;
+    /// names no instance.
+    BoundaryCancelingListenersActivated { partition: u64 },
     /// A replicated envelope enabled `message-correlation-ack-v2` on this
     /// partition for the first time (#2037): every cluster member advertises
     /// v2, so from here on the ack output carries the resolved consumption
@@ -3469,6 +3502,7 @@ impl Event {
             | Event::CallerAttributed { .. }
             | Event::RemoteBufferedDeliveryActivated { .. }
             | Event::EventGatewayRuntimeActivated { .. }
+            | Event::BoundaryCancelingListenersActivated { .. }
             | Event::MessageCorrelationAckV2Activated { .. }
             | Event::StartDispatchAckActivated { .. }
             | Event::SignalBroadcast { .. }
@@ -3725,6 +3759,7 @@ impl Event {
             | Event::StartInstanceDispatchSettled { partition, .. }
             | Event::RemoteBufferedDeliveryActivated { partition }
             | Event::EventGatewayRuntimeActivated { partition }
+            | Event::BoundaryCancelingListenersActivated { partition }
             | Event::MessageCorrelationAckV2Activated { partition }
             | Event::DeploymentInstallStagingActivated { partition }
             | Event::StartDispatchAckActivated { partition }

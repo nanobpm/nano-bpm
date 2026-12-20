@@ -371,6 +371,7 @@
   "OpenMessageSubscription.instance_key",
   "OpenMessageSubscription.kind",
   "OpenMessageSubscription.message_name",
+  "OpenMessageSubscription.process_id",
   "OpenMessageSubscription.subscription_key",
   "ParallelGateway",
   "Paused",

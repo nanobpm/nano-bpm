@@ -145,6 +145,15 @@ pub const FEATURE_MESSAGE_CORRELATION_ACK: &str = "message-correlation-ack-v1";
 /// while every member advertises this, and an entry carrying it never ships
 /// to a peer that does not.
 pub const FEATURE_EVENT_GATEWAY_RUNTIME: &str = "event-gateway-runtime-v1";
+/// Interrupting timer boundaries run `canceling` task listeners (#3464): this
+/// binary defers an interrupting timer boundary that fires on resting user
+/// tasks (the task itself, or ones nested in a sub-process / multi-instance
+/// body) behind their `canceling` listener chains, and records the
+/// `BoundaryCancelingListenersActivated` latch. A pre-#3464 binary interrupts
+/// synchronously, so the leader enables the new behaviour — in the entry, for
+/// every replica — only while every member advertises this, and an entry
+/// carrying it never ships to a peer that does not.
+pub const FEATURE_BOUNDARY_CANCELING_LISTENERS: &str = "boundary-canceling-listeners-v1";
 /// Resolved consumption metadata on ack-paced acknowledgements (#2037): the
 /// ack carries the element the delivery was actually consumed at (after a
 /// migration between reservation and consumption). A v1 binary would drop the
@@ -235,7 +244,8 @@ pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
 /// every member advertises this, every replica applies the entry under its
 /// mark (an unmarked entry tears down inline, as before), a marked entry
 /// never ships to a peer that does not advertise it, and it carries
-/// `CLUSTER_VERSION` 14, which a previous release refuses on log reload.
+/// `CLUSTER_VERSION` 15 (`nano_server_raft::raft::CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS`),
+/// which a previous release refuses on log reload.
 pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continuations-v1";
 /// Ad-hoc script tools (#2906): an ad-hoc container may carry an inline-FEEL
 /// script-task tool (a definition shape a previous release cannot decode), and
@@ -524,6 +534,13 @@ pub const FEATURE_LEADER_QUORUM_PROBE: &str = "leader-quorum-probe-v1";
 /// read index before it lists `deleteHistory` history; a leader that does
 /// not advertise it is never asked, so the follower fails closed (503).
 pub const FEATURE_RAFT_READ_INDEX: &str = "raft-read-index-v1";
+/// Confirmed leadership hand-off (#3479 review): this binary, as the
+/// returning owner, sends the intra-cluster `HandoffReserved` frame once it
+/// has durably reserved the hand-off promotion epoch, and, as the incumbent,
+/// transfers the vote only after receiving it. An incumbent declines a
+/// hand-off to a requester that does not advertise this (safety over
+/// availability: the vote is never moved on an unconfirmed reservation).
+pub const FEATURE_HANDOFF_RESERVATION: &str = "handoff-reservation-v1";
 /// Sliced deployment installs (#3166): this binary reassembles the
 /// intra-cluster `InstallDeploymentSlice` frames of an `InstallDeployment`
 /// too large for one cluster WebSocket frame (the identity whole-state
@@ -580,6 +597,16 @@ pub const FEATURE_PAGED_INSTANCE_FACTS: &str = "paged-instance-facts-v1";
 /// this, and the gateway sets it only while every peer does.
 pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v1";
 
+/// Canonical message-subscription process id (#3595): this binary records
+/// `OpenMessageSubscription::process_id` on the canonical subscription and
+/// authorizes a synchronous correlation matching it against that process. An
+/// older binary drops the field, so its replica of the message partition
+/// would fail closed to a wildcard grant where an upgraded one accepts a
+/// process-scoped grant and diverge: the routing host carries the id only
+/// while every peer advertises this, and an entry carrying it never ships to
+/// a peer that does not.
+pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -601,6 +628,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_DECISION_INSTANCE_DELETION_FORWARD,
     FEATURE_FENCED_DECISION_KEY_RESOLUTION,
     FEATURE_EVENT_GATEWAY_RUNTIME,
+    FEATURE_BOUNDARY_CANCELING_LISTENERS,
     FEATURE_PROCESS_DEFINITION_SUSPENSION_FORWARD,
     FEATURE_DEFINITION_INSTANCE_LISTING,
     FEATURE_RESOURCE_DELETION,
@@ -640,7 +668,9 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
+    FEATURE_HANDOFF_RESERVATION,
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
+    FEATURE_SUBSCRIPTION_PROCESS_ID,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

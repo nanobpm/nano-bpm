@@ -3001,6 +3001,34 @@ fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     rows.collect()
 }
 
+/// Rewrites incident `created_at_ms` values a pre-saturation build stored as a
+/// wrapped negative `i64` (a `u64` past `i64::MAX` cast with `as`) to the value
+/// a current insert saturates to (`i64::MAX`). The row mapper clamps a
+/// negative value to 0 while SQL orders it below 0, so a legacy row would make
+/// `creationTime` cursors disagree with stored order and repeat a page.
+/// Idempotent and runs on every open, so an already-current database that a
+/// legacy build wrote is healed too.
+fn normalize_legacy_incident_timestamps(conn: &Connection) -> rusqlite::Result<()> {
+    if !table_exists(conn, "incidents")? {
+        return Ok(());
+    }
+    let has_col = conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('incidents') WHERE name = 'created_at_ms'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_col {
+        conn.execute(
+            "UPDATE incidents SET created_at_ms = ?1 WHERE created_at_ms < 0",
+            params![i64::MAX],
+        )?;
+    }
+    Ok(())
+}
+
 /// Whether `table` exists on `conn`.
 fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
@@ -5836,6 +5864,7 @@ impl ReadStore {
                 set_instance_history_deletion_boundary(conn, nb)?;
             }
         }
+        normalize_legacy_incident_timestamps(conn)?;
         if stored_version == Some(SCHEMA_VERSION) {
             return Ok(());
         }
@@ -9635,7 +9664,7 @@ fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefiniti
     })
 }
 
-const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
+pub(crate) const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
 /// Newest-first bounded page (`?1` = LIMIT, `?2` = OFFSET).
 const NEWEST_NEGATIVE_KEY_INSTANCES_SQL: &str = concat!(
     process_instances_select!(),
@@ -9673,7 +9702,7 @@ const SUSPENDED_PROCESS_INSTANCES_SQL: &str = concat!(
     " WHERE suspended_date_ms IS NOT NULL"
 );
 
-fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
+pub(crate) fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
     let tags_str: String = r.get(8)?;
     let tags = if tags_str.is_empty() {
         Vec::new()
@@ -9855,10 +9884,12 @@ fn map_event_wait(r: &rusqlite::Row) -> rusqlite::Result<Option<EventWaitRow>> {
     }))
 }
 
-const MESSAGE_SUBSCRIPTION_COLS: &str = "subscription_key, instance_key, element_instance_key, \
+pub(crate) const MESSAGE_SUBSCRIPTION_COLS: &str = "subscription_key, instance_key, element_instance_key, \
      element_id, message_name, correlation_key, created_at_ms, business_id";
 
-fn map_message_subscription(r: &rusqlite::Row) -> rusqlite::Result<MessageSubscriptionRow> {
+pub(crate) fn map_message_subscription(
+    r: &rusqlite::Row,
+) -> rusqlite::Result<MessageSubscriptionRow> {
     Ok(MessageSubscriptionRow {
         subscription_key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
@@ -9947,11 +9978,11 @@ fn map_message_start_subscription(
 }
 
 /// Column list for `correlated_message_subscriptions` selects.
-const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
+pub(crate) const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
      message_name, correlation_key, correlation_time_ms, partition_id, business_id, \
      subscription_business_id, subscription_business_id_captured";
 
-fn map_correlated_message_subscription(
+pub(crate) fn map_correlated_message_subscription(
     r: &rusqlite::Row,
 ) -> rusqlite::Result<CorrelatedMessageSubscriptionRow> {
     Ok(CorrelatedMessageSubscriptionRow {
@@ -12038,7 +12069,9 @@ fn project_engine_state_rows(
                 incident_state_code(inc.state),
                 inc.reason,
                 inc.job_key.map(|k| k as i64),
-                inc.created_at as i64,
+                // Saturate: a raw `as i64` wraps past `i64::MAX` to a negative value the
+                // mapper clamps to 0, so SQL order and cursors would disagree.
+                i64::try_from(inc.created_at).unwrap_or(i64::MAX),
                 def_id,
                 def_key,
             ],
@@ -13735,6 +13768,7 @@ fn project_event(
         // no element instance and are not element-instance wait states.
         Event::MessageSubscriptionCreated {
             start_message_key: _,
+            process_id: _,
             subscription_key,
             instance_key,
             element_instance_key,
@@ -14868,7 +14902,7 @@ fn project_event(
                     incident_state_code(IncidentState::Active),
                     reason,
                     job_key.map(|k| k as i64),
-                    *created_at as i64,
+                    i64::try_from(*created_at).unwrap_or(i64::MAX),
                     def_id,
                     def_key,
                 ],
@@ -15615,6 +15649,7 @@ fn project_event(
         | Event::RemoteBufferedDeliveryActivated { .. }
         // The event-gateway runtime latch (#2004) is partition bookkeeping.
         | Event::EventGatewayRuntimeActivated { .. }
+        | Event::BoundaryCancelingListenersActivated { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
         | Event::MessageSubscriptionClosing { .. }
@@ -16745,6 +16780,35 @@ pub(crate) mod writability_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    /// A legacy build stored a `created_at` past `i64::MAX` as a wrapped
+    /// negative value; reopening must saturate it to `i64::MAX` like a current
+    /// insert, so SQL order and the clamping row mapper agree on cursors.
+    #[test]
+    fn reopen_normalizes_legacy_negative_incident_timestamps() {
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO incidents (key, instance_key, element_instance_key, element_id, \
+                 kind, state, reason, created_at_ms, process_definition_id, \
+                 process_definition_key) VALUES (1, 10, 11, 'a', 0, 0, 'r', 0, 'p', 1), \
+                 (2, 10, 12, 'b', 0, 0, 'r', -1, 'p', 1);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("legacy reopen");
+        let conn = store.conn.lock().unwrap();
+        let rows: Vec<(i64, i64)> = conn
+            .prepare("SELECT key, created_at_ms FROM incidents ORDER BY key")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, 0), (2, i64::MAX)]);
     }
 
     #[test]
@@ -25065,6 +25129,7 @@ mod decision_deletion_tests {
             message_name: "m".into(),
             correlation_key: "k".into(),
             kind: MessageSubscriptionKind::IntermediateCatch,
+            process_id: None,
         };
         let correlate = |subscription_key, message_key| Event::MessageCorrelated {
             subscription_key,
@@ -27548,6 +27613,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A1".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         let subs = store.message_subscriptions();
@@ -27570,6 +27636,7 @@ mod element_instance_tests {
                 message_name: "Kickoff".to_string(),
                 correlation_key: String::new(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
@@ -27609,6 +27676,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A2".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
@@ -27630,6 +27698,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A3".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);
@@ -27667,6 +27736,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "P1".to_string(),
                 kind: MessageSubscriptionKind::IntermediateCatch,
+                process_id: None,
             }])
             .unwrap();
         let paced = |message_key| Event::RemoteMessageCorrelation {
@@ -27722,6 +27792,7 @@ mod element_instance_tests {
             message_name: "OrderPlaced".to_string(),
             correlation_key: "P1".to_string(),
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+            process_id: None,
         }
     }
 
@@ -27881,6 +27952,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         state
@@ -28337,6 +28409,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         let store = ReadStore::open(None).unwrap();
@@ -28386,6 +28459,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         let store = ReadStore::open(None).unwrap();
@@ -28451,6 +28525,7 @@ mod element_instance_tests {
                     message_name: "OrderPlaced".to_string(),
                     correlation_key: "A1".to_string(),
                     kind: MessageSubscriptionKind::IntermediateCatch,
+                    process_id: None,
                 },
             ])
             .unwrap();
@@ -28550,6 +28625,7 @@ mod element_instance_tests {
                     kind: MessageSubscriptionKind::NonInterruptingBoundary {
                         boundary_element_id: "b".to_string(),
                     },
+                    process_id: None,
                 },
                 &consumed(4001, 9),
             ])
@@ -28579,6 +28655,7 @@ mod element_instance_tests {
             kind: MessageSubscriptionKind::NonInterruptingBoundary {
                 boundary_element_id: "b".to_string(),
             },
+            process_id: None,
         };
         store
             .export(&[&deploy(), &created(), &sub, &consumed(4001, 9)])
@@ -28625,6 +28702,7 @@ mod element_instance_tests {
                     kind: MessageSubscriptionKind::NonInterruptingBoundary {
                         boundary_element_id: "b".to_string(),
                     },
+                    process_id: None,
                 },
                 &consumed(4001, 9),
             ])
@@ -28700,6 +28778,7 @@ mod element_instance_tests {
                     kind: MessageSubscriptionKind::NonInterruptingBoundary {
                         boundary_element_id: "b".to_string(),
                     },
+                    process_id: None,
                 },
                 &Event::RemoteMessageCorrelation {
                     subscription_key: sub_key,
@@ -28795,6 +28874,7 @@ mod element_instance_tests {
                 message_name: "OrderPlaced".to_string(),
                 correlation_key: "A1".to_string(),
                 kind: kind.clone(),
+                process_id: None,
             },
             Event::RemoteMessageCorrelation {
                 subscription_key: sub_key,
@@ -31767,6 +31847,7 @@ mod element_instance_tests {
             message_name: "Ping".to_string(),
             correlation_key: "K1".to_string(),
             kind: esp(interrupting),
+            process_id: None,
         };
         let correlate = |key, message_key| Event::MessageCorrelated {
             subscription_key: key,
@@ -31902,6 +31983,7 @@ mod element_instance_tests {
                 resume_generation: 0,
                 deferred: false,
                 last_answered_delivery: 0,
+                process_id: None,
             },
         );
         state.signal_subscriptions.insert(
@@ -32013,6 +32095,7 @@ mod element_instance_tests {
                 kind: MessageSubscriptionKind::NonInterruptingBoundary {
                     boundary_element_id: "boundary".to_string(),
                 },
+                process_id: None,
             }])
             .unwrap();
         assert_eq!(store.message_subscriptions().len(), 1);

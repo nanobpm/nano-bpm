@@ -83,6 +83,8 @@ ALL_HARNESSES=(
   message_start_instances_share_one_root
   listener_chain_order_is_a_grouped_permutation
   event_gateway_trigger_first_wins
+  boundary_canceling_gate_decision_total_and_sound
+  boundary_canceling_last_deferred_chain_is_none_deferring
   mi_start_total_and_sound
   compensation_trigger_order_total_and_sound
   stranded_completion_total_and_sound
@@ -155,6 +157,8 @@ fi
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=formal/kani/oom.sh
 source "$here/oom.sh"
+# shellcheck source=formal/kani/net-retry.sh
+source "$here/net-retry.sh"
 root="$(cd "$here/../.." && pwd)"
 # Linux-only by design: the hard cap needs /proc/meminfo and util-linux setsid
 # (memguard.sh). Fail closed rather than run a harness with no memory cap.
@@ -172,14 +176,21 @@ setup_failed() { # message
 command -v setsid >/dev/null || setup_failed "setsid (util-linux) not found; check.sh is Linux-only (memguard needs it)"
 cap_kb=$(( mem_total_kb * MAX_RSS_PCT / 100 ))
 if ! cargo kani --version 2>/dev/null | grep -q "$KANI_VERSION"; then
-  cargo install --locked kani-verifier --version "$KANI_VERSION" || setup_failed "cargo install kani-verifier $KANI_VERSION failed"
+  # `cargo kani --version` can itself trigger first-time setup; a failed
+  # download leaves a partial ~/.kani that the directory check below would
+  # trust. Clear it so the explicit, retried setup always runs (#2916).
+  rm -rf "$HOME/.kani"
+  net_retry 4 5 cargo install --locked kani-verifier --version "$KANI_VERSION" || setup_failed "cargo install kani-verifier $KANI_VERSION failed"
 fi
 # Kani's backing Rust toolchain lives under ~/.rustup and is only symlinked
 # from ~/.kani, so a restored ~/.kani cache can hold dangling links. Re-run
 # setup whenever the install is absent or any link in it is broken.
 if [[ ! -d "$HOME/.kani" ]] || [[ -n "$(find "$HOME/.kani" -xtype l -print -quit)" ]]; then
   rm -rf "$HOME/.kani"
-  cargo kani setup || setup_failed "cargo kani setup failed"
+  # The bundle download is a single curl; retry a transient reset (#2916),
+  # clearing any half-written install between attempts.
+  # shellcheck disable=SC2016 # expanded at retry time, by eval
+  NET_RETRY_BEFORE='rm -rf "$HOME/.kani"' net_retry 4 5 cargo kani setup || setup_failed "cargo kani setup failed"
 fi
 
 for h in "${HARNESSES[@]}"; do

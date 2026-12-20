@@ -1,0 +1,571 @@
+//! `process` family on the query layer (ADR 0073, epic #3641): every declared
+//! filter operator and every sortable field, through the layer and through
+//! the in-memory reference, page by page in both directions; and every
+//! declared filter served by an index, never by a scan of the instance table.
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    reason = "non-production target (integration tests / examples)"
+)]
+
+use nanobpmn_read_model::ReadStore;
+use nanobpmn_read_model::query::resources::process::{PROCESS_DEFINITIONS, PROCESS_INSTANCES};
+use nanobpmn_read_model::query::testing::{
+    differential_walk, explain_spec, plan_scans, plan_uses_index, spec_matches,
+};
+use nanobpmn_read_model::query::{
+    Op, PageDirection, Predicate, QuerySpec, ResourceDecl, Sort, Value,
+};
+
+#[derive(Clone, Debug)]
+struct Inst {
+    key: i64,
+    def_id: String,
+    def_key: String,
+    version: i64,
+    state: i64,
+    start: i64,
+    incident: i64,
+    suspended: Option<i64>,
+}
+
+fn instances() -> Vec<Inst> {
+    (0..53i64)
+        .map(|i| Inst {
+            key: (1 << 40) + i * 7 % 53,
+            def_id: format!("proc-{}", i % 4),
+            def_key: format!("{}", 9000 + i % 5),
+            version: 1 + i % 3,
+            state: i % 4,
+            // Duplicated start dates exercise the key tie-break.
+            start: 1_000 + (i % 9),
+            incident: i64::from(i % 6 == 0),
+            suspended: (i % 4 == 0 && i % 3 == 0).then_some(5_000 + i),
+        })
+        .collect()
+}
+
+fn inst_value(r: &Inst, field: &str) -> Value {
+    match field {
+        "processInstanceKey" => Value::Int(r.key),
+        "processDefinitionId" => Value::Text(r.def_id.clone()),
+        "processDefinitionKey" => Value::Text(r.def_key.clone()),
+        "state" => Value::Int(r.state),
+        "hasIncident" => Value::Int(r.incident),
+        "suspended" => Value::Int(i64::from(r.suspended.is_some())),
+        "startDate" => Value::Int(r.start),
+        "processDefinitionVersion" => Value::Int(r.version),
+        other => panic!("undeclared field {other}"),
+    }
+}
+
+fn instance_store(rows: &[Inst]) -> ReadStore {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            for r in rows {
+                c.execute(
+                    "INSERT INTO process_instances (key, process_id, process_definition_id, \
+                     process_definition_key, version, state, start_date_ms, has_incident, tags, \
+                     suspended_date_ms) \
+                     VALUES (?1, ?2, ?2, ?3, ?4, ?5, ?6, ?7, '[]', ?8)",
+                    rusqlite::params![
+                        r.key,
+                        r.def_id,
+                        r.def_key,
+                        r.version,
+                        r.state,
+                        r.start,
+                        r.incident,
+                        r.suspended
+                    ],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store
+}
+
+fn pred(field: &str, op: Op, values: Vec<Value>) -> Predicate {
+    Predicate {
+        field: field.into(),
+        op,
+        values,
+    }
+}
+
+/// One predicate per declared (field, operator) pair of `resource`.
+fn operator_cases(
+    resource: &ResourceDecl,
+    sample: impl Fn(&str) -> (Value, Value),
+) -> Vec<Predicate> {
+    let mut out = Vec::new();
+    for f in resource.fields {
+        for op in f.ops {
+            let (a, b) = sample(f.name);
+            out.push(match op {
+                Op::Eq => pred(f.name, Op::Eq, vec![a]),
+                Op::In => pred(f.name, Op::In, vec![a, b]),
+                other => panic!("undeclared op {other:?} in the process family"),
+            });
+        }
+    }
+    out
+}
+
+fn walk<R>(
+    store: &ReadStore,
+    resource: &ResourceDecl,
+    rows: &[R],
+    spec: &QuerySpec,
+    key_of: impl Fn(&R) -> i64,
+    value_of: impl Fn(&R, &str) -> Value + Copy,
+) {
+    let sort_field = spec.sort.as_ref().map(|s| s.field.clone());
+    store
+        .with_read_conn(|c| {
+            let walked = differential_walk(
+                c,
+                resource,
+                spec,
+                rows,
+                &key_of,
+                |r| value_of(r, sort_field.as_deref().unwrap_or("")),
+                |r| spec_matches(resource, r, &spec.predicates, value_of),
+                |_, _, _| panic!("process predicates are all pushed down"),
+            );
+            if let Err(e) = walked {
+                panic!("{spec:?}: {e}");
+            }
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn sorts(resource: &ResourceDecl) -> Vec<Option<Sort>> {
+    let mut out = vec![None];
+    for f in resource.fields.iter().filter(|f| f.sortable) {
+        for descending in [false, true] {
+            out.push(Some(Sort {
+                field: f.name.into(),
+                descending,
+            }));
+        }
+    }
+    out
+}
+
+fn inst_sample(field: &str) -> (Value, Value) {
+    match field {
+        "processInstanceKey" => (Value::Int((1 << 40) + 3), Value::Int((1 << 40) + 11)),
+        "processDefinitionId" => (Value::Text("proc-1".into()), Value::Text("proc-3".into())),
+        "processDefinitionKey" => (Value::Text("9001".into()), Value::Text("9004".into())),
+        "state" => (Value::Int(2), Value::Int(3)),
+        "hasIncident" | "suspended" => (Value::Int(1), Value::Int(0)),
+        _ => (Value::Int(2), Value::Int(3)),
+    }
+}
+
+#[test]
+fn process_instances_match_the_reference_for_every_operator_and_sort() {
+    let rows = instances();
+    let store = instance_store(&rows);
+    let mut cases: Vec<Vec<Predicate>> = vec![Vec::new()];
+    cases.extend(
+        operator_cases(&PROCESS_INSTANCES, inst_sample)
+            .into_iter()
+            .map(|p| vec![p]),
+    );
+    // A conjunction, as the gateway builds from several filter fields.
+    cases.push(vec![
+        pred(
+            "processDefinitionId",
+            Op::Eq,
+            vec![Value::Text("proc-2".into())],
+        ),
+        pred("state", Op::In, vec![Value::Int(0), Value::Int(2)]),
+    ]);
+    for predicates in &cases {
+        for sort in sorts(&PROCESS_INSTANCES) {
+            for limit in [1, 4, 100] {
+                let spec = QuerySpec {
+                    predicates: predicates.clone(),
+                    sort: sort.clone(),
+                    limit,
+                    ..QuerySpec::default()
+                };
+                walk(
+                    &store,
+                    &PROCESS_INSTANCES,
+                    &rows,
+                    &spec,
+                    |r| r.key,
+                    inst_value,
+                );
+            }
+        }
+    }
+}
+
+/// The indexes each declared process-instance filter may read through (a
+/// sort index's ascending and `DESC` twins share the filter's leading column,
+/// so the planner may pick either). An empty list means a primary-key seek.
+const INSTANCE_FILTER_INDEX: &[(&str, &[&str])] = &[
+    // The key is the rowid; the planner may also seek the unsigned-key
+    // index on `key = ?`, equally bounded.
+    ("processInstanceKey", &["qx_process_instances_unsigned_key"]),
+    (
+        "processDefinitionId",
+        &[
+            "qx_process_instances_definition_id",
+            "qx_process_instances_definition_id_desc",
+            "qx_process_instances_definition_id_start_date",
+            "qx_process_instances_definition_id_start_date_desc",
+        ],
+    ),
+    (
+        "processDefinitionKey",
+        // `$in` may seek the single-column schema index per value.
+        &[
+            "qx_process_instances_definition_key_unsigned_key",
+            "idx_process_instances_definition",
+        ],
+    ),
+    (
+        "state",
+        &[
+            "qx_process_instances_state_unsigned_key",
+            "idx_process_instances_state",
+        ],
+    ),
+    (
+        "suspended",
+        &["qx_process_instances_suspended_state_unsigned_key"],
+    ),
+    (
+        "hasIncident",
+        &[
+            "qx_process_instances_has_incident",
+            "qx_process_instances_has_incident_desc",
+        ],
+    ),
+    (
+        "processDefinitionVersion",
+        &[
+            "qx_process_instances_version",
+            "qx_process_instances_version_desc",
+        ],
+    ),
+];
+
+#[test]
+fn every_process_instance_filter_is_served_by_an_index() {
+    let store = instance_store(&instances());
+    // Make the planner prefer indexes as it would on a large table.
+    store
+        .with_read_conn(|c| Ok(c.execute_batch("ANALYZE")?))
+        .unwrap();
+    for p in operator_cases(&PROCESS_INSTANCES, inst_sample) {
+        let index = INSTANCE_FILTER_INDEX
+            .iter()
+            .find(|(f, _)| *f == p.field)
+            .unwrap_or_else(|| panic!("no index recorded for filter {}", p.field))
+            .1;
+        let spec = QuerySpec {
+            predicates: vec![p.clone()],
+            limit: 50,
+            ..QuerySpec::default()
+        };
+        let plan = store
+            .with_read_conn(|c| explain_spec(c, &PROCESS_INSTANCES, &spec))
+            .unwrap();
+        assert!(!plan_scans(&plan, "process_instances"), "{p:?}: {plan:?}");
+        let pk_seek = p.field == "processInstanceKey"
+            && plan.iter().any(|l| l.contains("INTEGER PRIMARY KEY"));
+        assert!(
+            pk_seek || index.iter().any(|i| plan_uses_index(&plan, i)),
+            "{p:?}: {plan:?}"
+        );
+    }
+}
+
+/// Every compilable order — the unsorted default and each sortable field,
+/// both sort directions, both page directions — is read off an index with no
+/// temporary sort at all, not even of the trailing `(key < 0), key`
+/// tie-break (`TEMP B-TREE FOR RIGHT PART OF ORDER BY`): a large equal-value
+/// group (e.g. every instance `hasIncident = false`) would otherwise be
+/// sorted in full before `LIMIT`.
+fn assert_every_order_is_index_served(store: &ReadStore, resource: &ResourceDecl, table: &str) {
+    for sort in sorts(resource) {
+        for direction in [PageDirection::After, PageDirection::Before] {
+            let spec = QuerySpec {
+                sort: sort.clone(),
+                direction,
+                limit: 50,
+                ..QuerySpec::default()
+            };
+            let plan = store
+                .with_read_conn(|c| explain_spec(c, resource, &spec))
+                .unwrap();
+            assert!(
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{table} {sort:?} {direction:?}: {plan:?}"
+            );
+            assert!(
+                plan.iter().any(
+                    |l| l.contains("USING INDEX qx_") || l.contains("USING COVERING INDEX qx_")
+                ),
+                "{table} {sort:?} {direction:?}: {plan:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn every_sort_and_page_direction_reads_an_index_without_sorting() {
+    let store = instance_store(&instances());
+    assert_every_order_is_index_served(&store, &PROCESS_INSTANCES, "process_instances");
+    let store = definition_store(&definitions());
+    assert_every_order_is_index_served(&store, &PROCESS_DEFINITIONS, "process_definitions");
+}
+
+#[test]
+fn definition_id_filter_sorted_by_start_date_reads_the_composite_index() {
+    let store = instance_store(&instances());
+    for descending in [true, false] {
+        let spec = QuerySpec {
+            predicates: vec![pred(
+                "processDefinitionId",
+                Op::Eq,
+                vec![Value::Text(instances()[0].def_id.clone())],
+            )],
+            sort: Some(Sort {
+                field: "startDate".into(),
+                descending,
+            }),
+            limit: 50,
+            ..QuerySpec::default()
+        };
+        let plan = store
+            .with_read_conn(|c| explain_spec(c, &PROCESS_INSTANCES, &spec))
+            .unwrap();
+        assert!(
+            plan_uses_index(&plan, "qx_process_instances_definition_id_start_date")
+                || plan_uses_index(&plan, "qx_process_instances_definition_id_start_date_desc"),
+            "{plan:?}"
+        );
+        // Bounded work: no sort at all (not even of the key tie-break).
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
+    }
+}
+
+/// Default-order pages filtered by `state`, `processDefinitionKey`, or REST
+/// `ACTIVE` / `SUSPENDED` (`state = 0 AND suspended = ?`) read an index that
+/// serves both the filter and the `(key < 0), key` order: no temporary sort,
+/// so the work is bounded by `LIMIT`, not by the matching history.
+#[test]
+fn filtered_default_order_pages_read_an_ordered_index() {
+    let store = instance_store(&instances());
+    let cases: Vec<(Vec<Predicate>, &str)> = vec![
+        (
+            vec![pred("state", Op::Eq, vec![Value::Int(0)])],
+            "qx_process_instances_state_unsigned_key",
+        ),
+        (
+            vec![pred(
+                "processDefinitionKey",
+                Op::Eq,
+                vec![Value::Text("1".into())],
+            )],
+            "qx_process_instances_definition_key_unsigned_key",
+        ),
+        (
+            vec![
+                pred("state", Op::Eq, vec![Value::Int(0)]),
+                pred("suspended", Op::Eq, vec![Value::Int(1)]),
+            ],
+            "qx_process_instances_suspended_state_unsigned_key",
+        ),
+        (
+            vec![
+                pred("state", Op::Eq, vec![Value::Int(0)]),
+                pred("suspended", Op::Eq, vec![Value::Int(0)]),
+            ],
+            "qx_process_instances_suspended_state_unsigned_key",
+        ),
+    ];
+    for (predicates, index) in cases {
+        for direction in [PageDirection::After, PageDirection::Before] {
+            let spec = QuerySpec {
+                predicates: predicates.clone(),
+                direction,
+                limit: 50,
+                ..QuerySpec::default()
+            };
+            let plan = store
+                .with_read_conn(|c| explain_spec(c, &PROCESS_INSTANCES, &spec))
+                .unwrap();
+            assert!(plan_uses_index(&plan, index), "{predicates:?}: {plan:?}");
+            assert!(
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{predicates:?} {direction:?}: {plan:?}"
+            );
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+struct Def {
+    key: i64,
+    id: String,
+    version: i64,
+    latest: i64,
+    suspended: i64,
+}
+
+fn definitions() -> Vec<Def> {
+    let mut out = Vec::new();
+    let mut key = 2_251_799_813_685_249i64;
+    for (id, versions) in [("a", 3), ("b", 1), ("c", 4), ("d", 2)] {
+        for v in 1..=versions {
+            out.push(Def {
+                key,
+                id: id.into(),
+                version: v,
+                latest: i64::from(v == versions),
+                suspended: i64::from(v == 2),
+            });
+            key += 5;
+        }
+    }
+    out
+}
+
+fn def_value(r: &Def, field: &str) -> Value {
+    match field {
+        "processDefinitionKey" => Value::Int(r.key),
+        "processDefinitionId" => Value::Text(r.id.clone()),
+        "version" => Value::Int(r.version),
+        "isLatestVersion" => Value::Int(r.latest),
+        "suspended" => Value::Int(r.suspended),
+        other => panic!("undeclared field {other}"),
+    }
+}
+
+fn definition_store(rows: &[Def]) -> ReadStore {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            for r in rows {
+                c.execute(
+                    "INSERT INTO process_definitions (key, process_id, version, suspended) \
+                     VALUES (?1, ?2, ?3, ?4)",
+                    rusqlite::params![r.key, r.id, r.version, r.suspended],
+                )?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    store
+}
+
+fn def_sample(field: &str) -> (Value, Value) {
+    match field {
+        "processDefinitionKey" => (
+            Value::Int(2_251_799_813_685_249 + 10),
+            Value::Int(2_251_799_813_685_249 + 25),
+        ),
+        "processDefinitionId" => (Value::Text("c".into()), Value::Text("b".into())),
+        "version" => (Value::Int(2), Value::Int(4)),
+        _ => (Value::Int(1), Value::Int(0)),
+    }
+}
+
+#[test]
+fn process_definitions_match_the_reference_for_every_operator_and_sort() {
+    let rows = definitions();
+    let store = definition_store(&rows);
+    let mut cases: Vec<Vec<Predicate>> = vec![Vec::new()];
+    cases.extend(
+        operator_cases(&PROCESS_DEFINITIONS, def_sample)
+            .into_iter()
+            .map(|p| vec![p]),
+    );
+    cases.push(vec![pred("isLatestVersion", Op::Eq, vec![Value::Int(0)])]);
+    cases.push(vec![pred("suspended", Op::Eq, vec![Value::Int(0)])]);
+    for predicates in &cases {
+        for sort in sorts(&PROCESS_DEFINITIONS) {
+            for limit in [1, 3, 100] {
+                let spec = QuerySpec {
+                    predicates: predicates.clone(),
+                    sort: sort.clone(),
+                    limit,
+                    ..QuerySpec::default()
+                };
+                walk(
+                    &store,
+                    &PROCESS_DEFINITIONS,
+                    &rows,
+                    &spec,
+                    |r| r.key,
+                    def_value,
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn process_definition_filters_read_their_index() {
+    let store = definition_store(&definitions());
+    for p in operator_cases(&PROCESS_DEFINITIONS, def_sample) {
+        let spec = QuerySpec {
+            predicates: vec![p.clone()],
+            limit: 50,
+            ..QuerySpec::default()
+        };
+        let plan = store
+            .with_read_conn(|c| explain_spec(c, &PROCESS_DEFINITIONS, &spec))
+            .unwrap();
+        match p.field.as_str() {
+            "processDefinitionKey" => assert!(
+                plan.iter().any(|l| l.contains("INTEGER PRIMARY KEY")),
+                "{p:?}: {plan:?}"
+            ),
+            "processDefinitionId" | "version" | "isLatestVersion" => {
+                // `version` alone narrows nothing without its id, and the
+                // latest-version flag is per-id; both still resolve the
+                // per-id maximum by a seek on the (id, version) index. The
+                // table is bounded by deployments, not by run volume.
+                assert!(
+                    plan_uses_index(&plan, "idx_process_definitions_id_version")
+                        || (p.field == "processDefinitionId"
+                            && (plan_uses_index(&plan, "qx_process_definitions_process_id")
+                                || plan_uses_index(
+                                    &plan,
+                                    "qx_process_definitions_process_id_desc"
+                                )))
+                        || p.field == "version",
+                    "{p:?}: {plan:?}"
+                );
+            }
+            "suspended" => assert!(
+                plan_uses_index(&plan, "qx_process_definitions_suspended_unsigned_key"),
+                "{p:?}: {plan:?}"
+            ),
+            other => panic!("unexpected field {other}"),
+        }
+        // An `$in` merges several ranges (and a key seek is bounded by its
+        // list); an equality filter must read its rows already in order.
+        if p.op == Op::Eq && p.field != "processDefinitionKey" {
+            assert!(
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{p:?}: {plan:?}"
+            );
+        }
+        if p.field == "processDefinitionId" {
+            assert!(!plan_scans(&plan, "process_definitions"), "{p:?}: {plan:?}");
+        }
+    }
+}

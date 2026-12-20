@@ -113,6 +113,7 @@ jobs:
               # The zeebe-traces bootstrap guard and what it checks (#3749).
               - 'scripts/zeebe-traces-bootstrap.test.mjs'
               - 'formal/traces/capture.sh'
+              - 'formal/traces/maven-bootstrap.sh'
               - 'formal/feel-scala/fetch-feel-scala.sh'
               # The merge-gate tests compare these with CI job names.
               - 'AGENTS.md'

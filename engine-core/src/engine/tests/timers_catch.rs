@@ -396,6 +396,29 @@ fn cross_partition_catch_opens_remote_then_correlates_back() {
         state::MessageSubscriptionState::Opening
     );
 
+    // #3595: the Opening carries the subscribing process id, the canonical
+    // mapping routes it, and the message partition records it on its copy.
+    let routed = created
+        .iter()
+        .find_map(Command::open_message_subscription_for)
+        .expect("the Opening maps to a routed open");
+    assert!(
+        matches!(
+            &routed,
+            Command::OpenMessageSubscription { process_id: Some(id), .. } if id == "await-payment"
+        ),
+        "{routed:?}"
+    );
+    {
+        let mut probe = Engine::with_partition(1);
+        probe.set_num_partitions(N);
+        probe.apply_command(routed).unwrap();
+        assert_eq!(
+            probe.message_subscriptions()[0].process_id.as_deref(),
+            Some("await-payment")
+        );
+    }
+
     // Host routes the open to the message partition: it records the canonical
     // Open subscription.
     let (sub_key, inst_key, eik, eid, name, ckey, kind, open_delivery) = opening;
@@ -415,6 +438,7 @@ fn cross_partition_catch_opens_remote_then_correlates_back() {
             kind,
             delivery_key: open_delivery,
             start_message_key: None,
+            process_id: None,
         })
         .unwrap();
     assert_eq!(
@@ -434,6 +458,7 @@ fn cross_partition_catch_opens_remote_then_correlates_back() {
             kind: state::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 0,
             start_message_key: None,
+            process_id: None,
         })
         .unwrap();
     assert_eq!(message_engine.message_subscriptions().len(), 1);

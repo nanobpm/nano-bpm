@@ -468,6 +468,7 @@
   "MessageSubscriptionCreated.instance_key",
   "MessageSubscriptionCreated.kind",
   "MessageSubscriptionCreated.message_name",
+  "MessageSubscriptionCreated.process_id",
   "MessageSubscriptionCreated.start_message_key",
   "MessageSubscriptionCreated.subscription_key",
   "MultiInstanceActivated",

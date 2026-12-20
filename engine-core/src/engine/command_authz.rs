@@ -162,9 +162,13 @@ impl Engine {
                 continue;
             }
             matched = true;
-            match self.state.instances.get(&s.instance_key) {
-                Some(i) => process_ids.push(i.process_id.as_str()),
-                None => any_remote = true,
+            // A canonical copy whose instance lives on another partition
+            // carries the subscribing process id (#3595); one recorded
+            // without it fails closed to a wildcard grant.
+            match (self.state.instances.get(&s.instance_key), &s.process_id) {
+                (Some(i), _) => process_ids.push(i.process_id.as_str()),
+                (None, Some(id)) => process_ids.push(id.as_str()),
+                (None, None) => any_remote = true,
             }
         }
         let permission = if matched {

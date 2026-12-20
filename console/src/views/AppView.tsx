@@ -17,12 +17,16 @@ import {
   useIsNarrow,
 } from "@nanobpm/process-explorer/ui";
 import { cssVar, TOKEN_KEYS } from "../theme/themes";
-import { loadConsoleSession } from "../lib/consoleSession";
+import {
+  checkSessionOnFrameLoad,
+  loadConsoleSession,
+} from "../lib/consoleSession";
 import {
   appEmbedPlaceholder,
   appEmbedState,
   appFrameOrigin,
   appFrameSrc,
+  appDeepLink,
   appFrameReferrerPolicy,
 } from "../lib/appViewOrigin";
 import { decideAppViewMessage, isOnAppRoute } from "../lib/appViewMessage";
@@ -110,6 +114,9 @@ export default function AppView({
   useEffect(() => setDrilled(false), [name]);
   const logRef = useRef<HTMLDivElement | null>(null);
   const iframeRef = useRef<HTMLIFrameElement | null>(null);
+  // Declared before every early return (hook order must not depend on
+  // `notFound`); latches a signed-out deep link per app view (issue #3747).
+  const deepLinkRef = useRef<string | null>(null);
   // The separate app origin (#2854), once `/console/auth/config` is read:
   // `undefined` while loading (the frame waits, so it never loads twice),
   // `null` for the console origin.
@@ -537,7 +544,22 @@ export default function AppView({
     }
     return appViewBase;
   })();
-  const frameSrc = appFrameSrc(name, appSrc, appOrigin);
+  // A signed-out deep link returns here with its landing path in `next`
+  // (issue #3747); it wins over the manifest landing path when confined. The
+  // deep link is latched per app view and only read while this view is the
+  // active route: PersistentAppViews keeps hidden views mounted, and another
+  // route's query (or its absence) must never change this iframe's `src`,
+  // which would remount it and discard the app's in-frame state.
+  if (active) {
+    const candidate = appDeepLink(
+      name,
+      window.location.search,
+      window.location.origin,
+    );
+    if (candidate !== null) deepLinkRef.current = candidate;
+  }
+  const landingSrc = deepLinkRef.current ?? appSrc;
+  const frameSrc = appFrameSrc(name, landingSrc, appOrigin);
   // An app-shipped image icon is served path-guarded from the icon route;
   // bundled glyph names are a rail-only concern. Classification + themed
   // rendering are shared with the rail via `isAssetIcon` / `AppIcon` (single
@@ -624,7 +646,12 @@ export default function AppView({
           ref={iframeRef}
           title={`${appUi?.label || displayName} UI`}
           src={frameSrc}
-          onLoad={postTheme}
+          onLoad={() => {
+            postTheme();
+            // An expired session loads the unframeable login page into the
+            // frame (blank pane): re-check it and sign in at the top (#3482).
+            void checkSessionOnFrameLoad();
+          }}
           className="min-h-0 flex-1 border-0 bg-app"
           sandbox="allow-scripts allow-forms allow-popups allow-popups-to-escape-sandbox allow-same-origin allow-downloads"
           referrerPolicy={appFrameReferrerPolicy(appOrigin)}

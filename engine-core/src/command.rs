@@ -815,6 +815,17 @@ pub enum Command {
             serde(default, skip_serializing_if = "Option::is_none")
         )]
         start_message_key: Option<Key>,
+        /// The subscribing instance's BPMN process id (#3595), so the message
+        /// partition can authorize a synchronous correlation against it while
+        /// the instance lives on another partition. `None` on a record written
+        /// before #3595 or routed while a peer lacked the capability (the
+        /// check then fails closed to a wildcard grant). Additive
+        /// (`serde(default)`, omitted when `None`).
+        #[cfg_attr(
+            feature = "serde",
+            serde(default, skip_serializing_if = "Option::is_none")
+        )]
+        process_id: Option<String>,
     },
     /// Deliver a correlation back to the **instance** partition: advance the token
     /// parked on an `Opening` subscription (the counterpart of a
@@ -1779,6 +1790,7 @@ impl Command {
                 kind,
                 delivery_key,
                 start_message_key,
+                process_id,
             } => Some(Command::OpenMessageSubscription {
                 subscription_key: *subscription_key,
                 instance_key: *instance_key,
@@ -1789,6 +1801,7 @@ impl Command {
                 kind: kind.clone(),
                 delivery_key: *delivery_key,
                 start_message_key: *start_message_key,
+                process_id: process_id.clone(),
             }),
             _ => None,
         }

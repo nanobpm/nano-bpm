@@ -184,6 +184,9 @@ pub fn run(
                                                                // #3080: the post-latch corpus also names an identical redeployment's
                                                                // reused definition; the pre-latch one journals the previous record.
     engine.set_deployment_reused_definition(opts.event_gateway_runtime); // determinism:head-only(set_deployment_reused_definition)
+                                                                         // #3464: likewise the boundary `canceling`-listener deferral runs only
+                                                                         // post-latch, so pre-latch interrupts exactly as the previous release.
+    engine.set_boundary_canceling_listeners(opts.event_gateway_runtime); // determinism:head-only(set_boundary_canceling_listeners)
     if opts.canary {
         canary_permute(&mut entries);
     }

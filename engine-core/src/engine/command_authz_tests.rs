@@ -1022,6 +1022,7 @@ fn synchronous_correlation_to_a_remote_instance_needs_a_wildcard_grant() {
             kind: crate::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 0,
             start_message_key: None,
+            process_id: None,
         })
         .expect("routed open");
     grant(
@@ -1040,6 +1041,47 @@ fn synchronous_correlation_to_a_remote_instance_needs_a_wildcard_grant() {
         &[P::UpdateProcessInstance],
     );
     as_user(&mut engine, "bob", correlate("ping", "k1", true)).expect("wildcard grant");
+}
+
+/// #3595: a canonical copy carrying the subscribing process id is authorized
+/// against that id, so a process-scoped grant suffices whatever partition the
+/// instance lives on, and a grant on another process is refused.
+#[test]
+fn synchronous_correlation_to_a_remote_instance_authorizes_its_carried_process() {
+    let (mut engine, _) = engine_with(ENABLED);
+    let remote_instance = crate::compose_key(engine.partition_id + 1, 11);
+    engine
+        .apply_command(Command::OpenMessageSubscription {
+            subscription_key: crate::compose_key(engine.partition_id + 1, 10),
+            instance_key: remote_instance,
+            element_instance_key: crate::compose_key(engine.partition_id + 1, 12),
+            element_id: "catch".into(),
+            message_name: "ping".into(),
+            correlation_key: "k1".into(),
+            kind: crate::MessageSubscriptionKind::IntermediateCatch,
+            delivery_key: 0,
+            start_message_key: None,
+            process_id: Some("waiter".into()),
+        })
+        .expect("routed open");
+    grant(
+        &mut engine,
+        "bob",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("other".into()),
+        &[P::UpdateProcessInstance],
+    );
+    let msg = forbidden(as_user(&mut engine, "bob", correlate("ping", "k1", true)));
+    assert!(msg.contains("waiter]"), "{msg}");
+    grant(
+        &mut engine,
+        "alice",
+        R::ProcessDefinition,
+        ResourceMatcher::Id("waiter".into()),
+        &[P::UpdateProcessInstance],
+    );
+    as_user(&mut engine, "alice", correlate("ping", "k1", true))
+        .expect("a process-scoped grant authorizes the carried process");
 }
 
 /// Global task-listener writes (#3277) need `GLOBAL_LISTENER` grants on the

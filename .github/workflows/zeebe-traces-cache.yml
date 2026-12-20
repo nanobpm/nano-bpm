@@ -74,22 +74,18 @@ jobs:
       # Maven bootstrap closure (core extensions), keyed independently of the
       # Zeebe pin so a pin bump does not re-fetch it from Central (#3749).
       # Restored even on a full-cache hit, so a hit that finds it unseeded
-      # still seeds it below (the full restore supplies the extension).
+      # still seeds it below (the full restore supplies the pinned checkout).
       - id: bootstrap
         uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # The extension's full resolution closure: the plugin itself plus the
-          # Maven SCM, Plexus and commons artifacts it depends on, and their
-          # parent POMs. Must match the save step below verbatim (guarded).
-          path: |
-            ~/.m2/repository/com/soebes
-            ~/.m2/repository/org/apache/maven
-            ~/.m2/repository/org/apache/apache
-            ~/.m2/repository/org/apache/commons
-            ~/.m2/repository/commons-lang
-            ~/.m2/repository/org/codehaus/plexus
-            ~/.m2/repository/org/sonatype
-          key: zeebe-maven-bootstrap-v2
+          # A separate local repository holding exactly the closure, derived by
+          # formal/traces/maven-bootstrap.sh (never a hand-listed set of groups,
+          # #3758). Must match the save step below verbatim (guarded).
+          path: ~/.cache/nano-zeebe-maven-bootstrap
+          key: zeebe-maven-bootstrap-v3
+      - name: Install the cached Maven bootstrap closure
+        if: steps.bootstrap.outputs.cache-hit == 'true'
+        run: formal/traces/maven-bootstrap.sh install ~/.cache/nano-zeebe-maven-bootstrap
       - name: Build the pinned Zeebe engine (cold path, network allowed)
         if: steps.restore.outputs.cache-hit != 'true'
         env:
@@ -100,21 +96,22 @@ jobs:
             echo "::error title=Zeebe cold build failed::If the log shows ExtensionResolutionException, Maven Central could not serve Zeebe's bootstrap core extension even after retries (#3749)."
             exit 1
           fi
+      # Seed from the pinned extensions.xml into an empty repository, then
+      # prove it complete by resolving it again offline from that repository
+      # alone, before it is saved (#3758).
+      - name: Seed and verify the Maven bootstrap closure
+        if: steps.bootstrap.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
+        env:
+          ZEEBE_TRACES_JAVA_HOME: ${{ env.JAVA_HOME }}
+        run: |
+          formal/traces/maven-bootstrap.sh seed ~/.cache/nano-zeebe-maven-bootstrap
+          formal/traces/maven-bootstrap.sh verify ~/.cache/nano-zeebe-maven-bootstrap
       - if: steps.bootstrap.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
         uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          # The extension's full resolution closure: the plugin itself plus the
-          # Maven SCM, Plexus and commons artifacts it depends on, and their
-          # parent POMs. Must match the save step below verbatim (guarded).
-          path: |
-            ~/.m2/repository/com/soebes
-            ~/.m2/repository/org/apache/maven
-            ~/.m2/repository/org/apache/apache
-            ~/.m2/repository/org/apache/commons
-            ~/.m2/repository/commons-lang
-            ~/.m2/repository/org/codehaus/plexus
-            ~/.m2/repository/org/sonatype
-          key: zeebe-maven-bootstrap-v2
+          # Must match the restore step above verbatim (guarded).
+          path: ~/.cache/nano-zeebe-maven-bootstrap
+          key: zeebe-maven-bootstrap-v3
       - name: The warmed cache satisfies an offline capture
         if: steps.restore.outputs.cache-hit != 'true'
         env:

@@ -1,6 +1,7 @@
 import { afterEach, describe, it, mock } from "node:test";
 import assert from "node:assert/strict";
 import {
+  checkSessionOnFrameLoad,
   consoleFetch,
   fetchCurrentUser,
   fetchLoginConfig,
@@ -321,5 +322,40 @@ describe("expired console session (#2706)", () => {
     } finally {
       g.window = savedWindow;
     }
+  });
+});
+
+describe("embedded app frame with an expired session (#3482)", () => {
+  it("a 401 session check sends the top window to sign-in", async () => {
+    setLoginEnabled(true);
+    const l = loc("/console/app-view/acme", "");
+    const fetcher = mock.fn((_u: string, _i?: RequestInit) =>
+      Promise.resolve(new Response(null, { status: 401 })),
+    );
+    assert.equal(await checkSessionOnFrameLoad(fetcher, l), true);
+    assert.equal(fetcher.mock.calls[0].arguments[0], "/console/auth/session");
+    assert.deepEqual(l.assign.mock.calls.at(-1)?.arguments, [
+      "/console/auth/login?return=%2Fconsole%2Fapp-view%2Facme",
+    ]);
+  });
+
+  it("a live session, an outage or login off leaves the page alone", async () => {
+    const l = loc("/console/app-view/acme", "");
+    setLoginEnabled(true);
+    assert.equal(
+      await checkSessionOnFrameLoad(() => json(200, { username: "u" }), l),
+      false,
+    );
+    assert.equal(
+      await checkSessionOnFrameLoad(() => Promise.reject(new Error("x")), l),
+      false,
+    );
+    setLoginEnabled(false);
+    const fetcher = mock.fn(() =>
+      Promise.resolve(new Response(null, { status: 401 })),
+    );
+    assert.equal(await checkSessionOnFrameLoad(fetcher, l), false);
+    assert.equal(fetcher.mock.callCount(), 0);
+    assert.equal(l.assign.mock.callCount(), 0);
   });
 });
