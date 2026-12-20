@@ -626,14 +626,18 @@ impl Partitions {
     /// in-flight pipeline copies instead?). Runs the O(N) scan on each engine
     /// thread at `Low` priority so it never preempts completion work; awaited
     /// only by the ~1 Hz mem-pressure sampler, off the hot path.
-    pub async fn resident_variable_bytes_total(&self) -> u64 {
+    ///
+    /// `None` when any owned partition's engine actor is dead (#3670): the
+    /// sampler skips the tick rather than unwinding on the dead-actor `expect`.
+    pub async fn resident_variable_bytes_total(&self) -> Option<u64> {
         let mut total = 0u64;
         for h in self.all() {
-            total += h
-                .with_low(|j: &mut crate::journal::Journal| j.resident_variable_bytes())
-                .await;
+            let bytes = h
+                .try_with_low(|j: &mut crate::journal::Journal| j.resident_variable_bytes())
+                .await?;
+            total = total.saturating_add(bytes);
         }
-        total
+        Some(total)
     }
 
     /// All partition handles, for operations that must fan out (job activation,
@@ -658,26 +662,29 @@ impl Partitions {
     /// falcon worker roster to flag under-provisioned / starved job types). Runs
     /// each partition's cheap map walk at `Low` priority so it never preempts
     /// completion work, and awaited only off the hot path.
-    pub async fn activatable_job_counts(&self) -> std::collections::HashMap<String, u64> {
+    ///
+    /// `None` when any owned partition's engine actor is dead (#3670).
+    pub async fn activatable_job_counts(&self) -> Option<std::collections::HashMap<String, u64>> {
         let mut totals: std::collections::HashMap<String, u64> = std::collections::HashMap::new();
         let now = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_millis() as u64);
         for h in self.all() {
             let per_partition = h
-                .with_low(move |j: &mut crate::journal::Journal| {
+                .try_with_low(move |j: &mut crate::journal::Journal| {
                     // Includes elapsed `retryBackOff` deferred jobs (#933).
                     j.state()
                         .waiting_job_counts(now)
                         .into_iter()
                         .collect::<Vec<_>>()
                 })
-                .await;
+                .await?;
             for (job_type, count) in per_partition {
-                *totals.entry(job_type).or_insert(0) += count;
+                let slot = totals.entry(job_type).or_insert(0);
+                *slot = slot.saturating_add(count);
             }
         }
-        totals
+        Some(totals)
     }
 
     /// Usage-metrics totals (#3278) over the inclusive `[start, end]` window,
@@ -735,14 +742,17 @@ impl Partitions {
     /// cleared. See [`State::live_job_count`](nanobpmn_engine_core::State::live_job_count).
     /// Runs each partition's cheap `live_job_count()` at `Low` priority (never
     /// preempts completion) and is awaited only off the hot path.
-    pub async fn job_backlog(&self) -> usize {
+    ///
+    /// `None` when any owned partition's engine actor is dead (#3670).
+    pub async fn job_backlog(&self) -> Option<usize> {
         let mut total = 0usize;
         for h in self.all() {
-            total += h
-                .with_low(|j: &mut crate::journal::Journal| j.state().live_job_count())
-                .await;
+            let live = h
+                .try_with_low(|j: &mut crate::journal::Journal| j.state().live_job_count())
+                .await?;
+            total = total.saturating_add(live);
         }
-        total
+        Some(total)
     }
 }
 
@@ -797,6 +807,29 @@ mod tests {
             std::thread::sleep(std::time::Duration::from_millis(5));
         }
         assert!(rt.block_on(parts.usage_totals(0, u64::MAX)).is_none());
+    }
+
+    /// #3670: every Low-priority aggregate must answer `None` on a dead
+    /// partition actor, never unwind the caller on the dead-actor `expect`.
+    #[test]
+    fn low_priority_aggregates_are_none_not_a_panic_when_an_actor_is_dead() {
+        let parts = spawn_partitions(2);
+        let rt = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("rt");
+        assert!(rt.block_on(parts.resident_variable_bytes_total()).is_some());
+        assert!(rt.block_on(parts.activatable_job_counts()).is_some());
+        assert!(rt.block_on(parts.job_backlog()).is_some());
+        parts.all()[1].spawn_job(|_journal| panic!("boom"));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while parts.all()[1].is_alive() {
+            assert!(std::time::Instant::now() < deadline, "actor never died");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        assert!(rt.block_on(parts.resident_variable_bytes_total()).is_none());
+        assert!(rt.block_on(parts.activatable_job_counts()).is_none());
+        assert!(rt.block_on(parts.job_backlog()).is_none());
     }
 
     #[test]
