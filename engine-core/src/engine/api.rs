@@ -648,6 +648,8 @@ impl Engine {
                     // A suspended instance makes no progress: its jobs are
                     // not activatable until it is resumed (Camunda parity).
                     && !self.element_is_halted(job.instance_key, job.element_instance_key)
+                    // Interrupted work under a deferred boundary (#3464).
+                    && !self.job_frozen_by_deferred_boundary(job)
             })
         };
         // Ready set: already in activation order, so its first `max_jobs`

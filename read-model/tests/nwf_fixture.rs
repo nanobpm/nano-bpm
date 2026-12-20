@@ -31,6 +31,8 @@ fn digest(store: &nanobpmn_read_model::ReadStore) -> Vec<(String, i64, i64)> {
                 ("agent_instances", "agent_instance_key"),
                 ("agent_history", "agent_history_key"),
                 ("audit_logs", "key"),
+                ("message_subscriptions", "subscription_key"),
+                ("correlated_message_subscriptions", "message_key"),
             ] {
                 let (n, sum): (i64, i64) = c.query_row(
                     &format!("SELECT COUNT(*), TOTAL({key} % 1000003) FROM {table}"),
@@ -61,6 +63,8 @@ fn smoke_fixture_has_the_nwf_shape_and_is_deterministic() {
             s.agent_instances as i64,
             (s.agent_instances * s.history_turns) as i64,
             s.audit_logs as i64,
+            s.message_subscriptions as i64,
+            s.correlated_message_subscriptions as i64,
         ]
     );
     let (open_jobs, blob): (i64, i64) = a
@@ -78,10 +82,26 @@ fn smoke_fixture_has_the_nwf_shape_and_is_deterministic() {
         })
         .unwrap();
     assert_eq!(open_jobs, s.open_jobs as i64);
+    // The search-route benchmark probes read these through the store, not SQL.
+    assert_eq!(
+        a.message_subscriptions().len() as u64,
+        s.message_subscriptions
+    );
+    assert_eq!(
+        a.correlated_message_subscriptions().len() as u64,
+        s.correlated_message_subscriptions
+    );
     assert_eq!(blob, s.agent_blob_bytes as i64);
     // The production loaders read the fixture.
     assert_eq!(a.jobs().len() as u64, s.jobs);
     assert_eq!(a.element_instances().len() as u64, s.element_instances);
+    // The searchProcessDefinitions probe has definitions to search (#3861):
+    // every definition id, several versions each.
+    let defs = a.process_definitions();
+    assert_eq!(
+        defs.len() as u64,
+        fixture::DEFINITIONS * fixture::DEFINITION_VERSIONS
+    );
     // The task-scoped audit-log and agent-history reads the benchmark probes
     // find their rows.
     assert_eq!(

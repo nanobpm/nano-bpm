@@ -494,6 +494,9 @@ pub(super) fn apply_subscription(state: &mut State, event: &Event) {
         Event::EventGatewayRuntimeActivated { .. } => {
             state.event_gateway_runtime_latched = true;
         }
+        Event::BoundaryCancelingListenersActivated { .. } => {
+            state.boundary_canceling_listeners_latched = true;
+        }
         Event::MessageCorrelationAckV2Activated { .. } => {
             state.message_correlation_ack_v2_latched = true;
         }

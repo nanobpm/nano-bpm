@@ -9635,7 +9635,7 @@ fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefiniti
     })
 }
 
-const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
+pub(crate) const PROCESS_INSTANCES_SQL: &str = process_instances_select!();
 /// Newest-first bounded page (`?1` = LIMIT, `?2` = OFFSET).
 const NEWEST_NEGATIVE_KEY_INSTANCES_SQL: &str = concat!(
     process_instances_select!(),
@@ -9673,7 +9673,7 @@ const SUSPENDED_PROCESS_INSTANCES_SQL: &str = concat!(
     " WHERE suspended_date_ms IS NOT NULL"
 );
 
-fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
+pub(crate) fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
     let tags_str: String = r.get(8)?;
     let tags = if tags_str.is_empty() {
         Vec::new()
@@ -9855,10 +9855,12 @@ fn map_event_wait(r: &rusqlite::Row) -> rusqlite::Result<Option<EventWaitRow>> {
     }))
 }
 
-const MESSAGE_SUBSCRIPTION_COLS: &str = "subscription_key, instance_key, element_instance_key, \
+pub(crate) const MESSAGE_SUBSCRIPTION_COLS: &str = "subscription_key, instance_key, element_instance_key, \
      element_id, message_name, correlation_key, created_at_ms, business_id";
 
-fn map_message_subscription(r: &rusqlite::Row) -> rusqlite::Result<MessageSubscriptionRow> {
+pub(crate) fn map_message_subscription(
+    r: &rusqlite::Row,
+) -> rusqlite::Result<MessageSubscriptionRow> {
     Ok(MessageSubscriptionRow {
         subscription_key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
@@ -9947,11 +9949,11 @@ fn map_message_start_subscription(
 }
 
 /// Column list for `correlated_message_subscriptions` selects.
-const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
+pub(crate) const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
      message_name, correlation_key, correlation_time_ms, partition_id, business_id, \
      subscription_business_id, subscription_business_id_captured";
 
-fn map_correlated_message_subscription(
+pub(crate) fn map_correlated_message_subscription(
     r: &rusqlite::Row,
 ) -> rusqlite::Result<CorrelatedMessageSubscriptionRow> {
     Ok(CorrelatedMessageSubscriptionRow {
@@ -15616,6 +15618,7 @@ fn project_event(
         | Event::RemoteBufferedDeliveryActivated { .. }
         // The event-gateway runtime latch (#2004) is partition bookkeeping.
         | Event::EventGatewayRuntimeActivated { .. }
+        | Event::BoundaryCancelingListenersActivated { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
         | Event::MessageSubscriptionClosing { .. }

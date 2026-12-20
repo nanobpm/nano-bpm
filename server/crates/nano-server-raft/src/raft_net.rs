@@ -937,8 +937,8 @@ pub fn required_features_for_with(
 ) -> Vec<&'static str> {
     use nano_falcon_protocol::cluster_join::{
         FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES,
-        FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_CALLER_ATTRIBUTION,
-        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_BOUNDARY_CANCELING_LISTENERS,
+        FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
         FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
         FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_EVENT_GATEWAY_RUNTIME,
         FEATURE_EXPORTING_CONTROL, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
@@ -981,6 +981,13 @@ pub fn required_features_for_with(
             // run the legacy race on a pre-#2004 peer.
             if item.event_gateway_runtime && !required.contains(&FEATURE_EVENT_GATEWAY_RUNTIME) {
                 required.push(FEATURE_EVENT_GATEWAY_RUNTIME);
+            }
+            // #3464: an entry that may latch the boundary `canceling`-listener
+            // deferral would interrupt synchronously on a pre-#3464 peer.
+            if item.boundary_canceling_listeners
+                && !required.contains(&FEATURE_BOUNDARY_CANCELING_LISTENERS)
+            {
+                required.push(FEATURE_BOUNDARY_CANCELING_LISTENERS);
             }
             // #2037: an entry that may record the v2 latch, or an ack
             // carrying the resolved element, is v2 output a v1 peer would
@@ -1934,6 +1941,7 @@ mod codec_tests {
                     terminal_deadlines: std::collections::BTreeMap::new(),
                     remote_buffered_delivery: false,
                     event_gateway_runtime: false,
+                    boundary_canceling_listeners: false,
                     message_correlation_ack_v2: false,
                     start_dispatch_ack: false,
                     stored_value_bounds: false,
@@ -2123,6 +2131,16 @@ mod codec_tests {
         assert_eq!(
             required_features_for(&req(vec![gateway])),
             vec![nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME]
+        );
+        // #3464: an entry that may latch the boundary canceling-listener
+        // deferral never ships to a peer that would interrupt synchronously.
+        let mut boundary = entry(Command::cancel_instance(1));
+        if let EntryPayload::Normal(batch) = &mut boundary.payload {
+            batch.items[0].boundary_canceling_listeners = true;
+        }
+        assert_eq!(
+            required_features_for(&req(vec![boundary])),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS]
         );
         // #2037: an entry that may record the v2 latch, or an ack carrying
         // the resolved element (v2 output), never ships to a v1 peer.
@@ -2871,6 +2889,7 @@ mod codec_tests {
                         terminal_deadlines: std::collections::BTreeMap::new(),
                         remote_buffered_delivery: false,
                         event_gateway_runtime: false,
+                        boundary_canceling_listeners: false,
                         message_correlation_ack_v2: false,
                         start_dispatch_ack: false,
                         stored_value_bounds: false,

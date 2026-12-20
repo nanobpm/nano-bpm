@@ -324,10 +324,16 @@ impl ConsoleLogin {
                     app_origin = origin.origin(),
                     "app UI isolation on: embedded app UIs are served from a separate origin"
                 );
-                Some(Arc::new(super::app_origin::AppSessions::new(
-                    origin,
-                    Arc::clone(&sessions),
-                )))
+                let canonical = cfg
+                    .console
+                    .console_origin
+                    .as_deref()
+                    .map(|c| super::app_origin::validate_console_origin(Some(raw), c))
+                    .transpose()?;
+                Some(Arc::new(
+                    super::app_origin::AppSessions::new(origin, Arc::clone(&sessions))
+                        .with_console_origin(canonical),
+                ))
             }
             None => {
                 tracing::warn!(
@@ -425,6 +431,10 @@ pub fn disabled_router() -> axum::Router {
     )
 }
 
+/// The longest post-login return path [`sanitize_return`] keeps. Callers
+/// that build a return path (the signed-out app handoff) budget against it.
+pub const MAX_RETURN_LEN: usize = 2048;
+
 /// A safe post-login target: a console SPA page under `/console`. Never the
 /// login routes, the JSON API (`/console/api/…`) or app-view proxy
 /// (`/console/app-view…`) — a cross-site login link must not become a
@@ -449,7 +459,7 @@ pub fn sanitize_return(raw: Option<&str>) -> String {
         && !r.contains("//")
         && !r.contains('\\')
         && !r.chars().any(char::is_control)
-        && r.len() <= 2048;
+        && r.len() <= MAX_RETURN_LEN;
     if ok {
         r.to_string()
     } else {
