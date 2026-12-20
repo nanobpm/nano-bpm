@@ -3001,6 +3001,34 @@ fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     rows.collect()
 }
 
+/// Rewrites incident `created_at_ms` values a pre-saturation build stored as a
+/// wrapped negative `i64` (a `u64` past `i64::MAX` cast with `as`) to the value
+/// a current insert saturates to (`i64::MAX`). The row mapper clamps a
+/// negative value to 0 while SQL orders it below 0, so a legacy row would make
+/// `creationTime` cursors disagree with stored order and repeat a page.
+/// Idempotent and runs on every open, so an already-current database that a
+/// legacy build wrote is healed too.
+fn normalize_legacy_incident_timestamps(conn: &Connection) -> rusqlite::Result<()> {
+    if !table_exists(conn, "incidents")? {
+        return Ok(());
+    }
+    let has_col = conn
+        .query_row(
+            "SELECT 1 FROM pragma_table_info('incidents') WHERE name = 'created_at_ms'",
+            [],
+            |_| Ok(()),
+        )
+        .optional()?
+        .is_some();
+    if has_col {
+        conn.execute(
+            "UPDATE incidents SET created_at_ms = ?1 WHERE created_at_ms < 0",
+            params![i64::MAX],
+        )?;
+    }
+    Ok(())
+}
+
 /// Whether `table` exists on `conn`.
 fn table_exists(conn: &Connection, table: &str) -> rusqlite::Result<bool> {
     conn.query_row(
@@ -5836,6 +5864,7 @@ impl ReadStore {
                 set_instance_history_deletion_boundary(conn, nb)?;
             }
         }
+        normalize_legacy_incident_timestamps(conn)?;
         if stored_version == Some(SCHEMA_VERSION) {
             return Ok(());
         }
@@ -16740,6 +16769,35 @@ pub(crate) mod writability_tests {
         std::fs::remove_file(&path).ok();
         std::fs::remove_file(path.with_extension("sqlite-wal")).ok();
         std::fs::remove_file(path.with_extension("sqlite-shm")).ok();
+    }
+
+    /// A legacy build stored a `created_at` past `i64::MAX` as a wrapped
+    /// negative value; reopening must saturate it to `i64::MAX` like a current
+    /// insert, so SQL order and the clamping row mapper agree on cursors.
+    #[test]
+    fn reopen_normalizes_legacy_negative_incident_timestamps() {
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO incidents (key, instance_key, element_instance_key, element_id, \
+                 kind, state, reason, created_at_ms, process_definition_id, \
+                 process_definition_key) VALUES (1, 10, 11, 'a', 0, 0, 'r', 0, 'p', 1), \
+                 (2, 10, 12, 'b', 0, 0, 'r', -1, 'p', 1);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("legacy reopen");
+        let conn = store.conn.lock().unwrap();
+        let rows: Vec<(i64, i64)> = conn
+            .prepare("SELECT key, created_at_ms FROM incidents ORDER BY key")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, 0), (2, i64::MAX)]);
     }
 
     #[test]
