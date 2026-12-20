@@ -29523,12 +29523,13 @@ impl ServerImpl {
             FEATURE_BOUNDARY_CANCELING_LISTENERS as BCL, FEATURE_CLUSTER_VARIABLES as CV,
             FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_FANOUT_BOUNDS as FB, FEATURE_FANOUT_TEARDOWN_CONTINUATIONS as FTC,
-            FEATURE_GLOBAL_LISTENERS as GL, FEATURE_IDENTITY as ID,
-            FEATURE_IDENTITY_REVISION as IR, FEATURE_MESSAGE_BUFFERING as MB,
-            FEATURE_MESSAGE_CORRELATION_ACK as MCA, FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2,
-            FEATURE_RECEIVE_TASK as RT, FEATURE_REPLICATED_LENIENT_COMPLETION as LC,
-            FEATURE_RESOURCE_DELETION as RD, FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY as RDDH,
+            FEATURE_EXPORTING_CONTROL as EC, FEATURE_FANOUT_BOUNDS as FB,
+            FEATURE_FANOUT_TEARDOWN_CONTINUATIONS as FTC, FEATURE_GLOBAL_LISTENERS as GL,
+            FEATURE_IDENTITY as ID, FEATURE_IDENTITY_REVISION as IR,
+            FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
+            FEATURE_MESSAGE_CORRELATION_ACK_V2 as MCA2, FEATURE_RECEIVE_TASK as RT,
+            FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
+            FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY as RDDH,
             FEATURE_RESOURCE_DELETION_DRAIN as RDD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
@@ -29540,9 +29541,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 24] = [
+        const FEATURES: [&str; 25] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
-            RDD, RDDH, GL, FTC, BCL,
+            RDD, RDDH, GL, FTC, BCL, EC,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29649,6 +29650,11 @@ impl ServerImpl {
                         // deferred boundary interruptions a pre-#3464 peer
                         // would never resume; sticky.
                         engine.boundary_canceling_listeners_required(),
+                        // #3429: a (possibly retained) snapshot holding a
+                        // paused phase is installed by a pre-#3276 peer that
+                        // ignores it; sticky, so it survives the purge of the
+                        // `SetExportingPhase` entries, a resume and restart.
+                        engine.exporting_control_required(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
