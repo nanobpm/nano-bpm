@@ -219,10 +219,14 @@ impl AppOrigin {
             .get(header::HOST)
             .and_then(|v| v.to_str().ok())
             .or(uri_authority);
-        host.is_some_and(|h| {
-            let h = h.trim().to_ascii_lowercase();
-            h == self.authority || self.explicit_default.as_deref() == Some(h.as_str())
-        })
+        host.is_some_and(|h| self.is_authority(h))
+    }
+
+    /// Whether `authority` (a request's `Host`, case-insensitive; the
+    /// scheme's default port may be spelled out) is exactly this origin's.
+    pub fn is_authority(&self, authority: &str) -> bool {
+        let h = authority.trim().to_ascii_lowercase();
+        h == self.authority || self.explicit_default.as_deref() == Some(h.as_str())
     }
 
     /// Whether `authority` (a request's `Host`) names the app origin's host on
@@ -231,6 +235,37 @@ impl AppOrigin {
     pub fn same_host(&self, authority: &str) -> bool {
         host_part(&authority.trim().to_ascii_lowercase()) == host_part(&self.authority)
     }
+}
+
+/// Parses `[security.console] console-origin` (#3747): the one console
+/// origin allowed to hand off to `app_origin`. Same shape rules as the app
+/// origin; it needs `app-origin` set and must be on a different host.
+pub fn validate_console_origin(
+    app_origin: Option<&str>,
+    raw: &str,
+) -> Result<AppOrigin, ConfigError> {
+    let Some(app) = app_origin else {
+        return Err(ConfigError::Invalid(
+            "`security.console.console-origin` needs `security.console.app-origin`".into(),
+        ));
+    };
+    let app = AppOrigin::parse(app)?;
+    let console = AppOrigin::parse(raw).map_err(|e| match e {
+        ConfigError::Invalid(m) => ConfigError::Invalid(m.replacen(
+            "`security.console.app-origin`",
+            "`security.console.console-origin`",
+            1,
+        )),
+        other => other,
+    })?;
+    if app.same_host(&console.authority) {
+        return Err(ConfigError::Invalid(
+            "`security.console.console-origin` must be a different host from \
+             `security.console.app-origin`"
+                .into(),
+        ));
+    }
+    Ok(console)
 }
 
 /// The host of `host[:port]` (IPv6 literals keep their brackets).
@@ -650,6 +685,9 @@ pub struct AppSessions {
     console: Arc<SessionStore>,
     handoffs: Mutex<Handoffs>,
     sessions: Mutex<Apps>,
+    /// The one console origin allowed to hand off (#3747): configured, or
+    /// pinned by the first admitted handoff start when unset.
+    canonical: Mutex<Option<AppOrigin>>,
 }
 
 impl AppSessions {
@@ -660,7 +698,52 @@ impl AppSessions {
             console,
             handoffs: Mutex::new(Handoffs::default()),
             sessions: Mutex::new(Apps::default()),
+            canonical: Mutex::new(None),
         }
+    }
+
+    /// Fixes the canonical console origin (`[security.console]
+    /// console-origin`); `None` pins the first admitted one instead.
+    #[must_use]
+    pub fn with_console_origin(self, canonical: Option<AppOrigin>) -> Self {
+        *self.canonical.lock().unwrap_or_else(|e| e.into_inner()) = canonical;
+        self
+    }
+
+    /// Admits a handoff start from the console at `host` (#3747): the app
+    /// origin holds one credential cookie per browser, so exactly one console
+    /// origin may hand off to it, or an app frame open in one console could
+    /// end up acting as another console's account. With no canonical origin
+    /// yet, `pin` pins `host` (only a signed-in handoff start pins). `Err`
+    /// carries the canonical origin to name in the refusal.
+    pub fn admit_console(&self, host: &str, pin: bool) -> Result<(), String> {
+        let mut c = self.canonical.lock().unwrap_or_else(|e| e.into_inner());
+        match c.as_ref() {
+            Some(o) if o.is_authority(host) => Ok(()),
+            Some(o) => Err(o.origin().to_string()),
+            None if !pin => Ok(()),
+            None => {
+                let origin = super::console_login::origin_of_host(host)
+                    .and_then(|o| AppOrigin::parse(&o).ok())
+                    .ok_or_else(String::new)?;
+                tracing::info!(
+                    console_origin = origin.origin(),
+                    "app handoffs pinned to this console origin until restart; set \
+                     `security.console.console-origin` to choose it"
+                );
+                *c = Some(origin);
+                Ok(())
+            }
+        }
+    }
+
+    /// The canonical console origin, once configured or pinned.
+    pub fn console_origin(&self) -> Option<String> {
+        self.canonical
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .as_ref()
+            .map(|o| o.origin().to_string())
     }
 
     /// The configured app origin.
@@ -1299,10 +1382,18 @@ async fn handoff_start(
             super::console_login::query_encode(&next)
         ));
     }
+    let host = host.unwrap_or_default();
+    if let Err(canonical) = apps.admit_console(host, false) {
+        return other_console_page(&canonical);
+    }
     let Some(handle) = sid.and_then(|sid| apps.mint(sid, &name, &console_origin, Now::current()))
     else {
         return sign_in_page(&name, &next);
     };
+    if let Err(canonical) = apps.admit_console(host, true) {
+        // Another console hostname pinned first; the minted handle expires unused.
+        return other_console_page(&canonical);
+    }
     see_other(&format!(
         "{}{HANDOFF_PREFIX}{name}/begin?h={}&next={}",
         apps.origin.origin,
@@ -1651,15 +1742,15 @@ fn sign_in_script() -> String {
     )
 }
 
-/// `begin`'s answer when this browser's app-origin credential belongs to a
-/// live console session at console origin `other` (see
-/// [`AppSessions::bind_begin`]): apps open from one console hostname per
-/// browser at a time, so the user is asked to sign out there first.
+/// The refusal of an app handoff started from a console hostname other than
+/// the canonical console origin `canonical` (#3747; see
+/// [`AppSessions::admit_console`]), and `begin`'s answer when this browser's
+/// credential belongs to a live session on another console origin.
 fn other_console_page(other: &str) -> Response {
     let body = format!(
         "<!doctype html><meta charset=\"utf-8\">\
-         <p>This browser already has apps open from the console at {}. \
-         Sign out of that console, or open the app from it.</p>",
+         <p>Apps open only from the console at {0}. \
+         Open the console at {0} to use this app.</p>",
         html_escape(other)
     );
     let mut resp = (StatusCode::CONFLICT, body).into_response();

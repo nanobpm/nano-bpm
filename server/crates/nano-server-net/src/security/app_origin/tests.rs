@@ -19,12 +19,18 @@ fn alice() -> Principal {
 }
 
 fn login(app_origin: Option<&str>) -> Arc<ConsoleLogin> {
+    login_with(app_origin, None)
+}
+
+/// [`login`] with `[security.console] console-origin` set to `console`.
+fn login_with(app_origin: Option<&str>, console: Option<&str>) -> Arc<ConsoleLogin> {
     let hash = crate::security::basic::hash_secret("pw-pw-pw-pw").unwrap();
     let users = format!("[[user]]\nusername = \"alice\"\nhash = \"{hash}\"\n");
     let store = Arc::new(UsersFile::parse(users.as_bytes()).unwrap());
     let basic = Arc::new(BasicProvider::new(store).unwrap());
     let mut cfg = SecurityConfig::default();
     cfg.console.app_origin = app_origin.map(str::to_string);
+    cfg.console.console_origin = console.map(str::to_string);
     ConsoleLogin::from_config(&cfg, Some(basic), None, &[])
         .unwrap()
         .unwrap()
@@ -2682,4 +2688,84 @@ async fn sign_in_page_preserves_the_fragment_with_a_hashed_script() {
         "{page}"
     );
     assert!(page.contains("data-base=\"/console/apps/acme\""), "{page}");
+}
+
+/// Step 1 from the console at `host` with session `cookie`: its status and
+/// body.
+async fn start_from(app: &axum::Router, host: &str, cookie: Option<&str>) -> (StatusCode, String) {
+    let r = send(app, get(host, "/console/auth/app-handoff/acme", cookie)).await;
+    let status = r.status();
+    (status, body(r).await)
+}
+
+/// #3747: one app origin holds one credential cookie per browser, so only
+/// the configured console origin may hand off to it; any other console
+/// hostname is refused with a page naming the canonical one.
+#[tokio::test]
+async fn only_the_configured_console_origin_hands_off() {
+    let login = login_with(
+        Some("https://apps.example.com"),
+        Some("https://Console.Example.com"),
+    );
+    let app = gateway(&login);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let (status, page) = start_from(&app, "other.example.com", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(page.contains("https://console.example.com"), "{page}");
+    // Signed out on another hostname: still refused, never a sign-in offer.
+    let (status, _) = start_from(&app, "other.example.com", None).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    // The canonical origin, also with its default port spelled out.
+    for host in [CONSOLE_HOST, "console.example.com:443"] {
+        let (status, page) = start_from(&app, host, Some(&cookie)).await;
+        assert_eq!(status, StatusCode::SEE_OTHER, "{host}: {page}");
+    }
+}
+
+/// #3747: unset, the first signed-in handoff start pins its console origin;
+/// a signed-out start pins nothing.
+#[tokio::test]
+async fn the_first_signed_in_console_origin_is_pinned_when_unset() {
+    let login = login(Some("https://apps.example.com"));
+    let apps = login.app_sessions().unwrap();
+    let app = gateway(&login);
+    let (status, _) = start_from(&app, "other.example.com", None).await;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(apps.console_origin(), None);
+    let n = login.sessions().create(alice(), None).unwrap();
+    let cookie = format!("{}={}", session::SESSION_COOKIE, n.id);
+    let (status, _) = start_from(&app, CONSOLE_HOST, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+    assert_eq!(
+        apps.console_origin().as_deref(),
+        Some("https://console.example.com")
+    );
+    let (status, page) = start_from(&app, "other.example.com", Some(&cookie)).await;
+    assert_eq!(status, StatusCode::CONFLICT);
+    assert!(page.contains("https://console.example.com"), "{page}");
+    let (status, _) = start_from(&app, CONSOLE_HOST, Some(&cookie)).await;
+    assert_eq!(status, StatusCode::SEE_OTHER);
+}
+
+#[test]
+fn console_origin_config_is_validated() {
+    let check = |app: Option<&str>, console: &str| {
+        let mut cfg = crate::security::config::FileConfig::default();
+        cfg.security.console.app_origin = app.map(str::to_string);
+        cfg.security.console.console_origin = Some(console.to_string());
+        cfg.validate()
+    };
+    let app = Some("https://apps.example.com");
+    assert!(check(app, "https://console.example.com").is_ok());
+    for (a, c) in [
+        (None, "https://console.example.com"),
+        (app, "https://apps.example.com:8443"),
+        (app, "https://console.example.com/console"),
+        (app, "http://console.example.com"),
+        (app, "not a url"),
+    ] {
+        let err = check(a, c).unwrap_err().to_string();
+        assert!(err.contains("console-origin"), "{c}: {err}");
+    }
 }

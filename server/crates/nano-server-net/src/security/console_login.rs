@@ -324,10 +324,16 @@ impl ConsoleLogin {
                     app_origin = origin.origin(),
                     "app UI isolation on: embedded app UIs are served from a separate origin"
                 );
-                Some(Arc::new(super::app_origin::AppSessions::new(
-                    origin,
-                    Arc::clone(&sessions),
-                )))
+                let canonical = cfg
+                    .console
+                    .console_origin
+                    .as_deref()
+                    .map(|c| super::app_origin::validate_console_origin(Some(raw), c))
+                    .transpose()?;
+                Some(Arc::new(
+                    super::app_origin::AppSessions::new(origin, Arc::clone(&sessions))
+                        .with_console_origin(canonical),
+                ))
             }
             None => {
                 tracing::warn!(

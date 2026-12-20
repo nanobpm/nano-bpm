@@ -89,13 +89,14 @@ Set `[security.console] app-origin`. The gateway then:
   same console session; any other value is ignored and a new one is set at
   redemption. The proxy never forwards `__Host-nano_app`,
   `__Host-nano_app_boot` or `nano_app` to the app.
-- **One console hostname per browser at a time.** The app origin holds one
-  credential cookie per browser, shared by every console hostname the gateway
-  serves. While that credential's grants belong to a live console session on
-  one console hostname, opening an app from a console on another hostname is
-  refused (`409`, a page asking the user to sign out of the first console), so
-  an app frame still open in the first console can never act as the second
-  console's account.
+- **One canonical console origin per app origin.** The app origin holds one
+  credential cookie per browser, shared by every console hostname that could
+  hand off to it, so only one console origin may open apps there. Set it with
+  `[security.console] console-origin`; when unset, the first console hostname
+  to start a signed-in handoff is pinned until the gateway restarts. A handoff
+  started from any other console hostname is refused (`409`, a page naming the
+  canonical console origin), so an app frame can never act as the account of a
+  console on another hostname.
 - **Deadlines on a monotonic clock.** Handoffs (60 s) and first-time
   credentials expire on elapsed time, not the wall clock, so a gateway clock
   stepped backward never keeps an unused handoff valid. The console session's
@@ -189,7 +190,15 @@ gateway does:
    ```toml
    [security.console]
    app-origin = "https://apps.nano.example.com"
+   console-origin = "https://nano.example.com"   # recommended
    ```
+
+   `console-origin` names the one console origin allowed to open apps on the
+   app origin. Set it to the hostname users open the console at; leave it
+   unset only when the gateway is reachable at a single console hostname,
+   since otherwise whichever hostname is used first wins until restart. It
+   takes the same origin-only form, needs `app-origin`, and must be on a
+   different host from it; the gateway refuses to start otherwise.
 
    The value must be an origin only: scheme, host and optional port; no path,
    query, fragment or credentials. The gateway refuses to start otherwise.
