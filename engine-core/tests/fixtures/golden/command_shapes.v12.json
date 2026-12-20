@@ -418,6 +418,7 @@
   "ServiceTask.priority",
   "SetExportingPhase",
   "SetExportingPhase.phase",
+  "SetExportingPhase.revision",
   "SetLenientCompletion",
   "SetLenientCompletion.lenient",
   "SetProcessDefinitionSuspension",

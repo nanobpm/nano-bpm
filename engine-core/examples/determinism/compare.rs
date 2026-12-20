@@ -354,6 +354,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("terminal_epoch", FieldRule::TerminalEpoch),
     ("lenient_completion", FieldRule::Exact),
     ("exporting_phase", FieldRule::Exact),
+    ("exporting_revision", FieldRule::Exact),
     ("pending_call_releases", FieldRule::EntityMap),
 ];
 
