@@ -270,14 +270,7 @@ pub(crate) fn toolkit_identity(urban: &Path) -> u64 {
 /// `package.json` win — never an unrelated app/pack manifest above a shim.
 pub(crate) fn toolkit_package_dir(real: &Path) -> Option<std::path::PathBuf> {
     let bin_dir = real.parent()?;
-    let mut shim_targets = Vec::new();
-    if bin_dir.file_name().is_some_and(|n| n == ".bin")
-        && let Some(nm) = bin_dir.parent()
-    {
-        shim_targets.push(nm.join("@nanobpm").join("urban"));
-    }
-    shim_targets.push(bin_dir.join("node_modules").join("@nanobpm").join("urban"));
-    if let Some(dir) = shim_targets
+    if let Some(dir) = npm_shim_targets(real)
         .into_iter()
         .find(|d| d.join("package.json").is_file())
     {
@@ -294,6 +287,32 @@ pub(crate) fn toolkit_package_dir(real: &Path) -> Option<std::path::PathBuf> {
         .take(4)
         .find(|d| d.join("package.json").is_file())
         .map(Path::to_path_buf)
+}
+
+/// The `@nanobpm/urban` package directories an npm shim at `launcher` would
+/// run: `node_modules/.bin/urban*` → `node_modules/@nanobpm/urban`, and a
+/// global `<prefix>/urban*` → `<prefix>/node_modules/@nanobpm/urban`.
+fn npm_shim_targets(launcher: &Path) -> Vec<std::path::PathBuf> {
+    let Some(bin_dir) = launcher.parent() else {
+        return Vec::new();
+    };
+    let mut shim_targets = Vec::new();
+    if bin_dir.file_name().is_some_and(|n| n == ".bin")
+        && let Some(nm) = bin_dir.parent()
+    {
+        shim_targets.push(nm.join("@nanobpm").join("urban"));
+    }
+    shim_targets.push(bin_dir.join("node_modules").join("@nanobpm").join("urban"));
+    shim_targets
+}
+
+/// Whether an npm `@nanobpm/urban` install is present for the shim at
+/// `launcher`, independent of whether its manifest still exists: a deleted
+/// `package.json` must fail closed, not demote the install to standalone.
+fn npm_shim_install_present(launcher: &Path) -> bool {
+    npm_shim_targets(launcher)
+        .iter()
+        .any(|d| std::fs::symlink_metadata(d).is_ok())
 }
 
 /// Whether the resolved toolkit's `urban data` gateway has the long-lived
@@ -657,6 +676,11 @@ pub(crate) fn urban_toolkit_version(urban: &Path) -> ToolkitVersion {
         .ok()
         .and_then(|real| toolkit_package_dir(&real))
     else {
+        // An npm install whose manifest is missing is still the toolkit: its
+        // version is unknowable, so it fails closed (#3585).
+        if launcher_is_npm_toolkit(urban) {
+            return ToolkitVersion::Invalid;
+        }
         return ToolkitVersion::Standalone;
     };
     let parsed = std::fs::read(dir.join("package.json"))
@@ -698,6 +722,7 @@ fn launcher_is_npm_toolkit(urban: &Path) -> bool {
     for _ in 0..16 {
         if cur.ancestors().any(|a| a.ends_with(&pkg))
             || toolkit_package_dir(&cur).is_some_and(|d| d.ends_with(&pkg))
+            || npm_shim_install_present(&cur)
         {
             return true;
         }
@@ -831,6 +856,18 @@ mod tests {
         assert!(!urban_meets_data_min_version(&linked_shim));
         std::fs::write(checkout.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
         assert!(urban_meets_data_min_version(&linked_shim));
+        // A deleted manifest never demotes an install to standalone: both the
+        // symlinked (linked) and the regular-file shim fail closed.
+        std::fs::remove_file(checkout.join("package.json")).unwrap();
+        assert!(!urban_meets_data_min_version(&linked_shim));
+        std::fs::remove_file(pkg.join("package.json")).unwrap();
+        assert!(!urban_meets_data_min_version(&shim));
+        let global = base.join("global");
+        std::fs::create_dir_all(global.join("node_modules").join("@nanobpm").join("urban"))
+            .unwrap();
+        let global_shim = global.join("urban");
+        std::fs::write(&global_shim, "#!/bin/sh\n").unwrap();
+        assert!(!urban_meets_data_min_version(&global_shim));
         let _ = std::fs::remove_dir_all(&base);
     }
 
