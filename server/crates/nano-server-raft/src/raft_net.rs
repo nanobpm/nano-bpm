@@ -1923,6 +1923,58 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #3595: an open carrying the subscribing instance's process id never
+    /// ships to a peer that would drop it (and so authorize a correlation
+    /// differently); an id-less open requires nothing, and several id-bearing
+    /// opens in one batch require the capability once.
+    #[test]
+    fn an_id_bearing_subscription_open_requires_subscription_process_id() {
+        use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID;
+        use nanobpmn_engine_core::{Command, MessageSubscriptionKind};
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let open = |key, process_id: Option<&str>| {
+            crate::raft::ReplicatedCommand::new(
+                Command::OpenMessageSubscription {
+                    subscription_key: key,
+                    instance_key: 1,
+                    element_instance_key: 2,
+                    element_id: "catch".to_string(),
+                    message_name: "M".to_string(),
+                    correlation_key: "c".to_string(),
+                    kind: MessageSubscriptionKind::IntermediateCatch,
+                    delivery_key: 0,
+                    start_message_key: None,
+                    process_id: process_id.map(str::to_string),
+                },
+                0,
+            )
+        };
+        let req = |items| {
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(items)),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(vec![open(10, Some("p"))])),
+            vec![FEATURE_SUBSCRIPTION_PROCESS_ID]
+        );
+        assert!(required_features_for(&req(vec![open(10, None)])).is_empty());
+        assert_eq!(
+            required_features_for(&req(vec![
+                open(10, Some("p")),
+                open(11, None),
+                open(12, Some("q")),
+            ])),
+            vec![FEATURE_SUBSCRIPTION_PROCESS_ID]
+        );
+    }
+
     /// #1661: the outbound requirement is derived from the entries actually
     /// shipped, so recovery / snapshot paths that replicate a retained
     /// `SetLenientCompletion` before any tick still refuse legacy peers.
