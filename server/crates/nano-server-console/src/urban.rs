@@ -717,10 +717,15 @@ fn npm_toolkit_root(urban: &Path) -> Option<std::path::PathBuf> {
         if let Some(a) = cur.ancestors().find(|a| a.ends_with(&pkg)) {
             return Some(canon(a));
         }
-        if let Some(d) = npm_shim_targets(&cur)
-            .into_iter()
-            .find(|d| std::fs::symlink_metadata(d).is_ok())
-        {
+        // A symlink launcher runs its target, so a guessed adjacent package
+        // counts only if it contains that target; otherwise follow the link
+        // (a stale sibling install must not version a different toolkit).
+        let is_link = std::fs::symlink_metadata(&cur).is_ok_and(|m| m.file_type().is_symlink());
+        let real = std::fs::canonicalize(&cur).ok();
+        if let Some(d) = npm_shim_targets(&cur).into_iter().find(|d| {
+            std::fs::symlink_metadata(d).is_ok()
+                && (!is_link || real.as_ref().is_some_and(|r| r.starts_with(canon(d))))
+        }) {
             return Some(canon(&d));
         }
         let target = std::fs::read_link(&cur).ok()?;
@@ -871,6 +876,23 @@ mod tests {
         let global_shim = global.join("urban");
         std::fs::write(&global_shim, "#!/bin/sh\n").unwrap();
         assert!(!urban_meets_data_min_version(&global_shim));
+        // A symlink launcher next to a newer adjacent install is versioned by
+        // the install it actually links to, never the adjacent guess.
+        let old_pkg = base
+            .join("old")
+            .join("node_modules")
+            .join("@nanobpm")
+            .join("urban");
+        std::fs::create_dir_all(old_pkg.join("dist")).unwrap();
+        std::fs::write(old_pkg.join("dist").join("cli.js"), "#!/bin/sh\n").unwrap();
+        std::fs::write(old_pkg.join("package.json"), r#"{"version":"0.107.5"}"#).unwrap();
+        let two = base.join("two");
+        let new_pkg = two.join("node_modules").join("@nanobpm").join("urban");
+        std::fs::create_dir_all(&new_pkg).unwrap();
+        std::fs::write(new_pkg.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
+        let link_launcher = two.join("urban");
+        std::os::unix::fs::symlink(old_pkg.join("dist").join("cli.js"), &link_launcher).unwrap();
+        assert!(!urban_meets_data_min_version(&link_launcher));
         let _ = std::fs::remove_dir_all(&base);
     }
 
