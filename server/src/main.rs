@@ -13938,8 +13938,7 @@ impl ServerImpl {
                 // attempt: only those not already completed. Keyed by node so
                 // one send carries exactly the partitions that node is expected
                 // to write.
-                let mut sends: std::collections::BTreeMap<u32, Vec<u64>> =
-                    std::collections::BTreeMap::new();
+                let mut assignments: Vec<(u32, u64)> = Vec::new();
                 let owed = target_partitions
                     .iter()
                     .filter(|p| !completed.contains(p))
@@ -13968,8 +13967,14 @@ impl ServerImpl {
                         // help, and re-resolving below waits for the local view.
                         continue;
                     }
-                    sends.entry(node).or_default().push(p);
+                    assignments.push((node, p));
                 }
+                // A synchronous correlation sends one partition per request, so
+                // each acknowledgement proves exactly the partition it carried
+                // applied: a grouped send to a peer leading only one of them
+                // would let its key falsely complete the other (#3454 review).
+                let sends =
+                    publish_fanout_group_sends(&assignments, buffering.synchronous_correlation);
                 let remote_targets = sends.len();
                 let mut delivered = false;
                 // Retry is only safe when every remote outcome this attempt is
@@ -14158,7 +14163,9 @@ impl ServerImpl {
                 // links to the addressed nodes so the next attempt redials, wait
                 // for this node's leader view to catch up, and re-resolve the
                 // write nodes.
-                for &node in sends.keys() {
+                let addressed: std::collections::BTreeSet<u32> =
+                    sends.iter().map(|(n, _)| *n).collect();
+                for node in addressed {
                     self.peers.drop_link(node).await;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
@@ -44711,6 +44718,28 @@ mod inline_test_module_guard;
 fn publish_fanout_may_rotate(owed: usize) -> bool {
     owed == 1
 }
+
+/// Groups the fan-out's `(node, partition)` assignments into sends. Grouped by
+/// node normally; one send per partition when `per_partition` (a synchronous
+/// correlation, #3454 review), so a reply never completes a partition it did
+/// not prove applied.
+fn publish_fanout_group_sends(
+    assignments: &[(u32, u64)],
+    per_partition: bool,
+) -> Vec<(u32, Vec<u64>)> {
+    let mut sends: Vec<(u32, Vec<u64>)> = Vec::new();
+    for &(node, p) in assignments {
+        if !per_partition && let Some(entry) = sends.iter_mut().find(|(n, _)| *n == node) {
+            entry.1.push(p);
+            continue;
+        }
+        sends.push((node, vec![p]));
+    }
+    sends
+}
+
+#[cfg(test)]
+mod publish_fanout_group_sends_tests;
 
 /// The cluster publish fan-out's attempt budget (#2228 review): at least
 /// `base`, and at least one full rotation over the largest replica set.
