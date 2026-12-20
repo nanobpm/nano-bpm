@@ -118,6 +118,78 @@ pub const INDEXES: &[IndexDecl] = &[
         columns: &["created_at_ms", "(key < 0)", "key"],
         where_clause: None,
     },
+    // `processInstanceKey` and `state` together: equality on both, then key
+    // order, so the capped count and the default page never walk the
+    // instance's other-state history.
+    IndexDecl {
+        name: "qx_incidents_instance_state_key",
+        table: "incidents",
+        columns: &["instance_key", "state", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // A `state` filter combined with each supported sort: the state prefix
+    // keeps `ORDER BY … LIMIT` an index read instead of a sort of every
+    // incident in that state.
+    IndexDecl {
+        name: "qx_incidents_state_created_key",
+        table: "incidents",
+        columns: &["state", "created_at_ms", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_state_created_key_desc",
+        table: "incidents",
+        columns: &["state", "created_at_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_state_instance_order",
+        table: "incidents",
+        columns: &[
+            "state",
+            "(instance_key < 0)",
+            "instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_state_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "state",
+            "(instance_key < 0) DESC",
+            "instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_state_element_instance_order",
+        table: "incidents",
+        columns: &[
+            "state",
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_incidents_state_element_instance_order_desc",
+        table: "incidents",
+        columns: &[
+            "state",
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
     // Descending sorts still break ties by ascending key, so they need the
     // mixed-direction twins (a backward scan would reverse the tie-break).
     IndexDecl {
@@ -225,16 +297,24 @@ mod tests {
             "creationTime",
         ] {
             for descending in [false, true] {
-                cases.push((
-                    field,
-                    vec![],
-                    Some(Sort {
-                        field: field.into(),
-                        descending,
-                    }),
-                ));
+                for predicates in [vec![], vec![active()]] {
+                    cases.push((
+                        field,
+                        predicates,
+                        Some(Sort {
+                            field: field.into(),
+                            descending,
+                        }),
+                    ));
+                }
             }
         }
+        let instance = || Predicate::new("processInstanceKey", Op::Eq, vec![Value::Int(101)]);
+        cases.push((
+            "instance+active page/count",
+            vec![instance(), active()],
+            None,
+        ));
         for (name, predicates, sort) in cases {
             let spec = QuerySpec {
                 predicates,
