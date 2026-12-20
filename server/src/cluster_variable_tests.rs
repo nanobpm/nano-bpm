@@ -1863,6 +1863,7 @@ async fn engine_handle_for_reaches_a_promoted_partitions_replica_actor() {
                 kind: nanobpmn_engine_core::ClusterVariableKind::Json,
                 metadata: Default::default(),
                 distributed: true,
+                revision: 0,
             },
             1,
         )
@@ -1914,4 +1915,140 @@ async fn engine_handle_for_reaches_a_promoted_partitions_replica_actor() {
         replica_id.map(|id| (id, "42".to_string())),
         "the replica actor serves partition 1's cluster variable"
     );
+}
+
+// ---- #3606: ordered, durable cross-partition distribution ----
+
+fn two_partitions() -> ServerImpl {
+    build_server_in_memory(
+        vec![
+            Journal::in_memory_partition(0),
+            Journal::in_memory_partition(1),
+        ],
+        cluster::Topology::single(2),
+    )
+}
+
+async fn value_on(s: &ServerImpl, p: u64, name: &'static str) -> Option<String> {
+    s.engine_handle_for(p)
+        .expect("partition hosted")
+        .with(move |j| {
+            j.engine()
+                .cluster_variables()
+                .get(None, name)
+                .map(|v| cluster_variable_value_string(&v.value))
+        })
+        .await
+}
+
+async fn pending_on_p0(s: &ServerImpl) -> usize {
+    s.engine_handle_for(0)
+        .expect("partition 0 hosted")
+        .with(|j| j.engine().pending_distributions().len())
+        .await
+}
+
+fn create_cmd(name: &str, value: serde_json::Value) -> Command {
+    Command::CreateClusterVariable {
+        tenant_id: None,
+        name: name.to_string(),
+        value: val(value),
+        kind: nanobpmn_engine_core::ClusterVariableKind::Json,
+        metadata: Default::default(),
+        distributed: false,
+        revision: 0,
+    }
+}
+
+/// A write is distributed and acknowledged before the gateway answers: no
+/// pending distribution is left behind on partition 0.
+#[tokio::test]
+async fn a_write_is_distributed_and_acknowledged() {
+    let s = two_partitions();
+    s.cluster_variable_mutate(create_cmd("a", json!(1)))
+        .await
+        .expect("create");
+    assert_eq!(value_on(&s, 1, "a").await.as_deref(), Some("1"));
+    assert_eq!(pending_on_p0(&s).await, 0);
+}
+
+/// The durability defect: partition 0 committed but the fan-out never ran
+/// (a crash between the commit and the copies). The write stays pending on
+/// partition 0 and the resumer's distributor converges partition 1.
+#[tokio::test]
+async fn an_interrupted_distribution_is_resumed_from_partition_0() {
+    let s = two_partitions();
+    // Commit on partition 0 only — exactly what survives a crash right
+    // after the authoritative proposal.
+    s.commit_cluster_variable_local(0, create_cmd("a", json!("v1")))
+        .await
+        .expect("commit on partition 0");
+    s.commit_cluster_variable_local(
+        0,
+        Command::UpdateClusterVariable {
+            tenant_id: None,
+            name: "a".into(),
+            value: val(json!("v2")),
+            metadata: Default::default(),
+        },
+    )
+    .await
+    .expect("update on partition 0");
+    assert_eq!(value_on(&s, 1, "a").await, None, "never fanned out");
+    assert_eq!(
+        pending_on_p0(&s).await,
+        1,
+        "one pending record, latest revision"
+    );
+    assert_eq!(s.distribute_pending().await, Ok(1));
+    assert_eq!(value_on(&s, 1, "a").await.as_deref(), Some("\"v2\""));
+    assert_eq!(pending_on_p0(&s).await, 0);
+    // A second drain is a no-op.
+    assert_eq!(s.distribute_pending().await, Ok(0));
+}
+
+/// A stale copy delivered late (a slower gateway's, or a legacy one from a
+/// pre-#3606 gateway during a rolling upgrade) never overwrites a newer
+/// value, and a stale update never resurrects a deleted variable.
+#[tokio::test]
+async fn stale_copies_reaching_a_partition_late_never_win() {
+    let s = two_partitions();
+    s.cluster_variable_mutate(create_cmd("a", json!("v1")))
+        .await
+        .expect("create");
+    let stale = |revision| Command::CreateClusterVariable {
+        tenant_id: None,
+        name: "a".to_string(),
+        value: val(json!("stale")),
+        kind: nanobpmn_engine_core::ClusterVariableKind::Json,
+        metadata: Default::default(),
+        distributed: true,
+        revision,
+    };
+    s.cluster_variable_mutate(Command::UpdateClusterVariable {
+        tenant_id: None,
+        name: "a".into(),
+        value: val(json!("v2")),
+        metadata: Default::default(),
+    })
+    .await
+    .expect("update");
+    for revision in [0, 1] {
+        s.apply_cluster_variable_on(1, stale(revision))
+            .await
+            .expect("a stale copy is an accepted no-op");
+    }
+    assert_eq!(value_on(&s, 1, "a").await.as_deref(), Some("\"v2\""));
+    s.cluster_variable_mutate(Command::DeleteClusterVariable {
+        tenant_id: None,
+        name: "a".into(),
+        distributed: false,
+        revision: 0,
+    })
+    .await
+    .expect("delete");
+    s.apply_cluster_variable_on(1, stale(2))
+        .await
+        .expect("a stale copy is an accepted no-op");
+    assert_eq!(value_on(&s, 1, "a").await, None, "tombstone holds");
 }

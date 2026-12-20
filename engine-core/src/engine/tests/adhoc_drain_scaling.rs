@@ -150,6 +150,7 @@ fn named_view_is_the_full_view_restricted() {
                 kind: crate::cluster_vars::ClusterVariableKind::Json,
                 metadata: Default::default(),
                 distributed: false,
+                revision: 0,
             })
             .unwrap();
     }
