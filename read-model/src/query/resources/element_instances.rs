@@ -238,7 +238,10 @@ pub fn count(conn: &Connection, spec: &QuerySpec) -> Result<u64, ReadModelError>
     };
     let q = compile(&ELEMENT_INSTANCES, &spec, None, 0)?;
     // The compiled statement binds the LIMIT last; the count has none.
-    let params = q.params.get(..q.params.len().saturating_sub(1)).unwrap_or(&[]);
+    let params = q
+        .params
+        .get(..q.params.len().saturating_sub(1))
+        .unwrap_or(&[]);
     let n: i64 = conn.query_row(&count_sql(&q.sql), params_from_iter(params.iter()), |r| {
         r.get(0)
     })?;
@@ -337,7 +340,11 @@ mod tests {
             scope_key: 0,
             incident_key: has_incident.then_some((900 + i) as u64),
             has_incident,
-            tenant_id: if i % 8 == 0 { "t1".into() } else { "<default>".into() },
+            tenant_id: if i % 8 == 0 {
+                "t1".into()
+            } else {
+                "<default>".into()
+            },
         }
     }
 
@@ -425,7 +432,12 @@ mod tests {
             |r| spec_matches(&ELEMENT_INSTANCES, r, &preds, field_value),
             |c, key, residual| {
                 let row = load(c, key)?.unwrap();
-                Ok(spec_matches(&ELEMENT_INSTANCES, &row, residual, field_value))
+                Ok(spec_matches(
+                    &ELEMENT_INSTANCES,
+                    &row,
+                    residual,
+                    field_value,
+                ))
             },
         )
         .unwrap_or_else(|e| panic!("{spec:?}: {e}"));
