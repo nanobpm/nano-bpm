@@ -3108,11 +3108,11 @@ async fn raft_start_requires_fanout_bounds_from_a_recovered_fanout_latch() {
 #[tokio::test]
 async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_IDENTITY as ID,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
+        FEATURE_IDENTITY as ID,
     };
-    let journal = Journal::in_memory_from_events(
-        0,
-        vec![Event::IdentityChanged {
+    for fenced in [false, true] {
+        let mut events = vec![Event::IdentityChanged {
             revision: 0,
             record: nanobpmn_engine_core::identity::IdentityRecord::EnforcementPolicySet(
                 nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
@@ -3120,46 +3120,59 @@ async fn raft_start_requires_enforcement_policy_from_a_snapshot_only_recovery() 
                     multi_tenancy_checks_enabled: false,
                 },
             ),
-        }],
-    );
-    // Snapshot-only restart: compaction covered the policy entry.
-    let mut restarted = Journal::in_memory();
-    restarted
-        .restore_engine_from_snapshot(journal.engine_snapshot())
-        .expect("restore");
-    assert!(
-        restarted.engine().enforcement_policy_required(),
-        "precondition: the policy survives the snapshot"
-    );
-    let topology = cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
-    };
-    let server = build_server_in_memory(vec![restarted], topology);
-    assert!(!server.peers.requires_feature(EP), "precondition");
-    let _transport = server.raft_transport_for_start().await;
-    assert!(server.peers.requires_feature(EP));
-    assert_eq!(server.required_cluster_features().await, Some(vec![ID, EP]));
+        }];
+        if fenced {
+            events.push(Event::EnforcementPolicyFenced { partition: 0 });
+        }
+        let journal = Journal::in_memory_from_events(0, events);
+        // Snapshot-only restart: compaction covered the policy entry.
+        let mut restarted = Journal::in_memory();
+        restarted
+            .restore_engine_from_snapshot(journal.engine_snapshot())
+            .expect("restore");
+        assert!(
+            restarted.engine().enforcement_policy_required(),
+            "precondition: the policy survives the snapshot"
+        );
+        let topology = cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:2".to_string(),
+            ],
+            num_partitions: 1,
+            replication_factor: 2,
+            observers: Vec::new(),
+        };
+        let server = build_server_in_memory(vec![restarted], topology);
+        assert!(!server.peers.requires_feature(EPE), "precondition");
+        let _transport = server.raft_transport_for_start().await;
+        // #3597: an unfenced policy needs only `-v2` (v0.24.1 enforces it); the
+        // fence additionally needs `-v3`.
+        assert!(server.peers.requires_feature(EPE));
+        let expected = if fenced {
+            vec![ID, EPE, EP]
+        } else {
+            vec![ID, EPE]
+        };
+        assert_eq!(
+            server.required_cluster_features().await,
+            Some(expected),
+            "fenced={fenced}"
+        );
+    }
 }
 
-/// #3455 review: a cluster that already enforces the policy under v0.24.1
-/// upgrades by a coordinated full-cluster restart (docs/upgrading.md). Each
-/// restarted node recovers the policy from its pre-upgrade log and requires
-/// `authz-enforcement-policy-v3` before Raft start, so a mixed roll cannot
-/// keep quorum; once every node runs this build, every peer advertises the
-/// requirement and the restarted members admit one another again, while a
-/// v0.24.1-shaped member stays refused.
+/// #3597: a cluster that already enforces the policy under v0.24.1 rolls
+/// node by node. A node upgraded onto its pre-upgrade log recovers the
+/// unfenced policy and requires only `authz-enforcement-policy-v2`, which a
+/// v0.24.1 peer advertises, so the mixed cluster keeps quorum; a
+/// pre-enforcement (v0.24.0-shaped) member stays refused.
 #[tokio::test]
-async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
+async fn an_already_enforcing_cluster_rolls_with_v0_24_1_peers() {
     use nano_falcon_protocol::cluster_join::{
-        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, JoinRejection, check_join, features_header_without,
-        local_features_header,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY as EP, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE as EPE,
+        JoinRejection, check_join, features_header_without, local_features_header,
     };
     // A partition whose v0.24.1 log already applied the policy.
     let journal = Journal::in_memory_from_events(
@@ -3190,7 +3203,11 @@ async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
         .required_cluster_features()
         .await
         .expect("requirements known");
-    assert!(required.contains(&EP), "{required:?}");
+    assert!(required.contains(&EPE), "{required:?}");
+    assert!(
+        !required.contains(&EP),
+        "unfenced: no -v3 yet: {required:?}"
+    );
     let version = nano_falcon_protocol::cluster_join::local_version_header();
     // Every member restarted on this build is admitted.
     let upgraded = local_features_header();
@@ -3202,9 +3219,20 @@ async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
         &version,
         Some(&version),
     )
-    .expect("an upgraded peer rejoins after the coordinated restart");
-    // A member still on v0.24.1 (no `-v3`) is not.
-    let previous = features_header_without(&[EP]);
+    .expect("an upgraded peer is admitted");
+    // A member still on v0.24.1 (`-v2`, no `-v3`) is admitted too.
+    let v0_24_1 = features_header_without(&[EP]);
+    check_join(
+        1,
+        Some("1"),
+        Some(&v0_24_1),
+        &required,
+        &version,
+        Some(&version),
+    )
+    .expect("a v0.24.1 peer is admitted before the fence");
+    // A member that does not enforce the policy is not.
+    let previous = features_header_without(&[EP, EPE]);
     assert_eq!(
         check_join(
             1,
@@ -3214,7 +3242,7 @@ async fn coordinated_restart_readmits_peers_of_an_already_enforcing_cluster() {
             &version,
             Some(&version),
         ),
-        Err(JoinRejection::MissingFeature(EP))
+        Err(JoinRejection::MissingFeature(EPE))
     );
 }
 
