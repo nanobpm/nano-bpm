@@ -22,6 +22,7 @@ fn deployed() -> Engine {
 
 fn publish(key: &str, n: i64, ttl: u64) -> Command {
     Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "go".into(),
         correlation_key: key.into(),
         variables: vars(&[("n", Value::Int(n))]),
@@ -334,6 +335,7 @@ fn deferred_start_instance_does_not_reconsume_its_starting_message() {
         .unwrap();
     engine.apply_command(Command::DeployProcess(def)).unwrap();
     let keyed = |n: i64, ttl: u64| Command::CorrelateMessage {
+        synchronous_correlation: false,
         message_name: "go".into(),
         correlation_key: "k".into(),
         variables: vars(&[("n", Value::Int(n)), ("key", Value::Str("k".into()))]),
@@ -1016,6 +1018,7 @@ fn live_head_start_that_does_not_fit_goes_to_a_fresh_chunk() {
         time_to_live: Some(600_000),
         message_id: None,
         deadline: None,
+        synchronous_correlation: false,
     };
     engine.apply_command_at(big, 2_000).unwrap();
     // A budget the releasing command alone nearly exhausts.

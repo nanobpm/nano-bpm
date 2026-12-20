@@ -123,6 +123,131 @@ impl Engine {
         false
     }
 
+    /// Whether element instance `element_instance_key` of `instance_key` is
+    /// halted by a pending same-instance scope teardown (#3559): it is the
+    /// interrupted scope, or nested (transitively) inside it. Commands
+    /// against such an element are rejected and its triggers do not fire,
+    /// so the scope cannot advance (or complete) between teardown chunks.
+    pub(super) fn scope_teardown_halts(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+    ) -> bool {
+        if self.state.pending_fanouts.is_empty() {
+            return false;
+        }
+        self.scope_teardown_halts_through_callers(instance_key, element_instance_key, None)
+    }
+
+    /// The one halt check shared by command, signal and whole-instance
+    /// admission (#3612 review): element `element_instance_key` of
+    /// `instance_key` is halted when a pending scope teardown covers it
+    /// directly, or covers the call activity that (transitively) called its
+    /// instance. A callee the teardown has not registered yet (a byte or
+    /// record cap cut the chunk) is thus halted too and cannot complete
+    /// between chunks. `skip_subscription` is the signal recipient whose own
+    /// teardown continuation is judged by the caller instead.
+    fn scope_teardown_halts_through_callers(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+        skip_subscription: Option<Key>,
+    ) -> bool {
+        let mut current = Some((instance_key, element_instance_key));
+        let mut hops = 0usize;
+        while let Some((ik, eik)) = current {
+            if self.scope_teardown_halts_directly(ik, eik, skip_subscription) {
+                return true;
+            }
+            hops = hops.saturating_add(1);
+            if hops > self.state.instances.len() {
+                return false;
+            }
+            current = self.state.instances.get(&ik).and_then(|i| {
+                i.parent_process_instance_key
+                    .zip(i.parent_element_instance_key)
+            });
+        }
+        false
+    }
+
+    fn scope_teardown_halts_directly(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+        skip_subscription: Option<Key>,
+    ) -> bool {
+        self.state.pending_fanouts.values().any(|c| match c {
+            state::FanoutContinuation::ScopeTeardown {
+                instance_key: ik,
+                scope_element_instance_key: scope,
+                subscription_key,
+                ..
+            } => {
+                Some(*subscription_key) != skip_subscription
+                    && *ik == instance_key
+                    && (*scope == element_instance_key
+                        || self.is_ancestor_element_instance(
+                            instance_key,
+                            *scope,
+                            element_instance_key,
+                        ))
+            }
+            _ => false,
+        })
+    }
+
+    /// Whether signal subscription `s` is halted for broadcast `signal_key`
+    /// by a pending scope teardown (#3559): a broadcast skips it, as it
+    /// skips an instance under a chunked cancel. The recipient whose
+    /// teardown is being chunked stays deliverable, but only to the
+    /// broadcast that started the teardown (#3559 review): another
+    /// same-name broadcast must not take the trigger out from under it.
+    fn signal_recipient_halted(&self, s: &state::SignalSubscription, broadcast: Key) -> bool {
+        let own = self.state.pending_fanouts.values().any(|c| {
+            matches!(c, state::FanoutContinuation::ScopeTeardown {
+                subscription_key, signal_key, ..
+            } if *subscription_key == s.key && *signal_key != 0 && *signal_key != broadcast)
+        });
+        own || self.scope_teardown_halts_through_callers(
+            s.instance_key,
+            s.element_instance_key,
+            Some(s.key),
+        )
+    }
+
+    /// Whether `instance_key` has any scope teardown pending (#3559): in the
+    /// instance itself, or halting the call activity that called it (#3612
+    /// review). Whole-instance commands (modify, migrate) are rejected
+    /// while one is: they could recreate or move the halted elements.
+    pub(super) fn scope_teardown_pending_in(&self, instance_key: Key) -> bool {
+        let own = self.state.pending_fanouts.values().any(|c| {
+            matches!(
+                c,
+                state::FanoutContinuation::ScopeTeardown { instance_key: ik, .. }
+                    if *ik == instance_key
+            )
+        });
+        own || self
+            .state
+            .instances
+            .get(&instance_key)
+            .and_then(|i| {
+                i.parent_process_instance_key
+                    .zip(i.parent_element_instance_key)
+            })
+            .is_some_and(|(pik, peik)| self.scope_teardown_halts(pik, peik))
+    }
+
+    /// Whether element instance `element_instance_key` of `instance_key`
+    /// makes no progress: its instance is halted
+    /// ([`Self::instance_is_halted`]) or a pending scope teardown halts the
+    /// element ([`Self::scope_teardown_halts`]).
+    pub(super) fn element_is_halted(&self, instance_key: Key, element_instance_key: Key) -> bool {
+        self.instance_is_halted(instance_key)
+            || self.scope_teardown_halts(instance_key, element_instance_key)
+    }
+
     /// Whether `instance_key` itself carries a chunked-cancel continuation.
     fn cancels_own_continuation(&self, instance_key: Key) -> bool {
         matches!(
@@ -167,14 +292,20 @@ impl Engine {
             self.state
                 .jobs
                 .get(job_key)
-                .filter(|j| self.cancel_is_pending(j.instance_key))
+                .filter(|j| {
+                    self.cancel_is_pending(j.instance_key)
+                        || self.scope_teardown_halts(j.instance_key, j.element_instance_key)
+                })
                 .map(|_| EngineError::JobNotFound { job_key: *job_key })
         };
         let user_task = |user_task_key: &Key| {
             self.state
                 .user_tasks
                 .get(user_task_key)
-                .filter(|t| self.cancel_is_pending(t.instance_key))
+                .filter(|t| {
+                    self.cancel_is_pending(t.instance_key)
+                        || self.scope_teardown_halts(t.instance_key, t.element_instance_key)
+                })
                 .map(|_| EngineError::UserTaskNotFound {
                     user_task_key: *user_task_key,
                 })
@@ -192,7 +323,10 @@ impl Engine {
             | C::UpdateUserTask { user_task_key, .. } => user_task(user_task_key),
             C::SetVariables { scope_key, .. } => self
                 .resolve_scope(*scope_key)
-                .filter(|instance_key| self.cancel_is_pending(*instance_key))
+                .filter(|instance_key| {
+                    self.cancel_is_pending(*instance_key)
+                        || self.scope_teardown_halts(*instance_key, *scope_key)
+                })
                 .map(|_| EngineError::ScopeNotFound {
                     scope_key: *scope_key,
                 }),
@@ -200,7 +334,10 @@ impl Engine {
                 .state
                 .incidents
                 .get(incident_key)
-                .filter(|i| self.cancel_is_pending(i.instance_key))
+                .filter(|i| {
+                    self.cancel_is_pending(i.instance_key)
+                        || self.scope_teardown_halts(i.instance_key, i.element_instance_key)
+                })
                 .map(|_| EngineError::IncidentNotFound {
                     incident_key: *incident_key,
                 }),
@@ -215,7 +352,10 @@ impl Engine {
                 .instances
                 .iter()
                 .find(|(_, inst)| inst.adhoc_instances.contains_key(ad_hoc_instance_key))
-                .filter(|(ik, _)| self.cancel_is_pending(**ik))
+                .filter(|(ik, _)| {
+                    self.cancel_is_pending(**ik)
+                        || self.scope_teardown_halts(**ik, *ad_hoc_instance_key)
+                })
                 .map(|_| EngineError::AdHocSubProcessNotFound {
                     ad_hoc_instance_key: *ad_hoc_instance_key,
                 }),
@@ -227,7 +367,10 @@ impl Engine {
                 ..
             } => self
                 .resolve_active_element_instance(*element_instance_key)
-                .filter(|(instance_key, _)| self.cancel_is_pending(*instance_key))
+                .filter(|(instance_key, _)| {
+                    self.cancel_is_pending(*instance_key)
+                        || self.scope_teardown_halts(*instance_key, *element_instance_key)
+                })
                 .map(|_| EngineError::AgentInstanceElementInstanceInactive {
                     element_instance_key: *element_instance_key,
                 }),
@@ -239,7 +382,10 @@ impl Engine {
                 ..
             } => self
                 .resolve_active_element_instance_near(*process_instance_key, *element_instance_key)
-                .filter(|(instance_key, _)| self.cancel_is_pending(*instance_key))
+                .filter(|(instance_key, _)| {
+                    self.cancel_is_pending(*instance_key)
+                        || self.scope_teardown_halts(*instance_key, *element_instance_key)
+                })
                 .map(|_| EngineError::AgentInstanceElementInstanceInactive {
                     element_instance_key: *element_instance_key,
                 }),
@@ -249,6 +395,21 @@ impl Engine {
                 Some(EngineError::InstanceNotFound {
                     instance_key: *instance_key,
                 })
+            }
+            // #3559: a halted scope must not be modified or migrated between
+            // its teardown chunks; the instance itself is still active, so
+            // the request is retryable once the teardown finishes.
+            C::ModifyInstance { instance_key, .. } | C::MigrateInstance { instance_key, .. }
+                if self.scope_teardown_pending_in(*instance_key) =>
+            {
+                self.state
+                    .instances
+                    .get(instance_key)
+                    .map(|i| EngineError::InstanceNotActive {
+                        instance_key: *instance_key,
+                        process_id: i.process_id.clone(),
+                        state: "TERMINATING",
+                    })
             }
             _ => None,
         }
@@ -330,6 +491,7 @@ impl Engine {
                 s.state == state::MessageSubscriptionState::Open
                     && s.signal_name == signal_name
                     && !self.cancel_is_pending(s.instance_key)
+                    && !self.signal_recipient_halted(s, signal_key)
             })
             .map(|(k, _)| *k)
             .take(limit)
@@ -499,21 +661,99 @@ impl Engine {
                 // descendants torn down through their own chunked-cancel
                 // continuations first.
                 let roots = self.signal_recipient_call_roots(subscription_key);
-                let teardown = self
-                    .call_teardown_bytes_capped(&roots, self.fanout_byte_budget.saturating_add(1));
-                let plan = fanout_budget::plan_recipient_teardown(
-                    teardown,
-                    pending.spent,
-                    self.fanout_byte_budget,
-                    pending.delivered,
-                );
-                if plan != fanout_budget::RecipientTeardown::Deliver {
+                // #3559: plus the same-instance subtree the trigger tears
+                // down (the members not parked on a live called instance).
+                let scope = self.signal_recipient_scope(subscription_key);
+                // A scope teardown already under way runs until only what
+                // its chunks cannot take is left, so the trigger's own
+                // records (correlation, the handler's path) are not added to
+                // a nearly full remainder. Checked before sizing, so a
+                // waiting retry does not rebuild the whole remaining
+                // teardown just to defer (#3559 review).
+                let chunking = scope.as_ref().is_some_and(|(instance_key, _, members, _)| {
+                    matches!(
+                        self.state.pending_fanouts.get(&subscription_key),
+                        Some(state::FanoutContinuation::ScopeTeardown { .. })
+                    ) && !self
+                        .chunkable_scope_members(*instance_key, members)
+                        .is_empty()
+                });
+                let plan = if chunking {
+                    fanout_budget::RecipientTeardown::Defer
+                } else {
+                    let mut teardown = self.call_teardown_bytes_capped(
+                        &roots,
+                        self.fanout_byte_budget.saturating_add(1),
+                    );
+                    if let Some((instance_key, _, members, _)) = &scope {
+                        teardown = teardown.saturating_add(
+                            self.scope_members_teardown_bytes(*instance_key, members),
+                        );
+                    }
+                    fanout_budget::plan_recipient_teardown(
+                        teardown,
+                        pending.spent,
+                        self.fanout_byte_budget,
+                        pending.delivered,
+                    )
+                };
+                // Nothing left that a continuation can take (no called
+                // instance to cancel, no member the scope chunks may
+                // terminate — e.g. the one member the trigger must tear down
+                // itself is oversized on its own): chunking could never make
+                // progress, so the trigger goes, alone in its chunk, like an
+                // oversized member of a scope chunk (#3559 review).
+                let plan = if plan == fanout_budget::RecipientTeardown::ChunkTeardown
+                    && roots.is_empty()
+                    && scope.as_ref().is_none_or(|(instance_key, _, members, _)| {
+                        self.chunkable_scope_members(*instance_key, members)
+                            .is_empty()
+                    }) {
+                    fanout_budget::RecipientTeardown::Deliver
+                } else {
+                    plan
+                };
+                if plan == fanout_budget::RecipientTeardown::Deliver {
+                    // What is left fits: the trigger tears it down, so the
+                    // scope is no longer halted by its chunks.
+                    if matches!(
+                        self.state.pending_fanouts.get(&subscription_key),
+                        Some(state::FanoutContinuation::ScopeTeardown { .. })
+                    ) {
+                        self.clear_fanout(log, subscription_key);
+                    }
+                } else {
                     if plan == fanout_budget::RecipientTeardown::ChunkTeardown {
+                        // The scope is halted while its called instances
+                        // are torn down too, even when every member parks
+                        // one (#3559 review): nothing may advance the
+                        // partially torn-down scope meanwhile. Recorded
+                        // before the called instances' cancels start, so
+                        // its containers' TERMINATING precede theirs.
+                        // Its records share this chunk's byte budget with
+                        // the registrations below (#3589).
+                        let scope_from = log.len();
+                        if let Some(scope) = scope {
+                            if !roots.is_empty()
+                                || !self.chunkable_scope_members(scope.0, &scope.2).is_empty()
+                            {
+                                self.start_scope_teardown_continuation(
+                                    log,
+                                    &scope,
+                                    subscription_key,
+                                    pending.signal_key,
+                                );
+                            }
+                        }
+                        let spent = pending.spent.saturating_add(journal_bytes(
+                            log.get(scope_from..).unwrap_or_default(),
+                        ));
                         self.start_call_teardown_continuations(
                             log,
                             &roots,
-                            pending.spent,
+                            spent,
                             pending.delivered,
+                            subscription_key,
                         );
                     }
                     let next = Some(
@@ -561,6 +801,7 @@ impl Engine {
                 s.state == state::MessageSubscriptionState::Open
                     && s.signal_name == pending.signal_name
                     && !self.cancel_is_pending(s.instance_key)
+                    && !self.signal_recipient_halted(s, pending.signal_key)
             })
             .map(|(k, _)| *k)
     }
@@ -668,9 +909,23 @@ impl Engine {
         roots: &[Key],
         spent: u64,
         delivered: usize,
+        scope_key: Key,
     ) {
         let mut spent = spent;
         let mut registered = 0usize;
+        // Parent before child (#3612 review): a call activity of a pending
+        // scope teardown (keyed `scope_key`) is announced together with its
+        // callee's registration — its `ElementTerminating` ahead of the
+        // callee's `ProcessInstanceTerminating` — and added to the
+        // continuation's `announced`, re-recorded once at the end, so no
+        // later site journals it again. Each admission is charged the
+        // re-record as it would be with that call added (record sizes only
+        // grow), so the last admission bounds what the chunk writes.
+        let mut scope = match self.state.pending_fanouts.get(&scope_key) {
+            Some(c @ state::FanoutContinuation::ScopeTeardown { .. }) => Some(c.clone()),
+            _ => None,
+        };
+        let mut rerecord = false;
         for root in roots {
             let startable = self.state.instances.get(root).is_some_and(|i| {
                 matches!(
@@ -681,10 +936,31 @@ impl Engine {
             if !startable || self.cancel_is_pending(*root) {
                 continue;
             }
-            let cost = self.emission_bytes(&Event::ProcessInstanceTerminating {
+            let call = self.unannounced_scope_call(scope.as_ref(), *root);
+            let mut cost = self.emission_bytes(&Event::ProcessInstanceTerminating {
                 instance_key: *root,
             }) + self.emission_bytes(&self.forced_teardown_fence(*root))
                 + self.emission_bytes(&self.cancel_continuation_record(*root, true));
+            let mut with_call = scope.clone();
+            if let Some((call_eik, terminating)) = &call {
+                if let Some(state::FanoutContinuation::ScopeTeardown { announced, .. }) =
+                    with_call.as_mut()
+                {
+                    announced.push(*call_eik);
+                }
+                cost = cost.saturating_add(self.emission_bytes(terminating));
+            }
+            if rerecord || call.is_some() {
+                if let Some(c) = &with_call {
+                    cost = cost.saturating_add(self.emission_bytes(
+                        &Event::FanoutContinuationRecorded {
+                            partition: self.partition_id,
+                            key: scope_key,
+                            continuation: c.clone(),
+                        },
+                    ));
+                }
+            }
             if !fanout_budget::admit_registration(
                 spent,
                 cost,
@@ -693,9 +969,14 @@ impl Engine {
                 delivered,
                 self.fanout_cap,
             ) {
-                return;
+                break;
             }
             let from = log.len();
+            if let Some((_, terminating)) = call {
+                self.emit(log, terminating);
+                scope = with_call;
+                rerecord = true;
+            }
             self.emit(
                 log,
                 Event::ProcessInstanceTerminating {
@@ -706,6 +987,48 @@ impl Engine {
             spent = spent.saturating_add(journal_bytes(log.get(from..).unwrap_or_default()));
             registered = registered.saturating_add(1);
         }
+        if let (true, Some(continuation)) = (rerecord, scope) {
+            self.emit(
+                log,
+                Event::FanoutContinuationRecorded {
+                    partition: self.partition_id,
+                    key: scope_key,
+                    continuation,
+                },
+            );
+        }
+    }
+
+    /// The call activity parking `callee`, when it is a member of the
+    /// pending scope teardown `scope` not yet announced (#3612 review): its
+    /// element instance and the `ElementTerminating` to journal.
+    fn unannounced_scope_call(
+        &self,
+        scope: Option<&state::FanoutContinuation>,
+        callee: Key,
+    ) -> Option<(Key, Event)> {
+        let Some(state::FanoutContinuation::ScopeTeardown {
+            instance_key,
+            announced,
+            ..
+        }) = scope
+        else {
+            return None;
+        };
+        let child = self.state.instances.get(&callee)?;
+        let call_eik = child.parent_element_instance_key?;
+        if child.parent_process_instance_key != Some(*instance_key)
+            || announced.contains(&call_eik)
+            || self.terminating_announced(*instance_key, call_eik)
+        {
+            return None;
+        }
+        let element_id = self
+            .element_id_of_instance(*instance_key, call_eik)
+            .unwrap_or_default();
+        let [terminating, _] =
+            super::boundary::termination_events(*instance_key, call_eik, element_id);
+        Some((call_eik, terminating))
     }
 
     /// The journal bytes [`Self::emit`] would write for `event` (#3589): the
@@ -822,8 +1145,334 @@ impl Engine {
         effects
     }
 
+    /// The same-instance scope an interrupting signal recipient's trigger
+    /// tears down (#3559): `(instance_key, scope_eik, members)`, where
+    /// `scope_eik` is the attached activity of an interrupting boundary or
+    /// the host scope of an interrupting event sub-process (`0`: the process
+    /// root), and `members` are the element instances inside it, sorted.
+    /// `None` for a non-interrupting recipient, a closed subscription, or a
+    /// scope with nothing inside it.
+    fn signal_recipient_scope(&self, subscription_key: Key) -> Option<(Key, Key, Vec<Key>, bool)> {
+        let s = self
+            .state
+            .signal_subscriptions
+            .get(&subscription_key)
+            .filter(|s| s.state == state::MessageSubscriptionState::Open)?;
+        let (members, clears_compensation) = match &s.kind {
+            state::MessageSubscriptionKind::InterruptingBoundary { .. } => (
+                self.scope_descendants(s.instance_key, s.element_instance_key),
+                true,
+            ),
+            state::MessageSubscriptionKind::EventSubProcess {
+                interrupting: true, ..
+            } => (
+                self.event_subprocess_scope_members(s.instance_key, s.element_instance_key),
+                false,
+            ),
+            _ => return None,
+        };
+        (!members.is_empty()).then_some((
+            s.instance_key,
+            s.element_instance_key,
+            members,
+            clears_compensation,
+        ))
+    }
+
+    /// The members a scope-teardown chunk may terminate on their own (#3559):
+    /// the innermost ones (no other member nested inside them) that do not
+    /// park a live called instance (that one is torn down by its own
+    /// chunked cancel first), newest first.
+    fn chunkable_scope_members(&self, instance_key: Key, members: &[Key]) -> Vec<Key> {
+        let parents: BTreeSet<Key> = members
+            .iter()
+            .map(|m| self.scope_of(instance_key, *m))
+            .collect();
+        let member_set: BTreeSet<Key> = members.iter().copied().collect();
+        // The per-parent index, not a scan of every resident instance
+        // (#3612 review): this runs on every chunk and waiting retry.
+        let calling: BTreeSet<Key> = self
+            .live_callees_of_instance(instance_key)
+            .into_keys()
+            .filter(|k| member_set.contains(k))
+            .collect();
+        let mut leaves: Vec<Key> = members
+            .iter()
+            .copied()
+            .filter(|m| !parents.contains(m) && !calling.contains(m))
+            .collect();
+        leaves.reverse();
+        // The trigger tears down at least one member itself: emptying the
+        // scope ahead of it would let the scope (the process root under an
+        // event sub-process) complete instead of being interrupted.
+        // Members of the same join in the same flow scope as the reserved
+        // one are reserved with it (#3559 review): tearing one down emits a
+        // `ParallelJoinReset`, which drops every parked key of that join and
+        // scope (migration can merge several), the reserved one included.
+        if leaves.len() == members.len() {
+            if let Some(reserved) = leaves.pop() {
+                if self.is_parked_join(instance_key, reserved) {
+                    let group = |m: Key| {
+                        let id = self.element_id_of_instance(instance_key, m);
+                        let scope = self.scope_of(instance_key, m);
+                        (id, scope)
+                    };
+                    let (id, scope) = group(reserved);
+                    leaves.retain(|m| {
+                        let resets = self.is_parked_join(instance_key, *m)
+                            || id.as_deref().is_some_and(|id| {
+                                self.join_eik(instance_key, scope, id) == Some(*m)
+                            });
+                        !(resets && group(*m) == (id.clone(), scope))
+                    });
+                }
+            }
+        }
+        leaves
+    }
+
+    /// The journal bytes terminating `members` (a scope's members, nested
+    /// ones included) would emit (#3559), counting only `instance_key`'s own
+    /// records: a live called instance's teardown, nested in its call
+    /// activity's, is already charged by `call_teardown_bytes_capped`
+    /// (#3612 review).
+    fn scope_members_teardown_bytes(&self, instance_key: Key, members: &[Key]) -> u64 {
+        let mut events = self.element_teardown_events(instance_key, members, None);
+        events.retain(|e| e.instance_key().is_none_or(|k| k == instance_key));
+        journal_bytes(&events)
+    }
+
+    /// Halts `scope_eik` of `instance_key` for an interrupting signal
+    /// recipient whose same-instance teardown exceeds a whole chunk (#3559):
+    /// records a [`state::FanoutContinuation::ScopeTeardown`] keyed by the
+    /// recipient's subscription, unless one is already recorded. The tick
+    /// then terminates the scope's innermost members one bounded chunk per
+    /// command, and the broadcast delivers the trigger once what is left
+    /// fits.
+    fn start_scope_teardown_continuation(
+        &mut self,
+        log: &mut Vec<Event>,
+        scope: &(Key, Key, Vec<Key>, bool),
+        subscription_key: Key,
+        signal_key: Key,
+    ) {
+        if self.state.pending_fanouts.contains_key(&subscription_key) {
+            return;
+        }
+        let (instance_key, scope_eik, members, includes_scope) = scope;
+        let (instance_key, scope_eik, includes_scope) =
+            (*instance_key, *scope_eik, *includes_scope);
+        // Parent before child (#3559 review): the chunks terminate the
+        // innermost members first, so each container's TERMINATING is
+        // journaled now, ahead of every descendant's, and recorded so no
+        // later site journals it again. Emitted before the record: once it
+        // is pending, `emit` drops these keys' TERMINATING.
+        let announced =
+            self.scope_teardown_announcements(instance_key, scope_eik, members, includes_scope);
+        for eik in &announced {
+            let element_id = self
+                .element_id_of_instance(instance_key, *eik)
+                .unwrap_or_default();
+            let [terminating, _] =
+                super::boundary::termination_events(instance_key, *eik, element_id);
+            self.emit(log, terminating);
+        }
+        self.emit(
+            log,
+            Event::FanoutContinuationRecorded {
+                partition: self.partition_id,
+                key: subscription_key,
+                continuation: state::FanoutContinuation::ScopeTeardown {
+                    instance_key,
+                    scope_element_instance_key: scope_eik,
+                    subscription_key,
+                    signal_key,
+                    operation_reference: self.operation_reference,
+                    announced,
+                },
+            },
+        );
+    }
+
+    /// One chunk of a same-instance scope teardown (#3559): terminates the
+    /// scope's innermost members that fit the byte budget (at least one).
+    /// Clears the continuation once the recipient's subscription is gone
+    /// (delivered, or its scope ended another way) or nothing is left
+    /// inside the scope; waits (emits nothing) while only members parked on
+    /// a called instance under its own chunked cancel remain.
+    fn scope_teardown_chunk(&mut self, log: &mut Vec<Event>, key: Key, subscription_key: Key) {
+        let Some((instance_key, _, members, clears_compensation)) =
+            self.signal_recipient_scope(subscription_key)
+        else {
+            return self.clear_fanout(log, key);
+        };
+        if self.instance_is_halted(instance_key) {
+            // Suspended or cancelling: the instance makes no progress, and
+            // a cancel tears the scope down itself.
+            return;
+        }
+        let leaves = self.chunkable_scope_members(instance_key, &members);
+        let teardowns = self.scope_teardown_prefix(instance_key, &leaves, clears_compensation);
+        // Charge what `emit` actually journals (#3559 review): it stamps
+        // terminal deadlines and settles a canceled job's agent history, so
+        // the pre-emit estimate only decides whether the next member is
+        // tried; the bytes spent are measured off the log.
+        let mut spent = 0u64;
+        let mut taken = 0usize;
+        for (estimate, events) in teardowns {
+            if !fanout_budget::scope_teardown_member_fits(
+                spent,
+                estimate,
+                self.fanout_byte_budget,
+                taken,
+            ) {
+                break;
+            }
+            let from = log.len();
+            for event in events {
+                self.emit(log, event);
+            }
+            spent = spent.saturating_add(journal_bytes(log.get(from..).unwrap_or_default()));
+            taken = taken.saturating_add(1);
+        }
+    }
+
+    /// The teardown events of the leading `members` a scope-teardown chunk
+    /// may take (#3559), each with its estimated journal bytes: built one
+    /// member at a time and stopped after the first that no longer fits the
+    /// byte budget, so a chunk never materializes the rest of a wide scope
+    /// (#3559 review). With `clears_compensation` (an interrupting
+    /// boundary), each member also drops the compensation state scoped to
+    /// it: once it is gone, the trigger's scope-wide cleanup can no longer
+    /// see it.
+    fn scope_teardown_prefix(
+        &self,
+        instance_key: Key,
+        members: &[Key],
+        clears_compensation: bool,
+    ) -> Vec<(u64, Vec<Event>)> {
+        let mut out = Vec::new();
+        if members.is_empty() {
+            return out;
+        }
+        let index = self.teardown_index(instance_key);
+        let mut spent = 0u64;
+        for (taken, member) in members.iter().enumerate() {
+            let mut events = self.element_teardown_events(
+                instance_key,
+                std::slice::from_ref(member),
+                Some(&index),
+            );
+            if clears_compensation {
+                self.push_scoped_compensation_cleared(&mut events, instance_key, *member);
+            }
+            let bytes = journal_bytes(&events);
+            let fits = fanout_budget::scope_teardown_member_fits(
+                spent,
+                bytes,
+                self.fanout_byte_budget,
+                taken,
+            );
+            out.push((bytes, events));
+            if !fits {
+                break;
+            }
+            spent = spent.saturating_add(bytes);
+        }
+        out
+    }
+
+    /// The containers a scope teardown halting `scope_eik` announces up
+    /// front (#3559 review), parent first: `scope_eik` itself when the
+    /// trigger terminates it (`includes_scope`: an interrupting boundary's
+    /// attached activity; an event sub-process's host scope stays live),
+    /// then every member with another member inside it, shallowest first.
+    /// A call activity whose only descendant is its called instance is not
+    /// announced: that instance's teardown is registered within the chunk's
+    /// byte budget across commands (#3589), so announcing every live call
+    /// up front would put an unbounded record set in one command.
+    /// Each such call is announced instead with its callee's registration
+    /// (`start_call_teardown_continuations`, #3612 review).
+    fn scope_teardown_announcements(
+        &self,
+        instance_key: Key,
+        scope_eik: Key,
+        members: &[Key],
+        includes_scope: bool,
+    ) -> Vec<Key> {
+        let member_set: BTreeSet<Key> = members.iter().copied().collect();
+        let parents: BTreeSet<Key> = members
+            .iter()
+            .map(|m| self.scope_of(instance_key, *m))
+            .filter(|p| member_set.contains(p))
+            .collect();
+        // Depth inside the scope: the members between `m` and `scope_eik`,
+        // bounded by the member count so a malformed chain cannot loop.
+        let depth = |m: Key| {
+            let mut depth = 0usize;
+            let mut current = self.scope_of(instance_key, m);
+            while member_set.contains(&current) && depth <= members.len() {
+                depth = depth.saturating_add(1);
+                current = self.scope_of(instance_key, current);
+            }
+            depth
+        };
+        let mut containers: Vec<(usize, Key)> = members
+            .iter()
+            .copied()
+            .filter(|m| parents.contains(m))
+            .map(|m| (depth(m), m))
+            .collect();
+        containers.sort_unstable();
+        let mut out = Vec::with_capacity(containers.len().saturating_add(1));
+        if includes_scope {
+            out.push(scope_eik);
+        }
+        out.extend(containers.into_iter().map(|(_, m)| m));
+        out
+    }
+
+    /// Whether the `ElementTerminating` of `element_instance_key` was
+    /// already journaled by a scope teardown (#3559 review): it is announced
+    /// by a pending one, or by one cleared earlier in this command.
+    pub(super) fn terminating_announced(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+    ) -> bool {
+        if self
+            .announced_terminating
+            .contains(&(instance_key, element_instance_key))
+        {
+            return true;
+        }
+        self.state.pending_fanouts.values().any(|c| {
+            matches!(
+                c,
+                state::FanoutContinuation::ScopeTeardown {
+                    instance_key: ik,
+                    announced,
+                    ..
+                } if *ik == instance_key && announced.contains(&element_instance_key)
+            )
+        })
+    }
+
     /// Clears a pending continuation at `key`, if one is recorded.
     fn clear_fanout(&mut self, log: &mut Vec<Event>, key: Key) {
+        if let Some(state::FanoutContinuation::ScopeTeardown {
+            instance_key,
+            announced,
+            ..
+        }) = self.state.pending_fanouts.get(&key)
+        {
+            // The trigger this clears for (or whatever ended the scope) may
+            // still terminate the announced containers in this command.
+            let instance_key = *instance_key;
+            for eik in announced.clone() {
+                self.announced_terminating.insert((instance_key, eik));
+            }
+        }
         if self.state.pending_fanouts.contains_key(&key) {
             self.emit(
                 log,
@@ -1258,6 +1907,9 @@ impl Engine {
                 self.clear_fanout(log, key);
                 self.drain_deferred_message_starts(log, queue, process_id, correlation_key, true);
             }
+            Some(state::FanoutContinuation::ScopeTeardown {
+                subscription_key, ..
+            }) => self.scope_teardown_chunk(log, key, subscription_key),
         }
     }
 
@@ -1318,6 +1970,10 @@ impl Engine {
             | state::FanoutContinuation::DeferredStartDrain {
                 operation_reference,
                 ..
+            }
+            | state::FanoutContinuation::ScopeTeardown {
+                operation_reference,
+                ..
             } => *operation_reference,
         }
     }
@@ -1363,6 +2019,14 @@ impl Engine {
             // Drops queue entries and starts a fresh instance: nothing cold
             // to page in.
             state::FanoutContinuation::DeferredStartDrain { .. } => None,
+            // #3559: a scope-teardown chunk reads (a part of) one instance's
+            // tree, which a cancel of that instance pages in whole.
+            state::FanoutContinuation::ScopeTeardown { instance_key, .. } => {
+                Some(crate::Command::CancelInstance {
+                    instance_key: *instance_key,
+                    terminate_suspended: true,
+                })
+            }
         }
     }
 
@@ -1378,7 +2042,8 @@ impl Engine {
                 watermark, cursor, ..
             } => Some((*cursor, *watermark)),
             state::FanoutContinuation::CancelInstance { .. }
-            | state::FanoutContinuation::DeferredStartDrain { .. } => None,
+            | state::FanoutContinuation::DeferredStartDrain { .. }
+            | state::FanoutContinuation::ScopeTeardown { .. } => None,
         }
     }
 

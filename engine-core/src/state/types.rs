@@ -2608,6 +2608,44 @@ pub enum FanoutContinuation {
         )]
         operation_reference: Option<i64>,
     },
+    /// A same-instance scope teardown an interrupting signal recipient's
+    /// trigger would emit, split across commands (#3559) because it exceeds
+    /// the fan-out byte budget on its own. Keyed by the recipient's signal
+    /// subscription. While it is pending, the scope (`scope_element_instance_key`
+    /// and everything inside it; `0` is the whole instance) is halted:
+    /// commands against its elements are rejected and its triggers do not
+    /// fire, while the instance itself stays active. Each chunk terminates the
+    /// innermost live members within the budget; the broadcast delivers the
+    /// trigger once what is left fits, and clears this continuation first.
+    ScopeTeardown {
+        instance_key: Key,
+        /// The interrupted scope: the attached activity of an interrupting
+        /// boundary, or the host scope of an interrupting event sub-process.
+        scope_element_instance_key: Key,
+        /// The recipient's signal subscription (also the continuation key).
+        subscription_key: Key,
+        /// The broadcast whose delivery started this teardown (#3559
+        /// review): only that broadcast may deliver to the reserved
+        /// recipient while the teardown is pending. `0` (a record written
+        /// before the field existed) reserves it for no particular one.
+        #[cfg_attr(feature = "serde", serde(default))]
+        signal_key: Key,
+        /// As [`FanoutContinuation::SignalBroadcast::operation_reference`].
+        #[cfg_attr(feature = "serde", serde(default))]
+        operation_reference: Option<i64>,
+        /// The containers whose `ElementTerminating` the first chunk already
+        /// journaled, parent first (#3559 review): the interrupted activity
+        /// of a boundary and every member with another member (or a called
+        /// instance) inside it. Zeebe's parent-before-child lifecycle order
+        /// needs a container's TERMINATING ahead of its first descendant's,
+        /// which a chunk terminating innermost members first would invert;
+        /// while the continuation is pending (and for the rest of the
+        /// command that clears it) every termination site skips the
+        /// duplicate TERMINATING of these keys. Empty for a record written
+        /// before the field existed.
+        #[cfg_attr(feature = "serde", serde(default))]
+        announced: Vec<Key>,
+    },
 }
 
 impl FanoutContinuation {
@@ -2624,11 +2662,16 @@ impl FanoutContinuation {
     /// Whether this continuation depends on
     /// `fanout-teardown-continuations-v1` (#3558): a forced teardown (see
     /// [`Self::is_forced_teardown`]) or a [`Self::DeferredStartDrain`]
-    /// (#3645, r4988784874), a variant an older reader cannot decode. Either
-    /// latches `State::fanout_teardown_latched`, so the requirement survives
+    /// (#3645, r4988784874) or a [`Self::ScopeTeardown`] (#3559), variants
+    /// an older reader cannot decode. Any of them latches `State::fanout_teardown_latched`, so the requirement survives
     /// compaction and restart.
     pub fn requires_teardown_capability(&self) -> bool {
-        self.is_forced_teardown() || matches!(self, FanoutContinuation::DeferredStartDrain { .. })
+        self.is_forced_teardown()
+            || matches!(
+                self,
+                FanoutContinuation::DeferredStartDrain { .. }
+                    | FanoutContinuation::ScopeTeardown { .. }
+            )
     }
 }
 
@@ -3956,11 +3999,11 @@ pub struct State {
     /// the replicated authorization enforcement policy (#2827). Never
     /// cleared, so a staged-but-uncommitted policy record is covered too. A
     /// snapshot of a latched state is written at
-    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 8 (under the `policy_control`
-    /// streaming key), which a pre-#2827 reader refuses instead of silently
-    /// dropping the policy; the host also re-derives the
-    /// `authz-enforcement-policy-v1` peer requirement from it after a
-    /// restart. Read through [`Self::enforcement_policy_required`]. Additive.
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 11 (under the `enforcement_control`
+    /// streaming key, #3455), which every pre-enforcement reader refuses
+    /// instead of silently dropping the policy or applying commands
+    /// unchecked; the host also re-derives the `authz-enforcement-policy`
+    /// peer requirement from it after a restart. Read through [`Self::enforcement_policy_required`]. Additive.
     #[cfg_attr(
         feature = "serde",
         serde(default, skip_serializing_if = "std::ops::Not::not")

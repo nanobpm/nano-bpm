@@ -126,7 +126,7 @@ impl ServerImpl {
 
     /// Runs `f` over the replicated identity state inside the engine actor
     /// turn, cloning only its answer.
-    async fn identity_read<T: Send + 'static>(
+    pub(crate) async fn identity_read<T: Send + 'static>(
         &self,
         f: impl FnOnce(&IdentityState) -> T + Send + 'static,
     ) -> T {

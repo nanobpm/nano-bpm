@@ -1,13 +1,231 @@
 //! `jobs` family declarations (ADR 0073, seam (b)).
 //!
-//! The family's migration task owns this file: it declares the family's
-//! searchable resources (fields, operators, sortability) and, next to them,
-//! the indexes that serve them. Stub until that migration lands.
+//! `POST /v2/jobs/search` reads through [`JOBS`]: the gateway translates the
+//! request filter into predicates on the declared fields (each one implied by
+//! the filter, so SQL only ever narrows to a superset), decides whatever SQL
+//! cannot express with the shared in-memory matcher as a residual over
+//! [`job_on`], and fetches the wide rows of the returned page only.
+//!
+//! Every filterable field is served by an index below (or by the rowid /
+//! `idx_jobs_instance`); every sortable field is a `NOT NULL` column whose
+//! SQLite order is the reference `sort_items` order.
 
-use crate::query::{IndexDecl, ResourceDecl};
+use nanobpmn_engine_core::JobState;
+use rusqlite::{Connection, OptionalExtension};
+
+use crate::JobRow;
+use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ReadModelError, ResourceDecl};
+
+/// Operators on an engine-key or exact-text field.
+const EXACT: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn];
+
+/// The `jobs` table as a searchable resource. Field names are the REST
+/// filter / sort field names.
+pub const JOBS: ResourceDecl = ResourceDecl {
+    name: "jobs",
+    table: "jobs",
+    key_column: "key",
+    fields: &[
+        FieldDecl {
+            name: "jobKey",
+            column: "key",
+            ty: ColumnType::Key,
+            ops: EXACT,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "processInstanceKey",
+            column: "instance_key",
+            ty: ColumnType::Key,
+            ops: EXACT,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "elementInstanceKey",
+            column: "element_instance_key",
+            ty: ColumnType::Key,
+            ops: EXACT,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "processDefinitionKey",
+            column: "process_definition_key",
+            ty: ColumnType::Text,
+            ops: EXACT,
+            sortable: false,
+        },
+        FieldDecl {
+            name: "type",
+            column: "job_type",
+            ty: ColumnType::Text,
+            ops: EXACT,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "elementId",
+            column: "element_id",
+            ty: ColumnType::Text,
+            ops: EXACT,
+            sortable: true,
+        },
+        FieldDecl {
+            name: "processDefinitionId",
+            column: "process_definition_id",
+            ty: ColumnType::Text,
+            ops: EXACT,
+            sortable: true,
+        },
+        // Stored state code (see [`state_code`]); not sortable: REST sorts
+        // by the state's NAME, which orders differently from the code.
+        FieldDecl {
+            name: "state",
+            column: "state",
+            ty: ColumnType::Integer,
+            ops: EXACT,
+            sortable: false,
+        },
+        // Sort only: the REST filter treats `0` as "absent", which a column
+        // comparison cannot express, so the matcher decides it.
+        FieldDecl {
+            name: "creationTime",
+            // Clamped as `map_job` reads it, so the SQL order, the index and
+            // a cursor's position (taken from the mapped row) all agree.
+            column: CREATED_AT_SORT,
+            ty: ColumnType::Integer,
+            ops: &[],
+            sortable: true,
+        },
+    ],
+};
+
+/// `created_at_ms` as `crate::store::map_job` reads it: a negative stored
+/// value is clamped to 0.
+const CREATED_AT_SORT: &str = "MAX(created_at_ms, 0)";
 
 /// The family's searchable resources.
-pub const RESOURCES: &[ResourceDecl] = &[];
+pub const RESOURCES: &[ResourceDecl] = &[JOBS];
 
 /// Indexes the family's fields need; applied idempotently at store open.
-pub const INDEXES: &[IndexDecl] = &[];
+///
+/// The layer orders by unsigned key, `(key < 0), key`, so every index ends in
+/// those two terms: an equality filter (or a text / time sort) then reads its
+/// rows already in page order and stops after `limit + 1`, instead of sorting
+/// every match in a temp B-tree. Engine-key sorts order the same way, so they
+/// get a fully unsigned-ordered index each.
+///
+/// `state` has no index of its own: a leading `state` index wins the
+/// planner's (statistics-free) choice for the open-wait readers' `state IN
+/// (0, 1)` scans and makes them sort (pinned by their plan tests). A `state`
+/// filter instead walks the key-order index, which covers `state`, so it is
+/// decided from index entries alone, without touching a table row.
+pub const INDEXES: &[IndexDecl] = &[
+    IndexDecl {
+        name: "qx_jobs_key_order",
+        table: "jobs",
+        columns: &["(key < 0)", "key", "state"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_instance",
+        table: "jobs",
+        columns: &["instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_instance",
+        table: "jobs",
+        columns: &["element_instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_key",
+        table: "jobs",
+        columns: &["process_definition_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_type",
+        table: "jobs",
+        columns: &["job_type", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_id",
+        table: "jobs",
+        columns: &["element_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_definition_id",
+        table: "jobs",
+        columns: &["process_definition_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_created",
+        table: "jobs",
+        columns: &[CREATED_AT_SORT, "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_instance_order",
+        table: "jobs",
+        columns: &["(instance_key < 0)", "instance_key", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_jobs_element_instance_order",
+        table: "jobs",
+        columns: &[
+            "(element_instance_key < 0)",
+            "element_instance_key",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+];
+
+/// The stored code of a job state: the value the `state` field compares.
+pub const fn state_code(s: JobState) -> i64 {
+    crate::store::job_state_code(s)
+}
+
+/// One job row read through `conn` (the residual matcher's row source: it
+/// runs on the connection the phase-1 read holds).
+pub fn job_on(conn: &Connection, key: i64) -> Result<Option<JobRow>, ReadModelError> {
+    let sql = format!("SELECT {} FROM jobs WHERE key = ?1", crate::store::JOB_COLS);
+    Ok(conn
+        .query_row(&sql, [key], crate::store::map_job)
+        .optional()?)
+}
+
+/// The job rows for `keys` read through `conn`, in `keys` order (absent keys
+/// are skipped). Keys bind in chunks of at most [`crate::PUSHDOWN_MAX_IN`], so
+/// every statement stays key-constrained and under SQLite's bind-parameter
+/// limit however many keys a page carries.
+pub fn jobs_on(conn: &Connection, keys: &[i64]) -> Result<Vec<JobRow>, ReadModelError> {
+    let mut by_key: std::collections::HashMap<i64, JobRow> =
+        std::collections::HashMap::with_capacity(keys.len());
+    for chunk in keys.chunks(crate::PUSHDOWN_MAX_IN) {
+        let marks = vec!["?"; chunk.len()].join(",");
+        let sql = format!(
+            "SELECT {} FROM jobs WHERE key IN ({marks})",
+            crate::store::JOB_COLS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(
+            rusqlite::params_from_iter(chunk.iter()),
+            crate::store::map_job,
+        )?;
+        for row in rows {
+            let row = row?;
+            by_key.insert(row.key as i64, row);
+        }
+    }
+    Ok(keys.iter().filter_map(|k| by_key.remove(k)).collect())
+}
+
+#[cfg(test)]
+#[path = "jobs_tests.rs"]
+mod tests;

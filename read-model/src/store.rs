@@ -3689,7 +3689,7 @@ fn instance_state_from(code: i64) -> ProcessInstanceState {
     }
 }
 
-const fn job_state_code(s: JobState) -> i64 {
+pub(crate) const fn job_state_code(s: JobState) -> i64 {
     match s {
         JobState::Created => 0,
         JobState::Activated => 1,
@@ -9631,7 +9631,7 @@ macro_rules! process_instances_select {
 /// Column list for `process_instances` selects (see [`process_instances_select`]).
 const PROCESS_INSTANCE_COLS: &str = process_instance_cols!();
 /// Column list for `jobs` selects, in the order `map_job` reads.
-const JOB_COLS: &str = "key, instance_key, element_instance_key, element_id, job_type, state, \
+pub(crate) const JOB_COLS: &str = "key, instance_key, element_instance_key, element_id, job_type, state, \
      retries, worker, deadline_ms, process_definition_id, process_definition_key, \
      job_kind, listener_event_type, created_at_ms, read_set, CAST(lease_token AS TEXT), \
      business_id, error_message, error_code, has_failed_with_retries_left, \
@@ -9734,7 +9734,7 @@ fn map_instance(r: &rusqlite::Row) -> rusqlite::Result<ProcessInstanceRow> {
     Ok(row)
 }
 
-fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
+pub(crate) fn map_job(r: &rusqlite::Row) -> rusqlite::Result<JobRow> {
     Ok(JobRow {
         key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
@@ -9838,11 +9838,11 @@ fn map_variable(r: &rusqlite::Row) -> rusqlite::Result<VariableRow> {
 }
 
 /// Column list for `element_instances` selects, shared by scan and point lookup.
-const ELEMENT_INSTANCE_COLS: &str = "element_instance_key, instance_key, process_definition_id, \
+pub(crate) const ELEMENT_INSTANCE_COLS: &str = "element_instance_key, instance_key, process_definition_id, \
      process_definition_key, element_id, element_name, element_type, state, start_date_ms, \
      end_date_ms, scope_key, incident_key, has_incident, tenant_id";
 
-fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRow> {
+pub(crate) fn map_element_instance(r: &rusqlite::Row) -> rusqlite::Result<ElementInstanceRow> {
     Ok(ElementInstanceRow {
         element_instance_key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
@@ -16359,6 +16359,13 @@ impl AgentSearchSnapshot<'_, '_> {
         let out = read(&snapshot);
         drop(tx);
         out
+    }
+
+    /// Every shard's connection, each inside this snapshot's read
+    /// transaction: reads issued on them (a query-layer key page, a count, a
+    /// cursor lookup) see the same commit as [`Self::by_keys`].
+    pub fn connections(&self) -> rusqlite::Result<Vec<&Connection>> {
+        self.guards.iter().map(|g| g.conn()).collect()
     }
 
     /// Phase one over every shard: the candidate summary rows (unordered).

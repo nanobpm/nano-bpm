@@ -1025,6 +1025,7 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
     let correlated = engine
         .apply_command_at(
             Command::CorrelateMessage {
+                synchronous_correlation: false,
                 message_name: "esp-msg".into(),
                 correlation_key: "7".into(),
                 variables: payload,
@@ -1623,6 +1624,14 @@ fn build_event_witnesses() -> Vec<Event> {
         ),
         fanout_witness(
             r#"{"FanoutContinuationRecorded":{"partition":0,"key":41,"continuation":{"CancelInstance":{"instance_key":41,"operation_reference":null}}}}"#,
+        ),
+        // #3559 same-instance scope-teardown continuation (additive variant).
+        fanout_witness(
+            r#"{"FanoutContinuationRecorded":{"partition":0,"key":42,"continuation":{"ScopeTeardown":{"instance_key":41,"scope_element_instance_key":43,"subscription_key":42,"signal_key":44,"operation_reference":null}}}}"#,
+        ),
+        // #3559 review: the announced containers (additive, serde default).
+        fanout_witness(
+            r#"{"FanoutContinuationRecorded":{"partition":0,"key":42,"continuation":{"ScopeTeardown":{"instance_key":41,"scope_element_instance_key":43,"subscription_key":42,"signal_key":44,"operation_reference":null,"announced":[43,45]}}}}"#,
         ),
         Event::FanoutContinuationCleared {
             partition: 0,

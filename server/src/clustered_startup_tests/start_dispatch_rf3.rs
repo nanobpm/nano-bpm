@@ -88,6 +88,7 @@ async fn publish_until_dispatch_to(n0: &ServerImpl, target: u64) -> (Event, usiz
             .apply_routed_command(
                 0,
                 Command::CorrelateMessage {
+                    synchronous_correlation: false,
                     message_name: MSG.into(),
                     correlation_key: format!("k-2404-{i}"),
                     variables: Default::default(),

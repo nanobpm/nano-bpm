@@ -9,7 +9,10 @@
 use rusqlite::Connection;
 
 use super::ReadModelError;
-use super::compiler::{Cursor, PageDirection, Predicate, QuerySpec, compile, row_order};
+use super::compiler::{
+    Cursor, PageDirection, Predicate, QuerySpec, WhereClauses, compile, predicate_clauses,
+    row_order,
+};
 use super::field::{ResourceDecl, Value};
 
 /// Candidate rows read per phase-1 chunk when residual predicates must be
@@ -177,6 +180,97 @@ pub fn select_page<T>(
     ))
 }
 
+/// The `WHERE` of a read that must select exactly what `predicates` select:
+/// a predicate the SQL cannot express fails closed instead of widening it.
+fn exact_where(
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<(String, Vec<Value>), ReadModelError> {
+    let WhereClauses {
+        clauses,
+        params,
+        residual,
+    } = predicate_clauses(resource, predicates)?;
+    if let Some(p) = residual.first() {
+        return Err(ReadModelError::InvalidValue {
+            field: p.field.clone(),
+            reason: "the predicate has no exact SQL form",
+        });
+    }
+    Ok((where_sql(&clauses), params))
+}
+
+/// ` WHERE a AND b ...`, or nothing at all when there are no clauses: an
+/// unfiltered query must carry no `WHERE` (not even `WHERE 1`), or SQLite
+/// loses its optimized `COUNT(*)` and walks the whole index per page.
+fn where_sql(clauses: &[String]) -> String {
+    if clauses.is_empty() {
+        String::new()
+    } else {
+        format!(" WHERE {}", clauses.join(" AND "))
+    }
+}
+
+/// `COUNT(*)` of `resource`'s rows matching every one of `predicates` (each
+/// must have an exact SQL form). The one count both a search handler's
+/// `totalItems` and its benchmark probe run.
+pub fn count_matching(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+) -> Result<u64, ReadModelError> {
+    let (filter, params) = exact_where(resource, predicates)?;
+    let sql = format!("SELECT COUNT(*) FROM {}{filter}", resource.table);
+    let n: i64 = conn.query_row(&sql, rusqlite::params_from_iter(params.iter()), |r| {
+        r.get(0)
+    })?;
+    Ok(u64::try_from(n).unwrap_or(0))
+}
+
+/// The sort value of the row `key`, if that row exists AND matches every one
+/// of `predicates`: the check a cursor must pass before a page seeks from it
+/// (a cursor naming a vanished or filtered-out row cannot be placed). The
+/// value is `sort_field`'s column, or the key itself when there is no sort.
+pub fn cursor_sort_value(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    predicates: &[Predicate],
+    key: i64,
+    sort_field: Option<&str>,
+) -> Result<Option<Value>, ReadModelError> {
+    let column = match sort_field {
+        None => resource.key_column,
+        Some(name) => {
+            resource
+                .field(name)
+                .ok_or_else(|| ReadModelError::UnknownField {
+                    resource: resource.name,
+                    field: name.to_owned(),
+                })?
+                .column
+        }
+    };
+    let (filter, mut params) = exact_where(resource, predicates)?;
+    let key_clause = format!("{} = ?", resource.key_column);
+    let filter = if filter.is_empty() {
+        format!(" WHERE {key_clause}")
+    } else {
+        format!("{filter} AND {key_clause}")
+    };
+    let sql = format!(
+        "SELECT {} FROM {}{filter}",
+        super::compiler::operand(column),
+        resource.table,
+    );
+    params.push(Value::Int(key));
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(rusqlite::params_from_iter(params.iter()))?;
+    match rows.next()? {
+        Some(r) => Ok(Some(Value::from_sql(r.get_ref(0)?, column)?)),
+        None => Ok(None),
+    }
+}
+
 /// Merges per-shard key pages of the same `spec` into one page, as if the
 /// shards were one table: the gateway's sharded read model runs the search on
 /// every shard (each bounded by the same page size) and merges here.
@@ -229,4 +323,22 @@ pub fn merge_key_pages(
         has_more,
     };
     (page, stats)
+}
+
+#[cfg(test)]
+mod where_sql_tests {
+    use super::where_sql;
+
+    #[test]
+    fn no_clauses_emit_no_where() {
+        assert_eq!(where_sql(&[]), "");
+    }
+
+    #[test]
+    fn clauses_join_with_and() {
+        assert_eq!(
+            where_sql(&["a = ?".into(), "b = ?".into()]),
+            " WHERE a = ? AND b = ?"
+        );
+    }
 }

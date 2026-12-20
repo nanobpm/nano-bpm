@@ -101,6 +101,14 @@ pub const AUDIT_BASE: i64 = 6 << 40;
 /// task-scoped audit-log read is keyed on `audit_logs.user_task_key` only).
 pub const USER_TASK_BASE: i64 = 7 << 40;
 pub const INCIDENT_BASE: i64 = 8 << 40;
+/// Decision definition / requirements keys (the decision search probes).
+pub const DECISION_BASE: i64 = 9 << 40;
+pub const DRG_BASE: i64 = 10 << 40;
+
+/// Decision definitions and requirements graphs seeded (definitions are a
+/// small, scale-independent set in production too).
+pub const DECISIONS: u64 = 400;
+pub const DRGS: u64 = 100;
 
 /// Fixed epoch for every timestamp (2026-01-01T00:00:00Z).
 pub const T0_MS: i64 = 1_767_225_600_000;
@@ -284,6 +292,37 @@ pub fn build(path: &Path, scale: &Scale) -> rusqlite::Result<ReadStore> {
                 T0_MS + i as i64 * 30,
                 format!("process-{def}"),
                 (1_000 + def).to_string(),
+            ])?;
+        }
+    }
+    {
+        let mut drg = tx.prepare(
+            "INSERT INTO decision_requirements (drg_id, drg_key, name, version, resource_name) \
+             VALUES (?1, ?2, ?3, 1, ?4)",
+        )?;
+        for i in 0..DRGS {
+            drg.execute(params![
+                format!("drg-{i}"),
+                DRG_BASE + i as i64,
+                format!("drg name {i}"),
+                format!("drg-{i}.dmn"),
+            ])?;
+        }
+        let mut dec = tx.prepare(
+            "INSERT INTO decision_definitions (decision_id, decision_key, name, version, \
+             decision_requirements_key, decision_requirements_id, \
+             decision_requirements_name, decision_requirements_version) \
+             VALUES (?1, ?2, ?3, 1, ?4, ?5, ?6, 1)",
+        )?;
+        for i in 0..DECISIONS {
+            let g = i % DRGS;
+            dec.execute(params![
+                format!("decision-{i}"),
+                DECISION_BASE + i as i64,
+                format!("decision {i}"),
+                DRG_BASE + g as i64,
+                format!("drg-{g}"),
+                format!("drg name {g}"),
             ])?;
         }
     }

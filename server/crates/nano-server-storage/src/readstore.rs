@@ -266,6 +266,10 @@ pub struct ReadModel {
     definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
 }
 
+/// Fetches the rows for a page's keys on the connection that selected them.
+pub type RowFetchFn<'a, T> = dyn Fn(&rusqlite::Connection, &[i64]) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError>
+    + 'a;
+
 impl ReadModel {
     /// Builds a read model from `(global_partition_id, shard)` pairs. Empty
     /// only on an observer node (ADR 0072), which owns no partition: every
@@ -1415,6 +1419,68 @@ impl ReadModel {
         ))
     }
 
+    /// Both phases of a declarative search (ADR 0073) over every shard: each
+    /// shard selects its page's keys AND fetches their rows inside one read
+    /// transaction, so a row is read from the same snapshot that matched it
+    /// (a concurrent update cannot leak a row that no longer matches, nor a
+    /// delete shorten the page). The pages then merge exactly like
+    /// [`Self::select_keys`]. `fetch` must return the rows for the given keys;
+    /// `key_of` names a row's key so the merged order maps back to rows.
+    pub fn select_rows<T>(
+        &self,
+        resource: &nanobpmn_read_model::query::ResourceDecl,
+        spec: &nanobpmn_read_model::query::QuerySpec,
+        opts: nanobpmn_read_model::query::ReadOptions,
+        residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
+        fetch: &RowFetchFn<'_, T>,
+        key_of: impl Fn(&T) -> i64,
+    ) -> Result<
+        (
+            nanobpmn_read_model::query::Page<T>,
+            nanobpmn_read_model::query::QueryStats,
+        ),
+        nanobpmn_read_model::query::ReadModelError,
+    > {
+        use nanobpmn_read_model::query as q;
+        q::validate(resource, spec)?;
+        let mut by_key = std::collections::BTreeMap::new();
+        let mut pages = Vec::with_capacity(self.shards.len());
+        for shard in &self.shards {
+            let (page, stats) = shard.with_read_conn(|conn| {
+                q::select_page(conn, resource, spec, opts, &mut *residual, |c, keys| {
+                    fetch(c, keys)
+                })
+            })?;
+            let key_page = q::Page {
+                items: page.rows.iter().map(|c| c.key).collect(),
+                rows: page.rows,
+                has_more: page.has_more,
+                first: page.first,
+                last: page.last,
+            };
+            for row in page.items {
+                by_key.entry(key_of(&row)).or_insert(row);
+            }
+            pages.push((key_page, stats));
+        }
+        let (merged, stats) = q::merge_key_pages(resource, spec, pages);
+        let items = merged
+            .items
+            .iter()
+            .filter_map(|k| by_key.remove(k))
+            .collect();
+        Ok((
+            q::Page {
+                items,
+                rows: merged.rows,
+                has_more: merged.has_more,
+                first: merged.first,
+                last: merged.last,
+            },
+            stats,
+        ))
+    }
+
     // --- counts: sum across shards ---
 
     /// Total process instances across every shard (`COUNT(*)` per shard).
@@ -1682,6 +1748,96 @@ fn globalise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `select_rows` reads each shard's rows in the transaction that selected
+    /// their keys: a lifecycle update committed between the key walk and the
+    /// row fetch is invisible, so a row is never returned in a state the key
+    /// walk did not match (nor dropped by a delete, shortening the page).
+    #[test]
+    fn select_rows_fetches_rows_from_the_key_walk_snapshot() {
+        use nanobpmn_read_model::query as q;
+        use nanobpmn_read_model::query::resources::element_instances as ei_q;
+        let dir = std::env::temp_dir().join(format!(
+            "nano-3864-snap-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let shard = Arc::new(ReadStore::open(Some(&dir.join("p0.sqlite"))).unwrap());
+        shard
+            .export(&[
+                &Event::ProcessInstanceCreated {
+                    instance_key: 1,
+                    process_id: "p".to_string(),
+                    variables: BTreeMap::new(),
+                    created_at: 0,
+                    tags: Vec::new(),
+                    business_id: None,
+                    process_definition_key: 0,
+                    version: 0,
+                    parent_process_instance_key: None,
+                    parent_element_instance_key: None,
+                },
+                &Event::ElementActivated {
+                    instance_key: 1,
+                    element_instance_key: 11,
+                    element_id: "a".into(),
+                    scope: 0,
+                },
+            ])
+            .unwrap();
+        let model = ReadModel::from_shards(vec![(0, shard.clone())]);
+        let spec = q::QuerySpec {
+            predicates: Vec::new(),
+            sort: None,
+            cursor: None,
+            direction: q::PageDirection::After,
+            limit: 10,
+        };
+        let opts = q::ReadOptions {
+            budget: q::RowBudget(1000),
+            explain: false,
+        };
+        let writer = shard.clone();
+        // Commit the completion after the keys were selected, before the rows
+        // are read: the old two-transaction path would see it.
+        let fetch = move |c: &rusqlite::Connection, keys: &[i64]| {
+            writer
+                .export(&[&Event::ElementCompleted {
+                    instance_key: 1,
+                    element_instance_key: 11,
+                    element_id: "a".into(),
+                }])
+                .unwrap();
+            ei_q::fetch(c, keys)
+        };
+        let mut residual = |_: &rusqlite::Connection, _: i64, _: &[q::Predicate]| Ok(true);
+        let (page, _) = model
+            .select_rows(
+                &ei_q::ELEMENT_INSTANCES,
+                &spec,
+                opts,
+                &mut residual,
+                &fetch,
+                |r| r.element_instance_key as i64,
+            )
+            .unwrap();
+        assert_eq!(page.items.len(), 1);
+        assert_eq!(
+            page.items[0].state,
+            nanobpmn_read_model::ElementInstanceState::Active,
+            "the row comes from the key walk's snapshot"
+        );
+        // The write did land: a fresh read sees it.
+        assert_eq!(
+            model.element_instance(11).unwrap().state,
+            nanobpmn_read_model::ElementInstanceState::Completed
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// An observer's empty read model must reject an invalid search spec
     /// exactly like a `ReadStore` does, never answer it with an empty page:
@@ -2034,7 +2190,9 @@ mod tests {
         assert_eq!(model.active_instance_count(), 0);
         // The engine still holds the partition-1 key: only it is restored,
         // on its owning shard; the partition-0 row stays Completed.
-        let live = std::collections::BTreeSet::from([p1]);
+        // A live key for partition 2, which no shard owns, is skipped.
+        let unowned = nanobpmn_engine_core::compose_key(2, 30);
+        let live = std::collections::BTreeSet::from([p1, unowned]);
         assert_eq!(model.restore_live_completed(&live), 1);
         assert_eq!(model.active_instance_count(), 1);
         assert_eq!(
