@@ -747,6 +747,13 @@ pub(crate) fn agent_layer_plan(
             &p.process_definition_ids,
         )?;
         push_text("tenantId", f.tenant_id.is_some(), &p.tenant_ids)?;
+        // Each pushed value is one SQLite bind parameter; an oversized set
+        // would hit the bind-variable limit, so it keeps the in-memory
+        // pipeline, as the pre-layer pushdown does (`PUSHDOWN_MAX_IN`).
+        let bound: usize = predicates.iter().map(|p| p.values.len()).sum();
+        if bound > nanobpmn_read_model::PUSHDOWN_MAX_IN {
+            return None;
+        }
     }
     let sorts = nanobpmn_search::query::sort_keys(body.and_then(|b| b.sort.as_ref()), |r| {
         (r.field.clone(), r.order)
@@ -1182,6 +1189,32 @@ mod agent_layer_tests {
         ] {
             let q: models::AgentInstanceSearchQuery = serde_json::from_value(q).expect("query");
             assert!(agent_layer_plan(Some(&q)).is_none(), "{q:?}");
+        }
+    }
+
+    /// Every pushed `$in` value is one SQLite bind parameter, so a plan whose
+    /// predicates together exceed `PUSHDOWN_MAX_IN` values must fall back to
+    /// the in-memory pipeline rather than fail at the bind-variable limit —
+    /// for one oversized field and for several fields that only together
+    /// exceed the budget.
+    #[test]
+    fn oversized_in_sets_stay_on_the_in_memory_pipeline() {
+        let max = nanobpmn_read_model::PUSHDOWN_MAX_IN;
+        let keys = |n: usize| -> Vec<String> { (1..=n).map(|i| i.to_string()).collect() };
+        let at_budget: models::AgentInstanceSearchQuery =
+            serde_json::from_value(json!({"filter": {"agentInstanceKey": {"$in": keys(max)}}}))
+                .expect("query");
+        assert!(agent_layer_plan(Some(&at_budget)).is_some());
+        for q in [
+            json!({"filter": {"agentInstanceKey": {"$in": keys(max + 1)}}}),
+            json!({"filter": {"tenantId": {"$in": keys(max + 1)}}}),
+            json!({"filter": {
+                "agentInstanceKey": {"$in": keys(max / 2 + 1)},
+                "processInstanceKey": {"$in": keys(max / 2 + 1)},
+            }}),
+        ] {
+            let q: models::AgentInstanceSearchQuery = serde_json::from_value(q).expect("query");
+            assert!(agent_layer_plan(Some(&q)).is_none());
         }
     }
 }
