@@ -3037,11 +3037,22 @@ impl ServerImpl {
         // set (hot ∪ cold across every replayed partition) and mark every Active
         // read row absent from it as Completed, then seed the gauge from the
         // reconciled (true) count.
-        let reconcile_candidates = store.active_instance_candidates();
+        //
+        // #3723: fail closed. Only partitions whose journal is replayed HERE are
+        // judged, and under Raft not even those: their authoritative state is
+        // restored asynchronously in `raft_bootstrap`, so a live set read now is
+        // incomplete and would retire running instances. The runtime sweep
+        // (`reconcile_orphans_once`) reconciles them once hosted.
+        let mut reconcile_candidates = store.active_instance_candidates();
         let mut live_keys: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
-        for journal in journals.iter() {
-            journal.collect_live_instance_keys(&mut live_keys);
+        let mut collected: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        if !raft_enabled() {
+            for journal in journals.iter() {
+                journal.collect_live_instance_keys(&mut live_keys);
+                collected.insert(journal.partition_id());
+            }
         }
+        reconcile_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
         // #1604: capture any cross-partition `Opening` subscriptions whose
         // canonical target partition did not durably receive the open before a
         // crash, and pre-register them on the publication gate BEFORE this
@@ -5718,6 +5729,40 @@ fn boot_gauge_plan(remote_mode: bool, live_total: usize) -> BootGaugePlan {
             apply_boot_delta: true,
             reconcile_adjusts_gauge: true,
         }
+    }
+}
+
+/// Whether an orphan-sweep candidate belongs to a partition whose live set the
+/// sweep collected (#3723). Keys embed their minting partition, so a candidate
+/// from a partition the sweep could not read (no engine handle this pass) is
+/// never judged against an incomplete live set and retired while still running.
+fn orphan_candidate_in_collected(key: Key, collected: &std::collections::BTreeSet<u64>) -> bool {
+    collected.contains(&nanobpmn_engine_core::partition_of(key))
+}
+
+/// `candidates` scoped to the partitions the sweep collected (#3723).
+fn scope_orphan_candidates(
+    candidates: Vec<Key>,
+    collected: &std::collections::BTreeSet<u64>,
+) -> Vec<Key> {
+    candidates
+        .into_iter()
+        .filter(|k| orphan_candidate_in_collected(*k, collected))
+        .collect()
+}
+
+#[cfg(test)]
+mod orphan_sweep_scope_tests {
+    use super::*;
+
+    #[test]
+    fn candidates_of_uncollected_partitions_are_never_retire_candidates() {
+        let k = |p: u64, l: u64| nanobpmn_engine_core::compose_key(p, l);
+        // Partition 1's handle was unavailable: only partitions 0 and 2 collected.
+        let collected: std::collections::BTreeSet<u64> = [0, 2].into_iter().collect();
+        let scoped = scope_orphan_candidates(vec![k(0, 5), k(1, 7), k(2, 9), k(3, 1)], &collected);
+        assert_eq!(scoped, vec![k(0, 5), k(2, 9)]);
+        assert!(scope_orphan_candidates(vec![k(1, 7)], &Default::default()).is_empty());
     }
 }
 
@@ -29369,10 +29414,16 @@ impl ServerImpl {
         // Every instance the engine still holds in any state (live plus
         // resident terminal shells awaiting their exported terminal).
         let mut resident: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
+        // #3723: the partitions whose live set was actually collected. A
+        // partition with no handle this sweep contributes NOTHING to `live`, so
+        // its running instances would look orphaned; candidates are scoped to
+        // collected partitions below (fail closed per partition).
+        let mut collected: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
         for p in 0..num {
             let Some(handle) = self.engine_handle_for(p) else {
                 continue;
             };
+            collected.insert(p);
             let (keys, held) = handle
                 .with(move |journal| {
                     let mut s = std::collections::BTreeSet::new();
@@ -29387,6 +29438,12 @@ impl ServerImpl {
             live.extend(keys);
             resident.extend(held);
         }
+        let mut sqlite_candidates = sqlite_candidates;
+        sqlite_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
+        let remote_candidates: Vec<Vec<Key>> = remote_candidates
+            .into_iter()
+            .map(|c| scope_orphan_candidates(c, &collected))
+            .collect();
         // Read each exporter queue AFTER `resident`: an empty queue then proves
         // every terminal enqueued before (incl. ones whose shell a snapshot
         // adoption evicted) has been applied to the index.

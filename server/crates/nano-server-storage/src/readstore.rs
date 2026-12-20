@@ -1661,6 +1661,15 @@ impl OrphanCandidates {
     pub fn is_empty(&self) -> bool {
         self.len() == 0
     }
+
+    /// Keeps only the candidates `keep` accepts (#3723): the orphan sweep
+    /// drops every key whose partition's live set it could not collect, so an
+    /// unavailable partition can never make its running instances look orphaned.
+    pub fn retain(&mut self, keep: impl Fn(Key) -> bool) {
+        for shard in &mut self.per_shard {
+            shard.retain(|k| keep(*k));
+        }
+    }
 }
 
 /// The rows `rows` yields from each shard, deduplicated by `key` and kept in
