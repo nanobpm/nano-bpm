@@ -3,7 +3,7 @@
 
 use super::{
     admit_listener_start, admit_recipient, admit_record, admit_registration, plan_chunk,
-    plan_recipient_teardown, truncate, RecipientTeardown,
+    plan_recipient_teardown, plan_scope_teardown_chunk, truncate, RecipientTeardown,
 };
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
@@ -187,4 +187,36 @@ fn teardown_admission_is_bounded_and_progresses() {
     assert!(admit_listener_start(spent, None, count));
     kani::cover!(count > 0 && !records);
     kani::cover!(count > 0 && registers);
+}
+
+/// #3559: `plan_scope_teardown_chunk` is total, takes at least one member
+/// when there is one (progress), and takes more than one only while their
+/// total fits the budget, so a scope-teardown chunk exceeds the budget only
+/// by a single oversized member. Bounded to 3 members.
+#[kani::proof]
+#[kani::unwind(5)]
+fn scope_teardown_chunk_fits_the_budget() {
+    let len: usize = kani::any();
+    kani::assume(len <= 3);
+    let bytes: [u64; 3] = [kani::any(), kani::any(), kani::any()];
+    let members = &bytes[..len];
+    let budget: u64 = kani::any();
+    let taken = plan_scope_teardown_chunk(members, budget);
+    assert!(taken <= len);
+    assert!(len == 0 || taken >= 1);
+    if taken > 1 {
+        let mut total: u128 = 0;
+        for b in &members[..taken] {
+            total += u128::from(*b);
+        }
+        assert!(total <= u128::from(budget));
+    }
+    if taken < len {
+        let mut total: u128 = 0;
+        for b in &members[..=taken] {
+            total += u128::from(*b);
+        }
+        assert!(total > u128::from(budget));
+    }
+    kani::cover!(taken > 1 && taken < len);
 }
