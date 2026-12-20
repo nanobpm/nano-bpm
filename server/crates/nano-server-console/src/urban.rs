@@ -628,19 +628,40 @@ const URBAN_PACKAGE_NAME: &str = "@nanobpm/urban";
 /// Pure predicate: is `version` (a `package.json` semver) at least `floor`?
 /// Build metadata (`+…`) is ignored; a pre-release (`-…`) ranks below its
 /// release per SemVer, so `0.107.6-rc.1` does not meet a `0.107.6` floor.
-/// `None` when it does not parse.
+/// `None` unless it is strict SemVer 2.0 (no leading zeros in numeric parts,
+/// non-empty `[0-9A-Za-z-]+` dot-separated pre-release/build identifiers).
 pub(crate) fn version_meets_floor(version: &str, floor: (u64, u64, u64)) -> Option<bool> {
+    fn numeric(s: &str) -> Option<u64> {
+        if s.is_empty()
+            || !s.bytes().all(|b| b.is_ascii_digit())
+            || (s.len() > 1 && s.starts_with('0'))
+        {
+            return None;
+        }
+        s.parse::<u64>().ok()
+    }
+    fn idents_ok(s: &str, pre: bool) -> bool {
+        s.split('.').all(|id| {
+            !id.is_empty()
+                && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                && !(pre && id.bytes().all(|b| b.is_ascii_digit()) && numeric(id).is_none())
+        })
+    }
     let v = version.trim().trim_start_matches('v');
-    let v = v.split('+').next()?;
+    let v = match v.split_once('+') {
+        Some((head, build)) if idents_ok(build, false) => head,
+        Some(_) => return None,
+        None => v,
+    };
     let (core, pre) = match v.split_once('-') {
-        Some((c, p)) if !p.is_empty() => (c, true),
+        Some((c, p)) if idents_ok(p, true) => (c, true),
         Some(_) => return None,
         None => (v, false),
     };
     let mut parts = core.split('.');
-    let major = parts.next()?.parse::<u64>().ok()?;
-    let minor = parts.next()?.parse::<u64>().ok()?;
-    let patch = parts.next()?.parse::<u64>().ok()?;
+    let major = numeric(parts.next()?)?;
+    let minor = numeric(parts.next()?)?;
+    let patch = numeric(parts.next()?)?;
     if parts.next().is_some() {
         return None;
     }
@@ -801,6 +822,16 @@ mod tests {
         assert_eq!(version_meets_floor("garbage", f), None);
         assert_eq!(version_meets_floor("0.107", f), None);
         assert_eq!(version_meets_floor("0.107.6.1", f), None);
+        for bad in [
+            "0.107.6+",
+            "0.107.7-a..b",
+            "0.107.7-!!",
+            "0.107.7-01",
+            "0.107.7+a..b",
+            "00.107.6",
+        ] {
+            assert_eq!(version_meets_floor(bad, f), None, "{bad}");
+        }
     }
 
     /// #3585: an installed toolkit below the floor is refused; at/above passes;
