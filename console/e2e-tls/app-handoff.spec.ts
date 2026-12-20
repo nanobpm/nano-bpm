@@ -210,6 +210,28 @@ test.describe("app-origin iframe handoff across two same-site HTTPS hosts", () =
     expect(own).toBe(200);
 
     const frame = await openApp(page, stack, "acme", "appX");
+    // The headers Chromium actually put on the wire, from the DevTools
+    // protocol. Playwright's `request.allHeaders()` falls back to the
+    // renderer's provisional headers for these no-cors requests from the app
+    // frame, which never include `Cookie` or `Sec-Fetch-*` (the network stack
+    // adds them), so read `requestWillBeSentExtraInfo` directly. The app frame
+    // is same-site, so it shares the page's session.
+    const cdp = await page.context().newCDPSession(page);
+    const sentTo = new Map<string, string>();
+    const wire = new Map<string, Record<string, string>>();
+    cdp.on("Network.requestWillBeSent", (e) => {
+      sentTo.set(e.requestId, `${e.request.method} ${e.request.url}`);
+    });
+    cdp.on("Network.requestWillBeSentExtraInfo", (e) => {
+      wire.set(e.requestId, e.headers as Record<string, string>);
+    });
+    await cdp.send("Network.enable");
+    const wireHeaders = (method: string, url: string) => {
+      for (const [id, key] of sentTo) {
+        if (key === `${method} ${url}` && wire.has(id)) return wire.get(id);
+      }
+      return undefined;
+    };
     // The frame's requests are cross-origin, so its script cannot read the
     // answers (CORS); read the response the gateway actually sent from the
     // network instead. Each request carries the console session cookie, so a
@@ -239,17 +261,21 @@ test.describe("app-origin iframe handoff across two same-site HTTPS hosts", () =
         { url, method },
       );
       const r = await sent;
+      expect(r.status(), `${method} ${url}`).toBe(401);
+      await expect
+        .poll(() => wireHeaders(method, url), {
+          message: `${method} ${url} wire headers`,
+        })
+        .toBeDefined();
+      const headers = wireHeaders(method, url) ?? {};
       expect(
-        await r.request().headerValue("cookie"),
+        headers["cookie"],
         `${method} ${url} carries the console session`,
       ).toContain("__Host-nano_session");
       // Chromium marks it as coming from the sibling app host.
-      expect(
-        await r.request().headerValue("sec-fetch-site"),
-        `${method} ${url}`,
-      ).toBe("same-site");
-      expect(r.status(), `${method} ${url}`).toBe(401);
+      expect(headers["sec-fetch-site"], `${method} ${url}`).toBe("same-site");
     }
+    await cdp.detach();
     // The refusal is per request: the console page is still signed in.
     expect(
       await page.evaluate(
