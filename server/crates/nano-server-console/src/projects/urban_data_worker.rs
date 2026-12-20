@@ -1458,6 +1458,17 @@ pub(super) async fn run_serve_op(
         if lease.revoked(&limiter.workers) {
             return Err(retired());
         }
+        // #3585: the toolkit can change while this op waited (turn,
+        // admission, teardown, reap). Re-check the version floor right before
+        // the spawn, and bind it to the identity being launched: if the
+        // toolkit changed between the fingerprint and the check, refuse.
+        if !crate::urban::urban_meets_data_min_version(urban)
+            || toolkit_fingerprint(urban, dir) != fingerprint
+        {
+            return Err(DataError::Gateway(
+                super::UPGRADE_URBAN_FOR_SERVE.to_string(),
+            ));
+        }
         use_.worker = Some(spawn_worker(urban, dir, fingerprint)?);
         #[cfg(test)]
         {
@@ -1703,6 +1714,45 @@ mod tests {
             "a deleted alias spawned a worker"
         );
         assert_eq!(spawn_count(&spawns), 0, "a deleted alias spawned a worker");
+    }
+
+    /// #3585: a toolkit downgraded below the floor while an op is queued
+    /// (here: parked on teardown capacity) is re-checked right before the
+    /// spawn, so the unhardened version is never launched.
+    #[tokio::test]
+    async fn toolkit_downgraded_while_queued_never_spawns() {
+        let dir = project("queued-downgrade");
+        let spawns = dir.join("spawns.txt");
+        let nm = dir.join("node_modules");
+        let pkg = nm.join("@nanobpm").join("urban");
+        std::fs::create_dir_all(&pkg).unwrap();
+        std::fs::create_dir_all(nm.join(".bin")).unwrap();
+        std::fs::write(pkg.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
+        let built = serve_stub(&dir, &spawns, 0);
+        let stub = nm.join(".bin").join("urban");
+        std::fs::rename(&built, &stub).unwrap();
+        let lim = DataGatewayLimiter::with_timeout(1, 8, std::time::Duration::from_secs(10));
+        let ticket = Reaping::new(&lim);
+        let l = lease(&lim, &dir).unwrap();
+        let req = serde_json::json!({"op":"schema"});
+        let op = super::run_serve_op(&lim, &stub, l, &req);
+        tokio::pin!(op);
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(100), &mut op)
+                .await
+                .is_err(),
+            "op did not park on teardown capacity"
+        );
+        std::fs::write(pkg.join("package.json"), r#"{"version":"0.107.5"}"#).unwrap();
+        drop(ticket);
+        let r = tokio::time::timeout(std::time::Duration::from_secs(5), op)
+            .await
+            .expect("op hung");
+        assert!(
+            matches!(&r, Err(DataError::Gateway(m)) if m.contains("0.107.6")),
+            "{r:?}"
+        );
+        assert_eq!(spawn_count(&spawns), 0, "a downgraded toolkit was spawned");
     }
 
     /// #1881: an alias deleted while its op waits for the project's turn

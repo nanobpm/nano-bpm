@@ -612,6 +612,9 @@ fn help_indicates_data(help: &str) -> bool {
 /// upgrade instruction rather than serving an unhardened datasource.
 pub(crate) const URBAN_DATA_MIN_VERSION: (u64, u64, u64) = (0, 107, 6);
 
+/// The toolkit's npm package name.
+const URBAN_PACKAGE_NAME: &str = "@nanobpm/urban";
+
 /// Pure predicate: is `version` (a `package.json` semver) at least `floor`?
 /// Build metadata (`+…`) is ignored; a pre-release (`-…`) ranks below its
 /// release per SemVer, so `0.107.6-rc.1` does not meet a `0.107.6` floor.
@@ -659,6 +662,20 @@ pub(crate) fn urban_toolkit_version(urban: &Path) -> ToolkitVersion {
     let parsed = std::fs::read(dir.join("package.json"))
         .ok()
         .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok());
+    // Only the toolkit's own package carries its version: a shim-resolved
+    // `node_modules/@nanobpm/urban` dir is recognized by path (and fails
+    // closed on bad metadata); an enclosing-manifest fallback counts only if
+    // it names itself `@nanobpm/urban`, so a wrapper script inside an app does
+    // not inherit the app's version.
+    let by_path = dir.ends_with(Path::new("@nanobpm").join("urban"));
+    let by_name = parsed
+        .as_ref()
+        .and_then(|v| v.get("name"))
+        .and_then(|v| v.as_str())
+        == Some(URBAN_PACKAGE_NAME);
+    if !by_path && !by_name {
+        return ToolkitVersion::Standalone;
+    }
     match parsed
         .as_ref()
         .and_then(|v| v.get("version"))
@@ -748,6 +765,27 @@ mod tests {
         let lone = lone_dir.join("lone-urban");
         std::fs::write(&lone, "#!/bin/sh\n").unwrap();
         assert!(urban_meets_data_min_version(&lone));
+        // A standalone wrapper inside an app never inherits the app's version.
+        let app = base.join("app");
+        let scripts = app.join("scripts");
+        std::fs::create_dir_all(&scripts).unwrap();
+        std::fs::write(
+            app.join("package.json"),
+            r#"{"name":"my-app","version":"0.1.0"}"#,
+        )
+        .unwrap();
+        let wrapper = scripts.join("urban");
+        std::fs::write(&wrapper, "#!/bin/sh\n").unwrap();
+        assert!(urban_meets_data_min_version(&wrapper));
+        // ...but a launcher inside the toolkit's own package is version-gated.
+        std::fs::write(
+            app.join("package.json"),
+            r#"{"name":"@nanobpm/urban","version":"0.107.5"}"#,
+        )
+        .unwrap();
+        assert!(!urban_meets_data_min_version(&wrapper));
+        std::fs::write(app.join("package.json"), r#"{"name":"@nanobpm/urban"}"#).unwrap();
+        assert!(!urban_meets_data_min_version(&wrapper));
         let _ = std::fs::remove_dir_all(&base);
     }
 
