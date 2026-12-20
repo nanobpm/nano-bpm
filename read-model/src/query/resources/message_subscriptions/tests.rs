@@ -298,6 +298,50 @@ fn unfiltered_candidate_reads_need_no_temporary_sort() {
     });
 }
 
+/// Settled-history reads (`instance_scoped_only`) on a start-heavy history
+/// are served by the instance-scoped partial indexes, filtered or not, so
+/// the excluded message-start rows are never walked to reach `LIMIT`.
+#[test]
+fn settled_history_reads_use_the_instance_scoped_partial_indexes() {
+    with_seeded(|c| {
+        for i in 0..2000i64 {
+            c.execute(
+                "INSERT INTO correlated_message_subscriptions (message_key, subscription_key, \
+                 instance_key, element_instance_key, element_id, message_name, correlation_key, \
+                 correlation_time_ms, partition_id) VALUES (?1, ?1, 0, 0, 'start', ?2, '', 0, 1)",
+                rusqlite::params![9000 + i, format!("msg{}", i % 4)],
+            )?;
+        }
+        c.execute_batch("ANALYZE")?;
+        let cases = [
+            (vec![], "qx_correlated_message_subscriptions_scoped"),
+            (
+                vec![Predicate::new(
+                    "messageName",
+                    Op::Eq,
+                    vec![Value::Text("msg1".into())],
+                )],
+                "qx_correlated_message_subscriptions_scoped_name",
+            ),
+        ];
+        for (preds, index) in cases {
+            let (sql, params) = candidate_sql(
+                &CORRELATED_MESSAGE_SUBSCRIPTIONS,
+                preds,
+                10,
+                Some(INSTANCE_SCOPED),
+            )?;
+            let plan = crate::query::read::explain(c, &sql, &params)?;
+            assert!(
+                crate::query::testing::plan_uses_index(&plan, index),
+                "{sql}: {plan:?}"
+            );
+        }
+        assert_eq!(correlations(c, vec![], N as usize, true)?.len(), N as usize);
+        Ok(())
+    });
+}
+
 #[test]
 fn high_partition_keys_are_matched_by_their_stored_bits() {
     with_seeded(|c| {

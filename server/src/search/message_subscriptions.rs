@@ -98,6 +98,23 @@ impl Pushed {
         }
     }
 
+    /// Total candidate values pinned across every field (an upper bound on
+    /// the `?` parameters the predicates bind, before the `LIMIT`).
+    fn value_count(&self) -> usize {
+        [
+            &self.message_key,
+            &self.subscription_key,
+            &self.process_instance_key,
+            &self.element_instance_key,
+            &self.element_id,
+            &self.message_name,
+            &self.correlation_key,
+        ]
+        .iter()
+        .map(|c| c.as_ref().map_or(0, Vec::len))
+        .fold(0, usize::saturating_add)
+    }
+
     /// The SQL predicates for `subscription_field` naming the
     /// subscription-key field of the target resource. `None` when a key
     /// filter admits no canonical key, so nothing can match.
@@ -281,7 +298,15 @@ impl ServerImpl {
         filter: Option<&models::MessageSubscriptionFilter>,
         history: SubscriptionHistory,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        self.matched_message_subscriptions_within(filter, history, usize::MAX)
+        let mut pushed = Pushed::open(filter);
+        // No search budget applies here, so a filter whose lists cannot be
+        // bound in one statement (with the `LIMIT` slot) is not an error:
+        // read unpinned and let the in-memory matcher (which always runs)
+        // apply the whole filter. Only the search routes reject it (400).
+        if pushed.value_count().saturating_add(1) > layer::MAX_CANDIDATE_PARAMS {
+            pushed = Pushed::default();
+        }
+        self.matched_with(filter, pushed, history, usize::MAX)
     }
 
     /// [`Self::matched_message_subscriptions`] under an explicit per-shard
@@ -294,7 +319,16 @@ impl ServerImpl {
         history: SubscriptionHistory,
         budget: usize,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        let pushed = Pushed::open(filter);
+        self.matched_with(filter, Pushed::open(filter), history, budget)
+    }
+
+    fn matched_with(
+        &self,
+        filter: Option<&models::MessageSubscriptionFilter>,
+        pushed: Pushed,
+        history: SubscriptionHistory,
+        budget: usize,
+    ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
         // A type filter that excludes a source skips its reads entirely, so
         // an over-budget source the filter can never return cannot fail the
         // search (the same matcher the row filter below applies).

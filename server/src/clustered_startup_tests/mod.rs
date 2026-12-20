@@ -9805,6 +9805,34 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
     };
     assert!(result.items.is_empty());
 
+    // A `messageName.$in` that fills the per-statement parameter bound
+    // (999 values, leaving no slot for `LIMIT`): the unbudgeted statistics
+    // read falls back to the in-memory matcher and still answers exactly,
+    // while the budgeted search route rejects it (400).
+    let mut names: Vec<String> = (0..998).map(|i| format!("other-{i}")).collect();
+    names.push("OrderPlaced".to_string());
+    let wide = models::MessageSubscriptionFilter {
+        message_name: Some(models::StringFilterProperty::AdvancedStringFilter(
+            models::AdvancedStringFilter {
+                dollar_in: Some(names),
+                ..models::AdvancedStringFilter::new()
+            },
+        )),
+        ..models::MessageSubscriptionFilter::new()
+    };
+    let matched = server
+        .matched_message_subscriptions(Some(&wide), SubscriptionHistory::Exclude)
+        .unwrap_or_else(|_| panic!("the statistics read must not reject a 999-value filter"));
+    assert_eq!(
+        matched.iter().filter(|e| !e.is_start_event).count(),
+        1,
+        "the in-memory matcher still applies the whole filter"
+    );
+    assert!(matches!(
+        server.matched_message_subscriptions_within(Some(&wide), SubscriptionHistory::Exclude, 100),
+        Err(crate::search::message_subscriptions::NarrowFilter::TooManyValues(_))
+    ));
+
     // Helper: run one filter and return how many rows it matches.
     async fn count(server: &ServerImpl, filter: models::MessageSubscriptionFilter) -> usize {
         let resp = server

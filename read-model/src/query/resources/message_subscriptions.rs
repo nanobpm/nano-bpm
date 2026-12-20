@@ -122,6 +122,22 @@ pub const INDEXES: &[IndexDecl] = &[
         HIST,
         &["message_name"],
     ),
+    // Settled-history reads exclude message-start correlations
+    // (`INSTANCE_SCOPED`) before the budget: these partial indexes hold only
+    // instance-scoped rows, so a start-heavy history is never walked to
+    // reach `LIMIT`, with or without a `messageName` pin.
+    partial(
+        "qx_correlated_message_subscriptions_scoped",
+        HIST,
+        &["element_instance_key"],
+        INSTANCE_SCOPED,
+    ),
+    partial(
+        "qx_correlated_message_subscriptions_scoped_name",
+        HIST,
+        &["message_name", "element_instance_key"],
+        INSTANCE_SCOPED,
+    ),
     index(
         "qx_correlated_message_subscriptions_correlation_key",
         HIST,
@@ -147,6 +163,20 @@ const fn index(
         table,
         columns,
         where_clause: None,
+    }
+}
+
+const fn partial(
+    name: &'static str,
+    table: &'static str,
+    columns: &'static [&'static str],
+    where_clause: &'static str,
+) -> IndexDecl {
+    IndexDecl {
+        name,
+        table,
+        columns,
+        where_clause: Some(where_clause),
     }
 }
 
