@@ -2191,6 +2191,24 @@ pub enum ClientFrame {
         partition: u64,
         incumbent_epoch: u64,
         accepted: bool,
+        /// The incumbent's node id (#3479 review), so the owner knows where to
+        /// send its [`HandoffReserved`] confirmation. Absent from an older
+        /// incumbent, which never waits for one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        incumbent_node: Option<u64>,
+    },
+    /// **Leadership hand-off — reservation confirmed (owner → incumbent).**
+    /// The owner durably recorded the hand-off promotion epoch `epoch`
+    /// (`incumbent_epoch + 1`) in its formed-epoch watermark (#3479 review).
+    /// The incumbent transfers the vote only after this arrives, so no
+    /// restart of the owner can let a fresh self-promotion reuse the epoch
+    /// the inherited lineage carries. Sent only to an incumbent advertising
+    /// [`cluster_join::FEATURE_HANDOFF_RESERVATION`].
+    #[serde(rename_all = "camelCase")]
+    HandoffReserved {
+        partition: u64,
+        epoch: u64,
+        requester_node: u64,
     },
     /// **Leadership hand-off — success (incumbent → owner).** The incumbent's
     /// `change_membership` committed the uniform config with the owner as the sole
@@ -2394,6 +2412,7 @@ impl ClientFrame {
             | Self::SolicitPromotions { .. }
             | Self::RequestHandoff { .. }
             | Self::HandoffAck { .. }
+            | Self::HandoffReserved { .. }
             | Self::HandoffComplete { .. }
             | Self::HandoffFailed { .. } => 0,
         }
