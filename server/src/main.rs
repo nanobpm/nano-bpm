@@ -1494,6 +1494,10 @@ enum CorrelateError {
     /// definite rejection, and not blindly retryable (a retry could correlate
     /// twice): an unknown outcome, answered as a 500.
     PartialCorrelation,
+    /// A synchronous correlation (#3454 review) that could not reach a target
+    /// partition while nothing correlated or may have applied anywhere: a
+    /// definite non-delivery, answered as a retryable 503 (never a 404).
+    CorrelationUndelivered,
 }
 
 /// The Zeebe message-buffering options of one publication (#1874, #1943):
@@ -1642,6 +1646,10 @@ impl std::fmt::Display for CorrelateError {
                 "the message correlation has an unknown outcome: a partition may have \
                  correlated it while another refused or failed; check the process \
                  instances before retrying",
+            ),
+            Self::CorrelationUndelivered => f.write_str(
+                "the message correlation could not reach every target partition and \
+                 nothing correlated; retry the correlation",
             ),
         }
     }
@@ -13875,6 +13883,9 @@ impl ServerImpl {
         // Whether a peer send this publication made had an ambiguous outcome
         // (a non-200 / failed reply after the frame left this node).
         let mut remote_ambiguous = false;
+        // Whether a fan-out target partition ended neither written by this
+        // node nor provably applied by a peer (#3454 review).
+        let mut unresolved_targets = false;
 
         if self.peers.has_peers() {
             let topology = self.engine.topology();
@@ -14111,8 +14122,12 @@ impl ServerImpl {
                                     res.status
                                 )
                             }
+                            // A pre-send failure (outbound-queue admission,
+                            // lane down) reached nobody: a known non-delivery
+                            // that leaves the partitions owed and retryable,
+                            // not an ambiguous outcome (#3454 review).
                             Err(e) => {
-                                ambiguous = true;
+                                ambiguous |= e.outcome_unknown();
                                 tracing::warn!("message fan-out to node {node} failed: {e}")
                             }
                         },
@@ -14127,6 +14142,7 @@ impl ServerImpl {
                 let all_resolved = target_partitions.iter().all(|p| {
                     completed.contains(p) || self.partition_write_node(*p) == topology.node_id
                 });
+                unresolved_targets = !all_resolved;
                 // No remote target (this node writes every target partition):
                 // the local correlate already applied the whole publish.
                 if all_resolved
@@ -14171,16 +14187,28 @@ impl ServerImpl {
         // A synchronous correlation must not answer success (nor 404) while
         // a target refused or failed: one partition may already have
         // correlated, so the outcome is unknown (#3454 review).
-        if synchronous_correlation_partial(
+        match synchronous_correlation_verdict(
             buffering.synchronous_correlation,
             local_failed,
             remote_ambiguous,
+            unresolved_targets,
+            correlated || instance.is_some(),
         ) {
-            tracing::warn!(
-                "message correlation: a target refused or failed after the correlation \
-                 was dispatched; answering an unknown outcome"
-            );
-            return Err(CorrelateError::PartialCorrelation);
+            SyncCorrelationVerdict::Settled => {}
+            SyncCorrelationVerdict::Unknown => {
+                tracing::warn!(
+                    "message correlation: a target refused, failed or was never checked \
+                     after the correlation was dispatched; answering an unknown outcome"
+                );
+                return Err(CorrelateError::PartialCorrelation);
+            }
+            SyncCorrelationVerdict::Undelivered => {
+                tracing::warn!(
+                    "message correlation: a target partition was never checked and nothing \
+                     correlated; answering a retryable error"
+                );
+                return Err(CorrelateError::CorrelationUndelivered);
+            }
         }
         Ok((message_key, instance))
     }
@@ -17718,7 +17746,10 @@ impl ServerImpl {
                     detail,
                 )));
             }
-            Err(e @ CorrelateError::SubscriptionOpenPending) => {
+            Err(
+                e @ (CorrelateError::SubscriptionOpenPending
+                | CorrelateError::CorrelationUndelivered),
+            ) => {
                 return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                     ProblemKind::Unavailable,
                     e.to_string(),
@@ -17947,7 +17978,10 @@ impl ServerImpl {
                     detail,
                 )));
             }
-            Err(e @ CorrelateError::SubscriptionOpenPending) => {
+            Err(
+                e @ (CorrelateError::SubscriptionOpenPending
+                | CorrelateError::CorrelationUndelivered),
+            ) => {
                 return Ok(Resp::Status503_TheServiceIsCurrentlyUnavailable(rejection(
                     ProblemKind::Unavailable,
                     e.to_string(),
@@ -38661,20 +38695,50 @@ fn message_key_of(events: &[Event]) -> Option<u64> {
     })
 }
 
-/// Whether a peer's `PublishMessage` reply body reports delivery (#3454):
-/// a correlated instance key, or [`PEER_MESSAGE_CORRELATED_FIELD`].
-/// Whether a synchronous correlation (#3454) ended with a target that refused
-/// or failed (locally, or a peer's ambiguous reply) after nothing answered it
-/// definitively: an unknown outcome, never a 200 with an earlier instance key
-/// or a 404 (#3454 review). A publication keeps its existing semantics.
-fn synchronous_correlation_partial(
+/// The verdict a synchronous correlation (#3454) answers once its fan-out ends.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SyncCorrelationVerdict {
+    /// Every target reached a definite outcome: answer the gathered result.
+    Settled,
+    /// A target refused or failed (or was never checked) after something may
+    /// have correlated: an unknown outcome (500), never a 200 or a 404.
+    Unknown,
+    /// A target was never checked and nothing correlated or may have applied
+    /// anywhere: a definite, retryable non-delivery (503), never a 404.
+    Undelivered,
+}
+
+/// Pure decision for a synchronous correlation's final verdict (#3454
+/// review). A publication (`synchronous_correlation == false`) keeps its
+/// existing semantics. `unresolved_targets`: a target partition neither this
+/// node wrote nor a peer provably applied (a failed dial, a pre-send queue
+/// failure, a non-leader 200 no-op). `correlated_any`: something correlated
+/// (locally or on a peer).
+fn synchronous_correlation_verdict(
     synchronous_correlation: bool,
     local_failed: bool,
     remote_ambiguous: bool,
-) -> bool {
-    synchronous_correlation && (local_failed || remote_ambiguous)
+    unresolved_targets: bool,
+    correlated_any: bool,
+) -> SyncCorrelationVerdict {
+    if !synchronous_correlation {
+        return SyncCorrelationVerdict::Settled;
+    }
+    if local_failed || remote_ambiguous {
+        return SyncCorrelationVerdict::Unknown;
+    }
+    if unresolved_targets {
+        return if correlated_any {
+            SyncCorrelationVerdict::Unknown
+        } else {
+            SyncCorrelationVerdict::Undelivered
+        };
+    }
+    SyncCorrelationVerdict::Settled
 }
 
+/// Whether a peer's `PublishMessage` reply body reports delivery (#3454):
+/// a correlated instance key, or [`PEER_MESSAGE_CORRELATED_FIELD`].
 fn peer_reply_correlated(body: Option<&serde_json::Value>) -> bool {
     body.is_some_and(|b| {
         b.get("correlatedInstanceKey")

@@ -446,8 +446,58 @@ async fn a_correlation_refused_after_an_authorized_catch_is_an_unknown_outcome()
 
 #[test]
 fn only_a_synchronous_correlation_reports_a_partial_outcome() {
-    assert!(!synchronous_correlation_partial(false, true, true));
-    assert!(!synchronous_correlation_partial(true, false, false));
-    assert!(synchronous_correlation_partial(true, true, false));
-    assert!(synchronous_correlation_partial(true, false, true));
+    use SyncCorrelationVerdict::{Settled, Unknown};
+    // A publication keeps its semantics whatever happened.
+    assert_eq!(
+        synchronous_correlation_verdict(false, true, true, true, true),
+        Settled
+    );
+    assert_eq!(
+        synchronous_correlation_verdict(true, false, false, false, false),
+        Settled
+    );
+    assert_eq!(
+        synchronous_correlation_verdict(true, false, false, false, true),
+        Settled
+    );
+    // A local failure or an ambiguous peer reply: unknown outcome.
+    assert_eq!(
+        synchronous_correlation_verdict(true, true, false, false, false),
+        Unknown
+    );
+    assert_eq!(
+        synchronous_correlation_verdict(true, false, true, false, false),
+        Unknown
+    );
+}
+
+/// #3454 review: a target never checked (a failed dial, a pre-send queue
+/// failure, a non-leader 200 no-op) must not yield a definitive 200 or 404.
+#[test]
+fn an_unchecked_target_never_settles_a_synchronous_correlation() {
+    use SyncCorrelationVerdict::{Undelivered, Unknown};
+    // Something correlated elsewhere: the unchecked partition may also
+    // have matched, so the outcome is unknown, never a 200.
+    assert_eq!(
+        synchronous_correlation_verdict(true, false, false, true, true),
+        Unknown
+    );
+    // Nothing correlated and nothing may have applied: a definite,
+    // retryable non-delivery, never a 404.
+    assert_eq!(
+        synchronous_correlation_verdict(true, false, false, true, false),
+        Undelivered
+    );
+}
+
+/// #3454 review: a pre-send peer failure (queue admission, lane down, a
+/// failed dial) reached nobody, so it must not mark the outcome ambiguous;
+/// a post-send failure must.
+#[test]
+fn only_a_post_send_peer_failure_is_ambiguous() {
+    use nano_server_raft::peer::PeerError;
+    assert!(!PeerError::NotSent.outcome_unknown());
+    assert!(!PeerError::Connect("refused".into()).outcome_unknown());
+    assert!(PeerError::Closed.outcome_unknown());
+    assert!(PeerError::Timeout.outcome_unknown());
 }
