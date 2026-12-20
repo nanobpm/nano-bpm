@@ -9563,10 +9563,12 @@ fn map_event_wait(r: &rusqlite::Row) -> rusqlite::Result<Option<EventWaitRow>> {
     }))
 }
 
-const MESSAGE_SUBSCRIPTION_COLS: &str = "subscription_key, instance_key, element_instance_key, \
+pub(crate) const MESSAGE_SUBSCRIPTION_COLS: &str = "subscription_key, instance_key, element_instance_key, \
      element_id, message_name, correlation_key, created_at_ms, business_id";
 
-fn map_message_subscription(r: &rusqlite::Row) -> rusqlite::Result<MessageSubscriptionRow> {
+pub(crate) fn map_message_subscription(
+    r: &rusqlite::Row,
+) -> rusqlite::Result<MessageSubscriptionRow> {
     Ok(MessageSubscriptionRow {
         subscription_key: r.get::<_, i64>(0)? as Key,
         instance_key: r.get::<_, i64>(1)? as Key,
@@ -9655,11 +9657,11 @@ fn map_message_start_subscription(
 }
 
 /// Column list for `correlated_message_subscriptions` selects.
-const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
+pub(crate) const CORRELATED_MESSAGE_SUBSCRIPTION_COLS: &str = "message_key, subscription_key, instance_key, element_instance_key, element_id, \
      message_name, correlation_key, correlation_time_ms, partition_id, business_id, \
      subscription_business_id, subscription_business_id_captured";
 
-fn map_correlated_message_subscription(
+pub(crate) fn map_correlated_message_subscription(
     r: &rusqlite::Row,
 ) -> rusqlite::Result<CorrelatedMessageSubscriptionRow> {
     Ok(CorrelatedMessageSubscriptionRow {
