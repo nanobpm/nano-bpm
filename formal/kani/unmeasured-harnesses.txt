@@ -1,7 +1,7 @@
 # Kani harnesses that predate the cost guard (#3764) and have no measured
 # peak RSS in README.md. This list only shrinks: measure a harness, record
 # "<n> MiB peak RSS" in its README Bound column, and delete it here.
-# max: 69
+# max: 65
 flow_arrivals_preserve_join_invariant
 job_index_resync_keeps_lockstep
 parallel_join_fires_only_when_every_flow_taken
@@ -30,12 +30,8 @@ completion_plan_total_and_sound
 escalation_plan_total_and_sound
 step_guard_total_and_exact
 step_budget_bounds_activations
-fanout_chunk_is_bounded_and_progresses
-fanout_byte_cap_fits_the_budget
 recipient_teardown_never_exceeds_the_budget
 teardown_admission_is_bounded_and_progresses
-fanout_capped_charge_matches_full_count
-tick_budget_is_shared_and_bounded
 message_start_instances_share_one_root
 listener_chain_order_is_a_grouped_permutation
 event_gateway_trigger_first_wins
