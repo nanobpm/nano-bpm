@@ -23245,6 +23245,50 @@ fn handoff_reservation_epoch_steps_past_formed_and_reuses_own_reservation() {
     );
 }
 
+#[test]
+fn handoff_reservation_is_reused_only_by_the_same_unfinished_handoff() {
+    use crate::{HandoffReservation as R, same_handoff_reservation as same};
+    let cur = |inc| R {
+        offered: 3,
+        incumbent_node: inc,
+        epoch: 0,
+    };
+    let prior = R {
+        offered: 3,
+        incumbent_node: Some(1),
+        epoch: 3,
+    };
+    // Retry of the same hand-off reuses it.
+    assert_eq!(same(Some(prior), cur(Some(1))), Some(3));
+    // A different incumbent offering the same epoch does not.
+    assert_eq!(same(Some(prior), cur(Some(2))), None);
+    // A different offer does not; an unknown incumbent never matches.
+    assert_eq!(
+        same(
+            Some(R {
+                offered: 2,
+                ..prior
+            }),
+            cur(Some(1))
+        ),
+        None
+    );
+    assert_eq!(
+        same(
+            Some(R {
+                incumbent_node: None,
+                ..prior
+            }),
+            cur(None)
+        ),
+        None
+    );
+    assert_eq!(same(None, cur(Some(1))), None);
+    // Successive hand-offs from different incumbents: the second steps past.
+    let own = same(Some(prior), cur(Some(2)));
+    assert_eq!(crate::handoff_reservation_epoch(3, Some(3), own), 4);
+}
+
 /// #3479 review: a requester that does not advertise
 /// `FEATURE_HANDOFF_RESERVATION` (a mixed-version cluster) cannot confirm its
 /// reservation, so the incumbent declines the hand-off rather than fall back
