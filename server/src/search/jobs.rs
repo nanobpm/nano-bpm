@@ -367,6 +367,62 @@ struct JobsRead {
     total: u64,
 }
 
+/// A keyset cursor to resolve inside its owning shard's snapshot: the
+/// cursor job's key and the search's matcher (a cursor row that no longer
+/// matches is rejected, never restarted from the first page).
+struct CursorAt<'a> {
+    key: u64,
+    matches: &'a dyn Fn(&readstore::JobRow) -> bool,
+}
+
+/// Why a job search read produced no page.
+#[derive(Debug)]
+enum JobsReadError {
+    /// The cursor job is gone or no longer matches the search.
+    BadCursor,
+    Store(ReadModelError),
+}
+
+impl From<ReadModelError> for JobsReadError {
+    fn from(e: ReadModelError) -> Self {
+        Self::Store(e)
+    }
+}
+
+/// The response for a failed read: a bad cursor or an exhausted row budget
+/// is the caller's to fix (400); anything else is a storage fault (500).
+fn read_failed(e: JobsReadError, cursor: Option<PageDirection>) -> apis::job::SearchJobsResponse {
+    use apis::job::SearchJobsResponse as Resp;
+    match e {
+        JobsReadError::BadCursor => {
+            let field = if cursor == Some(PageDirection::Before) {
+                "before"
+            } else {
+                "after"
+            };
+            Resp::Status400_TheProvidedDataIsNotValid(crate::invalid_cursor_problem(
+                &query::InvalidCursor { field },
+            ))
+        }
+        JobsReadError::Store(ReadModelError::RowBudgetExceeded { budget }) => {
+            Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
+                crate::ProblemKind::InvalidArgument,
+                format!(
+                    "this job search reads more than {budget} rows; narrow the filter, or page \
+                     with a cursor instead of a deep offset"
+                ),
+            ))
+        }
+        JobsReadError::Store(e) => {
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
+                "Job search failed",
+                500,
+                e.to_string(),
+            ))
+        }
+    }
+}
+
 /// The page a request asks for, in keyset terms.
 #[derive(Debug, PartialEq, Eq)]
 struct Window {
@@ -439,53 +495,84 @@ fn indexed_sort(sort: &[query::SortKey]) -> Option<Option<Sort>> {
 }
 
 impl ServerImpl {
-    /// The job rows for `keys`, in `keys` order, read in bounded chunks.
-    fn jobs_by_keys(&self, keys: &[u64]) -> Result<Vec<readstore::JobRow>, ReadModelError> {
-        let keys: Vec<i64> = keys.iter().map(|k| *k as i64).collect();
-        let mut by_key = std::collections::HashMap::new();
-        for (_, shard) in self.store.shards() {
-            for row in shard.with_read_conn(|c| jobs_on(c, &keys))? {
-                by_key.insert(row.key, row);
-            }
-        }
-        Ok(keys
-            .iter()
-            .filter_map(|k| by_key.remove(&(*k as u64)))
-            .collect())
-    }
-
     /// Phases 1 and 2 of `spec` over every shard. Each shard selects its
     /// keys, counts (`count`) and fetches its page rows inside ONE read
     /// snapshot, so the rows, the selection and the total agree.
+    ///
+    /// `cursor` is resolved inside its owning shard's snapshot (that shard
+    /// is read first) and the position it yields is reused for the other
+    /// shards, so an update to the cursor job between the request and the
+    /// read cannot shift the page. `skip_rows_on_more`: a shard whose page
+    /// overflows reads no rows (the fallback rejects that request).
     fn read_jobs(
         &self,
         spec: &QuerySpec,
         opts: ReadOptions,
         residual: &mut nanobpmn_read_model::query::conn::ResidualFn<'_>,
         count: Option<&[Predicate]>,
-    ) -> Result<JobsRead, ReadModelError> {
+        cursor: Option<CursorAt<'_>>,
+        skip_rows_on_more: bool,
+    ) -> Result<JobsRead, JobsReadError> {
         // Validate independent of the shard count (an observer has none).
         validate(&JOBS, spec)?;
+        let mut shards: Vec<_> = self.store.shards().into_iter().map(|(_, s)| s).collect();
+        let mut spec = spec.clone();
+        let mut pending = cursor;
+        if let Some(c) = &pending {
+            let key = c.key as i64;
+            let mut owner = None;
+            for (i, shard) in shards.iter().enumerate() {
+                if shard.with_read_conn(|conn| job_on(conn, key))?.is_some() {
+                    owner = Some(i);
+                    break;
+                }
+            }
+            let Some(owner) = owner else {
+                return Err(JobsReadError::BadCursor);
+            };
+            let first = shards.remove(owner);
+            shards.insert(0, first);
+        }
         let mut pages = Vec::new();
         let mut rows = std::collections::HashMap::new();
         let mut total = 0u64;
-        for (_, shard) in self.store.shards() {
-            let (page, shard_rows, n) = shard.with_read_conn(|conn| {
-                let page = select_page(conn, &JOBS, spec, opts, &mut *residual, |_, k| {
-                    Ok(k.to_vec())
-                })?;
-                let shard_rows = jobs_on(conn, &page.0.items)?;
-                let n = match count {
-                    Some(p) => count_on(conn, p)?,
-                    None => 0,
-                };
-                Ok((page, shard_rows, n))
-            })?;
+        for shard in shards {
+            let resolve = pending.take();
+            let (page, shard_rows, n) = shard
+                .with_read_conn(|conn| {
+                    if let Some(c) = resolve {
+                        // The cursor's position, read in the snapshot this page
+                        // is selected from.
+                        match job_on(conn, c.key as i64)?.filter(|r| (c.matches)(r)) {
+                            Some(row) => {
+                                spec.cursor = Some(Cursor {
+                                    sort_value: sort_value(&row, spec.sort.as_ref()),
+                                    key: row.key as i64,
+                                })
+                            }
+                            None => return Ok(None),
+                        }
+                    }
+                    let page = select_page(conn, &JOBS, &spec, opts, &mut *residual, |_, k| {
+                        Ok(k.to_vec())
+                    })?;
+                    let shard_rows = if skip_rows_on_more && page.0.has_more {
+                        Vec::new()
+                    } else {
+                        jobs_on(conn, &page.0.items)?
+                    };
+                    let n = match count {
+                        Some(p) => count_on(conn, p)?,
+                        None => 0,
+                    };
+                    Ok(Some((page, shard_rows, n)))
+                })?
+                .ok_or(JobsReadError::BadCursor)?;
             pages.push(page);
             rows.extend(shard_rows.into_iter().map(|r| (r.key, r)));
             total = total.saturating_add(n);
         }
-        let (page, stats) = merge_key_pages(&JOBS, spec, pages);
+        let (page, stats) = merge_key_pages(&JOBS, &spec, pages);
         Ok(JobsRead {
             page,
             stats,
@@ -571,9 +658,10 @@ impl ServerImpl {
                 stats,
                 rows: mut by_key,
                 ..
-            } = self
-                .read_jobs(&spec, opts, &mut residual, None)
-                .map_err(|_| ())?;
+            } = match self.read_jobs(&spec, opts, &mut residual, None, None, true) {
+                Ok(read) => read,
+                Err(e) => return Ok(read_failed(e, None)),
+            };
             if keys.has_more {
                 observe(&stats);
                 let fields: Vec<&str> = sort.iter().map(|k| k.field.as_str()).collect();
@@ -627,30 +715,15 @@ impl ServerImpl {
         // Keyset path. A cursor row must still exist and match the search: a
         // cursor this search could not have issued is rejected, never
         // restarted from the first page.
-        let mut cursor = None;
-        let mut direction = PageDirection::After;
-        if let Some((key, dir)) = window.cursor {
-            // A job's sort values never change, so the cursor position read
-            // here is the one the snapshot below sees.
-            let row = self
-                .jobs_by_keys(&[key])
-                .map_err(|_| ())?
-                .into_iter()
-                .next();
-            let Some(row) = row.filter(|r| matches(r)) else {
-                observe(&QueryStats::default());
-                return Ok(bad_cursor(dir));
-            };
-            cursor = Some(Cursor {
-                sort_value: sort_value(&row, layer_sort.as_ref()),
-                key: row.key as i64,
-            });
-            direction = dir;
-        }
+        let direction = window.cursor.map_or(PageDirection::After, |(_, d)| d);
+        let cursor_at = window.cursor.map(|(key, _)| CursorAt {
+            key,
+            matches: &matches,
+        });
         let spec = QuerySpec {
             predicates: predicates.clone(),
             sort: layer_sort,
-            cursor,
+            cursor: None,
             direction,
             limit: window.skip.saturating_add(window.limit),
         };
@@ -660,9 +733,13 @@ impl ServerImpl {
             stats,
             rows: mut by_key,
             total,
-        } = self
-            .read_jobs(&spec, opts, &mut residual, count)
-            .map_err(|_| ())?;
+        } = match self.read_jobs(&spec, opts, &mut residual, count, cursor_at, false) {
+            Ok(read) => read,
+            Err(e) => {
+                observe(&QueryStats::default());
+                return Ok(read_failed(e, window.cursor.map(|(_, d)| d)));
+            }
+        };
         let rows: Vec<readstore::JobRow> = page
             .items
             .iter()

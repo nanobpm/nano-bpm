@@ -3,7 +3,7 @@
 //! Probes run the read(s) the handler issues today.
 
 use nanobpmn_read_model::query::read::select_page;
-use nanobpmn_read_model::query::resources::jobs::{JOBS, job_on};
+use nanobpmn_read_model::query::resources::jobs::{JOBS, jobs_on};
 use nanobpmn_read_model::query::{QuerySpec, ReadOptions, RowBudget, compile, rusqlite};
 
 use super::{PAGE, SEARCH_BUDGET_MS, SearchRoute, outcome};
@@ -34,13 +34,8 @@ pub const ROUTES: &[SearchRoute] = &[SearchRoute {
                     &spec,
                     opts,
                     |_, _, _| Ok(true),
-                    |c, keys| {
-                        let mut rows = Vec::with_capacity(keys.len());
-                        for k in keys {
-                            rows.extend(job_on(c, *k)?);
-                        }
-                        Ok(rows)
-                    },
+                    // The handler's batched row fetch.
+                    jobs_on,
                 )?;
                 let q = compile(&JOBS, &QuerySpec::default(), None, i64::MAX as usize)?;
                 let total: i64 = c.query_row(

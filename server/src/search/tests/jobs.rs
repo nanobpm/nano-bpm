@@ -454,3 +454,38 @@ fn combined_filter_lists_over_the_bind_cap_go_residual() {
     );
     assert_eq!(p.predicates.len(), 2);
 }
+
+/// A read that exhausts the row budget is the caller's to fix (narrow the
+/// filter, or use a cursor): 400, never 500/501. A storage fault stays 500,
+/// and a vanished cursor row is the cursor's own 400 in its direction.
+#[test]
+fn read_failures_map_to_the_declared_statuses() {
+    let budget = JobsReadError::Store(ReadModelError::RowBudgetExceeded { budget: 3 });
+    match read_failed(budget, None) {
+        Resp::Status400_TheProvidedDataIsNotValid(p) => {
+            assert!(format!("{p:?}").contains("cursor"), "{p:?}");
+        }
+        other => panic!("row budget: {other:?}"),
+    }
+    let fault = JobsReadError::Store(ReadModelError::UnknownField {
+        resource: "jobs",
+        field: "x".into(),
+    });
+    assert!(matches!(
+        read_failed(fault, None),
+        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(_)
+    ));
+    for dir in [PageDirection::After, PageDirection::Before] {
+        match read_failed(JobsReadError::BadCursor, Some(dir)) {
+            Resp::Status400_TheProvidedDataIsNotValid(p) => {
+                let field = if dir == PageDirection::After {
+                    "after"
+                } else {
+                    "before"
+                };
+                assert!(format!("{p:?}").contains(field), "{p:?}");
+            }
+            other => panic!("bad cursor: {other:?}"),
+        }
+    }
+}

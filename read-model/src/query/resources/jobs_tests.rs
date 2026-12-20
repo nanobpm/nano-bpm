@@ -49,7 +49,9 @@ fn seed(c: &Connection) -> rusqlite::Result<()> {
                 state_code(STATES[next() % STATES.len()]),
                 texts[next() % texts.len()],
                 ["7", "8", "07"][next() % 3],
-                (next() % 4) as i64 * 1000,
+                // Negative timestamps (a corrupt row) read clamped to 0: the SQL
+                // order must agree with that clamp, ties included.
+                (next() % 4) as i64 * 1000 - 1000,
             ],
         )?;
     }

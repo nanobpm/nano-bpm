@@ -88,13 +88,19 @@ pub const JOBS: ResourceDecl = ResourceDecl {
         // comparison cannot express, so the matcher decides it.
         FieldDecl {
             name: "creationTime",
-            column: "created_at_ms",
+            // Clamped as `map_job` reads it, so the SQL order, the index and
+            // a cursor's position (taken from the mapped row) all agree.
+            column: CREATED_AT_SORT,
             ty: ColumnType::Integer,
             ops: &[],
             sortable: true,
         },
     ],
 };
+
+/// `created_at_ms` as `crate::store::map_job` reads it: a negative stored
+/// value is clamped to 0.
+const CREATED_AT_SORT: &str = "MAX(created_at_ms, 0)";
 
 /// The family's searchable resources.
 pub const RESOURCES: &[ResourceDecl] = &[JOBS];
@@ -158,7 +164,7 @@ pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_jobs_created",
         table: "jobs",
-        columns: &["created_at_ms", "(key < 0)", "key"],
+        columns: &[CREATED_AT_SORT, "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
