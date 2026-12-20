@@ -2550,6 +2550,13 @@ pub struct ServerImpl {
     /// review finding). Orphans of the failed partition are retained until the
     /// next boot retries recovery and the sweep.
     gc_recovery_incomplete: Arc<AtomicBool>,
+    /// #3723: whether every hosted partition's live set is authoritative, so
+    /// the read-model orphan sweep may judge rows against it. `true` from
+    /// construction without Raft (the journals were replayed synchronously);
+    /// under Raft it is set only at the end of a `raft_bootstrap` in which every
+    /// member hosted successfully. Until then the sweep is a no-op, so a
+    /// pending or failed recovery can never retire running instances.
+    orphan_sweep_authoritative: Arc<AtomicBool>,
     /// How the per-job activation lock is replicated ([`ActivationPolicy`], from
     /// `NANOBPMN_REPLICATE_ACTIVATION`). Resolved once at startup; the per-partition
     /// answer is [`Self::replicate_activation_for`].
@@ -3461,6 +3468,7 @@ impl ServerImpl {
             raft_replicas: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
             spill_config,
             gc_recovery_incomplete: Arc::new(AtomicBool::new(false)),
+            orphan_sweep_authoritative: Arc::new(AtomicBool::new(!raft_enabled())),
             activation_policy,
             activation_guards,
             lease_digest,
@@ -5751,20 +5759,25 @@ fn scope_orphan_candidates(
         .collect()
 }
 
-#[cfg(test)]
-mod orphan_sweep_scope_tests {
-    use super::*;
-
-    #[test]
-    fn candidates_of_uncollected_partitions_are_never_retire_candidates() {
-        let k = |p: u64, l: u64| nanobpmn_engine_core::compose_key(p, l);
-        // Partition 1's handle was unavailable: only partitions 0 and 2 collected.
-        let collected: std::collections::BTreeSet<u64> = [0, 2].into_iter().collect();
-        let scoped = scope_orphan_candidates(vec![k(0, 5), k(1, 7), k(2, 9), k(3, 1)], &collected);
-        assert_eq!(scoped, vec![k(0, 5), k(2, 9)]);
-        assert!(scope_orphan_candidates(vec![k(1, 7)], &Default::default()).is_empty());
-    }
+/// Whether the runtime orphan sweep may run (#3723): only once every hosted
+/// partition's live set is authoritative, no member recovery failed, and the
+/// node is quiescent.
+fn orphan_sweep_admitted(
+    authoritative: bool,
+    recovery_incomplete: bool,
+    processing: usize,
+) -> bool {
+    authoritative && !recovery_incomplete && processing == 0
 }
+
+/// The gauge delta for `restored` rows healed back to `Active` (#3723), the
+/// inverse of [`reconcile_inflight_delta`].
+fn restore_inflight_delta(adjusts_gauge: bool, restored: usize) -> i64 {
+    -reconcile_inflight_delta(adjusts_gauge, restored)
+}
+
+#[cfg(test)]
+mod orphan_sweep_scope_tests;
 
 /// The gauge delta for `reconciled` retired orphan rows (#2634), per
 /// [`BootGaugePlan::reconcile_adjusts_gauge`].
@@ -26228,6 +26241,11 @@ impl ServerImpl {
             // member failed to host (its live set would not be authoritative).
             server.gc_offheap_orphans_once().await;
 
+            // #3723: every hosted member is now recovered, so the hosted live
+            // sets are authoritative. Run the boot repair deferred from
+            // construction, then admit the runtime orphan sweep.
+            server.settle_raft_orphan_reconcile().await;
+
             // #933: re-arm the process-local `retryBackOff` wakes only NOW,
             // after every hosted member restored its durable Raft snapshot — a
             // scan at spawn time races this bootstrap and would miss deadlines
@@ -29389,36 +29407,49 @@ impl ServerImpl {
     /// add the exporter uses, so a genuinely in-flight completion that races the
     /// sweep (idempotent under the read model's `WHERE state = 0` guard) can never
     /// double-count. Returns the number of rows reconciled.
-    async fn reconcile_orphans_once(&self) -> usize {
-        if self.processing.load(Ordering::Relaxed) != 0 {
-            return 0;
+    /// #3723: once Raft bootstrap has hosted every member, heal rows an earlier
+    /// sweep retired as `Completed` while the engine still runs them (the boot
+    /// repair construction defers under Raft), then admit the orphan sweep.
+    /// A failed member recovery leaves the sweep barred and skips the repair.
+    async fn settle_raft_orphan_reconcile(&self) {
+        if self.gc_recovery_incomplete.load(Ordering::Relaxed) {
+            tracing::error!(
+                "read-model reconcile disabled: a hosted partition's recovery failed at boot, \
+                 so its live set is not authoritative (#3723)"
+            );
+            return;
         }
-        // #2634: snapshot the remote indexes' candidates BEFORE collecting the
-        // live set, so a key created after this point is never retired.
-        let remote_indexes: Vec<RemoteInflight> = self
-            .remote_inflight_indexes
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .clone();
-        let remote_candidates: Vec<Vec<Key>> =
-            remote_indexes.iter().map(|(i, _)| i.candidates()).collect();
-        // Resident keys only matter to a remote index: skip collecting them
-        // (a full B-tree per sweep, on each engine actor) in sqlite/tee mode.
-        let want_resident = !remote_indexes.is_empty();
-        // #3106: likewise capture the SQLite Active candidates BEFORE the live
-        // set, so a row a concurrent snapshot-adoption reconcile inserts after
-        // this point (a new running instance) is never retired as an orphan.
-        let sqlite_candidates = self.store.active_instance_candidates();
+        let (live, _, _) = self.collect_hosted_live_sets(false).await;
+        let restored = self.store.restore_live_completed(&live);
+        if restored > 0 {
+            let adjusts = !self.inflight_remote_owned.load(Ordering::Relaxed);
+            inflight_saturating_add_signed(
+                &self.inflight,
+                restore_inflight_delta(adjusts, restored),
+            );
+            tracing::info!(
+                restored,
+                "read-model reconcile: restored engine-live instances wrongly retired as Completed"
+            );
+        }
+        self.orphan_sweep_authoritative
+            .store(true, Ordering::Relaxed);
+    }
+
+    /// The live (and, if `want_resident`, resident) instance keys of every
+    /// partition this node hosts, plus the partitions actually collected.
+    async fn collect_hosted_live_sets(
+        &self,
+        want_resident: bool,
+    ) -> (
+        std::collections::BTreeSet<Key>,
+        std::collections::BTreeSet<Key>,
+        std::collections::BTreeSet<u64>,
+    ) {
         let num = self.engine.topology().num_partitions;
-        let mut live: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
-        // Every instance the engine still holds in any state (live plus
-        // resident terminal shells awaiting their exported terminal).
-        let mut resident: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
-        // #3723: the partitions whose live set was actually collected. A
-        // partition with no handle this sweep contributes NOTHING to `live`, so
-        // its running instances would look orphaned; candidates are scoped to
-        // collected partitions below (fail closed per partition).
-        let mut collected: std::collections::BTreeSet<u64> = std::collections::BTreeSet::new();
+        let mut live = std::collections::BTreeSet::new();
+        let mut resident = std::collections::BTreeSet::new();
+        let mut collected = std::collections::BTreeSet::new();
         for p in 0..num {
             let Some(handle) = self.engine_handle_for(p) else {
                 continue;
@@ -29438,6 +29469,37 @@ impl ServerImpl {
             live.extend(keys);
             resident.extend(held);
         }
+        (live, resident, collected)
+    }
+
+    async fn reconcile_orphans_once(&self) -> usize {
+        if !orphan_sweep_admitted(
+            self.orphan_sweep_authoritative.load(Ordering::Relaxed),
+            self.gc_recovery_incomplete.load(Ordering::Relaxed),
+            self.processing.load(Ordering::Relaxed),
+        ) {
+            return 0;
+        }
+        // #2634: snapshot the remote indexes' candidates BEFORE collecting the
+        // live set, so a key created after this point is never retired.
+        let remote_indexes: Vec<RemoteInflight> = self
+            .remote_inflight_indexes
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let remote_candidates: Vec<Vec<Key>> =
+            remote_indexes.iter().map(|(i, _)| i.candidates()).collect();
+        // Resident keys only matter to a remote index: skip collecting them
+        // (a full B-tree per sweep, on each engine actor) in sqlite/tee mode.
+        let want_resident = !remote_indexes.is_empty();
+        // #3106: likewise capture the SQLite Active candidates BEFORE the live
+        // set, so a row a concurrent snapshot-adoption reconcile inserts after
+        // this point (a new running instance) is never retired as an orphan.
+        let sqlite_candidates = self.store.active_instance_candidates();
+        // #3723: a partition with no handle this sweep contributes NOTHING to
+        // `live`, so its running instances would look orphaned; candidates are
+        // scoped to the collected partitions below (fail closed per partition).
+        let (live, resident, collected) = self.collect_hosted_live_sets(want_resident).await;
         let mut sqlite_candidates = sqlite_candidates;
         sqlite_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
         let remote_candidates: Vec<Vec<Key>> = remote_candidates

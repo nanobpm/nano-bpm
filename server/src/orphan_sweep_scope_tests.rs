@@ -1,0 +1,40 @@
+//! #3723: the read-model orphan sweep judges only authoritative live sets.
+
+use super::*;
+
+#[test]
+fn candidates_of_uncollected_partitions_are_never_retire_candidates() {
+    let k = |p: u64, l: u64| nanobpmn_engine_core::compose_key(p, l);
+    // Partition 1's handle was unavailable: only partitions 0 and 2 collected.
+    let collected: std::collections::BTreeSet<u64> = [0, 2].into_iter().collect();
+    let scoped = scope_orphan_candidates(vec![k(0, 5), k(1, 7), k(2, 9), k(3, 1)], &collected);
+    assert_eq!(scoped, vec![k(0, 5), k(2, 9)]);
+    assert!(scope_orphan_candidates(vec![k(1, 7)], &Default::default()).is_empty());
+}
+
+#[test]
+fn sweep_is_barred_until_recovery_is_authoritative() {
+    // Raft bootstrap still pending (delayed): not authoritative yet.
+    assert!(!orphan_sweep_admitted(false, false, 0));
+    // A member failed to host (failed bootstrap): barred even if settled.
+    assert!(!orphan_sweep_admitted(true, true, 0));
+    assert!(!orphan_sweep_admitted(false, true, 0));
+    // Not quiescent.
+    assert!(!orphan_sweep_admitted(true, false, 1));
+    // Recovered and quiescent.
+    assert!(orphan_sweep_admitted(true, false, 0));
+}
+
+#[test]
+fn restore_delta_inverts_reconcile_delta() {
+    for adjusts in [false, true] {
+        for n in [0usize, 1, 7] {
+            assert_eq!(
+                restore_inflight_delta(adjusts, n),
+                -reconcile_inflight_delta(adjusts, n)
+            );
+        }
+    }
+    assert_eq!(restore_inflight_delta(true, 3), 3);
+    assert_eq!(restore_inflight_delta(false, 3), 0);
+}
