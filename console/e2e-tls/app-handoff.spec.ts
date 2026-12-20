@@ -21,7 +21,12 @@
 // - a request the app frame makes to the console host's API carries the
 //   console session cookie (the hosts are same-site, the cookie is Lax), and
 //   the gateway refuses it (401), asserted on the network response the
-//   gateway sent, not on a browser CORS error (#3648).
+//   gateway sent, not on a browser CORS error (#3648);
+// - the app origin serves no API: `/v2` is 404 there, even from the
+//   authenticated app frame (#3746);
+// - signing out of the console revokes the frame's app session (#3746);
+// - a bookmarked hash-routed deep link (`/console/app-view/<app>/#/route`)
+//   keeps its fragment through the handoff (#3746).
 
 import {
   expect,
@@ -283,5 +288,63 @@ test.describe("app-origin iframe handoff across two same-site HTTPS hosts", () =
         me,
       ),
     ).toBe(200);
+  });
+  test("the app origin serves no API, even to the authenticated frame", async ({
+    page,
+  }) => {
+    await signIn(page, stack);
+    const frame = await openApp(page, stack, "acme", "appApi");
+    expect(await frameGet(frame, "/console/app-view/acme/probe")).toEqual(
+      PAST_THE_GATE,
+    );
+    for (const path of ["/v2/authentication/me", "/v2/topology"]) {
+      expect((await frameGet(frame, path)).status, path).toBe(404);
+    }
+  });
+
+  test("signing out of the console revokes the app frame's access", async ({
+    page,
+  }) => {
+    await signIn(page, stack);
+    const frame = await openApp(page, stack, "acme", "appOut");
+    expect(await frameGet(frame, "/console/app-view/acme/probe")).toEqual(
+      PAST_THE_GATE,
+    );
+    const status = await page.evaluate(async () => {
+      const r = await fetch("/console/auth/logout", {
+        method: "POST",
+        headers: { Accept: "application/json" },
+      });
+      return r.status;
+    });
+    expect(status).toBe(204);
+    // The app cookie is still held by the browser; the gateway no longer
+    // honours it, because the console session it was issued from is gone.
+    expect((await frameGet(frame, "/console/app-view/acme/probe")).status).toBe(
+      401,
+    );
+  });
+
+  test("a bookmarked hash-routed deep link keeps its fragment through the handoff", async ({
+    page,
+  }) => {
+    await signIn(page, stack);
+    const consoleOrigin = stack.proxy.originOf(CONSOLE_HOST);
+    const appOrigin = stack.proxy.originOf(APP_HOST);
+    await page.evaluate((src) => {
+      const f = document.createElement("iframe");
+      f.id = "appDeep";
+      f.src = src;
+      document.body.appendChild(f);
+    }, `${consoleOrigin}/console/app-view/acme/#/orders/42`);
+    const handle = await page.waitForSelector("#appDeep");
+    const frame = await handle.contentFrame();
+    if (!frame) throw new Error("iframe appDeep has no frame");
+    await expect
+      .poll(() => frame.url(), { timeout: 20_000 })
+      .toBe(`${appOrigin}/console/app-view/acme/#/orders/42`);
+    expect(await frameGet(frame, "/console/app-view/acme/probe")).toEqual(
+      PAST_THE_GATE,
+    );
   });
 });

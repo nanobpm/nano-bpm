@@ -22,6 +22,9 @@ What `app-handoff.spec.ts` checks (https://github.com/nanobpm/nano-bpm/issues/35
 - the cookie survives: a second handoff in a new iframe keeps its value and stays authenticated, and the same request without it is refused;
 - two first-time handoffs started at once, with no app cookie yet, both land authenticated under one cookie.
 - a request the app frame makes to the console host's API carries the console session cookie (same-site, `SameSite=Lax`) and the gateway refuses it (401); the test reads the gateway's response from the network, not a browser CORS error (https://github.com/nanobpm/nano-bpm/issues/3648).
+- the app origin serves no API: `/v2` is 404 there, even from the authenticated app frame;
+- signing out of the console (`POST /console/auth/logout`) revokes the frame's app session: the cookie the browser still holds is refused (401);
+- a bookmarked hash-routed deep link (`/console/app-view/<app>/#/route` on the console host) lands on the app host with its fragment intact (https://github.com/nanobpm/nano-bpm/issues/3746).
 
 ## Running it
 
