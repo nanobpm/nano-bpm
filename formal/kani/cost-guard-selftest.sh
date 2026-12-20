@@ -77,6 +77,16 @@ expect_fail "repeated label" "20 GiB peak RSS is not under"
 # ...and an unlabelled shared segment still faces the cap.
 sed_readme 's/a: 12 MiB peak RSS; a: 20 GiB peak RSS;/a: 12 MiB peak RSS; group total 12000 MiB peak RSS;/'
 expect_fail "labelled group shared segment" "12000 MiB peak RSS is not under"
+# ...and a formatted shared number is rejected, not skipped.
+sed_readme 's/group total 12000 MiB/group total 10,000 MiB/'
+expect_fail "labelled group shared formatted" "unsupported number formatting"
+sed_readme 's/group total 10,000 MiB/group total 1e4 MiB/'
+expect_fail "labelled group shared scientific" "unsupported number formatting"
+
+# Grandfathered members without own measurements: shared cost still capped.
+setup; sed_readme '/^| `b` /d'; sed_readme 's/^| `a` | `f.rs` | p | .*/| `a` \/ `b` | `f.rs` | p | a: unmeasured; b: unmeasured; group total 12000 MiB peak RSS |/'
+printf '# max: 3\na\nb\nc\n' >"$tmp/allow"; cp "$tmp/allow" "$tmp/base"
+expect_fail "grandfathered group shared over cap" "12000 MiB peak RSS is not under"
 
 # An empty (but read) base list still forbids every exemption.
 setup; : >"$tmp/base"

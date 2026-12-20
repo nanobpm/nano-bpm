@@ -110,11 +110,19 @@ for h in "${harnesses[@]}"; do
   # underscore before it, or a digit group split by whitespace, means
   # unsupported formatting ("10,000", "10 000", "1e4", "1E+4"), which is an error
   # rather than a suffix silently parsed as "000 MiB".
-  if perl -ne 'exit 0 if /(?:[A-Za-z,+_-]|[0-9]\s+)(?<![0-9.])[0-9]+(?:\.[0-9]+)? ?(?:MiB|GiB) peak RSS/; exit 1' <<<"$bound"; then
+  if perl -ne 'exit 0 if /(?:[A-Za-z,+_-]|[0-9]\s+)(?<![0-9.])[0-9]+(?:\.[0-9]+)? ?(?:MiB|GiB) peak RSS/; exit 1' <<<"${bound//$'\n'/;}"; then
     err "$h: README Bound column records a peak RSS with unsupported number formatting; write plain digits (e.g. \"10000 MiB peak RSS\")"
     continue
   fi
   mapfile -t ms < <(grep -oE '(^|[^0-9.,])[0-9]+(\.[0-9]+)? ?(MiB|GiB) peak RSS' <<<"$bound" | sed -E 's/^[^0-9]//' || true)
+  # The cap applies to every measurement in the cell, own or shared, even when
+  # this harness itself is grandfathered (unmeasured) and so has none of its own.
+  for m in "${ms[@]+"${ms[@]}"}"; do
+    num="${m%% *}"; num="${num%MiB*}"; num="${num%GiB*}"
+    mib="$(awk -v n="$num" -v u="$m" 'BEGIN { printf "%d", (u ~ /GiB/) ? n * 1024 : n }')"
+    [[ "$mib" -lt "$cap_mib" ]] ||
+      err "$h: recorded peak RSS $m is not under the ${cap_mib} MiB cap; shrink the bound"
+  done
   if ! grep -qE '(^|[^0-9.,])[0-9]+(\.[0-9]+)? ?(MiB|GiB) peak RSS' <<<"$own"; then
     is_grandfathered "$h" ||
       err "$h: README Bound column records no measured peak RSS (\"<n> MiB peak RSS\"); run formal/kani/check.sh $h and record it"
@@ -122,12 +130,6 @@ for h in "${harnesses[@]}"; do
   fi
   is_grandfathered "$h" &&
     err "$h: now records a peak RSS; remove it from formal/kani/unmeasured-harnesses.txt"
-  for m in "${ms[@]}"; do
-    num="${m%% *}"; num="${num%MiB*}"; num="${num%GiB*}"
-    mib="$(awk -v n="$num" -v u="$m" 'BEGIN { printf "%d", (u ~ /GiB/) ? n * 1024 : n }')"
-    [[ "$mib" -lt "$cap_mib" ]] ||
-      err "$h: recorded peak RSS $m is not under the ${cap_mib} MiB cap; shrink the bound"
-  done
 done
 
 for g in "${grandfathered[@]}"; do
