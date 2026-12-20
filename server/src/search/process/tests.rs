@@ -486,3 +486,31 @@ async fn unfiltered_cursor_walk_start_runs_on_the_layer() {
     assert!(r.page.has_more_total_items);
     assert_eq!(r.page.total_items, 3);
 }
+
+/// A row selected by phase 1 that changes between selection and fetch (e.g.
+/// an ACTIVE instance completes) no longer matches: the page is abandoned to
+/// the reference instead of returning an item outside its filter.
+#[test]
+fn fetch_selected_refuses_a_row_that_stopped_matching() {
+    // key -> state as seen at fetch time; key 2 completed after selection.
+    let fetched = |k: u64| Some((k, if k == 2 { "COMPLETED" } else { "ACTIVE" }));
+    let active = |r: &(u64, &str)| r.1 == "ACTIVE";
+    assert_eq!(fetch_selected(&[1, 2, 3], fetched, active), None);
+}
+
+/// A row deleted between selection and fetch must not silently shorten the
+/// page: the page is abandoned to the reference.
+#[test]
+fn fetch_selected_refuses_a_row_deleted_after_selection() {
+    let fetched = |k: u64| (k != 2).then_some(k);
+    assert_eq!(fetch_selected(&[1, 2, 3], fetched, |_| true), None);
+}
+
+/// Unchanged rows come back in selection order.
+#[test]
+fn fetch_selected_keeps_selection_order_when_nothing_changed() {
+    assert_eq!(
+        fetch_selected(&[3, 1, 2], Some, |_: &u64| true),
+        Some(vec![3, 1, 2])
+    );
+}

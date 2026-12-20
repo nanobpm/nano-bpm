@@ -122,25 +122,67 @@ pub const RESOURCES: &[ResourceDecl] = &[PROCESS_INSTANCES, PROCESS_DEFINITIONS]
 /// Indexes the family's fields need; applied idempotently at store open.
 /// `processDefinitionKey` and `state` are served by the schema's
 /// `idx_process_instances_definition` / `idx_process_instances_state`.
+///
+/// Every sort the layer can compile is served end to end by an index, so a
+/// page reads `LIMIT` rows instead of sorting a whole equal-value group: the
+/// layer orders by `<sort> <dir>, (key < 0) <key_dir>, key <key_dir>` (engine
+/// keys are `u64` stored as `i64`). A sorted scan whose key tie-break runs
+/// *with* the sort direction (ascending forward, descending backward) reads
+/// the `(col, (key < 0), key)` index; one whose tie-break runs *against* it
+/// (descending forward, ascending backward) reads the `(col DESC, …)` twin.
+/// The unsorted default order reads `qx_*_unsigned_key`. Pinned by
+/// `every_sort_and_page_direction_reads_an_index_without_sorting` in
+/// `tests/query_process.rs`.
 pub const INDEXES: &[IndexDecl] = &[
+    IndexDecl {
+        name: "qx_process_instances_unsigned_key",
+        table: "process_instances",
+        columns: &["(key < 0)", "key"],
+        where_clause: None,
+    },
+    // Also serves the `processDefinitionId` filter (leading column).
     IndexDecl {
         name: "qx_process_instances_definition_id",
         table: "process_instances",
-        columns: &["process_definition_id"],
+        columns: &["process_definition_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_definition_id_desc",
+        table: "process_instances",
+        columns: &["process_definition_id DESC", "(key < 0)", "key"],
         where_clause: None,
     },
     // `processDefinitionId = ?` ordered by `startDate`: the index drives the
-    // scan in start order, so LIMIT stops it early (only key ties sort).
+    // scan in start order, so LIMIT stops it early.
     IndexDecl {
         name: "qx_process_instances_definition_id_start_date",
         table: "process_instances",
-        columns: &["process_definition_id", "start_date_ms"],
+        columns: &["process_definition_id", "start_date_ms", "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
+        name: "qx_process_instances_definition_id_start_date_desc",
+        table: "process_instances",
+        columns: &[
+            "process_definition_id",
+            "start_date_ms DESC",
+            "(key < 0)",
+            "key",
+        ],
+        where_clause: None,
+    },
+    // Also serves the `hasIncident` filter (leading column).
+    IndexDecl {
         name: "qx_process_instances_has_incident",
         table: "process_instances",
-        columns: &["has_incident"],
+        columns: &["has_incident", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_has_incident_desc",
+        table: "process_instances",
+        columns: &["has_incident DESC", "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
@@ -152,19 +194,62 @@ pub const INDEXES: &[IndexDecl] = &[
     IndexDecl {
         name: "qx_process_instances_start_date",
         table: "process_instances",
-        columns: &["start_date_ms"],
+        columns: &["start_date_ms", "(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
+        name: "qx_process_instances_start_date_desc",
+        table: "process_instances",
+        columns: &["start_date_ms DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    // Also serves the `processDefinitionVersion` filter (leading column).
+    IndexDecl {
         name: "qx_process_instances_version",
         table: "process_instances",
-        columns: &["version"],
+        columns: &["version", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_instances_version_desc",
+        table: "process_instances",
+        columns: &["version DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_unsigned_key",
+        table: "process_definitions",
+        columns: &["(key < 0)", "key"],
         where_clause: None,
     },
     IndexDecl {
         name: "qx_process_definitions_id_version",
         table: "process_definitions",
         columns: &["process_id", "version"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_process_id",
+        table: "process_definitions",
+        columns: &["process_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_process_id_desc",
+        table: "process_definitions",
+        columns: &["process_id DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_version",
+        table: "process_definitions",
+        columns: &["version", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_version_desc",
+        table: "process_definitions",
+        columns: &["version DESC", "(key < 0)", "key"],
         where_clause: None,
     },
 ];

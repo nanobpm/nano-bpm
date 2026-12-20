@@ -27,6 +27,32 @@ use crate::*;
 fn key_value(k: u64) -> i64 {
     i64::from_ne_bytes(k.to_ne_bytes())
 }
+/// Phase 2 of a layer search: the selected page's rows, or `None` to send
+/// the request to the reference pipeline.
+///
+/// Selection (phase 1) and these point lookups do not share one read
+/// snapshot, so a selected row can change state or be deleted in between.
+/// A row that is now missing or no longer `matches` the filter would either
+/// silently shorten the page or return an item outside its filter; either way
+/// the page is not the answer, so the request falls back to the reference
+/// (which reads every row in one pass). Shared by both process searches so no
+/// layer path fetches without re-checking.
+fn fetch_selected<R>(
+    keys: &[u64],
+    fetch: impl Fn(u64) -> Option<R>,
+    matches: impl Fn(&R) -> bool,
+) -> Option<Vec<R>> {
+    let mut rows = Vec::with_capacity(keys.len());
+    for k in keys {
+        let row = fetch(*k)?;
+        if !matches(&row) {
+            return None;
+        }
+        rows.push(row);
+    }
+    Some(rows)
+}
+
 fn key_of(k: i64) -> u64 {
     u64::from_ne_bytes(k.to_ne_bytes())
 }
@@ -357,6 +383,21 @@ impl ServerImpl {
             (Some(w), Some(p), Ok(s)) if !positional_unfiltered => Some((w, p, s)),
             _ => None,
         };
+        // The in-memory reference predicate: a cursor row and every fetched
+        // row must satisfy it.
+        let instance_matches = |r: &readstore::ProcessInstanceRow| {
+            filter.is_none_or(|f| {
+                nanobpmn_search::process_instance::ProcessInstanceMatcher::new(
+                    f,
+                    &self.read_source(),
+                )
+                .matches(
+                    r,
+                    nanobpmn_search::process_instance::ProcessInstanceStatePolicy::HonourFilter,
+                    nanobpmn_search::process_instance::BatchHierarchyPolicy::HonourFilters,
+                )
+            })
+        };
         if let Some(((cursor_key, direction, limit), predicates, sort)) = plan {
             let cursor = match cursor_key {
                 None => None,
@@ -368,19 +409,7 @@ impl ServerImpl {
                     };
                     // As in the reference, a cursor must name a row this
                     // search matches.
-                    let row = self.store.process_instance(k).filter(|r| {
-                        filter.is_none_or(|f| {
-                            nanobpmn_search::process_instance::ProcessInstanceMatcher::new(
-                                f,
-                                &self.read_source(),
-                            )
-                            .matches(
-                                r,
-                                nanobpmn_search::process_instance::ProcessInstanceStatePolicy::HonourFilter,
-                                nanobpmn_search::process_instance::BatchHierarchyPolicy::HonourFilters,
-                            )
-                        })
-                    });
+                    let row = self.store.process_instance(k).filter(instance_matches);
                     let Some(row) = row else {
                         return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
                             ProblemKind::InvalidArgument,
@@ -411,12 +440,12 @@ impl ServerImpl {
                     spec,
                     cursor,
                 )
+                && let Some(rows) = fetch_selected(
+                    &page.keys,
+                    |k| self.store.process_instance(k),
+                    instance_matches,
+                )
             {
-                let rows: Vec<readstore::ProcessInstanceRow> = page
-                    .keys
-                    .iter()
-                    .filter_map(|k| self.store.process_instance(*k))
-                    .collect();
                 let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
                 let mut response = query::page_response(
                     page.total,
@@ -566,14 +595,11 @@ impl ServerImpl {
         // the canonical (deduplicated) copy; under projection lag the two can
         // disagree. The reference dedups before filtering, so any fetched row
         // that is missing or fails the filter sends the request to it.
-        let mut rows: Vec<readstore::ProcessDefinitionRow> = Vec::with_capacity(page.keys.len());
-        for k in &page.keys {
-            let row = self.store.process_definition_by_key(*k)?;
-            if filter.is_some_and(|f| !definition_matches(f, &row)) {
-                return None;
-            }
-            rows.push(row);
-        }
+        let rows = fetch_selected(
+            &page.keys,
+            |k| self.store.process_definition_by_key(k),
+            |row| filter.is_none_or(|f| definition_matches(f, row)),
+        )?;
         let mut response = query::page_response(
             page.total,
             rows.first().map(|r| r.key),

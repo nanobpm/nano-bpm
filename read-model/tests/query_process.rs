@@ -13,7 +13,9 @@ use nanobpmn_read_model::query::resources::process::{PROCESS_DEFINITIONS, PROCES
 use nanobpmn_read_model::query::testing::{
     differential_walk, explain_spec, plan_scans, plan_uses_index, spec_matches,
 };
-use nanobpmn_read_model::query::{Op, Predicate, QuerySpec, ResourceDecl, Sort, Value};
+use nanobpmn_read_model::query::{
+    Op, PageDirection, Predicate, QuerySpec, ResourceDecl, Sort, Value,
+};
 
 #[derive(Clone, Debug)]
 struct Inst {
@@ -206,15 +208,42 @@ fn process_instances_match_the_reference_for_every_operator_and_sort() {
     }
 }
 
-/// The index each declared process-instance filter reads through.
-const INSTANCE_FILTER_INDEX: &[(&str, &str)] = &[
-    ("processInstanceKey", ""),
-    ("processDefinitionId", "qx_process_instances_definition_id"),
-    ("processDefinitionKey", "idx_process_instances_definition"),
-    ("state", "idx_process_instances_state"),
-    ("suspended", "qx_process_instances_suspended"),
-    ("hasIncident", "qx_process_instances_has_incident"),
-    ("processDefinitionVersion", "qx_process_instances_version"),
+/// The indexes each declared process-instance filter may read through (a
+/// sort index's ascending and `DESC` twins share the filter's leading column,
+/// so the planner may pick either). An empty list means a primary-key seek.
+const INSTANCE_FILTER_INDEX: &[(&str, &[&str])] = &[
+    // The key is the rowid; the planner may also seek the unsigned-key
+    // index on `key = ?`, equally bounded.
+    ("processInstanceKey", &["qx_process_instances_unsigned_key"]),
+    (
+        "processDefinitionId",
+        &[
+            "qx_process_instances_definition_id",
+            "qx_process_instances_definition_id_desc",
+            "qx_process_instances_definition_id_start_date",
+            "qx_process_instances_definition_id_start_date_desc",
+        ],
+    ),
+    (
+        "processDefinitionKey",
+        &["idx_process_instances_definition"],
+    ),
+    ("state", &["idx_process_instances_state"]),
+    ("suspended", &["qx_process_instances_suspended"]),
+    (
+        "hasIncident",
+        &[
+            "qx_process_instances_has_incident",
+            "qx_process_instances_has_incident_desc",
+        ],
+    ),
+    (
+        "processDefinitionVersion",
+        &[
+            "qx_process_instances_version",
+            "qx_process_instances_version_desc",
+        ],
+    ),
 ];
 
 #[test]
@@ -239,46 +268,53 @@ fn every_process_instance_filter_is_served_by_an_index() {
             .with_read_conn(|c| explain_spec(c, &PROCESS_INSTANCES, &spec))
             .unwrap();
         assert!(!plan_scans(&plan, "process_instances"), "{p:?}: {plan:?}");
-        if index.is_empty() {
-            // The key is the rowid: a primary-key seek.
+        let pk_seek = p.field == "processInstanceKey"
+            && plan.iter().any(|l| l.contains("INTEGER PRIMARY KEY"));
+        assert!(
+            pk_seek || index.iter().any(|i| plan_uses_index(&plan, i)),
+            "{p:?}: {plan:?}"
+        );
+    }
+}
+
+/// Every compilable order — the unsorted default and each sortable field,
+/// both sort directions, both page directions — is read off an index with no
+/// temporary sort at all, not even of the trailing `(key < 0), key`
+/// tie-break (`TEMP B-TREE FOR RIGHT PART OF ORDER BY`): a large equal-value
+/// group (e.g. every instance `hasIncident = false`) would otherwise be
+/// sorted in full before `LIMIT`.
+fn assert_every_order_is_index_served(store: &ReadStore, resource: &ResourceDecl, table: &str) {
+    for sort in sorts(resource) {
+        for direction in [PageDirection::After, PageDirection::Before] {
+            let spec = QuerySpec {
+                sort: sort.clone(),
+                direction,
+                limit: 50,
+                ..QuerySpec::default()
+            };
+            let plan = store
+                .with_read_conn(|c| explain_spec(c, resource, &spec))
+                .unwrap();
             assert!(
-                plan.iter().any(|l| l.contains("INTEGER PRIMARY KEY")),
-                "{p:?}: {plan:?}"
+                !plan.iter().any(|l| l.contains("TEMP B-TREE")),
+                "{table} {sort:?} {direction:?}: {plan:?}"
             );
-        } else {
-            assert!(plan_uses_index(&plan, index), "{p:?}: {plan:?}");
+            assert!(
+                plan.iter().any(
+                    |l| l.contains("USING INDEX qx_") || l.contains("USING COVERING INDEX qx_")
+                ),
+                "{table} {sort:?} {direction:?}: {plan:?}"
+            );
         }
     }
 }
 
 #[test]
-fn sorted_process_instance_pages_read_the_sort_index() {
+fn every_sort_and_page_direction_reads_an_index_without_sorting() {
     let store = instance_store(&instances());
-    for (field, index) in [
-        ("startDate", "qx_process_instances_start_date"),
-        ("processDefinitionId", "qx_process_instances_definition_id"),
-        ("processDefinitionVersion", "qx_process_instances_version"),
-        ("hasIncident", "qx_process_instances_has_incident"),
-    ] {
-        let spec = QuerySpec {
-            sort: Some(Sort {
-                field: field.into(),
-                descending: true,
-            }),
-            limit: 50,
-            ..QuerySpec::default()
-        };
-        let plan = store
-            .with_read_conn(|c| explain_spec(c, &PROCESS_INSTANCES, &spec))
-            .unwrap();
-        assert!(plan_uses_index(&plan, index), "{field}: {plan:?}");
-        // Only the key tie-break may sort (within equal sort values); the
-        // index drives the scan, so LIMIT stops it early.
-        assert!(
-            !plan.iter().any(|l| l.contains("TEMP B-TREE FOR ORDER BY")),
-            "{field}: {plan:?}"
-        );
-    }
+    assert_every_order_is_index_served(&store, &PROCESS_INSTANCES, "process_instances");
+    let store = definition_store(&definitions());
+    assert_every_order_is_index_served(&store, &PROCESS_DEFINITIONS, "process_definitions");
 }
 
 #[test]
@@ -302,14 +338,12 @@ fn definition_id_filter_sorted_by_start_date_reads_the_composite_index() {
             .with_read_conn(|c| explain_spec(c, &PROCESS_INSTANCES, &spec))
             .unwrap();
         assert!(
-            plan_uses_index(&plan, "qx_process_instances_definition_id_start_date"),
+            plan_uses_index(&plan, "qx_process_instances_definition_id_start_date")
+                || plan_uses_index(&plan, "qx_process_instances_definition_id_start_date_desc"),
             "{plan:?}"
         );
-        // Bounded work: no full sort of the matches before LIMIT.
-        assert!(
-            !plan.iter().any(|l| l.contains("TEMP B-TREE FOR ORDER BY")),
-            "{plan:?}"
-        );
+        // Bounded work: no sort at all (not even of the key tie-break).
+        assert!(!plan.iter().any(|l| l.contains("TEMP B-TREE")), "{plan:?}");
     }
 }
 
@@ -438,6 +472,12 @@ fn process_definition_filters_read_their_index() {
                 // table is bounded by deployments, not by run volume.
                 assert!(
                     plan_uses_index(&plan, "qx_process_definitions_id_version")
+                        || (p.field == "processDefinitionId"
+                            && (plan_uses_index(&plan, "qx_process_definitions_process_id")
+                                || plan_uses_index(
+                                    &plan,
+                                    "qx_process_definitions_process_id_desc"
+                                )))
                         || p.field == "version",
                     "{p:?}: {plan:?}"
                 );
