@@ -13883,9 +13883,6 @@ impl ServerImpl {
         // Whether a peer send this publication made had an ambiguous outcome
         // (a non-200 / failed reply after the frame left this node).
         let mut remote_ambiguous = false;
-        // Whether a fan-out target partition ended neither written by this
-        // node nor provably applied by a peer (#3454 review).
-        let mut unresolved_targets = false;
 
         if self.peers.has_peers() {
             let topology = self.engine.topology();
@@ -14142,7 +14139,6 @@ impl ServerImpl {
                 let all_resolved = target_partitions.iter().all(|p| {
                     completed.contains(p) || self.partition_write_node(*p) == topology.node_id
                 });
-                unresolved_targets = !all_resolved;
                 // No remote target (this node writes every target partition):
                 // the local correlate already applied the whole publish.
                 if all_resolved
@@ -14187,6 +14183,12 @@ impl ServerImpl {
         // A synchronous correlation must not answer success (nor 404) while
         // a target refused or failed: one partition may already have
         // correlated, so the outcome is unknown (#3454 review).
+        // A target is resolved only once it PROVABLY applied (locally or on a
+        // peer) — being this node's best-known writer is not enough: during a
+        // local leadership gap the local apply skipped it (`NotHere`), with or
+        // without peers, so it was never checked (#3454 review).
+        let unresolved_targets =
+            !buffered_publication_undelivered(hash_partition, &completed).is_empty();
         match synchronous_correlation_verdict(
             buffering.synchronous_correlation,
             local_failed,
@@ -38710,9 +38712,10 @@ enum SyncCorrelationVerdict {
 
 /// Pure decision for a synchronous correlation's final verdict (#3454
 /// review). A publication (`synchronous_correlation == false`) keeps its
-/// existing semantics. `unresolved_targets`: a target partition neither this
-/// node wrote nor a peer provably applied (a failed dial, a pre-send queue
-/// failure, a non-leader 200 no-op). `correlated_any`: something correlated
+/// existing semantics. `unresolved_targets`: a target partition that did not
+/// provably apply, locally or on a peer (a failed dial, a pre-send queue
+/// failure, a non-leader 200 no-op, a local `NotHere` during a leadership
+/// gap). `correlated_any`: something correlated
 /// (locally or on a peer).
 fn synchronous_correlation_verdict(
     synchronous_correlation: bool,

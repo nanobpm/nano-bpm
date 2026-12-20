@@ -490,6 +490,37 @@ fn an_unchecked_target_never_settles_a_synchronous_correlation() {
     );
 }
 
+/// #3454 review: a target this node is merely the best-known writer of
+/// (the static-owner fallback during a local leadership gap, with or without
+/// peers) was skipped (`NotHere`), so it is unresolved until it provably
+/// applied — the verdict derives it from the completed set alone.
+#[test]
+fn a_skipped_local_target_stays_unresolved() {
+    use std::collections::HashSet;
+
+    use SyncCorrelationVerdict::{Undelivered, Unknown};
+    let unresolved = |done: &[u64]| {
+        !buffered_publication_undelivered(5, &done.iter().copied().collect::<HashSet<_>>())
+            .is_empty()
+    };
+    // Neither target applied (both skipped): never a 404.
+    assert!(unresolved(&[]));
+    assert_eq!(
+        synchronous_correlation_verdict(true, false, false, unresolved(&[]), false),
+        Undelivered
+    );
+    // Only the hash partition applied and correlated: never a 200.
+    assert!(unresolved(&[5]));
+    assert_eq!(
+        synchronous_correlation_verdict(true, false, false, unresolved(&[5]), true),
+        Unknown
+    );
+    assert!(unresolved(&[0]));
+    assert!(!unresolved(&[5, 0]));
+    // Hash partition 0 is the only target.
+    assert!(buffered_publication_undelivered(0, &[0].into_iter().collect()).is_empty());
+}
+
 /// #3454 review: a pre-send peer failure (queue admission, lane down, a
 /// failed dial) reached nobody, so it must not mark the outcome ambiguous;
 /// a post-send failure must.
