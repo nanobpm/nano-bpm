@@ -4,7 +4,7 @@
 //! first page. Real clients filter and page: a worker dashboard lists the jobs
 //! of one type and state, then follows `searchAfter` to the next page. These
 //! shapes run those requests through the same query-layer reads the handlers
-//! issue (`select_page` / `select_keys`, then the batched row fetch and the
+//! issue (`select_page`, then the batched row fetch and the
 //! `totalItems` count), with filters a real request sends and a second page
 //! reached through the first page's cursor. They are budgeted like the routes
 //! and checked both alone and under the concurrent-load check.
@@ -73,14 +73,16 @@ fn jobs_by_type_two_pages(s: &ReadStore) -> Result<ProbeOutcome, String> {
         Predicate::new("state", Op::Eq, vec![Value::Int(4)]),
     ];
     let limit = shape_page();
-    let (scanned, returned, pages) = s
-        .with_read_conn(|c| {
-            let mut scanned = 0usize;
-            let mut returned = 0usize;
-            let mut pages = 0usize;
-            let mut cursor: Option<Cursor> = None;
-            for _ in 0..2 {
-                pages += 1;
+    let mut scanned = 0usize;
+    let mut returned = 0usize;
+    let mut pages = 0usize;
+    let mut cursor: Option<Cursor> = None;
+    for _ in 0..2 {
+        pages += 1;
+        // Like `read_jobs`, each page request acquires its own connection
+        // and selects, fetches and counts in that one snapshot.
+        let (page, page_scanned) = s
+            .with_read_conn(|c| {
                 let spec = QuerySpec {
                     predicates: predicates.clone(),
                     cursor: cursor.clone(),
@@ -103,16 +105,19 @@ fn jobs_by_type_two_pages(s: &ReadStore) -> Result<ProbeOutcome, String> {
                     rusqlite::params_from_iter(q.params.iter()),
                     |r| r.get(0),
                 )?;
-                scanned += stats.rows_scanned as usize + usize::try_from(total).unwrap_or(0);
-                returned = page.items.len();
-                if !page.has_more {
-                    break;
-                }
-                cursor = page.last;
-            }
-            Ok((scanned, returned, pages))
-        })
-        .map_err(|e| format!("read failed: {e}"))?;
+                Ok((
+                    page,
+                    stats.rows_scanned as usize + usize::try_from(total).unwrap_or(0),
+                ))
+            })
+            .map_err(|e| format!("read failed: {e}"))?;
+        scanned += page_scanned;
+        returned = page.items.len();
+        if !page.has_more {
+            break;
+        }
+        cursor = page.last;
+    }
     require_two_pages(pages, returned)?;
     Ok(outcome(scanned, returned))
 }
@@ -149,14 +154,21 @@ fn element_instances_by_type_two_pages(s: &ReadStore) -> Result<ProbeOutcome, St
             budget: READ_BUDGET,
             explain: false,
         };
-        let mut residual = |_: &rusqlite::Connection, _: i64, _: &[Predicate]| Ok::<bool, _>(true);
+        // Like the handler's `select_rows`, keys and rows come from one
+        // connection and snapshot per page.
         let (page, stats) = s
-            .select_keys(&ei_q::ELEMENT_INSTANCES, &spec, opts, &mut residual)
+            .with_read_conn(|conn| {
+                select_page(
+                    conn,
+                    &ei_q::ELEMENT_INSTANCES,
+                    &spec,
+                    opts,
+                    |_, _, _| Ok(true),
+                    ei_q::fetch,
+                )
+            })
             .map_err(|e| format!("page read failed: {e}"))?;
-        let rows = s
-            .with_read_conn(|conn| ei_q::fetch(conn, &page.items))
-            .map_err(|e| format!("row fetch failed: {e}"))?
-            .len();
+        let rows = page.items.len();
         scanned += counted as usize + stats.rows_scanned as usize + rows;
         returned = rows;
         if !page.has_more {
