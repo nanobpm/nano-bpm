@@ -25589,22 +25589,11 @@ impl ServerImpl {
                         // initialized group, learner reconcile sees a member),
                         // so it could still vote or lead. Refuse to start
                         // until the voter→observer migration is done.
-                        if topology.is_local_observer() {
-                            // The core's state, not `metrics()`: those can
-                            // still be the empty initial snapshot here (#3719).
-                            let voters = match part.effective_voter_ids().await {
-                                Ok(v) => v,
-                                Err(e) => refuse_to_start(&format!(
-                                    "observer node {} cannot read its recovered Raft \
-                                     membership for partition {p}: {e}",
-                                    topology.node_id
-                                )),
-                            };
-                            if let Some(e) =
-                                observer_recovered_as_voter(topology.node_id as u64, p, &voters)
-                            {
-                                refuse_to_start(&e);
-                            }
+                        if topology.is_local_observer()
+                            && let Err(e) =
+                                observer_membership_guard(topology.node_id as u64, p, &part).await
+                        {
+                            refuse_to_start(&e);
                         }
                         server.raft_registry().insert(Arc::new(part));
                         tracing::info!(
@@ -39943,6 +39932,23 @@ fn missing_failover_members(members: &[u32], me: u32, present: &[u64]) -> Vec<u3
 /// (`me`) appears among partition `p`'s recovered VOTERS — its durable log is
 /// from when it was a voting member, and restarting it as an observer does
 /// not demote it. Pure, so the decision is unit-tested.
+/// The observer startup guard (ADR 0072, #3719): reads the membership `part`
+/// recovered from the Raft core's own state (not `metrics()`, which can still
+/// be the empty initial snapshot right after `bootstrap_member`) and fails if
+/// it names this observer a voter, or if it cannot be read.
+async fn observer_membership_guard(
+    me: u64,
+    p: u64,
+    part: &crate::raft::RaftPartition,
+) -> Result<(), String> {
+    let voters = part.effective_voter_ids().await.map_err(|e| {
+        format!(
+            "observer node {me} cannot read its recovered Raft membership for partition {p}: {e}"
+        )
+    })?;
+    observer_recovered_as_voter(me, p, &voters).map_or(Ok(()), Err)
+}
+
 fn observer_recovered_as_voter(me: u64, p: u64, voters: &[u64]) -> Option<String> {
     voters.contains(&me).then(|| {
         format!(

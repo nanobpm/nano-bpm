@@ -1438,8 +1438,9 @@ async fn demoted_former_voter_restarts_and_rejoins_as_learner(mode: ReplicationM
         vec![0, 1],
         "{mode:?}: the durable log recovers the post-demotion membership"
     );
-    assert!(
-        crate::observer_recovered_as_voter(u64::from(FORMER_VOTER), 0, &recovered).is_none(),
+    assert_eq!(
+        crate::observer_membership_guard(u64::from(FORMER_VOTER), 0, &restarted).await,
+        Ok(()),
         "{mode:?}: the observer startup guard admits the restarted learner"
     );
     assert!(eventually(|| is_learner(observer, 0, FORMER_VOTER)).await);
@@ -1480,6 +1481,34 @@ async fn demoted_former_voter_restarts_as_learner_in_quorum_mode() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn demoted_former_voter_restarts_as_learner_in_leader_durable_mode() {
     demoted_former_voter_restarts_and_rejoins_as_learner(ReplicationMode::LeaderDurable).await;
+}
+
+/// The production observer startup guard refuses an UNDEMOTED former voter
+/// restarted from its durable log. It runs immediately after
+/// `bootstrap_member` returns, the window where `metrics()` can still be the
+/// empty initial snapshot (#3719): a guard reading metrics would see no
+/// voters and admit it.
+async fn undemoted_former_voter_restart_is_refused(mode: ReplicationMode) {
+    let g = boot_former_voter_group(mode).await;
+    let observer = &g.nodes[FORMER_VOTER as usize];
+    p0_part(observer).raft.shutdown().await.expect("stop");
+    let restarted = host_durable_p0(observer, g.dirs[FORMER_VOTER as usize].path()).await;
+    let verdict = crate::observer_membership_guard(u64::from(FORMER_VOTER), 0, &restarted).await;
+    assert!(
+        verdict.as_ref().is_err_and(|e| e.contains("VOTER")),
+        "{mode:?}: the guard must refuse a recovered voting membership, got {verdict:?}"
+    );
+    shutdown_former_voter_group(g, Vec::new()).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undemoted_former_voter_restart_is_refused_in_quorum_mode() {
+    undemoted_former_voter_restart_is_refused(ReplicationMode::Quorum).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn undemoted_former_voter_restart_is_refused_in_leader_durable_mode() {
+    undemoted_former_voter_restart_is_refused(ReplicationMode::LeaderDurable).await;
 }
 
 /// (2) The former voter is partitioned off before the scheduled
