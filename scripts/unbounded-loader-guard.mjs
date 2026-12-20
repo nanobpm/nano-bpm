@@ -137,6 +137,20 @@ export function maskLiterals(src) {
 }
 
 /**
+ * Whether the `<` at `j` opens a generic argument list rather than being a
+ * comparison/shift operator: rustfmt-style generics attach with no space to
+ * a path segment (`Vec<`, `::<`, `impl<`), never to a numeric literal, and
+ * are not followed by `<`/`=` (`<<`, `<=`).
+ */
+export function isGenericOpen(code, j) {
+  const nx = code[j + 1];
+  if (nx === "<" || nx === "=" || code[j - 1] === "<") return false;
+  const tok = /([A-Za-z0-9_]+|::)$/.exec(code.slice(Math.max(0, j - 80), j));
+  if (!tok) return false;
+  return tok[1] === "::" || !/^[0-9]/.test(tok[1]);
+}
+
+/**
  * Blank out exactly the construct each `#[cfg(test)]` attribute gates,
  * keeping line numbers. Token-aware over masked code: the item ends at its
  * matching `}` (a block item), or at the first `;`/`,` outside brackets (a
@@ -149,21 +163,29 @@ export function stripCfgTest(src) {
   let m;
   while ((m = re.exec(code))) {
     let j = m.index + m[0].length;
-    let depth = 0; // (, [ and generic <
+    let depth = 0; // ( and [
+    let angle = 0; // generic < .. > only (comparison/shift operators are not delimiters)
     let end = code.length;
     for (; j < code.length; j++) {
       const ch = code[j];
       const prev = code[j - 1];
-      if (ch === "(" || ch === "[" || ch === "<") depth++;
-      else if (ch === ")" || ch === "]") depth--;
-      else if (ch === ">" && prev !== "-" && prev !== "=") depth = Math.max(0, depth - 1);
-      else if (depth === 0 && (ch === ";" || ch === ",")) {
+      if (ch === "(" || ch === "[") depth++;
+      else if (ch === ")" || ch === "]") depth = Math.max(0, depth - 1);
+      else if (ch === "<") {
+        if (isGenericOpen(code, j)) angle++;
+        else if (code[j + 1] === "<" || code[j + 1] === "=") j++; // `<<`, `<=`
+      } else if (ch === ">") {
+        if (prev === "-" || prev === "=") continue; // `->`, `=>`
+        if (angle > 0) angle--;
+        else if (code[j + 1] === ">" || code[j + 1] === "=") j++; // `>>`, `>=`
+      } else if (depth > 0 || angle > 0) continue;
+      else if ((ch === ";" || ch === ",")) {
         end = j + 1;
         break;
-      } else if (depth === 0 && ch === "}") {
+      } else if (ch === "}") {
         end = j; // enclosing scope closes: the gated construct ended
         break;
-      } else if (depth === 0 && ch === "{") {
+      } else if (ch === "{") {
         let b = 0;
         let k = j;
         for (; k < code.length; k++) {

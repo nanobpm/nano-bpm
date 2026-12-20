@@ -133,6 +133,15 @@ test("a cfg(test) fn with a generic return type is masked whole", () => {
   assert.deepEqual(findLoaderCalls(src), [{ loader: "incidents", line: 3 }]);
 });
 
+test("comparison and shift operators in a cfg(test) item do not mask later production code", () => {
+  for (const init of ["1 < 2", "1 << 3", "a <= b", "x > y", "1 >> 2", "(a < b) && c >= d", "f::<u8>(n < 3)"]) {
+    const src = [`#[cfg(test)]`, `const FLAG: bool = ${init};`, "fn prod() { store.jobs(); }"].join("\n");
+    assert.deepEqual(findLoaderCalls(src), [{ loader: "jobs", line: 3 }], init);
+  }
+  const gen = ["#[cfg(test)]", "fn h() -> Vec<Vec<u8>> { store.jobs(); vec![] }", "fn p() { store.jobs(); }"].join("\n");
+  assert.deepEqual(findLoaderCalls(gen), [{ loader: "jobs", line: 3 }]);
+});
+
 test("comments and whitespace between call tokens do not hide a loader", () => {
   assert.deepEqual(findLoaderCalls("s.jobs(/* full history */);"), [{ loader: "jobs", line: 1 }]);
   assert.deepEqual(findLoaderCalls("s.jobs/* c */();"), [{ loader: "jobs", line: 1 }]);
