@@ -718,11 +718,13 @@ pub(crate) mod incidents_layer {
             stats.statements += page_stats.statements;
             let keys: Vec<u64> = page.items.into_iter().map(|k| k as u64).collect();
             let fetched = fetch(store, &keys);
-            // Resume after the last *selected* row, matching or not; a
-            // selected row that vanished entirely ends the refill.
+            // Resume after the last selected row that was fetched, matching
+            // or not; selected rows that vanished entirely are skipped. Only
+            // a page where no selected row survived ends the refill.
             let last = keys
-                .last()
-                .and_then(|k| fetched.iter().find(|r| r.key == *k));
+                .iter()
+                .rev()
+                .find_map(|k| fetched.iter().find(|r| r.key == *k));
             let next = last.map(|r| Cursor {
                 sort_value: sort_value(r, &sort),
                 key: r.key as i64,
@@ -958,6 +960,9 @@ mod incidents_layer_tests {
     struct ResolveAfterSelect {
         store: ReadStore,
         incident: u64,
+        /// An instance whose history (incidents included) is deleted at the
+        /// same moment, so its selected rows vanish before the fetch.
+        delete_instance: Option<u64>,
         calls: std::cell::Cell<usize>,
     }
 
@@ -1000,6 +1005,11 @@ mod incidents_layer_tests {
                         operation_reference: None,
                     }])
                     .unwrap();
+                if let Some(instance_key) = this.delete_instance {
+                    this.store
+                        .export(&[&Event::ProcessInstanceHistoryDeleted { instance_key }])
+                        .unwrap();
+                }
             }
             out
         }
@@ -1014,6 +1024,7 @@ mod incidents_layer_tests {
         let racy = ResolveAfterSelect {
             store: store(),
             incident: 1,
+            delete_instance: None,
             calls: std::cell::Cell::new(0),
         };
         let q = body(
@@ -1039,6 +1050,7 @@ mod incidents_layer_tests {
         let racy = ResolveAfterSelect {
             store: store(),
             incident: 1,
+            delete_instance: None,
             calls: std::cell::Cell::new(0),
         };
         let q = body(
@@ -1052,6 +1064,34 @@ mod incidents_layer_tests {
         assert_eq!(items.len(), 1, "{v}");
         assert_eq!(items[0]["state"], "ACTIVE");
         assert_ne!(items[0]["incidentKey"], "1");
+        assert!(!v["page"]["endCursor"].is_null(), "{v}");
+    }
+
+    /// A page whose first selected row is resolved and whose last selected
+    /// row is deleted between selection and fetch still resumes from the
+    /// last *fetched* selected row: paging never ends while ACTIVE rows remain.
+    #[test]
+    fn active_page_refills_when_its_last_selected_row_is_deleted() {
+        // Incident 2 belongs to instance 102 (with 6, 10, 14, ...).
+        let racy = ResolveAfterSelect {
+            store: store(),
+            incident: 1,
+            delete_instance: Some(102),
+            calls: std::cell::Cell::new(0),
+        };
+        let q = body(
+            &json!({ "state": "ACTIVE" }),
+            &Value::Null,
+            json!({ "limit": 2 }),
+        );
+        let (res, _) = incidents_layer::search(&racy, Some(&q)).unwrap().unwrap();
+        let v = serde_json::to_value(res).unwrap();
+        let items = v["items"].as_array().unwrap();
+        assert!(!items.is_empty(), "{v}");
+        assert_eq!(items[0]["incidentKey"], "4", "{v}");
+        for it in items {
+            assert_eq!(it["state"], "ACTIVE", "{it}");
+        }
         assert!(!v["page"]["endCursor"].is_null(), "{v}");
     }
 }
