@@ -173,8 +173,10 @@ pub(crate) fn is_authoritative_config_write(command: &Command) -> bool {
 /// the longest kind, so a write whose copy could never fit a recipient's
 /// replicated command limit is refused BEFORE partition 0 commits it (else
 /// the copy is rejected for size forever and the key stays pending, blocking
-/// the records queued behind it). `None` for anything that produces no
-/// create copy (deletes, copies, acknowledgements).
+/// the records queued behind it). Deletes are sized too (PR #3702 review):
+/// their copy also gains a revision, so after the RPC cap is lowered a delete
+/// near the limit could commit while its copy is refused forever. `None` for
+/// anything that produces no copy (copies, acknowledgements, other commands).
 pub(crate) fn worst_case_distributed_copy(command: &Command) -> Option<Command> {
     match command {
         Command::CreateClusterVariable {
@@ -211,6 +213,26 @@ pub(crate) fn worst_case_distributed_copy(command: &Command) -> Option<Command> 
                 revision: u64::MAX,
             })
         }
+        Command::DeleteClusterVariable {
+            tenant_id,
+            name,
+            distributed: false,
+            ..
+        } => Some(Command::DeleteClusterVariable {
+            tenant_id: tenant_id.clone(),
+            name: name.clone(),
+            distributed: true,
+            revision: u64::MAX,
+        }),
+        Command::DeleteGlobalTaskListener {
+            id,
+            distributed: false,
+            ..
+        } => Some(Command::DeleteGlobalTaskListener {
+            id: id.clone(),
+            distributed: true,
+            revision: u64::MAX,
+        }),
         _ => None,
     }
 }
@@ -518,8 +540,31 @@ mod tests {
         assert!(check_distributed_copy_fits(&command, 1, None, own).is_ok());
     }
 
-    /// Every authoritative create/update shape sizes a copy; deletes, copies
-    /// and acknowledgements do not.
+    /// PR #3702 review: a delete whose distributed copy exceeds a lowered
+    /// limit is refused before partition 0 commits it.
+    #[test]
+    fn delete_whose_copy_exceeds_the_limit_is_refused() {
+        let command = Command::DeleteClusterVariable {
+            tenant_id: Some("t".into()),
+            name: "n".repeat(4000),
+            distributed: false,
+            revision: 0,
+        };
+        let own = crate::raft::oversized_replicated_command(&command, None, 0).unwrap();
+        let copy = worst_case_distributed_copy(&command).unwrap();
+        let need = crate::raft::oversized_replicated_command(&copy, None, 0).unwrap();
+        assert!(need > own);
+        assert_eq!(
+            check_distributed_copy_fits(&command, 2, None, own)
+                .unwrap_err()
+                .0,
+            413
+        );
+        assert!(check_distributed_copy_fits(&command, 2, None, need).is_ok());
+    }
+
+    /// Every authoritative write shape (create, update, delete) sizes a
+    /// copy; distributed copies do not.
     #[test]
     fn worst_case_copy_covers_every_authoritative_create_and_update() {
         assert!(worst_case_distributed_copy(&var_create("a")).is_some());
@@ -562,13 +607,46 @@ mod tests {
             revision: 3,
         };
         assert!(worst_case_distributed_copy(&copy).is_none());
+        // PR #3702 review: authoritative deletes are sized as well.
         let delete = Command::DeleteClusterVariable {
             tenant_id: None,
             name: "v".into(),
             distributed: false,
             revision: 0,
         };
-        assert!(worst_case_distributed_copy(&delete).is_none());
+        assert!(matches!(
+            worst_case_distributed_copy(&delete),
+            Some(Command::DeleteClusterVariable {
+                distributed: true,
+                revision: u64::MAX,
+                ..
+            })
+        ));
+        let listener_delete = Command::DeleteGlobalTaskListener {
+            id: "l".into(),
+            distributed: false,
+            revision: 0,
+        };
+        assert!(matches!(
+            worst_case_distributed_copy(&listener_delete),
+            Some(Command::DeleteGlobalTaskListener {
+                distributed: true,
+                revision: u64::MAX,
+                ..
+            })
+        ));
+        let delete_copy = Command::DeleteClusterVariable {
+            tenant_id: None,
+            name: "v".into(),
+            distributed: true,
+            revision: 3,
+        };
+        assert!(worst_case_distributed_copy(&delete_copy).is_none());
+        // Class guard: every authoritative config write is sized.
+        for command in [var_create("a"), update, delete, listener_delete] {
+            assert!(is_authoritative_config_write(&command));
+            assert!(worst_case_distributed_copy(&command).is_some());
+        }
     }
 
     /// PR #3702 review: a backlog the last distributing page cleared exactly

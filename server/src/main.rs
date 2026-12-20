@@ -1466,6 +1466,10 @@ impl ServerImpl {
                 ProblemKind::NotFound,
                 format!("No global cluster variable named '{}'.", path_params.name),
             ))),
+            Err((413, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
+            ))),
             Err(e) => Ok(
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                     cluster_variable_internal(e),
@@ -1493,6 +1497,10 @@ impl ServerImpl {
                     "No cluster variable named '{}' for tenant '{tenant}'.",
                     path_params.name
                 ),
+            ))),
+            Err((413, detail)) => Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                detail,
             ))),
             Err(e) => Ok(
                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
