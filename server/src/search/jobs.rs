@@ -380,7 +380,58 @@ struct CursorAt<'a> {
 enum JobsReadError {
     /// The cursor job is gone or no longer matches the search.
     BadCursor,
+    /// The search read more candidate rows than the per-request budget,
+    /// summed over every shard; `scanned` is what it read before stopping.
+    RowBudget {
+        budget: usize,
+        scanned: u64,
+    },
     Store(ReadModelError),
+}
+
+impl JobsReadError {
+    /// Candidate rows read before the failure (for the request's metrics).
+    fn rows_scanned(&self) -> u64 {
+        match self {
+            Self::RowBudget { scanned, .. } => *scanned,
+            _ => 0,
+        }
+    }
+}
+
+/// One request's candidate-row budget, shared by every shard it reads: each
+/// shard gets only what the shards before it left, so a multi-shard gateway
+/// scans at most `limit` rows per request, the same as a single shard.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct SharedBudget {
+    limit: usize,
+    scanned: usize,
+}
+
+impl SharedBudget {
+    fn new(limit: usize) -> Self {
+        Self { limit, scanned: 0 }
+    }
+
+    /// The budget the next shard may spend.
+    fn next_shard(&self) -> RowBudget {
+        RowBudget(self.limit.saturating_sub(self.scanned))
+    }
+
+    /// Charges a shard that completed having scanned `rows`.
+    fn charge(&mut self, rows: u64) {
+        let rows = usize::try_from(rows).unwrap_or(usize::MAX);
+        self.scanned = self.scanned.saturating_add(rows);
+    }
+
+    /// The error for a shard that exhausted its share: reported against the
+    /// request's limit, with everything scanned (the shard spent all it had).
+    fn exhausted(&self) -> JobsReadError {
+        JobsReadError::RowBudget {
+            budget: self.limit,
+            scanned: u64::try_from(self.limit.max(self.scanned)).unwrap_or(u64::MAX),
+        }
+    }
 }
 
 impl From<ReadModelError> for JobsReadError {
@@ -404,7 +455,8 @@ fn read_failed(e: JobsReadError, cursor: Option<PageDirection>) -> apis::job::Se
                 &query::InvalidCursor { field },
             ))
         }
-        JobsReadError::Store(ReadModelError::RowBudgetExceeded { budget }) => {
+        JobsReadError::RowBudget { budget, .. }
+        | JobsReadError::Store(ReadModelError::RowBudgetExceeded { budget }) => {
             Resp::Status400_TheProvidedDataIsNotValid(crate::rejection(
                 crate::ProblemKind::InvalidArgument,
                 format!(
@@ -536,7 +588,12 @@ impl ServerImpl {
         let mut pages = Vec::new();
         let mut rows = std::collections::HashMap::new();
         let mut total = 0u64;
+        let mut budget = SharedBudget::new(opts.budget.0);
         for shard in shards {
+            let shard_opts = ReadOptions {
+                budget: budget.next_shard(),
+                ..opts
+            };
             let resolve = pending.take();
             let (page, shard_rows, n) = shard
                 .with_read_conn(|conn| {
@@ -553,9 +610,10 @@ impl ServerImpl {
                             None => return Ok(None),
                         }
                     }
-                    let page = select_page(conn, &JOBS, &spec, opts, &mut *residual, |_, k| {
-                        Ok(k.to_vec())
-                    })?;
+                    let page =
+                        select_page(conn, &JOBS, &spec, shard_opts, &mut *residual, |_, k| {
+                            Ok(k.to_vec())
+                        })?;
                     let shard_rows = if skip_rows_on_more && page.0.has_more {
                         Vec::new()
                     } else {
@@ -566,8 +624,14 @@ impl ServerImpl {
                         None => 0,
                     };
                     Ok(Some((page, shard_rows, n)))
+                })
+                .map_err(|e| match e {
+                    // This shard spent what the shards before it left.
+                    ReadModelError::RowBudgetExceeded { .. } => budget.exhausted(),
+                    e => JobsReadError::Store(e),
                 })?
                 .ok_or(JobsReadError::BadCursor)?;
+            budget.charge(page.1.rows_scanned);
             pages.push(page);
             rows.extend(shard_rows.into_iter().map(|r| (r.key, r)));
             total = total.saturating_add(n);
@@ -660,7 +724,13 @@ impl ServerImpl {
                 ..
             } = match self.read_jobs(&spec, opts, &mut residual, None, None, true) {
                 Ok(read) => read,
-                Err(e) => return Ok(read_failed(e, None)),
+                Err(e) => {
+                    observe(&QueryStats {
+                        rows_scanned: e.rows_scanned(),
+                        ..Default::default()
+                    });
+                    return Ok(read_failed(e, None));
+                }
             };
             if keys.has_more {
                 observe(&stats);
@@ -736,7 +806,10 @@ impl ServerImpl {
         } = match self.read_jobs(&spec, opts, &mut residual, count, cursor_at, false) {
             Ok(read) => read,
             Err(e) => {
-                observe(&QueryStats::default());
+                observe(&QueryStats {
+                    rows_scanned: e.rows_scanned(),
+                    ..Default::default()
+                });
                 return Ok(read_failed(e, window.cursor.map(|(_, d)| d)));
             }
         };

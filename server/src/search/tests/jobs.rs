@@ -489,3 +489,57 @@ fn read_failures_map_to_the_declared_statuses() {
         }
     }
 }
+
+/// The candidate-row budget is per request, not per shard: two shards that
+/// each fit the budget alone but exceed it together exhaust it, and the
+/// error carries the request's limit and every row scanned.
+#[test]
+fn row_budget_is_shared_across_shards() {
+    let mut b = SharedBudget::new(10);
+    assert_eq!(b.next_shard(), RowBudget(10));
+    b.charge(6); // shard 1 fits on its own
+    assert_eq!(b.next_shard(), RowBudget(4), "shard 2 gets only the rest");
+    // Shard 2 would need 6 more (fits alone, not together): it exhausts.
+    match b.exhausted() {
+        JobsReadError::RowBudget { budget, scanned } => {
+            assert_eq!(budget, 10, "reported against the request's limit");
+            assert_eq!(scanned, 10);
+        }
+        other => panic!("{other:?}"),
+    }
+    b.charge(u64::MAX);
+    assert_eq!(b.next_shard(), RowBudget(0), "saturates, never wraps");
+}
+
+/// An exhausted budget is a 400 that still records the rows it scanned, on
+/// both the indexed and the fallback path (a 400 with zero rows scanned
+/// would hide the most expensive requests from the metrics).
+#[tokio::test]
+async fn exhausted_budget_reports_rows_scanned() {
+    let server = seeded(3, 0, 0).await;
+    let spec = QuerySpec {
+        predicates: vec![force_residual()],
+        limit: 10,
+        ..Default::default()
+    };
+    let opts = ReadOptions {
+        budget: RowBudget(2),
+        explain: false,
+    };
+    let mut residual = |_: &nanobpmn_read_model::query::rusqlite::Connection,
+                        _: i64,
+                        _: &[Predicate]|
+     -> Result<bool, ReadModelError> { Ok(true) };
+    for skip_rows_on_more in [false, true] {
+        match server.read_jobs(&spec, opts, &mut residual, None, None, skip_rows_on_more) {
+            Err(e @ JobsReadError::RowBudget { budget: 2, .. }) => {
+                assert_eq!(e.rows_scanned(), 2);
+                assert!(matches!(
+                    read_failed(e, None),
+                    Resp::Status400_TheProvidedDataIsNotValid(_)
+                ));
+            }
+            other => panic!("{:?}", other.map(|r| r.page.items)),
+        }
+    }
+}
