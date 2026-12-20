@@ -46,26 +46,36 @@ impl ServerImpl {
 
         let sorted: Vec<(u64, &readstore::JobRow)> =
             matched.into_iter().map(|job| (job.key, job)).collect();
-        let page = page_or_400!(
-            query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())),
-            Resp
-        );
+        // Per-route metrics + slow-query WARN (#3641). Until this route moves
+        // onto the query layer, its "scan" is every candidate row loaded. A
+        // rejected cursor is observed too (zero rows returned): the candidates
+        // were already loaded and sorted, so its cost must not go unrecorded.
+        let observe = |returned: usize| {
+            crate::search::observe_query(
+                "searchJobs",
+                &nanobpmn_read_model::query::QueryStats {
+                    rows_scanned: jobs.len() as u64,
+                    rows_returned: returned as u64,
+                    ..Default::default()
+                },
+                started.elapsed(),
+            );
+        };
+        let page = match query::paginate(sorted, body.as_ref().and_then(|q| q.page.as_ref())) {
+            Ok(page) => page,
+            Err(e) => {
+                observe(0);
+                return Ok(Resp::Status400_TheProvidedDataIsNotValid(
+                    crate::invalid_cursor_problem(&e),
+                ));
+            }
+        };
         let items: Vec<models::JobSearchResult> = page
             .items
             .into_iter()
             .map(|job| job_search_result(job, &roots))
             .collect();
-        // Per-route metrics + slow-query WARN (#3641). Until this route moves
-        // onto the query layer, its "scan" is every candidate row loaded.
-        crate::search::observe_query(
-            "searchJobs",
-            &nanobpmn_read_model::query::QueryStats {
-                rows_scanned: jobs.len() as u64,
-                rows_returned: items.len() as u64,
-                ..Default::default()
-            },
-            started.elapsed(),
-        );
+        observe(items.len());
 
         Ok(Resp::Status200_TheJobSearchResult(
             models::JobSearchQueryResult::new(page.response, items),

@@ -34,7 +34,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 use nanobpmn_read_model::ReadStore;
-use nanobpmn_read_model::query::ReadModelError;
 use search_routes::{FAMILIES, ProbeOutcome, SearchRoute, fixture};
 
 /// Probe runs per route; the median is compared with the budget.
@@ -75,20 +74,17 @@ fn median(route: &SearchRoute, store: &ReadStore) -> (Duration, ProbeOutcome) {
     (times[ITERATIONS / 2], outcome)
 }
 
-/// A keyed read of one open job: the cheapest route shape, which must stay
-/// within budget whatever else runs.
+/// A keyed point read through the request-path accessor
+/// (`ReadStore::element_instance`): the cheapest route shape, which must stay
+/// within budget whatever else runs. It shares the connection the heavy
+/// legacy probes use, so a heavy search that blocks real point reads fails it.
 fn point_read(store: &ReadStore) -> Duration {
     let t = Instant::now();
-    let found: i64 = store
-        .with_read_conn(|c| {
-            Ok::<_, ReadModelError>(c.query_row(
-                "SELECT COUNT(*) FROM jobs WHERE key = ?1",
-                [fixture::JOB_BASE],
-                |r| r.get(0),
-            )?)
-        })
-        .unwrap();
-    assert_eq!(found, 1);
+    let found = store.element_instance(fixture::EI_BASE as u64);
+    assert!(
+        found.is_some(),
+        "control element instance missing from fixture"
+    );
     t.elapsed()
 }
 

@@ -15,21 +15,23 @@ pub const ROUTES: &[SearchRoute] = &[
         // The handler's per-agent history read (`try_agent_history_of`, the
         // COMMITTED default of `agent_history_commit_statuses`).
         probe: |s| {
+            // Count the rows inside the pipeline's single fetch, so the timed
+            // probe issues exactly the handler's one read.
+            let mut scanned = 0;
             let rows = nanobpmn_search::agent::search_agent_instance_history(
                 fixture_keys::AGENT_INSTANCE,
                 None,
-                |agent, statuses| s.try_agent_history_of(agent, statuses),
+                |agent, statuses| {
+                    let read = s.try_agent_history_of(agent, statuses);
+                    if let Ok(rows) = &read {
+                        scanned = rows.len();
+                    }
+                    read
+                },
             )
             .expect("agent history search over the fixture")
             .items
             .len();
-            let scanned = s
-                .try_agent_history_of(
-                    fixture_keys::AGENT_INSTANCE,
-                    &[nanobpmn_engine_core::AgentHistoryCommitStatus::Committed],
-                )
-                .expect("agent history read")
-                .len();
             outcome(scanned, rows)
         },
     },
