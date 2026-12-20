@@ -667,7 +667,8 @@ pub(crate) fn urban_toolkit_version(urban: &Path) -> ToolkitVersion {
     // closed on bad metadata); an enclosing-manifest fallback counts only if
     // it names itself `@nanobpm/urban`, so a wrapper script inside an app does
     // not inherit the app's version.
-    let by_path = dir.ends_with(Path::new("@nanobpm").join("urban"));
+    let by_path =
+        dir.ends_with(Path::new("@nanobpm").join("urban")) || launcher_is_npm_toolkit(urban);
     let by_name = parsed
         .as_ref()
         .and_then(|v| v.get("name"))
@@ -684,6 +685,31 @@ pub(crate) fn urban_toolkit_version(urban: &Path) -> ToolkitVersion {
         Some(v) => ToolkitVersion::Version(v.to_owned()),
         None => ToolkitVersion::Invalid,
     }
+}
+
+/// Whether the launcher was reached through an npm `@nanobpm/urban` install
+/// before canonicalization: an `npm link`ed toolkit canonicalizes into a
+/// checkout (e.g. `packages/urban`) whose path no longer names the package, so
+/// recognition must also consider the original launcher and every symlink hop
+/// (#3585). Bounded hop count guards against symlink loops.
+fn launcher_is_npm_toolkit(urban: &Path) -> bool {
+    let pkg = Path::new("@nanobpm").join("urban");
+    let mut cur = urban.to_path_buf();
+    for _ in 0..16 {
+        if cur.ancestors().any(|a| a.ends_with(&pkg))
+            || toolkit_package_dir(&cur).is_some_and(|d| d.ends_with(&pkg))
+        {
+            return true;
+        }
+        let Ok(target) = std::fs::read_link(&cur) else {
+            return false;
+        };
+        cur = match cur.parent() {
+            Some(parent) if target.is_relative() => parent.join(target),
+            _ => target,
+        };
+    }
+    false
 }
 
 /// Whether the resolved toolkit is new enough for `urban data` (#3585). A
@@ -786,6 +812,25 @@ mod tests {
         assert!(!urban_meets_data_min_version(&wrapper));
         std::fs::write(app.join("package.json"), r#"{"name":"@nanobpm/urban"}"#).unwrap();
         assert!(!urban_meets_data_min_version(&wrapper));
+        // An `npm link`ed toolkit canonicalizes into a checkout whose path does
+        // not name the package; bad metadata there still fails closed.
+        let checkout = base.join("checkout").join("packages").join("urban");
+        std::fs::create_dir_all(checkout.join("dist")).unwrap();
+        std::fs::write(checkout.join("dist").join("cli.js"), "#!/bin/sh\n").unwrap();
+        let linked_nm = base.join("linked").join("node_modules");
+        std::fs::create_dir_all(linked_nm.join("@nanobpm")).unwrap();
+        std::fs::create_dir_all(linked_nm.join(".bin")).unwrap();
+        std::os::unix::fs::symlink(&checkout, linked_nm.join("@nanobpm").join("urban")).unwrap();
+        let linked_shim = linked_nm.join(".bin").join("urban");
+        std::os::unix::fs::symlink("../@nanobpm/urban/dist/cli.js", &linked_shim).unwrap();
+        for bad in ["not json", "{}", r#"{"version":107}"#] {
+            std::fs::write(checkout.join("package.json"), bad).unwrap();
+            assert!(!urban_meets_data_min_version(&linked_shim), "linked {bad}");
+        }
+        std::fs::write(checkout.join("package.json"), r#"{"version":"0.107.5"}"#).unwrap();
+        assert!(!urban_meets_data_min_version(&linked_shim));
+        std::fs::write(checkout.join("package.json"), r#"{"version":"0.107.6"}"#).unwrap();
+        assert!(urban_meets_data_min_version(&linked_shim));
         let _ = std::fs::remove_dir_all(&base);
     }
 
