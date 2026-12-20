@@ -145,3 +145,27 @@ fn a_stale_revision_cannot_overwrite_a_newer_one() {
     let mut restored = Engine::from_snapshot(p1.snapshot());
     assert!(restored.apply_command(pause).unwrap().is_empty());
 }
+
+/// #3427 review: an equal nonzero revision names exactly one request, so an
+/// opposing phase reusing that stamp (a gateway restart with clock rollback)
+/// is ignored and cannot flip the partition.
+#[test]
+fn an_equal_nonzero_revision_is_immutable() {
+    let mut engine = Engine::new();
+    let paused = engine
+        .apply_command(Command::SetExportingPhase {
+            phase: ExportingPhase::Paused,
+            revision: 7,
+        })
+        .unwrap();
+    assert_eq!(paused.len(), 1, "{paused:?}");
+    let reused = engine
+        .apply_command(Command::SetExportingPhase {
+            phase: ExportingPhase::Exporting,
+            revision: 7,
+        })
+        .unwrap();
+    assert!(reused.is_empty(), "{reused:?}");
+    assert_eq!(engine.exporting_phase(), ExportingPhase::Paused);
+    assert_eq!(engine.exporting_revision(), 7);
+}

@@ -73,9 +73,11 @@ pub fn phase_changes(current: ExportingPhase, requested: ExportingPhase) -> bool
 /// is ignored and cannot overwrite the newer phase (two concurrent fan-outs
 /// would otherwise leave the cluster `Mixed`). A NEWER request is always
 /// recorded, even when the phase is unchanged, so its revision fences any
-/// older request still in flight. An EQUAL revision (a re-proposal after a
-/// lost ack, or a revision-less legacy command at revision 0) applies only
-/// when the phase changes, as before.
+/// older request still in flight. An EQUAL nonzero revision is immutable: a
+/// stamp names exactly one request, so an opposing phase at the same stamp
+/// (a stamp reused after a gateway restart with clock rollback) is ignored and
+/// the partition reports its floor instead (#3427 review). Only the legacy,
+/// revision-less revision 0 keeps applying when the phase changes.
 pub fn applies(
     current: ExportingPhase,
     current_revision: u64,
@@ -86,8 +88,10 @@ pub fn applies(
         false
     } else if revision > current_revision {
         true
-    } else {
+    } else if revision == 0 {
         phase_changes(current, requested)
+    } else {
+        false
     }
 }
 

@@ -45,8 +45,7 @@
   },
   {
     "ExportingPhaseSet": {
-      "phase": "SoftPaused",
-      "revision": 7
+      "phase": "SoftPaused"
     }
   },
   {

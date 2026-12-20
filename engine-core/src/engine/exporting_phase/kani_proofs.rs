@@ -78,9 +78,10 @@ fn exporting_phase_revision_is_monotonic() {
         assert!(ok);
     }
     if rev == cur {
-        assert!(ok == (current != requested));
+        assert!(ok == (rev == 0 && current != requested));
     }
     kani::cover!(rev < cur);
     kani::cover!(rev > cur && current == requested);
     kani::cover!(rev == cur && ok);
+    kani::cover!(rev == cur && rev != 0 && current != requested);
 }

@@ -16886,6 +16886,180 @@ async fn exporting_phase_local_ignores_a_stale_revision() {
     );
 }
 
+/// #3427 review: an ignored request is a success only when it is an exact
+/// repeat (same phase at the floor revision). A stale same-phase request did
+/// not install its fence and a reused nonzero stamp asking for the opposing
+/// phase is a conflict: both report the floor.
+#[tokio::test]
+async fn exporting_phase_local_refuses_stale_same_phase_and_reused_stamp() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    server
+        .exporting_phase_local(0, Some(P::Paused), 5)
+        .await
+        .expect("pause");
+    // Exact repeat (lost ack): success.
+    server
+        .exporting_phase_local(0, Some(P::Paused), 5)
+        .await
+        .expect("repeat is idempotent");
+    // Stale, same phase: refused with the floor.
+    let (status, detail) = server
+        .exporting_phase_local(0, Some(P::Paused), 4)
+        .await
+        .expect_err("stale same-phase request is refused");
+    assert_eq!(status, 409, "{detail}");
+    assert_eq!(parse_stale_exporting_revision(&detail), Some(5), "{detail}");
+    // Reused stamp, opposing phase: refused, phase unchanged.
+    let (status, detail) = server
+        .exporting_phase_local(0, Some(P::Exporting), 5)
+        .await
+        .expect_err("reused stamp is refused");
+    assert_eq!(status, 409, "{detail}");
+    assert_eq!(parse_stale_exporting_revision(&detail), Some(5), "{detail}");
+    assert_eq!(
+        server
+            .exporting_phase_local(0, None, 0)
+            .await
+            .expect("read"),
+        P::Paused
+    );
+}
+
+#[test]
+fn ignored_exporting_change_conflicts_unless_exact_repeat() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    assert!(!ignored_exporting_change_conflicts(
+        P::Paused,
+        5,
+        P::Paused,
+        5
+    ));
+    assert!(ignored_exporting_change_conflicts(
+        P::Paused,
+        5,
+        P::Paused,
+        4
+    ));
+    assert!(ignored_exporting_change_conflicts(
+        P::Paused,
+        5,
+        P::Exporting,
+        5
+    ));
+    assert!(ignored_exporting_change_conflicts(
+        P::Paused,
+        5,
+        P::Exporting,
+        4
+    ));
+    assert!(!ignored_exporting_change_conflicts(
+        P::Exporting,
+        0,
+        P::Exporting,
+        0
+    ));
+}
+
+/// The persisted floor of a partition well above anything this gateway's
+/// clock-based counter would mint (a restart with clock rollback).
+fn exporting_floor_above_clock() -> u64 {
+    (unix_millis_now() + 3_600_000) << 16
+}
+
+/// #3427 review: through the real fan-out, a stale reply from the FIRST
+/// partition re-mints above its floor and the request then applies.
+#[tokio::test]
+async fn exporting_fanout_remints_after_first_partition_floor() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    let floor = exporting_floor_above_clock();
+    server
+        .exporting_phase_local(0, Some(P::Paused), floor)
+        .await
+        .expect("seed floor");
+    server
+        .set_exporting_phase_everywhere(P::Exporting)
+        .await
+        .expect("re-minted above the floor");
+    assert_eq!(
+        server
+            .exporting_phase_local(0, None, 0)
+            .await
+            .expect("read"),
+        P::Exporting
+    );
+    assert!(*server.exporting_phase_writes.lock().await > floor);
+}
+
+/// #3427 review: once an earlier partition was written, a stale reply from a
+/// later one means a newer request overtook this fan-out: it stays fenced
+/// (409) and never re-mints over the newer request.
+#[tokio::test]
+async fn exporting_fanout_stays_fenced_after_a_later_partition_floor() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec!["http://127.0.0.1:1".to_string()],
+        num_partitions: 2,
+        replication_factor: 1,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(
+        vec![
+            Journal::in_memory_partition(0),
+            Journal::in_memory_partition(1),
+        ],
+        topology,
+    );
+    let floor = exporting_floor_above_clock();
+    server
+        .exporting_phase_local(1, Some(P::Exporting), floor)
+        .await
+        .expect("newer resume on partition 1");
+    let (status, detail) = server
+        .set_exporting_phase_everywhere(P::Paused)
+        .await
+        .expect_err("overtaken fan-out stays fenced");
+    assert_eq!(status, 409, "{detail}");
+    assert_eq!(
+        parse_stale_exporting_revision(&detail),
+        Some(floor),
+        "{detail}"
+    );
+    assert_eq!(
+        server
+            .exporting_phase_local(1, None, 0)
+            .await
+            .expect("read"),
+        P::Exporting,
+        "the newer resume survives"
+    );
+}
+
+/// #3427 review: re-minting is bounded; a floor no re-mint can exceed
+/// exhausts the retries and surfaces the 409.
+#[tokio::test]
+async fn exporting_fanout_remint_retries_are_bounded() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let server = build_server_in_memory(vec![Journal::in_memory()], cluster::Topology::single(1));
+    server
+        .exporting_phase_local(0, Some(P::Paused), u64::MAX)
+        .await
+        .expect("seed unbeatable floor");
+    let (status, detail) = server
+        .set_exporting_phase_everywhere(P::Exporting)
+        .await
+        .expect_err("retries exhausted");
+    assert_eq!(status, 409, "{detail}");
+    assert!(exporting_fanout_remints(0, 0));
+    assert!(!exporting_fanout_remints(
+        0,
+        EXPORTING_REVISION_REMINT_ATTEMPTS
+    ));
+    assert!(!exporting_fanout_remints(1, 0));
+}
+
 #[test]
 fn raft_refuses_unsegmented_journal() {
     // #1405: a Raft node on the legacy unsegmented journal fails at startup.

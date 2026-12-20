@@ -36048,7 +36048,7 @@ impl ServerImpl {
                         // this fan-out: once one has, a stale reply means a
                         // newer request overtook this one mid-fan-out, and
                         // re-minting would undo it (#3427 review). Stay fenced.
-                        if p != 0 || attempts >= EXPORTING_REVISION_REMINT_ATTEMPTS {
+                        if !exporting_fanout_remints(p, attempts) {
                             return Err((409, detail));
                         }
                         attempts += 1;
@@ -36117,11 +36117,13 @@ impl ServerImpl {
                 .iter()
                 .any(|e| matches!(e, nanobpmn_engine_core::Event::ExportingPhaseSet { .. }));
             if !applied {
-                // Ignored: either a repeat of the current phase (success) or a
-                // stale revision (#3427 review) — e.g. the issuing gateway
-                // restarted and its clock stepped back. Never report a stale
-                // change as applied: return the partition's floor so the
-                // gateway can re-mint above it.
+                // Ignored: a repeat of this very request (success), a stale
+                // revision, or a reused stamp (#3427 review). Only an exact
+                // repeat — same phase at the same revision — is a success; any
+                // other ignored request reports the partition's floor so the
+                // gateway re-mints above it (or stays fenced), and an
+                // unconfirmable read-back fails closed rather than claiming
+                // the change applied.
                 let current = match self.engine_handle_for(p) {
                     Some(h) => {
                         h.try_with(|j| {
@@ -36134,10 +36136,15 @@ impl ServerImpl {
                     }
                     None => None,
                 };
-                if let Some((current_phase, floor)) = current
-                    && current_phase != phase
-                    && floor > revision
-                {
+                let Some((current_phase, floor)) = current else {
+                    return Err((
+                        503,
+                        "exporting phase change could not be confirmed: the partition is \
+                         unavailable; retry"
+                            .to_string(),
+                    ));
+                };
+                if ignored_exporting_change_conflicts(current_phase, floor, phase, revision) {
                     return Err((409, stale_exporting_revision_detail(floor)));
                 }
             }
@@ -41459,6 +41466,30 @@ fn next_exporting_revision(now_millis: u64, last: u64, node_id: u64) -> u64 {
     let tick = now_millis.max((last >> EXPORTING_REVISION_NODE_BITS).saturating_add(1));
     let tick = tick.min(u64::MAX >> EXPORTING_REVISION_NODE_BITS);
     (tick << EXPORTING_REVISION_NODE_BITS) | node
+}
+
+/// Whether an exporting-phase change the partition IGNORED (no
+/// `ExportingPhaseSet`) must be refused with the partition's floor (#3427
+/// review). Only an exact repeat of the applied request (the requested phase
+/// at the floor revision) is a success: a stale revision (`floor > revision`)
+/// never reports success, even when the phase matches, because it did not
+/// install its fence; and a reused nonzero
+/// stamp asking for an opposing phase is a conflict, not a no-op.
+fn ignored_exporting_change_conflicts(
+    current_phase: nanobpmn_engine_core::ExportingPhase,
+    floor: u64,
+    requested: nanobpmn_engine_core::ExportingPhase,
+    revision: u64,
+) -> bool {
+    floor > revision || current_phase != requested
+}
+
+/// What a pause/resume fan-out does when partition `partition` (0-based, in
+/// fan-out order) reports a stale-revision 409 after `attempts` re-mints
+/// (#3427 review): re-mint only while no partition has been written in this
+/// fan-out and the retry budget remains; otherwise stay fenced (409).
+fn exporting_fanout_remints(partition: u64, attempts: u32) -> bool {
+    partition == 0 && attempts < EXPORTING_REVISION_REMINT_ATTEMPTS
 }
 
 /// How many times one pause/resume request re-mints its revision above a

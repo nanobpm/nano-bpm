@@ -62,7 +62,8 @@ fn compaction_watermark_never_exceeds_hold() {
 }
 
 /// #3427: `applies` ignores an older revision, always records a newer one,
-/// and falls back to `phase_changes` at an equal revision.
+/// never re-applies an equal nonzero revision, and falls back to
+/// `phase_changes` only at the legacy revision 0.
 #[test]
 fn applies_orders_by_revision() {
     let all = [
@@ -74,7 +75,11 @@ fn applies_orders_by_revision() {
         for b in all {
             for cur in 0..4u64 {
                 for rev in 0..4u64 {
-                    let expected = if rev == cur { a != b } else { rev > cur };
+                    let expected = if rev == cur {
+                        rev == 0 && a != b
+                    } else {
+                        rev > cur
+                    };
                     assert_eq!(applies(a, cur, b, rev), expected, "{a:?}@{cur} {b:?}@{rev}");
                 }
             }
