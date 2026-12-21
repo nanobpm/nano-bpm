@@ -22,6 +22,6 @@ replicated entry:
   previous routing on replay, so recovery reproduces history.
 
 After the first marked entry commits, a previous-release binary refuses to
-start on that log (see *Downgrades are not supported* above). Roll the whole
+start on that log (see [Downgrades are not supported](../upgrading.md#downgrades-are-not-supported)). Roll the whole
 cluster forward. A single-node deployment upgrades in one step: its only
 member supports the capability once it runs the new binary.
