@@ -747,14 +747,20 @@ impl PartitionStateMachine {
             .metadata()
             .map(|m| FileIdentity::of(&m))
             .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
-        let captured: nanobpmn_engine_core::EngineSnapshot = tokio::task::spawn_blocking(
-            move || -> std::io::Result<nanobpmn_engine_core::EngineSnapshot> {
-                use std::io::Seek;
-                let mut f = std_file;
-                f.seek(std::io::SeekFrom::Start(0))?;
-                nano_server_storage::snapstream::read_streaming_engine_snapshot_from(f)
-            },
-        )
+        // The handle is returned (not dropped) and held through the rename, so
+        // its inode cannot be freed and reused by a replacement file while the
+        // identity checks below run.
+        let (captured, _held_handle): (nanobpmn_engine_core::EngineSnapshot, std::fs::File) =
+            tokio::task::spawn_blocking(
+                move || -> std::io::Result<(nanobpmn_engine_core::EngineSnapshot, std::fs::File)> {
+                    use std::io::Seek;
+                    let mut f = std_file;
+                    f.seek(std::io::SeekFrom::Start(0))?;
+                    let snap =
+                        nano_server_storage::snapstream::read_streaming_engine_snapshot_from(&mut f)?;
+                    Ok((snap, f))
+                },
+            )
         .await
         .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?
         .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
@@ -782,15 +788,25 @@ impl PartitionStateMachine {
                 ),
             )
         })?;
+        // Re-check after the rename: a replacement that landed between the
+        // pre-rename check and the rename must not become the durable pointer.
+        if let Err(e) = ensure_path_names_handle(&current_path, handle_identity) {
+            let _ = std::fs::remove_file(&current_path);
+            return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+        }
         // fsync the promoted file, then record it as the durable current snapshot
         // BEFORE unlinking the one it replaces — an installed snapshot is just as
         // much a restart recovery point as a locally-built one, and the log store
         // will purge below it (see [`PersistedSnapshotPtr`]).
-        if let Ok(f) = std::fs::File::open(&current_path) {
-            let _ = f.sync_all();
+        // Sync failures propagate: an install must never report success
+        // without a crash-durable recovery point, since the log is purged below it.
+        if let Err(e) = std::fs::File::open(&current_path)
+            .and_then(|f| f.sync_all())
+            .and_then(|()| sync_dir(&self.snapshot_dir))
+        {
+            let _ = std::fs::remove_file(&current_path);
+            return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
         }
-        // Make the rename itself durable before the pointer names it.
-        let _ = sync_dir(&self.snapshot_dir);
         // Serialize publication with reaping (#1488 review): the durable
         // pointer write, the current-snapshot cache update, and the
         // superseded-artifact reap run under the partition's snapshot
