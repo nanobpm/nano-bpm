@@ -304,7 +304,7 @@ async fn stalled_direct_round_trip_is_a_bounded_503_and_a_late_apply_settles_onc
         let commit = super::run_after_durable(Commit::from_ack(acked), move || {
             counted.fetch_add(1, Ordering::SeqCst);
         });
-        Some(Ok((Arc::new(Vec::new()), commit)))
+        nano_server_runtime::deepthi::Admitted::Ran(Ok((Arc::new(Vec::new()), commit)))
     };
     let limit = std::time::Duration::from_secs(1);
     let before = crate::metrics::job_ack_timeouts();
@@ -347,7 +347,7 @@ async fn cancel_after_send_settles_the_queued_commit() {
         let commit = super::run_after_durable(Commit::from_ack(acked), move || {
             counted.fetch_add(1, Ordering::SeqCst);
         });
-        Some(Ok((Arc::new(Vec::new()), commit)))
+        nano_server_runtime::deepthi::Admitted::Ran(Ok((Arc::new(Vec::new()), commit)))
     };
     let mut call = Box::pin(super::bound_direct_job_round_trip(
         round_trip,
@@ -374,7 +374,9 @@ async fn cancel_after_send_settles_the_queued_commit() {
 #[tokio::test]
 async fn prompt_direct_round_trip_returns_its_outcome() {
     let outcome = super::bound_direct_job_round_trip(
-        async { Some(Ok((Arc::new(Vec::new()), Commit::ready()))) },
+        async {
+            nano_server_runtime::deepthi::Admitted::Ran(Ok((Arc::new(Vec::new()), Commit::ready())))
+        },
         std::time::Duration::from_secs(1),
     )
     .await
@@ -389,14 +391,33 @@ async fn prompt_direct_round_trip_returns_its_outcome() {
 #[tokio::test(start_paused = true)]
 async fn refused_direct_round_trip_answers_the_retryable_overload() {
     let started = tokio::time::Instant::now();
-    let outcome =
-        super::bound_direct_job_round_trip(async { None }, std::time::Duration::from_secs(30))
-            .await;
+    let outcome = super::bound_direct_job_round_trip(
+        async { nano_server_runtime::deepthi::Admitted::Overloaded },
+        std::time::Duration::from_secs(30),
+    )
+    .await;
     assert_eq!(
         outcome.err(),
         Some(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
     );
     assert!(started.elapsed() < std::time::Duration::from_secs(1));
+}
+
+/// #4020 review: an actor that died (possibly mid-apply) is NOT an overload —
+/// the overload detail promises the command was not applied, which a dead
+/// actor cannot guarantee — so it answers the generic round-trip failure.
+#[tokio::test(start_paused = true)]
+async fn dead_actor_round_trip_is_not_reported_as_unapplied_overload() {
+    let outcome = super::bound_direct_job_round_trip(
+        async { nano_server_runtime::deepthi::Admitted::Dead },
+        std::time::Duration::from_secs(30),
+    )
+    .await;
+    assert_eq!(outcome.err(), Some(super::JOB_COMMAND_ROUND_TRIP_FAILED));
+    assert_ne!(
+        super::JOB_COMMAND_ROUND_TRIP_FAILED,
+        nano_server_runtime::command_admission::OVERLOADED_DETAIL
+    );
 }
 
 /// #3438 defect class: the raw (unbounded) direct-path actor round-trip is
