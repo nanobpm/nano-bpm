@@ -74,6 +74,10 @@ pub const FAMILIES: &[Family] = &[
 pub const ADMITTED_SHAPES: &[(&str, &[QueryShape])] = &[
     ("agent_instances", agent_wait::ADMITTED_SHAPES),
     (
+        "process_definitions",
+        process::PROCESS_DEFINITIONS_ADMITTED_SHAPES,
+    ),
+    (
         "correlatedMessageSubscriptions",
         message_subscriptions::CORRELATED_ADMITTED_SHAPES,
     ),
@@ -123,7 +127,7 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "process_definitions",
-        13,
+        7,
         "https://github.com/nanobpm/nano-bpm/issues/4000",
     ),
     (
