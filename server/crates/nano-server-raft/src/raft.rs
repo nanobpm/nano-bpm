@@ -1320,7 +1320,7 @@ impl ReplicatedCommand {
     /// [`FEATURE_CONFIG_DISTRIBUTION`](nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION).
     /// Every other command is left unmarked, so its stamp is unchanged.
     fn enable_config_distribution(&mut self) {
-        if self.command.carries_config_distribution() {
+        if self.command.is_config_lifecycle() {
             self.config_distribution = true;
         }
     }
@@ -4180,7 +4180,17 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // written (unmarked: the previous release's
                                 // records, e.g. an older leader's entry or a
                                 // retained legacy one).
-                                journal.set_config_distribution(config_distribution);
+                                // A command carrying a distribution revision
+                                // (a revisioned copy or an acknowledgement)
+                                // is ordered whatever the mark: it is already
+                                // stamped with the config-distribution
+                                // cluster version, and applying it
+                                // last-writer-wins would drop its revision or
+                                // tombstone (#3733 review).
+                                journal.set_config_distribution(config_distribution_semantics(
+                                    &command,
+                                    config_distribution,
+                                ));
                                 // #3278: whether assignments carry their
                                 // timestamp, applied as written (unmarked:
                                 // the previous release's event bytes).
@@ -6159,9 +6169,7 @@ impl Batcher {
                 // a copy ordered) only once every member does too. Until then
                 // every replica journals the previous release's records, so
                 // an older follower's digest chain agrees.
-                if items
-                    .iter()
-                    .any(|item| item.command.carries_config_distribution())
+                if items.iter().any(|item| item.command.is_config_lifecycle())
                     && cluster_capability_gate(
                         &raft,
                         transport.as_ref(),
@@ -6424,6 +6432,16 @@ impl Batcher {
     }
 }
 
+/// Whether a configuration command applies under the ordered #3606
+/// semantics (#3733): when the leader marked it, or whenever it carries a
+/// distribution revision — such an entry is stamped with the
+/// config-distribution cluster version regardless of the mark, so only an
+/// ordered-capable replica ever applies it, and last-writer-wins would drop
+/// its revision or tombstone.
+fn config_distribution_semantics(command: &Command, marked: bool) -> bool {
+    marked || command.carries_distribution_revision()
+}
+
 /// The rejection a proposed entry gets BEFORE it is written to the Raft log,
 /// or `None` to propose it (#2390 review). Under the replicated `Bounded`
 /// stamp, a payload nested past [`nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH`]
@@ -6438,6 +6456,28 @@ impl Batcher {
 /// member cannot decode it, so logging it would wedge that member's apply.
 /// The rejection is the one the engine returns for the same unmarked deploy.
 fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedItem> {
+    if !item.config_distribution && item.command.is_authoritative_config_write() {
+        // #3733: unmarked, the write would commit without a revision or a
+        // pending distribution, so nothing would ever fan it out to the other
+        // partitions. Refuse it retryably until the cluster runs the ordered
+        // semantics.
+        return Some(ReplicatedItem {
+            events: Vec::new(),
+            error: Some((
+                503,
+                "configuration writes need every cluster member to support \
+                 `config-distribution-v1` and be reachable; retry once the rolling \
+                 upgrade completes"
+                    .to_string(),
+            )),
+            error_title: Some(
+                nanobpmn_engine_core::ProblemKind::Unavailable
+                    .title()
+                    .to_string(),
+            ),
+            deployment: None,
+        });
+    }
     if !item.adhoc_script_tools && item.command.carries_adhoc_script_tools() {
         let e = nanobpmn_engine_core::EngineError::InvalidProcessModel {
             process_id: adhoc_script_tool_process_id(&item.command),
@@ -19277,6 +19317,73 @@ mod tests {
         let mut other = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
         other.enable_config_distribution();
         assert!(!other.config_distribution);
+    }
+
+    /// #3733 review: every configuration lifecycle command is marked once the
+    /// cluster supports the ordered semantics (a revision-0 copy included, so
+    /// it cannot bypass the stale-copy check); a command carrying a
+    /// distribution revision applies ordered even unmarked; and an unmarked
+    /// authoritative write is refused pre-log (retryably) instead of
+    /// committing a write nothing distributes. Copies are never refused.
+    #[test]
+    fn config_distribution_mark_eligibility_and_unmarked_authoritative_refusal() {
+        let cv_create = |distributed: bool, revision: u64| Command::CreateClusterVariable {
+            tenant_id: None,
+            name: "x".into(),
+            value: nanobpmn_engine_core::Value::Int(1),
+            kind: Default::default(),
+            metadata: Default::default(),
+            distributed,
+            revision,
+        };
+        let cv_delete = |distributed: bool, revision: u64| Command::DeleteClusterVariable {
+            tenant_id: None,
+            name: "x".into(),
+            distributed,
+            revision,
+        };
+        let gtl_delete = |distributed: bool, revision: u64| Command::DeleteGlobalTaskListener {
+            id: "l".into(),
+            distributed,
+            revision,
+        };
+        // Revision-0 copies are now eligible for the mark.
+        for command in [cv_create(true, 0), cv_delete(true, 0), gtl_delete(true, 0)] {
+            let mut entry = ReplicatedCommand::new(command, 1);
+            entry.enable_config_distribution();
+            assert!(entry.config_distribution, "{:?}", entry.command);
+            // A copy is never refused pre-log, marked or not.
+            entry.config_distribution = false;
+            assert!(pre_log_rejection(&entry).is_none(), "{:?}", entry.command);
+        }
+        // A revisioned copy applies ordered even unmarked; a revision-0 one
+        // follows the mark.
+        for command in [cv_create(true, 3), cv_delete(true, 3), gtl_delete(true, 3)] {
+            assert!(config_distribution_semantics(&command, false));
+        }
+        assert!(!config_distribution_semantics(&cv_create(true, 0), false));
+        assert!(config_distribution_semantics(&cv_create(true, 0), true));
+        // Unmarked authoritative writes are refused with a retryable 503;
+        // marked ones propose.
+        let authoritative = [
+            cv_create(false, 0),
+            cv_delete(false, 0),
+            gtl_delete(false, 0),
+            Command::UpdateClusterVariable {
+                tenant_id: None,
+                name: "x".into(),
+                value: nanobpmn_engine_core::Value::Int(2),
+                metadata: Default::default(),
+            },
+        ];
+        for command in authoritative {
+            let mut entry = ReplicatedCommand::new(command, 1);
+            let rejected = pre_log_rejection(&entry).expect("refused pre-log");
+            assert_eq!(rejected.error.as_ref().map(|e| e.0), Some(503));
+            assert!(rejected.events.is_empty());
+            entry.enable_config_distribution();
+            assert!(pre_log_rejection(&entry).is_none(), "{:?}", entry.command);
+        }
     }
 
     /// #3558 previous-release decoder regression: a release supporting at most
