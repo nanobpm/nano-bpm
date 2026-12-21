@@ -52,8 +52,8 @@ for (const f of DEMO_FLOWS) {
   });
 }
 
-test("the home page shows every example with its code and its live run", () => {
-  const html = buildSite()("index.html");
+test("the agent-graph-engine page shows every example with its code and its live run", () => {
+  const html = buildSite()("agent-graph-engine/index.html");
   for (const f of DEMO_FLOWS) {
     assert.ok(html.includes(`id="tab-ex-${f.id}"`), `${f.id}: no example tab`);
     assert.ok(html.includes(`data-src="/demo/?embed=1&amp;scenario=${f.id}"`), `${f.id}: no live run`);

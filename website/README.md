@@ -23,7 +23,10 @@ served files can only ever agree.
 
 | Path | Content | Source |
 |---|---|---|
-| `/` | Marketing landing page ("The load-bearing runtime for agent systems") | `homeHtml()` in [`build.mjs`](build.mjs) — always generated (pure static HTML, no toolchain) |
+| `/`, `/built-with-nano/` | Software factory overview and dated delivery record | `factory.mjs` and `factory.css`; historical observations, no live operator requests |
+| `/workforce/`, `/engine/`, `/studio/` | Product guides | `factory.mjs` plus generated install controls in `build.mjs` |
+| `/agent-graph-engine/` | Local installation, typed examples, comparison | `agentGraphHtml()` in `build.mjs`; former home fragments forward to their product pages |
+| `/nano-coder/` | Coding agent | `nanoCoderHtml()` in `build.mjs` |
 | `/demo/` | The in-browser Bojtos demo (ADR 0043), a live wasm-engine run | [`website/demo/`](demo) Vite app (`base: "/demo/"`); copied in when its `dist/` has been built |
 | `/schemas/` | The published-schema registry (the table of the URLs above) | `schemasHtml()` in [`build.mjs`](build.mjs) |
 | `/nano-coder/docs/` | nano-coder usage docs (website-only; never in the gateway's `/docs/`) | nanobpm/nano-coder's `docs/` at its **latest release**, rendered by [`nano-coder-docs.mjs`](nano-coder-docs.mjs) with the shared [`console/scripts/docs-render.mjs`](../console/scripts/docs-render.mjs) |

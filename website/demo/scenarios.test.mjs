@@ -68,3 +68,25 @@ for (const scenario of SCENARIOS) {
     );
   });
 }
+
+const { delivery } = await vite.ssrLoadModule('/src/delivery.ts');
+for (const project of ['ship', 'review']) {
+  for (const answer of ['fix', 'ship']) {
+    test(`visitor delivers ${project} with decision ${answer}`, async () => {
+      const session = await createBojtosSession({ wasm });
+      try {
+        const run = delivery(session, project);
+        let frame = run.state();
+        let asked = 0;
+        while (!frame.done) {
+          if (frame.waiting) asked++;
+          frame = await run.advance(frame.waiting ? answer : undefined);
+        }
+        assert.equal(asked, 1);
+        assert.equal(frame.accepted, answer === 'ship');
+        const repeated = project === 'ship' ? 'within 2%' : 'nothing left to fix';
+        assert.equal(frame.events.some(e => e.includes(repeated)), answer === 'fix');
+      } finally { session.free(); }
+    });
+  }
+}

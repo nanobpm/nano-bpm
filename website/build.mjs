@@ -14,6 +14,7 @@
 // Run: `node website/build.mjs` (Node >= 23.6 / 24 — imports the `.ts` moddle
 // descriptor directly via built-in type stripping; matches the spec-app CI job).
 
+import { pages } from "./factory.mjs";
 import { execFileSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import {
@@ -185,7 +186,20 @@ const published = [];
 // schema registry lives at `/schemas/`, and the ADR 0043 Bojtos in-browser demo,
 // when its dist has been built, is served at `/demo/` (its Vite `base`). The
 // published schema/namespace URLs are unaffected (they own their own paths).
-write(join(outDir, "index.html"), homeHtml());
+copyFileSync(join(here, "factory.css"), join(outDir, "factory.css"));
+const demoDist = join(here, "demo", "dist");
+const demo = existsSync(join(demoDist, "index.html"));
+for (const [slug, title, render] of pages) {
+  const extras = slug === "workforce" ? distributedHtml() + installCopyScript() :
+    slug === "" ? homeExtras() : "";
+  const body = `${siteNav()}<main class="factory">${render({rss: esc(nanoCoderFacts().rss), demo})}</main>${extras}
+<footer class="site-foot wrap">
+  <p><a href="/architecture/">Architecture</a> · <a href="/agent-graph-engine/#compare">Compare</a> · <a href="/#videos">Videos</a> · <a href="/schemas/">Published schemas</a>${whitepaperPresent ? ' · <a href="/whitepaper/">Whitepaper</a>' : ""}</p>
+  <p class="muted">Nano is an Advanced Research Prototype. Nano Agent Graph Engine is Apache-2.0; the Nano server is free for personal or evaluation use.</p>
+</footer>`;
+  write(join(outDir, slug, "index.html"), homePage(title, body));
+}
+write(join(outDir, "agent-graph-engine", "index.html"), agentGraphHtml());
 copyFileSync(join(here, "install-copy.mjs"), join(outDir, "install-copy.mjs"));
 write(join(outDir, "architecture", "index.html"), architectureHtml());
 write(join(outDir, "blog", "index.html"), blogIndexHtml());
@@ -264,8 +278,8 @@ if (whitepaperPresent) {
   );
 }
 
-const demoDist = join(here, "demo", "dist");
-if (existsSync(join(demoDist, "index.html"))) {
+
+if (demo) {
   cpSync(demoDist, join(outDir, "demo"), { recursive: true });
   console.log("landing at / · demo at /demo/ · schema registry at /schemas/");
 } else {
@@ -496,7 +510,55 @@ ${panels}
 </div>`;
 }
 
-function homeHtml() {
+function homeExtras() {
+  // Old published fragment links still land on the corresponding product section.
+  return `<div class="band wrap">
+${videosSectionHtml(loadVideos(join(here, "data", "videos.json")))}
+</div>
+
+<script>
+function followProductLink() {
+  const hash = location.hash;
+  if (/^#(install|flows|compare|tab-.+|panel-.+)$/.test(hash)) location.replace('/agent-graph-engine/' + hash);
+  if (/^#(distributed|post-quantum)$/.test(hash)) location.replace('/workforce/' + hash);
+  if (hash === '#nano-coder') location.replace('/nano-coder/');
+}
+addEventListener('hashchange', followProductLink);
+followProductLink();
+</script>`;
+}
+
+function distributedHtml() {
+  return `<section class="band backbone" id="distributed">
+  <div class="wrap">
+    <h2>Prefer the command line?</h2>
+    <p class="raad-sub">The Nano server runs the engine
+    standalone: it orchestrates agents across many machines, and runs as a cluster when it has to stay
+    up. Nano Workforce runs on it and adds PR review loops, time limits and escalations. The server
+    speaks the Camunda 8 REST API, so you can connect existing clients. Check the operations your application needs.</p>
+    <p class="pq-callout" id="post-quantum"><span class="pq-badge">Post-quantum encrypted</span>
+    TLS connections the Nano server makes or serves itself (cluster peers, the Raft uplink,
+    outbound HTTPS, and worker traffic once you turn on native TLS for the public port) prefer hybrid X25519 + ML-KEM-768 key exchange by default, so traffic
+    with a hybrid-capable peer can't be decrypted later by a quantum computer. By default a
+    classical-only peer still connects with a classical key exchange; set
+    <code>NANOBPMN_TLS_PQ=require</code> to refuse that fallback. Cluster peers can also opt in to
+    authenticating each other with post-quantum ML-DSA-65 signatures
+    (<code>NANOBPMN_CLUSTER_TLS_SIG=mldsa65</code>); the public API listener stays classical.
+    <a href="${NANO_SERVER_REPO}#tls-and-post-quantum-key-exchange">How it works →</a></p>
+    ${installCommand("Install a Nano Workforce")}
+    <p class="install-note center">Installs the CLI, hires your coding agents, and brings up a Nano
+    engine, a workforce and the app.${docsPresent ? ' Prefer to do it by hand? <a href="/docs/get-started-with-c8ctl">Manual setup →</a>' : ''}</p>
+    <div class="provs langs" aria-label="Camunda 8 SDK languages">
+${langChips()}
+    </div>
+    <div class="cta spaced">
+      <a class="btn ghost" href="/architecture/">How the stack fits together →</a>
+    </div>
+  </div>
+</section>`;
+}
+
+function agentGraphHtml() {
   // The flow example renders the `flow` region of website/snippets/nage-review.ts
   // VERBATIM: a real, compilable Nano Agent Graph Engine flow type-checked against
   // the published @nanobpm/nano-agent-graph-engine in CI ("website snippet
@@ -639,41 +701,9 @@ ${flowExamples()}
   </div>
 </section>
 
-<section class="band backbone" id="distributed">
-  <div class="wrap">
-    <h2>Outgrown one machine?<br><span class="grad">Go distributed.</span></h2>
-    <p class="raad-sub">The plugin runs everything on one machine. The Nano server is the same engine,
-    standalone: it orchestrates agents across many machines, and runs as a cluster when it has to stay
-    up. Nano Workforce runs on it and adds PR review loops, time limits and escalations. The server
-    speaks the Camunda 8 REST API, so Camunda's SDKs and tools work unchanged. It takes more setup than
-    the plugin, so start here when one laptop isn't enough.</p>
-    <p class="pq-callout" id="post-quantum"><span class="pq-badge">Post-quantum encrypted</span>
-    TLS connections the Nano server makes or serves itself (cluster peers, the Raft uplink,
-    outbound HTTPS, and worker traffic once you turn on native TLS for the public port) prefer hybrid X25519 + ML-KEM-768 key exchange by default, so traffic
-    with a hybrid-capable peer can't be decrypted later by a quantum computer. By default a
-    classical-only peer still connects with a classical key exchange; set
-    <code>NANOBPMN_TLS_PQ=require</code> to refuse that fallback. Cluster peers can also opt in to
-    authenticating each other with post-quantum ML-DSA-65 signatures
-    (<code>NANOBPMN_CLUSTER_TLS_SIG=mldsa65</code>); the public API listener stays classical.
-    <a href="${NANO_SERVER_REPO}#tls-and-post-quantum-key-exchange">How it works →</a></p>
-    ${installCommand("Install a Nano Workforce")}
-    <p class="install-note center">Installs the CLI, hires your coding agents, and brings up a Nano
-    engine, a workforce and the app. Prefer to do it by hand?
-    <a href="/docs/get-started-with-c8ctl">Manual setup →</a></p>
-    <div class="provs langs" aria-label="Camunda 8 SDK languages">
-${langChips()}
-    </div>
-    <div class="cta spaced">
-      <a class="btn ghost" href="/architecture/">How the stack fits together →</a>
-    </div>
-  </div>
-</section>
+<div class="cta"><a href="/workforce/">Run a distributed workforce →</a></div>
 
 ${compareHtml()}
-
-<div class="band wrap">
-${videosSectionHtml(loadVideos(join(here, "data", "videos.json")))}
-</div>
 
 <footer class="site-foot wrap">
   <p><a href="${F.repo}">${esc(F.name)} on GitHub</a> · <a href="https://github.com/nanobpm">All Nano repos</a> · <a href="/architecture/">Architecture</a> · <a href="/#videos">Videos</a>${whitepaperPresent ? ' · <a href="/whitepaper/">Whitepaper</a>' : ""}${docsPresent ? ' · <a href="/docs/">Documentation</a>' : ""} · <a href="/schemas/">Published schemas</a></p>
@@ -1087,16 +1117,15 @@ function siteNav() {
   return `<header class="nav">
   <a class="brand" href="/">nanobpm<span class="dim">.io</span></a>
   <nav>
-    <a href="/#install">Install</a>
-    <a href="/#flows">Flows</a>
-    <a href="/nano-coder/">nano-coder</a>
+    <a href="/#products">Products</a>
+    <a href="/workforce/">Workforce</a>
+    <a href="/built-with-nano/">Built with Nano</a>
+    <a href="/engine/">Engine</a>
     ${nanoCoderDocsVersion ? `<a href="${NANO_CODER_DOCS_ROUTE}">nano-coder docs</a>` : ""}
-    <a href="/#distributed">Distributed</a>
-    <a href="/architecture/">Architecture</a>
     <a href="/demo/">Demo</a>
     <a href="/blog/">Blog</a>
     ${docsPresent ? '<a href="/docs/">Docs</a>' : ""}
-    <a class="ext" href="${nageFacts().repo}" rel="noopener noreferrer" target="_blank" aria-label="${nageFacts().name} on GitHub">${ICON_GITHUB}<span>GitHub</span></a>
+    <a class="ext" href="https://github.com/nanobpm" rel="noopener noreferrer" target="_blank" aria-label="Nano on GitHub">${ICON_GITHUB}<span>GitHub</span></a>
     <a class="ext" href="https://discord.gg/W5dBe2D8y" rel="noopener noreferrer" target="_blank" aria-label="Nano BPM on Discord">${ICON_DISCORD}<span>Discord</span></a>
   </nav>
 </header>`;
@@ -1292,7 +1321,7 @@ ${layers}
   <p class="arch-note">Categories blur and vendors move fast &mdash; this is an indicative
   positioning map, not a scorecard. The point is the axis: single-agent tools operate one
   session at a time; Nano Workforce coordinates many of them durably. For a head-to-head against
-  named orchestrators, see the <a href="/#compare">comparison on the home page</a>.</p>
+  named orchestrators, see the <a href="/agent-graph-engine/#compare">comparison on the Agent Graph Engine page</a>.</p>
 </section>
 
 <section class="arch-section wrap" id="complementary">
@@ -2035,7 +2064,7 @@ function homePage(title, body) {
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>${esc(title)}</title>
-<meta name="description" content="Nano Agent Graph Engine runs agent graphs inside Claude Code, Claude Desktop and OpenCode: durable TypeScript flows that fan out headless agents, run real code, wait for people and timers, and keep going after the chat ends. An agent fleet on your laptop, with one plugin. The Nano server takes it distributed.">
+<meta name="description" content="${esc(title)}. Coordinate coding agents, code and people with durable, executable processes.">
 <style>
   :root {
     --bg: #08080a; --panel: rgba(22,24,30,.55); --line: rgba(120,130,150,.16);
@@ -2048,13 +2077,6 @@ function homePage(title, body) {
     margin: 0; background: var(--bg); color: var(--ink); position: relative;
     font: 17px/1.65 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
     -webkit-font-smoothing: antialiased;
-  }
-  #field { position: fixed; inset: 0; z-index: 0; display: block; pointer-events: none; }
-  .glow {
-    position: fixed; inset: 0; z-index: 1; pointer-events: none;
-    background:
-      radial-gradient(60% 60% at 50% 18%, rgba(56,189,248,.12), transparent 70%),
-      radial-gradient(50% 50% at 78% 62%, rgba(52,211,153,.10), transparent 70%);
   }
   header, section, footer { position: relative; z-index: 2; }
   a { color: var(--accent); text-decoration: none; }
@@ -2300,7 +2322,8 @@ function homePage(title, body) {
   .band.compare { text-align: center; margin-top: 4rem; }
   .band.compare h2 { font-size: clamp(1.5rem, 3.4vw, 2rem); margin: 0 0 .6rem; }
   .band.compare .compare-sub { color: var(--muted); max-width: 46rem; margin: 0 auto 1.8rem; font-size: 1.02rem; }
-  .compare-scroll { overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: var(--radius); }
+  /* Keep absolute screen-reader labels inside the horizontal scroll region. */
+  .compare-scroll { position: relative; overflow-x: auto; -webkit-overflow-scrolling: touch; border-radius: var(--radius); }
   .compare-scroll:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
   .compare-table {
     width: 100%; min-width: 760px; border-collapse: collapse; text-align: left;
@@ -2330,86 +2353,11 @@ function homePage(title, body) {
   .compare-foot { color: var(--muted); font-size: .88rem; margin: 1.3rem auto 0; max-width: 48rem; }
 
   @media (max-width: 800px) { .pillars { grid-template-columns: 1fr; } .demo-frame { height: 460px; } }
-  @media (prefers-reduced-motion: reduce) { #field { display: none; } }
 </style>
+<link rel="stylesheet" href="/factory.css">
 </head>
 <body>
-<canvas id="field" aria-hidden="true"></canvas>
-<div class="glow" aria-hidden="true"></div>
 ${body}
-<script>
-// A rotating "constellation" particle field (ported from the Nano server's own
-// landing page): points drift, the whole field slowly rotates around the centre,
-// and nearby points are linked by lines whose opacity falls off with distance.
-// Pure canvas, no dependencies, so the page stays self-contained and works offline.
-(function () {
-  var canvas = document.getElementById("field");
-  if (!canvas) return;
-  var ctx = canvas.getContext("2d");
-  if (!ctx) return;
-  // Respect prefers-reduced-motion: the canvas is CSS-hidden, but bail out here too
-  // so we never start the rAF loop or resize handler for users who disabled motion.
-  var reduce = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)");
-  if (reduce && reduce.matches) return;
-  var w, h, cx, cy, points, dpr, rot = 0;
-  function resize() {
-    dpr = Math.min(window.devicePixelRatio || 1, 2);
-    w = canvas.width = Math.floor(innerWidth * dpr);
-    h = canvas.height = Math.floor(innerHeight * dpr);
-    canvas.style.width = innerWidth + "px";
-    canvas.style.height = innerHeight + "px";
-    cx = w / 2; cy = h / 2; seed();
-  }
-  function seed() {
-    var count = Math.min(140, Math.floor((w * h) / (22000 * dpr)));
-    points = [];
-    for (var i = 0; i < count; i++) {
-      points.push({
-        a: Math.random() * Math.PI * 2,
-        r: Math.pow(Math.random(), 0.6) * Math.min(w, h) * 0.55,
-        vx: (Math.random() - 0.5) * 0.25 * dpr,
-        vy: (Math.random() - 0.5) * 0.25 * dpr,
-        x: 0, y: 0, driftX: 0, driftY: 0,
-      });
-    }
-  }
-  var LINK = 130;
-  function frame() {
-    rot += 0.0006;
-    ctx.clearRect(0, 0, w, h);
-    var cosR = Math.cos(rot), sinR = Math.sin(rot), link = LINK * dpr, i, j, p, a, b;
-    for (i = 0; i < points.length; i++) {
-      p = points[i];
-      var bx = Math.cos(p.a) * p.r, by = Math.sin(p.a) * p.r;
-      p.driftX += p.vx; p.driftY += p.vy;
-      if (Math.abs(p.driftX) > 60 * dpr) p.vx *= -1;
-      if (Math.abs(p.driftY) > 60 * dpr) p.vy *= -1;
-      p.x = cx + (bx * cosR - by * sinR + p.driftX);
-      p.y = cy + (bx * sinR + by * cosR + p.driftY);
-    }
-    for (i = 0; i < points.length; i++) {
-      for (j = i + 1; j < points.length; j++) {
-        a = points[i]; b = points[j];
-        var d = Math.hypot(a.x - b.x, a.y - b.y);
-        if (d < link) {
-          var t = 1 - d / link;
-          ctx.strokeStyle = "rgba(80, 200, 230, " + (0.18 * t) + ")";
-          ctx.lineWidth = dpr * 0.6;
-          ctx.beginPath(); ctx.moveTo(a.x, a.y); ctx.lineTo(b.x, b.y); ctx.stroke();
-        }
-      }
-    }
-    for (i = 0; i < points.length; i++) {
-      p = points[i];
-      ctx.beginPath(); ctx.arc(p.x, p.y, dpr * 1.6, 0, Math.PI * 2);
-      ctx.fillStyle = "rgba(150, 230, 220, 0.85)"; ctx.fill();
-    }
-    requestAnimationFrame(frame);
-  }
-  addEventListener("resize", resize);
-  resize(); frame();
-})();
-</script>
 </body>
 </html>
 `;
