@@ -338,6 +338,12 @@ impl Engine {
         if self.subscription_frozen(instance_key, eik) {
             return None;
         }
+        // Payload delivery revokes a job's secret provenance before the
+        // catch completes, which changes how its outputs propagate; a plan
+        // computed before the payload cannot model that, so fail closed.
+        if self.state.provenance_jobs_of(instance_key).next().is_some() {
+            return None;
+        }
         // The catching element whose outputs apply, the element instance
         // whose variable view its completion sees (the payload overlaid),
         // and the flow scope its outputs propagate from. An element the

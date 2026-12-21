@@ -1002,3 +1002,75 @@ fn a_gateway_with_outputs_is_not_staged() {
     let def = gated_catch(Some(outputs(vec![mapping("gwOut", "=1")])));
     assert_not_staged_like_unbounded("gateway outputs", &def);
 }
+
+/// Review finding (secret provenance): payload delivery revokes a parallel
+/// job's secret provenance before the catch completes, which changes how
+/// its outputs propagate; a pre-payload staging plan cannot see that, so an
+/// instance holding provenance is never staged.
+#[test]
+fn an_instance_holding_secret_provenance_is_not_staged() {
+    let def = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .service_task("call", "call-api")
+        .user_task("after_signal")
+        .connect("start", "fork")
+        .connect("fork", "await")
+        .connect("fork", "call")
+        .connect("await", "after_signal")
+        .with_io("await", copy_outputs())
+        .with_io(
+            "call",
+            crate::model::IoMapping {
+                inputs: vec![mapping("token", "=apiCfg")],
+                outputs: Vec::new(),
+            },
+        )
+        .build()
+        .unwrap();
+    let run = |budget: u64| {
+        let mut engine = Engine::new();
+        engine.set_fanout_byte_budget(budget);
+        engine
+            .apply_command(Command::CreateClusterVariable {
+                tenant_id: None,
+                name: "apiCfg".into(),
+                value: Value::Str("camunda.secrets.TOKEN".into()),
+                kind: crate::cluster_vars::ClusterVariableKind::SecretReference,
+                metadata: Default::default(),
+                distributed: false,
+                revision: 0,
+            })
+            .unwrap();
+        engine
+            .apply_command(Command::DeployProcess(def.clone()))
+            .unwrap();
+        let out = engine
+            .apply_command(Command::create_instance_with("await-signal", blob()))
+            .unwrap();
+        let ik = out
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .unwrap();
+        assert!(
+            engine.state().provenance_jobs_of(ik).next().is_some(),
+            "the parallel job holds provenance"
+        );
+        let mut commands = vec![engine.apply_command(broadcast()).unwrap()];
+        continue_all(&mut engine, &mut commands);
+        let vars = (*engine.state().instances.get(&ik).unwrap().variables).clone();
+        (commands, vars)
+    };
+    let (_, expected) = run(u64::MAX);
+    let (commands, actual) = run(BUDGET);
+    assert_eq!(
+        count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })),
+        0,
+        "not staged"
+    );
+    assert_eq!(actual, expected);
+}
