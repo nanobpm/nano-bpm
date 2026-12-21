@@ -510,6 +510,15 @@ pub trait RaftTransport: Send + Sync + 'static {
     fn cluster_supports<'a>(&'a self, _feature: &'static str) -> BoxFuture<'a, bool> {
         Box::pin(async { true })
     }
+    /// Whether some cluster member is KNOWN not to support `feature`
+    /// (#3927 review): a peer whose handshake was seen without it. Unlike
+    /// [`cluster_supports`](Self::cluster_supports), an unknown or
+    /// unreachable member does NOT count, so an outage alone never flips a
+    /// decision whose safe answer for an unreachable member is "same as the
+    /// reachable ones". In-process transports are this same binary: `false`.
+    fn some_member_known_lacks<'a>(&'a self, _feature: &'static str) -> BoxFuture<'a, bool> {
+        Box::pin(async { false })
+    }
     /// Whether THIS node's own binary supports cluster `feature` (#2585).
     /// Every capability gate counts the local member too: a leader running a
     /// release without `feature` must never stamp it into an entry, or each
@@ -911,6 +920,10 @@ impl RaftTransport for PeerTransport {
                 .member_gate_supports(target as u32, feature)
                 .await
         })
+    }
+
+    fn some_member_known_lacks<'a>(&'a self, feature: &'static str) -> BoxFuture<'a, bool> {
+        Box::pin(async move { self.peers.some_linked_peer_lacks(feature).await })
     }
 
     fn local_supports(&self, feature: &'static str) -> bool {

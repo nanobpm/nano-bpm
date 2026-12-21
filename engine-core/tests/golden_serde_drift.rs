@@ -1249,6 +1249,32 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
     }
     assert!(engine.exporting_control_required());
 
+    // #3927 review: a routed canonical subscription carrying the subscribing
+    // process id sets the sticky `subscription_process_id_latched`, so the
+    // golden records the field as added and the determinism comparator
+    // erases it against a v0.27.0 checkpoint that never wrote it. Its keys
+    // are the subscribing instance partition's (1), as a routed open's are.
+    journal.extend(
+        engine
+            .apply_command_at(
+                Command::OpenMessageSubscription {
+                    subscription_key: nanobpmn_engine_core::compose_key(1, 1),
+                    instance_key: nanobpmn_engine_core::compose_key(1, 2),
+                    element_instance_key: nanobpmn_engine_core::compose_key(1, 3),
+                    element_id: "await".into(),
+                    message_name: "payment-received".into(),
+                    correlation_key: "order-3927".into(),
+                    kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                    delivery_key: 0,
+                    start_message_key: None,
+                    process_id: Some("order".into()),
+                },
+                T0,
+            )
+            .expect("open routed subscription"),
+    );
+    assert!(engine.subscription_process_id_required());
+
     let snapshot = engine.snapshot();
     (snapshot, journal)
 }

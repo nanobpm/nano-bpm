@@ -5839,6 +5839,17 @@ async fn cluster_capability_gate(
     all_members_support(raft, transport, feature).await && transport.cluster_supports(feature).await
 }
 
+/// Whether the leader withholds the canonical subscription's process id
+/// (#3927): only when a member is KNOWN to lack `feature` — this node, or a
+/// peer whose handshake was seen without it. Unknown members do not count
+/// (see the batcher call site).
+async fn subscription_process_id_withheld(
+    transport: &dyn RaftTransport,
+    feature: &'static str,
+) -> bool {
+    !transport.local_supports(feature) || transport.some_member_known_lacks(feature).await
+}
+
 /// The disk-pressure start-admission shed decision (#2277): this leader's own
 /// disk is degraded and every member honours the stamp. The single predicate
 /// for both the batcher stamp and the tick's held-start-timer gate.
@@ -6129,14 +6140,17 @@ impl Batcher {
                         .for_each(ReplicatedCommand::enable_boundary_canceling_listeners);
                 }
                 // Rolling-upgrade gate for the canonical subscription's
-                // process id (#3927): an opening carries it whenever every
-                // member, of this group and of the cluster, advertises
-                // `subscription-process-id-v1` — the group a v0.27.0 (#3923)
-                // node journals it unconditionally in — and is withheld,
-                // explicitly, otherwise, so a mixed-version group journals
-                // identical opening bytes whoever leads.
-                if !cluster_capability_gate(
-                    &raft,
+                // process id (#3927): an opening carries it unless some
+                // member — this node, or a peer whose handshake was seen — is
+                // KNOWN to lack `subscription-process-id-v1`; then it is
+                // withheld, explicitly, so the group journals the id-less
+                // bytes that member does. An unreachable member is unknown,
+                // not unsupported (#3927 review): a v0.27.0 (#3923) replica
+                // carries the id unconditionally, so withholding during an
+                // outage would make the reachable quorum diverge. An offline
+                // pre-#3595 member stays safe: an id-bearing command never
+                // ships to a peer lacking the capability.
+                if subscription_process_id_withheld(
                     transport.as_ref(),
                     nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID,
                 )
@@ -15259,6 +15273,83 @@ mod tests {
             for p in parts {
                 p.raft.shutdown().await.expect("clean shutdown");
             }
+        }
+    }
+
+    /// A transport modelling #3927 review's outage: one member unreachable
+    /// (unknown, so `peer_supports`/`cluster_supports` answer `false`), and
+    /// optionally a linked peer known to lack the feature.
+    struct OutageTransport {
+        inner: crate::raft_net::LocalCluster,
+        local: bool,
+        known_lacks: bool,
+    }
+
+    impl RaftTransport for OutageTransport {
+        fn send<'a>(
+            &'a self,
+            target: NodeId,
+            partition: u64,
+            req: crate::raft_net::RaftRpcRequest,
+        ) -> futures_util::future::BoxFuture<
+            'a,
+            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
+        > {
+            self.inner.send(target, partition, req)
+        }
+
+        fn peer_supports<'a>(
+            &'a self,
+            _target: NodeId,
+            _feature: &'static str,
+        ) -> futures_util::future::BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+
+        fn cluster_supports<'a>(
+            &'a self,
+            _feature: &'static str,
+        ) -> futures_util::future::BoxFuture<'a, bool> {
+            Box::pin(async { false })
+        }
+
+        fn some_member_known_lacks<'a>(
+            &'a self,
+            _feature: &'static str,
+        ) -> futures_util::future::BoxFuture<'a, bool> {
+            let lacks = self.known_lacks;
+            Box::pin(async move { lacks })
+        }
+
+        fn local_supports(&self, _feature: &'static str) -> bool {
+            self.local
+        }
+    }
+
+    /// #3927 review: an unreachable voter must not make a current leader
+    /// withhold the process id — a v0.27.0 follower carries it regardless,
+    /// so the reachable quorum would journal divergent openings. Only a
+    /// member KNOWN to lack the capability (or the local binary) withholds.
+    #[tokio::test]
+    async fn an_unreachable_member_does_not_withhold_the_subscription_process_id() {
+        use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID as F;
+        for (local, known_lacks, withheld) in [
+            (true, false, false),
+            (true, true, true),
+            (false, false, true),
+            (false, true, true),
+        ] {
+            let t = OutageTransport {
+                inner: crate::raft_net::LocalCluster::default(),
+                local,
+                known_lacks,
+            };
+            assert!(!t.cluster_supports(F).await, "the outage gate is closed");
+            assert_eq!(
+                subscription_process_id_withheld(&t, F).await,
+                withheld,
+                "local {local}, known lacks {known_lacks}"
+            );
         }
     }
 
