@@ -17,6 +17,10 @@ const root = join(dirname(fileURLToPath(import.meta.url)), '..');
 /** Docs whose env-var names are checked. */
 export function docFiles() {
   const rel = ['README.md', 'docs/upgrading.md'];
+  const upgrading = join(root, 'docs', 'upgrading');
+  if (existsSync(upgrading)) {
+    for (const f of readdirSync(upgrading)) if (f.endsWith('.md')) rel.push(`docs/upgrading/${f}`);
+  }
   const releases = join(root, 'docs', 'releases');
   if (existsSync(releases)) {
     for (const f of readdirSync(releases)) if (f.endsWith('.md')) rel.push(`docs/releases/${f}`);

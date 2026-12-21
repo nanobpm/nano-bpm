@@ -7,12 +7,12 @@ Nano serves the Camunda exporting control API (#3276):
   exporting, but compaction stops at the position acknowledged when the pause
   took effect (#3430).
 - `POST /v2/exporting/resume` resumes it.
-- `GET /v2/exporting` reports the aggregated phase across partitions
-  (`MIXED` unless every partition agrees). The status is **leader-confirmed**:
-  each partition's phase is read from its leader after a read barrier, not
-  from every replica (#3740). A lagging follower may briefly still be
-  exporting while the endpoint returns `PAUSED`, so do not treat the response
-  as confirmation from every replica.
+- `GET /v2/exporting` reports the phase aggregated over every replica of
+  every partition (#3740): it is a single phase only when every replica
+  reports it, and `MIXED` otherwise (a pause or resume still in flight, or a
+  lagging follower). When a replica cannot be reached the endpoint answers
+  `503` rather than a phase. Backup tooling should treat only `PAUSED` and
+  `SOFT_PAUSED` as confirmation that exporting is paused.
 
 With authorizations enabled, all three endpoints require `EXPORTER:PAUSE`
 (Zeebe's permission). A caller without it gets `403 FORBIDDEN` and no phase,
@@ -26,6 +26,19 @@ so a concurrent acknowledgement cannot slip past it. A follower that adopts a
 leader's snapshot takes the phase from the adopted state, and a read model
 reprojected from the engine snapshot after a wipe restores the engine's phase,
 holding compaction at the journal floor.
+
+The exporter persists the request revision of the phase it recorded with the
+hold. On a restart, phase changes can reach it out of log order: an older
+pending snapshot-adoption marker, or an older resume replayed from the
+unacknowledged tail. A change older than the recorded one is ignored, so it can
+neither lift a newer pause's hold nor let the replayed pause reinstall the hold
+at a later position. A pause recorded by an older release carries no revision.
+At boot, before the tail replays, it adopts the recovered engine state's revision
+when the engine is in the same phase, so a replayed older pause and resume cycle
+is rejected and the hold stays at the original pause boundary. Otherwise a
+revisioned change keeps the legacy hold until the next ordered resume lifts it. While a restored adoption leaves the boot tail held by a
+hard pause, its final read-model reconcile waits for a later boot, so changes
+behind the pause never reach the projection early.
 
 ## The held suffix stays in the journal (#3624)
 
@@ -48,9 +61,15 @@ be re-read from the journal:
   memory from recovery);
 - after a snapshot adoption marker inside a pause, every later batch of that
   pause (the reseed re-bases the shard, so the exporter does not reason about
-  log positions across it);
-- every batch on the in-memory journal and the legacy single-file journal
-  (`NANOBPMN_JOURNAL_SEGMENTED=0`), which the exporter cannot re-read.
+  log positions across it). The journal keeps stamping positions after an
+  adoption (from the log position the adopted snapshot covers, #4012), so
+  every later pause is journal-backed again;
+- every batch on the in-memory journal, which the exporter cannot re-read.
+
+A hard pause is refused (503) on the legacy single-file journal
+(`NANOBPMN_JOURNAL_SEGMENTED=0`, #4009): its batches carry no journal position,
+so the paused suffix could only be held in memory. Use a soft pause there, or
+enable segmented journals.
 
 To watch what is held in memory:
 

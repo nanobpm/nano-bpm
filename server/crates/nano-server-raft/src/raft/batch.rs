@@ -240,6 +240,11 @@ pub enum ProposeError {
     /// Any other propose failure (storage fault, batcher teardown, arity
     /// mismatch, …). Not a leadership race; surfaced as an internal error.
     Other(String),
+    /// Refused by bounded command admission (#4020): the proposing lane was
+    /// saturated, or the command outlived its queue deadline before it was
+    /// proposed. The command never entered the log, so it is safe to retry;
+    /// surfaced as a retryable `503 RESOURCE_EXHAUSTED`.
+    Overloaded,
 }
 
 impl std::fmt::Display for ProposeError {
@@ -247,6 +252,9 @@ impl std::fmt::Display for ProposeError {
         match self {
             ProposeError::Leader => write!(f, "partition leader unavailable; retry"),
             ProposeError::Other(msg) => write!(f, "raft propose failed: {msg}"),
+            ProposeError::Overloaded => {
+                f.write_str(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
+            }
         }
     }
 }
@@ -254,6 +262,16 @@ impl std::fmt::Display for ProposeError {
 impl std::error::Error for ProposeError {}
 
 impl ProposeError {
+    /// The HTTP status a failed proposal answers with: `503` for the
+    /// retryable leadership race and admission overload (#4020), `500` for
+    /// anything else.
+    pub fn status(&self) -> u16 {
+        match self {
+            ProposeError::Leader | ProposeError::Overloaded => 503,
+            ProposeError::Other(_) => 500,
+        }
+    }
+
     /// Classifies an openraft `client_write` error, preserving the leadership
     /// distinction the batcher would otherwise stringify away.
     pub(super) fn from_client_write(

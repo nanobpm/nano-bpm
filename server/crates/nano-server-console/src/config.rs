@@ -73,6 +73,20 @@ const PARAMS: &[(&str, &str, &str, &str, &str)] = &[
         "Create-queue depth rail — a memory-safety guard active in every SLA mode.",
     ),
     (
+        "NANOBPMN_COMMAND_MAX_QUEUE_WAIT_MS",
+        "Admission & SLA",
+        "Max command queue wait",
+        "5000",
+        "Longest a client command waits in front of the engine before it is refused with a retryable 503 (0 = off).",
+    ),
+    (
+        "NANOBPMN_COMMAND_MAX_QUEUE_DEPTH",
+        "Admission & SLA",
+        "Max command queue depth",
+        "0 (off)",
+        "Hard per-queue depth cap for client commands; excess is refused with a retryable 503.",
+    ),
+    (
         "NANOBPMN_WORKER_CONCURRENCY",
         "Admission & SLA",
         "Worker concurrency governor",

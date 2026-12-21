@@ -131,6 +131,8 @@ impl Engine {
         snapshot.state.rebuild_message_expiry_indexes();
         // And the armed-timer due index (#3215).
         snapshot.state.rebuild_armed_timer_index();
+        // And the scope-teardown announcement index (#3699).
+        snapshot.state.rebuild_scope_teardown_announced();
         // And the element-instance resource index (#3349).
         snapshot.state.rebuild_element_resource_index();
         Self {

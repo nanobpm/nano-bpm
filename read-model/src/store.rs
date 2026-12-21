@@ -6156,8 +6156,22 @@ impl ReadStore {
     pub fn try_exporting_state(
         &self,
     ) -> rusqlite::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
-        use nanobpmn_engine_core::ExportingPhase;
+        let r = self.try_exporting_record()?;
+        Ok((r.phase, r.hold))
+    }
+
+    /// The full recorded exporting state (#3971): phase, hold and the request
+    /// revision that set the phase (0 when never recorded or written by a
+    /// pre-#3971 build).
+    pub fn try_exporting_record(&self) -> rusqlite::Result<nanobpmn_engine_core::RecordedPhase> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::read_exporting_record(&conn)
+    }
+
+    fn read_exporting_record(
+        conn: &rusqlite::Connection,
+    ) -> rusqlite::Result<nanobpmn_engine_core::RecordedPhase> {
+        use nanobpmn_engine_core::ExportingPhase;
         let get = |k: &str| -> rusqlite::Result<Option<i64>> {
             conn.query_row("SELECT v FROM meta WHERE k = ?1", params![k], |r| r.get(0))
                 .optional()
@@ -6171,32 +6185,48 @@ impl ReadStore {
             }
         };
         let hold = get("exporting_hold")?.map(|v| v.max(0) as u64);
-        Ok((phase, hold))
+        let revision = get("exporting_revision")?.map_or(0, |v| v.max(0) as u64);
+        Ok(nanobpmn_engine_core::RecordedPhase {
+            phase,
+            revision,
+            hold,
+        })
     }
 
-    /// Records the exporting phase and compaction hold (#3276); see
-    /// [`ReadStore::exporting_state`]. `hold: None` lifts the hold.
+    /// Records the exporting phase, compaction hold and phase revision
+    /// unconditionally (#3276, #3971); see [`ReadStore::exporting_state`].
+    /// `hold: None` lifts the hold. Only for a store whose recorded state was
+    /// just reset (a reprojection); every other writer goes through
+    /// [`ReadStore::record_exporting_phase_at_cursor`], which rejects stale
+    /// changes.
     pub fn record_exporting_state(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
         hold: Option<u64>,
+        revision: u64,
     ) -> rusqlite::Result<()> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        Self::write_exporting_state_tx(&tx, phase, hold)?;
+        Self::write_exporting_state_tx(
+            &tx,
+            nanobpmn_engine_core::RecordedPhase {
+                phase,
+                revision,
+                hold,
+            },
+        )?;
         tx.commit()
     }
 
-    /// Writes the exporting phase and hold rows of `meta` (#3276): the single
-    /// encoding shared by every writer.
+    /// Writes the exporting phase, hold and revision rows of `meta` (#3276,
+    /// #3971): the single encoding shared by every writer.
     fn write_exporting_state_tx(
         tx: &rusqlite::Transaction<'_>,
-        phase: nanobpmn_engine_core::ExportingPhase,
-        hold: Option<u64>,
+        record: nanobpmn_engine_core::RecordedPhase,
     ) -> rusqlite::Result<()> {
         use nanobpmn_engine_core::ExportingPhase;
-        let code: i64 = match phase {
+        let code: i64 = match record.phase {
             ExportingPhase::Exporting => 0,
             ExportingPhase::Paused => 1,
             ExportingPhase::SoftPaused => 2,
@@ -6205,7 +6235,11 @@ impl ReadStore {
             "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', ?1)",
             params![code],
         )?;
-        match hold {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_revision', ?1)",
+            params![i64::try_from(record.revision).unwrap_or(i64::MAX)],
+        )?;
+        match record.hold {
             Some(h) => tx.execute(
                 "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', ?1)",
                 params![i64::try_from(h).unwrap_or(i64::MAX)],
@@ -6215,26 +6249,25 @@ impl ReadStore {
         Ok(())
     }
 
-    /// Enters `phase` (#3276, #3430): computes the compaction hold from the
-    /// current hold and `exported_position`
-    /// ([`nanobpmn_engine_core::next_exporting_hold`]) and records both, in ONE
+    /// Enters `phase`, set by request `revision` (#3276, #3430, #3971):
+    /// decides the new record from the recorded one and `exported_position`
+    /// ([`nanobpmn_engine_core::record_exporting_phase`]) and writes it, in ONE
     /// transaction under the write lock that [`ReadStore::advance_exported`]
     /// also takes. The hold is therefore installed atomically with the cursor
     /// read it is computed from: no ack can advance the cursor (and let a
     /// compaction pass it) between the read and the write, so a pause never
-    /// records a hold below what compaction already used.
+    /// records a hold below what compaction already used. A change older than
+    /// the recorded one (a stale adoption marker or a replayed resume, #3971)
+    /// leaves the record untouched. Returns the hold in effect afterwards.
     pub fn record_exporting_phase_at_cursor(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
     ) -> rusqlite::Result<Option<u64>> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        let hold: Option<i64> = tx
-            .query_row("SELECT v FROM meta WHERE k = 'exporting_hold'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
+        let recorded = Self::read_exporting_record(&tx)?;
         let exported: Option<i64> = tx
             .query_row(
                 "SELECT v FROM meta WHERE k = 'exported_position'",
@@ -6242,14 +6275,60 @@ impl ReadStore {
                 |r| r.get(0),
             )
             .optional()?;
-        let hold = nanobpmn_engine_core::next_exporting_hold(
+        match nanobpmn_engine_core::record_exporting_phase(
+            recorded,
             phase,
-            hold.map(|v| v.max(0) as u64),
+            revision,
             exported.unwrap_or(0).max(0) as u64,
+        ) {
+            nanobpmn_engine_core::PhaseRecord::Stale => {
+                tracing::info!(
+                    ?phase,
+                    revision,
+                    recorded_revision = recorded.revision,
+                    "ignoring a stale exporting-phase change (#3971)"
+                );
+                Ok(recorded.hold)
+            }
+            nanobpmn_engine_core::PhaseRecord::Apply(next) => {
+                Self::write_exporting_state_tx(&tx, next)?;
+                tx.commit()?;
+                Ok(next.hold)
+            }
+        }
+    }
+
+    /// Reconstructs the revision of a legacy (pre-#3971, revision 0) recorded
+    /// pause from the recovered engine state's `engine_phase` and
+    /// `engine_revision`, per [`nanobpmn_engine_core::adopt_exporting_engine_revision`].
+    /// Called at boot before the tail replays or any adoption marker is
+    /// restored, so every replayed change is ordered against the pause and a
+    /// stale older pause/resume cycle cannot move its hold (#3971). Returns
+    /// the record in effect afterwards.
+    pub fn adopt_engine_exporting_revision(
+        &self,
+        engine_phase: nanobpmn_engine_core::ExportingPhase,
+        engine_revision: u64,
+    ) -> rusqlite::Result<nanobpmn_engine_core::RecordedPhase> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let recorded = Self::read_exporting_record(&tx)?;
+        let next = nanobpmn_engine_core::adopt_exporting_engine_revision(
+            recorded,
+            engine_phase,
+            engine_revision,
         );
-        Self::write_exporting_state_tx(&tx, phase, hold)?;
-        tx.commit()?;
-        Ok(hold)
+        if next != recorded {
+            tracing::info!(
+                ?engine_phase,
+                engine_revision,
+                "adopted the recovered engine revision for a legacy exporting pause (#3971)"
+            );
+            Self::write_exporting_state_tx(&tx, next)?;
+            tx.commit()?;
+        }
+        Ok(next)
     }
 
     /// Advances `exported_position` by `n` events **without** projecting them
@@ -39299,7 +39378,7 @@ mod exporting_state_tests {
             let s = ReadStore::open(Some(&db.0)).unwrap();
             assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
             s.advance_exported(5).unwrap();
-            s.record_exporting_state(ExportingPhase::Paused, Some(5))
+            s.record_exporting_state(ExportingPhase::Paused, Some(5), 0)
                 .unwrap();
             s.advance_exported(3).unwrap();
         }
@@ -39315,11 +39394,114 @@ mod exporting_state_tests {
                 5,
                 "the hold caps compaction below the advanced cursor"
             );
-            s.record_exporting_state(ExportingPhase::Exporting, None)
+            s.record_exporting_state(ExportingPhase::Exporting, None, 0)
                 .unwrap();
         }
         let s = ReadStore::open(Some(&db.0)).unwrap();
         assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
+    }
+
+    /// Upgrading a store written before #3971 (no `exporting_revision` row):
+    /// its pause is unordered, so an older revisioned `Exporting` adoption
+    /// marker restored at boot must not lift the hold, and the replayed pause
+    /// must keep it at the original boundary (4), not the advanced cursor (5).
+    #[test]
+    fn legacy_pause_without_revision_row_keeps_its_hold_on_upgrade() {
+        let db = tmp_db("legacy-upgrade");
+        {
+            let s = ReadStore::open(Some(&db.0)).unwrap();
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', 2);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', 4);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 5);
+                 DELETE FROM meta WHERE k = 'exporting_revision';",
+            )
+            .unwrap();
+        }
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(s.try_exporting_record().unwrap().revision, 0);
+        let hold = s
+            .record_exporting_phase_at_cursor(ExportingPhase::Exporting, 1)
+            .unwrap();
+        assert_eq!(hold, Some(4), "a stale marker never lifts the legacy hold");
+        let hold = s
+            .record_exporting_phase_at_cursor(ExportingPhase::SoftPaused, 2)
+            .unwrap();
+        assert_eq!(hold, Some(4), "the replayed pause keeps the original hold");
+    }
+
+    /// Upgrade from a revision-0 hold (#3971 review): the recovered engine is
+    /// at `SoftPaused/3`, and the boot tail replays the older cycle
+    /// `SoftPaused/1, Exporting/2, SoftPaused/3` at cursor 5. Adopting the
+    /// engine revision at boot orders the replay, so the hold stays at the
+    /// original pause boundary (4) instead of `4 -> None -> 5`.
+    #[test]
+    fn legacy_pause_adopts_engine_revision_before_a_replayed_cycle() {
+        let db = tmp_db("legacy-adopt");
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', 2);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', 4);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 5);
+                 DELETE FROM meta WHERE k = 'exporting_revision';",
+            )
+            .unwrap();
+        }
+        let adopted = s
+            .adopt_engine_exporting_revision(ExportingPhase::SoftPaused, 3)
+            .unwrap();
+        assert_eq!(adopted.revision, 3);
+        let reopened = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(reopened.try_exporting_record().unwrap().revision, 3);
+        for (phase, revision) in [
+            (ExportingPhase::SoftPaused, 1),
+            (ExportingPhase::Exporting, 2),
+            (ExportingPhase::SoftPaused, 3),
+        ] {
+            let hold = reopened
+                .record_exporting_phase_at_cursor(phase, revision)
+                .unwrap();
+            assert_eq!(hold, Some(4), "{phase:?}/{revision}");
+        }
+        let hold = reopened
+            .record_exporting_phase_at_cursor(ExportingPhase::Exporting, 4)
+            .unwrap();
+        assert_eq!(hold, None, "a newer live resume still lifts the hold");
+    }
+
+    /// Review r5002704875: the pause is in the acknowledged prefix of a
+    /// pre-#3971 store (`SoftPaused/0, hold=4`), the resume committed before
+    /// the upgrade but was not exported, so the recovered engine is
+    /// `Exporting/4` and the tail holds only that resume. Adoption orders the
+    /// record just below it, so replaying the resume releases the hold
+    /// instead of pinning compaction.
+    #[test]
+    fn legacy_pause_releases_on_a_resume_only_tail_after_adoption() {
+        let db = tmp_db("legacy-resume-only");
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', 2);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', 4);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 5);
+                 DELETE FROM meta WHERE k = 'exporting_revision';",
+            )
+            .unwrap();
+        }
+        let adopted = s
+            .adopt_engine_exporting_revision(ExportingPhase::Exporting, 4)
+            .unwrap();
+        assert_eq!(adopted.phase, ExportingPhase::SoftPaused);
+        assert_eq!(adopted.revision, 3);
+        assert_eq!(adopted.hold, Some(4));
+        let hold = s
+            .record_exporting_phase_at_cursor(ExportingPhase::Exporting, 4)
+            .unwrap();
+        assert_eq!(hold, None, "the tail's resume releases the legacy hold");
     }
 
     /// A read failure (unreadable or unknown persisted phase) is an error,

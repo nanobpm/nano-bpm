@@ -454,6 +454,13 @@ pub(super) fn refuse_unreplicable_retained_log(
 /// carry whole models) and undercounts JSON escaping, so an estimate-based
 /// guard would admit commands that make undecodable AppendEntries.
 pub(super) fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u64 {
+    // #4020: a client command that outlived its queue deadline is never
+    // proposed; it gets the retryable overload rejection instead of a late
+    // success the client has already given up on.
+    if s.dequeue_past_deadline() {
+        s.reject(ProposeError::Overloaded);
+        return 0;
+    }
     let bytes = submission_bytes(s.item());
     if bytes > limit {
         s.reject(ProposeError::Other(format!(

@@ -74,6 +74,43 @@ fn exporting_phase_changes_are_proposed_alone() {
 /// #2302 review: a command over the cap-derived limit is rejected to its
 /// caller instead of being appended into an entry no follower can decode;
 /// one within the limit is admitted.
+/// #4020: a client command that outlived its queue deadline is never
+/// proposed: it gets the retryable `Overloaded` rejection, and its lane's
+/// depth and observed wait are kept current for the admission gate.
+#[test]
+fn admit_submission_sheds_a_client_command_past_its_queue_deadline() {
+    let cmd = ReplicatedCommand::new(
+        Command::CancelInstance {
+            instance_key: 1,
+            terminate_suspended: false,
+        },
+        0,
+    );
+    let lane = Arc::new(LaneStats::default());
+    lane.depth.store(2, Ordering::Relaxed);
+    let queued = std::time::Instant::now() - std::time::Duration::from_millis(50);
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let mut subs = Vec::new();
+    let stale = Submission::with_admission(
+        cmd.clone(),
+        tx,
+        queued,
+        Some(queued + std::time::Duration::from_millis(10)),
+        Some(Arc::clone(&lane)),
+    );
+    assert_eq!(admit_submission(stale, u64::MAX, &mut subs), 0);
+    assert!(subs.is_empty(), "a shed command is never proposed");
+    assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
+    assert_eq!(lane.depth.load(Ordering::Relaxed), 1);
+    assert!(lane.last_wait_ms.load(Ordering::Relaxed) >= 50);
+    // Engine-generated work (no deadline) is never shed, however old.
+    let (tx, _rx) = tokio::sync::oneshot::channel();
+    let old = Submission::with_admission(cmd, tx, queued, None, Some(Arc::clone(&lane)));
+    assert!(admit_submission(old, u64::MAX, &mut subs) > 0);
+    assert_eq!(subs.len(), 1);
+    assert_eq!(lane.depth.load(Ordering::Relaxed), 0);
+}
+
 #[test]
 fn admit_submission_rejects_commands_over_the_limit() {
     let cmd = ReplicatedCommand::new(

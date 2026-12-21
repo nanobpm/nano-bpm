@@ -8,6 +8,24 @@ use super::*;
 pub(super) struct Submission {
     item: ReplicatedCommand,
     resp: tokio::sync::oneshot::Sender<Result<ReplicatedItem, ProposeError>>,
+    /// When the submission entered its lane (#4020).
+    queued: std::time::Instant,
+    /// The queue deadline of a client's inbound command (#4020,
+    /// `command_admission::enqueue_deadline`): past it, the batcher answers
+    /// [`ProposeError::Overloaded`] instead of proposing it. `None` for
+    /// engine-generated work, which is never shed.
+    deadline: Option<std::time::Instant>,
+    /// The lane the submission was queued on, whose depth and observed wait
+    /// the batcher keeps current for the admission gate.
+    lane: Option<Arc<LaneStats>>,
+}
+
+/// Depth and observed queue wait of one propose-batcher lane, read by the
+/// bounded command admission gate (#4020, `command_admission`).
+#[derive(Default)]
+pub(crate) struct LaneStats {
+    pub(crate) depth: std::sync::atomic::AtomicUsize,
+    pub(crate) last_wait_ms: AtomicU64,
 }
 
 impl Submission {
@@ -17,7 +35,45 @@ impl Submission {
         item: ReplicatedCommand,
         resp: tokio::sync::oneshot::Sender<Result<ReplicatedItem, ProposeError>>,
     ) -> Self {
-        Self { item, resp }
+        Self::with_admission(item, resp, std::time::Instant::now(), None, None)
+    }
+
+    /// A submission with explicit admission metadata (#4020).
+    #[cfg(test)]
+    pub(crate) fn with_admission(
+        item: ReplicatedCommand,
+        resp: tokio::sync::oneshot::Sender<Result<ReplicatedItem, ProposeError>>,
+        queued: std::time::Instant,
+        deadline: Option<std::time::Instant>,
+        lane: Option<Arc<LaneStats>>,
+    ) -> Self {
+        Self {
+            item,
+            resp,
+            queued,
+            deadline,
+            lane,
+        }
+    }
+
+    /// Leaves its lane (#4020): keeps the lane's depth and observed wait
+    /// current for the admission gate, and reports whether a client
+    /// command outlived its queue deadline (it must then be shed, never
+    /// proposed).
+    pub(crate) fn dequeue_past_deadline(&self) -> bool {
+        if let Some(lane) = &self.lane {
+            let _ = lane
+                .depth
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| {
+                    Some(d.saturating_sub(1))
+                });
+            lane.last_wait_ms
+                .store(self.queued.elapsed().as_millis() as u64, Ordering::Relaxed);
+        }
+        nano_server_runtime::command_admission::deadline_passed(
+            self.deadline,
+            std::time::Instant::now(),
+        )
     }
 
     /// The queued command (read-only: sizing never mutates it).
@@ -90,6 +146,9 @@ pub fn is_creation_intake(command: &Command) -> bool {
 pub(super) struct Batcher {
     hi_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
     lo_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
+    /// Admission telemetry of the `hi` / `lo` lanes (#4020).
+    hi_lane: Arc<LaneStats>,
+    lo_lane: Arc<LaneStats>,
     /// The proposing node's engine: terminal job commands are stamped from it
     /// before entering the log (see [`stamp_for_proposal`]).
     engine: DeepthiHandle,
@@ -770,6 +829,8 @@ impl Batcher {
         Self {
             hi_tx,
             lo_tx,
+            hi_lane: Arc::default(),
+            lo_lane: Arc::default(),
             engine,
             gate_raft,
             gate_transport,
@@ -788,12 +849,48 @@ impl Batcher {
         // Route fresh creation intake to the low-priority lane; the drain path
         // (completes, fails, ticks, admin) takes the high lane so it
         // is never queued behind a backlog of creates in the Raft log.
-        let tx = if is_creation_intake(&command) {
-            &self.lo_tx
+        let (tx, lane) = if is_creation_intake(&command) {
+            (&self.lo_tx, &self.lo_lane)
         } else {
-            &self.hi_tx
+            (&self.hi_tx, &self.hi_lane)
+        };
+        // #4020: bounded admission. A client command is refused at once when
+        // its lane is already slower than the wait budget (it never runs, so
+        // the client may retry), and carries a queue deadline the batcher
+        // sheds it past. Engine-generated work has no deadline.
+        // Admission is gated on the client-work marker (a zero wait budget
+        // disables shedding, not the hard depth cap), and the depth check and
+        // the reservation are ONE compare-and-update, so concurrent submits
+        // cannot both pass at `max_depth - 1` (#4020 review).
+        let queued = std::time::Instant::now();
+        let deadline = nano_server_runtime::command_admission::enqueue_deadline(queued);
+        if nano_server_storage::caller_scope::is_client_command() {
+            let policy = nano_server_runtime::command_admission::CommandAdmission::get();
+            let last_wait = lane.last_wait_ms.load(Ordering::Relaxed);
+            if lane
+                .depth
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                    nano_server_runtime::command_admission::admit_on_enqueue(d, last_wait, policy)
+                        .then(|| d.saturating_add(1))
+                })
+                .is_err()
+            {
+                return Err(ProposeError::Overloaded);
+            }
+        } else {
+            lane.depth.fetch_add(1, Ordering::AcqRel);
+        }
+        let release = |lane: &LaneStats| {
+            let _ = lane
+                .depth
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                    Some(d.saturating_sub(1))
+                });
         };
         tx.send(Submission {
+            queued,
+            deadline,
+            lane: Some(Arc::clone(lane)),
             item: ReplicatedCommand {
                 entry_version: entry_version_for(&command),
                 command,
@@ -835,7 +932,10 @@ impl Batcher {
             },
             resp,
         })
-        .map_err(|_| ProposeError::Other("raft propose batcher stopped".to_string()))?;
+        .map_err(|_| {
+            release(lane);
+            ProposeError::Other("raft propose batcher stopped".to_string())
+        })?;
         rx.await.map_err(|_| {
             ProposeError::Other("raft propose batcher dropped the response".to_string())
         })?

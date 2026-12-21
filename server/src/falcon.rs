@@ -1381,7 +1381,9 @@ async fn reader_loop(
                         }
                     },
                 };
-                nano_server_raft::caller::scope(
+                // #4020: a frame is a client's inbound command, so every
+                // queue in front of the engine bounds its wait.
+                nano_server_raft::caller::ingress(
                     caller,
                     handle_client_frame(server, registry, conn, default_worker, frame, channel),
                 )
@@ -1675,6 +1677,7 @@ async fn handle_client_frame_body(
         ClientFrame::ResolveIncident { .. } => "resolve_incident",
         ClientFrame::ApplyClusterVariable { .. } => "apply_cluster_variable",
         ClientFrame::ExportingPhase { .. } => "exporting_phase",
+        ClientFrame::ExportingReplicaPhase { .. } => "exporting_replica_phase",
         ClientFrame::ApplyIdentityCommand { .. } => "apply_identity_command",
         ClientFrame::ApplyResourceDeletion { .. } => "apply_resource_deletion",
         ClientFrame::ApplyResourceDeletionFence { .. } => "apply_resource_deletion_fence",
@@ -3238,6 +3241,22 @@ async fn handle_client_frame_body(
                     .exporting_phase_local(partition, phase, revision)
                     .await
                 {
+                    Ok(phase) => (
+                        200,
+                        Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
+                    ),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
+            });
+        }
+        ClientFrame::ExportingReplicaPhase { corr, partition } => {
+            // #3740: this replica's own applied phase, read off its engine
+            // actor. Spawned like `ExportingPhase`: a stalled engine actor has
+            // no timeout here, so awaiting inline would block every other frame
+            // multiplexed on this peer connection.
+            let server = server.clone();
+            spawn_committed_reply(conn, corr, None, async move {
+                match server.exporting_replica_phase_local(partition).await {
                     Ok(phase) => (
                         200,
                         Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
