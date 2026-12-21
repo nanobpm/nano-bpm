@@ -385,12 +385,44 @@ where
 /// publishes a pointer to a body whose directory entry may not survive a crash.
 /// Off Unix std cannot open a directory handle, so there is no barrier to take.
 fn promote_snapshot(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    promote_snapshot_with(tmp, path, sync_rename_dir)
+}
+
+/// The post-rename directory barrier: fsync the directory holding `path`.
+/// Off Unix std cannot open a directory handle, so there is nothing to sync.
+fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    File::open(sync_dir_of(path))?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// [`promote_snapshot`] with an injectable directory barrier (for tests).
+///
+/// A failure AFTER the rename leaves a full snapshot body under its final
+/// name that no caller will trust (they skip cleanup/compaction/pointer
+/// publication on error). Writers name candidates by covered count, so a
+/// repeated failure would otherwise accumulate one full snapshot per attempt
+/// and fill the disk (#3925 review). So the candidate this call created is
+/// removed again on that path — never a file that already existed at `path`
+/// before the rename, so the last good checkpoint is never deleted.
+fn promote_snapshot_with(
+    tmp: &Path,
+    path: &Path,
+    dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
     let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
     f.sync_all()?;
     drop(f);
+    let preexisting = path.exists();
     std::fs::rename(tmp, path)?;
-    #[cfg(unix)]
-    File::open(sync_dir_of(path))?.sync_all()?;
+    if let Err(e) = dir_barrier(path) {
+        if !preexisting {
+            let _ = std::fs::remove_file(path);
+        }
+        return Err(e);
+    }
     Ok(())
 }
 
@@ -1290,6 +1322,29 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn failed_dir_barrier_removes_new_candidate_but_keeps_preexisting() {
+        use std::path::Path;
+        let d = tmp_path("promote-barrier").parent().unwrap().to_path_buf();
+        let fail = |_: &Path| -> std::io::Result<()> { Err(std::io::Error::other("sync")) };
+        // A fresh candidate is removed when the barrier fails.
+        let (tmp, fin) = (d.join("a.tmp"), d.join("snapshot.1.bin"));
+        std::fs::write(&tmp, b"new").unwrap();
+        assert!(super::promote_snapshot_with(&tmp, &fin, fail).is_err());
+        assert!(!fin.exists() && !tmp.exists());
+        // A file already at the final name is never deleted.
+        std::fs::write(&fin, b"old").unwrap();
+        std::fs::write(&tmp, b"new").unwrap();
+        assert!(super::promote_snapshot_with(&tmp, &fin, fail).is_err());
+        assert!(fin.exists());
+        // Success leaves the promoted file.
+        let fin2 = d.join("snapshot.2.bin");
+        std::fs::write(&tmp, b"x").unwrap();
+        super::promote_snapshot_with(&tmp, &fin2, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&fin2).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
 
     #[test]
     fn sync_dir_of_maps_bare_filename_to_current_dir() {
