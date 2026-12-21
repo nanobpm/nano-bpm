@@ -73,7 +73,11 @@ pub enum PhaseRecord {
 /// over the now revisioned record, lifts it. An equal nonzero revision is a
 /// replay of the request already recorded, so it keeps the recorded hold
 /// verbatim: restoring the same `Exporting` marker twice must not lift a
-/// carried legacy hold on the second restore.
+/// carried legacy hold on the second restore. An `Exporting` record that
+/// still holds can only be carrying such a legacy hold, whose ordering is
+/// still unknown, so a further revisioned change keeps it too (distinct
+/// stale resumes must not lift it either); only an ordered resume after a
+/// recorded revisioned pause lifts it.
 pub fn record_phase(
     recorded: RecordedPhase,
     phase: ExportingPhase,
@@ -93,8 +97,10 @@ pub fn record_phase(
     PhaseRecord::Apply(RecordedPhase {
         phase,
         revision,
-        hold: if (recorded.revision == 0 && revision > 0 && recorded.hold.is_some())
-            || (revision > 0 && revision == recorded.revision)
+        hold: if (revision > 0 && revision == recorded.revision)
+            || (revision > 0
+                && (recorded.revision == 0 || recorded.phase == ExportingPhase::Exporting)
+                && recorded.hold.is_some())
         {
             recorded.hold
         } else {

@@ -38,8 +38,11 @@ fn exporting_record_is_ordered() {
                 // A replay of the recorded request keeps its hold verbatim.
                 assert!(next.hold == recorded.hold);
                 kani::cover!(held && phase == ExportingPhase::Exporting);
-            } else if held && recorded.revision == 0 && revision > 0 {
-                // An unordered legacy hold is never lifted or moved.
+            } else if held
+                && revision > 0
+                && (recorded.revision == 0 || recorded.phase == ExportingPhase::Exporting)
+            {
+                // An unordered (or carried) legacy hold is never lifted or moved.
                 assert!(next.hold == Some(h));
                 kani::cover!(phase == ExportingPhase::Exporting);
             } else if phase == ExportingPhase::Exporting {

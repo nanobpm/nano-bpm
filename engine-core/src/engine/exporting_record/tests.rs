@@ -39,8 +39,11 @@ fn record_phase_is_exhaustively_ordered() {
                                     if revision > 0 && revision == rec_rev {
                                         // A replay keeps the recorded hold.
                                         assert_eq!(next.hold, hold);
-                                    } else if rec_rev == 0 && revision > 0 {
-                                        // Unordered legacy record: a hold is kept.
+                                    } else if revision > 0
+                                        && (rec_rev == 0 || rec_phase == ExportingPhase::Exporting)
+                                    {
+                                        // Unordered legacy record, or a carried
+                                        // legacy hold: a hold is kept.
                                         assert_eq!(
                                             next.hold,
                                             hold.or(next_hold(phase, hold, exported))
@@ -115,6 +118,36 @@ fn legacy_pause_hold_survives_an_unordered_revisioned_resume() {
     };
     assert_eq!(r.hold, Some(4));
     let PhaseRecord::Apply(r) = record_phase(r, ExportingPhase::Exporting, 3, 6) else {
+        panic!("ordered resume applies");
+    };
+    assert_eq!(r.hold, None);
+}
+
+/// Distinct stale resumes on upgrade (review r5000173988): from a legacy
+/// pause held at 4, restoring `Exporting/1` then `Exporting/2` then the
+/// replayed `SoftPaused/3` must keep the original hold at 4, not lift it and
+/// reinstall it at the advanced cursor. A carried legacy hold (an `Exporting`
+/// record that still holds) stays until an ordered pause-then-resume lifts it.
+#[test]
+fn legacy_hold_survives_distinct_stale_resumes() {
+    let legacy = RecordedPhase {
+        phase: ExportingPhase::SoftPaused,
+        revision: 0,
+        hold: Some(4),
+    };
+    let mut rec = legacy;
+    for (phase, rev) in [
+        (ExportingPhase::Exporting, 1),
+        (ExportingPhase::Exporting, 2),
+        (ExportingPhase::SoftPaused, 3),
+    ] {
+        let PhaseRecord::Apply(r) = record_phase(rec, phase, rev, 5) else {
+            panic!("newer revision applies");
+        };
+        assert_eq!(r.hold, Some(4));
+        rec = r;
+    }
+    let PhaseRecord::Apply(r) = record_phase(rec, ExportingPhase::Exporting, 4, 6) else {
         panic!("ordered resume applies");
     };
     assert_eq!(r.hold, None);
