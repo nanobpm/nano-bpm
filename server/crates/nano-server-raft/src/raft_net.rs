@@ -939,7 +939,7 @@ impl RaftTransport for PeerTransport {
     }
 
     fn some_member_known_lacks<'a>(&'a self, feature: &'static str) -> BoxFuture<'a, bool> {
-        Box::pin(async move { self.peers.some_linked_peer_lacks(feature).await })
+        Box::pin(async move { self.peers.some_member_known_lacks(feature).await })
     }
 
     fn local_supports(&self, feature: &'static str) -> bool {

@@ -2363,6 +2363,29 @@ impl PeerSet {
         self.retired_raft.lock().await.iter().any(lacks)
     }
 
+    /// [`some_linked_peer_lacks`](Self::some_linked_peer_lacks), but a voter
+    /// with no cached link is first DIALED (#3927): only a member that cannot
+    /// be reached stays unknown. Without the dial, a leader that has just
+    /// restarted proposes before any handshake and so never withholds — and
+    /// the send-time refusal then keeps those entries from every legacy
+    /// voter for good, stalling the group (upgrade harness, 3-node raft).
+    pub async fn some_member_known_lacks(&self, feature: &str) -> bool {
+        if self.some_linked_peer_lacks(feature).await {
+            return true;
+        }
+        for node_id in 0..self.topology.num_nodes() {
+            if node_id == self.topology.node_id || self.topology.is_observer(node_id) {
+                continue;
+            }
+            if let Ok(link) = self.link(node_id).await
+                && !link.supports(feature)
+            {
+                return true;
+            }
+        }
+        false
+    }
+
     /// Whether [`require_feature`](Self::require_feature) recorded `feature`.
     pub fn requires_feature(&self, feature: &str) -> bool {
         self.required_features
@@ -3863,6 +3886,32 @@ mod tests {
         peers.seed_link_with_features(1, &[F]).await;
         peers.seed_link_with_features(2, &[]).await;
         assert!(peers.some_linked_peer_lacks(F).await);
+    }
+
+    /// #3927: the withhold gate counts a reachable-but-unlinked voter by
+    /// dialing it, while an unreachable one stays unknown (never counts).
+    #[tokio::test]
+    async fn member_known_lacks_skips_unreachable_and_counts_linked_legacy() {
+        const F: &str = "some-feature";
+        let topology = crate::cluster::Topology {
+            node_id: 0,
+            peers: vec![
+                "http://self-unused".to_string(),
+                "http://127.0.0.1:1".to_string(),
+                "http://127.0.0.1:1".to_string(),
+            ],
+            num_partitions: 4,
+            replication_factor: 2,
+            observers: Vec::new(),
+        };
+        let peers = PeerSet::new(topology);
+        peers.seed_link_with_features(1, &[F]).await;
+        assert!(
+            !peers.some_member_known_lacks(F).await,
+            "an unreachable voter is unknown, not lacking"
+        );
+        peers.seed_link_with_features(2, &[]).await;
+        assert!(peers.some_member_known_lacks(F).await);
     }
 
     /// #3620 item 3: the best-effort digest sends never await writer-queue
