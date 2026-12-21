@@ -209,6 +209,7 @@ impl EngineError {
             | E::AgentInstanceLimitExceeded { .. }
             | E::BusinessIdInvalid { .. }
             | E::ValueTooDeep { .. }
+            | E::SignalOutputTooLarge { .. }
             | E::TaskListenerJobWithVariables { .. }
             | E::TaskListenerDenyWithCorrections { .. }
             | E::TaskListenerDenyNotSupported { .. }

@@ -2847,6 +2847,20 @@ async fn handle_client_frame_body(
             // reader serves; holding the reader for it would make two nodes
             // broadcasting to each other wait on themselves, and stall every
             // unrelated frame on the link meanwhile.
+            let variables = to_engine_vars(variables);
+            // One recipient's atomic output over the per-command byte budget
+            // (#3611): a definite 400, before anything is proposed.
+            if let Some(e) = server
+                .signal_output_rejection(&signal_name, &variables)
+                .await
+            {
+                conn.send(ServerFrame::CommandResult {
+                    corr,
+                    status: 400,
+                    body: Some(Value::String(e.to_string())),
+                });
+                return;
+            }
             let server = server.clone();
             let conn = conn.clone();
             nano_server_raft::caller::spawn(async move {
@@ -2858,7 +2872,7 @@ async fn handle_client_frame_body(
                 } = server
                     .broadcast_signal_local(
                         signal_name,
-                        to_engine_vars(variables),
+                        variables,
                         only_partitions,
                         operation_reference,
                         signal_key,

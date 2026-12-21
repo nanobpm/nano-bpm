@@ -67,6 +67,7 @@ mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
 mod setup;
+mod signal_output_budget;
 pub use setup::PendingDistribution;
 pub(crate) mod spill_index;
 pub(crate) mod start_admission;
@@ -1106,6 +1107,16 @@ pub enum EngineError {
     /// [`crate::model::MAX_STORED_VALUE_DEPTH`] — 400. Such a value would be
     /// journaled and then fail to decode on replay (#2390).
     ValueTooDeep { max: usize },
+    /// A `BroadcastSignal` whose payload, multiplied out over the output
+    /// mappings of a deployed element catching it, could make one
+    /// recipient's atomic completion emit more than `max_bytes` (#3611) —
+    /// 400. Refused at the proposer by
+    /// [`Engine::check_signal_broadcast_output`].
+    SignalOutputTooLarge {
+        signal_name: String,
+        estimated_bytes: u64,
+        max_bytes: u64,
+    },
     /// `CompleteJob` tried to assign a business id differing from the one the
     /// instance already carries; assignment is single and irreversible (409).
     BusinessIdAlreadyAssigned { instance_key: Key },
@@ -1738,6 +1749,14 @@ impl std::fmt::Display for EngineError {
                 f,
                 "invalid variables: a value nests deeper than the maximum of {max} levels"
             ),
+            EngineError::SignalOutputTooLarge {
+                signal_name,
+                estimated_bytes,
+                max_bytes,
+            } => write!(
+                f,
+                "invalid variables: signal '{signal_name}' could make one recipient emit up to {estimated_bytes} bytes (payload times its output mappings), more than the maximum of {max_bytes} bytes per command"
+            ),
             EngineError::BusinessIdAlreadyAssigned { instance_key } => write!(
                 f,
                 "cannot assign a business id to process instance {instance_key}: it already has a different business id assigned"
@@ -2190,6 +2209,7 @@ impl EngineError {
             | EngineError::BusinessIdOnChildInstance { .. }
             | EngineError::BusinessIdInvalid { .. }
             | EngineError::ValueTooDeep { .. }
+            | EngineError::SignalOutputTooLarge { .. }
             | EngineError::BusinessIdAlreadyAssigned { .. }
             | EngineError::IncidentNotFound { .. }
             | EngineError::IncidentNotResolvable { .. }

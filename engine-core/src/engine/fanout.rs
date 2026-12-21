@@ -417,6 +417,69 @@ impl Engine {
 
     // ---- BroadcastSignal -------------------------------------------------
 
+    /// Refuses a `BroadcastSignal` one of whose recipients could, alone,
+    /// emit more than [`MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`] (#3611). A
+    /// recipient's completion (payload merge plus output mappings) is atomic,
+    /// so the byte-bounded broadcast cannot split it across commands; the
+    /// host checks this before proposing, like
+    /// [`crate::Command::payload_value_too_deep`]. Read-only: it touches no
+    /// state, clock or journal. The decision is the pure kernel
+    /// [`super::signal_output_budget`]; this gathers its inputs: the
+    /// payload's serialized bytes and the most output mappings on any
+    /// deployed element catching `signal_name`.
+    pub fn check_signal_broadcast_output(
+        &self,
+        signal_name: &str,
+        variables: &BTreeMap<String, Value>,
+    ) -> Result<(), EngineError> {
+        let mappings = self.max_signal_catch_output_mappings(signal_name);
+        let payload = signal_payload_bytes(variables);
+        let max_bytes = MAX_FANOUT_EMITTED_BYTES_PER_COMMAND;
+        if super::signal_output_budget::fits(payload, mappings, max_bytes) {
+            return Ok(());
+        }
+        Err(EngineError::SignalOutputTooLarge {
+            signal_name: signal_name.to_owned(),
+            estimated_bytes: super::signal_output_budget::recipient_output_bound(payload, mappings),
+            max_bytes,
+        })
+    }
+
+    /// The most output mappings on any deployed element (any version) that
+    /// catches `signal_name`: a signal intermediate catch or boundary event,
+    /// or the start event of a signal event sub-process.
+    fn max_signal_catch_output_mappings(&self, signal_name: &str) -> u64 {
+        let mut max = 0u64;
+        let deployed = self
+            .state
+            .process_versions
+            .values()
+            .chain(self.state.processes.values());
+        for process in deployed {
+            let definition = &process.definition;
+            for element in definition.elements.values() {
+                let catcher = match &element.kind {
+                    crate::model::ElementKind::SignalIntermediateCatchEvent {
+                        signal_name: name,
+                    }
+                    | crate::model::ElementKind::SignalBoundaryEvent {
+                        signal_name: name, ..
+                    } if name == signal_name => Some(element),
+                    crate::model::ElementKind::EventSubProcess {
+                        start_event,
+                        trigger: crate::model::EventSubProcessTrigger::Signal { signal_name: name },
+                        ..
+                    } if name == signal_name => definition.elements.get(start_event),
+                    _ => None,
+                };
+                if let Some(catcher) = catcher {
+                    max = max.max(catcher.io.outputs.len() as u64);
+                }
+            }
+        }
+        max
+    }
+
     /// Delivers one chunk of a signal broadcast (#2578): the open
     /// subscriptions named `signal_name` with keys above `cursor` and at or
     /// below the snapshot `watermark` (`None` on the first chunk: the highest
@@ -2422,6 +2485,21 @@ impl std::io::Write for CountingSink {
 /// journals nothing, so there is no frame to bound: every record measures
 /// zero bytes. (One function with a gated block, not a `not(feature)` twin:
 /// the clippy matrix lints only the `serde` build, #1368.)
+/// The serialized (journal) bytes of a signal payload; 0 without `serde`
+/// (no journal to bound).
+fn signal_payload_bytes(variables: &BTreeMap<String, Value>) -> u64 {
+    #[cfg(feature = "serde")]
+    {
+        let mut sink = CountingSink(0);
+        serde_json::to_writer(&mut sink, variables).map_or(u64::MAX, |()| sink.0)
+    }
+    #[cfg(not(feature = "serde"))]
+    {
+        let _ = variables;
+        0
+    }
+}
+
 pub(crate) fn journal_bytes(events: &[Event]) -> u64 {
     let total = 0u64;
     #[cfg(feature = "serde")]

@@ -76,6 +76,7 @@ ALL_HARNESSES=(
   fanout_chunk_is_bounded_and_progresses
   fanout_byte_cap_fits_the_budget
   recipient_teardown_never_exceeds_the_budget
+  signal_recipient_output_bound_is_total_and_monotone
   teardown_admission_is_bounded_and_progresses
   scope_teardown_chunk_fits_the_budget
   fanout_capped_charge_matches_full_count

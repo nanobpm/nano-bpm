@@ -14835,6 +14835,34 @@ impl ServerImpl {
     /// committed, and `BroadcastSignal` does not deduplicate by key, so it is
     /// never re-sent — not even after a leadership move. Returns the signal
     /// key and whether any partition's outcome is unknown.
+    /// Refuses a signal broadcast one of whose recipients could, alone, emit
+    /// more than the per-command fan-out byte budget (#3611): a recipient's
+    /// completion (payload merge plus output mappings) is atomic and cannot
+    /// be split across commands. The check is the engine's own
+    /// ([`nanobpmn_engine_core::Engine::check_signal_broadcast_output`]), run
+    /// against the deployed definitions of the first partition this node
+    /// hosts (every partition holds every deployment). Called by every host
+    /// path that proposes a broadcast, before the fan-out, so the refusal is
+    /// a definite 400 rather than an ambiguous partial apply.
+    pub(crate) async fn signal_output_rejection(
+        &self,
+        signal_name: &str,
+        variables: &std::collections::BTreeMap<String, Value>,
+    ) -> Option<EngineError> {
+        let partitions = self.engine.topology().num_partitions;
+        let handle = (0..partitions).find_map(|p| self.engine_handle_for(p))?;
+        let signal_name = signal_name.to_owned();
+        let variables = variables.clone();
+        handle
+            .with(move |journal: &mut Journal| {
+                journal
+                    .engine()
+                    .check_signal_broadcast_output(&signal_name, &variables)
+                    .err()
+            })
+            .await
+    }
+
     async fn broadcast_signal_cluster(
         &self,
         signal_name: String,
@@ -18434,6 +18462,18 @@ impl ServerImpl {
             let e = EngineError::ValueTooDeep {
                 max: nanobpmn_engine_core::MAX_STORED_VALUE_DEPTH,
             };
+            return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
+                ProblemKind::InvalidArgument,
+                e.to_string(),
+            )));
+        }
+        // One recipient's atomic output over the per-command byte budget
+        // (#3611): a definite 400 before the fan-out, like the depth check.
+        let first_vars = falcon::to_engine_vars(variables.clone());
+        if let Some(e) = self
+            .signal_output_rejection(&body.signal_name, &first_vars)
+            .await
+        {
             return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
                 ProblemKind::InvalidArgument,
                 e.to_string(),
