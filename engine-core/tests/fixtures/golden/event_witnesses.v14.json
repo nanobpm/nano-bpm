@@ -503,6 +503,39 @@
     }
   },
   {
+    "SignalOutputStaged": {
+      "instance_key": 41,
+      "records": [
+        {
+          "VariablesUpdated": {
+            "instance_key": 41,
+            "variables": {
+              "copy0": {
+                "Int": 1
+              }
+            }
+          }
+        }
+      ],
+      "seq": 0,
+      "signal_key": 40,
+      "subscription_key": 46
+    }
+  },
+  {
+    "SignalOutputCommitted": {
+      "instance_key": 41,
+      "signal_key": 40,
+      "subscription_key": 46
+    }
+  },
+  {
+    "SignalOutputStagingCleared": {
+      "instance_key": 41,
+      "subscription_key": 46
+    }
+  },
+  {
     "FanoutTeardownForced": {
       "key": 41,
       "partition": 0

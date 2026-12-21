@@ -2584,6 +2584,21 @@ pub struct AwaitingAck {
     pub delivery_key: Key,
 }
 
+/// A signal recipient's output-mapping variable writes staged across
+/// commands (#3611, [`State::staged_signal_outputs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StagedSignalOutput {
+    /// The halted recipient instance.
+    pub instance_key: Key,
+    /// The broadcast delivering it.
+    pub signal_key: Key,
+    /// Chunks staged so far (the next chunk's `seq`).
+    pub chunks: u64,
+    /// The staged variable records, in write order.
+    pub records: Vec<crate::event::Event>,
+}
+
 /// A fan-out command that has processed a chunk and has more to do (#2578):
 /// durable engine state, written by [`crate::Event::FanoutContinuationRecorded`]
 /// and removed by [`crate::Event::FanoutContinuationCleared`], so it survives
@@ -4041,6 +4056,18 @@ pub struct State {
         serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
     pub pending_fanouts: SharedMap<Key, FanoutContinuation>,
+    /// Signal recipient outputs staged across commands (#3611), keyed by
+    /// the recipient's subscription key: written by
+    /// [`crate::Event::SignalOutputStaged`], applied and removed by
+    /// [`crate::Event::SignalOutputCommitted`], discarded by
+    /// [`crate::Event::SignalOutputStagingCleared`]. An instance with an
+    /// entry here is halted. Additive (`serde(default)`): older snapshots
+    /// have none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
+    )]
+    pub staged_signal_outputs: SharedMap<Key, StagedSignalOutput>,
     /// Whether this partition has EVER recorded a chunked fan-out
     /// continuation (#2660): set by applying
     /// [`crate::Event::FanoutContinuationRecorded`], never cleared (sticky

@@ -455,6 +455,8 @@ impl Engine {
         self.torn_down_scopes.clear();
         self.esp_start_payloads.clear();
         self.boundary_payloads.clear();
+        self.preapplied_signal_outputs.clear();
+        self.committed_signal_outputs.clear();
         self.gateway_trigger_payloads.clear();
         self.pending_timer_fires.clear();
         self.pending_signal_delivery = None;
@@ -8054,12 +8056,39 @@ impl Engine {
                 // cannot resurrect it on recovery. Ordering is deliberate — this
                 // wins over any dirty mark from the same command's earlier
                 // `VariablesUpdated` (e.g. job-output merge then completion).
+                // #3611: a commit applies its staged root writes here.
+                Event::SignalOutputCommitted {
+                    instance_key,
+                    subscription_key,
+                    ..
+                } if self
+                    .state
+                    .staged_signal_outputs
+                    .get(subscription_key)
+                    .is_some_and(|s| {
+                        s.records
+                            .iter()
+                            .any(|r| matches!(r, Event::VariablesUpdated { .. }))
+                    }) =>
+                {
+                    self.dirty_vars.insert(*instance_key);
+                    self.forgotten_vars.remove(instance_key);
+                }
                 Event::ProcessInstanceCompleted { instance_key }
                 | Event::ProcessInstanceTerminated { instance_key } => {
                     self.dirty_vars.remove(instance_key);
                     self.forgotten_vars.insert(*instance_key);
                 }
                 _ => {}
+            }
+        }
+        if let Event::SignalOutputCommitted {
+            subscription_key, ..
+        } = &event
+        {
+            if let Some(staged) = self.state.staged_signal_outputs.get(subscription_key) {
+                self.committed_signal_outputs
+                    .insert(*subscription_key, staged.records.clone());
             }
         }
         let ended = event.terminal_instance_key();

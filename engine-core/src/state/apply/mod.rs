@@ -335,6 +335,45 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
                 apply(state, record);
             }
         }
+        // #3611: a staged signal recipient output is buffered, not applied,
+        // until its commit marker.
+        Event::SignalOutputStaged {
+            instance_key,
+            subscription_key,
+            signal_key,
+            seq,
+            records,
+        } => {
+            let mut staged = state
+                .staged_signal_outputs
+                .get(subscription_key)
+                .cloned()
+                .unwrap_or_else(|| crate::state::StagedSignalOutput {
+                    instance_key: *instance_key,
+                    signal_key: *signal_key,
+                    chunks: 0,
+                    records: Vec::new(),
+                });
+            staged.chunks = seq.saturating_add(1);
+            staged.records.extend(records.iter().cloned());
+            state.staged_signal_outputs.insert(*subscription_key, staged);
+        }
+        // #3611: apply every staged record in order, then lift the halt.
+        // Removed first so applying a record never observes the buffer.
+        Event::SignalOutputCommitted {
+            subscription_key, ..
+        } => {
+            if let Some(staged) = state.staged_signal_outputs.remove(subscription_key) {
+                for record in &staged.records {
+                    apply(state, record);
+                }
+            }
+        }
+        Event::SignalOutputStagingCleared {
+            subscription_key, ..
+        } => {
+            state.staged_signal_outputs.remove(subscription_key);
+        }
         Event::ProcessInstanceCreated { .. }
         | Event::VariablesUpdated { .. }
         | Event::ScopedVariablesUpdated { .. }

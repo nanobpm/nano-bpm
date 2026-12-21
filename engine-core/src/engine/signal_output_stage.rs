@@ -1,0 +1,353 @@
+//! Staged signal recipient output (#3611).
+//!
+//! An interrupting or catching signal recipient whose completion applies
+//! many output mappings over a large payload writes, for that recipient
+//! alone, more journal bytes than one command may emit
+//! ([`super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`]). Those writes
+//! must stay atomic, so they are not delivered piecemeal. Instead, a
+//! byte-bounded broadcast:
+//!
+//! 1. computes the recipient's output-mapping writes (a pure function of the
+//!    broadcast payload and the recipient's scope variables) and journals
+//!    them in bounded [`Event::SignalOutputStaged`] chunks, one per command
+//!    (the cut is the pure kernel [`super::signal_output_chunk`]); the
+//!    instance is halted meanwhile (commands rejected, triggers held), so
+//!    the scope the writes were computed against cannot change;
+//! 2. once every chunk is staged, journals one small
+//!    [`Event::SignalOutputCommitted`], which applies the staged writes
+//!    atomically and lifts the halt, and delivers the recipient normally in
+//!    the same command, its completion skipping the output mappings already
+//!    applied.
+//!
+//! Only output mappings are staged: the payload itself is one copy of the
+//! broadcast's own variables, delivered as before. A recipient is staged
+//! only when its writes alone exceed the budget and the staged result is
+//! exactly what its completion would write: no `start`/`end` listener on
+//! the catching element (a listener job could change the scope before it
+//! completes), no event sub-process container with input mappings or
+//! listeners, and no output target named like a payload variable (the
+//! payload is merged after the staged writes, so the two must not overlap).
+//! Any other recipient is delivered exactly as before.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use super::fanout::{journal_bytes, PendingSignalDelivery};
+use super::{signal_output_chunk, Engine};
+use crate::event::Event;
+use crate::model::{ElementId, ElementKind, ListenerEventType, Value};
+use crate::state::{self, Key};
+
+/// What a byte-bounded broadcast does with its next recipient (#3611).
+pub(super) enum OutputStaging {
+    /// Deliver it now (its output, if staged, has just been committed).
+    Deliver,
+    /// A chunk was staged (or must wait for a fresh command): end this
+    /// command's chunk and resume at this recipient.
+    Wait,
+}
+
+/// The output writes a staged recipient's completion would make.
+struct StagePlan {
+    instance_key: Key,
+    element_id: ElementId,
+    records: Vec<Event>,
+}
+
+impl Engine {
+    /// Whether `instance_key` (or an instance that, transitively, called it)
+    /// has a signal recipient output staged (#3611): it is halted until the
+    /// commit, like an instance under a chunked cancel.
+    pub(super) fn signal_output_staging_halts(&self, instance_key: Key) -> bool {
+        if self.state.staged_signal_outputs.is_empty() {
+            return false;
+        }
+        let staged: BTreeSet<Key> = self
+            .state
+            .staged_signal_outputs
+            .values()
+            .map(|s| s.instance_key)
+            .collect();
+        let mut current = Some(instance_key);
+        let mut hops = 0usize;
+        while let Some(key) = current {
+            if staged.contains(&key) {
+                return true;
+            }
+            hops = hops.saturating_add(1);
+            if hops > self.state.instances.len() {
+                return false;
+            }
+            current = self
+                .state
+                .instances
+                .get(&key)
+                .and_then(|i| i.parent_process_instance_key);
+        }
+        false
+    }
+
+    /// Whether subscription `subscription_key` is the staged recipient of
+    /// broadcast `signal_key`: the one recipient its own broadcast still
+    /// delivers while its instance is halted.
+    pub(super) fn is_own_staged_recipient(&self, subscription_key: Key, signal_key: Key) -> bool {
+        self.state
+            .staged_signal_outputs
+            .get(&subscription_key)
+            .is_some_and(|s| s.signal_key == signal_key)
+    }
+
+    /// Discards the staged outputs of broadcast `signal_key` whose recipient
+    /// subscription is no longer open (its instance was cancelled while
+    /// halted): nothing will commit them, and the halt must lift.
+    pub(super) fn clear_orphaned_signal_outputs(&mut self, log: &mut Vec<Event>, signal_key: Key) {
+        if self.state.staged_signal_outputs.is_empty() {
+            return;
+        }
+        let orphaned: Vec<(Key, Key)> = self
+            .state
+            .staged_signal_outputs
+            .iter()
+            .filter(|(sub, s)| {
+                s.signal_key == signal_key
+                    && !self
+                        .state
+                        .signal_subscriptions
+                        .get(sub)
+                        .is_some_and(|s| s.state == state::MessageSubscriptionState::Open)
+            })
+            .map(|(sub, s)| (*sub, s.instance_key))
+            .collect();
+        for (subscription_key, instance_key) in orphaned {
+            self.emit(
+                log,
+                Event::SignalOutputStagingCleared {
+                    instance_key,
+                    subscription_key,
+                },
+            );
+        }
+    }
+
+    /// Stages, commits or passes through the output of the recipient a
+    /// byte-bounded broadcast chunk is about to deliver (#3611).
+    pub(super) fn stage_signal_output(
+        &mut self,
+        log: &mut Vec<Event>,
+        pending: &PendingSignalDelivery,
+        subscription_key: Key,
+    ) -> OutputStaging {
+        let budget = self.fanout_byte_budget;
+        let Some(plan) = self.signal_output_stage_plan(subscription_key, &pending.variables) else {
+            // Not stageable (or it fits): anything staged earlier is stale.
+            if let Some(staged) = self.state.staged_signal_outputs.get(&subscription_key) {
+                let instance_key = staged.instance_key;
+                self.emit(
+                    log,
+                    Event::SignalOutputStagingCleared {
+                        instance_key,
+                        subscription_key,
+                    },
+                );
+            }
+            return OutputStaging::Deliver;
+        };
+        let sizes: Vec<u64> = plan
+            .records
+            .iter()
+            .map(|r| journal_bytes(std::slice::from_ref(r)))
+            .collect();
+        let total = signal_output_chunk::chunk_count(&sizes, budget) as u64;
+        let staged = self.state.staged_signal_outputs.get(&subscription_key);
+        // The halt keeps the scope unchanged, so the recomputed writes match
+        // what is staged; anything else (defensively) restarts the staging.
+        let consistent = staged.is_none_or(|s| {
+            s.signal_key == pending.signal_key
+                && s.chunks <= total
+                && plan.records.get(..s.records.len()) == Some(s.records.as_slice())
+        });
+        if !consistent {
+            let instance_key = staged.map_or(plan.instance_key, |s| s.instance_key);
+            self.emit(
+                log,
+                Event::SignalOutputStagingCleared {
+                    instance_key,
+                    subscription_key,
+                },
+            );
+        }
+        let done = self
+            .state
+            .staged_signal_outputs
+            .get(&subscription_key)
+            .map_or(0, |s| s.chunks);
+        if done >= total {
+            self.emit(
+                log,
+                Event::SignalOutputCommitted {
+                    instance_key: plan.instance_key,
+                    subscription_key,
+                    signal_key: pending.signal_key,
+                },
+            );
+            self.preapplied_signal_outputs
+                .insert((plan.instance_key, plan.element_id));
+            return OutputStaging::Deliver;
+        }
+        // One chunk per command, in a command of its own: a chunk fits the
+        // budget only when nothing else was emitted before it.
+        if pending.delivered > 0 {
+            return OutputStaging::Wait;
+        }
+        let mut start = 0usize;
+        let mut seq = 0u64;
+        while seq < done {
+            start = signal_output_chunk::chunk_end(&sizes, start, budget);
+            seq = seq.saturating_add(1);
+        }
+        let end = signal_output_chunk::chunk_end(&sizes, start, budget);
+        let records = plan.records.get(start..end).unwrap_or_default().to_vec();
+        self.emit(
+            log,
+            Event::SignalOutputStaged {
+                instance_key: plan.instance_key,
+                subscription_key,
+                signal_key: pending.signal_key,
+                seq: done,
+                records,
+            },
+        );
+        OutputStaging::Wait
+    }
+
+    /// The output writes recipient `subscription_key`'s completion would
+    /// make for `payload`, one variable per record, when they alone exceed
+    /// the byte budget and are stageable (see the module docs); `None`
+    /// otherwise.
+    fn signal_output_stage_plan(
+        &self,
+        subscription_key: Key,
+        payload: &BTreeMap<String, Value>,
+    ) -> Option<StagePlan> {
+        let s = self
+            .state
+            .signal_subscriptions
+            .get(&subscription_key)
+            .filter(|s| s.state == state::MessageSubscriptionState::Open)?;
+        let instance_key = s.instance_key;
+        let eik = s.element_instance_key;
+        // The catching element whose outputs apply, the element instance
+        // whose variable view its completion sees (the payload overlaid),
+        // and the flow scope its outputs propagate from.
+        let (element_id, view_eik, flow_scope) = match &s.kind {
+            state::MessageSubscriptionKind::IntermediateCatch => {
+                let gated = self
+                    .event_gateway_trigger_target(instance_key, eik, &s.element_id)
+                    .is_some();
+                let scope = self.scope_of(instance_key, eik);
+                (s.element_id.clone(), if gated { scope } else { eik }, scope)
+            }
+            state::MessageSubscriptionKind::InterruptingBoundary {
+                boundary_element_id,
+            }
+            | state::MessageSubscriptionKind::NonInterruptingBoundary {
+                boundary_element_id,
+            } => {
+                let scope = self.scope_of(instance_key, eik);
+                (boundary_element_id.clone(), scope, scope)
+            }
+            state::MessageSubscriptionKind::EventSubProcess { esp_element_id, .. } => {
+                let Some(ElementKind::EventSubProcess { start_event, .. }) =
+                    self.element_kind(instance_key, esp_element_id)
+                else {
+                    return None;
+                };
+                if !self.io_inputs(instance_key, esp_element_id).is_empty()
+                    || self.has_listeners(instance_key, esp_element_id)
+                {
+                    return None;
+                }
+                (start_event, eik, eik)
+            }
+        };
+        let outputs = self.io_outputs(instance_key, &element_id);
+        if outputs.is_empty() || self.has_listeners(instance_key, &element_id) {
+            return None;
+        }
+        let overlaps = outputs.iter().any(|m| {
+            let root = m.target.split('.').next().unwrap_or_default().trim();
+            payload.contains_key(root)
+        });
+        if overlaps {
+            return None;
+        }
+        let mut view = (*self.variables_for_element(instance_key, view_eik)).clone();
+        view.extend(payload.iter().map(|(k, v)| (k.clone(), v.clone())));
+        let updates = self.eval_io_mappings_in(&view, &outputs).ok()?;
+        let writes = self.propagated_updates(instance_key, flow_scope, updates, false, &[]);
+        if journal_bytes(&writes) <= self.fanout_byte_budget {
+            return None;
+        }
+        Some(StagePlan {
+            instance_key,
+            element_id,
+            records: split_per_variable(writes),
+        })
+    }
+
+    fn has_listeners(&self, instance_key: Key, element_id: &str) -> bool {
+        !self
+            .listeners_of(instance_key, element_id, ListenerEventType::Start)
+            .is_empty()
+            || !self
+                .listeners_of(instance_key, element_id, ListenerEventType::End)
+                .is_empty()
+    }
+
+    /// Whether the completion of `element_id` in `instance_key` applies no
+    /// output mappings because a staged signal output already applied them
+    /// in this command (#3611). Consumes the mark.
+    pub(super) fn take_preapplied_signal_output(
+        &mut self,
+        instance_key: Key,
+        element_id: &str,
+    ) -> bool {
+        if self.preapplied_signal_outputs.is_empty() {
+            return false;
+        }
+        self.preapplied_signal_outputs
+            .remove(&(instance_key, element_id.to_owned()))
+    }
+}
+
+/// Splits variable records into one record per variable (a plain merge, so
+/// applying the parts in order equals applying the whole), so no staged
+/// chunk is bigger than its largest variable.
+fn split_per_variable(writes: Vec<Event>) -> Vec<Event> {
+    let mut out = Vec::new();
+    for write in writes {
+        match write {
+            Event::VariablesUpdated {
+                instance_key,
+                variables,
+            } => out.extend(variables.into_iter().map(|(name, value)| {
+                Event::VariablesUpdated {
+                    instance_key,
+                    variables: BTreeMap::from([(name, value)]),
+                }
+            })),
+            Event::ScopedVariablesUpdated {
+                instance_key,
+                scope_key,
+                variables,
+            } => out.extend(variables.into_iter().map(|(name, value)| {
+                Event::ScopedVariablesUpdated {
+                    instance_key,
+                    scope_key,
+                    variables: BTreeMap::from([(name, value)]),
+                }
+            })),
+            other => out.push(other),
+        }
+    }
+    out
+}

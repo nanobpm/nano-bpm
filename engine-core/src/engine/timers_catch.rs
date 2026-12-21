@@ -309,7 +309,21 @@ impl Engine {
         let mut changed: BTreeMap<Key, BTreeMap<String, std::collections::BTreeSet<Key>>> =
             BTreeMap::new();
         let mut opened: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
+        // #3611: a `SignalOutputCommitted` writes the variable records it
+        // staged, so they count as written where it is journaled.
+        let mut expanded: Vec<&Event> = Vec::new();
         for event in &log[cursor..scan_end] {
+            if let Event::SignalOutputCommitted {
+                subscription_key, ..
+            } = event
+            {
+                if let Some(records) = self.committed_signal_outputs.get(subscription_key) {
+                    expanded.extend(records.iter());
+                }
+            }
+            expanded.push(event);
+        }
+        for event in expanded {
             match event {
                 Event::VariablesUpdated {
                     instance_key,

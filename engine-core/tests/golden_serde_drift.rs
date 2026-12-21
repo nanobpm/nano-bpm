@@ -1656,6 +1656,27 @@ fn build_event_witnesses() -> Vec<Event> {
             partition: 0,
             key: 40,
         },
+        // #3611: a staged signal recipient output (additive variants),
+        // written only when one recipient's output alone exceeds the budget.
+        Event::SignalOutputStaged {
+            instance_key: 41,
+            subscription_key: 46,
+            signal_key: 40,
+            seq: 0,
+            records: vec![Event::VariablesUpdated {
+                instance_key: 41,
+                variables: BTreeMap::from([("copy0".to_owned(), Value::Int(1))]),
+            }],
+        },
+        Event::SignalOutputCommitted {
+            instance_key: 41,
+            subscription_key: 46,
+            signal_key: 40,
+        },
+        Event::SignalOutputStagingCleared {
+            instance_key: 41,
+            subscription_key: 46,
+        },
         // #3558: the forced-teardown replay fence, written only by a chunked
         // forced teardown the executed corpus never exceeds the cap for.
         Event::FanoutTeardownForced {

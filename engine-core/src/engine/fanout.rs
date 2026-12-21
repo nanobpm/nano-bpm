@@ -14,6 +14,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, VecDeque};
 
+use super::signal_output_stage::OutputStaging;
 use super::{fanout_budget, Engine, EngineError, Step};
 use crate::event::Event;
 use crate::model::{ElementId, Value};
@@ -133,6 +134,10 @@ impl Engine {
         instance_key: Key,
         element_instance_key: Key,
     ) -> bool {
+        // #3611: an instance with a staged signal output is halted whole.
+        if self.signal_output_staging_halts(instance_key) {
+            return true;
+        }
         if self.state.pending_fanouts.is_empty() {
             return false;
         }
@@ -209,11 +214,17 @@ impl Engine {
                 subscription_key, signal_key, ..
             } if *subscription_key == s.key && *signal_key != 0 && *signal_key != broadcast)
         });
-        own || self.scope_teardown_halts_through_callers(
-            s.instance_key,
-            s.element_instance_key,
-            Some(s.key),
-        )
+        // #3611: an instance with a staged signal output takes no other
+        // signal; its staged recipient stays deliverable to its own
+        // broadcast, which commits it.
+        let staging = self.signal_output_staging_halts(s.instance_key)
+            && !self.is_own_staged_recipient(s.key, broadcast);
+        own || staging
+            || self.scope_teardown_halts_through_callers(
+                s.instance_key,
+                s.element_instance_key,
+                Some(s.key),
+            )
     }
 
     /// Whether `instance_key` has any scope teardown pending (#3559): in the
@@ -228,7 +239,8 @@ impl Engine {
                     if *ik == instance_key
             )
         });
-        own || self
+        own || self.signal_output_staging_halts(instance_key)
+            || self
             .state
             .instances
             .get(&instance_key)
@@ -285,7 +297,7 @@ impl Engine {
     /// `ModifyInstance` already return for a terminating instance.
     pub(super) fn pending_cancel_rejection(&self, command: &crate::Command) -> Option<EngineError> {
         use crate::Command as C;
-        if self.state.pending_fanouts.is_empty() {
+        if self.state.pending_fanouts.is_empty() && self.state.staged_signal_outputs.is_empty() {
             return None;
         }
         let job = |job_key: &Key| {
@@ -634,6 +646,8 @@ impl Engine {
         let Some(mut pending) = self.pending_signal_delivery.take() else {
             return;
         };
+        // #3611: a staged output whose recipient closed meanwhile is dropped.
+        self.clear_orphaned_signal_outputs(log, pending.signal_key);
         let measured = log.get(pending.measured_upto..).unwrap_or_default();
         pending.spent = pending.spent.saturating_add(journal_bytes(measured));
         pending.measured_upto = log.len();
@@ -767,6 +781,19 @@ impl Engine {
                     );
                     return self.finish_pending_signal_chunk(log, &pending, next);
                 }
+            }
+            // #3611: a recipient whose output writes alone exceed the
+            // budget stages them chunk by chunk first, then commits them.
+            if let OutputStaging::Wait =
+                self.stage_signal_output(log, &pending, subscription_key)
+            {
+                let next = Some(
+                    pending
+                        .last_taken
+                        .or(pending.scan_from)
+                        .unwrap_or_else(|| subscription_key.saturating_sub(1)),
+                );
+                return self.finish_pending_signal_chunk(log, &pending, next);
             }
             pending.remaining -= 1;
             pending.last_taken = Some(subscription_key);
@@ -2373,9 +2400,9 @@ pub(super) fn earliest_first_within(mut items: Vec<(u64, Key)>, limit: usize) ->
 /// outcome is journaled as its recipients' events plus the continuation.
 #[derive(Clone, Debug)]
 pub(super) struct PendingSignalDelivery {
-    signal_key: Key,
+    pub(super) signal_key: Key,
     signal_name: String,
-    variables: BTreeMap<String, Value>,
+    pub(super) variables: BTreeMap<String, Value>,
     watermark: Key,
     /// The chunk's starting cursor (exclusive; `None`: from the first key).
     scan_from: Option<Key>,
@@ -2384,7 +2411,7 @@ pub(super) struct PendingSignalDelivery {
     /// The last subscription key taken (delivered or skipped).
     last_taken: Option<Key>,
     /// Recipients whose delivery emitted anything.
-    delivered: usize,
+    pub(super) delivered: usize,
     /// How much of the command's log `spent` covers.
     measured_upto: usize,
     /// The measured journal bytes of `log[..measured_upto]`.

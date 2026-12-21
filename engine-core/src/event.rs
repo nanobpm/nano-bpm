@@ -2441,6 +2441,42 @@ pub enum Event {
     },
     /// A chunked fan-out (#2578) finished: removes its pending continuation.
     FanoutContinuationCleared { partition: u64, key: Key },
+    /// One bounded chunk of a signal recipient's output-mapping variable
+    /// writes, STAGED (#3611): a recipient whose mapped output alone exceeds
+    /// [`crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`] journals it across
+    /// commands, and [`Event::SignalOutputCommitted`] applies it atomically.
+    /// `records` are the variable records (`VariablesUpdated` /
+    /// `ScopedVariablesUpdated`) the recipient's completion would have
+    /// written, appended to [`crate::state::State::staged_signal_outputs`]
+    /// at `subscription_key`, invisible (not applied, not exported or
+    /// read-modelled) until the commit. While staged, `instance_key` is
+    /// halted. `seq` is the chunk's position (`0` first). Additive,
+    /// replay-safe new variant.
+    SignalOutputStaged {
+        instance_key: Key,
+        subscription_key: Key,
+        signal_key: Key,
+        seq: u64,
+        records: Vec<Event>,
+    },
+    /// The commit marker of a staged signal recipient output (#3611): every
+    /// record staged at `subscription_key` is applied NOW, in staged order,
+    /// as if journaled here, and the buffer is removed (lifting the halt).
+    /// A few bytes whatever the output's size. Additive, replay-safe new
+    /// variant.
+    SignalOutputCommitted {
+        instance_key: Key,
+        subscription_key: Key,
+        signal_key: Key,
+    },
+    /// A staged signal recipient output was discarded unapplied (#3611): its
+    /// subscription closed (the instance was cancelled) before the commit.
+    /// Removes the buffer, lifting the halt. Additive, replay-safe new
+    /// variant.
+    SignalOutputStagingCleared {
+        instance_key: Key,
+        subscription_key: Key,
+    },
     /// The replay fence of a forced (#3589) teardown continuation (#3558):
     /// written immediately before the `FanoutContinuationRecorded` of a
     /// `CancelInstance { forced: true }`. A pre-#3049 build would silently
@@ -3465,6 +3501,9 @@ impl Event {
     /// after a command settles.
     pub fn instance_key(&self) -> Option<Key> {
         match self {
+            Event::SignalOutputStaged { instance_key, .. }
+            | Event::SignalOutputCommitted { instance_key, .. }
+            | Event::SignalOutputStagingCleared { instance_key, .. } => Some(*instance_key),
             Event::ProcessInstanceCreated { instance_key, .. }
             | Event::CalledProcessSeeded { instance_key, .. }
             | Event::CallReleaseOutputsRetained { instance_key, .. }

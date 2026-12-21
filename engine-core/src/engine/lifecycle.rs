@@ -2153,7 +2153,11 @@ impl Engine {
         // the completion events built below are applied to state until this step
         // returns, so evaluating here sees the same variable view as merging below.
         let outputs = self.io_outputs(instance_key, &element_id);
-        let output_updates = if outputs.is_empty() {
+        // #3611: a signal recipient's staged output was already applied by
+        // its `SignalOutputCommitted` in this command.
+        let output_updates = if outputs.is_empty()
+            || self.take_preapplied_signal_output(instance_key, &element_id)
+        {
             BTreeMap::new()
         } else {
             let visible = self.variables_for_element(instance_key, element_instance_key);
@@ -4068,6 +4072,8 @@ impl Engine {
             // activates, no message or signal correlates) while the
             // remaining chunks cancel what is left.
             || self.cancel_is_pending(instance_key)
+            // #3611: halted while a signal recipient's output is staged.
+            || self.signal_output_staging_halts(instance_key)
     }
 
     /// Validates a `CompleteJob`'s optional business-id assignment against
