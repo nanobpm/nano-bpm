@@ -3226,24 +3226,25 @@ async fn handle_client_frame_body(
             phase,
             revision,
         } => {
-            let reply = match server
-                .exporting_phase_local(partition, phase, revision)
-                .await
-            {
-                Ok(phase) => ServerFrame::CommandResult {
-                    corr,
-                    status: 200,
-                    body: Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
-                },
-                Err((status, message)) => ServerFrame::CommandResult {
-                    corr,
-                    status,
-                    body: Some(Value::String(message)),
-                },
-            };
-            // A committed phase change: wait for writer room, never drop the
-            // reply (a dropped one turns a successful pause into a 503).
-            conn.send_committed(reply).await;
+            // Spawned, like `ForwardCreate`: a hard pause waits for a Raft
+            // commit and then for the exporter's acknowledgement (up to
+            // `EXPORTER_PAUSE_ACK_TIMEOUT`, #3448), so awaiting it inline would
+            // stall every other frame multiplexed on this peer connection.
+            // A committed phase change: the reply waits for writer room and is
+            // never dropped (a dropped one turns a successful pause into a 503).
+            let server = server.clone();
+            spawn_committed_reply(conn, corr, None, async move {
+                match server
+                    .exporting_phase_local(partition, phase, revision)
+                    .await
+                {
+                    Ok(phase) => (
+                        200,
+                        Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
+                    ),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
+            });
         }
         ClientFrame::ApplyResourceDeletion {
             corr,
@@ -8280,6 +8281,63 @@ mod limits_tests {
         let l = FalconLimits::cluster();
         assert!(!l.enforce_submission_window);
         assert_eq!(l.max_subscriptions, usize::MAX);
+    }
+
+    /// A forwarded hard pause waits for a commit and then for the exporter's
+    /// acknowledgement (#3448); it must not stall the peer read loop: a frame
+    /// sent after it on the same connection is answered while it is pending.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_pending_exporting_pause_does_not_block_the_peer_read_loop() {
+        let server = ServerImpl::default();
+        let registry = Registry::new();
+        let (conn, mut rx) = conn_with(limits(0), 1);
+        // Hold the partition worker so the pause stays pending (neither
+        // committed nor acknowledged by the exporter) until released.
+        let (release, hold) = std::sync::mpsc::channel::<()>();
+        let only = server.engine.all().first().cloned().expect("partition 0");
+        only.spawn_job(move |_journal| {
+            let _ = hold.recv();
+        });
+        let pause = ClientFrame::ExportingPhase {
+            corr: 7,
+            partition: 0,
+            phase: Some(nanobpmn_engine_core::ExportingPhase::Paused),
+            revision: 1,
+        };
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_client_frame(&server, &registry, &conn, "w", pause, Channel::Client),
+        )
+        .await
+        .expect("the pending pause must not block the read loop");
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            handle_client_frame(
+                &server,
+                &registry,
+                &conn,
+                "w",
+                subscribe("a"),
+                Channel::Client,
+            ),
+        )
+        .await
+        .expect("the second frame is handled");
+        let first = tokio::time::timeout(std::time::Duration::from_secs(5), rx.recv())
+            .await
+            .expect("a reply arrives");
+        assert_eq!(status(first), 429, "the second frame is answered first");
+        release.send(()).expect("release the partition worker");
+        let paused = tokio::time::timeout(std::time::Duration::from_secs(30), rx.recv())
+            .await
+            .expect("the pause reply arrives once released");
+        match paused {
+            Some(ServerFrame::CommandResult { corr, status, .. }) => {
+                assert_eq!(corr, 7);
+                assert_eq!(status, 200);
+            }
+            other => panic!("expected the pause CommandResult, got {other:?}"),
+        }
     }
 
     #[tokio::test]
