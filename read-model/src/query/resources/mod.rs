@@ -9,6 +9,7 @@
 
 use rusqlite::Connection;
 
+use super::testing::QueryShape;
 use super::{IndexDecl, ResourceDecl};
 
 pub mod agent_wait;
@@ -65,6 +66,70 @@ pub const FAMILIES: &[Family] = &[
         resources: agent_wait::RESOURCES,
         indexes: agent_wait::INDEXES,
     },
+];
+
+/// Resources with an explicitly declared admitted filter × sort shape list
+/// (#3887): every listed shape must be page-bounded (no temp B-tree sort, no
+/// bare table scan) in both page directions.
+pub const ADMITTED_SHAPES: &[(&str, &[QueryShape])] =
+    &[("agent_instances", agent_wait::ADMITTED_SHAPES)];
+
+/// The shrinking ratchet of the plan guard (#3887): per resource, the exact
+/// number of its [`query_shapes`](super::testing::query_shapes) whose first
+/// page is not page-bounded, and the issue tracking them. A resource absent
+/// from this list must have none. The guard fails if a count grows (a
+/// regression) or shrinks (lower the entry, or drop it at zero).
+pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
+    (
+        "agent_instances",
+        16,
+        "https://github.com/nanobpm/nano-bpm/issues/3993",
+    ),
+    (
+        "jobs",
+        78,
+        "https://github.com/nanobpm/nano-bpm/issues/3994",
+    ),
+    (
+        "messageSubscriptions",
+        78,
+        "https://github.com/nanobpm/nano-bpm/issues/3995",
+    ),
+    (
+        "correlatedMessageSubscriptions",
+        120,
+        "https://github.com/nanobpm/nano-bpm/issues/3996",
+    ),
+    (
+        "decision_definitions",
+        114,
+        "https://github.com/nanobpm/nano-bpm/issues/3997",
+    ),
+    (
+        "decision_requirements",
+        42,
+        "https://github.com/nanobpm/nano-bpm/issues/3998",
+    ),
+    (
+        "process_instances",
+        43,
+        "https://github.com/nanobpm/nano-bpm/issues/3999",
+    ),
+    (
+        "process_definitions",
+        6,
+        "https://github.com/nanobpm/nano-bpm/issues/4000",
+    ),
+    (
+        "element_instances",
+        165,
+        "https://github.com/nanobpm/nano-bpm/issues/4001",
+    ),
+    (
+        "incidents",
+        12,
+        "https://github.com/nanobpm/nano-bpm/issues/4002",
+    ),
 ];
 
 /// Creates every family's declared indexes that do not exist yet.
@@ -244,6 +309,110 @@ mod tests {
             let store = ReadStore::open(Some(&path)).unwrap();
             store.with_read_conn(|c| Ok(apply_indexes(c)?)).unwrap();
         }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// The generic `EXPLAIN` plan guard (#3887) over every resource's
+    /// filter × sort shapes: admitted shapes are page-bounded, and the
+    /// count of unbounded ones matches the ratchet exactly.
+    #[test]
+    fn every_resource_shape_is_page_bounded_or_ratcheted() {
+        use crate::query::testing::{query_shapes, shape_is_page_bounded};
+        let store = ReadStore::open(None).unwrap();
+        let mut failures = Vec::new();
+        store
+            .with_read_conn(|c| {
+                for f in FAMILIES {
+                    for r in f.resources {
+                        let admitted = ADMITTED_SHAPES
+                            .iter()
+                            .find(|(n, _)| *n == r.name)
+                            .map_or(&[][..], |(_, s)| *s);
+                        let shapes = query_shapes(r);
+                        for a in admitted {
+                            if !shapes.contains(a) {
+                                failures.push(format!("{}: admitted {a:?} is not a shape", r.name));
+                            } else if !shape_is_page_bounded(c, r, a)? {
+                                failures.push(format!("{}: admitted {a:?} is unbounded", r.name));
+                            }
+                        }
+                        let mut unbounded = 0usize;
+                        for s in &shapes {
+                            if !shape_is_page_bounded(c, r, s)? {
+                                unbounded += 1;
+                            }
+                        }
+                        let want = UNBOUNDED_SHAPE_RATCHET
+                            .iter()
+                            .find(|(n, _, _)| *n == r.name)
+                            .map_or(0, |(_, n, _)| *n);
+                        if unbounded != want {
+                            failures.push(format!(
+                                "{}: {unbounded} unbounded shapes, ratchet says {want}",
+                                r.name
+                            ));
+                        }
+                    }
+                }
+                Ok(())
+            })
+            .unwrap();
+        for (n, _, _) in UNBOUNDED_SHAPE_RATCHET {
+            assert!(
+                FAMILIES
+                    .iter()
+                    .any(|f| f.resources.iter().any(|r| r.name == *n)),
+                "ratchet names unknown resource {n}"
+            );
+        }
+        assert!(failures.is_empty(), "{failures:#?}");
+    }
+
+    /// An existing store opened by a build without the #3887 agent-instance
+    /// indexes gains them on reopen (indexes apply at every open; no schema
+    /// version bump).
+    #[test]
+    fn reopening_an_older_store_adds_the_admitted_shape_indexes() {
+        let dir = std::env::temp_dir().join(format!("qx-upgrade-3887-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.sqlite");
+        let new: Vec<&str> = agent_wait::INDEXES
+            .iter()
+            .map(|i| i.name)
+            .filter(|n| {
+                n.starts_with("qx_agent_instances_")
+                    && (n.ends_with("_desc") || n.ends_with("_created") || n.ends_with("_updated"))
+                    && !matches!(
+                        *n,
+                        "qx_agent_instances_created" | "qx_agent_instances_updated"
+                    )
+            })
+            .collect();
+        assert_eq!(new.len(), 14, "{new:?}");
+        drop(ReadStore::open(Some(&path)).unwrap());
+        // Simulate a store written by an older build: the indexes are absent.
+        {
+            let c = Connection::open(&path).unwrap();
+            for n in &new {
+                c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                    .unwrap();
+            }
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .with_read_conn(|c| {
+                for n in &new {
+                    let k: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                        [n],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(k, 1, "{n} missing after reopen");
+                }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
     }
 }

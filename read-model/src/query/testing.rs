@@ -14,8 +14,8 @@
 use rusqlite::Connection;
 
 use super::ReadModelError;
-use super::compiler::{Cursor, PageDirection, Predicate, QuerySpec, compile, eval_predicate};
-use super::field::{ResourceDecl, Value};
+use super::compiler::{Cursor, PageDirection, Predicate, QuerySpec, Sort, compile, eval_predicate};
+use super::field::{ColumnType, Op, ResourceDecl, Value};
 use super::read::{ReadOptions, RowBudget, explain, select_page};
 
 /// `EXPLAIN QUERY PLAN` of the first phase-1 statement for `spec`.
@@ -194,6 +194,113 @@ pub fn differential_walk<R>(
         end = start;
     }
     Ok(())
+}
+
+/// One filter × sort shape of a resource: at most one `$eq` filter field,
+/// an optional sort field and its direction. The plan guard (#3887)
+/// enumerates every shape a resource admits with [`query_shapes`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct QueryShape {
+    /// The `$eq` filter field (`None`: no filter).
+    pub filter: Option<&'static str>,
+    /// The sort field (`None`: default key order).
+    pub sort: Option<&'static str>,
+    pub descending: bool,
+}
+
+/// Every shape of `resource`: no filter or one `$eq` on each field that
+/// pushes `$eq`, × default order or each sortable field, × ASC/DESC (the
+/// default order has no DESC form).
+pub fn query_shapes(resource: &ResourceDecl) -> Vec<QueryShape> {
+    let filters: Vec<Option<&'static str>> = std::iter::once(None)
+        .chain(
+            resource
+                .fields
+                .iter()
+                .filter(|f| f.ops.contains(&Op::Eq))
+                .map(|f| Some(f.name)),
+        )
+        .collect();
+    let sorts: Vec<Option<&'static str>> = std::iter::once(None)
+        .chain(
+            resource
+                .fields
+                .iter()
+                .filter(|f| f.sortable)
+                .map(|f| Some(f.name)),
+        )
+        .collect();
+    let mut out = Vec::new();
+    for sort in &sorts {
+        for descending in [false, true] {
+            if sort.is_none() && descending {
+                continue;
+            }
+            for filter in &filters {
+                out.push(QueryShape {
+                    filter: *filter,
+                    sort: *sort,
+                    descending,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// A first-page [`QuerySpec`] for `shape` in `direction`, with a sample
+/// filter value of the field's type.
+pub fn shape_spec(
+    resource: &ResourceDecl,
+    shape: &QueryShape,
+    direction: PageDirection,
+) -> QuerySpec {
+    let predicates = shape
+        .filter
+        .and_then(|name| resource.field(name))
+        .map(|f| {
+            let v = match f.ty {
+                ColumnType::Text => Value::Text("x".into()),
+                _ => Value::Int(1),
+            };
+            vec![Predicate::new(f.name, Op::Eq, vec![v])]
+        })
+        .unwrap_or_default();
+    QuerySpec {
+        predicates,
+        sort: shape.sort.map(|field| Sort {
+            field: field.into(),
+            descending: shape.descending,
+        }),
+        cursor: None,
+        direction,
+        limit: 10,
+    }
+}
+
+/// Whether `plan` bounds its index work by the page: no temp B-tree sort
+/// (which reads every match before `LIMIT`) and no bare table scan.
+pub fn plan_is_page_bounded(plan: &[String]) -> bool {
+    !plan.iter().any(|l| {
+        let l = l.trim_start();
+        l.contains("USE TEMP B-TREE") || (l.starts_with("SCAN") && !l.contains("USING"))
+    })
+}
+
+/// Whether `shape`'s first page is page-bounded in both directions
+/// (`searchAfter` and `searchBefore`).
+pub fn shape_is_page_bounded(
+    conn: &Connection,
+    resource: &ResourceDecl,
+    shape: &QueryShape,
+) -> Result<bool, ReadModelError> {
+    for direction in [PageDirection::After, PageDirection::Before] {
+        let plan = explain_spec(conn, resource, &shape_spec(resource, shape, direction))?;
+        if !plan_is_page_bounded(&plan) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
 }
 
 #[cfg(test)]
