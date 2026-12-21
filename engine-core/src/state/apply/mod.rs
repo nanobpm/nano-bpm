@@ -106,6 +106,9 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         Event::EnforcementPolicyFenced { .. } => {
             state.enforcement_policy_fenced = true;
         }
+        Event::ScopeTeardownStaged { .. } => {
+            state.scope_teardown_staged = true;
+        }
         Event::FanoutTeardownForced { .. } => {
             state.fanout_teardown_latched = true;
             state.fanout_teardown_fenced = true;

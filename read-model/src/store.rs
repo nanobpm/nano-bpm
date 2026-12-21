@@ -15932,6 +15932,7 @@ fn project_event(
         | Event::FanoutContinuationRecorded { .. }
         | Event::FanoutContinuationCleared { .. }
         | Event::FanoutTeardownForced { .. }
+        | Event::ScopeTeardownStaged { .. }
         // Engine-internal message-start lock bookkeeping (#2137); the
         // correlation itself projects via `MessageStartEventCorrelated`.
         | Event::MessageStartLockAcquired { .. }
