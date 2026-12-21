@@ -12,6 +12,7 @@
 //!   `(process_id, version)`; every shard holds every definition, so the
 //!   per-shard value is the global one.
 
+use crate::query::testing::QueryShape;
 use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
 
 /// Equality and membership: the operators the process searches push down.
@@ -117,6 +118,39 @@ pub const PROCESS_DEFINITIONS: ResourceDecl = ResourceDecl {
     ],
     guards: &[],
 };
+
+/// A shape admitted for process definitions (#4000): `filter` `$eq`, sorted
+/// by `sort`.
+const fn admit(filter: Option<&'static str>, sort: &'static str, descending: bool) -> QueryShape {
+    QueryShape {
+        filter,
+        sort: Some(sort),
+        descending,
+    }
+}
+
+/// The filter × sort shapes process definitions admit (#4000): every
+/// unfiltered DESC sort, and each sort in both directions under a `$eq` on
+/// a low-cardinality filter (`suspended`, `version`), where one value can
+/// match most definitions. Each is served by an index in [`INDEXES`] with no
+/// temp sort; the plan guard in `resources/mod.rs` pins it. The
+/// `isLatestVersion` filter is a correlated `MAX(version)` expression no
+/// index can lead with, so its shapes stay in the guard's ratchet.
+pub const PROCESS_DEFINITIONS_ADMITTED_SHAPES: &[QueryShape] = &[
+    admit(None, "processDefinitionKey", true),
+    admit(None, "processDefinitionId", true),
+    admit(None, "version", true),
+    admit(Some("suspended"), "processDefinitionKey", false),
+    admit(Some("suspended"), "processDefinitionKey", true),
+    admit(Some("suspended"), "processDefinitionId", false),
+    admit(Some("suspended"), "processDefinitionId", true),
+    admit(Some("suspended"), "version", false),
+    admit(Some("suspended"), "version", true),
+    admit(Some("version"), "processDefinitionKey", false),
+    admit(Some("version"), "processDefinitionKey", true),
+    admit(Some("version"), "processDefinitionId", false),
+    admit(Some("version"), "processDefinitionId", true),
+];
 
 /// The family's searchable resources.
 pub const RESOURCES: &[ResourceDecl] = &[PROCESS_INSTANCES, PROCESS_DEFINITIONS];
@@ -273,6 +307,44 @@ pub const INDEXES: &[IndexDecl] = &[
         name: "qx_process_definitions_version_desc",
         table: "process_definitions",
         columns: &["version DESC", "(key < 0)", "key"],
+        where_clause: None,
+    }, // `ADMITTED_SHAPES` (#4000): a low-cardinality `$eq` filter
+    // (`suspended`, `version`) followed by the sort column, ascending and
+    // descending, with ties by the ascending unsigned key.
+    IndexDecl {
+        name: "qx_process_definitions_suspended_process_id",
+        table: "process_definitions",
+        columns: &["suspended", "process_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_suspended_process_id_desc",
+        table: "process_definitions",
+        columns: &["suspended", "process_id DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_suspended_version",
+        table: "process_definitions",
+        columns: &["suspended", "version", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_suspended_version_desc",
+        table: "process_definitions",
+        columns: &["suspended", "version DESC", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_version_process_id",
+        table: "process_definitions",
+        columns: &["version", "process_id", "(key < 0)", "key"],
+        where_clause: None,
+    },
+    IndexDecl {
+        name: "qx_process_definitions_version_process_id_desc",
+        table: "process_definitions",
+        columns: &["version", "process_id DESC", "(key < 0)", "key"],
         where_clause: None,
     },
 ];

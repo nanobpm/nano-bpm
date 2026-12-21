@@ -71,8 +71,13 @@ pub const FAMILIES: &[Family] = &[
 /// Resources with an explicitly declared admitted filter × sort shape list
 /// (#3887): every listed shape must be page-bounded (no temp B-tree sort, no
 /// bare table scan) in both page directions.
-pub const ADMITTED_SHAPES: &[(&str, &[QueryShape])] =
-    &[("agent_instances", agent_wait::ADMITTED_SHAPES)];
+pub const ADMITTED_SHAPES: &[(&str, &[QueryShape])] = &[
+    ("agent_instances", agent_wait::ADMITTED_SHAPES),
+    (
+        "process_definitions",
+        process::PROCESS_DEFINITIONS_ADMITTED_SHAPES,
+    ),
+];
 
 /// The shrinking ratchet of the plan guard (#3887): per resource, the exact
 /// number of its [`query_shapes`](super::testing::query_shapes) whose first
@@ -117,7 +122,7 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "process_definitions",
-        13,
+        7,
         "https://github.com/nanobpm/nano-bpm/issues/4000",
     ),
     (
