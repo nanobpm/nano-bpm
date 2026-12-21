@@ -121,6 +121,7 @@ pub const ELEMENT_INSTANCES: ResourceDecl = ResourceDecl {
             sortable: false,
         },
     ],
+    guards: &[],
 };
 
 /// The family's searchable resources.

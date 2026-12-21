@@ -26,7 +26,9 @@ pub use compiler::{
     eval_predicate, like_matches, predicate_clauses, validate, value_cmp,
 };
 pub use error::ReadModelError;
-pub use field::{ALL_OPS, ColumnType, FieldDecl, INDEX_PREFIX, IndexDecl, Op, ResourceDecl, Value};
+pub use field::{
+    ALL_OPS, ColumnType, FieldDecl, INDEX_PREFIX, IndexDecl, LiteralGuard, Op, ResourceDecl, Value,
+};
 pub use read::{
     Page, QueryStats, RESIDUAL_CHUNK, ReadOptions, RowBudget, count_matching, cursor_sort_value,
     explain, merge_key_pages, select_page,
