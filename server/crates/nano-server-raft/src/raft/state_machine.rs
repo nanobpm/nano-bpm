@@ -800,10 +800,7 @@ impl PartitionStateMachine {
         // will purge below it (see [`PersistedSnapshotPtr`]).
         // Sync failures propagate: an install must never report success
         // without a crash-durable recovery point, since the log is purged below it.
-        if let Err(e) = std::fs::File::open(&current_path)
-            .and_then(|f| f.sync_all())
-            .and_then(|()| sync_dir(&self.snapshot_dir))
-        {
+        if let Err(e) = sync_file(&current_path).and_then(|()| sync_dir(&self.snapshot_dir)) {
             let _ = std::fs::remove_file(&current_path);
             return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
         }
@@ -1233,7 +1230,11 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         // durable pointer is written and before openraft purges the covered log.
         write_result.map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
 
-        let file = std::fs::File::open(&path)
+        // Writable: Windows' FlushFileBuffers rejects a read-only handle.
+        let file = std::fs::OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
             .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
         let serialize_dur = serialize_start.elapsed();
         let snapshot_bytes = file.metadata().map(|m| m.len()).unwrap_or(0);

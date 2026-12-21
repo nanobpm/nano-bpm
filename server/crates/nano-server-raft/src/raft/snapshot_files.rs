@@ -310,8 +310,30 @@ pub(super) fn divergence_marker_staging_path(marker: &Path) -> PathBuf {
 
 /// Fsyncs `dir` so a rename/unlink in it is durable; failures propagate (a
 /// swallowed directory fsync would report a non-durable fence as durable).
+///
+/// Unix only: a directory handle can be fsynced there. Windows cannot open a
+/// directory through `std::fs::File` (it needs `FILE_FLAG_BACKUP_SEMANTICS`),
+/// and NTFS journals rename metadata itself, so this is a no-op there rather
+/// than a barrier that fails every publication.
+#[cfg(unix)]
 pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
+}
+
+/// See the Unix variant: no directory barrier is available or needed here.
+#[cfg(not(unix))]
+pub(super) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// Fsyncs the file at `path`. The handle is opened writable because Windows'
+/// `FlushFileBuffers` rejects a read-only handle (Unix accepts either), so a
+/// read-only reopen would make every durability barrier fail there.
+pub(super) fn sync_file(path: &Path) -> std::io::Result<()> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(path)?
+        .sync_all()
 }
 
 /// Establishes the boot-time divergence fence (#1691), failing closed: when
@@ -509,11 +531,10 @@ pub(super) fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io
         f.sync_all()?;
     }
     std::fs::rename(&tmp, snapshot_ptr_path(dir))?;
-    // fsync the directory so the rename (and any preceding unlink) is durable.
-    if let Ok(dirf) = std::fs::File::open(dir) {
-        let _ = dirf.sync_all();
-    }
-    Ok(())
+    // fsync the directory so the rename is durable. Failures propagate: the
+    // caller reaps the superseded snapshot body only after this returns Ok, so
+    // a swallowed error could leave a recovered pointer naming a reaped file.
+    sync_dir(dir)
 }
 
 /// Read the durable current-snapshot pointer, returning the [`StoredSnapshot`] it

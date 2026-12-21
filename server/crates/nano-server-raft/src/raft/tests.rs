@@ -11960,3 +11960,34 @@ fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
     drop(f);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The durability barrier opens the file writable, so it also succeeds on a
+/// file created read-only from the caller's point of view (Windows'
+/// FlushFileBuffers rejects a read-only handle).
+#[test]
+fn sync_file_flushes_an_existing_file() {
+    let dir = DirGuard(unique_log_dir("syncbarrier"));
+    std::fs::create_dir_all(&dir.0).expect("mkdir");
+    let path = dir.0.as_path().join("snap.bin");
+    std::fs::write(&path, b"body").expect("write");
+    sync_file(&path).expect("sync_file must succeed on an existing file");
+    assert!(sync_file(&dir.0.as_path().join("missing.bin")).is_err());
+}
+
+/// The pointer's directory barrier propagates its failure instead of
+/// reporting a non-durable publication as durable.
+#[cfg(unix)]
+#[test]
+fn sync_dir_propagates_failure() {
+    let dir = DirGuard(unique_log_dir("syncbarrier"));
+    std::fs::create_dir_all(&dir.0).expect("mkdir");
+    assert!(sync_dir(dir.0.as_path()).is_ok());
+    assert!(sync_dir(&dir.0.as_path().join("gone")).is_err());
+}
+
+struct DirGuard(std::path::PathBuf);
+impl Drop for DirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
