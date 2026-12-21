@@ -206,6 +206,8 @@ impl Engine {
         #[cfg(test)]
         self.state.assert_armed_timer_index_consistent();
         #[cfg(test)]
+        self.state.assert_scope_teardown_announced_consistent();
+        #[cfg(test)]
         self.state.assert_element_resource_index_consistent();
     }
 

@@ -43,6 +43,7 @@ pub(crate) mod equal_write;
 mod event_gateway_trigger;
 mod event_subprocess;
 pub mod exporting_phase;
+pub mod exporting_record;
 mod expression;
 mod fanout;
 mod fanout_budget;

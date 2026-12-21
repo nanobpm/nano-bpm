@@ -49,6 +49,9 @@ ALL_HARNESSES=(
   exporting_phase_watermark_respects_hold
   exporting_phase_aggregate_is_unanimous
   exporting_phase_revision_is_monotonic
+  exporting_record_is_ordered
+  reseed_finish_never_reconciles_ahead_of_the_gate
+  exporting_record_adopts_only_legacy_pauses
   install_stage_step_total_and_exact
   install_stage_staged_total_fits_exact
   install_stage_fragment_step_never_publishes_partial
@@ -91,6 +94,7 @@ ALL_HARNESSES=(
   compensation_trigger_order_total_and_sound
   stranded_completion_total_and_sound
   message_start_next_startable_deferred_is_first_startable
+  next_count_is_total_and_inverse
   compensation_target_total_and_exact
   interrupted_tool_picks_newest_dead_member
   dead_tool_release_is_consistent

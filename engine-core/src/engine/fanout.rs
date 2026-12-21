@@ -981,6 +981,9 @@ impl Engine {
             None
         };
         let mut restage = false;
+        // Calls added by this loop (#3699): recorded `announced` entries
+        // are in the state's keyed index already.
+        let mut added: std::collections::BTreeSet<Key> = std::collections::BTreeSet::new();
         for root in roots {
             let startable = self.state.instances.get(root).is_some_and(|i| {
                 matches!(
@@ -991,7 +994,7 @@ impl Engine {
             if !startable || self.cancel_is_pending(*root) {
                 continue;
             }
-            let call = self.unannounced_scope_call(scope.as_ref(), stage.as_ref(), *root);
+            let call = self.unannounced_scope_call(scope.as_ref(), &added, *root);
             let mut cost = self.emission_bytes(&Event::ProcessInstanceTerminating {
                 instance_key: *root,
             }) + self.emission_bytes(&self.forced_teardown_fence(*root))
@@ -1044,7 +1047,8 @@ impl Engine {
                 break;
             }
             let from = log.len();
-            if let Some((_, terminating)) = call {
+            if let Some((call_eik, terminating)) = call {
+                added.insert(call_eik);
                 self.emit(log, terminating);
                 stage = with_call;
                 restage = true;
@@ -1079,32 +1083,22 @@ impl Engine {
 
     /// The call activity parking `callee`, when it is a member of the
     /// pending scope teardown `scope` not yet announced (#3612 review) —
-    /// neither by a recorded stage nor by the `stage` this command is
-    /// building (#3698): its element instance and the `ElementTerminating`
+    /// neither by a recorded teardown or stage nor by a call in `added` (#3698,
+    /// #3699): its element instance and the `ElementTerminating`
     /// to journal.
     fn unannounced_scope_call(
         &self,
         scope: Option<&state::FanoutContinuation>,
-        stage: Option<&state::FanoutContinuation>,
+        added: &std::collections::BTreeSet<Key>,
         callee: Key,
     ) -> Option<(Key, Event)> {
-        let Some(state::FanoutContinuation::ScopeTeardown {
-            instance_key,
-            announced,
-            ..
-        }) = scope
-        else {
+        let Some(state::FanoutContinuation::ScopeTeardown { instance_key, .. }) = scope else {
             return None;
-        };
-        let staged = |eik: Key| {
-            matches!(stage, Some(state::FanoutContinuation::ScopeTeardown { announced, .. })
-                if announced.contains(&eik))
         };
         let child = self.state.instances.get(&callee)?;
         let call_eik = child.parent_element_instance_key?;
         if child.parent_process_instance_key != Some(*instance_key)
-            || announced.contains(&call_eik)
-            || staged(call_eik)
+            || added.contains(&call_eik)
             || self.terminating_announced(*instance_key, call_eik)
         {
             return None;
@@ -1693,16 +1687,8 @@ impl Engine {
         {
             return true;
         }
-        self.state.pending_fanouts.values().any(|c| {
-            matches!(
-                c,
-                state::FanoutContinuation::ScopeTeardown {
-                    instance_key: ik,
-                    announced,
-                    ..
-                } if *ik == instance_key && announced.contains(&element_instance_key)
-            )
-        })
+        self.state
+            .scope_teardown_has_announced(instance_key, element_instance_key)
     }
 
     /// Clears a pending continuation at `key`, if one is recorded.

@@ -199,6 +199,49 @@ Afterwards an older retained DRG version is queryable and deletable through
 partition through that partition's own Raft log (`Command::DeleteResource`
 with a `distributed` kind), never by an out-of-log install.
 
+### 1e2. Mixed-version check for every new cluster version (#3695)
+
+Unit tests pin each cluster-version gate with *simulated* previous-release
+capabilities and reader shapes. Before tagging a gateway release that bumps
+the supported cluster version (a new `CLUSTER_VERSION_*` constant in
+`server/crates/nano-server-raft/src/raft.rs`), check the gate once against the
+**real previous-release binary** (from the `nanobpmn-<prev-tag>` release of
+`jwulf/c8ctl-plugin-nano`). For example, for cluster version 15
+(`CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS`, capability
+`fanout-teardown-continuations-v1`):
+
+1. Start a three-member cluster with one member on the previous release and
+   two on the candidate. Run a workload that exercises the feature (for
+   version 15: an interrupting signal recipient with call-activity
+   descendants). Confirm that the leader proposes **no** marked entry
+   (no `"fanout_teardown_continuations":true` / `"cluster_version":15` in the
+   Raft log) and that all three members journal the same events.
+2. Upgrade the previous-release member. Rerun the workload and confirm marked
+   entries now appear. Marked entries alone do not prove the new path ran: a
+   teardown that fits the byte budget still runs inline. Make the teardown
+   oversized (enough descendants to exceed the budget) and confirm the log
+   holds a forced `CancelInstance` continuation and a `FanoutTeardownForced`
+   event before going on.
+3. Force a compaction, restart every member, and confirm each replays to the
+   same state (the same event count and the same instance states).
+4. Stop one member, note its last-applied log index, run more of the
+   workload, and compact the leader's log. Compaction alone may not force a
+   snapshot transfer: the leader keeps a tail of snapshotted entries and
+   extra entries for a lagging member (see `raft_config` in
+   `server/crates/nano-server-raft/src/raft.rs`). Confirm the leader's purge
+   point is past the stopped member's last-applied index, restart it, and
+   confirm from its log that it installed a snapshot (not log replication).
+   Confirm its replayed state matches the others.
+5. Start the previous-release binary on a copy of an upgraded member's data
+   directory. It must refuse to start with an explicit upgraded-data
+   incompatibility error: one naming the newer cluster version, a snapshot
+   format mismatch, or an unknown event variant (such as
+   `FanoutTeardownForced`) on replay. Any other startup failure (port in use,
+   bad config, missing files) does not count; fix it and rerun.
+
+Record the result (pass, or the issue filed) in the release PR. Any
+divergence is a release blocker.
+
 ### 1f. Release notes draft
 
 Gateway release bodies are derived, never pasted (#2520). Draft the notes in
@@ -212,7 +255,7 @@ records for the version. `make release-tags` refuses to tag a gateway version
 whose draft is missing when the ledger records boundaries for it or a commit
 since the last `v*` tag is breaking (`type!:` or a `BREAKING CHANGE:` footer);
 check it ahead with `node scripts/release-notes.mjs check v<version>`.
-User-facing upgrade steps go in [`docs/upgrading.md`](docs/upgrading.md).
+User-facing upgrade steps go in a new page under [`docs/upgrading/`](docs/upgrading/), linked from [`docs/upgrading.md`](docs/upgrading.md).
 `scripts/docs-env-drift.test.mjs` (CI) fails if these documents name an
 environment variable the code does not read.
 

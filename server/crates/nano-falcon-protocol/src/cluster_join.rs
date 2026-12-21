@@ -95,6 +95,14 @@ pub const FEATURE_EXPORTING_REVISION: &str = "exporting-revision-v1";
 /// advertises this.
 pub const FEATURE_EXPORTING_SOFT_PAUSE: &str = "exporting-soft-pause-v1";
 
+/// Per-replica exporting status (#3740): this binary answers the
+/// intra-cluster `ExportingReplicaPhase` frame with its own applied exporting
+/// phase of a partition it hosts. An older binary decodes no such frame, so
+/// `GET /v2/exporting` aggregates over every replica only while every peer
+/// advertises this, and otherwise fails closed (503): a replica it cannot
+/// check makes the status unknowable.
+pub const FEATURE_EXPORTING_REPLICA_STATUS: &str = "exporting-replica-status-v1";
+
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
 /// leader stamps claims only while EVERY other member advertises this, so a
@@ -661,6 +669,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_EXPORTING_CONTROL,
     FEATURE_EXPORTING_REVISION,
     FEATURE_EXPORTING_SOFT_PAUSE,
+    FEATURE_EXPORTING_REPLICA_STATUS,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,

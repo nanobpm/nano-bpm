@@ -2858,3 +2858,56 @@ fn restore_backfills_teardown_latch_from_pending_scope_teardown() {
     let restored = Engine::from_snapshot(serde_json::from_value(value).unwrap());
     assert!(restored.state().fanout_teardown_latched);
 }
+
+/// #3699: the keyed announcement index follows the pending scope teardowns
+/// through record, re-record (overwrite) and clear, including two pending
+/// teardowns of one instance announcing the same container.
+#[test]
+fn scope_teardown_announcement_index_tracks_pending_continuations() {
+    use crate::state::{apply, FanoutContinuation, State};
+    let teardown = |sub: Key, announced: Vec<Key>| FanoutContinuation::ScopeTeardown {
+        instance_key: 1,
+        scope_element_instance_key: 0,
+        subscription_key: sub,
+        signal_key: 0,
+        operation_reference: None,
+        announced,
+    };
+    let record = |state: &mut State, key: Key, c: FanoutContinuation| {
+        apply(
+            state,
+            &Event::FanoutContinuationRecorded {
+                partition: 0,
+                key,
+                continuation: c,
+            },
+        );
+        assert_eq!(
+            state.scope_teardown_announced,
+            state.derive_scope_teardown_announced()
+        );
+    };
+    let mut state = State::default();
+    record(&mut state, 80, teardown(80, vec![10, 11]));
+    record(&mut state, 81, teardown(81, vec![11, 12]));
+    assert!(state.scope_teardown_has_announced(1, 11));
+    assert!(!state.scope_teardown_has_announced(2, 11));
+    // A re-record replaces the old vector's members.
+    record(&mut state, 80, teardown(80, vec![10, 13]));
+    assert!(state.scope_teardown_has_announced(1, 13));
+    assert!(state.scope_teardown_has_announced(1, 11));
+    apply(
+        &mut state,
+        &Event::FanoutContinuationCleared {
+            partition: 0,
+            key: 81,
+        },
+    );
+    assert_eq!(
+        state.scope_teardown_announced,
+        state.derive_scope_teardown_announced()
+    );
+    assert!(!state.scope_teardown_has_announced(1, 11));
+    assert!(!state.scope_teardown_has_announced(1, 12));
+    assert!(state.scope_teardown_has_announced(1, 10));
+}

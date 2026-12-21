@@ -12,7 +12,7 @@
 
 use nano_server_net::security::loopback::EXEMPT_NAME;
 use nano_server_net::security::{Principal, PrincipalKind};
-pub use nano_server_storage::caller_scope::{current, scope, spawn};
+pub use nano_server_storage::caller_scope::{current, ingress, scope, spawn};
 use nanobpmn_engine_core::CallerClaims;
 
 /// The token-claim allow-list (`[security.caller-claims] token-claims`).

@@ -4925,6 +4925,15 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
         // Boot-fatal: a read model that cannot catch up (typed error from the
         // store) means the projection is not durable/consistent — abort boot
         // loudly rather than serve a stale read model.
+        // #3971: a legacy recorded pause adopts the recovered engine revision
+        // first, so the markers and tail below are ordered against it.
+        if let Err(e) = seglog::adopt_legacy_exporting_revision(
+            shard,
+            reseed_state,
+            Some((&recovery.shared.dir, *pid)),
+        ) {
+            panic!("failed to order the recorded exporting phase on read-model shard {pid}: {e}")
+        }
         // #2589: a pending adoption's full snapshot state is restored, and the
         // cursor raised to its fence, before the tail replays.
         match seglog::restore_pending_reseeds_before_tail(
@@ -4940,17 +4949,29 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
                 panic!("failed to restore an adopted snapshot on read-model shard {pid}: {e}")
             }
         }
-        match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route) {
-            Ok(tail) => read_model.stage_boot_redelivery(*pid, tail),
+        // #3971: a local tail handed to the exporting-phase gate is not
+        // projected yet, so the adoption reconcile below must wait for it.
+        let tail_gated = match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route)
+        {
+            Ok(tail) => {
+                let gated = route == seglog::TailRoute::Local && !tail.is_empty();
+                read_model.stage_boot_redelivery(*pid, tail);
+                gated
+            }
             Err(e) => {
                 panic!("failed to catch up read-model shard {pid} from the segmented journal: {e}")
             }
-        }
+        };
         // #2589: a snapshot adoption whose reconcile never committed before
         // the restart.
-        if let Err(e) =
-            seglog::finish_pending_reseeds(shard, &recovery.shared.dir, *pid, reseed_state, route)
-        {
+        if let Err(e) = seglog::finish_pending_reseeds(
+            shard,
+            &recovery.shared.dir,
+            *pid,
+            reseed_state,
+            route,
+            tail_gated,
+        ) {
             panic!("failed to reconcile read-model shard {pid} with an adopted snapshot: {e}")
         }
     }
@@ -5981,6 +6002,48 @@ fn exporting_status_confirmed(
             ))
         }
         _ => Ok(phase),
+    }
+}
+
+/// Folds every replica's exporting-phase read of one partition (#3740): all
+/// phases when every replica answered, else the first failure (a replica that
+/// cannot be checked is never skipped, so the status fails closed). An empty
+/// replica set is unavailability too.
+fn collect_replica_exporting_phases(
+    reads: Vec<Result<nanobpmn_engine_core::ExportingPhase, (u16, String)>>,
+) -> Result<Vec<nanobpmn_engine_core::ExportingPhase>, (u16, String)> {
+    if reads.is_empty() {
+        return Err((
+            503,
+            "exporting status unavailable: partition has no replica".to_string(),
+        ));
+    }
+    reads.into_iter().collect()
+}
+
+/// Awaits one local engine read of partition `p`'s exporting phase within
+/// `bound` (#3740 review): a dead actor (`None`) and a live but stalled one
+/// (deadline) are both 503, like an unreachable remote replica.
+async fn bounded_exporting_read<T, F>(
+    p: u64,
+    bound: std::time::Duration,
+    read: F,
+) -> Result<T, (u16, String)>
+where
+    F: std::future::Future<Output = Option<Result<T, (u16, String)>>>,
+{
+    match tokio::time::timeout(bound, read).await {
+        Ok(Some(r)) => r,
+        Ok(None) => Err((
+            503,
+            format!("exporting status unavailable: partition {p} engine is unavailable"),
+        )),
+        Err(_) => Err((
+            503,
+            format!(
+                "exporting status unavailable: partition {p} engine did not answer within {bound:?}"
+            ),
+        )),
     }
 }
 
@@ -7096,13 +7159,25 @@ type DirectJobOutcome = Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::
 /// attached to the outcome (routing, effects) still runs on a late apply, and
 /// the owner settles the outcome's commit itself instead of dropping it
 /// Pending (#1855). An owner that dies before answering is a retryable `503`.
+///
+/// A round trip that yields `Admitted::Overloaded` never applied the command:
+/// bounded command admission refused or shed it (#4020), so the caller gets
+/// the retryable overload `503` at once. `Admitted::Dead` (the actor died,
+/// possibly mid-apply) promises nothing about application, so it answers the
+/// same round-trip failure as an owner that died.
 async fn bound_direct_job_round_trip(
-    round_trip: impl std::future::Future<Output = DirectJobOutcome> + Send + 'static,
+    round_trip: impl std::future::Future<
+        Output = nano_server_runtime::deepthi::Admitted<DirectJobOutcome>,
+    > + Send
+    + 'static,
     limit: std::time::Duration,
 ) -> Result<DirectJobOutcome, &'static str> {
-    let (tx, rx) = tokio::sync::oneshot::channel::<DirectJobOutcome>();
+    let (tx, rx) =
+        tokio::sync::oneshot::channel::<nano_server_runtime::deepthi::Admitted<DirectJobOutcome>>();
     nano_server_storage::caller_scope::spawn(async move {
-        if let Err(Ok((_, commit))) = tx.send(round_trip.await) {
+        if let Err(nano_server_runtime::deepthi::Admitted::Ran(Ok((_, commit)))) =
+            tx.send(round_trip.await)
+        {
             // The caller gave up: nobody observes this write, so settle it
             // here (its effects ride on their own durability continuation).
             commit.wait().await;
@@ -7114,14 +7189,25 @@ async fn bound_direct_job_round_trip(
     let mut rx = DirectOutcomeReceiver(rx);
     let started = std::time::Instant::now();
     match tokio::time::timeout(limit, &mut rx.0).await {
-        Ok(Ok(outcome)) => Ok(outcome),
-        Ok(Err(_)) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
+        Ok(Ok(nano_server_runtime::deepthi::Admitted::Ran(outcome))) => Ok(outcome),
+        Ok(Ok(nano_server_runtime::deepthi::Admitted::Overloaded)) => {
+            Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
+        }
+        Ok(Ok(nano_server_runtime::deepthi::Admitted::Dead) | Err(_)) => {
+            Err(JOB_COMMAND_ROUND_TRIP_FAILED)
+        }
         Err(_) => {
             // Close first so a racing send fails back to the owner (which then
             // settles it); an outcome that landed before the close is used.
             rx.0.close();
             match rx.0.try_recv() {
-                Ok(outcome) => Ok(outcome),
+                Ok(nano_server_runtime::deepthi::Admitted::Ran(outcome)) => Ok(outcome),
+                Ok(nano_server_runtime::deepthi::Admitted::Overloaded) => {
+                    Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
+                }
+                Ok(nano_server_runtime::deepthi::Admitted::Dead) => {
+                    Err(JOB_COMMAND_ROUND_TRIP_FAILED)
+                }
                 Err(_) => Err(crate::falcon::note_job_ack_timeout(
                     crate::falcon::JobAckStage::ActorRoundTrip,
                     limit,
@@ -7136,12 +7222,15 @@ async fn bound_direct_job_round_trip(
 /// Receiver half of [`bound_direct_job_round_trip`]'s owner channel that, on
 /// drop, closes the channel (a later send fails back to the owner, which
 /// settles it) and settles any outcome already queued (#3438, #1855).
-struct DirectOutcomeReceiver(tokio::sync::oneshot::Receiver<DirectJobOutcome>);
+struct DirectOutcomeReceiver(
+    tokio::sync::oneshot::Receiver<nano_server_runtime::deepthi::Admitted<DirectJobOutcome>>,
+);
 
 impl Drop for DirectOutcomeReceiver {
     fn drop(&mut self) {
         self.0.close();
-        if let Ok(Ok((_, commit))) = self.0.try_recv() {
+        if let Ok(nano_server_runtime::deepthi::Admitted::Ran(Ok((_, commit)))) = self.0.try_recv()
+        {
             nano_server_storage::caller_scope::spawn(async move {
                 commit.wait().await;
             });
@@ -16065,7 +16154,7 @@ impl ServerImpl {
                 None => RoutedApply::Applied(item.events),
             },
             Err(crate::raft::ProposeError::Leader) => RoutedApply::NotHere,
-            Err(other) => RoutedApply::Failed(500, other.to_string()),
+            Err(other) => RoutedApply::Failed(other.status(), other.to_string()),
         }
     }
 
@@ -19937,7 +20026,7 @@ impl ServerImpl {
                     503,
                     crate::deploy_leader_probe::leader_unavailable_detail(p),
                 )),
-                other => Other((500, other.to_string())),
+                other => Other((other.status(), other.to_string())),
             })?;
         if let Some((status, message)) = response.error {
             return Err(Other((status, message)));
@@ -20338,10 +20427,10 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
         pre_apply: impl FnOnce(&mut Journal) -> M + Send + 'static,
-    ) -> (
+    ) -> nano_server_runtime::deepthi::Admitted<(
         M,
         Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::EngineError>,
-    )
+    )>
     where
         M: Send + 'static,
     {
@@ -20355,9 +20444,12 @@ impl ServerImpl {
         // release it while the write is still pending.
         let work = is_drain_command(&command).then(|| self.drain_guard.begin_drain_work_owned());
         let rt = tokio::runtime::Handle::current();
+        // #4020: bounded admission. `Overloaded` when the command was refused
+        // or shed before it ran (the caller answers the retryable overload);
+        // `Dead` when the actor died, possibly mid-apply (no promise either way).
         self.engine
             .by_key(job_key)
-            .with(move |journal| {
+            .try_with_admitted(move |journal| {
                 let meta = pre_apply(journal);
                 let result =
                     journal.apply_command_ref_at(command, now_millis(), operation_reference);
@@ -20399,10 +20491,20 @@ impl ServerImpl {
     {
         let server = self.clone();
         let round_trip = async move {
-            let (meta, result) = server
+            match server
                 .apply_job_command_direct_with(job_key, command, operation_reference, pre_apply)
-                .await;
-            settle(meta, result)
+                .await
+            {
+                nano_server_runtime::deepthi::Admitted::Ran((meta, result)) => {
+                    nano_server_runtime::deepthi::Admitted::Ran(settle(meta, result))
+                }
+                nano_server_runtime::deepthi::Admitted::Overloaded => {
+                    nano_server_runtime::deepthi::Admitted::Overloaded
+                }
+                nano_server_runtime::deepthi::Admitted::Dead => {
+                    nano_server_runtime::deepthi::Admitted::Dead
+                }
+            }
         };
         bound_direct_job_round_trip(round_trip, crate::falcon::job_ack_timeout()).await
     }
@@ -33947,7 +34049,7 @@ impl ServerImpl {
                     crate::raft::ProposeError::Leader => {
                         (503, crate::deploy_leader_probe::leader_unavailable_detail(p))
                     }
-                    other => (500, other.to_string()),
+                    other => (other.status(), other.to_string()),
                 })
                 .and_then(|response| {
                     if let Some((status, message)) = response.error {
@@ -34320,7 +34422,7 @@ impl ServerImpl {
                     crate::deploy_leader_probe::leader_unavailable_detail(p),
                     None,
                 ),
-                other => (500, other.to_string(), None),
+                other => (other.status(), other.to_string(), None),
             }
         })?;
         if let Some((status, message)) = response.error {
@@ -36490,10 +36592,12 @@ impl ServerImpl {
         Ok(totals)
     }
 
-    /// `GET /v2/exporting` (#3206, #3276): the physical tenant's exporting
-    /// phase, aggregated over every partition's replicated phase
-    /// ([`nanobpmn_engine_core::aggregate_exporting_phases`]): a single phase
-    /// only when every partition reports it, else `MIXED`.
+    /// `GET /v2/exporting` (#3206, #3276, #3740): the physical tenant's
+    /// exporting phase, aggregated over the APPLIED phase of every replica of
+    /// every partition ([`nanobpmn_engine_core::aggregate_exporting_phases`]):
+    /// a single phase only when every replica reports it, else `MIXED` (e.g. a
+    /// follower still `EXPORTING` after the quorum committed `PAUSED`). A
+    /// replica that cannot be checked makes the status unknowable: 503.
     async fn get_exporting_status_impl(
         &self,
     ) -> Result<apis::exporting::GetExportingStatusResponse, ()> {
@@ -36501,8 +36605,9 @@ impl ServerImpl {
         use nanobpmn_engine_core::AggregatedExportingPhase as A;
         let mut phases = Vec::new();
         for p in 0..self.engine.partition_count() as u64 {
-            match self.exporting_phase_on(p, None, 0).await {
-                Ok(phase) => phases.push(phase),
+            let reads = self.exporting_replica_reads(p).await;
+            match collect_replica_exporting_phases(reads) {
+                Ok(replica_phases) => phases.extend(replica_phases),
                 // A `403` (no `EXPORTER:PAUSE`, #3276 review) stays FORBIDDEN
                 // and reveals no phase; anything else is unavailability.
                 Err(e) => {
@@ -36587,6 +36692,7 @@ impl ServerImpl {
         check_exporting_phase_request(
             legacy_journal_in_use(),
             self.engine.partition_count() as u64,
+            phase,
         )?;
         let mut last_revision = self.exporting_phase_writes.lock().await;
         // Every cluster member, not just static partition owners: with one
@@ -36646,6 +36752,115 @@ impl ServerImpl {
             }
             return Ok(());
         }
+    }
+
+    /// Every replica's applied exporting phase of partition `p` (#3740), one
+    /// read per member of its replica set. Single-homed (no Raft) partitions
+    /// have one copy, read through [`Self::exporting_phase_on`]. Fails closed
+    /// (a 503 entry) for any member, observer learners included, that cannot
+    /// answer the per-replica frame (rolling upgrade): it is never skipped.
+    async fn exporting_replica_reads(
+        &self,
+        p: u64,
+    ) -> Vec<Result<nanobpmn_engine_core::ExportingPhase, (u16, String)>> {
+        if !self.raft_replicated() {
+            return vec![self.exporting_phase_on(p, None, 0).await];
+        }
+        // Every member, observer learners included: an observer applies every
+        // partition too, so it must agree before the status reads PAUSED.
+        let replicas = self.engine.topology().members_of(p);
+        let local = self.engine.topology().node_id;
+        let mut reads = Vec::with_capacity(replicas.len());
+        for node in replicas {
+            reads.push(if node == local {
+                self.exporting_replica_phase_local(p).await
+            } else {
+                self.exporting_replica_phase_on(node, p).await
+            });
+        }
+        reads
+    }
+
+    /// Asks replica `node` for its applied exporting phase of partition `p`
+    /// (#3740). An unreachable replica is a 503, never skipped.
+    async fn exporting_replica_phase_on(
+        &self,
+        node: u32,
+        p: u64,
+    ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+        let unreachable = |e: String| {
+            (
+                503,
+                format!("exporting status unavailable: replica {node} of partition {p}: {e}"),
+            )
+        };
+        let link = self
+            .peers
+            .link(node)
+            .await
+            .map_err(|e| unreachable(e.to_string()))?;
+        // Checked per target (observers included): an older peer cannot
+        // answer the frame, so the status fails closed rather than skipping it.
+        if !link.supports(falcon::cluster_join::FEATURE_EXPORTING_REPLICA_STATUS) {
+            return Err((
+                503,
+                format!(
+                    "exporting status unavailable: replica {node} of partition {p} cannot report \
+                     its exporting phase yet (rolling upgrade in progress)"
+                ),
+            ));
+        }
+        match link.exporting_replica_phase(p).await {
+            Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
+                .map_err(|e| (502, format!("malformed exporting-phase reply: {e}"))),
+            Ok(r) => Err((r.status, peer_detail(&r))),
+            Err(e) => Err(unreachable(e.to_string())),
+        }
+    }
+
+    /// This node's own APPLIED exporting phase of partition `p` (#3740), as
+    /// a leader or a follower: no leader read barrier, since the gateway
+    /// aggregates every replica. Also the handler of the intra-cluster
+    /// `ExportingReplicaPhase` frame.
+    pub(crate) async fn exporting_replica_phase_local(
+        &self,
+        p: u64,
+    ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+        let Some(handle) = self.engine_handle_for(p) else {
+            return Err((503, format!("partition {p} is not hosted on this node")));
+        };
+        self.read_exporting_phase(p, handle).await
+    }
+
+    /// Reads partition `p`'s phase off `handle` (#3276 review): needs the
+    /// same `EXPORTER:PAUSE` as changing it (`spec/exporting.yaml`), checked
+    /// on the node that serves the phase, so a forwarded frame (which carries
+    /// the original caller) is covered too; a refused caller learns nothing.
+    /// `PAUSED` is reported only once this node's exporter confirmed it
+    /// ([`exporting_status_confirmed`]).
+    async fn read_exporting_phase(
+        &self,
+        p: u64,
+        handle: DeepthiHandle,
+    ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+        let caller = nano_server_storage::caller_scope::engine_caller();
+        // `try_with`, not `with`: an engine actor that dies mid-recovery must
+        // surface as 503, never unwind the HTTP request or peer reader.
+        // Bounded like the remote replica read (`PeerLink::request_within`):
+        // a live but stalled actor answers 503, never hangs the caller.
+        let read = bounded_exporting_read(
+            p,
+            nano_server_raft::peer::exporting_phase_timeout(None),
+            handle.try_with(move |j| {
+                j.engine()
+                    .authorized_exporting_phase(caller.as_ref())
+                    .map(|phase| (phase, j.engine().exporting_revision()))
+                    .map_err(|e| (e.problem_kind().status(), e.to_string()))
+            }),
+        )
+        .await?;
+        let acked = self.store.export_signals(p).map(|s| s.paused_ack());
+        exporting_status_confirmed(p, read.0, read.1, acked)
     }
 
     /// Sets (`Some`) and/or reads the replicated exporting phase of global
@@ -36714,6 +36929,7 @@ impl ServerImpl {
             check_exporting_phase_request(
                 legacy_journal_in_use(),
                 self.engine.partition_count() as u64,
+                phase,
             )?;
             if !hard_pause_revision_confirmable(phase, revision) {
                 return Err((
@@ -36785,30 +37001,7 @@ impl ServerImpl {
         let Some(handle) = self.engine_handle_for(p) else {
             return Err((503, format!("partition {p} is not hosted on this node")));
         };
-        // #3276 review: reading the phase needs the same `EXPORTER:PAUSE`
-        // as changing it (`spec/exporting.yaml`). Checked here, on the node
-        // that serves the phase, so the gateway read and a forwarded
-        // `ExportingPhase` frame (which carries the original caller) are
-        // both covered; a refused caller learns nothing about the phase.
-        let caller = nano_server_storage::caller_scope::engine_caller();
-        // `try_with`, not `with`: an engine actor that dies mid-recovery must
-        // surface as 503, never unwind the HTTP request or peer reader.
-        let read = handle
-            .try_with(move |j| {
-                j.engine()
-                    .authorized_exporting_phase(caller.as_ref())
-                    .map(|phase| (phase, j.engine().exporting_revision()))
-                    .map_err(|e| (e.problem_kind().status(), e.to_string()))
-            })
-            .await
-            .unwrap_or_else(|| {
-                Err((
-                    503,
-                    format!("exporting status unavailable: partition {p} engine is unavailable"),
-                ))
-            })?;
-        let acked = self.store.export_signals(p).map(|s| s.paused_ack());
-        exporting_status_confirmed(p, read.0, read.1, acked)
+        self.read_exporting_phase(p, handle).await
     }
 
     /// `POST /v2/clock/reset` (#3206): reset the engine clock to system time.
@@ -42155,9 +42348,15 @@ fn unix_millis_now() -> u64 {
 /// reason as [`check_cluster_variable_journal_mode`]: `ExportingPhaseSet`
 /// carries no partition key, so `demux_legacy_shared_log` would route every
 /// partition's phase to partition 0 on restart.
+///
+/// A hard pause is refused on any legacy journal (#4009): its batches carry no
+/// journal position ([`ExportBatch::position`](nano_server_storage::journal::ExportBatch)),
+/// so the exporter could not re-read the paused suffix and would hold it all in
+/// memory until resume. Soft pause and resume stay available.
 fn check_exporting_phase_request(
     legacy_journal: bool,
     partitions: u64,
+    phase: nanobpmn_engine_core::ExportingPhase,
 ) -> Result<(), (u16, String)> {
     if legacy_journal && partitions > 1 {
         return Err((
@@ -42169,6 +42368,17 @@ fn check_exporting_phase_request(
                  that committed it — enable segmented journals (unset \
                  NANOBPMN_JOURNAL_SEGMENTED or set it to 1) or run single-partition"
             ),
+        ));
+    }
+    if legacy_journal && phase == nanobpmn_engine_core::ExportingPhase::Paused {
+        return Err((
+            503,
+            "hard exporting pause unavailable: the journal is unsegmented \
+             (NANOBPMN_JOURNAL_SEGMENTED=0), whose export batches cannot be re-read by \
+             position, so a hard pause would hold every later batch in memory until resume — \
+             use a soft pause (?soft=true) or enable segmented journals (unset \
+             NANOBPMN_JOURNAL_SEGMENTED or set it to 1)"
+                .to_string(),
         ));
     }
     Ok(())
@@ -42966,6 +43176,15 @@ async fn main() {
                     // #2589: a pending adoption's full snapshot state is
                     // restored, and the cursor raised to its fence, before
                     // the tail replays.
+                    // #3971: a legacy recorded pause adopts the recovered
+                    // engine revision before markers and tail are replayed.
+                    if let Err(e) = seglog::adopt_legacy_exporting_revision(
+                        &shard,
+                        Some(journal.engine_state()),
+                        Some((&dir, journal.partition_id())),
+                    ) {
+                        panic!("failed to order the recorded exporting phase: {e}");
+                    }
                     match seglog::restore_pending_reseeds_before_tail(
                         &shard,
                         &dir,
@@ -42979,18 +43198,25 @@ async fn main() {
                             panic!("failed to restore an adopted snapshot on the read model: {e}")
                         }
                     }
-                    match seglog::catch_up_shard(
+                    let route = ReadExporterCfg::from_env().tail_route();
+                    // #3971: a local tail handed to the exporting-phase gate
+                    // is not projected yet; the reconcile below waits for it.
+                    let tail_gated = match seglog::catch_up_shard(
                         &shard,
                         recovery.first_index,
                         &surviving,
                         Some(journal.engine_state()),
-                        ReadExporterCfg::from_env().tail_route(),
+                        route,
                     ) {
-                        Ok(tail) => read_model.stage_boot_redelivery(0, tail),
+                        Ok(tail) => {
+                            let gated = route == seglog::TailRoute::Local && !tail.is_empty();
+                            read_model.stage_boot_redelivery(0, tail);
+                            gated
+                        }
                         Err(e) => panic!(
                             "failed to catch up the read model from the segmented journal: {e}"
                         ),
-                    }
+                    };
                     // #2589: a snapshot adoption whose reconcile never
                     // committed before the restart.
                     if let Err(e) = seglog::finish_pending_reseeds(
@@ -42998,7 +43224,8 @@ async fn main() {
                         &dir,
                         journal.partition_id(),
                         Some(journal.engine_state()),
-                        ReadExporterCfg::from_env().tail_route(),
+                        route,
+                        tail_gated,
                     ) {
                         panic!("failed to reconcile the read model with an adopted snapshot: {e}");
                     }
@@ -43016,6 +43243,16 @@ async fn main() {
                     let journal = Journal::open(&journal_path).unwrap_or_else(|e| {
                         panic!("failed to open journal {}: {e}", journal_path.display())
                     });
+                    // #3971 review r5001295012: the legacy route orders a
+                    // legacy recorded pause against the recovered engine
+                    // revision too, before the tail replays.
+                    if let Err(e) = seglog::adopt_legacy_exporting_revision(
+                        &shard,
+                        Some(journal.engine_state()),
+                        None,
+                    ) {
+                        panic!("failed to order the recorded exporting phase: {e}");
+                    }
                     match seglog::catch_up_shard_legacy(
                         &shard,
                         &events,

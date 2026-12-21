@@ -3890,6 +3890,18 @@ pub struct State {
     /// [`State::rebuild_message_expiry_indexes`] on snapshot restore.
     #[cfg_attr(feature = "serde", serde(skip))]
     pub deferred_start_drains: SharedMap<(String, String), Key>,
+    /// Keyed membership index over the `announced` vectors of every pending
+    /// [`FanoutContinuation::ScopeTeardown`] (#3699): `(instance_key,
+    /// element_instance_key)` → how many pending entries name it. Makes the
+    /// per-`ElementTerminating` "already announced" check `O(log n)` instead
+    /// of a linear scan of every continuation's vector (`O(N²)` over a
+    /// teardown of N nested containers). The ordered vectors stay the
+    /// persisted source of truth. Maintained only by the
+    /// `FanoutContinuationRecorded` / `FanoutContinuationCleared` appliers;
+    /// in-memory only, rebuilt by
+    /// [`State::rebuild_scope_teardown_announced`] on snapshot restore.
+    #[cfg_attr(feature = "serde", serde(skip))]
+    pub scope_teardown_announced: SharedMap<(Key, Key), u32>,
     /// Instances on this partition holding a message-start lock (#2137),
     /// keyed by instance key: released when the instance ends. Derived from
     /// [`crate::Event::MessageStartEventCorrelated`] (with a lock partition)
@@ -5379,6 +5391,42 @@ impl State {
             }
         }
         out
+    }
+
+    /// Derives [`State::scope_teardown_announced`] from
+    /// [`State::pending_fanouts`] (the single source of truth).
+    pub fn derive_scope_teardown_announced(&self) -> SharedMap<(Key, Key), u32> {
+        let mut out = SharedMap::new();
+        for continuation in self.pending_fanouts.values() {
+            index_scope_teardown(&mut out, continuation, true);
+        }
+        out
+    }
+
+    /// Re-derives the serde-skipped [`State::scope_teardown_announced`].
+    pub fn rebuild_scope_teardown_announced(&mut self) {
+        self.scope_teardown_announced = self.derive_scope_teardown_announced();
+    }
+
+    /// Whether a pending scope teardown has announced the
+    /// `ElementTerminating` of `element_instance_key` (#3699).
+    pub fn scope_teardown_has_announced(
+        &self,
+        instance_key: Key,
+        element_instance_key: Key,
+    ) -> bool {
+        self.scope_teardown_announced
+            .contains_key(&(instance_key, element_instance_key))
+    }
+
+    /// Test-build drift assertion (#3699).
+    #[cfg(test)]
+    pub(crate) fn assert_scope_teardown_announced_consistent(&self) {
+        assert_eq!(
+            self.scope_teardown_announced,
+            self.derive_scope_teardown_announced(),
+            "scope-teardown announcement index (#3699) drifted from pending_fanouts"
+        );
     }
 
     /// Whether a [`FanoutContinuation::DeferredStartDrain`] is pending for
@@ -7144,4 +7192,35 @@ mod pending_call_release_index_tests {
 #[cfg(feature = "serde")]
 pub(crate) fn is_zero_u64(value: &u64) -> bool {
     *value == 0
+}
+
+/// Adds (`add`) or removes one count per `announced` entry of a
+/// [`FanoutContinuation::ScopeTeardown`] in the announcement index (#3699);
+/// other continuations are ignored. The count step is the pure
+/// [`crate::state::announce_count::next_count`] kernel.
+pub(crate) fn index_scope_teardown(
+    index: &mut SharedMap<(Key, Key), u32>,
+    continuation: &FanoutContinuation,
+    add: bool,
+) {
+    let FanoutContinuation::ScopeTeardown {
+        instance_key,
+        announced,
+        ..
+    } = continuation
+    else {
+        return;
+    };
+    for eik in announced {
+        let key = (*instance_key, *eik);
+        let current = index.get(&key).copied().unwrap_or(0);
+        match crate::state::announce_count::next_count(current, add) {
+            Some(n) => {
+                index.insert(key, n);
+            }
+            None => {
+                index.remove(&key);
+            }
+        }
+    }
 }
