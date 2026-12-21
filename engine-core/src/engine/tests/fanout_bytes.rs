@@ -3006,3 +3006,204 @@ fn teardown_metadata_is_admitted_against_what_the_chunk_has_left() {
     }
     assert!(overshoots.is_empty(), "{overshoots:?}");
 }
+
+/// Applies the host-side fan-out knobs (which a restored engine must be
+/// re-given, as a host does after loading a snapshot).
+fn configure_sibling_engine(engine: &mut Engine, budget: u64, stages: bool) {
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(budget);
+    engine.set_fanout_teardown_continuations(true);
+    engine.set_scope_teardown_stages(stages);
+}
+
+/// Drives the same command sequence as [`drive_sibling_teardown`] (the
+/// broadcast, then tick rounds over every pending key), but after `cut`
+/// commands round-trips the engine through a serialized snapshot into a
+/// fresh engine configured with `resume_stages`, and finishes there.
+/// Returns the final engine, the snapshot's format version, whether the
+/// cut fell inside a staged teardown, and the combined journal.
+fn drive_sibling_teardown_with_restore(
+    def: &ProcessDefinition,
+    budget: u64,
+    cut: usize,
+    resume_stages: bool,
+) -> (Engine, Option<(u32, bool)>, Vec<Event>) {
+    let mut engine = Engine::new();
+    configure_sibling_engine(&mut engine, budget, true);
+    let mut log = Vec::new();
+    log.extend(
+        engine
+            .apply_command(Command::DeployProcess(def.clone()))
+            .unwrap(),
+    );
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    let mut applied = 0usize;
+    let mut restored = None;
+    let mut step = |engine: &mut Engine, cmd: Command, log: &mut Vec<Event>| {
+        log.extend(engine.apply_command(cmd).unwrap());
+        applied += 1;
+        if applied == cut {
+            let mid_stage = engine.state().pending_fanouts.iter().any(|(k, c)| {
+                matches!(
+                    c,
+                    crate::state::FanoutContinuation::ScopeTeardown { subscription_key, .. }
+                        if k != subscription_key
+                )
+            });
+            let version = engine.state().snapshot_format_version();
+            let bytes = serde_json::to_vec(&engine.snapshot()).unwrap();
+            let snapshot: crate::EngineSnapshot = serde_json::from_slice(&bytes).unwrap();
+            let mut fresh = Engine::from_snapshot(snapshot);
+            configure_sibling_engine(&mut fresh, budget, resume_stages);
+            *engine = fresh;
+            restored = Some((version, mid_stage));
+        }
+    };
+    step(&mut engine, broadcast(&BTreeMap::new()), &mut log);
+    let mut rounds = 0usize;
+    loop {
+        let keys = engine.pending_fanout_keys();
+        if keys.is_empty() {
+            break;
+        }
+        for key in keys {
+            step(&mut engine, Command::ContinueFanout { key }, &mut log);
+        }
+        rounds += 1;
+        assert!(rounds < 1_000, "the chain terminates");
+    }
+    (engine, restored, log)
+}
+
+/// Asserts the #3698 teardown invariants over a whole journal: every
+/// container announced once and before its descendants, every TERMINATING
+/// matched by one TERMINATED, every user task cancelled once.
+fn assert_sibling_teardown_journal(shape: &str, log: &[Event]) {
+    let mut scope_of: BTreeMap<Key, Key> = BTreeMap::new();
+    let mut terminating: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+    let mut terminated: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+    for (i, e) in log.iter().enumerate() {
+        match e {
+            Event::ElementActivating {
+                element_instance_key,
+                scope,
+                ..
+            } => {
+                scope_of.insert(*element_instance_key, *scope);
+            }
+            Event::ElementTerminating {
+                element_instance_key,
+                ..
+            } => terminating
+                .entry(*element_instance_key)
+                .or_default()
+                .push(i),
+            Event::ElementTerminated {
+                element_instance_key,
+                ..
+            } => terminated.entry(*element_instance_key).or_default().push(i),
+            _ => {}
+        }
+    }
+    assert_eq!(
+        terminating.keys().collect::<Vec<_>>(),
+        terminated.keys().collect::<Vec<_>>(),
+        "{shape}"
+    );
+    for (child, at) in &terminating {
+        assert_eq!(at.len(), 1, "{shape}: {child} TERMINATING once");
+        assert_eq!(
+            terminated[child].len(),
+            1,
+            "{shape}: {child} TERMINATED once"
+        );
+        let parent = scope_of.get(child).copied().unwrap_or(0);
+        if let Some(parent_at) = terminating.get(&parent) {
+            assert!(
+                parent_at[0] < at[0],
+                "{shape}: parent {parent} before {child}"
+            );
+        }
+    }
+    let canceled = log
+        .iter()
+        .filter(|e| matches!(e, Event::UserTaskCanceled { .. }))
+        .count();
+    assert_eq!(canceled, SIBLINGS, "{shape}");
+    assert_eq!(correlated(log), 1, "{shape}");
+}
+
+/// #4034 closer look (durability): an engine snapshotted in the middle of a
+/// staged scope teardown — some containers announced, announcement stages
+/// outstanding — and restored into a fresh engine finishes the teardown
+/// exactly like an uninterrupted run: the same journal, the same state, and
+/// `Engine::replay` of the combined journal agrees. Every cut point of the
+/// command sequence is exercised; the snapshot is written at the current
+/// format (a pre-#3698 build refuses it).
+///
+/// Rolling upgrade: the resumed node is restored with the
+/// `scope-teardown-stages-v1` capability both on and OFF (a mixed-version
+/// cluster closes the gate, so later entries are unmarked). An old-version
+/// node cannot take the staged entry over: the snapshot's format exceeds
+/// [`crate::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION`] (it refuses
+/// it as `FormatMismatch`) and the journal carries the
+/// [`Event::ScopeTeardownStaged`] fence it cannot decode; a new node finishes
+/// it staged, identically, whatever the capability gate says.
+#[test]
+fn a_staged_teardown_resumes_identically_after_snapshot_restore() {
+    const BUDGET: u64 = 8 * 1024;
+    for (shape, def) in [
+        ("boundary", sibling_containers(true)),
+        ("event sub-process", sibling_containers(false)),
+    ] {
+        let (base, commands, base_log) = drive_sibling_teardown(&def, BUDGET, true);
+        let mut mid_stage_cuts = 0usize;
+        for cut in 1..commands.len() {
+            for resume_stages in [true, false] {
+                let ctx = format!("{shape}, cut {cut}, resume stages {resume_stages}");
+                let (engine, restored, log) =
+                    drive_sibling_teardown_with_restore(&def, BUDGET, cut, resume_stages);
+                let (version, mid_stage) = restored.expect("the cut is reached");
+                if mid_stage {
+                    mid_stage_cuts += 1;
+                    assert_eq!(version, crate::SNAPSHOT_FORMAT_VERSION, "{ctx}");
+                    assert!(
+                        version > crate::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+                        "{ctx}: an old-version node refuses the snapshot"
+                    );
+                    assert!(
+                        log.iter()
+                            .any(|e| matches!(e, Event::ScopeTeardownStaged { .. })),
+                        "{ctx}: the journal carries the replay fence"
+                    );
+                }
+                assert_eq!(log, base_log, "{ctx}: the same event stream");
+                assert_sibling_teardown_journal(&ctx, &log);
+                assert!(engine.state().pending_fanouts.is_empty(), "{ctx}");
+                assert_eq!(engine.state().instances, base.state().instances, "{ctx}");
+                assert!(engine.scope_teardown_stages_required(), "{ctx}");
+                let replayed = Engine::replay(log.iter().cloned());
+                assert_eq!(
+                    replayed.state().instances,
+                    engine.state().instances,
+                    "{ctx}"
+                );
+                assert_eq!(
+                    replayed.state().pending_fanouts,
+                    engine.state().pending_fanouts
+                );
+            }
+        }
+        assert!(
+            mid_stage_cuts >= 2,
+            "{shape}: cuts fell inside the staged announcements ({mid_stage_cuts})"
+        );
+    }
+}
