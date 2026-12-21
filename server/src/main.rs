@@ -29746,7 +29746,7 @@ impl ServerImpl {
             FEATURE_RESOURCE_DELETION_DRAIN as RDD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
-            FEATURE_SUBSCRIPTION_PROCESS_ID as SPI, FEATURE_SUBSCRIPTION_PROCESS_ID_V2 as SPI2,
+            FEATURE_SUBSCRIPTION_PROCESS_ID as SPI,
         };
         // A single node never replicates its log to anyone, so its local state
         // places no requirement on a peer.
@@ -29770,13 +29770,6 @@ impl ServerImpl {
         // admission never accepts a peer the outbound transport rejects.
         if self.peers.requires_feature(EP) {
             required.push(EP);
-        }
-        // #3927: likewise `subscription-process-id-v2` has no engine-state
-        // predicate, but the transport latches it for every leader-marked
-        // (cluster version 20) entry it replicates. Preserve it so
-        // admission never accepts a v1-only peer outbound replication refuses.
-        if self.peers.requires_feature(SPI2) {
-            required.push(SPI2);
         }
         // #2750: no early return once every fixed feature is required — the
         // model-shape capabilities of the retained state (definitions a

@@ -308,19 +308,21 @@ pub struct ReplicatedCommand {
     /// previous release's records; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_distribution: bool,
-    /// Whether this command may journal the canonical subscription's process
-    /// id on a routed opening (#3927,
-    /// [`Engine::set_subscription_process_id`](nanobpmn_engine_core::Engine::set_subscription_process_id)).
-    /// Decided once by the proposing leader — `true` only while every member
-    /// advertises
+    /// Whether this command must keep the canonical subscription's process
+    /// id OFF a routed opening (#3927,
+    /// [`Engine::set_subscription_process_id`](nanobpmn_engine_core::Engine::set_subscription_process_id)
+    /// is armed with its negation). Decided once by the proposing leader —
+    /// `true` only while some member does not advertise
     /// [`FEATURE_SUBSCRIPTION_PROCESS_ID`](nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID)
-    /// — and applied as written on every replica, so a mixed-version group
-    /// journals identical opening bytes. A marked entry is stamped
-    /// [`CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID`] so an older binary refuses
-    /// it on log reload. Additive: absent decodes as `false`, omitted when
-    /// `false`.
+    /// — and applied as written on every replica. Absent means "every member
+    /// advertises at least v1": exactly the group a #3923 (v0.27.0) leader
+    /// replicates in, whose engine journals the id unconditionally, so a
+    /// mixed v0.27.0/current group journals identical opening bytes whoever
+    /// leads. An older binary ignores the flag; it only ever reaches one in a
+    /// group with a pre-#3595 member, whose engine omits the id as the flag
+    /// asks. Additive: absent decodes as `false`, omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub subscription_process_id: bool,
+    pub subscription_process_id_withheld: bool,
     /// Whether this entry stamps `UserTaskAssigned::assigned_at` (#3278, the
     /// usage ledger's task-user timestamp; see
     /// [`Engine::set_usage_assigned_at`](nanobpmn_engine_core::Engine::set_usage_assigned_at)).
@@ -428,7 +430,7 @@ struct ReplicatedCommandWireOut<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     config_distribution: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    subscription_process_id: bool,
+    subscription_process_id_withheld: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     usage_assigned_at: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
@@ -474,7 +476,7 @@ impl Serialize for ReplicatedCommand {
             fanout_teardown_continuations: self.fanout_teardown_continuations,
             deployment_reused_definition: self.deployment_reused_definition,
             config_distribution: self.config_distribution,
-            subscription_process_id: self.subscription_process_id,
+            subscription_process_id_withheld: self.subscription_process_id_withheld,
             usage_assigned_at: self.usage_assigned_at,
             cluster_version: self.cluster_version_latches().stamp(),
             entry_version: self.entry_version,
@@ -636,7 +638,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`ClusterVersionLatches::stamp`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CONFIG_DISTRIBUTION;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -724,22 +726,8 @@ pub const CLUSTER_VERSION_CONFIG_DISTRIBUTION: u32 = 19;
 /// Serialized size of `,"cluster_version":19` (#3606): charged whenever an
 /// entry carries a distribution, an upper bound whatever other latch is set.
 const CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
-/// The cluster version of an entry carrying the canonical subscription's
-/// process id (#3927): an entry the leader marked `subscription_process_id`
-/// (under `subscription-process-id-v2`) so its openings carry one. An unmarked
-/// id-bearing open keeps the lower stamp #3595 binaries journaled, so their
-/// retained entries still reload. A binary
-/// supporting at most [`CLUSTER_VERSION_CONFIG_DISTRIBUTION`] would drop the
-/// unknown id (or flag) when reloading a committed-but-unapplied entry and
-/// record the subscription without it, diverging from its peers; the stamp
-/// makes it fail closed on log reload instead (the outbound capability gate
-/// protects only replication).
-pub const CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID: u32 = 20;
-/// Serialized size of `,"cluster_version":20` (#3927): charged whenever an
-/// entry is stamped for the subscription process id.
-const SUBSCRIPTION_PROCESS_ID_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
-/// Serialized size of `,"subscription_process_id":true` (#3927).
-const SUBSCRIPTION_PROCESS_ID_FIELD_BYTES: u64 = 31;
+/// Serialized size of `,"subscription_process_id_withheld":true` (#3927).
+const SUBSCRIPTION_PROCESS_ID_WITHHELD_FIELD_BYTES: u64 = 40;
 /// Serialized size of `,"config_distribution":true` (#3733); the cluster
 /// version it implies is charged with [`CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES`].
 const CONFIG_DISTRIBUTION_FIELD_BYTES: u64 = 27;
@@ -868,7 +856,6 @@ pub struct ClusterVersionLatches {
     pub boundary_canceling_listeners: bool,
     pub enforcement_policy_fenced: bool,
     pub distribution_revision: bool,
-    pub subscription_process_id: bool,
 }
 
 impl ClusterVersionLatches {
@@ -876,10 +863,7 @@ impl ClusterVersionLatches {
     /// single derivation used when encoding an entry and when validating a
     /// decoded one, so the stamp cannot drift from the flags.
     pub fn stamp(&self) -> u32 {
-        if self.subscription_process_id {
-            // #3927: the subscription process id outranks every latch.
-            CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID
-        } else if self.distribution_revision {
+        if self.distribution_revision {
             // #3606: a configuration distribution outranks every latch,
             // the boundary deferral and the policy included.
             CLUSTER_VERSION_CONFIG_DISTRIBUTION
@@ -906,8 +890,7 @@ impl ClusterVersionLatches {
     pub fn legacy_stamp(&self) -> Option<u32> {
         (self.enforcement_policy
             && !self.boundary_canceling_listeners
-            && !self.distribution_revision
-            && !self.subscription_process_id)
+            && !self.distribution_revision)
             .then(|| self.pre_enforcement_stamp())
     }
 
@@ -917,8 +900,7 @@ impl ClusterVersionLatches {
     pub fn fenced_stamp(&self) -> Option<u32> {
         (self.enforcement_policy
             && !self.boundary_canceling_listeners
-            && !self.distribution_revision
-            && !self.subscription_process_id)
+            && !self.distribution_revision)
             .then_some(CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2)
     }
 
@@ -1000,7 +982,6 @@ pub struct EnvelopeLatchFlags {
     pub boundary_canceling_listeners: bool,
     pub enforcement_policy_fenced: bool,
     pub config_distribution: bool,
-    pub subscription_process_id: bool,
 }
 
 impl ClusterVersionLatches {
@@ -1025,7 +1006,6 @@ impl ClusterVersionLatches {
             boundary_canceling_listeners,
             enforcement_policy_fenced,
             config_distribution,
-            subscription_process_id,
         } = flags;
         ClusterVersionLatches {
             start_dispatch_ack,
@@ -1049,11 +1029,6 @@ impl ClusterVersionLatches {
             // #3733: a marked configuration entry runs the ordered
             // semantics, which a previous-release binary cannot reproduce.
             distribution_revision: config_distribution || command.carries_distribution_revision(),
-            // #3927: only the leader's envelope mark. An id-bearing open
-            // without it is what #3595/#3923 binaries already journaled
-            // below cluster version 20, so deriving the latch from the
-            // command would refuse those retained entries on log reload.
-            subscription_process_id,
         }
     }
 }
@@ -1093,7 +1068,6 @@ impl ReplicatedCommand {
             boundary_canceling_listeners: self.boundary_canceling_listeners,
             enforcement_policy_fenced: self.enforcement_policy_fenced,
             config_distribution: self.config_distribution,
-            subscription_process_id: self.subscription_process_id,
         }
     }
 
@@ -1186,13 +1160,8 @@ impl ReplicatedCommand {
         } else {
             0
         };
-        let subscription_mark = if self.subscription_process_id {
-            SUBSCRIPTION_PROCESS_ID_FIELD_BYTES
-        } else {
-            0
-        };
-        let subscription_stamp = if self.cluster_version_latches().subscription_process_id {
-            SUBSCRIPTION_PROCESS_ID_CLUSTER_VERSION_FIELD_BYTES
+        let subscription_withheld = if self.subscription_process_id_withheld {
+            SUBSCRIPTION_PROCESS_ID_WITHHELD_FIELD_BYTES
         } else {
             0
         };
@@ -1242,8 +1211,7 @@ impl ReplicatedCommand {
             0
         };
         self.command.approx_bytes()
-            + subscription_mark
-            + subscription_stamp
+            + subscription_withheld
             + distribution
             + config_mark
             + sync_correlation
@@ -1422,12 +1390,12 @@ impl ReplicatedCommand {
         }
     }
 
-    /// Marks this command to journal the canonical subscription's process id
-    /// on a routed opening (#3927): called by the propose batcher only once
-    /// every member advertises
+    /// Marks this command to keep the canonical subscription's process id off
+    /// a routed opening (#3927): called by the propose batcher while some
+    /// member does not advertise
     /// [`FEATURE_SUBSCRIPTION_PROCESS_ID`](nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID).
-    fn enable_subscription_process_id(&mut self) {
-        self.subscription_process_id = true;
+    fn withhold_subscription_process_id(&mut self) {
+        self.subscription_process_id_withheld = true;
     }
 
     /// Marks this command to stamp `UserTaskAssigned::assigned_at` (#3278):
@@ -1527,7 +1495,7 @@ struct ReplicatedCommandWire {
     #[serde(default)]
     config_distribution: bool,
     #[serde(default)]
-    subscription_process_id: bool,
+    subscription_process_id_withheld: bool,
     #[serde(default)]
     usage_assigned_at: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
@@ -1622,7 +1590,6 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 // Recovered from the stamp below, so it does not decide it.
                 enforcement_policy_fenced: false,
                 config_distribution: wire.config_distribution,
-                subscription_process_id: wire.subscription_process_id,
             },
         );
         if !latches.accepts(wire.cluster_version) {
@@ -1666,7 +1633,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             fanout_teardown_continuations: wire.fanout_teardown_continuations,
             deployment_reused_definition: wire.deployment_reused_definition,
             config_distribution: wire.config_distribution,
-            subscription_process_id: wire.subscription_process_id,
+            subscription_process_id_withheld: wire.subscription_process_id_withheld,
             usage_assigned_at: wire.usage_assigned_at,
             enforcement_policy_fenced,
             entry_version: wire.entry_version,
@@ -1700,7 +1667,7 @@ impl ReplicatedCommand {
             fanout_teardown_continuations: false,
             deployment_reused_definition: false,
             config_distribution: false,
-            subscription_process_id: false,
+            subscription_process_id_withheld: false,
             usage_assigned_at: false,
             enforcement_policy_fenced: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
@@ -4240,7 +4207,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 fanout_teardown_continuations,
                                 deployment_reused_definition,
                                 config_distribution,
-                                subscription_process_id,
+                                subscription_process_id_withheld,
                                 usage_assigned_at,
                                 // #3597: only the entry's stamp; apply is
                                 // identical either way (the fence itself is
@@ -4338,8 +4305,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 journal.set_message_correlation_ack_v2(message_correlation_ack_v2);
                                 // #3927: the leader's replicated decision
                                 // whether this command's openings carry the
-                                // subscribing process id.
-                                journal.set_subscription_process_id(subscription_process_id);
+                                // subscribing process id (absent = every
+                                // member advertises at least v1, as under a
+                                // v0.27.0 leader, which always carries it).
+                                journal
+                                    .set_subscription_process_id(!subscription_process_id_withheld);
                                 // #2404: the leader's replicated decision
                                 // whether this command may latch the
                                 // start-dispatch acknowledgement protocol.
@@ -6159,20 +6129,22 @@ impl Batcher {
                         .for_each(ReplicatedCommand::enable_boundary_canceling_listeners);
                 }
                 // Rolling-upgrade gate for the canonical subscription's
-                // process id (#3927, `CLUSTER_VERSION` 20): an opening carries
-                // it only once every member, of this group and of the cluster,
-                // records it too, so a mixed-version group journals identical
-                // opening bytes.
-                if cluster_capability_gate(
+                // process id (#3927): an opening carries it whenever every
+                // member, of this group and of the cluster, advertises
+                // `subscription-process-id-v1` — the group a v0.27.0 (#3923)
+                // node journals it unconditionally in — and is withheld,
+                // explicitly, otherwise, so a mixed-version group journals
+                // identical opening bytes whoever leads.
+                if !cluster_capability_gate(
                     &raft,
                     transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_V2,
+                    nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID,
                 )
                 .await
                 {
                     items
                         .iter_mut()
-                        .for_each(ReplicatedCommand::enable_subscription_process_id);
+                        .for_each(ReplicatedCommand::withhold_subscription_process_id);
                 }
                 // Rolling-upgrade gate for the v2 ack output (#2037): the
                 // same cluster-wide decision, for the v2 capability, so a v1
@@ -6592,7 +6564,7 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#3080).
                 deployment_reused_definition: false,
                 config_distribution: false,
-                subscription_process_id: false,
+                subscription_process_id_withheld: false,
                 // Decided by the batcher at proposal time (#3278).
                 usage_assigned_at: false,
                 // Decided by the batcher at proposal time (#3597).
@@ -19029,11 +19001,7 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID
-        );
-        assert_eq!(
-            CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID,
-            CLUSTER_VERSION_CONFIG_DISTRIBUTION + 1
+            CLUSTER_VERSION_CONFIG_DISTRIBUTION
         );
         assert_eq!(
             CLUSTER_VERSION_CONFIG_DISTRIBUTION,
@@ -19232,24 +19200,20 @@ mod tests {
         );
     }
 
-    /// #3927 previous-release decoder regression: a release supporting at
-    /// most `CLUSTER_VERSION_CONFIG_DISTRIBUTION` drops the unknown
-    /// `process_id` of an `OpenMessageSubscription` (and the unknown
-    /// `subscription_process_id` envelope flag) when reloading a
-    /// committed-but-unapplied entry, recording a subscription its peers
-    /// record with the id. Both shapes must be stamped
-    /// `CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID` so it refuses them, the
-    /// charge must cover the added bytes, and a stripped stamp is refused.
-    /// An id-less open keeps its previous shape.
+    /// #3927 wire shape: the withhold flag and the id-bearing open stay
+    /// within the cluster version a v0.27.0 (#3923) binary supports, so the
+    /// mixed v0.27.0/current group a rolling upgrade runs replicates and
+    /// reloads every entry; absent the flag decodes as "carry the id"
+    /// (what a v0.27.0 leader means), and the charge covers the flag.
     #[test]
-    fn subscription_process_id_entry_is_rejected_by_previous_release_decoder() {
-        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CONFIG_DISTRIBUTION;
+    fn subscription_process_id_entries_stay_decodable_by_v0_27_0() {
+        const V0_27_0_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CONFIG_DISTRIBUTION;
         let cluster_version = |json: &str| -> u32 {
             serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
                 .as_u64()
                 .unwrap_or(0) as u32
         };
-        let open = |process_id: Option<&str>| Command::OpenMessageSubscription {
+        let command = Command::OpenMessageSubscription {
             subscription_key: 10,
             instance_key: 11,
             element_instance_key: 12,
@@ -19259,77 +19223,36 @@ mod tests {
             kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
             delivery_key: 0,
             start_message_key: None,
-            process_id: process_id.map(str::to_string),
+            process_id: Some("p".into()),
         };
-        let stamp = format!(r#","cluster_version":{CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID}"#);
-
-        let plain = ReplicatedCommand::new(open(None), 1);
-        let plain_json = serde_json::to_string(&plain).unwrap();
-        assert!(cluster_version(&plain_json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
-
-        // An unmarked id-bearing open keeps the shape #3595/#3923 binaries
-        // journaled below cluster version 20, so retained entries reload.
-        let command = open(Some("p"));
         assert!(command.carries_subscription_process_id());
         let bearing = ReplicatedCommand::new(command.clone(), 1);
         let json = serde_json::to_string(&bearing).unwrap();
         assert!(
-            cluster_version(&json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+            cluster_version(&json) <= V0_27_0_SUPPORTED_CLUSTER_VERSION,
             "{json}"
         );
+        assert!(!json.contains("subscription_process_id_withheld"), "{json}");
         let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
         assert_eq!(back.command, command);
-        assert!(!back.subscription_process_id);
+        assert!(!back.subscription_process_id_withheld);
 
-        // A marked id-bearing open (the leader's version-20 gate) is fenced.
-        let mut marked_open = ReplicatedCommand::new(command.clone(), 1);
-        marked_open.enable_subscription_process_id();
-        let json = serde_json::to_string(&marked_open).unwrap();
-        assert_eq!(
-            cluster_version(&json),
-            CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID,
+        let mut withheld = ReplicatedCommand::new(Command::create_instance("p"), 1);
+        let plain_json = serde_json::to_string(&withheld).unwrap();
+        let plain_bytes = withheld.approx_bytes();
+        withheld.withhold_subscription_process_id();
+        let json = serde_json::to_string(&withheld).unwrap();
+        assert!(
+            json.contains(r#""subscription_process_id_withheld":true"#),
+            "{json}"
+        );
+        assert!(
+            cluster_version(&json) <= V0_27_0_SUPPORTED_CLUSTER_VERSION,
             "{json}"
         );
         let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
-        assert_eq!(back.command, command);
-        let forged = json.replace(&stamp, "");
-        assert_ne!(forged, json);
-        assert!(
-            serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
-            "{forged}"
-        );
-        assert!(
-            marked_open.approx_bytes()
-                >= bearing.approx_bytes() + SUBSCRIPTION_PROCESS_ID_CLUSTER_VERSION_FIELD_BYTES
-        );
-
-        // An entry the leader enabled to journal id-bearing openings.
-        let mut marked = ReplicatedCommand::new(Command::create_instance("p"), 1);
-        let unmarked_json = serde_json::to_string(&marked).unwrap();
-        assert!(
-            !unmarked_json.contains("subscription_process_id"),
-            "{unmarked_json}"
-        );
-        let unmarked_bytes = marked.approx_bytes();
-        marked.enable_subscription_process_id();
-        let json = serde_json::to_string(&marked).unwrap();
-        assert!(json.contains(r#""subscription_process_id":true"#), "{json}");
-        assert_eq!(
-            cluster_version(&json),
-            CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID,
-            "{json}"
-        );
-        let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
-        assert!(back.subscription_process_id);
-        assert!(
-            marked.approx_bytes() - unmarked_bytes >= (json.len() - unmarked_json.len()) as u64
-        );
-        let forged = json.replace(&stamp, "");
-        assert_ne!(forged, json);
-        assert!(
-            serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
-            "{forged}"
-        );
+        assert!(back.subscription_process_id_withheld);
+        assert!(withheld.approx_bytes() - plain_bytes >= (json.len() - plain_json.len()) as u64);
     }
 
     /// #3606 previous-release decoder regression: a release supporting at

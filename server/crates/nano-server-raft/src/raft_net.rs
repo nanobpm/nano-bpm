@@ -954,8 +954,7 @@ pub fn required_features_for_with(
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
         FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
         FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
-        FEATURE_SUBSCRIPTION_PROCESS_ID, FEATURE_SUBSCRIPTION_PROCESS_ID_V2,
-        FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
+        FEATURE_SUBSCRIPTION_PROCESS_ID, FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -1237,13 +1236,6 @@ pub fn required_features_for_with(
             ) && !required.contains(&FEATURE_SUBSCRIPTION_PROCESS_ID)
             {
                 required.push(FEATURE_SUBSCRIPTION_PROCESS_ID);
-            }
-            // #3927: a marked entry is stamped cluster version 20, which a
-            // #3923 binary (v1 only) refuses, whether or not it emits an id.
-            if item.subscription_process_id
-                && !required.contains(&FEATURE_SUBSCRIPTION_PROCESS_ID_V2)
-            {
-                required.push(FEATURE_SUBSCRIPTION_PROCESS_ID_V2);
             }
             let feature = match item.command {
                 Command::SetLenientCompletion { .. } => FEATURE_REPLICATED_LENIENT_COMPLETION,
@@ -2123,35 +2115,6 @@ mod codec_tests {
         );
     }
 
-    /// #3927: a leader-marked entry is stamped cluster version 20, which a
-    /// #3923 binary (advertising only `subscription-process-id-v1`) refuses,
-    /// so the mark alone requires v2, even on an entry emitting no opening.
-    #[test]
-    fn a_subscription_process_id_mark_requires_v2_even_without_an_open() {
-        use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_V2;
-        use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
-        let req = |item| {
-            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
-                vote: Vote::new_committed(1, 0),
-                prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
-                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
-                }],
-                leader_commit: None,
-            })
-        };
-        let plain = crate::raft::ReplicatedCommand::new(Command::create_instance("p"), 0);
-        assert!(
-            !required_features_for(&req(plain.clone()))
-                .contains(&FEATURE_SUBSCRIPTION_PROCESS_ID_V2)
-        );
-        let mut marked = plain;
-        marked.subscription_process_id = true;
-        assert!(required_features_for(&req(marked)).contains(&FEATURE_SUBSCRIPTION_PROCESS_ID_V2));
-    }
-
     /// #1661: the outbound requirement is derived from the entries actually
     /// shipped, so recovery / snapshot paths that replicate a retained
     /// `SetLenientCompletion` before any tick still refuse legacy peers.
@@ -2183,7 +2146,7 @@ mod codec_tests {
                     fanout_teardown_continuations: false,
                     deployment_reused_definition: false,
                     config_distribution: false,
-                    subscription_process_id: false,
+                    subscription_process_id_withheld: false,
                     usage_assigned_at: false,
                     enforcement_policy_fenced: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
@@ -3186,7 +3149,7 @@ mod codec_tests {
                         fanout_teardown_continuations: false,
                         deployment_reused_definition: false,
                         config_distribution: false,
-                        subscription_process_id: false,
+                        subscription_process_id_withheld: false,
                         usage_assigned_at: false,
                         enforcement_policy_fenced: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,

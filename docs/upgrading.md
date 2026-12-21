@@ -26,28 +26,24 @@ in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
 that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
 request field on job commands is still accepted.
 
-## Cluster version 20: process id on canonical message subscriptions (#3927)
+## Process id on canonical message subscriptions (#3927)
 
-The release that ships #3927 bumps the supported cluster version to **20**
-(`CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID`, capability
-`subscription-process-id-v2`; binaries from #3595 advertise only
-`subscription-process-id-v1` and support at most version 19). A message subscription whose canonical copy
-lives on another partition records the subscribing process id, so a
-synchronous correlation is authorized against a process-scoped grant.
+A message subscription whose canonical copy lives on another partition
+records the subscribing process id (capability `subscription-process-id-v1`,
+first shipped in v0.27.0), so a synchronous correlation is authorized against
+a process-scoped grant. This release keeps cluster version 19.
 
-- **While any member lacks the capability**, the leader keeps the process id
-  off every routed subscription opening, so all replicas journal the same
-  bytes.
-- **Once every member advertises it**, the leader marks its entries and they
-  carry cluster version 20. A marked entry never ships to a peer without
-  `subscription-process-id-v2`. Process-id-bearing opens that earlier binaries
-  journaled below version 20 still reload.
+- **Rolling upgrade from v0.27.0 is supported.** While every member advertises
+  `subscription-process-id-v1` (v0.27.0 and later do), every routed
+  subscription opening carries the process id, as v0.27.0 always journals it,
+  so a mixed v0.27.0/current group journals identical bytes whoever leads.
+- **While some member lacks the capability**, the leader marks its entries
+  `subscription_process_id_withheld` and openings omit the process id. Upgrade
+  through v0.27.0 rather than straight from an earlier release: a v0.27.0
+  member carries the id regardless.
 - **Once a partition has recorded a process id** (live, from a retained log or
   from a snapshot alone), the node keeps requiring the capability from every
-  peer (`subscription-process-id-v1`), even after the subscription closes.
-
-After the first such entry commits, a previous-release binary refuses to
-start on that log instead of dropping the id. Roll the whole cluster forward.
+  peer, even after the subscription closes.
 
 ## Cluster version 19: ordered configuration distribution (#3606)
 

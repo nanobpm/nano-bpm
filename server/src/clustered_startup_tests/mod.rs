@@ -29341,38 +29341,6 @@ async fn latched_enforcement_policy_v3_survives_unfenced_admission() {
     assert!(required.contains(&EP), "latched -v3 dropped: {required:?}");
 }
 
-/// #3927 review: the transport latches `subscription-process-id-v2` for any
-/// leader-marked (cluster version 20) entry it replicates; that latch must
-/// survive into `/cluster` admission so a v1-only peer the outbound
-/// transport refuses is never admitted inbound.
-#[tokio::test]
-async fn latched_subscription_process_id_v2_survives_admission() {
-    use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_V2 as SPI2;
-    let topology = cluster::Topology {
-        node_id: 0,
-        peers: vec![
-            "http://127.0.0.1:1".to_string(),
-            "http://127.0.0.1:2".to_string(),
-        ],
-        num_partitions: 1,
-        replication_factor: 2,
-        observers: Vec::new(),
-    };
-    let server = build_server_in_memory(
-        vec![Journal::in_memory_from_events(0, Vec::new())],
-        topology,
-    );
-    server.peers.require_feature(SPI2).await;
-    let required = server
-        .required_cluster_features()
-        .await
-        .expect("engine answered");
-    assert!(
-        required.contains(&SPI2),
-        "latched -v2 dropped: {required:?}"
-    );
-}
-
 /// #3597 review: the leader-tick fencing gate. The fence is proposed only by
 /// the current leader, only while the policy is in force and unfenced, and
 /// only once every member decodes the fence — never prematurely in a

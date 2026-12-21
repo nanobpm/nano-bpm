@@ -1,6 +1,7 @@
-//! #3927: the canonical subscription's process id (#3595) is emitted only
-//! under the leader's replicated `subscription-process-id-v1` decision, and
-//! the retained state's dependency on it is a sticky latch.
+//! #3927: the canonical subscription's process id (#3595) is emitted unless
+//! the leader's replicated envelope withholds it (some member lacks
+//! `subscription-process-id-v1`), and the retained state's dependency on it
+//! is a sticky latch.
 use super::*;
 
 const N: u64 = 2;
@@ -51,6 +52,33 @@ fn an_opening_omits_the_process_id_until_the_envelope_enables_it() {
     let (enabled, ids) = opening_process_ids(Some(true));
     assert_eq!(ids, vec![Some("await-payment".to_string())]);
     assert!(enabled.subscription_process_id_required());
+}
+
+/// Mixed v0.27.0/current group (#3927 review): a v0.27.0 (#3923) replica
+/// journals the id on every routed opening, unconditionally. A current
+/// replica arms its engine with the negation of the envelope's
+/// `subscription_process_id_withheld` flag, which a v0.27.0 leader never
+/// writes and a current leader writes only while some member lacks v1. So
+/// whoever leads an all-v1 group, both replicas journal identical opening
+/// bytes and their digest chains agree; a withheld entry (a pre-#3595 member
+/// present) journals the id-less bytes that member does.
+#[test]
+fn a_mixed_v0_27_0_group_journals_identical_opening_bytes() {
+    // The v0.27.0 replica: its engine always carries the id.
+    let (_, v0_27_0) = opening_process_ids(Some(true));
+    assert_eq!(v0_27_0, vec![Some("await-payment".to_string())]);
+    // A current replica applying a v0.27.0-led entry (no flag) or a
+    // current-led entry in an all-v1 group (no flag): armed `!false`.
+    let withheld = false;
+    let (_, current) = opening_process_ids(Some(!withheld));
+    assert_eq!(current, v0_27_0, "mixed v0.27.0/current digests diverge");
+    // A pre-#3595 member present: the current leader withholds the id, as
+    // the pre-#3595 replica journals it.
+    let withheld = true;
+    let (_, current) = opening_process_ids(Some(!withheld));
+    let (_, pre_3595) = opening_process_ids(None);
+    assert_eq!(current, pre_3595);
+    assert_eq!(current, vec![None]);
 }
 
 /// Once an id-bearing opening was applied, the latch keeps later openings

@@ -636,18 +636,21 @@ impl Engine {
         self.message_correlation_ack_v2_envelope = enabled;
     }
 
-    /// Sets the replicated envelope's `subscription-process-id-v1` bit
-    /// (#3927): `true` only once EVERY cluster member advertises it. A
-    /// replicated host MUST set it from the replicated command envelope
-    /// before every apply, never from local knowledge, so every replica
-    /// journals the same [`Event::MessageSubscriptionOpening`] bytes.
+    /// Sets whether routed openings may carry the subscribing process id
+    /// (#3927). A replicated host MUST set it from the replicated command
+    /// envelope before every apply (the negation of the leader's
+    /// `subscription_process_id_withheld`, which it writes only while some
+    /// member lacks `subscription-process-id-v1`), never from local
+    /// knowledge, so every replica journals the same
+    /// [`Event::MessageSubscriptionOpening`] bytes — including a v0.27.0
+    /// (#3923) replica, which carries the id unconditionally.
     ///
     /// One-way: the first id-bearing opening applied under an enabling
     /// envelope records the durable latch itself (its `process_id`), and
     /// from then on every routed opening carries the subscribing process id;
-    /// a later `false` is ignored. Before that an opening omits it (the
-    /// message partition then fails closed to a wildcard grant), exactly as a
-    /// pre-#3595 replica journals it.
+    /// a later `false` is ignored. Before that a disabled opening omits it
+    /// (the message partition then fails closed to a wildcard grant),
+    /// exactly as a pre-#3595 replica journals it.
     pub fn set_subscription_process_id(&mut self, enabled: bool) {
         self.subscription_process_id_envelope = enabled;
     }
