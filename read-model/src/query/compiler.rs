@@ -311,26 +311,44 @@ pub fn compile(
     // an `OR` across the unsigned halves (or across "sort value beyond" and
     // "tie, key beyond") makes SQLite scan the ordering index from its start,
     // so a deep page would cost work proportional to the preceding history.
-    let arms: Vec<(String, Vec<Value>)> = match cursor.or(spec.cursor.as_ref()) {
-        None => vec![(String::new(), Vec::new())],
+    //
+    // Each arm also carries its own `ORDER BY`: within a key arm the key's
+    // unsigned half is fixed, and within a tie arm the sort value is too, so
+    // those arms order by the bare key. Ordering them by the full tuple would
+    // make SQLite sort the whole arm range before `LIMIT` whenever the index
+    // cannot prove the fixed terms constant (#3987 review).
+    let key_only = format!(" ORDER BY {KEY_ALIAS} {key_dir}");
+    let arms: Vec<(String, Vec<Value>, Option<String>)> = match cursor.or(spec.cursor.as_ref()) {
+        None => vec![(String::new(), Vec::new(), None)],
         Some(cur) => {
             let key_arms = unsigned_beyond_arms(key, cur.key, backwards);
             match sort_field {
-                None => key_arms.into_iter().map(|a| (a, Vec::new())).collect(),
+                None => key_arms
+                    .into_iter()
+                    .map(|a| (a, Vec::new(), Some(key_only.clone())))
+                    .collect(),
                 Some(f) => {
                     check_cursor_value(f, &cur.sort_value)?;
                     let s = &operand(f.column);
-                    let mut arms: Vec<(String, Vec<Value>)> = key_arms
+                    let mut arms: Vec<(String, Vec<Value>, Option<String>)> = key_arms
                         .into_iter()
-                        .map(|a| (format!("{s} = ? AND {a}"), vec![cur.sort_value.clone()]))
+                        .map(|a| {
+                            (
+                                format!("{s} = ? AND {a}"),
+                                vec![cur.sort_value.clone()],
+                                Some(key_only.clone()),
+                            )
+                        })
                         .collect();
                     match (f.ty, &cur.sort_value) {
                         (ColumnType::Key, Value::Int(v)) => arms.extend(
                             unsigned_beyond_arms(s, *v, !ascending)
                                 .into_iter()
-                                .map(|a| (a, Vec::new())),
+                                .map(|a| (a, Vec::new(), None)),
                         ),
-                        _ => arms.push((format!("{s} {cmp} ?"), vec![cur.sort_value.clone()])),
+                        _ => {
+                            arms.push((format!("{s} {cmp} ?"), vec![cur.sort_value.clone()], None))
+                        }
                     }
                     arms
                 }
@@ -354,7 +372,7 @@ pub fn compile(
         }
         sql
     };
-    let sql = if let [(arm, arm_params)] = arms.as_slice() {
+    let sql = if let [(arm, arm_params, _)] = arms.as_slice() {
         // The sort value is selected under an alias and ordered by that alias:
         // SQLite reads a bare integer-literal `ORDER BY` term as a result-column
         // position, so ordering by a constant-expression column (`"0"`, `"1"`)
@@ -382,10 +400,13 @@ pub fn compile(
         next += 1;
         params.push(limit);
         let mut parts = Vec::with_capacity(arms.len());
-        for (arm, arm_params) in &arms {
+        for (arm, arm_params, arm_order) in &arms {
             let raw = arm_sql(arm, &format!(" AS {KEY_ALIAS}"));
             let mut sql = number_placeholders(&raw, pred_count, &mut next);
-            sql.push_str(&order_by(KEY_ALIAS, SORT_ALIAS));
+            match arm_order {
+                Some(o) => sql.push_str(o),
+                None => sql.push_str(&order_by(KEY_ALIAS, SORT_ALIAS)),
+            }
             sql.push_str(&format!(" LIMIT ?{limit_no}"));
             parts.push(format!("SELECT * FROM ({sql})"));
             params.extend(arm_params.iter().cloned());
