@@ -239,3 +239,137 @@ async fn resume_re_reads_the_paused_suffix_from_a_segmented_journal() {
     drop(server);
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// #3684: a hard pause survives a node restart. Instances created during the
+/// pause, before AND after the restart, stay held (the restarted exporter
+/// boots paused, its compaction watermark held at the pause); resume exports
+/// every one of them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn hard_pause_survives_a_restart_and_resume_exports_everything() {
+    use nanobpmn_engine_core::ProcessInstanceState as S;
+    let dir = std::env::temp_dir().join(format!(
+        "nano-3684-paused-restart-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    // The single-partition segmented boot of `main`: open the journal, then
+    // catch the read model up from it (staging the unexported tail for the
+    // exporter gate) before the server is built.
+    let boot = || {
+        let (journal, recovery) = Journal::open_segmented(&dir).expect("open segmented");
+        let pid = journal.partition_id();
+        let shard = Arc::new(
+            nano_server_storage::readstore::ReadStore::open(Some(&dir.join("read-model.sqlite")))
+                .expect("store"),
+        );
+        let store = Arc::new(ReadModel::from_shards(vec![(pid, Arc::clone(&shard))]));
+        let surviving: Vec<&Event> = recovery.events.iter().collect();
+        let route = ReadExporterCfg::from_env().tail_route();
+        let phases = seglog::restore_pending_reseeds_before_tail(
+            &shard,
+            &dir,
+            pid,
+            recovery.first_index,
+            &surviving,
+            route,
+        )
+        .expect("restore pending reseeds");
+        store.stage_boot_phases(pid, phases);
+        let tail = seglog::catch_up_shard(
+            &shard,
+            recovery.first_index,
+            &surviving,
+            Some(journal.engine_state()),
+            route,
+        )
+        .expect("catch up the read model");
+        store.stage_boot_redelivery(pid, tail);
+        (
+            build_server(vec![journal], store, cluster::Topology::single(1)),
+            shard,
+        )
+    };
+    async fn create_some(server: &ServerImpl, keys: &mut Vec<Key>) {
+        for _ in 0..10 {
+            keys.push(
+                server
+                    .create_for_stream(
+                        Some("waiting".into()),
+                        None,
+                        std::collections::BTreeMap::new(),
+                    )
+                    .await
+                    .expect("create the instance")
+                    .0,
+            );
+        }
+    }
+    let (server, shard) = boot();
+    let mut names = std::collections::HashMap::new();
+    names.insert("waiting".to_string(), "waiting.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![waiting()],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    assert!(matches!(
+        server
+            .pause_exporting_impl(&models::PauseExportingQueryParams { soft: None })
+            .await,
+        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
+    ));
+    let hold = server.store.compaction_watermark();
+    let mut keys = Vec::new();
+    create_some(&server, &mut keys).await;
+    assert_eq!(
+        shard.exporting_state().0,
+        nanobpmn_engine_core::ExportingPhase::Paused
+    );
+    drop(shard);
+    drop(server);
+
+    let (server, shard) = boot();
+    assert_eq!(
+        shard.exporting_state().0,
+        nanobpmn_engine_core::ExportingPhase::Paused,
+        "the restarted exporter boots paused"
+    );
+    create_some(&server, &mut keys).await;
+    assert!(
+        keys.iter()
+            .all(|k| server.store.process_instance(*k).is_none()),
+        "nothing created during the pause projected across the restart"
+    );
+    assert!(
+        server.store.compaction_watermark() <= hold,
+        "compaction watermark {} outran the hold {hold}",
+        server.store.compaction_watermark()
+    );
+    assert!(matches!(
+        server.resume_exporting_impl().await,
+        Ok(apis::exporting::ResumeExportingResponse::Status204_ExportingWasSuccessfullyResumed)
+    ));
+    eventually("every paused instance projects Active", || {
+        keys.iter().all(|k| {
+            server
+                .store
+                .process_instance(*k)
+                .is_some_and(|r| r.state == S::Active)
+        })
+    })
+    .await;
+    assert_eq!(
+        shard.exporting_state(),
+        (nanobpmn_engine_core::ExportingPhase::Exporting, None),
+        "resume lifted the hold"
+    );
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
