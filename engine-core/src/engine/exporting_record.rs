@@ -70,7 +70,10 @@ pub enum PhaseRecord {
 /// revisioned `Exporting` adoption marker restored at boot looks newer. So a
 /// revisioned change over a legacy record keeps any legacy hold (fail closed:
 /// compaction stays at the original pause boundary); the next ordered resume,
-/// over the now revisioned record, lifts it.
+/// over the now revisioned record, lifts it. An equal nonzero revision is a
+/// replay of the request already recorded, so it keeps the recorded hold
+/// verbatim: restoring the same `Exporting` marker twice must not lift a
+/// carried legacy hold on the second restore.
 pub fn record_phase(
     recorded: RecordedPhase,
     phase: ExportingPhase,
@@ -90,7 +93,9 @@ pub fn record_phase(
     PhaseRecord::Apply(RecordedPhase {
         phase,
         revision,
-        hold: if recorded.revision == 0 && revision > 0 && recorded.hold.is_some() {
+        hold: if (recorded.revision == 0 && revision > 0 && recorded.hold.is_some())
+            || (revision > 0 && revision == recorded.revision)
+        {
             recorded.hold
         } else {
             next_hold(phase, recorded.hold, exported)

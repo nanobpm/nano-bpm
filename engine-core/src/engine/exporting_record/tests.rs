@@ -36,7 +36,10 @@ fn record_phase_is_exhaustively_ordered() {
                                     assert!(fresh);
                                     assert_eq!(next.phase, phase);
                                     assert!(next.revision >= rec_rev);
-                                    if rec_rev == 0 && revision > 0 {
+                                    if revision > 0 && revision == rec_rev {
+                                        // A replay keeps the recorded hold.
+                                        assert_eq!(next.hold, hold);
+                                    } else if rec_rev == 0 && revision > 0 {
                                         // Unordered legacy record: a hold is kept.
                                         assert_eq!(
                                             next.hold,
@@ -100,6 +103,11 @@ fn legacy_pause_hold_survives_an_unordered_revisioned_resume() {
     };
     let PhaseRecord::Apply(r) = record_phase(legacy, ExportingPhase::Exporting, 1, 5) else {
         panic!("a revisioned change over a legacy record applies");
+    };
+    assert_eq!(r.hold, Some(4));
+    // Restoring the same marker again (review r5000055337) keeps the hold.
+    let PhaseRecord::Apply(r) = record_phase(r, ExportingPhase::Exporting, 1, 5) else {
+        panic!("a replayed marker re-applies");
     };
     assert_eq!(r.hold, Some(4));
     let PhaseRecord::Apply(r) = record_phase(r, ExportingPhase::SoftPaused, 2, 5) else {
