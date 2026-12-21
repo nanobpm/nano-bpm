@@ -10,6 +10,7 @@
 //! `(decision_evaluation_key, idx)` (the TEXT `eval_instance_key`), while the
 //! layer's keyset tie-breaker is a single unique INTEGER column.
 
+use crate::query::testing::QueryShape;
 use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
 
 /// Equality-family operators of a key column.
@@ -127,6 +128,59 @@ pub const DECISION_REQUIREMENTS: ResourceDecl = ResourceDecl {
 /// The family's searchable resources.
 pub const RESOURCES: &[ResourceDecl] = &[DECISION_DEFINITIONS, DECISION_REQUIREMENTS];
 
+/// A shape admitted for decision definitions (#3997): `filter` `$eq`, sorted
+/// by `sort` in one direction.
+const fn admit(filter: Option<&'static str>, sort: &'static str, descending: bool) -> QueryShape {
+    QueryShape {
+        filter,
+        sort: Some(sort),
+        descending,
+    }
+}
+
+/// The filter × sort shapes decision definitions admit (#3997): every
+/// sortable field in both directions with no filter, and `name` /
+/// `decisionDefinitionId` in both directions under a `$eq` on a
+/// low-cardinality filter (`version`, `decisionRequirementsVersion`), where
+/// one value can match most rows. Each is served by an index in [`INDEXES`]
+/// with no temp sort; the plan guard in `resources/mod.rs` pins it. Shapes
+/// on high-cardinality filters (a key, id or name) match few rows and stay
+/// in the guard's ratchet.
+pub const ADMITTED_SHAPES: &[QueryShape] = &[
+    admit(None, "decisionDefinitionKey", false),
+    admit(None, "decisionDefinitionKey", true),
+    admit(None, "decisionDefinitionId", false),
+    admit(None, "decisionDefinitionId", true),
+    admit(None, "name", false),
+    admit(None, "name", true),
+    admit(None, "version", false),
+    admit(None, "version", true),
+    admit(None, "decisionRequirementsKey", false),
+    admit(None, "decisionRequirementsKey", true),
+    admit(None, "decisionRequirementsId", false),
+    admit(None, "decisionRequirementsId", true),
+    admit(None, "decisionRequirementsName", false),
+    admit(None, "decisionRequirementsName", true),
+    admit(None, "decisionRequirementsVersion", false),
+    admit(None, "decisionRequirementsVersion", true),
+    admit(Some("version"), "name", false),
+    admit(Some("version"), "name", true),
+    admit(Some("version"), "decisionDefinitionId", false),
+    admit(Some("version"), "decisionDefinitionId", true),
+    admit(Some("decisionRequirementsVersion"), "name", false),
+    admit(Some("decisionRequirementsVersion"), "name", true),
+    admit(
+        Some("decisionRequirementsVersion"),
+        "decisionDefinitionId",
+        false,
+    ),
+    admit(
+        Some("decisionRequirementsVersion"),
+        "decisionDefinitionId",
+        true,
+    ),
+];
+
 const fn idx(
     name: &'static str,
     table: &'static str,
@@ -148,6 +202,13 @@ const DR: &str = "decision_requirements";
 /// filtered or unfiltered default page is one index range walk with no
 /// temporary sort; the plain key indexes serve point reads. The id columns are the tables' TEXT primary keys, already
 /// served by SQLite's unique autoindex.
+///
+/// The `decision_definitions` sort indexes serve [`ADMITTED_SHAPES`] (#3997):
+/// a DESC sort column is followed by the ascending unsigned key the compiler
+/// breaks ties by (the `row_order` contract), so a page walks the index
+/// forwards and a `searchBefore` walks it backwards, both without a temp sort.
+/// A sort on the key itself repeats the key order because the compiler's
+/// `ORDER BY` names it twice (sort, then tie-breaker).
 pub const INDEXES: &[IndexDecl] = &[
     idx("qx_decision_definitions_key", DD, &["decision_key"]),
     idx(
@@ -197,6 +258,163 @@ pub const INDEXES: &[IndexDecl] = &[
         DD,
         &[
             "decision_requirements_version",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_id_sort",
+        DD,
+        &["decision_id", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_id_desc",
+        DD,
+        &["decision_id DESC", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_key_sort",
+        DD,
+        &[
+            "(decision_key < 0)",
+            "decision_key",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_key_desc",
+        DD,
+        &[
+            "(decision_key < 0) DESC",
+            "decision_key DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_key_sort",
+        DD,
+        &[
+            "(decision_requirements_key < 0)",
+            "decision_requirements_key",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_key_desc",
+        DD,
+        &[
+            "(decision_requirements_key < 0) DESC",
+            "decision_requirements_key DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_name_desc",
+        DD,
+        &["name DESC", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_version_desc",
+        DD,
+        &["version DESC", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_drg_id_desc",
+        DD,
+        &[
+            "decision_requirements_id DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_name_desc",
+        DD,
+        &[
+            "decision_requirements_name DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version_desc",
+        DD,
+        &[
+            "decision_requirements_version DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_version_name",
+        DD,
+        &["version", "name", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_version_name_desc",
+        DD,
+        &["version", "name DESC", "(decision_key < 0)", "decision_key"],
+    ),
+    idx(
+        "qx_decision_definitions_version_id",
+        DD,
+        &[
+            "version",
+            "decision_id",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_version_id_desc",
+        DD,
+        &[
+            "version",
+            "decision_id DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version_name",
+        DD,
+        &[
+            "decision_requirements_version",
+            "name",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version_name_desc",
+        DD,
+        &[
+            "decision_requirements_version",
+            "name DESC",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version_id",
+        DD,
+        &[
+            "decision_requirements_version",
+            "decision_id",
+            "(decision_key < 0)",
+            "decision_key",
+        ],
+    ),
+    idx(
+        "qx_decision_definitions_drg_version_id_desc",
+        DD,
+        &[
+            "decision_requirements_version",
+            "decision_id DESC",
             "(decision_key < 0)",
             "decision_key",
         ],

@@ -164,3 +164,78 @@ fn recovered_revision_zero_pause_is_never_reported_paused() {
         Err(503)
     );
 }
+
+/// #3624: on a segmented journal the hard-paused suffix is re-read from the
+/// journal on resume; every instance created during the pause projects, in
+/// order, once exporting resumes.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn resume_re_reads_the_paused_suffix_from_a_segmented_journal() {
+    use nanobpmn_engine_core::ProcessInstanceState as S;
+    let dir = std::env::temp_dir().join(format!(
+        "nano-3624-paused-suffix-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    let (journal, _) = Journal::open_segmented(&dir).expect("open segmented");
+    let pid = journal.partition_id();
+    let shard = Arc::new(
+        nano_server_storage::readstore::ReadStore::open(Some(&dir.join("read-model.sqlite")))
+            .expect("store"),
+    );
+    let store = Arc::new(ReadModel::from_shards(vec![(pid, Arc::clone(&shard))]));
+    let server = build_server(vec![journal], store, cluster::Topology::single(1));
+    let mut names = std::collections::HashMap::new();
+    names.insert("waiting".to_string(), "waiting.bpmn".to_string());
+    server
+        .deploy_resources_locally(
+            vec![waiting()],
+            &names,
+            Vec::new(),
+            &std::collections::HashMap::new(),
+            "<default>",
+        )
+        .await
+        .expect("deploy succeeds");
+    assert!(matches!(
+        server
+            .pause_exporting_impl(&models::PauseExportingQueryParams { soft: None })
+            .await,
+        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
+    ));
+    let mut keys = Vec::new();
+    for _ in 0..20 {
+        keys.push(
+            server
+                .create_for_stream(
+                    Some("waiting".into()),
+                    None,
+                    std::collections::BTreeMap::new(),
+                )
+                .await
+                .expect("create the instance")
+                .0,
+        );
+    }
+    assert!(
+        keys.iter()
+            .all(|k| server.store.process_instance(*k).is_none()),
+        "nothing created during the pause has projected"
+    );
+    assert!(matches!(
+        server.resume_exporting_impl().await,
+        Ok(apis::exporting::ResumeExportingResponse::Status204_ExportingWasSuccessfullyResumed)
+    ));
+    eventually("every paused instance projects Active", || {
+        keys.iter().all(|k| {
+            server
+                .store
+                .process_instance(*k)
+                .is_some_and(|r| r.state == S::Active)
+        })
+    })
+    .await;
+    drop(server);
+    let _ = std::fs::remove_dir_all(&dir);
+}
