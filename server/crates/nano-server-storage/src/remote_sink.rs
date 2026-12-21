@@ -983,6 +983,10 @@ impl ProjectionSink for TeeSink {
     ) -> anyhow::Result<()> {
         self.local.record_exporting_phase(phase)
     }
+
+    fn boot_redelivered(&self) {
+        self.local.boot_redelivered()
+    }
 }
 
 #[cfg(test)]

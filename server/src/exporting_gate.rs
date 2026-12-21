@@ -31,15 +31,27 @@
 //! that may be redelivered now and keeps the rest held for release on resume.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 
 use nano_server_storage::journal::ExportBatch;
-use nano_server_storage::readstore::ProjectionSink;
+use nano_server_storage::readstore::{ExportSignals, ProjectionSink};
 use nanobpmn_engine_core::{Event, ExportingPhase};
 
 /// The last exporting-phase change carried by `events`, if any.
 pub(crate) fn phase_change(events: &[Event]) -> Option<ExportingPhase> {
     events.iter().rev().find_map(|e| match e {
         Event::ExportingPhaseSet { phase, .. } => Some(*phase),
+        _ => None,
+    })
+}
+
+/// The revision of the last hard pause carried by `events`, if any (#3448).
+fn pause_revision(events: &[Event]) -> Option<u64> {
+    events.iter().rev().find_map(|e| match e {
+        Event::ExportingPhaseSet {
+            phase: ExportingPhase::Paused,
+            revision,
+        } => Some(*revision),
         _ => None,
     })
 }
@@ -109,6 +121,17 @@ pub(crate) struct ExportingGate {
     next_held_log: u64,
     /// Items released for export, in order.
     ready: VecDeque<GateItem>,
+    /// Items ever pushed to / popped from `ready` (#3448): the items a resume
+    /// released are delivered once `popped` reaches `release_mark`.
+    pushed: u64,
+    popped: u64,
+    release_mark: u64,
+    /// Revision of the hard pause currently in effect (#3448), acknowledged
+    /// through `signals` once every export admitted before it finished.
+    pause_revision: u64,
+    /// The shard's held-suffix-pending signal and pause acknowledgement
+    /// (#3448), owned (written) by this gate.
+    signals: Arc<ExportSignals>,
 }
 
 impl ExportingGate {
@@ -121,7 +144,13 @@ impl ExportingGate {
     /// forever, since a resume against an already-exporting engine commits no
     /// phase event to lift it. Blocking here exports nothing, which is the
     /// safe side of both.
+    #[cfg(test)]
     pub(crate) fn new(sink: &dyn ProjectionSink) -> Self {
+        Self::with_signals(sink, Arc::new(ExportSignals::default()))
+    }
+
+    /// [`Self::new`] publishing to the shard's `signals` (#3448).
+    pub(crate) fn with_signals(sink: &dyn ProjectionSink, signals: Arc<ExportSignals>) -> Self {
         let mut attempt = 0u64;
         let phase = loop {
             match sink.exporting_state() {
@@ -138,14 +167,64 @@ impl ExportingGate {
                 }
             }
         };
+        let paused = phase == ExportingPhase::Paused;
+        if paused {
+            signals.set_held_suffix_pending(true);
+        }
         Self {
-            paused: phase == ExportingPhase::Paused,
+            paused,
             held_boot: Vec::new(),
             held: VecDeque::new(),
             held_bytes: 0,
             next_held_log: HELD_LOG_FLOOR,
             ready: VecDeque::new(),
+            pushed: 0,
+            popped: 0,
+            release_mark: 0,
+            pause_revision: 0,
+            signals,
         }
+    }
+
+    /// Whether the shard has a held suffix pending (#3448): a hard pause is
+    /// in effect, something is held, or released held items have not all
+    /// been delivered yet.
+    pub(crate) fn held_suffix_pending(&self) -> bool {
+        self.paused
+            || !self.held.is_empty()
+            || !self.held_boot.is_empty()
+            || self.popped < self.release_mark
+    }
+
+    /// Seeds the revision of the hard pause the shard is in at startup
+    /// (#3448), acknowledged once the boot tail ahead of it was delivered.
+    pub(crate) fn seed_pause_revision(&mut self, revision: u64) {
+        if self.paused {
+            self.pause_revision = revision;
+        }
+    }
+
+    /// Whether a boot-tail segment is still held (#3448): the boot guard
+    /// (`ProjectionSink::boot_redelivered`) must wait until it is delivered.
+    pub(crate) fn holds_boot(&self) -> bool {
+        !self.held_boot.is_empty()
+    }
+
+    /// Publishes the held-suffix signal and, when the hard pause in effect
+    /// left nothing to export, its acknowledgement (#3448). Called by the
+    /// exporter thread only between exports, so every item popped earlier
+    /// has been delivered.
+    fn publish(&self) {
+        self.signals
+            .set_held_suffix_pending(self.held_suffix_pending());
+        if self.paused && self.ready.is_empty() {
+            self.signals.ack_paused(self.pause_revision);
+        }
+    }
+
+    fn push_ready(&mut self, item: GateItem) {
+        self.ready.push_back(item);
+        self.pushed = self.pushed.saturating_add(1);
     }
 
     /// Whether a hard pause is holding batches.
@@ -211,17 +290,21 @@ impl ExportingGate {
                 next += 1;
             }
             let change = match &event {
-                Event::ExportingPhaseSet { phase, .. } => Some(*phase),
+                Event::ExportingPhaseSet { phase, revision } => Some((*phase, *revision)),
                 _ => None,
             };
             if self.paused {
                 let bytes = events_bytes(std::slice::from_ref(&event));
                 self.held_boot.push(event);
                 self.account_held(bytes);
+                self.signals.set_held_suffix_pending(true);
             } else {
                 now.push(event);
             }
-            if let Some(phase) = change {
+            if let Some((phase, revision)) = change {
+                if phase == ExportingPhase::Paused {
+                    self.pause_revision = revision;
+                }
                 self.boot_phase(phase, &mut now, sink);
             }
         }
@@ -250,22 +333,31 @@ impl ExportingGate {
     /// Admits one batch from the channel.
     pub(crate) fn intake(&mut self, batch: ExportBatch, sink: &dyn ProjectionSink) {
         let change = batch_phase_change(&batch);
+        let revision = pause_revision(&batch.events)
+            .or_else(|| batch.adopted_state.as_ref().map(|s| s.exporting_revision));
         if self.paused {
             self.hold(batch);
         } else {
-            self.ready.push_back(GateItem::Batch(batch));
+            self.push_ready(GateItem::Batch(batch));
         }
         let Some(phase) = change else {
             return;
         };
         Self::record(sink, phase);
         let paused = phase == ExportingPhase::Paused;
+        if paused {
+            self.pause_revision = revision.unwrap_or(self.pause_revision);
+            self.signals.set_held_suffix_pending(true);
+        }
         if self.paused && !paused {
             if !self.held_boot.is_empty() {
-                self.ready
-                    .push_back(GateItem::Boot(std::mem::take(&mut self.held_boot)));
+                let boot = std::mem::take(&mut self.held_boot);
+                self.push_ready(GateItem::Boot(boot));
             }
-            self.ready.extend(self.held.drain(..).map(GateItem::Batch));
+            while let Some(b) = self.held.pop_front() {
+                self.push_ready(GateItem::Batch(b));
+            }
+            self.release_mark = self.pushed;
             self.release_held_bytes();
         }
         self.paused = paused;
@@ -275,6 +367,7 @@ impl ExportingGate {
         let bytes = events_bytes(&batch.events);
         self.held.push_back(batch);
         self.account_held(bytes);
+        self.signals.set_held_suffix_pending(true);
     }
 
     fn account_held(&mut self, bytes: u64) {
@@ -310,14 +403,16 @@ impl ExportingGate {
 
     /// The next released item, if one is ready.
     pub(crate) fn pop(&mut self) -> Option<GateItem> {
-        self.ready.pop_front()
+        let item = self.ready.pop_front()?;
+        self.popped = self.popped.saturating_add(1);
+        Some(item)
     }
 
     /// The next released item only when it is a live batch (the exporter
     /// merges consecutive batches; a released boot segment ends the merge).
     pub(crate) fn pop_batch(&mut self) -> Option<ExportBatch> {
         match self.ready.front() {
-            Some(GateItem::Batch(_)) => match self.ready.pop_front() {
+            Some(GateItem::Batch(_)) => match self.pop() {
                 Some(GateItem::Batch(b)) => Some(b),
                 _ => None,
             },
@@ -333,6 +428,8 @@ impl ExportingGate {
         sink: &dyn ProjectionSink,
     ) -> Option<GateItem> {
         loop {
+            // Between exports (#3448): everything popped before was delivered.
+            self.publish();
             if let Some(item) = self.pop() {
                 return Some(item);
             }
@@ -473,6 +570,115 @@ mod tests {
             };
             assert_eq!(drain(&mut gate), expect, "{phase:?}");
         }
+    }
+
+    fn paused_rev(revision: u64) -> ExportBatch {
+        ExportBatch::events(
+            Arc::new(vec![Event::ExportingPhaseSet {
+                phase: ExportingPhase::Paused,
+                revision,
+            }]),
+            0,
+        )
+    }
+
+    /// Feeds `batches` through a closed channel and drives `recv` until it
+    /// returns `None`, as the exporter loop does between exports.
+    fn recv_all(
+        gate: &mut ExportingGate,
+        sink: &dyn ProjectionSink,
+        batches: Vec<ExportBatch>,
+    ) -> Vec<String> {
+        let (tx, rx) = std::sync::mpsc::channel();
+        for b in batches {
+            tx.send(b).unwrap();
+        }
+        drop(tx);
+        std::iter::from_fn(|| gate.recv(&rx, sink))
+            .map(label)
+            .collect()
+    }
+
+    /// #3448 (finding 3): a hard pause is acknowledged only once the pause
+    /// batch itself (and so every export admitted before it) was delivered,
+    /// never on intake while an earlier export may still be in flight.
+    #[test]
+    fn pause_is_acknowledged_only_after_prior_exports_were_delivered() {
+        let sink = Recorder::default();
+        let signals = Arc::new(ExportSignals::default());
+        let mut gate = ExportingGate::with_signals(&sink, signals.clone());
+        gate.intake(plain(1), &sink);
+        gate.intake(paused_rev(7), &sink);
+        assert_eq!(signals.paused_ack(), 0, "not acknowledged on intake");
+        assert!(
+            signals.held_suffix_pending(),
+            "set as soon as the pause applies"
+        );
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        // `e1` popped: handed to the exporter, not delivered yet.
+        assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("e1"));
+        assert_eq!(signals.paused_ack(), 0);
+        assert_eq!(gate.recv(&rx, &sink).map(label).as_deref(), Some("Paused"));
+        assert_eq!(signals.paused_ack(), 0);
+        tx.send(plain(2)).unwrap();
+        drop(tx);
+        // The next `recv` runs between exports: e1 and the pause were delivered.
+        assert!(gate.recv(&rx, &sink).is_none(), "e2 is held");
+        assert_eq!(signals.paused_ack(), 7);
+    }
+
+    /// #3448: the held-suffix signal stays set from the pause until the last
+    /// held item the resume released was delivered.
+    #[test]
+    fn held_suffix_signal_clears_only_after_released_items_are_delivered() {
+        let sink = Recorder::default();
+        let signals = Arc::new(ExportSignals::default());
+        let mut gate = ExportingGate::with_signals(&sink, signals.clone());
+        assert_eq!(
+            recv_all(&mut gate, &sink, vec![plain(1), paused_rev(1), plain(2)]),
+            ["e1", "Paused"]
+        );
+        assert!(signals.held_suffix_pending());
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        assert!(gate.held_suffix_pending());
+        assert_eq!(gate.pop().map(label).as_deref(), Some("e2"));
+        assert!(
+            gate.held_suffix_pending(),
+            "the resume batch is still undelivered"
+        );
+        assert_eq!(gate.pop().map(label).as_deref(), Some("Exporting"));
+        assert!(!gate.held_suffix_pending());
+        assert!(
+            signals.held_suffix_pending(),
+            "published only between exports"
+        );
+        assert!(recv_all(&mut gate, &sink, vec![]).is_empty());
+        assert!(!signals.held_suffix_pending());
+    }
+
+    /// #3448 (findings 1 and 4): a boot tail split by a hard pause keeps the
+    /// boot guard until the held boot segment is released and delivered.
+    #[test]
+    fn held_boot_segment_keeps_the_boot_guard_until_released() {
+        let sink = Recorder::default();
+        let signals = Arc::new(ExportSignals::default());
+        let mut gate = ExportingGate::with_signals(&sink, signals.clone());
+        let tail = vec![
+            marker(1),
+            Event::ExportingPhaseSet {
+                phase: ExportingPhase::Paused,
+                revision: 3,
+            },
+            marker(2),
+        ];
+        let now = gate.boot_with_phases(tail, &[], &sink);
+        assert_eq!(now.len(), 2);
+        assert!(gate.holds_boot());
+        assert!(signals.held_suffix_pending());
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        assert!(!gate.holds_boot(), "released to the ready queue");
+        assert_eq!(recv_all(&mut gate, &sink, vec![]), ["boot1", "Exporting"]);
+        assert!(!signals.held_suffix_pending());
     }
 
     fn drain(gate: &mut ExportingGate) -> Vec<String> {

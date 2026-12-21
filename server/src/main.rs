@@ -3163,6 +3163,9 @@ impl ServerImpl {
                 collected.insert(journal.partition_id());
             }
         }
+        // #3448: a shard whose exporting gate holds a suffix (hard pause) is
+        // not judged: its rows lag events still held, e.g. a cancel.
+        store.exclude_held_suffix(&mut collected);
         reconcile_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
         // #1604: capture any cross-partition `Opening` subscriptions whose
         // canonical target partition did not durably receive the open before a
@@ -5345,8 +5348,23 @@ fn build_server(
         let queued = Arc::new(AtomicU64::new(0));
         gauges.insert(pid, queued.clone());
         senders.insert(pid, (tx, queued.clone()));
-        boot_tails.insert(pid, store.take_boot_redelivery(pid));
-        boot_phases.insert(pid, store.take_boot_phases(pid));
+        let tail = store.take_boot_redelivery(pid);
+        let phases = store.take_boot_phases(pid);
+        // #3448: pre-mark the held-suffix signal before the boot orphan sweep
+        // (in `ServerImpl::new`) runs: this shard's gate will hold a suffix,
+        // so its rows lag the engine until the gate clears the signal. An
+        // unreadable phase marks it too (fail closed: the sweep only waits).
+        let recorded = shard
+            .try_exporting_state()
+            .map(|(phase, _)| phase)
+            .unwrap_or(nanobpmn_engine_core::ExportingPhase::Paused);
+        if nano_server_storage::readstore::boot_holds_suffix(recorded, &tail, &phases)
+            && let Some(signals) = store.export_signals(pid)
+        {
+            signals.set_held_suffix_pending(true);
+        }
+        boot_tails.insert(pid, tail);
+        boot_phases.insert(pid, phases);
         pending.push((pid, shard, rx, queued));
     }
     // #2634: each partition's engine live set after replay, used (remote mode
@@ -5493,6 +5511,14 @@ fn build_server(
             high / 1024 / 1024
         ),
     }
+    // #3448: the revision of the hard pause each partition is in at boot, so
+    // a gate that starts paused acknowledges that pause (a repeated pause
+    // request waits on it) without seeing its event again.
+    let boot_pause_revisions: std::collections::HashMap<u64, u64> = journals
+        .iter()
+        .filter(|j| j.engine().exporting_phase() == nanobpmn_engine_core::ExportingPhase::Paused)
+        .map(|j| (j.partition_id(), j.engine().exporting_revision()))
+        .collect();
     let mut server = ServerImpl::new(journals, store, topology);
     // Reading archived history does not depend on whether pruning is on now:
     // with retention turned off, an archive written earlier must stay
@@ -5592,6 +5618,8 @@ fn build_server(
         let boot_tail = boot_tails.remove(&pid).unwrap_or_default();
         let boot_tail_phases = boot_phases.remove(&pid).unwrap_or_default();
         let active_seed = active_seeds.remove(&pid).unwrap_or_default();
+        let signals = server.store.export_signals(pid).unwrap_or_default();
+        let boot_pause_revision = boot_pause_revisions.get(&pid).copied().unwrap_or(0);
         let (sink, remote_index) = exporter_mode.build_sink(pid, shard, active_seed);
         if let Some(index) = remote_index {
             server
@@ -5622,6 +5650,8 @@ fn build_server(
             } else {
                 None
             },
+            signals,
+            boot_pause_revision,
             #[cfg(feature = "console")]
             server.trace_store.clone(),
         );
@@ -5910,6 +5940,16 @@ fn scope_orphan_candidates(
         .collect()
 }
 
+/// How long a pause request waits for the exporter's acknowledgement (#3448).
+const EXPORTER_PAUSE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
+/// Whether the exporter's acknowledged pause revision covers `revision`
+/// (#3448): the gate acknowledges monotonically, so a later pause covers an
+/// earlier one.
+fn exporter_pause_acknowledged(acked: u64, revision: u64) -> bool {
+    acked >= revision
+}
+
 /// Whether the runtime orphan sweep may run (#3723): only once every hosted
 /// partition's live set is authoritative, no member recovery failed, and the
 /// node is quiescent.
@@ -6036,6 +6076,8 @@ fn spawn_exporter(
     inflight: Arc<AtomicUsize>,
     activity: Arc<AtomicU64>,
     retirements: Option<RetirementBuffer>,
+    signals: Arc<nano_server_storage::readstore::ExportSignals>,
+    boot_pause_revision: u64,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
     // Read-model history retention (per shard): how many terminal
@@ -6056,7 +6098,8 @@ fn spawn_exporter(
             let mut since_prune = 0usize;
             // #3276: the exporting-phase gate holds every batch after a hard
             // pause (boot tail included) until the matching resume.
-            let mut gate = exporting_gate::ExportingGate::new(store.as_ref());
+            let mut gate = exporting_gate::ExportingGate::with_signals(store.as_ref(), signals);
+            gate.seed_pause_revision(boot_pause_revision);
             // Boot-tail redelivery (#2634) runs here, ahead of every live
             // batch, so it never blocks startup. Its outcome is applied exactly
             // like a live batch's. A boot-tail segment held by a hard pause is
@@ -6078,9 +6121,15 @@ fn spawn_exporter(
             // inside the tail, after the pre-fence phase events.
             let boot_now = gate.boot_with_phases(boot_tail, &boot_tail_phases, store.as_ref());
             deliver_boot(boot_now, &mut since_prune);
-            // #2634 review: only now may the reconcile sweep inspect this
-            // sink's in-flight index (it held tail-completed keys until here).
-            store.boot_redelivered();
+            // #2634 review: only once the boot tail was delivered may the
+            // reconcile sweep inspect this sink's in-flight index (it held
+            // tail-completed keys until here). #3448: a boot-tail suffix the
+            // gate holds behind a hard pause is not delivered yet, so the
+            // guard stays until the resume releases and delivers it.
+            let mut boot_guard = gate.holds_boot();
+            if !boot_guard {
+                store.boot_redelivered();
+            }
             // Exporter profiling (NANOBPMN_EXPORTER_PROFILE): every 5 s log the
             // projection rate, busy%, and — critically — the share of busy time
             // spent inside `store.export` (the single SQLite writer). If busy≈100%
@@ -6106,6 +6155,10 @@ fn spawn_exporter(
                         Some(exporting_gate::GateItem::Batch(first)) => first,
                         Some(exporting_gate::GateItem::Boot(tail)) => {
                             deliver_boot(tail, &mut since_prune);
+                            if boot_guard && !gate.holds_boot() {
+                                boot_guard = false;
+                                store.boot_redelivered();
+                            }
                             continue;
                         }
                         None => break,
@@ -30290,17 +30343,28 @@ impl ServerImpl {
             // Bounded (#3723 review): a stalled actor leaves `p` uncollected.
             let Some((keys, held)) = handle
                 .try_with_within(ENGINE_HEALTH_PROBE_BOUND, &lifecycle, move |journal| {
+                    // #3448: a hard-paused partition holds every event after
+                    // the pause (a cancel included) from projection, so its
+                    // rows are not judged. Read with the live set, in the
+                    // same actor turn, so a pause cannot slip between them.
+                    if journal.engine().exporting_phase()
+                        == nanobpmn_engine_core::ExportingPhase::Paused
+                    {
+                        return None;
+                    }
                     let mut s = std::collections::BTreeSet::new();
                     journal.collect_live_instance_keys(&mut s);
                     let mut r = std::collections::BTreeSet::new();
                     if want_resident {
                         journal.collect_resident_instance_keys(&mut r);
                     }
-                    (s, r)
+                    Some((s, r))
                 })
                 .await
+                .flatten()
             else {
-                // Dead or stalled actor: not collected, so none of its rows retire.
+                // Dead or stalled actor, or hard-paused: not collected, so
+                // none of its rows retire.
                 continue;
             };
             collected.insert(p);
@@ -30340,7 +30404,10 @@ impl ServerImpl {
         // #3723: a partition with no handle this sweep contributes NOTHING to
         // `live`, so its running instances would look orphaned; candidates are
         // scoped to the collected partitions below (fail closed per partition).
-        let (live, resident, collected) = self.collect_hosted_live_sets(want_resident).await;
+        let (live, resident, mut collected) = self.collect_hosted_live_sets(want_resident).await;
+        // #3448: skip shards with held projection work (a hard pause): a row
+        // whose terminal event the gate still holds is not an orphan.
+        self.store.exclude_held_suffix(&mut collected);
         let mut sqlite_candidates = sqlite_candidates;
         sqlite_candidates.retain(|k| orphan_candidate_in_collected(k, &collected));
         let remote_candidates: Vec<Vec<Key>> = remote_candidates
@@ -36452,6 +36519,32 @@ impl ServerImpl {
     /// The local half of [`Self::exporting_phase_on`], also the handler of the
     /// intra-cluster `ExportingPhase` frame: applies the change through the
     /// partition's replicated funnel, then reads the partition's phase.
+    /// Waits until partition `p`'s exporter acknowledged hard pause
+    /// `revision` as in effect (#3448): journal durability alone does not
+    /// stop an exporter still inside an earlier `export`, so a pause is only
+    /// confirmed once its gate reports every prior export finished. The gate
+    /// holds projection fences, so this ack is the gate's own, not a fence.
+    /// A node with no shard for `p` exports nothing for it: nothing to wait
+    /// for. Bounded: a stalled exporter yields a retryable 503.
+    async fn await_exporter_paused(&self, p: u64, revision: u64) -> Result<(), (u16, String)> {
+        let Some(signals) = self.store.export_signals(p) else {
+            return Ok(());
+        };
+        let deadline = tokio::time::Instant::now() + EXPORTER_PAUSE_ACK_TIMEOUT;
+        while !exporter_pause_acknowledged(signals.paused_ack(), revision) {
+            if tokio::time::Instant::now() >= deadline {
+                return Err((
+                    503,
+                    format!(
+                        "exporting pause committed on partition {p}, but its exporter has not                          confirmed the pause is in effect yet; retry"
+                    ),
+                ));
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        Ok(())
+    }
+
     pub(crate) async fn exporting_phase_local(
         &self,
         p: u64,
@@ -36511,6 +36604,9 @@ impl ServerImpl {
                 if ignored_exporting_change_conflicts(current_phase, floor, phase, revision) {
                     return Err((409, stale_exporting_revision_detail(floor)));
                 }
+            }
+            if phase == nanobpmn_engine_core::ExportingPhase::Paused {
+                self.await_exporter_paused(p, revision).await?;
             }
             return Ok(phase);
         }
@@ -46660,6 +46756,8 @@ fn dedupe_selected_descendants(
         .collect()
 }
 
+#[cfg(test)]
+mod exporting_held_suffix_tests;
 /// Process-instance history deletion (#1948): single-instance endpoint, batch
 /// by filter (through the shared batch seam) and a load-shaped batch.
 #[cfg(test)]

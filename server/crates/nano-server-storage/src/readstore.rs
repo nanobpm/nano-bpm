@@ -230,6 +230,18 @@ impl ProjectionSink for ReadStore {
     ) -> anyhow::Result<()> {
         record_store_exporting_phase(self, phase)
     }
+
+    fn boot_redelivered(&self) {
+        // #3448: the whole boot tail (held suffix included) has replayed, so
+        // a deletion reconcile boot catch-up deferred may run now. A failure
+        // keeps the persisted pending flag: the next boot reconciles.
+        if let Err(e) = self.reconcile_deferred_engine_deletions() {
+            tracing::warn!(
+                error = %e,
+                "deferred read-model deletion reconcile failed; the next boot retries it"
+            );
+        }
+    }
 }
 
 /// Why [`ReadModel::agent_search_cancellable`] produced no result.
@@ -274,6 +286,68 @@ pub struct ReadModel {
     /// ([`Self::replace_definition_mirror`]). Definition reads fall back to it
     /// when this model owns no shard; `None` on every owning node.
     definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
+    /// Per-partition exporter signals (#3448), one per shard, shared by the
+    /// shard's exporting-phase gate (the single writer) and its readers.
+    export_signals: BTreeMap<u64, Arc<ExportSignals>>,
+}
+
+/// The per-shard signals the exporting-phase gate owns (#3448).
+///
+/// - `held`: the shard has a *held suffix pending*: a hard pause is in
+///   effect, or events it held (boot tail or live batches) have not all been
+///   delivered yet. Every reconciler that judges read rows against engine
+///   state (the boot and runtime orphan sweeps) skips a shard while it is
+///   set, since the rows lag behind events the gate still holds.
+/// - `paused_ack`: the highest hard-pause revision the exporter has
+///   acknowledged as *in effect*: every export admitted before that pause
+///   finished and nothing more is exported until resume. A pause request
+///   waits on it, so its success means exporter quiescence, not just journal
+///   durability.
+#[derive(Debug, Default)]
+pub struct ExportSignals {
+    held: std::sync::atomic::AtomicBool,
+    paused_ack: std::sync::atomic::AtomicU64,
+}
+
+impl ExportSignals {
+    /// Whether the shard has a held suffix pending.
+    pub fn held_suffix_pending(&self) -> bool {
+        self.held.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Sets the held-suffix-pending signal (the exporting gate only, plus a
+    /// conservative boot pre-mark before the gate starts).
+    pub fn set_held_suffix_pending(&self, held: bool) {
+        self.held.store(held, std::sync::atomic::Ordering::Release);
+    }
+
+    /// The highest hard-pause revision acknowledged as in effect.
+    pub fn paused_ack(&self) -> u64 {
+        self.paused_ack.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Acknowledges hard-pause `revision` as in effect (monotonic).
+    pub fn ack_paused(&self, revision: u64) {
+        self.paused_ack
+            .fetch_max(revision, std::sync::atomic::Ordering::AcqRel);
+    }
+}
+
+/// Whether a shard starting its exporter will hold a suffix (#3448): its
+/// recorded phase is a hard pause, or its boot tail (events or staged phase
+/// changes) enters one. Conservative: a pause later lifted inside the tail
+/// still counts, which only defers a reconcile until the gate clears it.
+pub fn boot_holds_suffix(
+    recorded: nanobpmn_engine_core::ExportingPhase,
+    tail: &[Event],
+    phases: &[(usize, nanobpmn_engine_core::ExportingPhase)],
+) -> bool {
+    use nanobpmn_engine_core::ExportingPhase::Paused;
+    recorded == Paused
+        || phases.iter().any(|(_, p)| *p == Paused)
+        || tail
+            .iter()
+            .any(|e| matches!(e, Event::ExportingPhaseSet { phase: Paused, .. }))
 }
 
 /// Phase changes no boot-tail event carries, each applied just before the
@@ -300,9 +374,14 @@ impl ReadModel {
             );
             list.push(store);
         }
+        let export_signals = slot_by_partition
+            .keys()
+            .map(|&pid| (pid, Arc::new(ExportSignals::default())))
+            .collect();
         Self {
             shards: list,
             slot_by_partition,
+            export_signals,
             boot_redelivery: std::sync::Mutex::new(BTreeMap::new()),
             boot_phases: std::sync::Mutex::new(BTreeMap::new()),
             definition_mirror: std::sync::RwLock::new(None),
@@ -352,6 +431,24 @@ impl ReadModel {
             out[idx] = Some((pid, Arc::clone(&self.shards[idx])));
         }
         out.into_iter().flatten().collect()
+    }
+
+    /// Partition `pid`'s exporter signals (#3448); `None` for a partition this
+    /// model holds no shard for.
+    pub fn export_signals(&self, pid: u64) -> Option<Arc<ExportSignals>> {
+        self.export_signals.get(&pid).cloned()
+    }
+
+    /// Removes from `collected` every partition whose shard has a held suffix
+    /// pending (#3448), so an orphan sweep never judges rows that lag behind
+    /// events the exporting gate still holds.
+    pub fn exclude_held_suffix(&self, collected: &mut std::collections::BTreeSet<u64>) {
+        collected.retain(|pid| {
+            !self
+                .export_signals
+                .get(pid)
+                .is_some_and(|s| s.held_suffix_pending())
+        });
     }
 
     /// Stages `tail` for redelivery through partition `pid`'s projection sink
@@ -1841,6 +1938,53 @@ fn globalise(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #3448: a shard with a held suffix pending is excluded from an orphan
+    /// sweep's collected partitions until the gate clears the signal.
+    #[test]
+    fn exclude_held_suffix_skips_shards_with_held_work() {
+        let model = ReadModel::in_memory_partitions(&[0, 1, 2]);
+        let mut collected: std::collections::BTreeSet<u64> = [0, 1, 2, 9].into();
+        model
+            .export_signals(1)
+            .unwrap()
+            .set_held_suffix_pending(true);
+        model.exclude_held_suffix(&mut collected);
+        assert_eq!(collected, [0, 2, 9].into());
+        model
+            .export_signals(1)
+            .unwrap()
+            .set_held_suffix_pending(false);
+        let mut collected: std::collections::BTreeSet<u64> = [0, 1].into();
+        model.exclude_held_suffix(&mut collected);
+        assert_eq!(collected, [0, 1].into());
+        assert!(model.export_signals(7).is_none());
+    }
+
+    /// #3448: the boot pre-mark is set when the recorded phase or the boot
+    /// tail enters a hard pause, never for a soft pause.
+    #[test]
+    fn boot_holds_suffix_detects_a_hard_pause() {
+        use nanobpmn_engine_core::ExportingPhase as P;
+        let pause = |phase| Event::ExportingPhaseSet { phase, revision: 1 };
+        assert!(!boot_holds_suffix(P::Exporting, &[], &[]));
+        assert!(boot_holds_suffix(P::Paused, &[], &[]));
+        assert!(!boot_holds_suffix(
+            P::Exporting,
+            &[pause(P::SoftPaused)],
+            &[]
+        ));
+        assert!(boot_holds_suffix(P::Exporting, &[pause(P::Paused)], &[]));
+        assert!(boot_holds_suffix(P::Exporting, &[], &[(0, P::Paused)]));
+    }
+
+    #[test]
+    fn paused_ack_is_monotonic() {
+        let s = ExportSignals::default();
+        s.ack_paused(5);
+        s.ack_paused(3);
+        assert_eq!(s.paused_ack(), 5);
+    }
 
     /// `select_rows` reads each shard's rows in the transaction that selected
     /// their keys: a lifecycle update committed between the key walk and the
