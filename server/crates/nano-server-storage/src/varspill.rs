@@ -336,6 +336,9 @@ struct ForgetFaultInjection {
     /// then blocks on `release_rx` until the test lets it proceed.
     gate_parked: Mutex<Option<Sender<()>>>,
     gate_release: Mutex<Option<Receiver<()>>>,
+    /// Signalled after each write-driven `PASSIVE` pass and before the
+    /// tail catch-up, so a test can commit an overlapping write there (#3188).
+    after_passive: Mutex<Option<Sender<()>>>,
 }
 
 #[cfg(test)]
@@ -1156,11 +1159,30 @@ impl VarSpillStore {
                             // the worker's own connection, never under `conn`, so
                             // foreground spills and rehydrations do not wait on
                             // its page copy and fsync.
-                            let result = checkpointer.query_row(
-                                "PRAGMA wal_checkpoint(PASSIVE)",
-                                [],
-                                |_| Ok(()),
-                            );
+                            let result = Self::passive_checkpoint(&checkpointer);
+                            #[cfg(test)]
+                            if let Some(tx) = injection
+                                .after_passive
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .as_ref()
+                            {
+                                let _ = tx.send(());
+                            }
+                            // A write that began before PASSIVE finished and
+                            // committed after it leaves an uncheckpointed tail,
+                            // and SQLite only restarts the WAL when it is fully
+                            // backfilled. Overlaps on every pass would grow the
+                            // WAL without bound, so copy that tail with the
+                            // in-process writers excluded: holding `conn` makes
+                            // the backfill complete and lets the next write
+                            // restart the WAL. The tail may only appear after
+                            // the first pass returns, so the second pass always
+                            // runs; it copies just that tail, so the hold is short.
+                            let result = result.and_then(|_| {
+                                let _guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                                Self::passive_checkpoint(&checkpointer).map(|_| ())
+                            });
                             if let Err(err) = result {
                                 Self::fail_worker(&faults, &rx, &err, Vec::new());
                                 break 'drain;
@@ -1174,6 +1196,14 @@ impl VarSpillStore {
             tx: Some(tx),
             handle: Some(handle),
         }
+    }
+
+    /// One `PASSIVE` checkpoint on `checkpointer`, returning the WAL's frame
+    /// count and how many of them are checkpointed (#3188).
+    fn passive_checkpoint(checkpointer: &Connection) -> rusqlite::Result<(i64, i64)> {
+        checkpointer.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| {
+            Ok((r.get(1)?, r.get(2)?))
+        })
     }
 
     /// The worker's fatal-failure path (#1366): record the fault (which **closes
@@ -3201,11 +3231,61 @@ mod tests {
     }
 
     #[test]
+    fn overlapping_writes_do_not_keep_the_wal_from_restarting() {
+        // #3188 review: a write that starts before a PASSIVE checkpoint
+        // finishes and commits after it leaves an uncheckpointed tail, and
+        // SQLite restarts the WAL only once it is fully backfilled. Overlap
+        // every checkpoint and the WAL must still stay bounded.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("varspill-overlap-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 0, 100).unwrap();
+        store.ckpt_write_bytes = u64::MAX;
+        let (passed_tx, passed_rx) = std::sync::mpsc::channel();
+        *store.fault_injection.after_passive.lock().unwrap() = Some(passed_tx);
+        let payload = format!("\"{}\"", "x".repeat(10_000));
+        let rounds: i64 = 60;
+        for round in 0..rounds {
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("BEGIN").unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO spill (key, vars) VALUES (?1, ?2)",
+                    params![round, payload],
+                )
+                .unwrap();
+                // Request the checkpoint mid-transaction and commit only
+                // once its PASSIVE pass has finished: a deterministic overlap.
+                store
+                    .forget
+                    .as_ref()
+                    .unwrap()
+                    .tx
+                    .as_ref()
+                    .unwrap()
+                    .send(ForgetMsg::Checkpoint)
+                    .unwrap();
+                passed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                conn.execute_batch("COMMIT").unwrap();
+            }
+            assert!(store.flush_forgets(), "forget worker alive");
+        }
+        let frames = wal_frames(&path);
+        // Each round writes ~3+ frames; unbounded that is hundreds.
+        assert!(
+            frames < 30,
+            "WAL holds {frames} frames after {rounds} overlapped checkpoints"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
     fn write_driven_checkpoint_does_not_take_the_actor_connection_mutex() {
         // #3188 review: the PASSIVE checkpoint must not hold `conn`, the mutex
         // the engine actor takes to spill (`put`/`put_cold`) and rehydrate
         // (`try_get`); otherwise foreground access waits on its page copy and
-        // fsync. Hold `conn` for the whole checkpoint: it must still finish.
+        // fsync. Hold `conn` across the bulk pass: it must still finish.
         let dir = std::env::temp_dir();
         let path = dir.join(format!("varspill-ckptlock-{}.sqlite", std::process::id()));
         let _ = std::fs::remove_file(&path);
@@ -3217,23 +3297,21 @@ mod tests {
             store.put(key, &vars).unwrap();
         }
         assert!(store.flush_forgets(), "forget worker alive");
+        let (passed_tx, passed_rx) = std::sync::mpsc::channel();
+        *store.fault_injection.after_passive.lock().unwrap() = Some(passed_tx);
         let guard = store.conn.lock().unwrap();
-        // Queue a checkpoint while the actor's connection is held.
+        // Queue a checkpoint while the actor's connection is held: the bulk
+        // PASSIVE pass must finish without it. Only the short tail catch-up
+        // after it takes `conn` (#3188 review).
         store.account_written(1);
-        let (done_tx, done_rx) = std::sync::mpsc::channel();
-        std::thread::scope(|s| {
-            let store = &store;
-            s.spawn(move || {
-                let _ = done_tx.send(store.flush_forgets());
-            });
-            let flushed = done_rx.recv_timeout(Duration::from_secs(10));
-            drop(guard);
-            assert_eq!(
-                flushed,
-                Ok(true),
-                "checkpoint blocked on the actor's connection mutex"
-            );
-        });
+        let passed = passed_rx.recv_timeout(Duration::from_secs(10));
+        drop(guard);
+        assert_eq!(
+            passed,
+            Ok(()),
+            "bulk checkpoint blocked on the actor's connection mutex"
+        );
+        assert!(store.flush_forgets(), "forget worker alive");
         drop(store);
         let _ = std::fs::remove_file(&path);
     }
