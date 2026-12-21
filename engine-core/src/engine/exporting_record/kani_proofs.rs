@@ -1,0 +1,67 @@
+//! Kani harnesses for the exporting-record kernels (#3971). See
+//! `formal/kani/README.md`.
+use super::*;
+
+fn any_phase() -> ExportingPhase {
+    match kani::any::<u8>() % 3 {
+        0 => ExportingPhase::Exporting,
+        1 => ExportingPhase::Paused,
+        _ => ExportingPhase::SoftPaused,
+    }
+}
+
+/// `record_phase` never panics, never lowers the recorded revision, rejects
+/// every strictly older revision, and never moves an existing pause hold
+/// forward. `cover!`s keep the stale and held-apply branches non-vacuous.
+#[kani::proof]
+fn exporting_record_is_ordered() {
+    let held: bool = kani::any();
+    let h: u64 = kani::any();
+    let recorded = RecordedPhase {
+        phase: any_phase(),
+        revision: kani::any(),
+        hold: if held { Some(h) } else { None },
+    };
+    let phase = any_phase();
+    let revision: u64 = kani::any();
+    let exported: u64 = kani::any();
+    match record_phase(recorded, phase, revision, exported) {
+        PhaseRecord::Stale => {
+            assert!(revision <= recorded.revision);
+            kani::cover!(revision < recorded.revision);
+        }
+        PhaseRecord::Apply(next) => {
+            assert!(revision >= recorded.revision);
+            assert!(next.revision == revision);
+            if phase == ExportingPhase::Exporting {
+                assert!(next.hold.is_none());
+            } else if held {
+                assert!(next.hold == Some(h));
+                kani::cover!(exported > h);
+            } else {
+                assert!(next.hold == Some(exported));
+            }
+        }
+    }
+}
+
+/// `finish_reseeds` never clears a local marker without a reconcile while
+/// the tail is gated or the newest adoption is unbased. A `cover!` keeps the
+/// gated deferral non-vacuous.
+#[kani::proof]
+fn reseed_finish_never_reconciles_ahead_of_the_gate() {
+    let pending: bool = kani::any();
+    let route = if kani::any() {
+        FinishRoute::Local
+    } else {
+        FinishRoute::Redeliver
+    };
+    let based: bool = kani::any();
+    let gated: bool = kani::any();
+    let state: bool = kani::any();
+    let got = finish_reseeds(pending, route, based, gated, state);
+    if route == FinishRoute::Local && pending && (gated || !based) {
+        assert!(got == ReseedFinish::DeferGatedTail || got == ReseedFinish::DeferUnbased);
+    }
+    kani::cover!(got == ReseedFinish::DeferGatedTail);
+}

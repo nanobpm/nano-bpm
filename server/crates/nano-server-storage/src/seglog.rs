@@ -4573,8 +4573,13 @@ pub fn restore_pending_reseeds_before_tail(
         // the phase events below the fence are skipped), so record it now,
         // before the cursor passes the fence: a paused snapshot stays paused,
         // holding compaction at the pre-fence cursor.
+        // #3971: an older marker than the recorded phase is rejected by its
+        // revision, so it can never lift a newer pause's hold.
         shard
-            .record_exporting_phase_at_cursor(marker.state.exporting_phase)
+            .record_exporting_phase_at_cursor(
+                marker.state.exporting_phase,
+                marker.state.exporting_revision,
+            )
             .map_err(io::Error::other)?;
         let cursor = shard.exported_position() as u64;
         let skip =
@@ -4620,12 +4625,19 @@ fn restore_pending_phase_for_redelivery(
                 .iter()
                 .any(|e| matches!(e, Event::ExportingPhaseSet { .. }));
             if carries_phase {
-                at_fence.push((hi.saturating_sub(lo), marker.state.exporting_phase));
+                at_fence.push((
+                    hi.saturating_sub(lo),
+                    marker.state.exporting_phase,
+                    marker.state.exporting_revision,
+                ));
                 continue;
             }
         }
         shard
-            .record_exporting_phase_at_cursor(marker.state.exporting_phase)
+            .record_exporting_phase_at_cursor(
+                marker.state.exporting_phase,
+                marker.state.exporting_revision,
+            )
             .map_err(io::Error::other)?;
     }
     Ok(at_fence)
@@ -4671,46 +4683,76 @@ fn restore_terminal_archive_below_floor(
 /// reconcile is a no-op), so only the markers whose fence the watermark has
 /// reached are cleared; the rest stay durable until a later boot sees the
 /// watermark past them. Returns whether a reconcile ran.
+///
+/// `tail_gated` is whether boot catch-up handed a local tail to the
+/// exporting-phase gate instead of projecting it (a non-empty
+/// [`catch_up_shard`] result with [`TailRoute::Local`]). That tail is not
+/// projected yet (a hard pause may hold it indefinitely), so reconciling the
+/// full recovered state now would push post-fence changes into the
+/// projection behind the pause's back (#3971): the reconcile and the marker
+/// cleanup are deferred to a later boot whose tail is projected. The
+/// decision is the pure kernel [`nanobpmn_engine_core::finish_reseeds`].
 pub fn finish_pending_reseeds(
     shard: &crate::readstore::ReadStore,
     dir: &Path,
     partition: u64,
     state: Option<&nanobpmn_engine_core::State>,
     route: TailRoute,
+    tail_gated: bool,
 ) -> io::Result<bool> {
+    use nanobpmn_engine_core::{FinishRoute, ReseedFinish};
     let pending = pending_reseeds(dir, partition)?;
-    if pending.is_empty() {
-        return Ok(false);
-    }
     // #2589 review: a crash after the marker was written but before its
     // adoption became the recovery base boots an engine OLDER than the
     // adopted state the marker restored. Reconciling that state would
     // terminate the adoption's active elements, and a later re-adoption
     // cannot reopen terminal rows, so defer: keep the markers (the restored
     // snapshot rows stand) until an authoritative adoption supersedes them.
-    if route == TailRoute::Local
-        && pending
-            .last()
-            .is_some_and(|newest| !reseed_is_based(newest))
-    {
-        tracing::warn!(
-            partition,
-            "read-model reconcile deferred: the newest adopted snapshot was never \
-             checkpointed as the recovery base (#2589)"
-        );
-        return Ok(false);
-    }
-    let mut ran = false;
-    if let (TailRoute::Local, Some(state)) = (route, state) {
-        reseed_from_adopted_state(shard, state).map_err(io::Error::other)?;
-        ran = true;
-    }
-    // #3430 review: on the redelivery route the adopted phase is held only in
-    // memory (staged boot phases) until the gate applies it, so a marker whose
-    // fence the remote watermark has not reached stays durable: a crash before
-    // the redelivered tail passes the fence re-applies it on the next boot,
-    // instead of letting surviving pre-fence phase events decide the phase.
-    let watermark = (route == TailRoute::Redeliver).then(|| shard.exported_position() as u64);
+    let newest_based = pending.last().is_some_and(|newest| reseed_is_based(newest));
+    let finish_route = match route {
+        TailRoute::Local => FinishRoute::Local,
+        TailRoute::Redeliver => FinishRoute::Redeliver,
+    };
+    let decision = nanobpmn_engine_core::finish_reseeds(
+        !pending.is_empty(),
+        finish_route,
+        newest_based,
+        tail_gated,
+        state.is_some(),
+    );
+    let (ran, watermark) = match decision {
+        ReseedFinish::Nothing => return Ok(false),
+        ReseedFinish::DeferUnbased => {
+            tracing::warn!(
+                partition,
+                "read-model reconcile deferred: the newest adopted snapshot was never \
+                 checkpointed as the recovery base (#2589)"
+            );
+            return Ok(false);
+        }
+        ReseedFinish::DeferGatedTail => {
+            tracing::info!(
+                partition,
+                "read-model reconcile deferred: the boot tail is held by the exporting-phase \
+                 gate, so the recovered state is ahead of the projection (#3971)"
+            );
+            return Ok(false);
+        }
+        ReseedFinish::ReconcileAndClear => {
+            if let Some(state) = state {
+                reseed_from_adopted_state(shard, state).map_err(io::Error::other)?;
+            }
+            (true, None)
+        }
+        ReseedFinish::Clear => (false, None),
+        // #3430 review: on the redelivery route the adopted phase is held
+        // only in memory (staged boot phases) until the gate applies it, so a
+        // marker whose fence the remote watermark has not reached stays
+        // durable: a crash before the redelivered tail passes the fence
+        // re-applies it on the next boot, instead of letting surviving
+        // pre-fence phase events decide the phase.
+        ReseedFinish::ClearAcked => (false, Some(shard.exported_position() as u64)),
+    };
     for path in &pending {
         clear_reseed_pending_once_acked(path, watermark)?;
     }
@@ -4769,6 +4811,7 @@ fn reseed_from_engine_state(
     shard.record_exporting_state(
         phase,
         nanobpmn_engine_core::next_exporting_hold(phase, None, floor),
+        state.exporting_revision,
     )?;
     if total > 0 {
         shard.advance_exported(total as usize)?;
@@ -7746,18 +7789,18 @@ mod tests {
         use crate::readstore::{ProjectionSink, ReadStore};
         let store = ReadStore::open(None).expect("store");
         store.advance_exported(7).expect("advance");
-        ProjectionSink::record_exporting_phase(&store, P::SoftPaused).expect("soft");
+        ProjectionSink::record_exporting_phase(&store, P::SoftPaused, 1).expect("soft");
         assert_eq!(
             store.try_exporting_state().expect("read"),
             (P::SoftPaused, Some(7))
         );
         store.advance_exported(3).expect("advance");
-        ProjectionSink::record_exporting_phase(&store, P::Paused).expect("hard");
+        ProjectionSink::record_exporting_phase(&store, P::Paused, 2).expect("hard");
         assert_eq!(
             store.try_exporting_state().expect("read"),
             (P::Paused, Some(7))
         );
-        ProjectionSink::record_exporting_phase(&store, P::Exporting).expect("resume");
+        ProjectionSink::record_exporting_phase(&store, P::Exporting, 3).expect("resume");
         assert_eq!(
             store.try_exporting_state().expect("read"),
             (P::Exporting, None)
@@ -8400,7 +8443,8 @@ mod tests {
         restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &[], TailRoute::Local).unwrap();
         assert_eq!(store.process_instances().len(), 1);
         assert!(
-            !finish_pending_reseeds(&store, &dir, 0, Some(&stale), TailRoute::Local).unwrap(),
+            !finish_pending_reseeds(&store, &dir, 0, Some(&stale), TailRoute::Local, false)
+                .unwrap(),
             "a stale boot state is never reconciled"
         );
         assert_eq!(
@@ -8418,7 +8462,8 @@ mod tests {
                 &dir,
                 0,
                 Some(leader.engine_state()),
-                TailRoute::Local
+                TailRoute::Local,
+                false
             )
             .unwrap()
         );
@@ -8455,7 +8500,8 @@ mod tests {
                 &dir,
                 0,
                 Some(leader.engine_state()),
-                TailRoute::Local
+                TailRoute::Local,
+                false
             )
             .unwrap()
         );
@@ -8472,7 +8518,8 @@ mod tests {
                 &dir,
                 0,
                 Some(leader.engine_state()),
-                TailRoute::Local
+                TailRoute::Local,
+                false
             )
             .unwrap()
         );
@@ -8489,7 +8536,8 @@ mod tests {
                 &dir,
                 0,
                 Some(leader.engine_state()),
-                TailRoute::Redeliver
+                TailRoute::Redeliver,
+                false
             )
             .unwrap()
         );
@@ -8978,7 +9026,10 @@ mod tests {
             .unwrap();
             assert_eq!(below.exported_position(), 0, "no ack advanced");
             assert_eq!(below.exporting_state().0, phase, "phase-free tail");
-            assert!(!finish_pending_reseeds(&below, &dir, 0, None, TailRoute::Redeliver).unwrap());
+            assert!(
+                !finish_pending_reseeds(&below, &dir, 0, None, TailRoute::Redeliver, false)
+                    .unwrap()
+            );
             assert_eq!(below.exporting_state().0, phase, "kept after cleanup");
             assert_eq!(
                 pending_reseeds(&dir, 0).unwrap().len(),
@@ -9012,7 +9063,7 @@ mod tests {
             assert_eq!(inorder.exporting_state().0, ExportingPhase::Exporting);
             assert_eq!(
                 at_fence,
-                [(phased.len(), phase)],
+                [(phased.len(), phase, adopted.exporting_revision)],
                 "the adopted phase applies at the fence, after the pre-fence event"
             );
             let _ = fs::remove_dir_all(&phased_dir);
@@ -9033,7 +9084,10 @@ mod tests {
             let (got, hold) = store.exporting_state();
             assert_eq!(got, phase);
             assert!(hold.is_some_and(|h| h <= fence), "{phase:?}: hold {hold:?}");
-            assert!(!finish_pending_reseeds(&store, &dir, 0, None, TailRoute::Redeliver).unwrap());
+            assert!(
+                !finish_pending_reseeds(&store, &dir, 0, None, TailRoute::Redeliver, false)
+                    .unwrap()
+            );
             assert_eq!(
                 store.exporting_state().0,
                 phase,
@@ -9110,10 +9164,13 @@ mod tests {
             .unwrap();
             assert_eq!(
                 at_fence,
-                [(fence as usize, adopted_phase)],
+                [(fence as usize, adopted_phase, adopted.exporting_revision)],
                 "{logged:?} logged, {adopted_phase:?} adopted"
             );
-            assert!(!finish_pending_reseeds(&store, &dir, 0, None, TailRoute::Redeliver).unwrap());
+            assert!(
+                !finish_pending_reseeds(&store, &dir, 0, None, TailRoute::Redeliver, false)
+                    .unwrap()
+            );
             // The watermark has not reached the fence: the marker stays
             // durable, so a crash before the gate applies the phase re-applies
             // it on the second restart (a fresh, phase-less shard).
@@ -9136,7 +9193,8 @@ mod tests {
             // Once the redelivered tail passes the fence, cleanup clears it.
             restarted.advance_exported(surviving.len()).unwrap();
             assert!(
-                !finish_pending_reseeds(&restarted, &dir, 0, None, TailRoute::Redeliver).unwrap()
+                !finish_pending_reseeds(&restarted, &dir, 0, None, TailRoute::Redeliver, false)
+                    .unwrap()
             );
             assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
             let _ = fs::remove_dir_all(&dir);
@@ -9223,7 +9281,8 @@ mod tests {
         );
         catch_up_shard(&store, 0, &surviving, Some(&recovered), TailRoute::Local).unwrap();
         assert!(
-            finish_pending_reseeds(&store, &dir, 0, Some(&recovered), TailRoute::Local).unwrap()
+            finish_pending_reseeds(&store, &dir, 0, Some(&recovered), TailRoute::Local, false)
+                .unwrap()
         );
         assert_eq!(store.exported_position(), tail.len());
         assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
@@ -9248,6 +9307,135 @@ mod tests {
         keys.dedup();
         assert_eq!(keys.len(), n, "no duplicate element instance rows");
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3971 item 1: after restoring a `Paused` adoption on the local route,
+    /// a phase-free post-fence tail is handed to the exporting-phase gate
+    /// (held by the pause), so the final reconcile against the recovered
+    /// state -- which already holds the post-fence instance -- is deferred
+    /// with the markers, instead of leaking that instance into the
+    /// projection while hard-paused.
+    #[test]
+    fn paused_local_boot_defers_the_final_reconcile_behind_the_gate() {
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+
+        use crate::readstore::ReadStore;
+
+        let dir = temp_dir("pending-reseed-paused-local-3971");
+        fs::create_dir_all(&dir).unwrap();
+        let mut leader = crate::journal::Journal::in_memory_partition(0);
+        let mut tail = journal_events(
+            &mut leader,
+            vec![
+                Command::DeployProcess(demo()),
+                Command::create_instance("demo"),
+            ],
+        );
+        let mut adopted = leader.engine_state().clone();
+        adopted.exporting_phase = ExportingPhase::Paused;
+        adopted.exporting_revision = 1;
+        let fence = tail.len() as u64;
+        let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+        confirm_reseed_based(&marker).unwrap();
+        // Post-fence, phase-free: a second instance the pause must hold.
+        tail.extend(journal_events(
+            &mut leader,
+            vec![Command::create_instance("demo")],
+        ));
+        let recovered = leader.engine_state().clone();
+        assert_eq!(recovered.instances.len(), 2);
+
+        let store = ReadStore::open(None).expect("read store");
+        let surviving: Vec<&Event> = tail.iter().collect();
+        restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
+            .unwrap();
+        assert_eq!(
+            store.exporting_state(),
+            (ExportingPhase::Paused, Some(fence))
+        );
+        let routed =
+            catch_up_shard(&store, 0, &surviving, Some(&recovered), TailRoute::Local).unwrap();
+        assert!(!routed.is_empty(), "the paused tail goes to the gate");
+        assert!(
+            !finish_pending_reseeds(
+                &store,
+                &dir,
+                0,
+                Some(&recovered),
+                TailRoute::Local,
+                !routed.is_empty(),
+            )
+            .unwrap(),
+            "no reconcile while the tail is gated"
+        );
+        assert_eq!(
+            store.process_instances().len(),
+            1,
+            "the post-fence instance stays held behind the pause"
+        );
+        assert_eq!(
+            pending_reseeds(&dir, 0).unwrap(),
+            vec![marker],
+            "the marker survives for a later boot"
+        );
+        assert_eq!(store.exported_position() as u64, fence);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3971 item 2: an older pending `Exporting` adoption marker (fence 5)
+    /// restored after a newer soft pause was recorded (hold 4, ack through
+    /// 5) on a restart with the existing store is rejected by its revision,
+    /// on both routes, so the hold stays at the original pause boundary.
+    /// Likewise, replaying the older resume event before the recorded pause
+    /// keeps the hold.
+    #[test]
+    fn stale_adoption_marker_cannot_move_a_newer_pause_hold() {
+        use nanobpmn_engine_core::{ExportingPhase, exporting_compaction_watermark};
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        for route in [TailRoute::Local, TailRoute::Redeliver] {
+            let dir = temp_dir("stale-marker-ordering-3971");
+            fs::create_dir_all(&dir).unwrap();
+            let path = dir.join("watermark.db");
+            let leader = crate::journal::Journal::in_memory_partition(0);
+            let mut stale = leader.engine_state().clone();
+            stale.exporting_phase = ExportingPhase::Exporting;
+            stale.exporting_revision = 1;
+            {
+                let store = ReadStore::open(Some(&path)).expect("open");
+                store.advance_exported(4).unwrap();
+                ProjectionSink::record_exporting_phase(&store, ExportingPhase::SoftPaused, 2)
+                    .unwrap();
+                mark_reseed_pending(&dir, 0, 5, &stale).unwrap();
+                store.advance_exported(1).unwrap();
+            }
+            // Restart with the existing store.
+            let store = ReadStore::open(Some(&path)).expect("reopen");
+            assert_eq!(store.exported_position(), 5);
+            restore_pending_reseeds_before_tail(&store, &dir, 0, 5, &[], route).unwrap();
+            assert_eq!(
+                store.exporting_state(),
+                (ExportingPhase::SoftPaused, Some(4)),
+                "{route:?}: the stale marker is rejected"
+            );
+            // The remote-restart replay: the older resume, then the pause.
+            ProjectionSink::record_exporting_phase(&store, ExportingPhase::Exporting, 1).unwrap();
+            ProjectionSink::record_exporting_phase(&store, ExportingPhase::SoftPaused, 2).unwrap();
+            assert_eq!(
+                exporting_compaction_watermark(
+                    store.exported_position() as u64,
+                    store.exporting_state().1
+                ),
+                4,
+                "{route:?}: compaction never passes the original pause boundary"
+            );
+            // A newer resume still lifts it.
+            ProjectionSink::record_exporting_phase(&store, ExportingPhase::Exporting, 3).unwrap();
+            assert_eq!(store.exporting_state(), (ExportingPhase::Exporting, None));
+            drop(store);
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #2589 review: the journal interval below a marker's fence is replayed
@@ -9443,7 +9631,15 @@ mod tests {
         restore_pending_reseeds_before_tail(&store, &dir, 0, 0, &surviving, TailRoute::Local)
             .unwrap();
         catch_up_shard(&store, 0, &surviving, Some(&second_state), TailRoute::Local).unwrap();
-        finish_pending_reseeds(&store, &dir, 0, Some(&second_state), TailRoute::Local).unwrap();
+        finish_pending_reseeds(
+            &store,
+            &dir,
+            0,
+            Some(&second_state),
+            TailRoute::Local,
+            false,
+        )
+        .unwrap();
         assert_eq!(store.process_instances().len(), 2);
         assert_eq!(
             store.process_instance(first_key).unwrap().state,

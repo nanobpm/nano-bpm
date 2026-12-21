@@ -27,6 +27,15 @@ leader's snapshot takes the phase from the adopted state, and a read model
 reprojected from the engine snapshot after a wipe restores the engine's phase,
 holding compaction at the journal floor.
 
+The exporter persists the request revision of the phase it recorded with the
+hold. On a restart, phase changes can reach it out of log order: an older
+pending snapshot-adoption marker, or an older resume replayed from the
+unacknowledged tail. A change older than the recorded one is ignored, so it can
+neither lift a newer pause's hold nor let the replayed pause reinstall the hold
+at a later position. While a restored adoption leaves the boot tail held by a
+hard pause, its final read-model reconcile waits for a later boot, so changes
+behind the pause never reach the projection early.
+
 ## Held batches grow with the pause's duration
 
 A hard pause is an explicit operator action, and it has a memory cost. While

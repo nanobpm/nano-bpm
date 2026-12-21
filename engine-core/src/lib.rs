@@ -151,6 +151,10 @@ pub use engine::exporting_phase::{
     compaction_watermark as exporting_compaction_watermark, next_hold as next_exporting_hold,
     AggregatedExportingPhase, ExportingPhase,
 };
+pub use engine::exporting_record::{
+    finish_reseeds, record_phase as record_exporting_phase, FinishRoute, PhaseRecord,
+    RecordedPhase, ReseedFinish,
+};
 pub use engine::install_stage::{
     InstallFragment, InstallStage, MAX_ATOMIC_FRAME_BYTES, MAX_STAGED_INSTALL_BYTES,
 };

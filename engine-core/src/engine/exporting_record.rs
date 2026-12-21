@@ -1,0 +1,154 @@
+//! The exporter's durable exporting-phase record (#3971), as pure decision
+//! kernels.
+//!
+//! A shard's watermark keeper persists the exporting phase it last entered,
+//! the compaction hold that came with it and (since #3971) the request
+//! revision that phase was set by. Phase changes reach it from several
+//! sources: live `ExportingPhaseSet` events, a replayed boot tail, a pending
+//! snapshot-adoption marker restored at boot, and a reprojection from engine
+//! state. On a restart those sources can arrive OUT of log order: an older
+//! pending `Exporting` adoption marker, or an older `Exporting` event replayed
+//! from the unacknowledged tail, reaches the store after a newer pause was
+//! already recorded. Applying it would lift the hold, and the replayed pause
+//! would then reinstall the hold at the (meanwhile advanced) acknowledged
+//! position, letting compaction pass the original pause boundary without any
+//! resume. [`record_phase`] rejects such a stale record by its revision.
+//!
+//! [`finish_reseeds`] decides the boot half of a pending adoption reconcile
+//! (#3971 item 1): a local tail handed to the exporting-phase gate (a hard
+//! pause, or a tail that crosses a phase change) has not been projected yet,
+//! so reconciling the full recovered engine state before it would leak
+//! post-fence changes into the projection behind the pause's back. The
+//! reconcile and the marker cleanup are deferred to a later boot instead.
+//!
+//! Dependency-free and in the subset Aeneas extracts (see AGENTS.md, "Write
+//! Provable Code").
+
+use super::exporting_phase::{next_hold, ExportingPhase};
+
+/// The exporting state a watermark keeper last recorded.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RecordedPhase {
+    /// The phase last entered.
+    pub phase: ExportingPhase,
+    /// The request revision that set it (0: legacy / never recorded).
+    pub revision: u64,
+    /// The compaction hold, `None` while exporting.
+    pub hold: Option<u64>,
+}
+
+impl RecordedPhase {
+    /// The state of a keeper that never recorded a phase.
+    pub const INITIAL: RecordedPhase = RecordedPhase {
+        phase: ExportingPhase::Exporting,
+        revision: 0,
+        hold: None,
+    };
+}
+
+/// What recording a phase change does to the durable record.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PhaseRecord {
+    /// Write this record.
+    Apply(RecordedPhase),
+    /// The change is older than the recorded one: keep the record as is.
+    Stale,
+}
+
+/// Records entering `phase`, set by request `revision`, over `recorded`, with
+/// the acknowledged `exported` position (#3971).
+///
+/// The ordering mirrors the engine's own request fence
+/// ([`super::exporting_phase::applies`]): an older revision is stale; an equal
+/// nonzero revision names the same request, so it re-applies only with the
+/// same phase (a replay, which keeps an existing hold) and is otherwise stale;
+/// the legacy revision 0 keeps the pre-#3971 last-writer-wins behaviour. An
+/// applied record takes the hold [`next_hold`] computes.
+pub fn record_phase(
+    recorded: RecordedPhase,
+    phase: ExportingPhase,
+    revision: u64,
+    exported: u64,
+) -> PhaseRecord {
+    let fresh = if revision > recorded.revision {
+        true
+    } else if revision < recorded.revision {
+        false
+    } else {
+        revision == 0 || phase == recorded.phase
+    };
+    if !fresh {
+        return PhaseRecord::Stale;
+    }
+    PhaseRecord::Apply(RecordedPhase {
+        phase,
+        revision,
+        hold: next_hold(phase, recorded.hold, exported),
+    })
+}
+
+/// Where boot catch-up sent a shard's unexported tail.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FinishRoute {
+    /// Projected locally (`sqlite` / `tee` exporter modes).
+    Local,
+    /// Re-shipped to a remote sink; the local shard is only the watermark.
+    Redeliver,
+}
+
+/// The boot half of pending snapshot-adoption reconciles.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReseedFinish {
+    /// No marker is pending.
+    Nothing,
+    /// Keep every marker: the newest adoption was never checkpointed as the
+    /// recovery base (#2589), so the recovered state is older than it.
+    DeferUnbased,
+    /// Keep every marker: the local tail was handed to the exporting-phase
+    /// gate and is not projected yet (#3971), so the recovered state is ahead
+    /// of the projection.
+    DeferGatedTail,
+    /// Reconcile the recovered state, then clear every marker.
+    ReconcileAndClear,
+    /// No recovered state to reconcile: clear every marker.
+    Clear,
+    /// Remote route: clear only the markers the watermark has reached.
+    ClearAcked,
+}
+
+/// Decides the boot half of pending adoption reconciles (#2589, #3971) from
+/// whether any marker is `pending`, the tail `route`, whether the newest
+/// marker is checkpointed as the recovery base (`newest_based`), whether the
+/// local tail was handed to the exporting-phase gate (`tail_gated`) and
+/// whether a recovered engine state is available (`has_state`).
+pub fn finish_reseeds(
+    pending: bool,
+    route: FinishRoute,
+    newest_based: bool,
+    tail_gated: bool,
+    has_state: bool,
+) -> ReseedFinish {
+    if !pending {
+        return ReseedFinish::Nothing;
+    }
+    match route {
+        FinishRoute::Redeliver => ReseedFinish::ClearAcked,
+        FinishRoute::Local => {
+            if !newest_based {
+                ReseedFinish::DeferUnbased
+            } else if tail_gated {
+                ReseedFinish::DeferGatedTail
+            } else if has_state {
+                ReseedFinish::ReconcileAndClear
+            } else {
+                ReseedFinish::Clear
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests;
+
+#[cfg(kani)]
+mod kani_proofs;

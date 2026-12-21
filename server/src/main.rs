@@ -4940,17 +4940,29 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
                 panic!("failed to restore an adopted snapshot on read-model shard {pid}: {e}")
             }
         }
-        match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route) {
-            Ok(tail) => read_model.stage_boot_redelivery(*pid, tail),
+        // #3971: a local tail handed to the exporting-phase gate is not
+        // projected yet, so the adoption reconcile below must wait for it.
+        let tail_gated = match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route)
+        {
+            Ok(tail) => {
+                let gated = route == seglog::TailRoute::Local && !tail.is_empty();
+                read_model.stage_boot_redelivery(*pid, tail);
+                gated
+            }
             Err(e) => {
                 panic!("failed to catch up read-model shard {pid} from the segmented journal: {e}")
             }
-        }
+        };
         // #2589: a snapshot adoption whose reconcile never committed before
         // the restart.
-        if let Err(e) =
-            seglog::finish_pending_reseeds(shard, &recovery.shared.dir, *pid, reseed_state, route)
-        {
+        if let Err(e) = seglog::finish_pending_reseeds(
+            shard,
+            &recovery.shared.dir,
+            *pid,
+            reseed_state,
+            route,
+            tail_gated,
+        ) {
             panic!("failed to reconcile read-model shard {pid} with an adopted snapshot: {e}")
         }
     }
@@ -42952,18 +42964,25 @@ async fn main() {
                             panic!("failed to restore an adopted snapshot on the read model: {e}")
                         }
                     }
-                    match seglog::catch_up_shard(
+                    let route = ReadExporterCfg::from_env().tail_route();
+                    // #3971: a local tail handed to the exporting-phase gate
+                    // is not projected yet; the reconcile below waits for it.
+                    let tail_gated = match seglog::catch_up_shard(
                         &shard,
                         recovery.first_index,
                         &surviving,
                         Some(journal.engine_state()),
-                        ReadExporterCfg::from_env().tail_route(),
+                        route,
                     ) {
-                        Ok(tail) => read_model.stage_boot_redelivery(0, tail),
+                        Ok(tail) => {
+                            let gated = route == seglog::TailRoute::Local && !tail.is_empty();
+                            read_model.stage_boot_redelivery(0, tail);
+                            gated
+                        }
                         Err(e) => panic!(
                             "failed to catch up the read model from the segmented journal: {e}"
                         ),
-                    }
+                    };
                     // #2589: a snapshot adoption whose reconcile never
                     // committed before the restart.
                     if let Err(e) = seglog::finish_pending_reseeds(
@@ -42971,7 +42990,8 @@ async fn main() {
                         &dir,
                         journal.partition_id(),
                         Some(journal.engine_state()),
-                        ReadExporterCfg::from_env().tail_route(),
+                        route,
+                        tail_gated,
                     ) {
                         panic!("failed to reconcile the read model with an adopted snapshot: {e}");
                     }

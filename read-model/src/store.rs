@@ -6156,8 +6156,22 @@ impl ReadStore {
     pub fn try_exporting_state(
         &self,
     ) -> rusqlite::Result<(nanobpmn_engine_core::ExportingPhase, Option<u64>)> {
-        use nanobpmn_engine_core::ExportingPhase;
+        let r = self.try_exporting_record()?;
+        Ok((r.phase, r.hold))
+    }
+
+    /// The full recorded exporting state (#3971): phase, hold and the request
+    /// revision that set the phase (0 when never recorded or written by a
+    /// pre-#3971 build).
+    pub fn try_exporting_record(&self) -> rusqlite::Result<nanobpmn_engine_core::RecordedPhase> {
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        Self::read_exporting_record(&conn)
+    }
+
+    fn read_exporting_record(
+        conn: &rusqlite::Connection,
+    ) -> rusqlite::Result<nanobpmn_engine_core::RecordedPhase> {
+        use nanobpmn_engine_core::ExportingPhase;
         let get = |k: &str| -> rusqlite::Result<Option<i64>> {
             conn.query_row("SELECT v FROM meta WHERE k = ?1", params![k], |r| r.get(0))
                 .optional()
@@ -6171,32 +6185,48 @@ impl ReadStore {
             }
         };
         let hold = get("exporting_hold")?.map(|v| v.max(0) as u64);
-        Ok((phase, hold))
+        let revision = get("exporting_revision")?.map_or(0, |v| v.max(0) as u64);
+        Ok(nanobpmn_engine_core::RecordedPhase {
+            phase,
+            revision,
+            hold,
+        })
     }
 
-    /// Records the exporting phase and compaction hold (#3276); see
-    /// [`ReadStore::exporting_state`]. `hold: None` lifts the hold.
+    /// Records the exporting phase, compaction hold and phase revision
+    /// unconditionally (#3276, #3971); see [`ReadStore::exporting_state`].
+    /// `hold: None` lifts the hold. Only for a store whose recorded state was
+    /// just reset (a reprojection); every other writer goes through
+    /// [`ReadStore::record_exporting_phase_at_cursor`], which rejects stale
+    /// changes.
     pub fn record_exporting_state(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
         hold: Option<u64>,
+        revision: u64,
     ) -> rusqlite::Result<()> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        Self::write_exporting_state_tx(&tx, phase, hold)?;
+        Self::write_exporting_state_tx(
+            &tx,
+            nanobpmn_engine_core::RecordedPhase {
+                phase,
+                revision,
+                hold,
+            },
+        )?;
         tx.commit()
     }
 
-    /// Writes the exporting phase and hold rows of `meta` (#3276): the single
-    /// encoding shared by every writer.
+    /// Writes the exporting phase, hold and revision rows of `meta` (#3276,
+    /// #3971): the single encoding shared by every writer.
     fn write_exporting_state_tx(
         tx: &rusqlite::Transaction<'_>,
-        phase: nanobpmn_engine_core::ExportingPhase,
-        hold: Option<u64>,
+        record: nanobpmn_engine_core::RecordedPhase,
     ) -> rusqlite::Result<()> {
         use nanobpmn_engine_core::ExportingPhase;
-        let code: i64 = match phase {
+        let code: i64 = match record.phase {
             ExportingPhase::Exporting => 0,
             ExportingPhase::Paused => 1,
             ExportingPhase::SoftPaused => 2,
@@ -6205,7 +6235,11 @@ impl ReadStore {
             "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', ?1)",
             params![code],
         )?;
-        match hold {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_revision', ?1)",
+            params![i64::try_from(record.revision).unwrap_or(i64::MAX)],
+        )?;
+        match record.hold {
             Some(h) => tx.execute(
                 "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', ?1)",
                 params![i64::try_from(h).unwrap_or(i64::MAX)],
@@ -6215,26 +6249,25 @@ impl ReadStore {
         Ok(())
     }
 
-    /// Enters `phase` (#3276, #3430): computes the compaction hold from the
-    /// current hold and `exported_position`
-    /// ([`nanobpmn_engine_core::next_exporting_hold`]) and records both, in ONE
+    /// Enters `phase`, set by request `revision` (#3276, #3430, #3971):
+    /// decides the new record from the recorded one and `exported_position`
+    /// ([`nanobpmn_engine_core::record_exporting_phase`]) and writes it, in ONE
     /// transaction under the write lock that [`ReadStore::advance_exported`]
     /// also takes. The hold is therefore installed atomically with the cursor
     /// read it is computed from: no ack can advance the cursor (and let a
     /// compaction pass it) between the read and the write, so a pause never
-    /// records a hold below what compaction already used.
+    /// records a hold below what compaction already used. A change older than
+    /// the recorded one (a stale adoption marker or a replayed resume, #3971)
+    /// leaves the record untouched. Returns the hold in effect afterwards.
     pub fn record_exporting_phase_at_cursor(
         &self,
         phase: nanobpmn_engine_core::ExportingPhase,
+        revision: u64,
     ) -> rusqlite::Result<Option<u64>> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
-        let hold: Option<i64> = tx
-            .query_row("SELECT v FROM meta WHERE k = 'exporting_hold'", [], |r| {
-                r.get(0)
-            })
-            .optional()?;
+        let recorded = Self::read_exporting_record(&tx)?;
         let exported: Option<i64> = tx
             .query_row(
                 "SELECT v FROM meta WHERE k = 'exported_position'",
@@ -6242,14 +6275,27 @@ impl ReadStore {
                 |r| r.get(0),
             )
             .optional()?;
-        let hold = nanobpmn_engine_core::next_exporting_hold(
+        match nanobpmn_engine_core::record_exporting_phase(
+            recorded,
             phase,
-            hold.map(|v| v.max(0) as u64),
+            revision,
             exported.unwrap_or(0).max(0) as u64,
-        );
-        Self::write_exporting_state_tx(&tx, phase, hold)?;
-        tx.commit()?;
-        Ok(hold)
+        ) {
+            nanobpmn_engine_core::PhaseRecord::Stale => {
+                tracing::info!(
+                    ?phase,
+                    revision,
+                    recorded_revision = recorded.revision,
+                    "ignoring a stale exporting-phase change (#3971)"
+                );
+                Ok(recorded.hold)
+            }
+            nanobpmn_engine_core::PhaseRecord::Apply(next) => {
+                Self::write_exporting_state_tx(&tx, next)?;
+                tx.commit()?;
+                Ok(next.hold)
+            }
+        }
     }
 
     /// Advances `exported_position` by `n` events **without** projecting them
@@ -39299,7 +39345,7 @@ mod exporting_state_tests {
             let s = ReadStore::open(Some(&db.0)).unwrap();
             assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
             s.advance_exported(5).unwrap();
-            s.record_exporting_state(ExportingPhase::Paused, Some(5))
+            s.record_exporting_state(ExportingPhase::Paused, Some(5), 0)
                 .unwrap();
             s.advance_exported(3).unwrap();
         }
@@ -39315,7 +39361,7 @@ mod exporting_state_tests {
                 5,
                 "the hold caps compaction below the advanced cursor"
             );
-            s.record_exporting_state(ExportingPhase::Exporting, None)
+            s.record_exporting_state(ExportingPhase::Exporting, None, 0)
                 .unwrap();
         }
         let s = ReadStore::open(Some(&db.0)).unwrap();
