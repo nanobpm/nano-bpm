@@ -93,3 +93,15 @@ html:has(.delivery), body:has(.delivery), #root:has(.delivery) { height: auto; b
 @media (prefers-reduced-motion:no-preference) {
   .delivery .decision { animation:decision-pulse 1.2s ease-in-out 2; }
 }
+
+.delivery .fleet { background:#0b1517; padding:12px; border-radius:8px; font-size:14px; }
+.delivery .fleet-head, .delivery .pickup { display:flex; justify-content:space-between; align-items:center; gap:8px; }
+.delivery .fleet-head { color:#b5c9ca; }
+.delivery .pickup { margin-top:6px; padding:5px 8px; border-left:2px solid var(--mint); background:#15332f; }
+.delivery .pickup span:last-child { color:var(--mint); text-align:right; }
+.delivery .fleet[data-queued=true] .pickup { border-color:#ffce79; background:#302e24; }
+.delivery .fleet[data-queued=true] .pickup span:last-child { color:#ffce79; }
+@media (prefers-reduced-motion:no-preference) {
+  .delivery .fleet[data-queued=false] .pickup span:last-child { animation:pickup .45s ease-out; }
+}
+@keyframes pickup { from { transform:translateX(-15%); opacity:0; } }

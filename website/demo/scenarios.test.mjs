@@ -77,8 +77,14 @@ for (const project of ['ship', 'review']) {
       try {
         const run = delivery(session, project);
         let frame = run.state();
+        assert.deepEqual(frame.jobs.map(j => j.elementId).sort(),
+          project === 'ship' ? ['fix-parser', 'fix-renderer'] : ['changeset']);
         let asked = 0;
         while (!frame.done) {
+          if (frame.waiting || frame.active.some(id => id.endsWith('-published'))) {
+            assert.equal(frame.jobs.length, 0);
+          }
+          if (frame.active.includes('review-lens')) assert.equal(frame.jobs.length, 4);
           if (frame.waiting) asked++;
           frame = await run.advance(frame.waiting ? answer : undefined);
         }

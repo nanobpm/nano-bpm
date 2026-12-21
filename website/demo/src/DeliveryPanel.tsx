@@ -17,7 +17,7 @@ const release = [
 ];
 const review = [
   ['changeset','Read the diff','Collect the changed files and prepare a shared changeset.'],
-  ['review-lens','Four reviewers','Check correctness, callers, test coverage and duplication in parallel.'],
+  ['review-lens','Review the change','Check correctness, callers, test coverage and duplication in parallel.'],
   ['triage','Merge findings','Combine duplicate comments so each issue is handled once.'],
   ['challenge','Challenge each','A second agent tries to disprove each finding before any code is changed.'],
   ['fix','Repair & repeat','Fix confirmed problems and rerun review. An ambiguous API change comes back to you.'],
@@ -90,11 +90,19 @@ export function DeliveryPanel() {
     try { show(await run.current.advance(answer)); }
     catch { fail(true); } finally { setBusy(false); }
   }
+  // Job IDs come from the engine. Machine assignments and pickup timing illustrate
+  // the fleet; dispatchRound still activates and completes the actual batch.
+  const [pickedUp, setPickedUp] = useState<typeof frame>();
+  const queued = frame && frame.jobs.length > 0 && pickedUp !== frame;
+  function tick() {
+    if (queued) setPickedUp(frame);
+    else void step();
+  }
   useEffect(() => {
     if (!running || paused || error || busy) return;
-    const timer = window.setTimeout(() => void step(), shipping ? 3000 : 1900);
+    const timer = window.setTimeout(tick, queued ? 1200 : shipping ? 3000 : 1900);
     return () => clearTimeout(timer);
-  }, [frame, running, paused, error, busy, shipping]);
+  }, [frame, running, paused, error, busy, shipping, queued]);
   function reset() {
     engine.current?.free(); engine.current = null; run.current = null;
     setPhase('request'); reveal(0);
@@ -112,7 +120,8 @@ export function DeliveryPanel() {
   }
   const status = frame?.done ? 'Complete' : frame?.waiting ? 'Needs you' : frame ? paused ? 'Paused' : 'Running' : phase === 'graph' ? 'Staged · Not running' : phase === 'investigation' ? ready ? 'Plan ready' : 'Investigating' : 'Guided demo';
   const active = frame?.active ?? [];
-  const progress = shipping && active.includes('fix-parser') ? 'Two agents are fixing different parts of the same import problem.'
+  const progress = queued ? 'Nano queues only the jobs that are ready. Available agents pull work from the queue.'
+    : shipping && active.includes('fix-parser') ? 'Two agents are fixing different parts of the same import problem.'
     : active.includes('renderer-published') ? active.includes('parser-published') ? 'Both fixes merged. Nano waits for both packages to be published.' : 'The reader is available. The app update waits for the renderer.'
     : active.includes('integrate') ? 'Both packages are ready. The app agent can now use them together.'
     : active.includes('review-lens') ? 'Four reviewers are checking the same change from different angles.'
@@ -136,7 +145,7 @@ export function DeliveryPanel() {
     <div className="controls">
       {!error && !frame && <button className="go" disabled={busy} onClick={start}>{busy ? 'Starting…' : 'Dispatch graph →'}</button>}
       {!error && running && <button onClick={() => pause(!paused)}>{paused ? 'Resume' : 'Pause'}</button>}
-      {running && paused && <button disabled={busy} onClick={() => step()}>Step</button>}
+      {running && paused && <button disabled={busy} onClick={tick}>Step</button>}
       {!error && frame && <button className={frame.done && technical ? 'go' : ''} disabled={busy} onClick={start}>Replay</button>}
       {frame?.done && <a href="/workforce/">Connect your agents →</a>}
       {(frame || error) && <button disabled={busy} onClick={reset}>{frame?.done ? 'Run another' : 'Reset'}</button>}
@@ -163,9 +172,16 @@ export function DeliveryPanel() {
         <small>{frame.done ? 'Finished. Replay to watch the tokens move again.' : `Green markers: ${[...new Set(active)].join(', ')}`} · Drag to pan or use zoom · <a href={`/agent-graph-engine/#tab-ex-${project}`} target="_blank" rel="noopener">See TypeScript ↗</a></small>
       </div>}
       <div className="overview" aria-hidden={technical} inert={technical}>
-      <div className="request"><strong>Your request</strong>
+      {frame ? <div className="fleet" data-queued={!!queued}>
+        <div className="fleet-head"><strong>Work queue · {queued ? frame.jobs.length : 0}</strong><span>Simulated fleet</span></div>
+        {frame.jobs.map(({key, elementId}, i) => <div key={key} className="pickup">
+          <span>{nodes.find(([id]) => id === elementId)?.[1] ?? elementId}</span>
+          <span>{queued ? 'Ready' : `Agent ${i+1} · Machine ${i+1}`}</span>
+        </div>)}
+        {!frame.jobs.length && <small>{frame.done ? 'Project complete.' : frame.waiting ? 'Decision in your inbox. Agents are free for other work.' : 'Waiting for publication. Agents are free for other work.'}</small>}
+      </div> : <div className="request"><strong>Your request</strong>
         <h2>{shipping ? '“When I import a document, text goes missing and the layout breaks. Fix both without slowing down imports.”' : '“Review the new orders API. Fix what you can and bring me the hard calls.”'}</h2>
-      </div>
+      </div>}
       {!frame && phase === 'request' && <>
         <p>Ask an agent to investigate first. It will propose a plan for you to review before the fleet starts work.</p>
         <button className="go" onClick={() => setPhase('investigation')}>Ask the agent to investigate →</button>

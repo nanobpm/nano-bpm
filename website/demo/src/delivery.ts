@@ -24,7 +24,7 @@ export function delivery(session: BojtosSession, project: Project) {
   function state() {
     const active = snapshot.activeElementIds;
     active.forEach(key => seen.add(key));
-    return { active, incidents: snapshot.incidentElementIds, seen: [...seen], events: [...events], accepted,
+    return { active, jobs: snapshot.jobs, incidents: snapshot.incidentElementIds, seen: [...seen], events: [...events], accepted,
       waiting: snapshot.userTasks.some(t => t.state === 'Created'),
       done: snapshot.completedInstances > 0 };
   }
