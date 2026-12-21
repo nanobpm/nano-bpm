@@ -725,9 +725,10 @@ pub const CLUSTER_VERSION_CONFIG_DISTRIBUTION: u32 = 19;
 /// entry carries a distribution, an upper bound whatever other latch is set.
 const CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
 /// The cluster version of an entry carrying the canonical subscription's
-/// process id (#3927): an `OpenMessageSubscription` with a `process_id`
-/// (`Command::carries_subscription_process_id`), or an entry the leader
-/// marked `subscription_process_id` so its openings carry one. A binary
+/// process id (#3927): an entry the leader marked `subscription_process_id`
+/// (under `subscription-process-id-v2`) so its openings carry one. An unmarked
+/// id-bearing open keeps the lower stamp #3595 binaries journaled, so their
+/// retained entries still reload. A binary
 /// supporting at most [`CLUSTER_VERSION_CONFIG_DISTRIBUTION`] would drop the
 /// unknown id (or flag) when reloading a committed-but-unapplied entry and
 /// record the subscription without it, diverging from its peers; the stamp
@@ -1048,10 +1049,11 @@ impl ClusterVersionLatches {
             // #3733: a marked configuration entry runs the ordered
             // semantics, which a previous-release binary cannot reproduce.
             distribution_revision: config_distribution || command.carries_distribution_revision(),
-            // #3927: an id-bearing open, or an entry the leader enabled to
-            // journal id-bearing openings; a previous release drops both.
-            subscription_process_id: subscription_process_id
-                || command.carries_subscription_process_id(),
+            // #3927: only the leader's envelope mark. An id-bearing open
+            // without it is what #3595/#3923 binaries already journaled
+            // below cluster version 20, so deriving the latch from the
+            // command would refuse those retained entries on log reload.
+            subscription_process_id,
         }
     }
 }
@@ -6164,7 +6166,7 @@ impl Batcher {
                 if cluster_capability_gate(
                     &raft,
                     transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID,
+                    nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_V2,
                 )
                 .await
                 {
@@ -19265,32 +19267,40 @@ mod tests {
         let plain_json = serde_json::to_string(&plain).unwrap();
         assert!(cluster_version(&plain_json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
 
-        // An id-bearing open, derived from the command alone.
+        // An unmarked id-bearing open keeps the shape #3595/#3923 binaries
+        // journaled below cluster version 20, so retained entries reload.
         let command = open(Some("p"));
         assert!(command.carries_subscription_process_id());
         let bearing = ReplicatedCommand::new(command.clone(), 1);
         let json = serde_json::to_string(&bearing).unwrap();
+        assert!(
+            cluster_version(&json) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION,
+            "{json}"
+        );
+        let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
+        assert_eq!(back.command, command);
+        assert!(!back.subscription_process_id);
+
+        // A marked id-bearing open (the leader's version-20 gate) is fenced.
+        let mut marked_open = ReplicatedCommand::new(command.clone(), 1);
+        marked_open.enable_subscription_process_id();
+        let json = serde_json::to_string(&marked_open).unwrap();
         assert_eq!(
             cluster_version(&json),
             CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID,
             "{json}"
         );
-        assert!(cluster_version(&json) > PREVIOUS_SUPPORTED_CLUSTER_VERSION);
         let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
         assert_eq!(back.command, command);
         let forged = json.replace(&stamp, "");
         assert_ne!(forged, json);
         assert!(
-            SUBSCRIPTION_PROCESS_ID_CLUSTER_VERSION_FIELD_BYTES
-                >= (json.len() - forged.len()) as u64
-        );
-        assert!(
             serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
             "{forged}"
         );
         assert!(
-            bearing.approx_bytes()
-                >= plain.approx_bytes() + SUBSCRIPTION_PROCESS_ID_CLUSTER_VERSION_FIELD_BYTES
+            marked_open.approx_bytes()
+                >= bearing.approx_bytes() + SUBSCRIPTION_PROCESS_ID_CLUSTER_VERSION_FIELD_BYTES
         );
 
         // An entry the leader enabled to journal id-bearing openings.

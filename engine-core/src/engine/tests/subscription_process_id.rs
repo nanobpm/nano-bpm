@@ -124,7 +124,24 @@ fn the_message_partition_requirement_is_a_sticky_latch() {
     // A snapshot written by a #3595 binary, before the latch existed.
     let mut legacy = held;
     legacy.state.subscription_process_id_latched = false;
-    assert!(Engine::from_snapshot(legacy).subscription_process_id_required());
+    let mut restored = Engine::from_snapshot(legacy);
+    assert!(restored.subscription_process_id_required());
+    // Restore -> the last id-bearing subscription goes -> snapshot ->
+    // restore: restoration normalized the latch, so it survives the loss of
+    // its only evidence (#3927 review).
+    restored
+        .apply_command(Command::CloseMessageSubscription {
+            subscription_key: crate::compose_key(0, 10),
+            instance_key: crate::compose_key(0, 11),
+            element_instance_key: crate::compose_key(0, 12),
+            element_id: "catch".into(),
+            delivery_key: 0,
+        })
+        .unwrap();
+    let mut evicted = restored.snapshot();
+    evicted.state.message_subscriptions = Default::default();
+    assert!(evicted.state.subscription_process_id_latched);
+    assert!(Engine::from_snapshot(evicted).subscription_process_id_required());
 
     // An id-less open never latches.
     let mut plain = Engine::with_partition(1);

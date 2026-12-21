@@ -30,7 +30,8 @@ request field on job commands is still accepted.
 
 The release that ships #3927 bumps the supported cluster version to **20**
 (`CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID`, capability
-`subscription-process-id-v1`). A message subscription whose canonical copy
+`subscription-process-id-v2`; binaries from #3595 advertise only
+`subscription-process-id-v1` and support at most version 19). A message subscription whose canonical copy
 lives on another partition records the subscribing process id, so a
 synchronous correlation is authorized against a process-scoped grant.
 
@@ -38,10 +39,12 @@ synchronous correlation is authorized against a process-scoped grant.
   off every routed subscription opening, so all replicas journal the same
   bytes.
 - **Once every member advertises it**, the leader marks its entries and they
-  carry cluster version 20, as does any open that carries a process id.
+  carry cluster version 20. A marked entry never ships to a peer without
+  `subscription-process-id-v2`. Process-id-bearing opens that earlier binaries
+  journaled below version 20 still reload.
 - **Once a partition has recorded a process id** (live, from a retained log or
   from a snapshot alone), the node keeps requiring the capability from every
-  peer, even after the subscription closes.
+  peer (`subscription-process-id-v1`), even after the subscription closes.
 
 After the first such entry commits, a previous-release binary refuses to
 start on that log instead of dropping the id. Roll the whole cluster forward.

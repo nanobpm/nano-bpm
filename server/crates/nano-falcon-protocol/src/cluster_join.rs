@@ -637,6 +637,15 @@ pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v
 /// a peer that does not.
 pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
 
+/// Leader-gated subscription process ids at cluster version 20 (#3927): this
+/// binary decodes the `subscription_process_id` envelope mark and entries
+/// stamped `CLUSTER_VERSION` 20. A #3595/#3923 binary advertises only
+/// [`FEATURE_SUBSCRIPTION_PROCESS_ID`] and supports at most cluster version
+/// 19, so it would reject such an entry: the leader marks entries only while
+/// every member advertises this, and a marked entry never ships to a peer
+/// that does not.
+pub const FEATURE_SUBSCRIPTION_PROCESS_ID_V2: &str = "subscription-process-id-v2";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -705,6 +714,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_HANDOFF_RESERVATION,
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
+    FEATURE_SUBSCRIPTION_PROCESS_ID_V2,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

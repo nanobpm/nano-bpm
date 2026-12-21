@@ -58,6 +58,17 @@ impl Engine {
         if !snapshot.state.pending_fanouts.is_empty() {
             snapshot.state.fanout_continuations_latched = true;
         }
+        // #3927 review: a snapshot written before the sticky latch existed
+        // can hold id-bearing subscriptions without it; latch it from that
+        // evidence before evicting the last one can erase it.
+        if snapshot
+            .state
+            .message_subscriptions
+            .values()
+            .any(|s| s.process_id.is_some())
+        {
+            snapshot.state.subscription_process_id_latched = true;
+        }
         // #3558 review: likewise a v10 snapshot can carry a pending
         // teardown-capable continuation (forced `CancelInstance`,
         // `DeferredStartDrain`) without `fanout_teardown_latched`; latch
