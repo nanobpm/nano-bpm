@@ -4502,6 +4502,23 @@ fn reseed_is_based(marker: &Path) -> bool {
     based_path(marker).exists()
 }
 
+/// Boot step before the tail replays or any pending adoption marker is
+/// restored (#3971): a legacy recorded pause (revision 0, written before
+/// #3971 recorded revisions) adopts the recovered engine `state`'s exporting
+/// revision when the phases match, so every replayed phase change and
+/// restored marker is ordered against it. A no-op without a recovered state.
+pub fn adopt_legacy_exporting_revision(
+    shard: &crate::readstore::ReadStore,
+    state: Option<&nanobpmn_engine_core::State>,
+) -> io::Result<()> {
+    if let Some(state) = state {
+        shard
+            .adopt_engine_exporting_revision(state.exporting_phase, state.exporting_revision)
+            .map_err(io::Error::other)?;
+    }
+    Ok(())
+}
+
 /// Boot step that must run BEFORE [`catch_up_shard`] replays the surviving
 /// tail (#2589 review): finishes every runtime snapshot adoption whose
 /// reconcile never committed before the restart (its marker survived), in

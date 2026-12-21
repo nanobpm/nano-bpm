@@ -77,3 +77,28 @@ fn reseed_finish_never_reconciles_ahead_of_the_gate() {
     }
     kani::cover!(got == ReseedFinish::DeferGatedTail);
 }
+
+/// `adopt_engine_revision` never panics, never changes the phase or hold,
+/// never lowers the revision, and only adopts over a legacy (revision 0)
+/// pause matching the engine phase. A `cover!` keeps adoption non-vacuous.
+#[kani::proof]
+fn exporting_record_adopts_only_legacy_pauses() {
+    let held: bool = kani::any();
+    let h: u64 = kani::any();
+    let recorded = RecordedPhase {
+        phase: any_phase(),
+        revision: kani::any(),
+        hold: if held { Some(h) } else { None },
+    };
+    let phase = any_phase();
+    let revision: u64 = kani::any();
+    let got = adopt_engine_revision(recorded, phase, revision);
+    assert!(got.phase == recorded.phase);
+    assert!(got.hold == recorded.hold);
+    assert!(got.revision >= recorded.revision);
+    if got.revision != recorded.revision {
+        assert!(recorded.revision == 0);
+        assert!(recorded.phase == phase && phase != ExportingPhase::Exporting);
+        kani::cover!(held);
+    }
+}

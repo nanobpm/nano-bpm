@@ -184,3 +184,78 @@ fn finish_reseeds_is_exhaustive() {
         }
     }
 }
+
+/// `adopt_engine_revision` adopts exactly for a legacy pause whose phase the
+/// recovered engine state matches, and never touches the phase or hold.
+#[test]
+fn adopt_engine_revision_is_exhaustive() {
+    for rec_phase in PHASES {
+        for rec_rev in 0..3u64 {
+            for hold in holds() {
+                let recorded = RecordedPhase {
+                    phase: rec_phase,
+                    revision: rec_rev,
+                    hold,
+                };
+                for phase in PHASES {
+                    for revision in 0..3u64 {
+                        let got = adopt_engine_revision(recorded, phase, revision);
+                        assert_eq!(got.phase, rec_phase);
+                        assert_eq!(got.hold, hold);
+                        let adopts = rec_rev == 0
+                            && revision > 0
+                            && rec_phase != ExportingPhase::Exporting
+                            && rec_phase == phase;
+                        assert_eq!(got.revision, if adopts { revision } else { rec_rev });
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The upgrade from a revision-0 hold (#3971 review): a legacy `SoftPaused`
+/// hold at 4, a recovered engine at `SoftPaused/3`, and a replayed older
+/// cycle `SoftPaused/1, Exporting/2, SoftPaused/3` at cursor 5. With the
+/// revision reconstructed at boot the hold stays at 4 throughout; without it
+/// the stale resume lifts it and the replayed pause reinstalls it at 5.
+#[test]
+fn legacy_hold_survives_a_replayed_older_cycle_once_the_revision_is_adopted() {
+    let legacy = RecordedPhase {
+        phase: ExportingPhase::SoftPaused,
+        revision: 0,
+        hold: Some(4),
+    };
+    let replay = [
+        (ExportingPhase::SoftPaused, 1),
+        (ExportingPhase::Exporting, 2),
+        (ExportingPhase::SoftPaused, 3),
+    ];
+    let run = |mut rec: RecordedPhase| {
+        for (phase, revision) in replay {
+            if let PhaseRecord::Apply(next) = record_phase(rec, phase, revision, 5) {
+                rec = next;
+            }
+            assert_eq!(rec.hold, Some(4), "{phase:?}/{revision}");
+        }
+        rec
+    };
+    let adopted = adopt_engine_revision(legacy, ExportingPhase::SoftPaused, 3);
+    assert_eq!(adopted.revision, 3);
+    assert_eq!(run(adopted).hold, Some(4));
+    // Red without the adoption: the unordered replay moves the hold forward.
+    let mut rec = legacy;
+    let mut seen = Vec::new();
+    for (phase, revision) in replay {
+        if let PhaseRecord::Apply(next) = record_phase(rec, phase, revision, 5) {
+            rec = next;
+        }
+        seen.push(rec.hold);
+    }
+    assert_eq!(seen, [Some(4), None, Some(5)]);
+    // A later live resume (an ordered, newer revision) still lifts it.
+    match record_phase(adopted, ExportingPhase::Exporting, 4, 5) {
+        PhaseRecord::Apply(next) => assert_eq!(next.hold, None),
+        PhaseRecord::Stale => panic!("a newer resume applies"),
+    }
+}

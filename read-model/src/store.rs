@@ -6298,6 +6298,39 @@ impl ReadStore {
         }
     }
 
+    /// Reconstructs the revision of a legacy (pre-#3971, revision 0) recorded
+    /// pause from the recovered engine state's `engine_phase` and
+    /// `engine_revision`, per [`nanobpmn_engine_core::adopt_exporting_engine_revision`].
+    /// Called at boot before the tail replays or any adoption marker is
+    /// restored, so every replayed change is ordered against the pause and a
+    /// stale older pause/resume cycle cannot move its hold (#3971). Returns
+    /// the record in effect afterwards.
+    pub fn adopt_engine_exporting_revision(
+        &self,
+        engine_phase: nanobpmn_engine_core::ExportingPhase,
+        engine_revision: u64,
+    ) -> rusqlite::Result<nanobpmn_engine_core::RecordedPhase> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let recorded = Self::read_exporting_record(&tx)?;
+        let next = nanobpmn_engine_core::adopt_exporting_engine_revision(
+            recorded,
+            engine_phase,
+            engine_revision,
+        );
+        if next != recorded {
+            tracing::info!(
+                ?engine_phase,
+                engine_revision,
+                "adopted the recovered engine revision for a legacy exporting pause (#3971)"
+            );
+            Self::write_exporting_state_tx(&tx, next)?;
+            tx.commit()?;
+        }
+        Ok(next)
+    }
+
     /// Advances `exported_position` by `n` events **without** projecting them
     /// into the instance/variable tables. Used by the remote-only projection
     /// sink: the heavy projection is offloaded to a remote target, but this
@@ -39396,6 +39429,52 @@ mod exporting_state_tests {
             .record_exporting_phase_at_cursor(ExportingPhase::SoftPaused, 2)
             .unwrap();
         assert_eq!(hold, Some(4), "the replayed pause keeps the original hold");
+    }
+
+    /// Upgrade from a revision-0 hold (#3971 review): the recovered engine is
+    /// at `SoftPaused/3`, and the boot tail replays the older cycle
+    /// `SoftPaused/1, Exporting/2, SoftPaused/3` at cursor 5. Adopting the
+    /// engine revision at boot orders the replay, so the hold stays at the
+    /// original pause boundary (4) instead of `4 -> None -> 5`.
+    #[test]
+    fn legacy_pause_adopts_engine_revision_before_a_replayed_cycle() {
+        let db = tmp_db("legacy-adopt");
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', 2);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', 4);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 5);
+                 DELETE FROM meta WHERE k = 'exporting_revision';",
+            )
+            .unwrap();
+        }
+        // A non-matching engine phase leaves the legacy record alone.
+        let kept = s
+            .adopt_engine_exporting_revision(ExportingPhase::Exporting, 3)
+            .unwrap();
+        assert_eq!(kept.revision, 0);
+        let adopted = s
+            .adopt_engine_exporting_revision(ExportingPhase::SoftPaused, 3)
+            .unwrap();
+        assert_eq!(adopted.revision, 3);
+        let reopened = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(reopened.try_exporting_record().unwrap().revision, 3);
+        for (phase, revision) in [
+            (ExportingPhase::SoftPaused, 1),
+            (ExportingPhase::Exporting, 2),
+            (ExportingPhase::SoftPaused, 3),
+        ] {
+            let hold = reopened
+                .record_exporting_phase_at_cursor(phase, revision)
+                .unwrap();
+            assert_eq!(hold, Some(4), "{phase:?}/{revision}");
+        }
+        let hold = reopened
+            .record_exporting_phase_at_cursor(ExportingPhase::Exporting, 4)
+            .unwrap();
+        assert_eq!(hold, None, "a newer live resume still lifts the hold");
     }
 
     /// A read failure (unreadable or unknown persisted phase) is an error,

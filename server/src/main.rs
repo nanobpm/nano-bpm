@@ -4925,6 +4925,11 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
         // Boot-fatal: a read model that cannot catch up (typed error from the
         // store) means the projection is not durable/consistent — abort boot
         // loudly rather than serve a stale read model.
+        // #3971: a legacy recorded pause adopts the recovered engine revision
+        // first, so the markers and tail below are ordered against it.
+        if let Err(e) = seglog::adopt_legacy_exporting_revision(shard, reseed_state) {
+            panic!("failed to order the recorded exporting phase on read-model shard {pid}: {e}")
+        }
         // #2589: a pending adoption's full snapshot state is restored, and the
         // cursor raised to its fence, before the tail replays.
         match seglog::restore_pending_reseeds_before_tail(
@@ -42951,6 +42956,14 @@ async fn main() {
                     // #2589: a pending adoption's full snapshot state is
                     // restored, and the cursor raised to its fence, before
                     // the tail replays.
+                    // #3971: a legacy recorded pause adopts the recovered
+                    // engine revision before markers and tail are replayed.
+                    if let Err(e) = seglog::adopt_legacy_exporting_revision(
+                        &shard,
+                        Some(journal.engine_state()),
+                    ) {
+                        panic!("failed to order the recorded exporting phase: {e}");
+                    }
                     match seglog::restore_pending_reseeds_before_tail(
                         &shard,
                         &dir,

@@ -109,6 +109,41 @@ pub fn record_phase(
     })
 }
 
+/// Reconstructs the revision of a legacy recorded pause from the recovered
+/// engine state at boot (#3971), before the tail replays or any adoption
+/// marker is restored.
+///
+/// A store written before #3971 recorded its pause without a revision, so a
+/// replayed older pause/resume cycle (`SoftPaused/1, Exporting/2,
+/// SoftPaused/3` over a revision-0 `SoftPaused` hold) cannot be ordered
+/// against it from the change stream alone. The recovered engine state holds
+/// the phase and request revision of the newest change in the journal: when
+/// its `engine_phase` matches the recorded legacy pause, the recorded pause is
+/// (or is ordered no later than) that change, so it adopts `engine_revision`.
+/// Every replayed change is then ordered against it, and older ones are
+/// rejected as stale, so the original hold survives. Adopting a revision that
+/// is newer than the record's true one only keeps the hold lower than it
+/// could be (fail closed). Any other record is returned unchanged.
+pub fn adopt_engine_revision(
+    recorded: RecordedPhase,
+    engine_phase: ExportingPhase,
+    engine_revision: u64,
+) -> RecordedPhase {
+    if recorded.revision == 0
+        && engine_revision > 0
+        && recorded.phase != ExportingPhase::Exporting
+        && recorded.phase == engine_phase
+    {
+        RecordedPhase {
+            phase: recorded.phase,
+            revision: engine_revision,
+            hold: recorded.hold,
+        }
+    } else {
+        recorded
+    }
+}
+
 /// Where boot catch-up sent a shard's unexported tail.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FinishRoute {
