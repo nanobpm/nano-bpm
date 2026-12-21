@@ -11889,3 +11889,74 @@ async fn state_machine_handles_share_recovery_and_digest_state() {
     builds.fetch_add(1, Ordering::SeqCst);
     assert_eq!(sm.published_builds().load(Ordering::SeqCst), 1);
 }
+
+#[tokio::test]
+async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
+    // #3925 review: the install reads the body through the received file
+    // handle but promotes by renaming its path. Swap a different file into
+    // that path after the body is written (the handle still names the
+    // original inode): the install must refuse instead of publishing a file
+    // it never deserialized.
+    let (sm, dir, donor_meta, _build_member, received) = publication_race_fixture().await;
+    let received_path = received.path().to_path_buf();
+    let published_before = sm
+        .current_snapshot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.path().to_path_buf());
+    std::fs::remove_file(&received_path).expect("unlink received path");
+    std::fs::write(&received_path, b"an impostor body").expect("swap in impostor");
+
+    let result = sm
+        .install_snapshot_skip_adoption_for_test(&donor_meta, received)
+        .await;
+    assert!(result.is_err(), "a swapped path must refuse the promotion");
+    assert_eq!(
+        std::fs::read(&received_path).expect("impostor untouched"),
+        b"an impostor body"
+    );
+    let published_after = sm
+        .current_snapshot()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|s| s.path().to_path_buf());
+    assert_eq!(published_before, published_after, "nothing was published");
+    let installed = std::fs::read_dir(&dir)
+        .expect("read snapshot dir")
+        .flatten()
+        .any(|e| {
+            e.file_name()
+                .to_string_lossy()
+                .starts_with("snap-installed-")
+        });
+    assert!(!installed, "no installed snapshot file was promoted");
+}
+
+#[test]
+fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
+    let dir = std::env::temp_dir().join(format!(
+        "nano-raft-identity-{}-{:?}",
+        std::process::id(),
+        std::thread::current().id()
+    ));
+    std::fs::create_dir_all(&dir).expect("mkdir");
+    let path = dir.join("body.tmp");
+    std::fs::write(&path, b"a").expect("write");
+    let f = std::fs::File::open(&path).expect("open");
+    let id = FileIdentity::of(&f.metadata().expect("meta"));
+    ensure_path_names_handle(&path, id).expect("same file accepted");
+    std::fs::remove_file(&path).expect("unlink");
+    assert!(
+        ensure_path_names_handle(&path, id).is_err(),
+        "missing path refused"
+    );
+    std::fs::write(&path, b"b").expect("replace");
+    assert!(
+        ensure_path_names_handle(&path, id).is_err(),
+        "replacement refused"
+    );
+    drop(f);
+    let _ = std::fs::remove_dir_all(&dir);
+}

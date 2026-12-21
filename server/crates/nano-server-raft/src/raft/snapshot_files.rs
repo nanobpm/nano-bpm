@@ -62,6 +62,52 @@ impl SnapshotFile {
     }
 }
 
+/// The on-disk identity of an open file: `(dev, ino)` on Unix. Used to prove a
+/// path still names the file a handle was opened on (#3925 review).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct FileIdentity {
+    #[cfg(unix)]
+    dev: u64,
+    #[cfg(unix)]
+    ino: u64,
+    #[cfg(not(unix))]
+    len: u64,
+    #[cfg(not(unix))]
+    modified: Option<std::time::SystemTime>,
+}
+
+impl FileIdentity {
+    pub(super) fn of(meta: &std::fs::Metadata) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            Self {
+                dev: meta.dev(),
+                ino: meta.ino(),
+            }
+        }
+        #[cfg(not(unix))]
+        {
+            Self {
+                len: meta.len(),
+                modified: meta.modified().ok(),
+            }
+        }
+    }
+}
+
+/// Refuses (fails closed) unless `path` — not following a symlink — names
+/// the same file as `handle`. A missing path is a mismatch too.
+pub(super) fn ensure_path_names_handle(path: &Path, handle: FileIdentity) -> std::io::Result<()> {
+    let at_path = std::fs::symlink_metadata(path)?;
+    if !at_path.file_type().is_file() || FileIdentity::of(&at_path) != handle {
+        return Err(std::io::Error::other(format!(
+            "refusing to promote {path:?}: the path no longer names the snapshot file that was read"
+        )));
+    }
+    Ok(())
+}
+
 impl tokio::io::AsyncRead for SnapshotFile {
     fn poll_read(
         self: Pin<&mut Self>,

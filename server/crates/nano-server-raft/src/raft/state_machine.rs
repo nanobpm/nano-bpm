@@ -738,6 +738,15 @@ impl PartitionStateMachine {
         // flight before it is folded into the rebuilt state. openraft leaves the
         // write cursor at the end, so rewind first.
         let std_file = file.into_std().await;
+        // Bind the handle to the path (#3925 review): the body is read through
+        // `std_file` but promoted by renaming `path`, so record the handle's
+        // on-disk identity now and refuse the rename below if `path` no longer
+        // names that same file (a swap between open and promotion would
+        // otherwise publish a body that was never deserialized).
+        let handle_identity = std_file
+            .metadata()
+            .map(|m| FileIdentity::of(&m))
+            .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
         let captured: nanobpmn_engine_core::EngineSnapshot = tokio::task::spawn_blocking(
             move || -> std::io::Result<nanobpmn_engine_core::EngineSnapshot> {
                 use std::io::Seek;
@@ -762,6 +771,8 @@ impl PartitionStateMachine {
         // In flight until published (#1488): a concurrent build's reap must not
         // delete the promoted-but-unpublished file.
         let _in_flight = InFlightSnapshot::register(&self.in_flight_snapshots, &current_path);
+        ensure_path_names_handle(&path, handle_identity)
+            .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
         std::fs::rename(&path, &current_path).map_err(|e| {
             StorageIOError::write_snapshot(
                 Some(meta.signature()),
@@ -778,6 +789,8 @@ impl PartitionStateMachine {
         if let Ok(f) = std::fs::File::open(&current_path) {
             let _ = f.sync_all();
         }
+        // Make the rename itself durable before the pointer names it.
+        let _ = sync_dir(&self.snapshot_dir);
         // Serialize publication with reaping (#1488 review): the durable
         // pointer write, the current-snapshot cache update, and the
         // superseded-artifact reap run under the partition's snapshot
