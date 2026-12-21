@@ -72,11 +72,25 @@ async fn applied_phase(node: &ServerImpl, p: u64) -> ExportingPhase {
         .await
 }
 
-/// (a) + (c): partition 0's follower node 2 is cut off from the leader only,
-/// so the soft pause commits on {0, 1} while node 2 still applies
-/// EXPORTING: the gateway (node 1, which still reaches node 2) reads every
-/// replica and answers MIXED. Cut off from the gateway too, node 2 cannot be
-/// checked, so the status is 503, never the reachable replicas' phase.
+/// Polls until `node`'s replica of `p` has applied `want`.
+async fn await_applied(node: &ServerImpl, p: u64, want: ExportingPhase) -> bool {
+    for _ in 0..500 {
+        if applied_phase(node, p).await == want {
+            return true;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    false
+}
+
+/// (a) + (c): partitions 1 and 2 are soft-paused on EVERY replica first, so
+/// the leaders alone agree on SOFT_PAUSED. Then partition 0's follower node 2
+/// is cut off from the leader only, so the soft pause commits on {0, 1}
+/// while node 2 still applies EXPORTING: every leader says SOFT_PAUSED, and
+/// only the lagging follower's disagreement makes the gateway (node 1, which
+/// still reaches node 2) answer MIXED — a leader-only read would answer
+/// SOFT_PAUSED. Cut off from the gateway too, node 2 cannot be checked, so
+/// the status is 503, never the reachable replicas' phase.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn lagging_follower_is_mixed_and_unreachable_replica_is_unavailable() {
     let (n0, n1, n2, handles) = boot(Node2Binary::Current).await;
@@ -85,6 +99,21 @@ async fn lagging_follower_is_mixed_and_unreachable_replica_is_unavailable() {
         code(&status(&n1).await),
         Some(models::ExportingStatusCode::Exporting)
     );
+
+    // Soft-pause partitions 1 and 2 on their leaders, applied everywhere.
+    for (p, leader) in [(1u64, &n1), (2u64, &n2)] {
+        let revision = next_exporting_revision(now_millis(), 0, 0);
+        leader
+            .exporting_phase_local(p, Some(ExportingPhase::SoftPaused), revision)
+            .await
+            .expect("soft pause commits");
+        for node in nodes {
+            assert!(
+                await_applied(node, p, ExportingPhase::SoftPaused).await,
+                "every replica of p{p} applies the soft pause"
+            );
+        }
+    }
 
     // Leader 0 <-/-> follower 2 only: node 1 still reaches both.
     n0.peers.fail_node(2).await;
@@ -95,16 +124,8 @@ async fn lagging_follower_is_mixed_and_unreachable_replica_is_unavailable() {
         .expect("soft pause commits on the leader's quorum {0, 1}");
     // The leader applied it on commit; follower 1 applies it shortly after.
     assert_eq!(applied_phase(&n0, 0).await, ExportingPhase::SoftPaused);
-    let mut follower_applied = false;
-    for _ in 0..500 {
-        if applied_phase(&n1, 0).await == ExportingPhase::SoftPaused {
-            follower_applied = true;
-            break;
-        }
-        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
-    }
     assert!(
-        follower_applied,
+        await_applied(&n1, 0, ExportingPhase::SoftPaused).await,
         "follower 1 applies the committed soft pause"
     );
     assert_eq!(
@@ -112,6 +133,13 @@ async fn lagging_follower_is_mixed_and_unreachable_replica_is_unavailable() {
         ExportingPhase::Exporting,
         "node 2's replica of p0 lags"
     );
+    for p in 0..3u64 {
+        assert_eq!(
+            applied_phase(nodes[p as usize], p).await,
+            ExportingPhase::SoftPaused,
+            "every leader agrees: only the follower disagrees"
+        );
+    }
     assert_eq!(
         code(&status(&n1).await),
         Some(models::ExportingStatusCode::Mixed),
