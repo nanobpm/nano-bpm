@@ -1061,3 +1061,156 @@ fn releasing_command_with_live_successor_stays_within_byte_budget() {
         budget += 64;
     }
 }
+
+/// The server's continuation driver (#3686), mirrored: each round snapshots
+/// every pending fan-out key and applies one `ContinueFanout` per key, at a
+/// FIXED `now` — no `TriggerTimers`, no clock advance (a tickless engine).
+/// Returns every chunk's output; panics if the chain never quiesces.
+#[cfg(feature = "serde")]
+fn drive_like_server(engine: &mut Engine, now: u64) -> Vec<Vec<Event>> {
+    let mut outs = Vec::new();
+    for _ in 0..10_000 {
+        let keys = engine.pending_fanout_keys();
+        if keys.is_empty() {
+            return outs;
+        }
+        for key in keys {
+            outs.push(
+                engine
+                    .apply_command_at(Command::ContinueFanout { key }, now)
+                    .unwrap(),
+            );
+        }
+    }
+    panic!("the continuation driver never quiesced");
+}
+
+/// #3686: a large expired backlog released with no clock tick at all is
+/// drained solely by the server-style continuation driver, and the live
+/// successor starts — under a byte budget and under the tickless driver's
+/// unbounded sentinel alike. No `DeferredStartDrain` is left queued.
+#[cfg(feature = "serde")]
+#[test]
+fn tickless_driver_dispatches_every_drain_continuation_until_live_start() {
+    use crate::engine::fanout::{journal_bytes, UNBOUNDED_FANOUT_BYTE_BUDGET};
+    for (cap, budget) in [
+        (10_000, DRAIN_BUDGET),
+        (7, DRAIN_BUDGET),
+        (7, UNBOUNDED_FANOUT_BYTE_BUDGET),
+        (10_000, UNBOUNDED_FANOUT_BYTE_BUDGET),
+    ] {
+        let (mut engine, _) = expired_backlog(cap);
+        engine.set_fanout_byte_budget(budget);
+        let release = complete_one(&mut engine, 6_000);
+        let outs = drive_like_server(&mut engine, 6_000);
+        let mut removed = removed_count(&release);
+        let mut live: Vec<Key> = started(&release);
+        for out in &outs {
+            if budget == DRAIN_BUDGET {
+                assert!(journal_bytes(out) <= DRAIN_BUDGET, "cap={cap}");
+            }
+            // The drop cap plus the live successor's own removal.
+            assert!(removed_count(out) <= cap.saturating_add(1), "cap={cap}");
+            removed += removed_count(out);
+            live.extend(started(out));
+        }
+        assert_eq!(
+            removed as i64,
+            DRAIN_BACKLOG + 1,
+            "cap={cap} budget={budget}"
+        );
+        assert_eq!(live.len(), 1, "cap={cap} budget={budget}");
+        assert_eq!(n_of(&engine, live[0]), Some(Value::Int(-1)));
+        assert!(engine.state().pending_fanouts.is_empty());
+        assert!(engine.state().message_start_deferred.is_empty());
+    }
+}
+
+#[cfg(feature = "serde")]
+proptest::proptest! {
+    #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+    /// #3686: over random backlogs, record caps and byte budgets, every
+    /// command of the drain (the release and each continuation) stays within
+    /// the record cap and the byte budget (the live start runs alone in its
+    /// own forced-progress chunk), and the tickless driver always reaches the live start.
+    #[test]
+    fn deferred_drain_respects_budgets_and_reaches_live_start(
+        backlog in 0i64..40,
+        cap in 1usize..12,
+        budget in 4_096u64..12_288,
+    ) {
+        use crate::engine::fanout::journal_bytes;
+        let mut engine = deployed();
+        engine.set_fanout_cap(cap);
+        engine.set_fanout_byte_budget(budget);
+        engine.set_fanout_teardown_continuations(true);
+        engine.apply_command_at(publish("k", 0, 600_000), 1_000).unwrap();
+        for n in 1..=backlog {
+            engine.apply_command_at(publish("k", n, 3_000), 2_000).unwrap();
+        }
+        engine.apply_command_at(publish("k", -1, 600_000), 2_000).unwrap();
+        let release = complete_one(&mut engine, 6_000);
+        let outs = drive_like_server(&mut engine, 6_000);
+        let mut removed = removed_count(&release);
+        let mut live = started(&release);
+        proptest::prop_assert!(removed_count(&release) <= cap.saturating_add(1));
+        for out in &outs {
+            if started(out).is_empty() {
+                proptest::prop_assert!(journal_bytes(out) <= budget, "{} > {budget}", journal_bytes(out));
+                proptest::prop_assert!(removed_count(out) <= cap);
+            } else {
+                // The live start is forced progress (#3737): it runs in a
+                // fresh chunk that drops nothing else.
+                proptest::prop_assert_eq!(removed_count(out), 1);
+            }
+            removed += removed_count(out);
+            live.extend(started(out));
+        }
+        proptest::prop_assert_eq!(removed as i64, backlog + 1);
+        proptest::prop_assert_eq!(live.len(), 1);
+        proptest::prop_assert_eq!(n_of(&engine, live[0]), Some(Value::Int(-1)));
+        proptest::prop_assert!(engine.state().pending_fanouts.is_empty());
+    }
+}
+
+proptest::proptest! {
+    /// #3686: `admit_deferred_drop` composed with a command's pre-emitted
+    /// output, as the drain loop composes it. A chunk never exceeds the
+    /// record cap; its bytes exceed the budget only through the single forced
+    /// first drop of a fresh chunk (which must then progress); a releasing
+    /// command (not fresh) never exceeds it.
+    #[test]
+    fn admit_deferred_drop_composes_with_pre_emitted_output(
+        records in 0usize..8,
+        pre in 0u64..2_000,
+        costs in proptest::collection::vec(1u64..600, 0..16),
+        budget in proptest::option::of(0u64..3_000),
+        fresh in proptest::bool::ANY,
+    ) {
+        use crate::engine::message_start_lock::admit_deferred_drop;
+        let mut spent = pre;
+        let mut emitted = 0usize;
+        let mut forced = false;
+        for &cost in &costs {
+            if !admit_deferred_drop(records, emitted, spent, cost, budget, fresh) {
+                break;
+            }
+            if budget.is_some_and(|b| spent.saturating_add(cost) > b) {
+                proptest::prop_assert!(fresh && emitted == 0, "an unforced drop overshot");
+                forced = true;
+            }
+            spent = spent.saturating_add(cost);
+            emitted += 1;
+        }
+        proptest::prop_assert!(emitted <= records);
+        match budget {
+            Some(b) if !forced => proptest::prop_assert!(spent <= b.max(pre)),
+            Some(_) => proptest::prop_assert_eq!(emitted, 1),
+            None => proptest::prop_assert_eq!(emitted, records.min(costs.len())),
+        }
+        if fresh && records > 0 && !costs.is_empty() {
+            proptest::prop_assert!(emitted >= 1, "a fresh chunk must progress");
+        }
+    }
+}
