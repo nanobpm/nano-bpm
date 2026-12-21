@@ -3,7 +3,8 @@
 
 use super::{
     admit_announcement, admit_listener_start, admit_recipient, admit_record, admit_registration,
-    plan_chunk, plan_recipient_teardown, plan_scope_teardown_chunk, truncate, RecipientTeardown,
+    admit_teardown_start, plan_chunk, plan_recipient_teardown, plan_scope_teardown_chunk, truncate,
+    RecipientTeardown,
 };
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
@@ -241,4 +242,23 @@ fn announcement_stage_fits_the_budget() {
     }
     kani::cover!(taken > 0 && !admits);
     kani::cover!(!must_progress && taken == 0 && !admits);
+}
+
+/// #4034 review: `admit_teardown_start` is total, always lets the first
+/// recipient of a chunk start its scope teardown, and otherwise admits the
+/// start only when its fixed metadata fits what the chunk has left.
+#[kani::proof]
+fn teardown_start_metadata_fits_the_budget() {
+    let spent: u64 = kani::any();
+    let metadata: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let delivered: usize = kani::any();
+    let admits = admit_teardown_start(spent, metadata, budget, delivered);
+    if delivered == 0 {
+        assert!(admits);
+    } else {
+        assert!(admits == matches!(spent.checked_add(metadata), Some(t) if t <= budget));
+    }
+    kani::cover!(delivered > 0 && !admits);
+    kani::cover!(delivered > 0 && admits);
 }

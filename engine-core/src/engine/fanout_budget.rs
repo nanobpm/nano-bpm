@@ -236,6 +236,18 @@ pub fn admit_announcement(
     matches!(spent.checked_add(cost), Some(t) if t <= budget)
 }
 
+/// Whether a broadcast chunk starts a scope teardown whose fixed metadata
+/// (continuation record and replay fence) costs `metadata` bytes, having
+/// spent `spent` of `budget` on `delivered` recipients before it (#4034
+/// review). The first recipient of a chunk always starts it, so the
+/// teardown progresses; a later one must fit what is left. Total.
+pub fn admit_teardown_start(spent: u64, metadata: u64, budget: u64, delivered: usize) -> bool {
+    if delivered == 0 {
+        return true;
+    }
+    matches!(spent.checked_add(metadata), Some(t) if t <= budget)
+}
+
 /// How many of `len` candidates a truncating fan-out processes under `cap`
 /// (zero treated as one, like [`plan_chunk`]). Total.
 pub fn truncate(len: usize, cap: usize) -> usize {

@@ -706,6 +706,23 @@ impl Engine {
                 // itself is oversized on its own): chunking could never make
                 // progress, so the trigger goes, alone in its chunk, like an
                 // oversized member of a scope chunk (#3559 review).
+                // #4034 review: a staged scope teardown's fixed metadata (its
+                // record and the replay fence) is admitted against what the
+                // chunk has left; a later recipient whose start no longer
+                // fits is deferred, first in a fresh chunk.
+                let plan = if plan == fanout_budget::RecipientTeardown::ChunkTeardown
+                    && !fanout_budget::admit_teardown_start(
+                        pending.spent,
+                        scope.as_ref().map_or(0, |s| {
+                            self.scope_teardown_start_bytes(s, subscription_key, pending.signal_key)
+                        }),
+                        self.fanout_byte_budget,
+                        pending.delivered,
+                    ) {
+                    fanout_budget::RecipientTeardown::Defer
+                } else {
+                    plan
+                };
                 let plan = if plan == fanout_budget::RecipientTeardown::ChunkTeardown
                     && roots.is_empty()
                     && scope.as_ref().is_none_or(|(instance_key, _, members, _)| {
@@ -936,7 +953,7 @@ impl Engine {
         // Unmarked entry (#3698): the previous release's emission — the calls
         // are added to the teardown's own `announced`, re-recorded at its
         // key, with no stage and no fence.
-        let staged = self.scope_teardown_stages;
+        let staged = self.staged_scope_teardowns();
         if staged && scope.is_some() {
             // Containers still to announce (#3698) may hold these calls:
             // their stages go first, so no call is announced ahead of them.
@@ -1351,6 +1368,41 @@ impl Engine {
         self.stage_scope_announcements(log, subscription_key, template, &containers, spent, false);
     }
 
+    /// The fixed bytes starting a staged scope teardown for
+    /// `subscription_key` journals before any container is announced
+    /// (#4034 review): its record with nothing `announced` and the replay
+    /// fence when this partition has none yet. Zero when the teardown is
+    /// already recorded or not staged (the unmarked emission is unbudgeted).
+    fn scope_teardown_start_bytes(
+        &self,
+        scope: &(Key, Key, Vec<Key>, bool),
+        subscription_key: Key,
+        signal_key: Key,
+    ) -> u64 {
+        if !self.staged_scope_teardowns()
+            || self.state.pending_fanouts.contains_key(&subscription_key)
+        {
+            return 0;
+        }
+        let (instance_key, scope_eik, _, _) = scope;
+        let record = Event::FanoutContinuationRecorded {
+            partition: self.partition_id,
+            key: subscription_key,
+            continuation: state::FanoutContinuation::ScopeTeardown {
+                instance_key: *instance_key,
+                scope_element_instance_key: *scope_eik,
+                subscription_key,
+                signal_key,
+                operation_reference: self.operation_reference,
+                announced: Vec::new(),
+            },
+        };
+        let fence = self
+            .scope_stage_fence(*instance_key)
+            .map_or(0, |f| self.emission_bytes(&f));
+        self.emission_bytes(&record).saturating_add(fence)
+    }
+
     /// Journals the `ElementTerminating` of the leading `containers` that
     /// fit the byte budget (#3698), parent first, then the
     /// [`state::FanoutContinuation::ScopeTeardown`] `template` at `key`
@@ -1379,7 +1431,7 @@ impl Engine {
         };
         // Unmarked entry: the previous release announced every container at
         // once, unbudgeted and unfenced.
-        let (budget, fence) = if self.scope_teardown_stages {
+        let (budget, fence) = if self.staged_scope_teardowns() {
             (
                 self.fanout_byte_budget,
                 self.scope_stage_fence(instance_key),
@@ -1444,6 +1496,16 @@ impl Engine {
             .collect()
     }
 
+    /// Whether scope teardowns use the staged announcement semantics
+    /// (#3698): under a marked entry, or once this partition's journal
+    /// carries the replay fence (#4034 review). A teardown started staged
+    /// stays staged when a later entry arrives unmarked (an unreachable
+    /// peer closed the capability gate), and a pre-#3698 build can no
+    /// longer read the partition anyway, so nothing is gained by reverting.
+    fn staged_scope_teardowns(&self) -> bool {
+        self.scope_teardown_stages || self.state.scope_teardown_staged
+    }
+
     /// The [`Event::ScopeTeardownStaged`] replay fence (#3698) to journal
     /// before a scope-teardown record written under the staged semantics,
     /// unless this partition's journal already carries it: written once per
@@ -1488,7 +1550,7 @@ impl Engine {
         let scope = (instance_key, scope_eik, members, clears_compensation);
         let outstanding = self.outstanding_scope_announcements(&scope);
         let (instance_key, _, members, clears_compensation) = scope;
-        if self.scope_teardown_stages && !outstanding.is_empty() {
+        if self.staged_scope_teardowns() && !outstanding.is_empty() {
             let Some(template) = self.state.pending_fanouts.get(&key).cloned() else {
                 return;
             };

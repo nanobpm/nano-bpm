@@ -2872,3 +2872,137 @@ fn a_staged_teardown_journals_its_replay_fence_once() {
     let replayed = Engine::replay(log.iter().cloned());
     assert!(replayed.scope_teardown_stages_required());
 }
+
+/// #4034 review: a staged teardown started under a marked entry keeps its
+/// staged semantics when a later `ContinueFanout` arrives unmarked (an
+/// unreachable peer closed the capability gate): every outstanding
+/// container is still announced before any member is terminated.
+#[test]
+fn an_unmarked_resume_keeps_a_staged_teardown_staged() {
+    const BUDGET: u64 = 8 * 1024;
+    for def in [sibling_containers(true), sibling_containers(false)] {
+        let mut engine = Engine::new();
+        engine.set_fanout_cap(4);
+        engine.set_fanout_byte_budget(BUDGET);
+        engine.set_fanout_teardown_continuations(true);
+        engine.set_scope_teardown_stages(true);
+        let mut log = Vec::new();
+        log.extend(engine.apply_command(Command::DeployProcess(def)).unwrap());
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with(
+                    "await-signal",
+                    BTreeMap::new(),
+                ))
+                .unwrap(),
+        );
+        let first = engine.apply_command(broadcast(&BTreeMap::new())).unwrap();
+        assert!(first_announcing_command(std::slice::from_ref(&first)) <= SIBLINGS);
+        log.extend(first);
+        engine.set_scope_teardown_stages(false);
+        let mut commands = Vec::new();
+        continue_all(&mut engine, &mut commands);
+        for out in &commands {
+            log.extend(out.iter().cloned());
+        }
+        let first_cancel = log
+            .iter()
+            .position(|e| matches!(e, Event::UserTaskCanceled { .. }))
+            .unwrap();
+        let announced_before = log[..first_cancel]
+            .iter()
+            .filter(|e| matches!(e, Event::ElementTerminating { .. }))
+            .count();
+        assert!(
+            announced_before >= SIBLINGS,
+            "every container is announced before a member is terminated ({announced_before})"
+        );
+        assert!(engine.state().pending_fanouts.is_empty());
+        for out in &commands {
+            assert!(bytes_without_continuation(out) <= 2 * BUDGET);
+        }
+    }
+}
+
+/// #4034 review: a chunk whose earlier recipients nearly exhaust its byte
+/// budget does not start a staged scope teardown whose fixed metadata (the
+/// continuation record and the replay fence) no longer fits: the oversized
+/// recipient is deferred, first in a fresh chunk, so the chunk stays within
+/// its budget and the teardown still completes.
+#[test]
+fn teardown_metadata_is_admitted_against_what_the_chunk_has_left() {
+    let small = ProcessBuilder::new("small")
+        .start_event("start")
+        .user_task("work")
+        .end_event("end")
+        .end_event("after")
+        .connect("start", "work")
+        .connect("work", "end")
+        .connect("sig", "after")
+        .signal_boundary_event("sig", "work", "all-clear")
+        .build()
+        .unwrap();
+    let mut overshoots = Vec::new();
+    for smalls in 1..=3usize {
+        for budget in (2048u64..6144).step_by(128) {
+            let mut engine = Engine::new();
+            engine.set_fanout_cap(64);
+            engine.set_fanout_byte_budget(budget);
+            engine.set_fanout_teardown_continuations(true);
+            engine.set_scope_teardown_stages(true);
+            engine
+                .apply_command(Command::DeployProcess(small.clone()))
+                .unwrap();
+            engine
+                .apply_command(Command::DeployProcess(sibling_containers(true)))
+                .unwrap();
+            for _ in 0..smalls {
+                engine
+                    .apply_command(Command::create_instance_with("small", BTreeMap::new()))
+                    .unwrap();
+            }
+            engine
+                .apply_command(Command::create_instance_with(
+                    "await-signal",
+                    BTreeMap::new(),
+                ))
+                .unwrap();
+            let commands = drive_rounds(&mut engine, &BTreeMap::new());
+            for out in &commands {
+                let delivered = correlated(out) > 0;
+                let starts = out.iter().any(|e| {
+                    matches!(e, Event::ScopeTeardownStaged { .. })
+                        || matches!(
+                            e,
+                            Event::FanoutContinuationRecorded {
+                                continuation: crate::state::FanoutContinuation::ScopeTeardown { .. },
+                                ..
+                            }
+                        )
+                });
+                // The broadcast's own continuation record carries it to the
+                // next chunk and is exempt, as everywhere else.
+                let charged: Vec<Event> =
+                    out.iter()
+                        .filter(|e| {
+                            !matches!(
+                                e,
+                                Event::FanoutContinuationRecorded {
+                                    continuation:
+                                        crate::state::FanoutContinuation::SignalBroadcast { .. },
+                                    ..
+                                }
+                            )
+                        })
+                        .cloned()
+                        .collect();
+                if delivered && starts && journal_bytes(&charged) > budget {
+                    overshoots.push((smalls, budget, journal_bytes(&charged)));
+                }
+            }
+            assert!(engine.state().pending_fanouts.is_empty());
+            assert_eq!(correlated(&commands.concat()), smalls + 1);
+        }
+    }
+    assert!(overshoots.is_empty(), "{overshoots:?}");
+}

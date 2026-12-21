@@ -1,6 +1,6 @@
 use super::{
-    admit_listener_start, admit_recipient, admit_record, admit_registration, plan_chunk,
-    share_tick_budget, truncate, Chunk, TICK_SOURCES,
+    admit_listener_start, admit_recipient, admit_record, admit_registration, admit_teardown_start,
+    plan_chunk, share_tick_budget, truncate, Chunk, TICK_SOURCES,
 };
 
 /// Reference: the chunk spelled out with iterator adaptors, over the same
@@ -314,4 +314,12 @@ fn admit_announcement_fits_or_progresses() {
             }
         }
     }
+}
+
+#[test]
+fn admit_teardown_start_lets_the_first_recipient_go_and_bounds_later_ones() {
+    assert!(admit_teardown_start(0, u64::MAX, 10, 0));
+    assert!(admit_teardown_start(4, 6, 10, 1));
+    assert!(!admit_teardown_start(5, 6, 10, 1));
+    assert!(!admit_teardown_start(u64::MAX, 1, u64::MAX, 2));
 }
