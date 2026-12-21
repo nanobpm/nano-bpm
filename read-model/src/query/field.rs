@@ -77,6 +77,46 @@ pub struct ResourceDecl {
     /// The unique INTEGER key column; the keyset tie-breaker.
     pub key_column: &'static str,
     pub fields: &'static [FieldDecl],
+    /// Literal guards that let SQLite use a partial index (see
+    /// [`LiteralGuard`]).
+    pub guards: &'static [LiteralGuard],
+}
+
+/// A redundant literal `WHERE` term the compiler adds when it is implied.
+///
+/// Filter values are bound parameters, and SQLite can only use a partial
+/// index when the query's `WHERE` provably implies the index's predicate,
+/// which it never proves through a `?`. When an `=`/`IN` predicate on
+/// `field` uses only values in `values`, the compiler also emits
+/// [`LiteralGuard::sql`] (`column IN (v, …)`). The bound values already imply
+/// that term, so results are unchanged, and a partial index declared with the
+/// same predicate becomes usable (#3978: open-state job searches read the
+/// open jobs, not every job ever completed).
+#[derive(Clone, Copy, Debug)]
+pub struct LiteralGuard {
+    /// The declared field (by name) the guard applies to.
+    pub field: &'static str,
+    /// The integer values the guard covers.
+    pub values: &'static [i64],
+}
+
+impl LiteralGuard {
+    /// The literal term, `column IN (v1, v2, …)`, for `column` (the field's
+    /// declared column). A partial index serving this guard must use exactly
+    /// this string as its `where_clause`.
+    pub fn sql(&self, column: &str) -> String {
+        let vs: Vec<String> = self.values.iter().map(i64::to_string).collect();
+        format!("{column} IN ({})", vs.join(", "))
+    }
+
+    /// Whether `values` are all integers inside the guard's set (and there
+    /// is at least one), so the literal term is implied by them.
+    pub fn implied_by(&self, values: &[Value]) -> bool {
+        !values.is_empty()
+            && values
+                .iter()
+                .all(|v| matches!(v, Value::Int(i) if self.values.contains(i)))
+    }
 }
 
 impl ResourceDecl {

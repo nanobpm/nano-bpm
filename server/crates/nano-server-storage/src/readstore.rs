@@ -1923,6 +1923,7 @@ mod tests {
                     sortable: false,
                 },
             ],
+            guards: &[],
         };
         let base = QuerySpec {
             limit: 10,

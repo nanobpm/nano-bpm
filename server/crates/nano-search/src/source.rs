@@ -189,6 +189,7 @@ mod tests {
             ops: &[Op::Eq],
             sortable: true,
         }],
+        guards: &[],
     };
 
     /// The ADR 0073 phase-1 read is reachable through the shared source

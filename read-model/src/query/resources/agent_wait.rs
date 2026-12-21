@@ -97,6 +97,7 @@ pub const AGENT_INSTANCES: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    guards: &[],
 };
 
 /// The family's searchable resources.
