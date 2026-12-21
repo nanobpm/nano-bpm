@@ -6000,6 +6000,32 @@ fn collect_replica_exporting_phases(
     reads.into_iter().collect()
 }
 
+/// Awaits one local engine read of partition `p`'s exporting phase within
+/// `bound` (#3740 review): a dead actor (`None`) and a live but stalled one
+/// (deadline) are both 503, like an unreachable remote replica.
+async fn bounded_exporting_read<T, F>(
+    p: u64,
+    bound: std::time::Duration,
+    read: F,
+) -> Result<T, (u16, String)>
+where
+    F: std::future::Future<Output = Option<Result<T, (u16, String)>>>,
+{
+    match tokio::time::timeout(bound, read).await {
+        Ok(Some(r)) => r,
+        Ok(None) => Err((
+            503,
+            format!("exporting status unavailable: partition {p} engine is unavailable"),
+        )),
+        Err(_) => Err((
+            503,
+            format!(
+                "exporting status unavailable: partition {p} engine did not answer within {bound:?}"
+            ),
+        )),
+    }
+}
+
 /// Whether a hard pause carries a revision its acknowledgement can identify
 /// (#3448 review): the exporter's acknowledgement starts at 0, so a
 /// revision-0 pause would be confirmed before the exporter saw it.
@@ -36755,20 +36781,19 @@ impl ServerImpl {
         let caller = nano_server_storage::caller_scope::engine_caller();
         // `try_with`, not `with`: an engine actor that dies mid-recovery must
         // surface as 503, never unwind the HTTP request or peer reader.
-        let read = handle
-            .try_with(move |j| {
+        // Bounded like the remote replica read (`PeerLink::request_within`):
+        // a live but stalled actor answers 503, never hangs the caller.
+        let read = bounded_exporting_read(
+            p,
+            nano_server_raft::peer::exporting_phase_timeout(None),
+            handle.try_with(move |j| {
                 j.engine()
                     .authorized_exporting_phase(caller.as_ref())
                     .map(|phase| (phase, j.engine().exporting_revision()))
                     .map_err(|e| (e.problem_kind().status(), e.to_string()))
-            })
-            .await
-            .unwrap_or_else(|| {
-                Err((
-                    503,
-                    format!("exporting status unavailable: partition {p} engine is unavailable"),
-                ))
-            })?;
+            }),
+        )
+        .await?;
         let acked = self.store.export_signals(p).map(|s| s.paused_ack());
         exporting_status_confirmed(p, read.0, read.1, acked)
     }
