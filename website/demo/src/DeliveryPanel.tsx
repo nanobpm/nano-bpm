@@ -13,7 +13,7 @@ const release = [
   ['integrate','Update the app','The integration agent merges both dependencies. A requested fix repeats only this branch.'],
   ['app-published','App release','Wait for the new app build before testing its performance.'],
   ['perf-test','Test import speed','Compare import speed with the last release. A slowdown goes to you for a decision.'],
-  ['review-regression','Ask you if imports slow down','Accept the slowdown or send the app back for a fix and another test.'],
+  ['review-regression','Inbox: review any slowdown','Accept the slowdown or send the app back for a fix and another test.'],
 ];
 const review = [
   ['changeset','Read the diff','Collect the changed files and prepare a shared changeset.'],
@@ -21,7 +21,7 @@ const review = [
   ['triage','Merge findings','Combine duplicate comments so each issue is handled once.'],
   ['challenge','Challenge each','A second agent tries to disprove each finding before any code is changed.'],
   ['fix','Repair & repeat','Fix confirmed problems and rerun review. An ambiguous API change comes back to you.'],
-  ['escalate','Ask you about breaking changes','Decide whether to preserve compatibility or accept the caller risk.'],
+  ['escalate','Inbox: review breaking changes','Decide whether to preserve compatibility or accept the caller risk.'],
 ];
 
 // Illustrative investigation of the two scenarios, not a live repo scan.
@@ -132,7 +132,7 @@ export function DeliveryPanel() {
     }
   }, [needsDecision, offerReplay]);
   const playback = <div className="playback">
-    <div aria-live="polite" className="now">{error ? 'Could not run this project. Reset to try again.' : frame?.done ? frame.accepted ? 'Completed with the risk accepted. No further fixes ran.' : shipping ? 'Delivered. Import performance is back within 2% of the previous release.' : 'Review clean. The branch is ready to merge.' : needsDecision ? <a href="#delivery-decision">The fleet is waiting. Review your choices ↓</a> : progress}</div>
+    <div aria-live="polite" className="now">{error ? 'Could not run this project. Reset to try again.' : frame?.done ? frame.accepted ? 'Completed with the risk accepted. No further fixes ran.' : shipping ? 'Delivered. Import performance is back within 2% of the previous release.' : 'Review clean. The branch is ready to merge.' : needsDecision ? <a href="#delivery-decision">This project needs a decision. Open your task inbox ↓</a> : progress}</div>
     <div className="controls">
       {!error && !frame && <button className="go" disabled={busy} onClick={start}>{busy ? 'Starting…' : 'Dispatch graph →'}</button>}
       {!error && running && <button onClick={() => pause(!paused)}>{paused ? 'Resume' : 'Pause'}</button>}
@@ -150,6 +150,7 @@ export function DeliveryPanel() {
         <button aria-pressed={technical} onClick={showDiagram}>Live BPMN</button>
         <small>{shipping ? 'Document imports' : 'Orders API'} · Same run, two views</small>
       </div>
+      <small>In Nano Workforce, you can close your terminal after dispatch. The fleet keeps working across machines.</small>
       {playback}
     </>}
     <div className="stage">
@@ -174,7 +175,9 @@ export function DeliveryPanel() {
         <div aria-live="polite">
           {notes.slice(0, count).map(([title, text]) => <p className="finding" key={title}><b>{title}</b>{text}</p>)}
           {!ready && <small>{spinner}{notes[count][0]}…</small>}
-          {ready && <p className="response"><b>Proposed plan</b>{shipping ? 'I’ll have two agents fix the parser and renderer in parallel. Once both packages are published, I’ll update the app and test import speed. If imports slow down, I’ll ask you how to proceed.' : 'I’ll have four agents review the API in parallel. I’ll combine their findings, verify the issues and run another review after the fixes. I’ll leave compatibility decisions to you.'}</p>}
+          {ready && <p className="response"><b>Proposed plan</b>{shipping
+            ? 'Two agents in the fleet can fix the parser and renderer in parallel. Once both packages are published, another agent updates the app and tests import speed. If imports slow down, Nano sends a decision to your task inbox.'
+            : 'Four agents in the fleet can review the API in parallel. Other agents combine the findings, verify issues and make fixes before the next review. If a change could break a client, Nano sends a decision to your task inbox.'}</p>}
         </div>
         {ready && <button className="go" onClick={() => setPhase('graph')}>Review delivery graph →</button>}
       </div>}
@@ -204,7 +207,7 @@ export function DeliveryPanel() {
       </div>
     </div>
     {needsDecision && <div ref={nextAction} id="delivery-decision" className="decision" role="group" aria-labelledby="decision-title" tabIndex={-1}>
-      <strong id="decision-title">Your decision</strong>
+      <strong id="decision-title">Task inbox · {shipping ? 'Document imports' : 'Orders API'}</strong>
       <p>{shipping ? 'Imports are 18% slower at the 99th percentile. Fix and retest, or accept the slowdown?' : 'A mobile client still uses the old API. Keep it working or accept the breaking change?'}</p>
       <div className="controls">
         <button className="go" disabled={busy} onClick={() => { pause(false); void step('fix'); }}>{shipping ? 'Fix & retest' : 'Keep compatibility'}</button>
@@ -223,7 +226,7 @@ export function DeliveryPanel() {
     {!frame && phase === 'graph' && playback}
     {!frame && phase === 'graph' && !error && <div className="pick"><button disabled={busy} onClick={() => { select(''); setPhase('investigation'); }}>← Review findings</button></div>}
     {frame && <details><summary>Execution history · {frame.events.length}</summary><ol>{frame.events.map((text,i) => <li key={i}>{text}</li>)}</ol></details>}
-    <small>Simulated investigation, agents and releases · Real process engine on dispatch</small>
+    <small>This demo runs in your browser with a real process engine and a simulated fleet and task inbox.</small>
     {!frame && <div className="pick"><button disabled={busy} onClick={() => {reset(); choose(shipping ? 'review' : 'ship');}}>Try another request: {shipping ? 'Review an API' : 'Fix document imports'}</button></div>}
   </div>;
 }
