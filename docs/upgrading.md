@@ -26,6 +26,26 @@ in Camunda 8.10. Upgrade workers (including `c8ctl-plugin-nano`) to a release
 that reads `jobLeaseToken` before upgrading the gateway. The legacy `leaseToken`
 request field on job commands is still accepted.
 
+## Cluster version 20: process id on canonical message subscriptions (#3927)
+
+The release that ships #3927 bumps the supported cluster version to **20**
+(`CLUSTER_VERSION_SUBSCRIPTION_PROCESS_ID`, capability
+`subscription-process-id-v1`). A message subscription whose canonical copy
+lives on another partition records the subscribing process id, so a
+synchronous correlation is authorized against a process-scoped grant.
+
+- **While any member lacks the capability**, the leader keeps the process id
+  off every routed subscription opening, so all replicas journal the same
+  bytes.
+- **Once every member advertises it**, the leader marks its entries and they
+  carry cluster version 20, as does any open that carries a process id.
+- **Once a partition has recorded a process id** (live, from a retained log or
+  from a snapshot alone), the node keeps requiring the capability from every
+  peer, even after the subscription closes.
+
+After the first such entry commits, a previous-release binary refuses to
+start on that log instead of dropping the id. Roll the whole cluster forward.
+
 ## Cluster version 19: ordered configuration distribution (#3606)
 
 The release that ships #3606 bumps the supported cluster version to **19**
