@@ -2262,6 +2262,11 @@ impl PeerSet {
         }
     }
 
+    /// Whether cluster node `id` is an observer (ADR 0072).
+    pub fn is_observer(&self, id: u32) -> bool {
+        self.topology.is_observer(id)
+    }
+
     /// Records that this node's replicated state now depends on `feature`
     /// (#1661). One-way: from now on every outbound dial (both lanes) is
     /// refused unless the peer advertises it, and any cached link to a peer

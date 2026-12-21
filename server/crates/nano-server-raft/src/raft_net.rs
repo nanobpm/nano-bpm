@@ -876,6 +876,7 @@ impl RaftTransport for PeerTransport {
             // workers so it neither stalls the other partitions' replication
             // tasks sharing the worker nor is itself delayed by them.
             let kind = req.kind();
+            let permits_process_ids = observer_requires_subscription_process_id(&req);
             // Stage timers record on drop too (#1933 review): openraft drops
             // this future on the AppendEntries deadline, and those misses
             // must land in the series as `outcome="cancelled"`.
@@ -891,6 +892,21 @@ impl RaftTransport for PeerTransport {
                     .await
                     .map_err(|e| TransportError(e.to_string())),
             )?;
+            // #3927 review: observers are excluded from the withhold gate, so
+            // an entry the leader did NOT withhold ids for may emit an
+            // id-bearing opening from ANY command (e.g. a CreateInstance). A
+            // legacy observer would journal id-less bytes for it; refuse to
+            // ship such an entry to an observer lacking the capability.
+            if self.peers.is_observer(target as u32)
+                && permits_process_ids
+                && !link
+                    .supports(nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID)
+            {
+                return Err(TransportError(format!(
+                    "observer {target} lacks {}: refusing an entry that permits subscription process ids",
+                    nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID
+                )));
+            }
             let rtt_timer = crate::metrics::RaftRpcStageTimer::start("leader", "round_trip");
             let result = rtt_timer.finish(
                 link.raft_rpc(partition, rpc, compressed)
@@ -935,6 +951,23 @@ impl RaftTransport for PeerTransport {
 /// (#1661). Single canonical mapping from log content to wire requirement.
 /// Includes the model-shape capabilities (#2750) of every process
 /// definition a deploy or install entry carries.
+/// Whether `req` carries an entry whose subscription-process-id emission the
+/// leader did not withhold (#3927 review). Applying any such command may emit
+/// an id-bearing opening, so a peer outside the withhold gate (an observer)
+/// must advertise `subscription-process-id-v1` to receive it.
+pub fn observer_requires_subscription_process_id(req: &RaftRpcRequest) -> bool {
+    let RaftRpcRequest::AppendEntries(r) = req else {
+        return false;
+    };
+    r.entries.iter().any(|entry| match &entry.payload {
+        openraft::EntryPayload::Normal(batch) => batch
+            .items
+            .iter()
+            .any(|item| !item.subscription_process_id_withheld),
+        _ => false,
+    })
+}
+
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     required_features_for_with(
         req,
@@ -2074,6 +2107,52 @@ mod codec_tests {
             vec![nano_falcon_protocol::cluster_join::FEATURE_START_ADMISSION_SHED]
         );
         assert!(required_features_for(&req(false)).is_empty());
+    }
+
+    /// #3927 review: observers sit outside the withhold gate, so an entry
+    /// the leader did not withhold ids for (any command: a source-side
+    /// CreateInstance may emit an id-bearing opening) must not reach a
+    /// legacy observer. A withheld entry, a non-append request and an empty
+    /// append permit nothing.
+    #[test]
+    fn a_non_withheld_entry_requires_the_capability_on_an_observer() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let item = |withheld: bool| {
+            let mut c = crate::raft::ReplicatedCommand::new(
+                Command::SetLenientCompletion { lenient: true },
+                0,
+            );
+            c.subscription_process_id_withheld = withheld;
+            c
+        };
+        let req = |items: Vec<crate::raft::ReplicatedCommand>| {
+            let entries = if items.is_empty() {
+                Vec::new()
+            } else {
+                vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(items)),
+                }]
+            };
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries,
+                leader_commit: None,
+            })
+        };
+        assert!(observer_requires_subscription_process_id(&req(vec![item(
+            false
+        )])));
+        assert!(observer_requires_subscription_process_id(&req(vec![
+            item(true),
+            item(false)
+        ])));
+        assert!(!observer_requires_subscription_process_id(&req(vec![
+            item(true)
+        ])));
+        assert!(!observer_requires_subscription_process_id(&req(Vec::new())));
     }
 
     /// #3595: an open carrying the subscribing instance's process id never
