@@ -339,6 +339,8 @@ struct ForgetFaultInjection {
     /// Signalled after each write-driven `PASSIVE` pass and before the
     /// tail catch-up, so a test can commit an overlapping write there (#3188).
     after_passive: Mutex<Option<Sender<()>>>,
+    /// Largest uncheckpointed gap the locked catch-up pass was left to copy.
+    max_locked_gap: std::sync::atomic::AtomicI64,
 }
 
 #[cfg(test)]
@@ -1159,34 +1161,7 @@ impl VarSpillStore {
                             // the worker's own connection, never under `conn`, so
                             // foreground spills and rehydrations do not wait on
                             // its page copy and fsync.
-                            let mut result = Self::passive_checkpoint(&checkpointer);
-                            // A snapshot reader on another connection can cap a
-                            // pass and finish moments later, so re-run unlocked
-                            // passes while they make progress: the bulk copy
-                            // and fsync stay off the actor mutex.
-                            let mut passes = 1;
-                            while passes < UNLOCKED_PASSIVE_PASSES {
-                                let Ok((frames, done)) = result else { break };
-                                if done >= frames {
-                                    break;
-                                }
-                                let next = Self::passive_checkpoint(&checkpointer);
-                                let progressed = matches!(next, Ok((_, d)) if d > done);
-                                result = next;
-                                passes += 1;
-                                if !progressed {
-                                    break;
-                                }
-                            }
-                            #[cfg(test)]
-                            if let Some(tx) = injection
-                                .after_passive
-                                .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .as_ref()
-                            {
-                                let _ = tx.send(());
-                            }
+                            //
                             // A write that began before PASSIVE finished and
                             // committed after it leaves an uncheckpointed tail,
                             // and SQLite only restarts the WAL when it is fully
@@ -1194,19 +1169,57 @@ impl VarSpillStore {
                             // WAL without bound, so copy that tail with the
                             // in-process writers excluded: holding `conn` makes
                             // the backfill complete and lets the next write
-                            // restart the WAL. The tail may only appear after
-                            // the unlocked passes return, so the locked pass runs
-                            // whenever the remaining gap is a short tail. A bulk
-                            // gap (a reader still pinning it) is deferred to the
-                            // next checkpoint instead of being copied under
-                            // `conn`, so foreground work never waits on it.
-                            let result = result.and_then(|(frames, done)| {
-                                if !locked_catch_up_allowed(frames, done) {
+                            // restart the WAL. A bulk gap (a reader still
+                            // pinning it) is deferred to the next checkpoint
+                            // instead of being copied under `conn`.
+                            //
+                            // The gap is measured before `conn` is taken, so a
+                            // large write can commit in between. `data_version`
+                            // is sampled before the last unlocked pass and again
+                            // under the lock: if any other connection committed,
+                            // the measured gap is stale, so the lock is released
+                            // and the unlocked passes rerun (bounded), keeping
+                            // bulk copies off `conn`.
+                            let result = (|| -> rusqlite::Result<()> {
+                                let mut attempt = 0;
+                                loop {
+                                    let version = Self::data_version(&checkpointer)?;
+                                    let (frames, done) = Self::unlocked_passive(&checkpointer)?;
+                                    #[cfg(test)]
+                                    if attempt == 0
+                                        && let Some(tx) = injection
+                                            .after_passive
+                                            .lock()
+                                            .unwrap_or_else(|e| e.into_inner())
+                                            .as_ref()
+                                    {
+                                        let _ = tx.send(());
+                                    }
+                                    if !locked_catch_up_allowed(frames, done) {
+                                        return Ok(());
+                                    }
+                                    let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                                    if Self::data_version(&checkpointer)? != version {
+                                        drop(guard);
+                                        attempt += 1;
+                                        if attempt >= LOCKED_CATCH_UP_ATTEMPTS {
+                                            return Ok(());
+                                        }
+                                        continue;
+                                    }
+                                    let (after_frames, _) =
+                                        Self::passive_checkpoint(&checkpointer)?;
+                                    drop(guard);
+                                    #[cfg(test)]
+                                    injection.max_locked_gap.fetch_max(
+                                        after_frames.saturating_sub(done),
+                                        Ordering::Relaxed,
+                                    );
+                                    #[cfg(not(test))]
+                                    let _ = after_frames;
                                     return Ok(());
                                 }
-                                let _guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-                                Self::passive_checkpoint(&checkpointer).map(|_| ())
-                            });
+                            })();
                             if let Err(err) = result {
                                 Self::fail_worker(&faults, &rx, &err, Vec::new());
                                 break 'drain;
@@ -1220,6 +1233,31 @@ impl VarSpillStore {
             tx: Some(tx),
             handle: Some(handle),
         }
+    }
+
+    /// `PASSIVE` passes on `checkpointer` without `conn`, rerun while a pass
+    /// makes progress (a snapshot reader on another connection can cap a pass
+    /// and finish moments later), up to [`UNLOCKED_PASSIVE_PASSES`].
+    fn unlocked_passive(checkpointer: &Connection) -> rusqlite::Result<(i64, i64)> {
+        let (mut frames, mut done) = Self::passive_checkpoint(checkpointer)?;
+        let mut passes = 1;
+        while passes < UNLOCKED_PASSIVE_PASSES && done < frames {
+            let (f, d) = Self::passive_checkpoint(checkpointer)?;
+            passes += 1;
+            let progressed = d > done;
+            frames = f;
+            done = d;
+            if !progressed {
+                break;
+            }
+        }
+        Ok((frames, done))
+    }
+
+    /// `PRAGMA data_version` on `checkpointer`: changes whenever another
+    /// connection commits (#3188).
+    fn data_version(checkpointer: &Connection) -> rusqlite::Result<i64> {
+        checkpointer.query_row("PRAGMA data_version", [], |r| r.get(0))
     }
 
     /// One `PASSIVE` checkpoint on `checkpointer`, returning the WAL's frame
@@ -2071,6 +2109,10 @@ const UNLOCKED_PASSIVE_PASSES: u32 = 4;
 /// holding the actor mutex (#3188). A larger gap is bulk work a reader is still
 /// pinning, and is left to the next checkpoint's unlocked passes.
 const LOCKED_CATCH_UP_MAX_FRAMES: i64 = 256;
+
+/// How many times the locked catch-up retries after another connection
+/// committed between measuring the gap and taking `conn` (#3188).
+const LOCKED_CATCH_UP_ATTEMPTS: u32 = 3;
 
 /// Whether the locked catch-up pass may run after unlocked passes left
 /// `frames - backfilled` frames uncopied (#3188).
@@ -3329,6 +3371,55 @@ mod tests {
         assert!(
             frames < 30,
             "WAL holds {frames} frames after {rounds} overlapped checkpoints"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn locked_catch_up_never_copies_a_bulk_write_committed_after_measuring() {
+        // #3188 review: the gap is measured before `conn` is taken, so a write
+        // larger than LOCKED_CATCH_UP_MAX_FRAMES can commit in between. The
+        // locked pass must never be left to copy it.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!(
+            "varspill-bulkoverlap-{}.sqlite",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&path);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 0, 100).unwrap();
+        store.ckpt_write_bytes = u64::MAX;
+        let (passed_tx, passed_rx) = std::sync::mpsc::channel();
+        *store.fault_injection.after_passive.lock().unwrap() = Some(passed_tx);
+        // ~2 MB in one transaction: far more than 256 4 KiB frames.
+        let payload = format!("\"{}\"", "x".repeat(2_000_000));
+        for round in 0..3_i64 {
+            {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("BEGIN").unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO spill (key, vars) VALUES (?1, ?2)",
+                    params![round, payload],
+                )
+                .unwrap();
+                store
+                    .forget
+                    .as_ref()
+                    .unwrap()
+                    .tx
+                    .as_ref()
+                    .unwrap()
+                    .send(ForgetMsg::Checkpoint)
+                    .unwrap();
+                passed_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+                conn.execute_batch("COMMIT").unwrap();
+            }
+            assert!(store.flush_forgets(), "forget worker alive");
+        }
+        let gap = store.fault_injection.max_locked_gap.load(Ordering::Relaxed);
+        assert!(
+            gap <= LOCKED_CATCH_UP_MAX_FRAMES,
+            "locked catch-up copied {gap} frames under the actor mutex"
         );
         drop(store);
         let _ = std::fs::remove_file(&path);
