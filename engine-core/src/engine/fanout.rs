@@ -1349,8 +1349,13 @@ impl Engine {
         // site journals it again. Staged within the byte budget (#3698):
         // this command announces the containers that fit what it has left;
         // the chunks announce the rest before they terminate any member.
-        let containers =
-            self.scope_teardown_announcements(instance_key, scope_eik, members, includes_scope);
+        let containers = self.scope_teardown_announcements(
+            instance_key,
+            scope_eik,
+            members,
+            includes_scope,
+            false,
+        );
         let template = state::FanoutContinuation::ScopeTeardown {
             instance_key,
             scope_element_instance_key: scope_eik,
@@ -1484,10 +1489,9 @@ impl Engine {
     /// container holding it.
     fn outstanding_scope_announcements(&self, scope: &(Key, Key, Vec<Key>, bool)) -> Vec<Key> {
         let (instance_key, scope_eik, members, includes_scope) = scope;
-        self.scope_teardown_announcements(*instance_key, *scope_eik, members, *includes_scope)
-            .into_iter()
-            .filter(|eik| !self.terminating_announced(*instance_key, *eik))
-            .collect()
+        // Filtered before any depth is computed (#4034 review): once every
+        // container is announced, a chunk walks no ancestor chain at all.
+        self.scope_teardown_announcements(*instance_key, *scope_eik, members, *includes_scope, true)
     }
 
     /// Whether scope teardowns use the staged announcement semantics
@@ -1542,9 +1546,14 @@ impl Engine {
         // no budget left to announce are announced first, one bounded
         // stage per chunk, before any member is terminated.
         let scope = (instance_key, scope_eik, members, clears_compensation);
-        let outstanding = self.outstanding_scope_announcements(&scope);
+        let staged = self.staged_scope_teardowns();
+        let outstanding = if staged {
+            self.outstanding_scope_announcements(&scope)
+        } else {
+            Vec::new()
+        };
         let (instance_key, _, members, clears_compensation) = scope;
-        if self.staged_scope_teardowns() && !outstanding.is_empty() {
+        if staged && !outstanding.is_empty() {
             let Some(template) = self.state.pending_fanouts.get(&key).cloned() else {
                 return;
             };
@@ -1634,13 +1643,17 @@ impl Engine {
     /// up front would put an unbounded record set in one command.
     /// Each such call is announced instead with its callee's registration
     /// (`start_call_teardown_continuations`, #3612 review).
+    /// With `outstanding_only`, containers whose `ElementTerminating` is
+    /// already journaled are dropped before their depth is computed.
     fn scope_teardown_announcements(
         &self,
         instance_key: Key,
         scope_eik: Key,
         members: &[Key],
         includes_scope: bool,
+        outstanding_only: bool,
     ) -> Vec<Key> {
+        let pending = |m: Key| !outstanding_only || !self.terminating_announced(instance_key, m);
         let member_set: BTreeSet<Key> = members.iter().copied().collect();
         let parents: BTreeSet<Key> = members
             .iter()
@@ -1661,12 +1674,12 @@ impl Engine {
         let mut containers: Vec<(usize, Key)> = members
             .iter()
             .copied()
-            .filter(|m| parents.contains(m))
+            .filter(|m| parents.contains(m) && pending(*m))
             .map(|m| (depth(m), m))
             .collect();
         containers.sort_unstable();
         let mut out = Vec::with_capacity(containers.len().saturating_add(1));
-        if includes_scope {
+        if includes_scope && pending(scope_eik) {
             out.push(scope_eik);
         }
         out.extend(containers.into_iter().map(|(_, m)| m));
