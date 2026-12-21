@@ -2680,6 +2680,14 @@ pub enum FanoutContinuation {
         /// command that clears it) every termination site skips the
         /// duplicate TERMINATING of these keys. Empty for a record written
         /// before the field existed.
+        ///
+        /// Staged within the byte budget (#3698): a record whose
+        /// `subscription_key` differs from its own key is an announcement
+        /// stage of the teardown keyed by that subscription. It carries only
+        /// the containers one later command announced (or the calls one
+        /// registration announced), runs no chunk and is cleared with its
+        /// teardown, so no single record or command grows with the number
+        /// of containers.
         #[cfg_attr(feature = "serde", serde(default))]
         announced: Vec<Key>,
     },

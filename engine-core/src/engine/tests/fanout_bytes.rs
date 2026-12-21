@@ -2132,12 +2132,17 @@ fn chunking_a_nested_scope_clears_its_compensation_state() {
 }
 
 /// The pending scope-teardown continuations of `engine`, keyed.
+/// The pending scope teardowns, without their announcement stages
+/// (#3698: recorded at a minted key, not at the subscription's).
 fn scope_teardown_keys(engine: &Engine) -> Vec<Key> {
     engine
         .state()
         .pending_fanouts
         .iter()
-        .filter(|(_, c)| matches!(c, crate::state::FanoutContinuation::ScopeTeardown { .. }))
+        .filter(|(k, c)| {
+            matches!(c, crate::state::FanoutContinuation::ScopeTeardown { subscription_key, .. }
+                if subscription_key == *k)
+        })
         .map(|(k, _)| *k)
         .collect()
 }
@@ -2523,5 +2528,192 @@ fn an_unregistered_callee_of_a_halted_scope_is_halted_between_chunks() {
         for eik in tasks {
             assert!(engine.element_is_halted(callee, eik), "{callee}/{eik}");
         }
+    }
+}
+
+/// Many sibling containers (#3698): `outer` holds [`SIBLINGS`] parallel
+/// sub-processes, each holding one user task. With `boundary`, an
+/// interrupting signal boundary on `outer`; otherwise an interrupting
+/// signal event sub-process on the process root.
+const SIBLINGS: usize = 120;
+
+fn sibling_containers(boundary: bool) -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .end_event("end")
+        .sub_process("outer", "outer_start")
+        .start_event("outer_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("outer_end")
+        .connect("start", "outer")
+        .connect("outer", "end")
+        .connect("outer_start", "fork")
+        .connect("join", "outer_end")
+        .contained_in("outer_start", "outer")
+        .contained_in("fork", "outer")
+        .contained_in("join", "outer")
+        .contained_in("outer_end", "outer");
+    for i in 0..SIBLINGS {
+        let (s, ss, se, t) = (
+            format!("s{i}"),
+            format!("s{i}_start"),
+            format!("s{i}_end"),
+            format!("s{i}_task"),
+        );
+        b = b
+            .sub_process(s.clone(), ss.clone())
+            .start_event(ss.clone())
+            .user_task(t.clone())
+            .end_event(se.clone())
+            .connect(ss.clone(), t.clone())
+            .connect(t.clone(), se.clone())
+            .connect("fork", s.clone())
+            .connect(s.clone(), "join")
+            .contained_in(s, "outer")
+            .contained_in(ss, format!("s{i}"))
+            .contained_in(t, format!("s{i}"))
+            .contained_in(se, format!("s{i}"));
+    }
+    if boundary {
+        b = b
+            .end_event("after")
+            .signal_boundary_event("sig", "outer", "all-clear")
+            .connect("sig", "after");
+    } else {
+        b = b
+            .event_sub_process(
+                "esp",
+                "esp_start",
+                crate::model::EventSubProcessTrigger::Signal {
+                    signal_name: "all-clear".into(),
+                },
+                true,
+            )
+            .start_event("esp_start")
+            .end_event("esp_end")
+            .connect("esp_start", "esp_end")
+            .contained_in("esp_start", "esp")
+            .contained_in("esp_end", "esp");
+    }
+    b.build().unwrap()
+}
+
+/// Red/green for #3698: a scope with many sibling CONTAINERS (not only many
+/// leaves). Their `ElementTerminating` announcements alone exceed the byte
+/// budget, so they are staged across commands: every command, its
+/// continuation records included, stays within the budget; each container
+/// is announced exactly once and before its first descendant's
+/// TERMINATING; every user task is cancelled once; replay rebuilds the
+/// same state.
+#[test]
+fn many_sibling_containers_stage_their_announcements_within_the_budget() {
+    const BUDGET: u64 = 8 * 1024;
+    for (shape, def) in [
+        (
+            "boundary on many sibling sub-processes",
+            sibling_containers(true),
+        ),
+        (
+            "event sub-process over many sibling sub-processes",
+            sibling_containers(false),
+        ),
+    ] {
+        let (engine, commands, log) = drive_teardown_with(&def, 1, BUDGET, 4, true, drive_rounds);
+        for out in &commands {
+            // Only the signal chunk's own continuation (which carries the
+            // broadcast payload to the next chunk) is outside the budget;
+            // the scope teardown's records are charged.
+            let kept: Vec<Event> = out
+                .iter()
+                .filter(|e| {
+                    !matches!(
+                        e,
+                        Event::FanoutContinuationRecorded {
+                            continuation: crate::state::FanoutContinuation::SignalBroadcast { .. },
+                            ..
+                        }
+                    )
+                })
+                .cloned()
+                .collect();
+            let bytes = measured_bytes(&kept);
+            assert!(
+                bytes <= BUDGET,
+                "{shape}: a command emitted {bytes} > budget {BUDGET} (metadata included)"
+            );
+        }
+        let announcing = commands
+            .iter()
+            .filter(|c| {
+                c.iter()
+                    .any(|e| matches!(e, Event::ElementTerminating { .. }))
+            })
+            .count();
+        assert!(announcing > 2, "{shape}: the announcements were staged");
+        let mut scope_of: BTreeMap<Key, Key> = BTreeMap::new();
+        let mut terminating: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        let mut terminated: BTreeMap<Key, Vec<usize>> = BTreeMap::new();
+        for (i, e) in log.iter().enumerate() {
+            match e {
+                Event::ElementActivating {
+                    element_instance_key,
+                    scope,
+                    ..
+                } => {
+                    scope_of.insert(*element_instance_key, *scope);
+                }
+                Event::ElementTerminating {
+                    element_instance_key,
+                    ..
+                } => terminating
+                    .entry(*element_instance_key)
+                    .or_default()
+                    .push(i),
+                Event::ElementTerminated {
+                    element_instance_key,
+                    ..
+                } => terminated.entry(*element_instance_key).or_default().push(i),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            terminating.keys().collect::<Vec<_>>(),
+            terminated.keys().collect::<Vec<_>>(),
+            "{shape}: each TERMINATING has its TERMINATED"
+        );
+        let mut nested = 0usize;
+        for (child, at) in &terminating {
+            assert_eq!(at.len(), 1, "{shape}: {child} TERMINATING once");
+            assert_eq!(
+                terminated[child].len(),
+                1,
+                "{shape}: {child} TERMINATED once"
+            );
+            let parent = scope_of.get(child).copied().unwrap_or(0);
+            let Some(parent_at) = terminating.get(&parent) else {
+                continue;
+            };
+            nested += 1;
+            assert!(
+                parent_at[0] < at[0],
+                "{shape}: parent {parent} before {child}"
+            );
+            assert!(terminated[child][0] < terminated[&parent][0], "{shape}");
+        }
+        assert!(nested >= 2 * SIBLINGS, "{shape}: the nesting was exercised");
+        let canceled = log
+            .iter()
+            .filter(|e| matches!(e, Event::UserTaskCanceled { .. }))
+            .count();
+        assert_eq!(canceled, SIBLINGS, "{shape}");
+        assert_eq!(correlated(&log), 1, "{shape}");
+        assert!(engine.state().pending_fanouts.is_empty(), "{shape}");
+        let replayed = Engine::replay(log.iter().cloned());
+        assert_eq!(replayed.state().instances, engine.state().instances);
+        assert_eq!(
+            replayed.state().pending_fanouts,
+            engine.state().pending_fanouts
+        );
     }
 }

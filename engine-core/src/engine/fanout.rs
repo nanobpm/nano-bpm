@@ -745,6 +745,7 @@ impl Engine {
                                     &scope,
                                     subscription_key,
                                     pending.signal_key,
+                                    pending.spent,
                                 );
                             }
                         }
@@ -919,16 +920,34 @@ impl Engine {
         // Parent before child (#3612 review): a call activity of a pending
         // scope teardown (keyed `scope_key`) is announced together with its
         // callee's registration — its `ElementTerminating` ahead of the
-        // callee's `ProcessInstanceTerminating` — and added to the
-        // continuation's `announced`, re-recorded once at the end, so no
-        // later site journals it again. Each admission is charged the
-        // re-record as it would be with that call added (record sizes only
-        // grow), so the last admission bounds what the chunk writes.
-        let mut scope = match self.state.pending_fanouts.get(&scope_key) {
+        // callee's `ProcessInstanceTerminating`. The calls announced here
+        // are recorded once at the end in an announcement stage of their
+        // own (#3698), so no later site journals them again and the
+        // teardown's record never grows. Each admission is charged that
+        // stage's record as it would be with that call added (record sizes
+        // only grow), so the last admission bounds what the chunk writes.
+        let scope = match self.state.pending_fanouts.get(&scope_key) {
             Some(c @ state::FanoutContinuation::ScopeTeardown { .. }) => Some(c.clone()),
             _ => None,
         };
-        let mut rerecord = false;
+        if scope.is_some() {
+            // Containers still to announce (#3698) may hold these calls:
+            // their stages go first, so no call is announced ahead of them.
+            let outstanding = self
+                .signal_recipient_scope(scope_key)
+                .is_some_and(|s| !self.outstanding_scope_announcements(&s).is_empty());
+            if outstanding {
+                return;
+            }
+        }
+        let mut stage_key: Option<Key> = None;
+        let mut stage = scope.clone().map(|mut c| {
+            if let state::FanoutContinuation::ScopeTeardown { announced, .. } = &mut c {
+                announced.clear();
+            }
+            c
+        });
+        let mut restage = false;
         for root in roots {
             let startable = self.state.instances.get(root).is_some_and(|i| {
                 matches!(
@@ -939,12 +958,12 @@ impl Engine {
             if !startable || self.cancel_is_pending(*root) {
                 continue;
             }
-            let call = self.unannounced_scope_call(scope.as_ref(), *root);
+            let call = self.unannounced_scope_call(scope.as_ref(), stage.as_ref(), *root);
             let mut cost = self.emission_bytes(&Event::ProcessInstanceTerminating {
                 instance_key: *root,
             }) + self.emission_bytes(&self.forced_teardown_fence(*root))
                 + self.emission_bytes(&self.cancel_continuation_record(*root, true));
-            let mut with_call = scope.clone();
+            let mut with_call = stage.clone();
             if let Some((call_eik, terminating)) = &call {
                 if let Some(state::FanoutContinuation::ScopeTeardown { announced, .. }) =
                     with_call.as_mut()
@@ -953,12 +972,14 @@ impl Engine {
                 }
                 cost = cost.saturating_add(self.emission_bytes(terminating));
             }
-            if rerecord || call.is_some() {
+            if restage || call.is_some() {
                 if let Some(c) = &with_call {
+                    // Sized at the widest key: the stage's key is minted
+                    // only once something is admitted.
                     cost = cost.saturating_add(self.emission_bytes(
                         &Event::FanoutContinuationRecorded {
                             partition: self.partition_id,
-                            key: scope_key,
+                            key: stage_key.unwrap_or(Key::MAX),
                             continuation: c.clone(),
                         },
                     ));
@@ -977,8 +998,11 @@ impl Engine {
             let from = log.len();
             if let Some((_, terminating)) = call {
                 self.emit(log, terminating);
-                scope = with_call;
-                rerecord = true;
+                stage = with_call;
+                restage = true;
+                if stage_key.is_none() {
+                    stage_key = Some(self.mint_key());
+                }
             }
             self.emit(
                 log,
@@ -990,12 +1014,12 @@ impl Engine {
             spent = spent.saturating_add(journal_bytes(log.get(from..).unwrap_or_default()));
             registered = registered.saturating_add(1);
         }
-        if let (true, Some(continuation)) = (rerecord, scope) {
+        if let (true, Some(key), Some(continuation)) = (restage, stage_key, stage) {
             self.emit(
                 log,
                 Event::FanoutContinuationRecorded {
                     partition: self.partition_id,
-                    key: scope_key,
+                    key,
                     continuation,
                 },
             );
@@ -1003,11 +1027,14 @@ impl Engine {
     }
 
     /// The call activity parking `callee`, when it is a member of the
-    /// pending scope teardown `scope` not yet announced (#3612 review): its
-    /// element instance and the `ElementTerminating` to journal.
+    /// pending scope teardown `scope` not yet announced (#3612 review) —
+    /// neither by a recorded stage nor by the `stage` this command is
+    /// building (#3698): its element instance and the `ElementTerminating`
+    /// to journal.
     fn unannounced_scope_call(
         &self,
         scope: Option<&state::FanoutContinuation>,
+        stage: Option<&state::FanoutContinuation>,
         callee: Key,
     ) -> Option<(Key, Event)> {
         let Some(state::FanoutContinuation::ScopeTeardown {
@@ -1018,10 +1045,15 @@ impl Engine {
         else {
             return None;
         };
+        let staged = |eik: Key| {
+            matches!(stage, Some(state::FanoutContinuation::ScopeTeardown { announced, .. })
+                if announced.contains(&eik))
+        };
         let child = self.state.instances.get(&callee)?;
         let call_eik = child.parent_element_instance_key?;
         if child.parent_process_instance_key != Some(*instance_key)
             || announced.contains(&call_eik)
+            || staged(call_eik)
             || self.terminating_announced(*instance_key, call_eik)
         {
             return None;
@@ -1258,6 +1290,7 @@ impl Engine {
         scope: &(Key, Key, Vec<Key>, bool),
         subscription_key: Key,
         signal_key: Key,
+        spent: u64,
     ) {
         if self.state.pending_fanouts.contains_key(&subscription_key) {
             return;
@@ -1267,34 +1300,113 @@ impl Engine {
             (*instance_key, *scope_eik, *includes_scope);
         // Parent before child (#3559 review): the chunks terminate the
         // innermost members first, so each container's TERMINATING is
-        // journaled now, ahead of every descendant's, and recorded so no
-        // later site journals it again. Emitted before the record: once it
-        // is pending, `emit` drops these keys' TERMINATING.
-        let announced =
+        // journaled ahead of every descendant's, and recorded so no later
+        // site journals it again. Staged within the byte budget (#3698):
+        // this command announces the containers that fit what it has left;
+        // the chunks announce the rest before they terminate any member.
+        let containers =
             self.scope_teardown_announcements(instance_key, scope_eik, members, includes_scope);
-        for eik in &announced {
+        let template = state::FanoutContinuation::ScopeTeardown {
+            instance_key,
+            scope_element_instance_key: scope_eik,
+            subscription_key,
+            signal_key,
+            operation_reference: self.operation_reference,
+            announced: Vec::new(),
+        };
+        self.stage_scope_announcements(log, subscription_key, template, &containers, spent, false);
+    }
+
+    /// Journals the `ElementTerminating` of the leading `containers` that
+    /// fit the byte budget (#3698), parent first, then the
+    /// [`state::FanoutContinuation::ScopeTeardown`] `template` at `key`
+    /// recording them as `announced`: every container's entry in the
+    /// record is charged with its announcement, so the continuation
+    /// metadata is budgeted too. Emitted before the record: once it is
+    /// pending, `emit` drops these keys' TERMINATING. With `must_progress`
+    /// at least one container is announced. Returns how many were.
+    fn stage_scope_announcements(
+        &mut self,
+        log: &mut Vec<Event>,
+        key: Key,
+        template: state::FanoutContinuation,
+        containers: &[Key],
+        spent: u64,
+        must_progress: bool,
+    ) -> usize {
+        let state::FanoutContinuation::ScopeTeardown { instance_key, .. } = template else {
+            return 0;
+        };
+        let partition = self.partition_id;
+        let record = |continuation: state::FanoutContinuation| Event::FanoutContinuationRecorded {
+            partition,
+            key,
+            continuation,
+        };
+        let mut spent = spent.saturating_add(self.emission_bytes(&record(template.clone())));
+        let mut staged: Vec<(Key, Event)> = Vec::new();
+        for eik in containers {
             let element_id = self
                 .element_id_of_instance(instance_key, *eik)
                 .unwrap_or_default();
             let [terminating, _] =
                 super::boundary::termination_events(instance_key, *eik, element_id);
-            self.emit(log, terminating);
+            // The key's decimal digits plus its separator in `announced`.
+            let entry = u64::try_from(eik.to_string().len())
+                .unwrap_or(u64::MAX)
+                .saturating_add(1);
+            let cost = self.emission_bytes(&terminating).saturating_add(entry);
+            if !fanout_budget::admit_announcement(
+                spent,
+                cost,
+                self.fanout_byte_budget,
+                staged.len(),
+                must_progress,
+            ) {
+                break;
+            }
+            spent = spent.saturating_add(cost);
+            staged.push((*eik, terminating));
         }
-        self.emit(
-            log,
-            Event::FanoutContinuationRecorded {
-                partition: self.partition_id,
-                key: subscription_key,
-                continuation: state::FanoutContinuation::ScopeTeardown {
-                    instance_key,
-                    scope_element_instance_key: scope_eik,
-                    subscription_key,
-                    signal_key,
-                    operation_reference: self.operation_reference,
-                    announced,
-                },
-            },
-        );
+        let taken = staged.len();
+        let mut announced = Vec::with_capacity(taken);
+        for (eik, terminating) in staged {
+            self.emit(log, terminating);
+            announced.push(eik);
+        }
+        let mut continuation = template;
+        if let state::FanoutContinuation::ScopeTeardown {
+            announced: slot, ..
+        } = &mut continuation
+        {
+            *slot = announced;
+        }
+        let event = record(continuation);
+        self.emit(log, event);
+        taken
+    }
+
+    /// The containers of the pending scope teardown recorded for
+    /// `subscription_key` whose `ElementTerminating` is not journaled yet
+    /// (#3698), parent first. The chunks announce them before they
+    /// terminate any member, so a member is never terminated ahead of a
+    /// container holding it.
+    fn outstanding_scope_announcements(&self, scope: &(Key, Key, Vec<Key>, bool)) -> Vec<Key> {
+        let (instance_key, scope_eik, members, includes_scope) = scope;
+        self.scope_teardown_announcements(*instance_key, *scope_eik, members, *includes_scope)
+            .into_iter()
+            .filter(|eik| !self.terminating_announced(*instance_key, *eik))
+            .collect()
+    }
+
+    /// Whether the continuation at `key` is an announcement stage of the
+    /// scope teardown keyed by its `subscription_key` (#3698): recorded at
+    /// a minted key, it only carries `announced` and runs no chunk.
+    fn is_announcement_stage(key: Key, continuation: &state::FanoutContinuation) -> bool {
+        matches!(
+            continuation,
+            state::FanoutContinuation::ScopeTeardown { subscription_key, .. } if *subscription_key != key
+        )
     }
 
     /// One chunk of a same-instance scope teardown (#3559): terminates the
@@ -1304,7 +1416,7 @@ impl Engine {
     /// inside the scope; waits (emits nothing) while only members parked on
     /// a called instance under its own chunked cancel remain.
     fn scope_teardown_chunk(&mut self, log: &mut Vec<Event>, key: Key, subscription_key: Key) {
-        let Some((instance_key, _, members, clears_compensation)) =
+        let Some((instance_key, scope_eik, members, clears_compensation)) =
             self.signal_recipient_scope(subscription_key)
         else {
             return self.clear_fanout(log, key);
@@ -1312,6 +1424,20 @@ impl Engine {
         if self.instance_is_halted(instance_key) {
             // Suspended or cancelling: the instance makes no progress, and
             // a cancel tears the scope down itself.
+            return;
+        }
+        // Parent before child (#3698): containers the starting command had
+        // no budget left to announce are announced first, one bounded
+        // stage per chunk, before any member is terminated.
+        let scope = (instance_key, scope_eik, members, clears_compensation);
+        let outstanding = self.outstanding_scope_announcements(&scope);
+        let (instance_key, _, members, clears_compensation) = scope;
+        if !outstanding.is_empty() {
+            let Some(template) = self.state.pending_fanouts.get(&key).cloned() else {
+                return;
+            };
+            let stage = self.mint_key();
+            self.stage_scope_announcements(log, stage, template, &outstanding, 0, true);
             return;
         }
         let leaves = self.chunkable_scope_members(instance_key, &members);
@@ -1463,27 +1589,47 @@ impl Engine {
 
     /// Clears a pending continuation at `key`, if one is recorded.
     fn clear_fanout(&mut self, log: &mut Vec<Event>, key: Key) {
-        if let Some(state::FanoutContinuation::ScopeTeardown {
-            instance_key,
-            announced,
-            ..
-        }) = self.state.pending_fanouts.get(&key)
+        // A scope teardown is cleared with its announcement stages (#3698):
+        // they only record what it announced.
+        let mut keys = vec![key];
+        if let Some(c @ state::FanoutContinuation::ScopeTeardown { .. }) =
+            self.state.pending_fanouts.get(&key)
         {
-            // The trigger this clears for (or whatever ended the scope) may
-            // still terminate the announced containers in this command.
-            let instance_key = *instance_key;
-            for eik in announced.clone() {
-                self.announced_terminating.insert((instance_key, eik));
+            if !Self::is_announcement_stage(key, c) {
+                keys.extend(self.state.pending_fanouts.iter().filter_map(
+                    |(k, other)| match other {
+                        state::FanoutContinuation::ScopeTeardown {
+                            subscription_key, ..
+                        } if *subscription_key == key && *k != key => Some(*k),
+                        _ => None,
+                    },
+                ));
             }
         }
-        if self.state.pending_fanouts.contains_key(&key) {
-            self.emit(
-                log,
-                Event::FanoutContinuationCleared {
-                    partition: self.partition_id,
-                    key,
-                },
-            );
+        for key in keys {
+            if let Some(state::FanoutContinuation::ScopeTeardown {
+                instance_key,
+                announced,
+                ..
+            }) = self.state.pending_fanouts.get(&key)
+            {
+                // The trigger this clears for (or whatever ended the scope)
+                // may still terminate the announced containers in this
+                // command.
+                let instance_key = *instance_key;
+                for eik in announced.clone() {
+                    self.announced_terminating.insert((instance_key, eik));
+                }
+            }
+            if self.state.pending_fanouts.contains_key(&key) {
+                self.emit(
+                    log,
+                    Event::FanoutContinuationCleared {
+                        partition: self.partition_id,
+                        key,
+                    },
+                );
+            }
         }
     }
 
@@ -1910,9 +2056,24 @@ impl Engine {
                 self.clear_fanout(log, key);
                 self.drain_deferred_message_starts(log, queue, process_id, correlation_key, true);
             }
-            Some(state::FanoutContinuation::ScopeTeardown {
-                subscription_key, ..
-            }) => self.scope_teardown_chunk(log, key, subscription_key),
+            Some(
+                c @ state::FanoutContinuation::ScopeTeardown {
+                    subscription_key, ..
+                },
+            ) => {
+                if !Self::is_announcement_stage(key, &c) {
+                    return self.scope_teardown_chunk(log, key, subscription_key);
+                }
+                // An announcement stage (#3698) is cleared with its scope
+                // teardown; one outliving it (e.g. recorded by an older
+                // leader) clears itself.
+                if !matches!(
+                    self.state.pending_fanouts.get(&subscription_key),
+                    Some(state::FanoutContinuation::ScopeTeardown { .. })
+                ) {
+                    self.clear_fanout(log, key);
+                }
+            }
         }
     }
 

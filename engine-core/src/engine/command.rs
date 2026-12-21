@@ -6633,7 +6633,16 @@ impl Engine {
                         full.push(*eik);
                     }
                 }
-                let got: Vec<Key> = drained[first_drained..].iter().map(|d| d.1).collect();
+                // A sub-process a pending scope teardown halts (#3559) is
+                // dropped below on both paths; its chunks drained it in an
+                // earlier window the watch no longer replays (#3698).
+                let halted = |eik: &Key| self.scope_teardown_halts(instance.key, *eik);
+                full.retain(|eik| !halted(eik));
+                let got: Vec<Key> = drained[first_drained..]
+                    .iter()
+                    .map(|d| d.1)
+                    .filter(|eik| !halted(eik))
+                    .collect();
                 debug_assert_eq!(got, full, "#3075: targeted drain sweep diverged");
             }
         }

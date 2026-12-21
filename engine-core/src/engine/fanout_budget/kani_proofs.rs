@@ -2,8 +2,8 @@
 //! `formal/kani/check.sh fanout_chunk_is_bounded_and_progresses`.
 
 use super::{
-    admit_listener_start, admit_recipient, admit_record, admit_registration, plan_chunk,
-    plan_recipient_teardown, plan_scope_teardown_chunk, truncate, RecipientTeardown,
+    admit_announcement, admit_listener_start, admit_recipient, admit_record, admit_registration,
+    plan_chunk, plan_recipient_teardown, plan_scope_teardown_chunk, truncate, RecipientTeardown,
 };
 
 /// For any ascending key set of up to 4 keys and any cursor, watermark and
@@ -219,4 +219,26 @@ fn scope_teardown_chunk_fits_the_budget() {
         assert!(total > u128::from(budget));
     }
     kani::cover!(taken > 1 && taken < len);
+}
+
+/// #3698: `admit_announcement` is total, never admits a container past the
+/// budget except the first of a chunk that must progress, and always admits
+/// that one, so an announcement stage exceeds the budget only by a single
+/// oversized container.
+#[kani::proof]
+fn announcement_stage_fits_the_budget() {
+    let spent: u64 = kani::any();
+    let cost: u64 = kani::any();
+    let budget: u64 = kani::any();
+    let taken: usize = kani::any();
+    let must_progress: bool = kani::any();
+    let admits = admit_announcement(spent, cost, budget, taken, must_progress);
+    if admits && !(taken == 0 && must_progress) {
+        assert!(u128::from(spent) + u128::from(cost) <= u128::from(budget));
+    }
+    if taken == 0 && must_progress {
+        assert!(admits);
+    }
+    kani::cover!(taken > 0 && !admits);
+    kani::cover!(!must_progress && taken == 0 && !admits);
 }

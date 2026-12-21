@@ -288,3 +288,30 @@ fn plan_scope_teardown_chunk_takes_the_fitting_prefix_and_always_one() {
         }
     }
 }
+
+/// #3698: an announcement stage admits containers while they fit, always
+/// the first of a chunk that must progress, never one past the budget
+/// otherwise, and treats an overflowing total as not fitting.
+#[test]
+fn admit_announcement_fits_or_progresses() {
+    use super::admit_announcement as admit;
+    assert!(admit(0, 11, 10, 0, true));
+    assert!(!admit(0, 11, 10, 0, false));
+    assert!(admit(4, 6, 10, 1, true));
+    assert!(!admit(5, 6, 10, 1, true));
+    assert!(!admit(u64::MAX, 1, u64::MAX, 1, false));
+    let values = [0u64, 1, 5, 10, 11, u64::MAX];
+    for spent in values {
+        for cost in values {
+            for budget in values {
+                for taken in [0usize, 1, 2] {
+                    for must in [false, true] {
+                        let fits = u128::from(spent) + u128::from(cost) <= u128::from(budget);
+                        let expected = (taken == 0 && must) || fits;
+                        assert_eq!(admit(spent, cost, budget, taken, must), expected);
+                    }
+                }
+            }
+        }
+    }
+}
