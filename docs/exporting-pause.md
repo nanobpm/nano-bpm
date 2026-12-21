@@ -48,7 +48,9 @@ be re-read from the journal:
   memory from recovery);
 - after a snapshot adoption marker inside a pause, every later batch of that
   pause (the reseed re-bases the shard, so the exporter does not reason about
-  log positions across it);
+  log positions across it). The journal keeps stamping positions after an
+  adoption (from the log position the adopted snapshot covers, #4012), so
+  every later pause is journal-backed again;
 - every batch on the in-memory journal, which the exporter cannot re-read.
 
 A hard pause is refused (503) on the legacy single-file journal

@@ -5661,6 +5661,71 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    /// #4012: a snapshot adoption on a single-partition segmented journal
+    /// re-seeds the export position at the adoption fence, so batches
+    /// journaled after it stay stamped (re-readable from the log) and a later
+    /// hard pause holds none of them in memory.
+    #[test]
+    fn single_partition_export_positions_resume_after_a_snapshot_adoption() {
+        let dir = temp_dir("single-chunk-adopt");
+        let captured = {
+            let mut src = crate::journal::Journal::in_memory_partition(0);
+            src.apply_synced(Command::DeployProcess(demo())).unwrap();
+            src.apply_synced(Command::create_instance("demo")).unwrap();
+            src.engine_snapshot()
+        };
+        let (mut journal, _) =
+            crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+        let shared = journal.seg_shared().expect("segmented");
+        let (tx, rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        journal
+            .restore_engine_from_snapshot(captured)
+            .expect("adopt");
+        let fence = shared.total_events.load(Ordering::Acquire);
+        journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+
+        let mut after: Vec<crate::journal::ExportBatch> = Vec::new();
+        let mut seen_marker = false;
+        while let Ok(batch) = rx.try_recv() {
+            if batch.adopted_state.is_some() {
+                seen_marker = true;
+            } else if seen_marker {
+                after.push(batch);
+            }
+        }
+        assert!(seen_marker, "the adoption marker reaches the exporter");
+        assert!(!after.is_empty(), "post-adoption batches are forwarded");
+        let mut end = fence;
+        let mut forwarded: Vec<Event> = Vec::new();
+        for batch in &after {
+            let position = batch
+                .position
+                .expect("a post-adoption batch is stamped (journal-backed)");
+            assert_eq!(position - batch.events.len() as u64, end);
+            end = position;
+            forwarded.extend(batch.events.iter().cloned());
+        }
+        assert_eq!(end, shared.total_events.load(Ordering::Acquire));
+        let mut reread: Vec<Event> = Vec::new();
+        while fence + (reread.len() as u64) < end {
+            let from = fence + reread.len() as u64;
+            reread.extend(read_partition_chunk(&shared, 0, from, end).expect("chunk"));
+        }
+        assert_eq!(reread, forwarded);
+
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     /// #3624: the shared writer stamps each export batch with its
     /// partition's journal end position, and `read_partition_chunk` re-reads
     /// exactly those events — across a seal, one segment per chunk.
