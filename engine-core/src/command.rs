@@ -1906,6 +1906,21 @@ impl Command {
         )
     }
 
+    /// Whether this is an [`Command::OpenMessageSubscription`] carrying the
+    /// subscribing process id (#3595, #3927), which a release without
+    /// `subscription-process-id-v1` would drop on decode. The Raft layer
+    /// stamps such an entry with its own cluster version so an older binary
+    /// refuses it on log reload, and gates its replication on the capability.
+    pub fn carries_subscription_process_id(&self) -> bool {
+        matches!(
+            self,
+            Command::OpenMessageSubscription {
+                process_id: Some(_),
+                ..
+            }
+        )
+    }
+
     /// Whether this command carries a process definition holding an
     /// [`crate::model::ElementKind::ReceiveTask`] (#2751): a deploy command
     /// whose processes hold one, or an install whose records (nested staged

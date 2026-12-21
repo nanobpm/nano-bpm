@@ -56,6 +56,18 @@ impl Engine {
             }
         } else {
             let delivery_key = self.mint_key();
+            // #3927: the id rides only under the leader's replicated
+            // decision (or the sticky latch it left), so every replica of a
+            // mixed-version group journals the same opening bytes.
+            let process_id = (self.subscription_process_id_envelope
+                || self.state.subscription_process_id_latched)
+                .then(|| {
+                    self.state
+                        .instances
+                        .get(&instance_key)
+                        .map(|i| i.process_id.clone())
+                })
+                .flatten();
             Event::MessageSubscriptionOpening {
                 subscription_key,
                 instance_key,
@@ -66,11 +78,7 @@ impl Engine {
                 kind,
                 delivery_key,
                 start_message_key,
-                process_id: self
-                    .state
-                    .instances
-                    .get(&instance_key)
-                    .map(|i| i.process_id.clone()),
+                process_id,
             }
         }
     }

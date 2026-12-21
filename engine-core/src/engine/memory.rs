@@ -203,6 +203,7 @@ impl Engine {
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            subscription_process_id_envelope: false,
             enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
@@ -1844,6 +1845,19 @@ impl State {
         self.identity_revision_latched
             || self.identity.revision != 0
             || !self.identity.entity_revisions.is_empty()
+    }
+
+    /// Whether this state depends on `subscription-process-id-v1` (#3927):
+    /// the sticky latch, or a held subscription carrying a process id (covers
+    /// a snapshot written by a #3595 binary before the latch existed). A peer
+    /// without it would drop the canonical subscription's process id from a
+    /// replicated entry or an installed snapshot.
+    pub fn subscription_process_id_required(&self) -> bool {
+        self.subscription_process_id_latched
+            || self
+                .message_subscriptions
+                .values()
+                .any(|s| s.process_id.is_some())
     }
 
     /// Whether this state depends on `exporting-control-v1` (#3429): the

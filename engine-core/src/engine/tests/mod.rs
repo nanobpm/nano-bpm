@@ -78,6 +78,7 @@ mod terminal_timing;
 mod timer_cycle_bounds;
 mod timer_cycle_parity;
 mod timer_due_index;
+mod subscription_process_id;
 mod timers_catch;
 mod usage_ledger;
 mod user_task;
