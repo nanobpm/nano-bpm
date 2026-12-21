@@ -63,6 +63,7 @@ pub const INCIDENTS: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    guards: &[],
 };
 
 /// The family's searchable resources.

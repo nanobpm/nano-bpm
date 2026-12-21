@@ -81,6 +81,7 @@ pub const PROCESS_INSTANCES: ResourceDecl = ResourceDecl {
             true,
         ),
     ],
+    guards: &[],
 };
 
 /// The process-definition search resource.
@@ -114,6 +115,7 @@ pub const PROCESS_DEFINITIONS: ResourceDecl = ResourceDecl {
             false,
         ),
     ],
+    guards: &[],
 };
 
 /// The family's searchable resources.
