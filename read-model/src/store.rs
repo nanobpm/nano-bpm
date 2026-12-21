@@ -13568,10 +13568,11 @@ fn project_event(
             tokens,
             ..
         } => {
-            // A chunk of a new generation replaces a stale one (mirrors the
-            // engine's applier).
+            // A chunk of a new generation replaces an OLDER one (mirrors the
+            // engine's applier). Broadcast keys are monotonic, so replaying an
+            // older generation's chunk never erases a newer one's buffer.
             tx.cexecute(
-                "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal != ?2",
+                "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal < ?2",
                 params![*subscription_key as i64, *signal_key as i64],
             )?;
             stage_signal_tokens(tx, *subscription_key, *signal_key, *seq, tokens)?;
@@ -39676,6 +39677,47 @@ mod staged_signal_output_tests {
         }];
         store.export(&commit.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(names(&store, ik), ["blob", "x"]);
+    }
+
+    /// Review finding (overlapping-prefix replay): replaying an OLDER
+    /// broadcast's chunk after a newer one's buffered chunks leaves the
+    /// newer buffer intact (#3611).
+    #[test]
+    fn an_older_chunk_never_erases_a_newer_buffer() {
+        use nanobpmn_engine_core::staged_output;
+        let (_, log, ik) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let tokens = staged_output::encode(
+            &[Event::VariablesUpdated {
+                instance_key: ik,
+                variables: BTreeMap::from([("x".to_owned(), Value::Int(3))]),
+            }],
+            64,
+        )
+        .unwrap();
+        let stage = |signal_key: u64, seq: u64| Event::SignalOutputStaged {
+            instance_key: ik,
+            subscription_key: 7,
+            signal_key,
+            seq,
+            now_ms: 0,
+            rng_state: 0,
+            tokens: tokens.clone(),
+        };
+        let events = [stage(200, 0), stage(200, 1), stage(100, 0)];
+        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
+        let newer: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row(
+                "SELECT COUNT(DISTINCT seq) FROM staged_signal_output WHERE signal = 200",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(newer, 2, "the newer generation keeps every chunk");
     }
 
     #[test]

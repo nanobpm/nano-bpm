@@ -906,3 +906,40 @@ fn a_recipient_with_input_mappings_is_not_staged() {
         );
     }
 }
+
+/// Review finding (equal-valued shadowing): a catch-local `k` equal to the
+/// outer `k` still shadows the payload's `k`, so the recipient is not
+/// staged against a view the completion would never see, and it ends
+/// exactly as the unbounded run.
+#[test]
+fn an_equal_valued_local_still_shadows_the_payload() {
+    let mut io = copy_outputs();
+    io.inputs = vec![mapping("k", "=k")];
+    io.outputs.push(mapping("seen", "=k"));
+    let def = catch_with(io);
+    let mut variables = blob();
+    variables.insert("k".into(), Value::Int(0));
+    let (_, expected, _, _) = run_shape_with(&def, u64::MAX, variables.clone(), |_| {});
+    let (_, actual, engine, log) = run_shape_with(&def, BUDGET, variables, |_| {});
+    assert_eq!(expected.get("seen"), Some(&Value::Int(0)));
+    assert_eq!(actual, expected);
+    assert_eq!(Engine::replay(log.iter().cloned()).state(), engine.state());
+}
+
+/// Review finding (small budgets): with an 8 KiB budget, a string of
+/// escape-heavy characters (U+0001, six JSON bytes each) is cut into pieces
+/// sized to the budget, so every command stays within it.
+#[test]
+fn escaped_pieces_fit_a_small_budget() {
+    const SMALL: u64 = 8 * 1024;
+    let def = catch_with(outputs(vec![mapping("result", "=blob")]));
+    let (_, expected, _, _) = run_shape_with(&def, u64::MAX, blob(), |_| {});
+    let (commands, actual, engine, log) = run_shape_with(&def, SMALL, blob(), |_| {});
+    assert!(count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })) > 1);
+    for out in &commands {
+        let bytes = measured_bytes(out);
+        assert!(bytes <= SMALL, "a command emitted {bytes} > {SMALL}");
+    }
+    assert_eq!(actual, expected);
+    assert_eq!(Engine::replay(log.iter().cloned()).state(), engine.state());
+}

@@ -357,9 +357,12 @@ impl Engine {
                         Some(ElementKind::ReceiveTask { .. })
                     );
                     if !receive_task && eik != scope {
-                        let own = self.variables_for_element(instance_key, eik);
-                        let outer = self.variables_for_element(instance_key, scope);
-                        if payload.keys().any(|k| own.get(k) != outer.get(k)) {
+                        // Compare where each name RESOLVES, not its value:
+                        // an equal-valued local still shadows the payload.
+                        if payload.keys().any(|k| {
+                            self.resolving_scope_of(instance_key, eik, k)
+                                != self.resolving_scope_of(instance_key, scope, k)
+                        }) {
                             return None;
                         }
                     }
@@ -438,13 +441,17 @@ impl Engine {
         let budget = self.fanout_byte_budget.saturating_sub(envelope);
         // A string piece's JSON escapes to at most six bytes per input
         // byte, so a piece of a seventh of the budget fits it with its
-        // token wrapper. A
-        // degenerate (tiny) budget still cuts pieces of `MIN_PIECE_BYTES`:
-        // a chunk always takes at least one token, so the chain progresses
-        // without shredding the output into single characters.
-        let piece = usize::try_from(budget / 7)
-            .unwrap_or(usize::MAX)
-            .max(MIN_PIECE_BYTES);
+        // token wrapper. No floor while the budget can hold a chunk at all:
+        // a floor above `budget / 7` would let one escaped piece outgrow the
+        // command cap (#3611). Only a degenerate budget the envelope alone
+        // exhausts (no chunk can fit it anyway) cuts `DEGENERATE_PIECE_BYTES`
+        // pieces, so the chain still progresses without shredding the
+        // output into single characters.
+        let piece = if budget == 0 {
+            DEGENERATE_PIECE_BYTES
+        } else {
+            usize::try_from(budget / 7).unwrap_or(usize::MAX).max(1)
+        };
         let tokens = staged_output::encode(&writes, piece)?;
         let sizes = tokens.iter().map(token_bytes).collect();
         Some(StagePlan {
@@ -482,11 +489,12 @@ impl Engine {
     }
 }
 
-/// The smallest string piece a staged output is cut into (#3611).
-const MIN_PIECE_BYTES: usize = 4096;
-
 /// The journal bytes `token` adds to a `SignalOutputStaged` (its JSON plus
 /// the separating comma).
 fn token_bytes(token: &StagedToken) -> u64 {
     super::fanout::serialized_bytes(token).saturating_add(1)
 }
+
+/// The string piece size used only when the envelope alone exhausts the
+/// byte budget, so no chunk can fit it (#3611).
+const DEGENERATE_PIECE_BYTES: usize = 4096;

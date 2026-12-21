@@ -360,11 +360,15 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
                 .staged_signal_outputs
                 .entry(*subscription_key)
                 .or_insert_with(fresh);
-            if staged.signal_key != *signal_key {
-                *staged = fresh();
+            // Broadcast keys are monotonic: an OLDER generation's chunk
+            // (a replayed overlapping prefix) never clobbers a newer buffer.
+            if *signal_key >= staged.signal_key {
+                if staged.signal_key != *signal_key {
+                    *staged = fresh();
+                }
+                staged.chunks = seq.saturating_add(1);
+                staged.tokens.extend(tokens.iter().cloned());
             }
-            staged.chunks = seq.saturating_add(1);
-            staged.tokens.extend(tokens.iter().cloned());
         }
         // #3611: decode and apply the generation's staged records in order,
         // then lift the halt. Removed first so applying a record never
