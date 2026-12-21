@@ -303,7 +303,6 @@
   "FailJob.error_message",
   "FailJob.job_key",
   "FailJob.retries",
-  "FenceEnforcementPolicy",
   "FenceResourceDeletion",
   "FenceResourceDeletion.attempt",
   "FenceResourceDeletion.drain",
