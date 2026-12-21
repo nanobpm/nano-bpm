@@ -79,6 +79,7 @@ ALL_HARNESSES=(
   teardown_admission_is_bounded_and_progresses
   scope_teardown_chunk_fits_the_budget
   announcement_stage_fits_the_budget
+  teardown_start_metadata_fits_the_budget
   fanout_capped_charge_matches_full_count
   tick_budget_is_shared_and_bounded
   message_start_instances_share_one_root
