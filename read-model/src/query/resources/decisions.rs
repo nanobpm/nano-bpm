@@ -128,7 +128,7 @@ pub const DECISION_REQUIREMENTS: ResourceDecl = ResourceDecl {
 /// The family's searchable resources.
 pub const RESOURCES: &[ResourceDecl] = &[DECISION_DEFINITIONS, DECISION_REQUIREMENTS];
 
-/// A shape admitted for decision definitions (#3997): `filter` `$eq`, sorted
+/// A shape admitted for decision definitions (#3997) and requirements (#3998): `filter` `$eq`, sorted
 /// by `sort` in one direction.
 const fn admit(filter: Option<&'static str>, sort: &'static str, descending: bool) -> QueryShape {
     QueryShape {
@@ -146,7 +146,7 @@ const fn admit(filter: Option<&'static str>, sort: &'static str, descending: boo
 /// with no temp sort; the plan guard in `resources/mod.rs` pins it. Shapes
 /// on high-cardinality filters (a key, id or name) match few rows and stay
 /// in the guard's ratchet.
-pub const ADMITTED_SHAPES: &[QueryShape] = &[
+pub const DEFINITION_ADMITTED_SHAPES: &[QueryShape] = &[
     admit(None, "decisionDefinitionKey", false),
     admit(None, "decisionDefinitionKey", true),
     admit(None, "decisionDefinitionId", false),
@@ -197,13 +197,53 @@ const fn idx(
 const DD: &str = "decision_definitions";
 const DR: &str = "decision_requirements";
 
+/// The filter × sort shapes decision requirements admit beyond the ones the
+/// single-column indexes already serve (#3998): the unfiltered id sort in
+/// both directions and the unfiltered DESC sorts, plus each sort in both
+/// directions under a `$eq` on a low-cardinality filter (`version`,
+/// `resourceName`), where one value can match most rows. Each is served by
+/// an index in `INDEXES` with no temp sort; the plan guard in
+/// `resources/mod.rs` pins it. Key filters match at most one row, name
+/// filters few, and a sort by the key itself repeats the key-order
+/// tie-breaker (which no index can serve without a temp sort): those
+/// shapes stay in the guard's ratchet.
+pub const REQUIREMENTS_ADMITTED_SHAPES: &[QueryShape] = &[
+    admit(None, "decisionRequirementsId", false),
+    admit(None, "decisionRequirementsId", true),
+    admit(None, "decisionRequirementsName", true),
+    admit(None, "version", true),
+    admit(None, "resourceName", true),
+    admit(Some("version"), "decisionRequirementsId", false),
+    admit(Some("version"), "decisionRequirementsId", true),
+    admit(Some("version"), "decisionRequirementsName", false),
+    admit(Some("version"), "decisionRequirementsName", true),
+    admit(Some("version"), "resourceName", false),
+    admit(Some("version"), "resourceName", true),
+    admit(Some("resourceName"), "decisionRequirementsId", false),
+    admit(Some("resourceName"), "decisionRequirementsId", true),
+    admit(Some("resourceName"), "decisionRequirementsName", false),
+    admit(Some("resourceName"), "decisionRequirementsName", true),
+    admit(Some("resourceName"), "version", false),
+    admit(Some("resourceName"), "version", true),
+];
+
+/// A decision-requirements index on the `lead` columns followed by the
+/// ascending unsigned key the compiler breaks ties by (the `row_order`
+/// contract). A `DESC` lead lets a DESC page walk the index forwards and a
+/// DESC `searchBefore` walk it backwards, both without a temp sort (#3998).
+macro_rules! drg_index {
+    ($name:literal, $($lead:literal),+) => {
+        idx($name, DR, &[$($lead,)+ "(drg_key < 0)", "drg_key"])
+    };
+}
+
 /// Indexes the family's fields need; applied idempotently at store open.
 /// Each ends in the compiler's unsigned key order `((key < 0), key)`, so a
 /// filtered or unfiltered default page is one index range walk with no
 /// temporary sort; the plain key indexes serve point reads. The id columns are the tables' TEXT primary keys, already
 /// served by SQLite's unique autoindex.
 ///
-/// The `decision_definitions` sort indexes serve [`ADMITTED_SHAPES`] (#3997):
+/// The `decision_definitions` sort indexes serve [`DEFINITION_ADMITTED_SHAPES`] (#3997):
 /// a DESC sort column is followed by the ascending unsigned key the compiler
 /// breaks ties by (the `row_order` contract), so a page walks the index
 /// forwards and a `searchBefore` walks it backwards, both without a temp sort.
@@ -439,6 +479,67 @@ pub const INDEXES: &[IndexDecl] = &[
         "qx_decision_requirements_resource",
         DR,
         &["resource_name", "(drg_key < 0)", "drg_key"],
+    ),
+    // `REQUIREMENTS_ADMITTED_SHAPES` (#3998).
+    drg_index!("qx_decision_requirements_id", "drg_id"),
+    drg_index!("qx_decision_requirements_id_desc", "drg_id DESC"),
+    drg_index!("qx_decision_requirements_name_desc", "name DESC"),
+    drg_index!("qx_decision_requirements_version_desc", "version DESC"),
+    drg_index!(
+        "qx_decision_requirements_resource_desc",
+        "resource_name DESC"
+    ),
+    drg_index!("qx_decision_requirements_version_id", "version", "drg_id"),
+    drg_index!(
+        "qx_decision_requirements_version_id_desc",
+        "version",
+        "drg_id DESC"
+    ),
+    drg_index!("qx_decision_requirements_version_name", "version", "name"),
+    drg_index!(
+        "qx_decision_requirements_version_name_desc",
+        "version",
+        "name DESC"
+    ),
+    drg_index!(
+        "qx_decision_requirements_version_resource",
+        "version",
+        "resource_name"
+    ),
+    drg_index!(
+        "qx_decision_requirements_version_resource_desc",
+        "version",
+        "resource_name DESC"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_id",
+        "resource_name",
+        "drg_id"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_id_desc",
+        "resource_name",
+        "drg_id DESC"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_name",
+        "resource_name",
+        "name"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_name_desc",
+        "resource_name",
+        "name DESC"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_version",
+        "resource_name",
+        "version"
+    ),
+    drg_index!(
+        "qx_decision_requirements_resource_version_desc",
+        "resource_name",
+        "version DESC"
     ),
 ];
 
