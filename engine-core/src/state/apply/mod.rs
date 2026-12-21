@@ -490,6 +490,9 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             state.exporting_phase = *phase;
             state.exporting_revision = *revision;
             state.exporting_control_latched = true;
+            if *phase == crate::ExportingPhase::SoftPaused {
+                state.exporting_soft_pause_latched = true;
+            }
         }
         // A retained call-activity release (#2118).
         Event::CallReleaseOutputsRetained {

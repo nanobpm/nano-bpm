@@ -199,3 +199,38 @@ fn exporting_control_requirement_is_a_sticky_latch() {
     legacy.state.exporting_phase = ExportingPhase::Paused;
     assert!(Engine::from_snapshot(legacy).exporting_control_required());
 }
+
+/// #3430: the `exporting-soft-pause-v1` and `exporting-revision-v1`
+/// requirements survive a resume, a snapshot-only recovery and a replay.
+#[test]
+fn exporting_soft_pause_and_revision_requirements_are_sticky() {
+    let mut engine = Engine::new();
+    assert!(!engine.exporting_soft_pause_required());
+    assert!(!engine.exporting_revision_required());
+    let mut journal = Vec::new();
+    for (phase, revision) in [
+        (ExportingPhase::SoftPaused, 1),
+        (ExportingPhase::Exporting, 2),
+    ] {
+        journal.extend(
+            engine
+                .apply_command(Command::SetExportingPhase { phase, revision })
+                .unwrap(),
+        );
+    }
+    assert_eq!(engine.exporting_phase(), ExportingPhase::Exporting);
+    assert!(engine.exporting_soft_pause_required(), "kept after resume");
+    assert!(engine.exporting_revision_required());
+    let restored = Engine::from_snapshot(engine.snapshot());
+    assert!(restored.exporting_soft_pause_required());
+    assert!(restored.exporting_revision_required());
+    let replayed = Engine::replay_partition(0, journal);
+    assert!(replayed.exporting_soft_pause_required());
+    assert!(replayed.exporting_revision_required());
+
+    // A snapshot written before the latch existed, holding a soft pause.
+    let mut legacy = engine.snapshot();
+    legacy.state.exporting_soft_pause_latched = false;
+    legacy.state.exporting_phase = ExportingPhase::SoftPaused;
+    assert!(Engine::from_snapshot(legacy).exporting_soft_pause_required());
+}

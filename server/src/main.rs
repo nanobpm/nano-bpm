@@ -29523,7 +29523,8 @@ impl ServerImpl {
             FEATURE_BOUNDARY_CANCELING_LISTENERS as BCL, FEATURE_CLUSTER_VARIABLES as CV,
             FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_EXPORTING_CONTROL as EC, FEATURE_FANOUT_BOUNDS as FB,
+            FEATURE_EXPORTING_CONTROL as EC, FEATURE_EXPORTING_REVISION as ER,
+            FEATURE_EXPORTING_SOFT_PAUSE as ESP, FEATURE_FANOUT_BOUNDS as FB,
             FEATURE_FANOUT_TEARDOWN_CONTINUATIONS as FTC, FEATURE_GLOBAL_LISTENERS as GL,
             FEATURE_IDENTITY as ID, FEATURE_IDENTITY_REVISION as IR,
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
@@ -29541,9 +29542,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 25] = [
+        const FEATURES: [&str; 27] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EP, IR, AST, RT,
-            RDD, RDDH, GL, FTC, BCL, EC,
+            RDD, RDDH, GL, FTC, BCL, EC, ER, ESP,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29655,6 +29656,13 @@ impl ServerImpl {
                         // ignores it; sticky, so it survives the purge of the
                         // `SetExportingPhase` entries, a resume and restart.
                         engine.exporting_control_required(),
+                        // #3427: a retained snapshot holding a non-zero
+                        // revision is misapplied by a pre-#3427 peer.
+                        engine.exporting_revision_required(),
+                        // #3430: a retained snapshot holding a soft pause is
+                        // installed by a pre-#3430 peer without the hold and
+                        // phase-restore guarantees; sticky across a resume.
+                        engine.exporting_soft_pause_required(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
