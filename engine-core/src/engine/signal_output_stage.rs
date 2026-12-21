@@ -170,6 +170,35 @@ impl Engine {
         }
     }
 
+    /// Whether `instance_key` or one of its calling ancestors is suspended.
+    fn suspended_in_chain(&self, instance_key: Key) -> bool {
+        let mut current = Some(instance_key);
+        let mut hops = 0usize;
+        while let Some(key) = current {
+            let Some(instance) = self.state.instances.get(&key) else {
+                return false;
+            };
+            if instance.state == state::ProcessInstanceState::Suspended {
+                return true;
+            }
+            hops = hops.saturating_add(1);
+            if hops > self.state.instances.len() {
+                return false;
+            }
+            current = instance.parent_process_instance_key;
+        }
+        false
+    }
+
+    /// Whether a completion in flow scope `scope` runs inside an ad-hoc
+    /// sub-process's inner instance (an ad-hoc tool's execution path).
+    fn completes_in_adhoc_inner(&self, instance_key: Key, scope: Key) -> bool {
+        scope != 0
+            && self
+                .element_id_of_instance(instance_key, scope)
+                .is_some_and(|id| id.ends_with(super::ADHOC_INNER_INSTANCE_ID_POSTFIX))
+    }
+
     fn clear_staged_output(
         &mut self,
         log: &mut Vec<Event>,
@@ -231,6 +260,12 @@ impl Engine {
         // halt never waits on this one, so it commits first.
         if let Some((instance_key, ..)) = staged {
             if self.staging_halts_except(instance_key, Some((subscription_key, signal_key))) {
+                return OutputStaging::Wait;
+            }
+            // A suspended instance (or ancestor) makes no progress: keep the
+            // cursor and the buffer pending until it resumes, so no chunk is
+            // staged and nothing commits or correlates meanwhile.
+            if self.suspended_in_chain(instance_key) {
                 return OutputStaging::Wait;
             }
         }
@@ -422,6 +457,13 @@ impl Engine {
                 (start_event, eik, eik)
             }
         };
+        // A catch completing inside an ad-hoc sub-process's inner instance
+        // (an ad-hoc tool, or a boundary attached to one) completes through
+        // the ad-hoc tool paths, which do not apply outputs the ordinary way
+        // (a non-interrupting tool boundary applies none): never stage it.
+        if self.completes_in_adhoc_inner(instance_key, flow_scope) {
+            return None;
+        }
         let outputs = self.io_outputs(instance_key, &element_id);
         if outputs.is_empty() || self.has_listeners(instance_key, &element_id) {
             return None;

@@ -1183,3 +1183,151 @@ fn a_scope_teardown_survives_its_callers_staging() {
     );
     assert_eq!(Engine::replay(log.iter().cloned()).state(), engine.state());
 }
+
+/// Review of #3611: a SuspendInstance accepted between two staged chunks
+/// keeps the cursor and buffer pending: nothing more is staged, committed
+/// or correlated until the instance resumes, which then ends exactly as the
+/// unbounded delivery.
+#[test]
+fn a_suspension_between_chunks_holds_the_staging_until_resume() {
+    let (mut engine, ik) = engine_with(BUDGET);
+    let first = engine.apply_command(broadcast()).unwrap();
+    assert_eq!(
+        count(&[first], |e| matches!(e, Event::SignalOutputStaged { .. })),
+        1
+    );
+    engine
+        .apply_command(Command::SuspendInstance { instance_key: ik })
+        .unwrap();
+    let mut held = Vec::new();
+    for _ in 0..5 {
+        let Some(key) = engine.pending_fanout_keys().first().copied() else {
+            panic!("the staging stays pending while suspended");
+        };
+        held.push(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+    }
+    assert_eq!(
+        count(&held, |e| matches!(
+            e,
+            Event::SignalOutputStaged { .. }
+                | Event::SignalOutputCommitted { .. }
+                | Event::SignalOutputStagingCleared { .. }
+                | Event::VariablesUpdated { .. }
+                | Event::ElementCompleted { .. }
+        )),
+        0,
+        "nothing progresses while suspended: {held:?}"
+    );
+    assert!(!engine.state().staged_signal_outputs.is_empty());
+    engine
+        .apply_command(Command::ResumeInstance { instance_key: ik })
+        .unwrap();
+    let mut commands = Vec::new();
+    continue_all(&mut engine, &mut commands);
+    assert!(engine.state().staged_signal_outputs.is_empty());
+    assert_eq!(
+        *engine.state().instances.get(&ik).unwrap().variables,
+        unbounded_variables()
+    );
+}
+
+/// An ad-hoc tool with a signal boundary mapping an oversized output.
+fn adhoc_tool_signal_boundary_xml(interrupting: bool) -> String {
+    let outputs: String = (0..MAPPINGS)
+        .map(|i| format!(r#"<zeebe:output source="=blob" target="copy{i}" />"#))
+        .collect();
+    format!(
+        r#"
+      <bpmn:definitions xmlns:bpmn="http://www.omg.org/spec/BPMN/20100524/MODEL"
+                        xmlns:zeebe="http://camunda.org/schema/zeebe/1.0">
+        <bpmn:process id="p">
+          <bpmn:startEvent id="s" />
+          <bpmn:adHocSubProcess id="agent">
+            <bpmn:extensionElements>
+              <zeebe:taskDefinition type="agent-worker" />
+              <zeebe:adHoc outputCollection="results" outputElement="=result" />
+            </bpmn:extensionElements>
+            <bpmn:userTask id="review"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements></bpmn:userTask>
+            <bpmn:boundaryEvent id="sig" attachedToRef="review" cancelActivity="{interrupting}">
+              <bpmn:extensionElements><zeebe:ioMapping>{outputs}</zeebe:ioMapping></bpmn:extensionElements>
+              <bpmn:signalEventDefinition signalRef="S" />
+            </bpmn:boundaryEvent>
+            <bpmn:userTask id="fallback"><bpmn:extensionElements><zeebe:userTask /></bpmn:extensionElements></bpmn:userTask>
+            <bpmn:sequenceFlow id="bf" sourceRef="sig" targetRef="fallback" />
+          </bpmn:adHocSubProcess>
+          <bpmn:endEvent id="e" />
+          <bpmn:sequenceFlow id="f1" sourceRef="s" targetRef="agent" />
+          <bpmn:sequenceFlow id="f2" sourceRef="agent" targetRef="e" />
+        </bpmn:process>
+        <bpmn:signal id="S" name="all-clear" />
+      </bpmn:definitions>"#
+    )
+}
+
+/// Runs the ad-hoc tool boundary shape under `budget`; returns every
+/// command's events and the instance's final variables.
+fn run_adhoc_tool_signal_boundary(
+    interrupting: bool,
+    budget: u64,
+) -> (Vec<Vec<Event>>, BTreeMap<String, Value>) {
+    let mut engine = Engine::new();
+    engine.set_adhoc_tool_boundaries(true);
+    engine.set_fanout_byte_budget(budget);
+    for def in crate::bpmn::parse_bpmn(&adhoc_tool_signal_boundary_xml(interrupting)).unwrap() {
+        engine.apply_command(Command::DeployProcess(def)).unwrap();
+    }
+    let ik = engine
+        .apply_command(Command::create_instance_with("p", blob()))
+        .unwrap()
+        .iter()
+        .find_map(|e| e.instance_key())
+        .unwrap();
+    let agent = engine
+        .activate_jobs("agent-worker", "W", 10, 1_000, 0)
+        .into_iter()
+        .find(|j| j.element_id == "agent")
+        .expect("agent job");
+    engine
+        .apply_command(Command::complete_job_with_result(
+            agent.key,
+            BTreeMap::new(),
+            crate::model::AdHocJobResult {
+                activate_elements: vec![activate_element("review")],
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+    let mut commands = vec![engine.apply_command(broadcast()).unwrap()];
+    continue_all(&mut engine, &mut commands);
+    let vars = (*engine.state().instances.get(&ik).unwrap().variables).clone();
+    (commands, vars)
+}
+
+/// Review of #3611: a signal boundary on an ad-hoc tool completes through
+/// the ad-hoc tool paths (a non-interrupting one applies no output
+/// mappings), so it is never staged and the byte budget changes nothing.
+#[test]
+fn an_adhoc_tool_boundary_is_not_staged() {
+    for interrupting in [true, false] {
+        let (_, unbounded) = run_adhoc_tool_signal_boundary(interrupting, u64::MAX);
+        let (commands, bounded) = run_adhoc_tool_signal_boundary(interrupting, BUDGET);
+        assert_eq!(
+            count(&commands, |e| matches!(
+                e,
+                Event::ElementActivated { element_id, .. } if element_id == "sig"
+            )),
+            1,
+            "interrupting={interrupting}: the boundary fires"
+        );
+        assert_eq!(
+            count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })),
+            0,
+            "interrupting={interrupting}"
+        );
+        assert_eq!(bounded, unbounded, "interrupting={interrupting}");
+    }
+}
