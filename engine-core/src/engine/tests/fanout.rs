@@ -1634,9 +1634,10 @@ fn snapshot_without_latch_field_relatches_from_pending_fanouts() {
 }
 
 /// #2660: the format selection is total over the latches and monotonic in
-/// them; the boundary `canceling`-listener latch (#3464) alone reaches the
-/// current format whatever else is set, the enforcement-policy latch (#3455)
-/// alone the one before it, the forced-teardown latch (#3558) alone the one
+/// them; the configuration-distribution latch (#3606) alone reaches the
+/// current format whatever else is set, the boundary `canceling`-listener
+/// latch (#3464) alone the one before it, the enforcement-policy latch (#3455)
+/// alone the one before that, the forced-teardown latch (#3558) alone the one
 /// before that, the script-tool latch (#2906) alone the one before that, the
 /// fan-out latch alone the one before the identity revisions. Version 8 (the
 /// #2827 policy format) is no longer written.
@@ -1645,15 +1646,16 @@ fn snapshot_format_version_orders_the_latches() {
     use crate::{
         snapshot_format_version as v, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION as V9,
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION as V12,
+        PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION as V13,
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION as V7,
         PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION as V11,
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION as V10,
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V13,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V14,
     };
-    for mask in 0u8..128 {
-        let (sda, fanout, policy, revision, script, teardown, boundary) = (
+    for mask in 0u8..=255 {
+        let (sda, fanout, policy, revision, script, teardown, boundary, config) = (
             mask & 1 != 0,
             mask & 2 != 0,
             mask & 4 != 0,
@@ -1661,8 +1663,11 @@ fn snapshot_format_version_orders_the_latches() {
             mask & 16 != 0,
             mask & 32 != 0,
             mask & 64 != 0,
+            mask & 128 != 0,
         );
-        let expected = if boundary {
+        let expected = if config {
+            V14
+        } else if boundary {
             V13
         } else if policy {
             V12
@@ -1679,9 +1684,11 @@ fn snapshot_format_version_orders_the_latches() {
         } else {
             V5
         };
-        let got = v(sda, fanout, policy, revision, script, teardown, boundary);
-        assert_eq!(got, expected, "{mask:07b}");
-        assert_ne!(got, V8, "{mask:07b}: v8 is read, never written");
+        let got = v(
+            sda, fanout, policy, revision, script, teardown, boundary, config,
+        );
+        assert_eq!(got, expected, "{mask:08b}");
+        assert_ne!(got, V8, "{mask:08b}: v8 is read, never written");
     }
     const {
         assert!(
@@ -1693,6 +1700,7 @@ fn snapshot_format_version_orders_the_latches() {
                 && V10 < V11
                 && V11 < V12
                 && V12 < V13
+                && V13 < V14
         )
     };
 }

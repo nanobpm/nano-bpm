@@ -91,6 +91,8 @@ pub struct Gen {
     scenario: &'static str,
     /// Per recorded entry (parallel to `entries`): its scenario label.
     labels: Vec<&'static str>,
+    /// The runtime envelope this corpus is generated under.
+    runtime: Runtime,
 }
 
 impl Default for Gen {
@@ -126,6 +128,7 @@ impl Gen {
             outcomes: Vec::new(),
             scenario: "setup",
             labels: Vec::new(),
+            runtime,
         }
     }
 
@@ -1727,6 +1730,23 @@ fn generate_with(random_instances: usize, exclude: BTreeSet<u64>, runtime: Runti
             "retries": 1, "afterNonGlobal": true, "priority": 0, "source": "API"}
     }}));
     g.push_json(json!({"DeleteGlobalTaskListener": {"id": "audit", "distributed": false}}));
+    // #3606: the authoritative delete above is revision 3 and pending; a
+    // stale distributed copy (revision 2) is a no-op against the tombstone,
+    // and the acknowledgement clears the pending distribution. The stale
+    // create is post-latch only: the previous release ignores `revision` and
+    // would apply it, an intended divergence the same-release cells check.
+    // The acknowledgement stays in both corpora (variant coverage); the
+    // previous release cannot decode it, so compatibility filtering drops it.
+    if g.runtime == Runtime::PostLatch {
+        g.push_json(json!({"CreateGlobalTaskListener": {
+            "listener": {"id": "audit", "jobType": "audit-job-2", "eventTypes": ["completing"],
+                "retries": 1, "afterNonGlobal": true, "priority": 0, "source": "API"},
+            "distributed": true, "revision": 2
+        }}));
+    }
+    g.push_json(json!({"AcknowledgeDistribution": {
+        "target": {"GlobalTaskListener": {"id": "audit"}}, "revision": 3
+    }}));
 
     // ---- Identical redeployment (#3080) -------------------------------------
     // Redeploying the unchanged `floats` process (never revised) emits no `ProcessDeployed`.

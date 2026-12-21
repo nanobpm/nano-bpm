@@ -396,6 +396,7 @@ impl Engine {
             Command::CreateGlobalTaskListener {
                 listener,
                 distributed: false,
+                ..
             } => Req::Single(RequiredAuthorization::new(
                 R::GlobalListener,
                 P::CreateTaskListener,
@@ -407,6 +408,7 @@ impl Engine {
             Command::DeleteGlobalTaskListener {
                 id,
                 distributed: false,
+                ..
             } => Req::Single(RequiredAuthorization::new(
                 R::GlobalListener,
                 P::DeleteTaskListener,

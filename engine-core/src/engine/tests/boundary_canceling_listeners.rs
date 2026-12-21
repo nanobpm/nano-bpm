@@ -24,6 +24,7 @@ fn on_cancel_listener(engine: &mut Engine) -> Vec<Event> {
                 source: GlobalListenerSource::Api,
             },
             distributed: false,
+            revision: 0,
         })
         .unwrap()
 }
@@ -454,16 +455,27 @@ fn migration_detaching_the_deferred_boundary_is_refused() {
 
 /// The first deferral records the latch, which fences the snapshot format:
 /// a pre-#3464 reader refuses the snapshot instead of dropping the latch and
-/// the deferred boundary.
+/// the deferred boundary. The global listener this fixture registers is a
+/// revisioned configuration write (#3606), whose newer fence dominates every
+/// latch; the boundary latch's own format is read with that fence cleared.
 #[test]
 fn latch_selects_the_current_snapshot_format() {
+    let boundary_format = |engine: &Engine| {
+        let mut state = engine.state().clone();
+        state.cluster_variables.revision = 0;
+        state.global_task_listeners.revision = 0;
+        state.snapshot_format_version()
+    };
     let (mut engine, mut journal) = engine_with(user_task_def(), true);
     start(&mut engine, &mut journal);
     assert!(
-        engine.state().snapshot_format_version()
-            <= crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
+        boundary_format(&engine) <= crate::PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
     );
     engine.trigger_timers(10_000);
+    assert_eq!(
+        boundary_format(&engine),
+        crate::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
+    );
     assert_eq!(
         engine.state().snapshot_format_version(),
         crate::SNAPSHOT_FORMAT_VERSION

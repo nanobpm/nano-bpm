@@ -190,6 +190,8 @@ fn event_never_affects_spillability(event: &Event) -> bool {
             | Event::GlobalTaskListenerCreated { .. }
             | Event::GlobalTaskListenerUpdated { .. }
             | Event::GlobalTaskListenerDeleted { .. }
+            | Event::DistributionAcknowledged { .. }
+            | Event::ConfigDistributionActivated { .. }
             | Event::IdentityChanged { .. }
             | Event::DeploymentInstallStaged { .. }
             | Event::DeploymentInstallStagingCleared {}
@@ -229,5 +231,24 @@ mod tests {
         );
         assert!(!index.tokens.contains_key(&child), "descendant tokens kept");
         assert!(!index.candidates.contains(&child) || index.stale);
+    }
+
+    /// A distribution ack only clears partition-0 distribution bookkeeping:
+    /// it must not mark the index stale (forcing a full backlog rescan).
+    #[test]
+    fn distribution_ack_keeps_index_fresh() {
+        let mut index = SpillIndex {
+            stale: false,
+            ..SpillIndex::default()
+        };
+        index.note_event(
+            &Event::DistributionAcknowledged {
+                target: crate::DistributionTarget::GlobalTaskListener { id: "l".into() },
+                revision: 1,
+            },
+            0,
+        );
+        assert!(!index.stale, "distribution ack marked the index stale");
+        assert!(index.dirty.is_empty(), "distribution ack dirtied instances");
     }
 }

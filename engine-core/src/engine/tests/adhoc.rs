@@ -9251,6 +9251,7 @@ fn global_task_listeners_fire_on_user_task_tools() {
                 source: GlobalListenerSource::Api,
             },
             distributed: false,
+            revision: 0,
         })
         .unwrap();
     engine
