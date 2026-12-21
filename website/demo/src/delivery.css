@@ -72,3 +72,15 @@ html:has(.delivery), body:has(.delivery), #root:has(.delivery) { height: auto; b
 @media (prefers-reduced-motion:no-preference) {
   .delivery .spinner { animation:delivery-spin .85s linear infinite; }
 }
+.delivery .decision {
+  max-width:700px; margin:16px auto 0; padding:16px; scroll-margin:20px;
+  border:2px solid #ff887b; border-radius:8px; background:#291d20;
+}
+.delivery .decision strong { color:#ffab9f; }
+.delivery .decision p { margin:.4rem 0; color:#fff4f0; }
+@keyframes decision-pulse {
+  50% { border-color:#ffcdc4; box-shadow:0 0 0 6px #ff75652e; }
+}
+@media (prefers-reduced-motion:no-preference) {
+  .delivery .decision { animation:decision-pulse 1.2s ease-in-out 2; }
+}

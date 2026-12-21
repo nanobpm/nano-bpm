@@ -117,11 +117,19 @@ export function DeliveryPanel() {
     : active.includes('integrate') ? 'Both packages are ready. The app agent can now use them together.'
     : active.includes('review-lens') ? 'Four reviewers are checking the same change from different angles.'
     : active.includes('triage') ? 'The reviews are in. Nano combines overlapping findings.' : latest;
+  const decision = useRef<HTMLDivElement>(null);
+  const needsDecision = frame?.waiting && !error;
+  useEffect(() => {
+    // Don't pull readers back if they've moved on from the lab.
+    const bounds = panel.current?.getBoundingClientRect();
+    if (needsDecision && bounds && bounds.top < innerHeight && bounds.bottom > 0) {
+      decision.current?.scrollIntoView({block: 'nearest'});
+    }
+  }, [needsDecision]);
   const playback = <div className="playback">
-    <div aria-live="polite" className="now">{error ? 'Could not run this project. Reset to try again.' : frame?.done ? frame.accepted ? 'Completed with the risk accepted. No further fixes ran.' : shipping ? 'Delivered. Import performance is back within 2% of the previous release.' : 'Review clean. The branch is ready to merge.' : frame?.waiting ? shipping ? 'Waiting for your decision. Imports are 18% slower at the 99th percentile. Fix and retest, or accept the slowdown?' : 'Waiting for your decision. A mobile client still uses the old API. Keep it working or accept the breaking change?' : progress}</div>
+    <div aria-live="polite" className="now">{error ? 'Could not run this project. Reset to try again.' : frame?.done ? frame.accepted ? 'Completed with the risk accepted. No further fixes ran.' : shipping ? 'Delivered. Import performance is back within 2% of the previous release.' : 'Review clean. The branch is ready to merge.' : needsDecision ? <a href="#delivery-decision">The fleet is waiting. Review your choices ↓</a> : progress}</div>
     <div className="controls">
       {!error && !frame && <button className="go" disabled={busy} onClick={start}>{busy ? 'Starting…' : 'Dispatch graph →'}</button>}
-      {!error && frame?.waiting && <><button className="go" disabled={busy} onClick={() => { pause(false); void step('fix'); }}>{shipping ? 'Fix & retest' : 'Keep compatibility'}</button><button disabled={busy} onClick={() => step('ship')}>Accept risk</button></>}
       {!error && running && <button onClick={() => pause(!paused)}>{paused ? 'Resume' : 'Pause'}</button>}
       {running && paused && <button disabled={busy} onClick={() => step()}>Step</button>}
       {!error && frame && <button className={frame.done ? 'go' : ''} disabled={busy} onClick={start}>Replay</button>}
@@ -190,6 +198,14 @@ export function DeliveryPanel() {
       </>}
       </div>
     </div>
+    {needsDecision && <div ref={decision} id="delivery-decision" className="decision" role="group" aria-labelledby="decision-title" tabIndex={-1}>
+      <strong id="decision-title">Your decision</strong>
+      <p>{shipping ? 'Imports are 18% slower at the 99th percentile. Fix and retest, or accept the slowdown?' : 'A mobile client still uses the old API. Keep it working or accept the breaking change?'}</p>
+      <div className="controls">
+        <button className="go" disabled={busy} onClick={() => { pause(false); void step('fix'); }}>{shipping ? 'Fix & retest' : 'Keep compatibility'}</button>
+        <button disabled={busy} onClick={() => step('ship')}>Accept risk</button>
+      </div>
+    </div>}
     {!frame && phase === 'graph' && playback}
     {!frame && phase === 'graph' && !error && <div className="pick"><button disabled={busy} onClick={() => { select(''); setPhase('investigation'); }}>← Review findings</button></div>}
     {frame && <details><summary>Execution history · {frame.events.length}</summary><ol>{frame.events.map((text,i) => <li key={i}>{text}</li>)}</ol></details>}
