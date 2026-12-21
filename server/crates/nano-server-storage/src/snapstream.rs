@@ -367,24 +367,7 @@ where
         control_only,
     );
     match outcome {
-        Ok(()) => {
-            // fsync the file content before the rename so a crash cannot leave a
-            // renamed-but-torn snapshot; then atomically promote.
-            // Writable: Windows' FlushFileBuffers rejects a read-only handle.
-            let f = std::fs::OpenOptions::new().write(true).open(&tmp)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, path)?;
-            // fsync the containing directory so the rename itself is durable
-            // across a crash/power loss (the file content fsync alone does not
-            // guarantee the directory entry is persisted). The failure
-            // propagates, so a caller never publishes a pointer to a body whose
-            // directory entry may not survive a crash. Off Unix std cannot open
-            // a directory handle, so there is no barrier to take.
-            #[cfg(unix)]
-            File::open(sync_dir_of(path))?.sync_all()?;
-            Ok(())
-        }
+        Ok(()) => promote_snapshot(&tmp, path),
         Err(e) => {
             // Never leave a partial snapshot behind to be mistaken for a complete
             // one on recovery.
@@ -392,6 +375,23 @@ where
             Err(e)
         }
     }
+}
+
+/// Atomically promote a fully-written staging file `tmp` to `path` — the ONE
+/// promotion path for every streaming snapshot writer (#3925 review): fsync the
+/// content through a WRITABLE handle (Windows' FlushFileBuffers rejects a
+/// read-only one), rename, then fsync the containing directory so the rename
+/// itself is durable. Every failure propagates, so a caller never compacts or
+/// publishes a pointer to a body whose directory entry may not survive a crash.
+/// Off Unix std cannot open a directory handle, so there is no barrier to take.
+fn promote_snapshot(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, path)?;
+    #[cfg(unix)]
+    File::open(sync_dir_of(path))?.sync_all()?;
+    Ok(())
 }
 
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
@@ -926,16 +926,7 @@ pub fn write_multi_streaming_snapshot(
     let tmp = path.with_extension("tmp");
     let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, base_ids);
     match outcome {
-        Ok(()) => {
-            let f = File::open(&tmp)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, path)?;
-            if let Ok(d) = File::open(sync_dir_of(path)) {
-                let _ = d.sync_all();
-            }
-            Ok(())
-        }
+        Ok(()) => promote_snapshot(&tmp, path),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -1309,6 +1300,9 @@ mod tests {
             super::sync_dir_of(Path::new("d/snapshot.bin")),
             Path::new("d")
         );
+        // Opening a directory as a file is Unix-only (Windows needs
+        // FILE_FLAG_BACKUP_SEMANTICS), matching the production sync gate.
+        #[cfg(unix)]
         assert!(std::fs::File::open(super::sync_dir_of(Path::new("snapshot.bin"))).is_ok());
     }
 

@@ -138,6 +138,13 @@ impl PartitionStateMachine {
         // with a degenerate `[0, N)` log read; see [`PersistedSnapshotPtr`]). So
         // keep the pointed-at snapshot, adopt its applied metadata, and garbage
         // collect only the OTHER (stale / orphan `incoming-*`) snapshot files.
+        // Make the pointer (and the rename that published it) durable BEFORE
+        // trusting it: a pointer visible after a restart may still be only in
+        // the page cache if its publication's directory sync failed. Deleting
+        // the other snapshot (or letting Raft purge logs) on such a pointer
+        // could leave no recovery point after a later crash, so fail startup
+        // closed when the sync fails (#3925 review).
+        sync_dir(&snapshot_dir)?;
         let restored = read_snapshot_ptr(&snapshot_dir);
         let keep = restored.as_ref().map(|s| s.path().to_path_buf());
         if let Ok(entries) = std::fs::read_dir(&snapshot_dir) {
