@@ -246,7 +246,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -4316408640183314992;
+const SCHEMA_FINGERPRINT: i64 = 2940960259274065205;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -589,6 +589,17 @@ CREATE TABLE staged_signal_output (
     idx          INTEGER NOT NULL,
     token        TEXT NOT NULL,
     PRIMARY KEY (subscription, signal, seq, idx)
+);
+-- Replay identity of a subscription's last projected staged-output event
+-- (#3611): its journal position and broadcast. Signal keys are monotonic
+-- only per partition, so freshness is the recipient-local position: a
+-- stage/commit/clear projects only when its position is STRICTLY greater,
+-- so an overlapping-prefix replay never erases or republishes a newer
+-- generation.
+CREATE TABLE staged_signal_generation (
+    subscription INTEGER PRIMARY KEY,
+    signal       INTEGER NOT NULL,
+    position     INTEGER NOT NULL
 );
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
@@ -10977,6 +10988,27 @@ fn publish_staged(
     Ok(delta)
 }
 
+/// Records a staged-output event of `subscription` at journal `position`
+/// and returns whether it is fresh (#3611): only an event at a position
+/// STRICTLY after the last one projected for the subscription projects, so
+/// an overlapping-prefix replay (of this or an older broadcast, whatever its
+/// key) is a no-op instead of erasing or republishing a newer generation.
+fn signal_generation_advance(
+    tx: &rusqlite::Transaction,
+    subscription: u64,
+    signal: u64,
+    position: u64,
+) -> rusqlite::Result<bool> {
+    let changed = tx.cexecute(
+        "INSERT INTO staged_signal_generation (subscription, signal, position) \
+         VALUES (?1, ?2, ?3) \
+         ON CONFLICT(subscription) DO UPDATE SET signal = excluded.signal, \
+         position = excluded.position WHERE excluded.position > staged_signal_generation.position",
+        params![subscription as i64, signal as i64, position as i64],
+    )?;
+    Ok(changed > 0)
+}
+
 /// Buffers one chunk of a staged signal recipient output (#3611) under its
 /// `(subscription, signal)` generation. Idempotent on replay.
 fn stage_signal_tokens(
@@ -12017,6 +12049,7 @@ fn project_engine_state_rows(
     // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
     //     snapshot's buffers: they project on a commit the tail may carry.
     tx.cexecute("DELETE FROM staged_signal_output", [])?;
+    tx.cexecute("DELETE FROM staged_signal_generation", [])?;
     for (subscription, staged) in &state.staged_signal_outputs {
         stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
     }
@@ -13568,31 +13601,37 @@ fn project_event(
             tokens,
             ..
         } => {
-            // A chunk of a new generation replaces an OLDER one (mirrors the
-            // engine's applier). Broadcast keys are monotonic, so replaying an
-            // older generation's chunk never erases a newer one's buffer.
-            tx.cexecute(
-                "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal < ?2",
-                params![*subscription_key as i64, *signal_key as i64],
-            )?;
-            stage_signal_tokens(tx, *subscription_key, *signal_key, *seq, tokens)?;
+            if signal_generation_advance(tx, *subscription_key, *signal_key, position)? {
+                // A chunk of a new generation replaces any other one: it
+                // is fresher by its (recipient-local) journal position.
+                tx.cexecute(
+                    "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal != ?2",
+                    params![*subscription_key as i64, *signal_key as i64],
+                )?;
+                stage_signal_tokens(tx, *subscription_key, *signal_key, *seq, tokens)?;
+            }
         }
         Event::SignalOutputCommitted {
             subscription_key,
             signal_key,
             ..
         } => {
-            delta = publish_signal_tokens(tx, *subscription_key, *signal_key, position, now_ms)?;
+            if signal_generation_advance(tx, *subscription_key, *signal_key, position)? {
+                delta =
+                    publish_signal_tokens(tx, *subscription_key, *signal_key, position, now_ms)?;
+            }
         }
         Event::SignalOutputStagingCleared {
             subscription_key,
             signal_key,
             ..
         } => {
-            tx.cexecute(
-                "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal = ?2",
-                params![*subscription_key as i64, *signal_key as i64],
-            )?;
+            if signal_generation_advance(tx, *subscription_key, *signal_key, position)? {
+                tx.cexecute(
+                    "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal = ?2",
+                    params![*subscription_key as i64, *signal_key as i64],
+                )?;
+            }
         }
         // A leading record fragment (#2420) projects nothing: the record it
         // starts is staged (and later published) by the
@@ -39679,45 +39718,71 @@ mod staged_signal_output_tests {
         assert_eq!(names(&store, ik), ["blob", "x"]);
     }
 
-    /// Review finding (overlapping-prefix replay): replaying an OLDER
-    /// broadcast's chunk after a newer one's buffered chunks leaves the
-    /// newer buffer intact (#3611).
+    /// Review findings (overlapping-prefix replay): signal keys are monotonic
+    /// only per partition, so freshness is the recipient-local journal
+    /// position. Replaying an OLDER broadcast's stage or commit at its
+    /// original position never erases a newer generation's buffer nor
+    /// republishes its stale output — whichever way the keys order (#3611).
     #[test]
-    fn an_older_chunk_never_erases_a_newer_buffer() {
+    fn an_older_generation_replay_never_touches_a_newer_one() {
         use nanobpmn_engine_core::staged_output;
-        let (_, log, ik) = setup(100_000);
-        let store = ReadStore::open(None).unwrap();
-        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
-        let tokens = staged_output::encode(
-            &[Event::VariablesUpdated {
+
+        use super::read_surface_tests::{apply_at, replay_at};
+        for (older, newer) in [(200u64, 100u64), (100, 200)] {
+            let (_, log, ik) = setup(100_000);
+            let store = ReadStore::open(None).unwrap();
+            store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+            let tokens = |name: &str| {
+                staged_output::encode(
+                    &[Event::VariablesUpdated {
+                        instance_key: ik,
+                        variables: BTreeMap::from([(name.to_owned(), Value::Int(3))]),
+                    }],
+                    64,
+                )
+                .unwrap()
+            };
+            let stage = |signal_key: u64, seq: u64, name: &str| Event::SignalOutputStaged {
                 instance_key: ik,
-                variables: BTreeMap::from([("x".to_owned(), Value::Int(3))]),
-            }],
-            64,
-        )
-        .unwrap();
-        let stage = |signal_key: u64, seq: u64| Event::SignalOutputStaged {
-            instance_key: ik,
-            subscription_key: 7,
-            signal_key,
-            seq,
-            now_ms: 0,
-            rng_state: 0,
-            tokens: tokens.clone(),
-        };
-        let events = [stage(200, 0), stage(200, 1), stage(100, 0)];
-        store.export(&events.iter().collect::<Vec<_>>()).unwrap();
-        let newer: i64 = store
-            .conn
-            .lock()
-            .unwrap()
-            .query_row(
-                "SELECT COUNT(DISTINCT seq) FROM staged_signal_output WHERE signal = 200",
-                [],
-                |r| r.get(0),
-            )
-            .unwrap();
-        assert_eq!(newer, 2, "the newer generation keeps every chunk");
+                subscription_key: 7,
+                signal_key,
+                seq,
+                now_ms: 0,
+                rng_state: 0,
+                tokens: tokens(name),
+            };
+            let commit = |signal_key: u64| Event::SignalOutputCommitted {
+                instance_key: ik,
+                subscription_key: 7,
+                signal_key,
+            };
+            let old_stage = stage(older, 0, "stale");
+            let old_commit = commit(older);
+            let p_stage = apply_at(&store, &old_stage, 0);
+            let p_commit = apply_at(&store, &old_commit, 0);
+            apply_at(&store, &stage(newer, 0, "fresh"), 0);
+            apply_at(&store, &stage(newer, 1, "fresh"), 0);
+            let before = names(&store, ik);
+            assert!(before.contains(&"stale".to_owned()), "{older}->{newer}");
+            // Overlapping-prefix replay of the older generation.
+            replay_at(&store, &old_stage, p_stage, 0);
+            replay_at(&store, &old_commit, p_commit, 0);
+            let rows = |signal: u64| -> i64 {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(DISTINCT seq) FROM staged_signal_output WHERE signal = ?1",
+                        [signal as i64],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+            assert_eq!(rows(newer), 2, "{older}->{newer}: newer keeps every chunk");
+            assert_eq!(rows(older), 0, "{older}->{newer}: stale stage ignored");
+            assert_eq!(names(&store, ik), before, "{older}->{newer}");
+        }
     }
 
     #[test]
