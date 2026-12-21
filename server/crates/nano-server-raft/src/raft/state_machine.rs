@@ -832,6 +832,13 @@ impl PartitionStateMachine {
             let _ = std::fs::remove_file(&current_path);
             return Ok(());
         }
+        // Final identity check under the publication lock, immediately before
+        // the pointer write: the promoted path must still name the body the
+        // engine adopts, even if it was swapped while waiting for the lock.
+        if let Err(e) = ensure_path_names_handle(&current_path, handle_identity) {
+            let _ = std::fs::remove_file(&current_path);
+            return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+        }
         let stored = StoredSnapshot::new(meta.clone(), current_path);
         write_snapshot_ptr(&self.snapshot_dir, &stored)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;

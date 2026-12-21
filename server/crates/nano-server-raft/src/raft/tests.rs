@@ -11927,6 +11927,9 @@ async fn state_machine_handles_share_recovery_and_digest_state() {
     assert_eq!(sm.published_builds().load(Ordering::SeqCst), 1);
 }
 
+// Unix only: off Unix the identity is (len, mtime), which a same-size
+// replacement written within one timestamp tick cannot be told apart by.
+#[cfg(unix)]
 #[tokio::test]
 async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
     // #3925 review: the install reads the body through the received file

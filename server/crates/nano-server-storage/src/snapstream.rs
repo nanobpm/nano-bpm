@@ -370,17 +370,20 @@ where
         Ok(()) => {
             // fsync the file content before the rename so a crash cannot leave a
             // renamed-but-torn snapshot; then atomically promote.
-            let f = File::open(&tmp)?;
+            // Writable: Windows' FlushFileBuffers rejects a read-only handle.
+            let f = std::fs::OpenOptions::new().write(true).open(&tmp)?;
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, path)?;
             // fsync the containing directory so the rename itself is durable
             // across a crash/power loss (the file content fsync alone does not
-            // guarantee the directory entry is persisted).
-            if let Some(dir) = path.parent()
-                && let Ok(d) = File::open(dir)
-            {
-                let _ = d.sync_all();
+            // guarantee the directory entry is persisted). The failure
+            // propagates, so a caller never publishes a pointer to a body whose
+            // directory entry may not survive a crash. Off Unix std cannot open
+            // a directory handle, so there is no barrier to take.
+            #[cfg(unix)]
+            if let Some(dir) = path.parent() {
+                File::open(dir)?.sync_all()?;
             }
             Ok(())
         }
