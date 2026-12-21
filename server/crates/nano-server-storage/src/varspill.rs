@@ -923,9 +923,16 @@ impl VarSpillStore {
         // (eviction stays synchronous on `forget`). In-memory stores forget inline
         // (see `forget_async`) so tests stay deterministic and there is no
         // cross-actor contention to relieve.
-        let forget = if path.is_some() {
+        let forget = if let Some(p) = path {
+            // A dedicated writable connection for write-driven PASSIVE
+            // checkpoints (#3188), so they never hold `conn`, which the actor
+            // takes to spill and rehydrate. Auto-checkpoint is per connection,
+            // so disable it here too.
+            let checkpointer = Connection::open(p)?;
+            checkpointer.execute_batch("PRAGMA wal_autocheckpoint=0;")?;
             Some(Self::spawn_forget_worker(
                 Arc::clone(&conn),
+                checkpointer,
                 Arc::clone(&activity),
                 Arc::clone(&faults),
                 #[cfg(test)]
@@ -1052,6 +1059,7 @@ impl VarSpillStore {
     )]
     fn spawn_forget_worker(
         conn: Arc<Mutex<Connection>>,
+        checkpointer: Connection,
         activity: Arc<AtomicU64>,
         faults: Arc<ForgetFaults>,
         #[cfg(test)] injection: Arc<ForgetFaultInjection>,
@@ -1144,11 +1152,15 @@ impl VarSpillStore {
                             // PASSIVE never waits on the actor's writes or a
                             // capture's reads; frames it cannot copy yet are
                             // copied by the next one. A failure takes the same
-                            // fault-latch path as the TRUNCATE backstop.
-                            let result = {
-                                let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-                                guard.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
-                            };
+                            // fault-latch path as the TRUNCATE backstop. It runs on
+                            // the worker's own connection, never under `conn`, so
+                            // foreground spills and rehydrations do not wait on
+                            // its page copy and fsync.
+                            let result = checkpointer.query_row(
+                                "PRAGMA wal_checkpoint(PASSIVE)",
+                                [],
+                                |_| Ok(()),
+                            );
                             if let Err(err) = result {
                                 Self::fail_worker(&faults, &rx, &err, Vec::new());
                                 break 'drain;
@@ -3184,6 +3196,44 @@ mod tests {
             frames < 500,
             "WAL holds {frames} frames after {rows} spill writes with no forgets"
         );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn write_driven_checkpoint_does_not_take_the_actor_connection_mutex() {
+        // #3188 review: the PASSIVE checkpoint must not hold `conn`, the mutex
+        // the engine actor takes to spill (`put`/`put_cold`) and rehydrate
+        // (`try_get`); otherwise foreground access waits on its page copy and
+        // fsync. Hold `conn` for the whole checkpoint: it must still finish.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("varspill-ckptlock-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 0, 100).unwrap();
+        store.ckpt_write_bytes = 1;
+        let mut vars = BTreeMap::new();
+        vars.insert("payload".to_string(), Value::Str("x".repeat(10_000)));
+        for key in 0..50 {
+            store.put(key, &vars).unwrap();
+        }
+        assert!(store.flush_forgets(), "forget worker alive");
+        let guard = store.conn.lock().unwrap();
+        // Queue a checkpoint while the actor's connection is held.
+        store.account_written(1);
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        std::thread::scope(|s| {
+            let store = &store;
+            s.spawn(move || {
+                let _ = done_tx.send(store.flush_forgets());
+            });
+            let flushed = done_rx.recv_timeout(Duration::from_secs(10));
+            drop(guard);
+            assert_eq!(
+                flushed,
+                Ok(true),
+                "checkpoint blocked on the actor's connection mutex"
+            );
+        });
         drop(store);
         let _ = std::fs::remove_file(&path);
     }
