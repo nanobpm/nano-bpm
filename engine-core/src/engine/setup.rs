@@ -124,6 +124,7 @@ impl Engine {
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
@@ -468,6 +469,26 @@ impl Engine {
         self.deployment_reused_definition
     }
 
+    /// Sets whether the NEXT cluster-variable / global-task-listener
+    /// commands run the ordered configuration-distribution semantics (#3606,
+    /// #3733): an authoritative write is stamped with a revision and records
+    /// a pending distribution, and a distributed copy is applied only when
+    /// newer. `false` runs the previous release's semantics bit-for-bit
+    /// (revision `0`, no pending distribution, last-writer-wins copies), so
+    /// an entry an older leader wrote — or a retained legacy entry replayed
+    /// from the Raft log — journals identically on every replica. The Raft
+    /// apply loop sets it from each replicated entry's mark. Defaults to
+    /// `true` (the current semantics).
+    pub fn set_config_distribution(&mut self, enabled: bool) {
+        self.legacy_config_distribution = !enabled;
+    }
+
+    /// Whether configuration commands currently run the ordered
+    /// distribution semantics (see [`Self::set_config_distribution`]).
+    pub fn config_distribution(&self) -> bool {
+        !self.legacy_config_distribution
+    }
+
     /// Sets whether the NEXT commands stamp `UserTaskAssigned::assigned_at`
     /// (#3278). The Raft apply loop sets it from each replicated entry's
     /// `usage_assigned_at` mark, which the leader sets only once every member
@@ -721,6 +742,21 @@ impl Engine {
     /// snapshot and ignore its phase. One-way (kept after a resume).
     pub fn exporting_control_required(&self) -> bool {
         self.state.exporting_control_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-revision-v1` (#3427): a revisioned phase request was
+    /// applied. One-way (the revision never decreases).
+    pub fn exporting_revision_required(&self) -> bool {
+        self.state.exporting_revision_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-soft-pause-v1` (#3430): a soft pause was ever applied, so
+    /// an older peer would install a soft-paused snapshot without its hold
+    /// and phase-restore guarantees. One-way (kept after a resume).
+    pub fn exporting_soft_pause_required(&self) -> bool {
+        self.state.exporting_soft_pause_required()
     }
 
     /// Whether this partition's retained log/snapshot depends on
@@ -1134,6 +1170,7 @@ impl Engine {
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,

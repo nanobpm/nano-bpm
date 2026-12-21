@@ -138,6 +138,13 @@ pub trait ProjectionSink: Send + Sync {
         Ok(0)
     }
 
+    /// The position the sink's target has acknowledged (#3430 review), or
+    /// `None` when `export` projects synchronously (nothing exported is left
+    /// unacknowledged). Gates clearing a durable adoption marker.
+    fn acknowledged_watermark(&self) -> Option<u64> {
+        None
+    }
+
     /// Called once the boot-staged tail has been fully redelivered (#2634),
     /// before the first live batch. A no-op for sinks with no boot state.
     fn boot_redelivered(&self) {}
@@ -178,12 +185,11 @@ pub fn record_store_exporting_phase(
     store: &ReadStore,
     phase: nanobpmn_engine_core::ExportingPhase,
 ) -> anyhow::Result<()> {
-    // Fallible read: a failure is retried by the caller instead of computing
-    // the new hold from the fail-closed placeholder.
-    let (_, hold) = store.try_exporting_state()?;
-    let hold =
-        nanobpmn_engine_core::next_exporting_hold(phase, hold, store.exported_position() as u64);
-    Ok(store.record_exporting_state(phase, hold)?)
+    // One transaction under the store's write lock (#3430): the hold is
+    // installed atomically with the cursor read it is computed from, so an ack
+    // plus a compaction cannot slip between them.
+    store.record_exporting_phase_at_cursor(phase)?;
+    Ok(())
 }
 
 impl ProjectionSink for ReadStore {
@@ -259,12 +265,20 @@ pub struct ReadModel {
     /// `remote` exporter mode (#2634), shipped through the configured
     /// projection sink before its exporter thread starts.
     boot_redelivery: std::sync::Mutex<BTreeMap<u64, Vec<Event>>>,
+    /// Per-partition phase changes to apply inside the staged boot tail
+    /// (#3430 review): `(offset into the tail, phase)`, in offset order. See
+    /// [`crate::seglog::restore_pending_reseeds_before_tail`].
+    boot_phases: std::sync::Mutex<BTreeMap<u64, BootPhases>>,
     /// ADR 0072 (#3620): the definition projection of a shard-less OBSERVER,
     /// rebuilt from its replica engines' deployments
     /// ([`Self::replace_definition_mirror`]). Definition reads fall back to it
     /// when this model owns no shard; `None` on every owning node.
     definition_mirror: std::sync::RwLock<Option<Arc<ReadStore>>>,
 }
+
+/// Phase changes no boot-tail event carries, each applied just before the
+/// tail event at its offset (#3430 review), in offset order.
+pub type BootPhases = Vec<(usize, nanobpmn_engine_core::ExportingPhase)>;
 
 /// Fetches the rows for a page's keys on the connection that selected them.
 pub type RowFetchFn<'a, T> = dyn Fn(&rusqlite::Connection, &[i64]) -> Result<Vec<T>, nanobpmn_read_model::query::ReadModelError>
@@ -290,6 +304,7 @@ impl ReadModel {
             shards: list,
             slot_by_partition,
             boot_redelivery: std::sync::Mutex::new(BTreeMap::new()),
+            boot_phases: std::sync::Mutex::new(BTreeMap::new()),
             definition_mirror: std::sync::RwLock::new(None),
         }
     }
@@ -356,6 +371,30 @@ impl ReadModel {
     /// Takes (and clears) partition `pid`'s staged boot-redelivery tail.
     pub fn take_boot_redelivery(&self, pid: u64) -> Vec<Event> {
         self.boot_redelivery
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(&pid)
+            .unwrap_or_default()
+    }
+
+    /// Stages phase changes to apply inside partition `pid`'s boot tail
+    /// (#3430 review). Call before [`Self::stage_boot_redelivery`] stages the
+    /// tail they index into; empty lists are ignored.
+    pub fn stage_boot_phases(&self, pid: u64, phases: BootPhases) {
+        if phases.is_empty() {
+            return;
+        }
+        self.boot_phases
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .entry(pid)
+            .or_default()
+            .extend(phases);
+    }
+
+    /// Takes (and clears) partition `pid`'s staged boot-tail phase changes.
+    pub fn take_boot_phases(&self, pid: u64) -> BootPhases {
+        self.boot_phases
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .remove(&pid)
@@ -1923,6 +1962,7 @@ mod tests {
                     sortable: false,
                 },
             ],
+            guards: &[],
         };
         let base = QuerySpec {
             limit: 10,

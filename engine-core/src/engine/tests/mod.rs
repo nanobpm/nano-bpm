@@ -20,6 +20,7 @@ mod compensation_activity_ref;
 mod compensation_escalation;
 mod completion_variables;
 mod conditional_start;
+mod config_distribution_mark;
 mod definition_suspension;
 mod element_resource_index;
 mod error_end_event;

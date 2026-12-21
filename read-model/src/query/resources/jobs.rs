@@ -14,7 +14,9 @@ use nanobpmn_engine_core::JobState;
 use rusqlite::{Connection, OptionalExtension};
 
 use crate::JobRow;
-use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ReadModelError, ResourceDecl};
+use crate::query::{
+    ColumnType, FieldDecl, IndexDecl, LiteralGuard, Op, ReadModelError, ResourceDecl,
+};
 
 /// Operators on an engine-key or exact-text field.
 const EXACT: &[Op] = &[Op::Eq, Op::Neq, Op::In, Op::NotIn];
@@ -96,7 +98,28 @@ pub const JOBS: ResourceDecl = ResourceDecl {
             sortable: true,
         },
     ],
+    guards: &[OPEN_GUARD],
 };
+
+/// Stored codes of the open job states (REST `CREATED`, which covers
+/// created and activated jobs).
+pub const OPEN_STATES: &[i64] = &[
+    state_code(JobState::Created),
+    state_code(JobState::Activated),
+];
+
+/// An open-state filter (`state` = / IN only open codes) also emits the
+/// literal `state IN (0, 1)`, so it reads [`OPEN_WHERE`]'s partial indexes:
+/// its cost is O(open jobs), not O(every job ever completed) (#3978).
+pub const OPEN_GUARD: LiteralGuard = LiteralGuard {
+    field: "state",
+    values: OPEN_STATES,
+};
+
+/// The open-jobs partial-index predicate: exactly `OPEN_GUARD.sql("state")`
+/// (pinned by a test, since a partial index is only usable when the query
+/// carries the same predicate).
+pub const OPEN_WHERE: &str = "state IN (0, 1)";
 
 /// `created_at_ms` as `crate::store::map_job` reads it: a negative stored
 /// value is clamped to 0.
@@ -124,6 +147,23 @@ pub const INDEXES: &[IndexDecl] = &[
         table: "jobs",
         columns: &["(key < 0)", "key", "state"],
         where_clause: None,
+    },
+    // Open jobs only (#3978): an open-state search walks these, O(open jobs)
+    // whatever the completed history. Partial, so the open-wait readers'
+    // instance-keyed scans keep `idx_jobs_open`.
+    IndexDecl {
+        name: "qx_jobs_open_key_order",
+        table: "jobs",
+        // Covers `state` too, like `qx_jobs_key_order`, so the bound
+        // `state IN (?, ?)` is decided from index entries.
+        columns: &["(key < 0)", "key", "state"],
+        where_clause: Some(OPEN_WHERE),
+    },
+    IndexDecl {
+        name: "qx_jobs_open_type",
+        table: "jobs",
+        columns: &["job_type", "(key < 0)", "key", "state"],
+        where_clause: Some(OPEN_WHERE),
     },
     IndexDecl {
         name: "qx_jobs_instance",

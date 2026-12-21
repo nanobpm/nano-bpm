@@ -199,6 +199,7 @@ impl Engine {
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
+            legacy_config_distribution: false,
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
@@ -1846,6 +1847,21 @@ impl State {
         self.exporting_control_latched
             || self.exporting_phase != crate::ExportingPhase::Exporting
             || self.exporting_revision != 0
+    }
+
+    /// Whether this state depends on `exporting-revision-v1` (#3427): a
+    /// non-zero revision. One-way, because the revision never decreases.
+    pub fn exporting_revision_required(&self) -> bool {
+        self.exporting_revision != 0
+    }
+
+    /// Whether this state depends on `exporting-soft-pause-v1` (#3430): the
+    /// sticky latch, or a soft-paused phase (covers a state restored from a
+    /// snapshot written before the latch existed). One-way: kept after a
+    /// resume.
+    pub fn exporting_soft_pause_required(&self) -> bool {
+        self.exporting_soft_pause_latched
+            || self.exporting_phase == crate::ExportingPhase::SoftPaused
     }
 
     /// Whether this state depends on `receive-task-v1` (#2751): the sticky

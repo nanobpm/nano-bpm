@@ -942,9 +942,10 @@ pub fn required_features_for_with(
         FEATURE_CONFIG_DISTRIBUTION, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER,
         FEATURE_DEPLOYMENT_INSTALL_FRAGMENT, FEATURE_DEPLOYMENT_REUSED_DEFINITION,
         FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_EXPORTING_CONTROL, FEATURE_EXPORTING_REVISION,
-        FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS, FEATURE_FANOUT_BYTE_BOUNDS,
-        FEATURE_FANOUT_TEARDOWN_CONTINUATIONS, FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY,
-        FEATURE_IDENTITY_REVISION, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_EXPORTING_SOFT_PAUSE, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
+        FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+        FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
+        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_MESSAGE_CORRELATION_AUTHZ,
         FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_RECEIVE_TASK,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
@@ -1147,10 +1148,12 @@ pub fn required_features_for_with(
             {
                 required.push(FEATURE_IDENTITY_REVISION);
             }
-            // #3606: a revisioned configuration write, copy or
+            // #3606: a configuration write marked for the ordered
+            // distribution semantics (#3733), a revisioned copy or an
             // acknowledgement is applied differently (or not decoded) by a
-            // peer without it.
-            if item.command.carries_config_distribution()
+            // peer without it. An UNMARKED write journals the previous
+            // release's records, so it ships to an older peer.
+            if (item.config_distribution || item.command.carries_distribution_revision())
                 && !required.contains(&FEATURE_CONFIG_DISTRIBUTION)
             {
                 required.push(FEATURE_CONFIG_DISTRIBUTION);
@@ -1192,6 +1195,18 @@ pub fn required_features_for_with(
                 && !required.contains(&FEATURE_EXPORTING_REVISION)
             {
                 required.push(FEATURE_EXPORTING_REVISION);
+            }
+            // #3430: a pre-#3430 peer applies a soft pause without the atomic
+            // hold and phase-restore guarantees soft pause relies on.
+            if matches!(
+                item.command,
+                Command::SetExportingPhase {
+                    phase: nanobpmn_engine_core::ExportingPhase::SoftPaused,
+                    ..
+                }
+            ) && !required.contains(&FEATURE_EXPORTING_SOFT_PAUSE)
+            {
+                required.push(FEATURE_EXPORTING_SOFT_PAUSE);
             }
             // #3595: a legacy peer drops the canonical subscription's process
             // id and would authorize a correlation matching it differently.
@@ -1507,6 +1522,32 @@ mod codec_tests {
         assert_eq!(required_features_for(&req(0)), vec![EC]);
     }
 
+    /// #3430 review: a soft-pause entry never ships to a peer without safe
+    /// soft pause; a hard pause does not need it.
+    #[test]
+    fn a_soft_pause_entry_requires_exporting_soft_pause() {
+        use nano_falcon_protocol::cluster_join::FEATURE_EXPORTING_SOFT_PAUSE as SP;
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |phase| {
+            let item = crate::raft::ReplicatedCommand::new(
+                Command::SetExportingPhase { phase, revision: 0 },
+                0,
+            );
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert!(required_features_for(&req(ExportingPhase::SoftPaused)).contains(&SP));
+        assert!(!required_features_for(&req(ExportingPhase::Paused)).contains(&SP));
+    }
+
     /// #2750: a deploy or install entry carrying a model shape newer than a
     /// peer's release requires that shape's capability, so it never ships to
     /// a previous-release peer (modelled by withholding the capability);
@@ -1785,6 +1826,40 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #3733: a configuration entry marked for the ordered distribution
+    /// semantics never ships to a peer without `config-distribution-v1` (it
+    /// would journal the previous release's records and diverge); the same
+    /// write unmarked — an older leader's entry, or a retained legacy one —
+    /// requires nothing beyond its family's base capability.
+    #[test]
+    fn a_config_distribution_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item = crate::raft::ReplicatedCommand::new(
+                Command::DeleteGlobalTaskListener {
+                    id: "l".into(),
+                    distributed: false,
+                    revision: 0,
+                },
+                0,
+            );
+            item.config_distribution = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        let cd = nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION;
+        assert!(required_features_for(&req(true)).contains(&cd));
+        assert!(!required_features_for(&req(false)).contains(&cd));
+    }
+
     /// #3049: an entry marked for the fan-out teardown continuations never
     /// ships to a peer without `fanout-teardown-continuations-v1` (it would
     /// tear a signal recipient's descendants down inline and diverge); an
@@ -2053,6 +2128,7 @@ mod codec_tests {
                     fanout_byte_bounds: false,
                     fanout_teardown_continuations: false,
                     deployment_reused_definition: false,
+                    config_distribution: false,
                     usage_assigned_at: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
@@ -2075,8 +2151,10 @@ mod codec_tests {
         );
         assert!(required_features_for(&req(vec![])).is_empty());
         // #1657: every cluster-variable command requires cluster-variables-v1;
-        // #3606: a revisioned/authoritative one also requires
-        // config-distribution-v1 (a legacy revision-0 copy does not).
+        // #3606/#3733: an UNMARKED authoritative write or legacy copy journals
+        // the previous release's records, so it does not require
+        // config-distribution-v1 (a revisioned copy does; marked entries are
+        // covered by `a_config_distribution_marked_entry_requires_the_capability`).
         use nano_falcon_protocol::cluster_join::{
             FEATURE_CLUSTER_VARIABLES, FEATURE_CONFIG_DISTRIBUTION,
         };
@@ -2091,7 +2169,7 @@ mod codec_tests {
                     distributed: false,
                     revision: 0,
                 },
-                true,
+                false,
             ),
             (
                 Command::UpdateClusterVariable {
@@ -2099,6 +2177,15 @@ mod codec_tests {
                     name: "x".into(),
                     value: nanobpmn_engine_core::Value::Int(2),
                     metadata: Default::default(),
+                },
+                false,
+            ),
+            (
+                Command::DeleteClusterVariable {
+                    tenant_id: None,
+                    name: "x".into(),
+                    distributed: true,
+                    revision: 3,
                 },
                 true,
             ),
@@ -3021,6 +3108,7 @@ mod codec_tests {
                         fanout_byte_bounds: false,
                         fanout_teardown_continuations: false,
                         deployment_reused_definition: false,
+                        config_distribution: false,
                         usage_assigned_at: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,

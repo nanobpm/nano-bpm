@@ -1786,6 +1786,45 @@ impl Command {
         }
     }
 
+    /// Whether this is a configuration lifecycle command (#3733): a
+    /// cluster-variable / global-task-listener create, update or delete —
+    /// authoritative write or distributed copy, revision `0` included — or an
+    /// acknowledgement. The propose batcher marks EVERY such command for the
+    /// ordered semantics once the cluster supports them, so a revision-0 copy
+    /// proposed then cannot bypass the stale-copy check. The single
+    /// eligibility predicate for the mark.
+    pub fn is_config_lifecycle(&self) -> bool {
+        matches!(
+            self,
+            Command::AcknowledgeDistribution { .. }
+                | Command::CreateClusterVariable { .. }
+                | Command::UpdateClusterVariable { .. }
+                | Command::DeleteClusterVariable { .. }
+                | Command::CreateGlobalTaskListener { .. }
+                | Command::UpdateGlobalTaskListener { .. }
+                | Command::DeleteGlobalTaskListener { .. }
+        )
+    }
+
+    /// Whether this is an authoritative configuration write (#3733): a
+    /// non-distributed cluster-variable / global-task-listener create, update
+    /// or delete. Under the ordered semantics it records the pending
+    /// distribution that fans it out; unmarked it would record none, so the
+    /// propose batcher refuses it (retryably) while the cluster cannot run
+    /// the ordered semantics rather than commit a write nothing distributes.
+    pub fn is_authoritative_config_write(&self) -> bool {
+        match self {
+            Command::UpdateClusterVariable { .. } | Command::UpdateGlobalTaskListener { .. } => {
+                true
+            }
+            Command::CreateClusterVariable { distributed, .. }
+            | Command::DeleteClusterVariable { distributed, .. }
+            | Command::CreateGlobalTaskListener { distributed, .. }
+            | Command::DeleteGlobalTaskListener { distributed, .. } => !*distributed,
+            _ => false,
+        }
+    }
+
     /// Whether this command carries a *distribution* (#3606): a distributed
     /// cluster-variable / global-listener copy stamped with an authoritative
     /// revision, or an [`Command::AcknowledgeDistribution`]. A pre-#3606
