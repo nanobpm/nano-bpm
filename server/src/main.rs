@@ -6102,10 +6102,16 @@ fn spawn_exporter(
                         inflight_saturating_add_signed(&inflight, reseed_delta);
                     }
                     // The reconcile committed: its durable restart marker is
-                    // no longer needed. A failed removal only costs one
-                    // redundant (idempotent) reconcile at the next boot.
+                    // no longer needed once the sink acknowledged its fence
+                    // (#3430 review: a remote sink's watermark may still lag,
+                    // so the marker stays for the next boot to clear). A
+                    // failed removal only costs one redundant (idempotent)
+                    // reconcile at the next boot.
                     if let Some(path) = batch.first().and_then(|b| b.reseed_pending.as_deref())
-                        && let Err(e) = seglog::clear_reseed_pending(path)
+                        && let Err(e) = seglog::clear_reseed_pending_once_acked(
+                            path,
+                            store.acknowledged_watermark(),
+                        )
                     {
                         tracing::warn!(
                             error = %e,

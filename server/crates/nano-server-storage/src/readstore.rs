@@ -138,6 +138,13 @@ pub trait ProjectionSink: Send + Sync {
         Ok(0)
     }
 
+    /// The position the sink's target has acknowledged (#3430 review), or
+    /// `None` when `export` projects synchronously (nothing exported is left
+    /// unacknowledged). Gates clearing a durable adoption marker.
+    fn acknowledged_watermark(&self) -> Option<u64> {
+        None
+    }
+
     /// Called once the boot-staged tail has been fully redelivered (#2634),
     /// before the first live batch. A no-op for sinks with no boot state.
     fn boot_redelivered(&self) {}

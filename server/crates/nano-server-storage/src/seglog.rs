@@ -4690,14 +4690,28 @@ pub fn finish_pending_reseeds(
     // fence the remote watermark has not reached stays durable: a crash before
     // the redelivered tail passes the fence re-applies it on the next boot,
     // instead of letting surviving pre-fence phase events decide the phase.
-    let cursor = shard.exported_position() as u64;
+    let watermark = (route == TailRoute::Redeliver).then(|| shard.exported_position() as u64);
     for path in &pending {
-        if route == TailRoute::Redeliver && read_reseed_pending(path)?.fence > cursor {
-            continue;
-        }
-        clear_reseed_pending(path)?;
+        clear_reseed_pending_once_acked(path, watermark)?;
     }
     Ok(ran)
+}
+
+/// Clears the adoption marker at `path` only once its fence is acknowledged
+/// (#3430 review): `watermark` is the sink's acknowledged position, `None`
+/// for a sink that projects synchronously (its reconcile already committed).
+/// A marker whose fence is still above the watermark stays durable, so a
+/// crash before the acknowledgement re-applies the adopted phase on the next
+/// boot. The single retention rule for both the boot and the live cleanup.
+/// Returns whether the marker was cleared.
+pub fn clear_reseed_pending_once_acked(path: &Path, watermark: Option<u64>) -> io::Result<bool> {
+    if let Some(watermark) = watermark
+        && read_reseed_pending(path)?.fence > watermark
+    {
+        return Ok(false);
+    }
+    clear_reseed_pending(path)?;
+    Ok(true)
 }
 
 /// Resets a shard and reprojects it from the authoritative boot engine `state`,
@@ -9113,6 +9127,25 @@ mod tests {
     /// state (instances, element instances, jobs) before the tail and skips
     /// every event below the marker's fence, so no row is duplicated or
     /// regressed by an older event, and the post-adoption tail lands on top.
+    /// #3430 review: the live and boot marker cleanups share one retention
+    /// rule — a marker whose fence the acknowledged watermark has not reached
+    /// stays durable; a synchronous sink (`None`) clears it at once.
+    #[test]
+    fn adoption_marker_survives_until_watermark_reaches_its_fence() {
+        let dir = temp_dir("marker-acked-3430");
+        fs::create_dir_all(&dir).unwrap();
+        let leader = crate::journal::Journal::in_memory_partition(0);
+        let marker = mark_reseed_pending(&dir, 0, 5, leader.engine_state()).unwrap();
+        assert!(!clear_reseed_pending_once_acked(&marker, Some(4)).unwrap());
+        assert!(marker.exists(), "unacknowledged fence must keep the marker");
+        assert!(clear_reseed_pending_once_acked(&marker, Some(5)).unwrap());
+        assert!(!marker.exists());
+        let marker = mark_reseed_pending(&dir, 0, 9, leader.engine_state()).unwrap();
+        assert!(clear_reseed_pending_once_acked(&marker, None).unwrap());
+        assert!(!marker.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn boot_restores_marker_state_and_skips_pre_adoption_events() {
         use nanobpmn_engine_core::{Command, ProcessInstanceState};
