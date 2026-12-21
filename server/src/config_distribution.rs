@@ -124,7 +124,17 @@ pub(crate) async fn drain_after_commit<F>(bound: std::time::Duration, drain: F) 
 where
     F: std::future::Future<Output = Result<usize, (u16, String)>>,
 {
-    match bounded_step(bound, "the configuration distribution", drain).await {
+    use futures_util::FutureExt as _;
+    // A panicking drain (e.g. a recipient actor that died mid read-back)
+    // must not unwind the request after partition 0 committed: it is a
+    // deferred drain like any other failure (PR #3967 review).
+    let guarded = async move {
+        match std::panic::AssertUnwindSafe(drain).catch_unwind().await {
+            Ok(result) => result,
+            Err(_) => Err((503, "the configuration distribution panicked".to_string())),
+        }
+    };
+    match bounded_step(bound, "the configuration distribution", guarded).await {
         Ok(n) => DrainAfterCommit::Distributed(n),
         Err((status, detail)) => {
             tracing::warn!(
@@ -161,7 +171,18 @@ where
 {
     let record = commit.await?;
     if authoritative {
-        let _outcome: DrainAfterCommit = drain_after_commit(bound, drain()).await;
+        // Building the drain future can panic too; it is equally post-commit.
+        let _outcome: DrainAfterCommit = match std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(drain),
+        ) {
+            Ok(fut) => drain_after_commit(bound, fut).await,
+            Err(_) => {
+                tracing::warn!(
+                    "configuration write committed on partition 0; building its distribution panicked, deferred to the resumer"
+                );
+                DrainAfterCommit::Deferred(503)
+            }
+        };
     }
     Ok(record)
 }
@@ -946,5 +967,45 @@ mod tests {
         .await;
         assert_eq!(non_auth, Ok("rec"));
         assert!(!drained.get(), "non-authoritative writes do not drain");
+    }
+
+    /// PR #3967 review: a drain that panics (while polled, or while being
+    /// built) after the commit still answers the committed record.
+    #[tokio::test(start_paused = true)]
+    async fn write_path_answers_committed_record_despite_drain_panic() {
+        let bound = std::time::Duration::from_millis(50);
+        let polled = commit_then_drain(
+            true,
+            bound,
+            async { Ok::<_, (u16, String)>("rec") },
+            || async {
+                if true {
+                    panic!("recipient actor died");
+                }
+                Ok(1)
+            },
+        )
+        .await;
+        assert_eq!(polled, Ok("rec"));
+        let built = commit_then_drain(
+            true,
+            bound,
+            async { Ok::<_, (u16, String)>("rec") },
+            || -> std::future::Ready<Result<usize, (u16, String)>> {
+                panic!("recipient actor died")
+            },
+        )
+        .await;
+        assert_eq!(built, Ok("rec"));
+        assert_eq!(
+            drain_after_commit(bound, async {
+                if true {
+                    panic!("boom");
+                }
+                Ok(1)
+            })
+            .await,
+            DrainAfterCommit::Deferred(503)
+        );
     }
 }
