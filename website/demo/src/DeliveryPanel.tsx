@@ -117,22 +117,27 @@ export function DeliveryPanel() {
     : active.includes('integrate') ? 'Both packages are ready. The app agent can now use them together.'
     : active.includes('review-lens') ? 'Four reviewers are checking the same change from different angles.'
     : active.includes('triage') ? 'The reviews are in. Nano combines overlapping findings.' : latest;
-  const decision = useRef<HTMLDivElement>(null);
+  const nextAction = useRef<HTMLDivElement>(null);
+  function showDiagram() {
+    loadDiagram(true);
+    setTechnical(true);
+  }
+  const offerReplay = frame?.done && !technical && !error;
   const needsDecision = frame?.waiting && !error;
   useEffect(() => {
     // Don't pull readers back if they've moved on from the lab.
     const bounds = panel.current?.getBoundingClientRect();
-    if (needsDecision && bounds && bounds.top < innerHeight && bounds.bottom > 0) {
-      decision.current?.scrollIntoView({block: 'nearest'});
+    if ((needsDecision || offerReplay) && bounds && bounds.top < innerHeight && bounds.bottom > 0) {
+      nextAction.current?.scrollIntoView({block: 'nearest'});
     }
-  }, [needsDecision]);
+  }, [needsDecision, offerReplay]);
   const playback = <div className="playback">
     <div aria-live="polite" className="now">{error ? 'Could not run this project. Reset to try again.' : frame?.done ? frame.accepted ? 'Completed with the risk accepted. No further fixes ran.' : shipping ? 'Delivered. Import performance is back within 2% of the previous release.' : 'Review clean. The branch is ready to merge.' : needsDecision ? <a href="#delivery-decision">The fleet is waiting. Review your choices ↓</a> : progress}</div>
     <div className="controls">
       {!error && !frame && <button className="go" disabled={busy} onClick={start}>{busy ? 'Starting…' : 'Dispatch graph →'}</button>}
       {!error && running && <button onClick={() => pause(!paused)}>{paused ? 'Resume' : 'Pause'}</button>}
       {running && paused && <button disabled={busy} onClick={() => step()}>Step</button>}
-      {!error && frame && <button className={frame.done ? 'go' : ''} disabled={busy} onClick={start}>Replay</button>}
+      {!error && frame && <button className={frame.done && technical ? 'go' : ''} disabled={busy} onClick={start}>Replay</button>}
       {frame?.done && <a href="/workforce/">Connect your agents →</a>}
       {(frame || error) && <button disabled={busy} onClick={reset}>{frame?.done ? 'Run another' : 'Reset'}</button>}
     </div>
@@ -142,7 +147,7 @@ export function DeliveryPanel() {
     {frame && <>
       <div className="views" role="group" aria-label="View this run">
         <button aria-pressed={!technical} onClick={() => setTechnical(false)}>Overview</button>
-        <button aria-pressed={technical} onClick={() => { loadDiagram(true); setTechnical(true); }}>Live BPMN</button>
+        <button aria-pressed={technical} onClick={showDiagram}>Live BPMN</button>
         <small>{shipping ? 'Document imports' : 'Orders API'} · Same run, two views</small>
       </div>
       {playback}
@@ -198,13 +203,22 @@ export function DeliveryPanel() {
       </>}
       </div>
     </div>
-    {needsDecision && <div ref={decision} id="delivery-decision" className="decision" role="group" aria-labelledby="decision-title" tabIndex={-1}>
+    {needsDecision && <div ref={nextAction} id="delivery-decision" className="decision" role="group" aria-labelledby="decision-title" tabIndex={-1}>
       <strong id="decision-title">Your decision</strong>
       <p>{shipping ? 'Imports are 18% slower at the 99th percentile. Fix and retest, or accept the slowdown?' : 'A mobile client still uses the old API. Keep it working or accept the breaking change?'}</p>
       <div className="controls">
         <button className="go" disabled={busy} onClick={() => { pause(false); void step('fix'); }}>{shipping ? 'Fix & retest' : 'Keep compatibility'}</button>
         <button disabled={busy} onClick={() => step('ship')}>Accept risk</button>
       </div>
+    </div>}
+    {offerReplay && <div ref={nextAction} className="reveal">
+      <strong>How did Nano coordinate that?</strong>
+      <p>{shipping ? 'Follow the green markers as the work splits in two. Watch the app update wait for both packages to be published.' : 'Follow the green markers through the parallel reviews. Watch where the process pauses for your decision.'}</p>
+      <button className="go" disabled={busy} onClick={() => {
+        showDiagram();
+        panel.current?.scrollIntoView({block: 'start'});
+        void start();
+      }}>Replay in Live BPMN</button>
     </div>}
     {!frame && phase === 'graph' && playback}
     {!frame && phase === 'graph' && !error && <div className="pick"><button disabled={busy} onClick={() => { select(''); setPhase('investigation'); }}>← Review findings</button></div>}

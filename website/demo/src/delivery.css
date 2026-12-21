@@ -77,8 +77,12 @@ html:has(.delivery), body:has(.delivery), #root:has(.delivery) { height: auto; b
 @media (prefers-reduced-motion:no-preference) {
   .delivery .spinner { animation:delivery-spin .85s linear infinite; }
 }
-.delivery .decision {
+.delivery :is(.decision, .reveal) {
   max-width:700px; margin:16px auto 0; padding:16px; scroll-margin:20px;
+}
+.delivery .reveal { border:2px solid var(--mint); background:#14312c; }
+.delivery .reveal strong { color:var(--mint); }
+.delivery .decision {
   border:2px solid #ff887b; border-radius:8px; background:#291d20;
 }
 .delivery .decision strong { color:#ffab9f; }

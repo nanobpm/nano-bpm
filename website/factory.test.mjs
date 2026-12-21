@@ -7,7 +7,7 @@ const site = buildSite();
 const home = site("index.html");
 
 test("factory entrance links to working product pages and the real demo", () => {
-  assert.ok(home.includes("Give your agents a project."));
+  assert.ok(home.includes("Give your agents projects, <em>not just prompts.</em>"));
   assert.ok(home.includes("astro-island") && home.includes("Ask the agent to investigate"));
   assert.ok(!home.includes("/demo/?delivery=1"));
   const lab = home.split('<div id="delivery">')[1].split('</astro-island>')[0];
