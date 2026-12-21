@@ -372,6 +372,12 @@ jobs:
         # target: armv7-unknown-linux-gnueabihf
         # target: arm-unknown-linux-gnueabihf
         # target: x86_64-pc-windows-msvc
+        # `lto_fast` (#3988): on fat LTO this leg took 36-40 min on windows-2022
+        # (one cargo step, the final crate's single-threaded codegen) and set the
+        # length of every release run. Windows is not a production or
+        # perf-matrix target, so thin LTO's few-percent cost is fine here.
+        # linux-x64 stays on fat LTO: it is the binary production and
+        # perf-matrix run, so its performance stays comparable across releases.
         include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

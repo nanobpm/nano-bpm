@@ -45,6 +45,7 @@
   {
     "target": "x86_64-pc-windows-msvc",
     "os": "windows-2022",
-    "asset": "nanobpm-gateway-rest-server-win32-x64.exe"
+    "asset": "nanobpm-gateway-rest-server-win32-x64.exe",
+    "lto_fast": true
   }
 ]
