@@ -2156,6 +2156,17 @@ impl Journal {
         // The REPLICATED lenient flag (#1661) is in the snapshot body; only the
         // pre-cutover legacy host flag is config to re-apply.
         let legacy = self.legacy_lenient_completion;
+        // #3927 review: the `subscription-process-id-v1` latch is sticky over
+        // the committed log, and an installed snapshot covers a later committed
+        // prefix than this replica's own. A pre-latch (v0.27.0) leader's
+        // snapshot can hold neither the latch nor an id-bearing subscription
+        // (the last one closed and was evicted), so carry the requirement this
+        // replica already recorded — unless its local state is known-diverged,
+        // where the leader's snapshot is the whole truth.
+        let mut snapshot = snapshot;
+        if !self.divergence_recovery && self.engine.state().subscription_process_id_latched {
+            snapshot.state.subscription_process_id_latched = true;
+        }
         self.engine = Engine::from_snapshot(snapshot);
         self.engine.set_legacy_lenient_completion(legacy);
         self.engine
@@ -13760,6 +13771,38 @@ mod tests {
             journal.engine.resident_spillable_count(),
             1,
             "the hard-cap backstop sheds the backlog down to hard_cap"
+        );
+    }
+
+    /// #3927 review: installing a pre-latch (v0.27.0) leader's snapshot that
+    /// holds neither the `subscription-process-id-v1` latch nor any
+    /// id-bearing subscription must not clear the requirement this replica
+    /// already recorded, or a later snapshot-only restart loses it.
+    #[test]
+    fn legacy_snapshot_install_keeps_the_subscription_process_id_latch() {
+        let mut journal = Journal::in_memory_partition(0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut latched = journal.engine_snapshot();
+        latched.state.subscription_process_id_latched = true;
+        journal.restore_engine_from_snapshot(latched).unwrap();
+        assert!(journal.engine().state().subscription_process_id_latched);
+
+        let mut legacy = journal.engine_snapshot();
+        legacy.state.subscription_process_id_latched = false;
+        assert!(legacy.state.message_subscriptions.is_empty());
+        journal.restore_engine_from_snapshot(legacy).unwrap();
+        assert!(
+            journal.engine().state().subscription_process_id_latched,
+            "a legacy snapshot install must keep the recorded latch"
+        );
+        // It survives into the next snapshot (what a restart restores from).
+        assert!(
+            journal
+                .engine_snapshot()
+                .state
+                .subscription_process_id_latched
         );
     }
 
