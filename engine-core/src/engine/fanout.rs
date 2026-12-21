@@ -2418,9 +2418,9 @@ pub(super) struct PendingSignalDelivery {
     /// Recipients whose delivery emitted anything.
     pub(super) delivered: usize,
     /// How much of the command's log `spent` covers.
-    measured_upto: usize,
+    pub(super) measured_upto: usize,
     /// The measured journal bytes of `log[..measured_upto]`.
-    spent: u64,
+    pub(super) spent: u64,
     claimed_gateways: BTreeSet<(Key, Key)>,
 }
 

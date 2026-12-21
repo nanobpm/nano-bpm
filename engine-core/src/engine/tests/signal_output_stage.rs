@@ -943,3 +943,62 @@ fn escaped_pieces_fit_a_small_budget() {
     assert_eq!(actual, expected);
     assert_eq!(Engine::replay(log.iter().cloned()).state(), engine.state());
 }
+
+/// Asserts `def` (holding `blob`) is NOT staged and ends exactly as the
+/// unbounded run, with replay parity.
+fn assert_not_staged_like_unbounded(name: &str, def: &ProcessDefinition) {
+    let (_, expected, _, _) = run_shape(def, u64::MAX);
+    let (commands, actual, engine, log) = run_shape(def, BUDGET);
+    assert_eq!(
+        count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })),
+        0,
+        "{name}: not staged"
+    );
+    assert_eq!(actual, expected, "{name}: the same variables");
+    assert_eq!(
+        Engine::replay(log.iter().cloned()).state(),
+        engine.state(),
+        "{name}: replay parity"
+    );
+}
+
+/// Review finding (canonical target segmentation): `.k` writes `k`, which
+/// the payload also carries, so the overlap check must see it and fail
+/// closed instead of staging a write the payload then overwrites.
+#[test]
+fn a_leading_dot_target_overlapping_the_payload_is_not_staged() {
+    let mut io = copy_outputs();
+    io.outputs.push(mapping(".k", "=blob"));
+    assert_not_staged_like_unbounded(".k target", &catch_with(io));
+}
+
+/// An event-based gateway owning the catch, with output mappings of its own.
+fn gated_catch(gateway_io: Option<crate::model::IoMapping>) -> ProcessDefinition {
+    let b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .event_based_gateway("gw")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .timer_intermediate_catch_event("tc", 1_000_000_000)
+        .user_task("after_signal")
+        .user_task("after_timer")
+        .connect("start", "gw")
+        .connect("gw", "await")
+        .connect("gw", "tc")
+        .connect("await", "after_signal")
+        .connect("tc", "after_timer")
+        .with_io("await", copy_outputs());
+    match gateway_io {
+        Some(io) => b.with_io("gw", io),
+        None => b,
+    }
+    .build()
+    .unwrap()
+}
+
+/// Review finding (gateway completion between payload and catch): a gateway
+/// with output mappings is not staged.
+#[test]
+fn a_gateway_with_outputs_is_not_staged() {
+    let def = gated_catch(Some(outputs(vec![mapping("gwOut", "=1")])));
+    assert_not_staged_like_unbounded("gateway outputs", &def);
+}

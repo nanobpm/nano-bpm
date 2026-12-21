@@ -286,12 +286,19 @@ impl Engine {
             self.requeue_after_staging(plan.instance_key);
             return OutputStaging::Deliver;
         }
-        // One chunk per command, in a command of its own: a chunk fits the
-        // budget only when nothing else was emitted before it.
-        if pending.delivered > 0 {
+        // One chunk per command, sized against what the WHOLE command has
+        // already emitted (the initial command carries `SignalBroadcast`,
+        // earlier recipients, cleared stagings). When even its first token
+        // does not fit the remainder, defer to the next command; an empty
+        // command always takes at least one token, so the chain progresses.
+        let emitted = pending.spent.saturating_add(journal_bytes(
+            log.get(pending.measured_upto..).unwrap_or_default(),
+        ));
+        let room = plan.budget.saturating_sub(emitted);
+        if emitted > 0 && plan.sizes.get(done).is_none_or(|first| *first > room) {
             return OutputStaging::Wait;
         }
-        let end = signal_output_chunk::chunk_end(&plan.sizes, done, plan.budget);
+        let end = signal_output_chunk::chunk_end(&plan.sizes, done, room);
         let tokens = plan.tokens.get(done..end).unwrap_or_default().to_vec();
         self.emit(
             log,
@@ -338,12 +345,18 @@ impl Engine {
         // between the payload and the outputs (and could fail first).
         let (element_id, view_eik, flow_scope) = match &s.kind {
             state::MessageSubscriptionKind::IntermediateCatch => {
-                let gated = self
-                    .event_gateway_trigger_target(instance_key, eik, &s.element_id)
-                    .is_some();
+                let gated = self.event_gateway_trigger_target(instance_key, eik, &s.element_id);
                 let scope = self.scope_of(instance_key, eik);
-                if gated {
-                    if !self.io_inputs(instance_key, &s.element_id).is_empty() {
+                if let Some(gateway_id) = gated {
+                    // The gateway completes (its outputs, end listeners)
+                    // between the payload and the catch's activation: they
+                    // could change the catch's view, fail after the staged
+                    // outputs committed, or defer the activation to another
+                    // command (losing the skip mark).
+                    if !self.io_inputs(instance_key, &s.element_id).is_empty()
+                        || !self.io_outputs(instance_key, &gateway_id).is_empty()
+                        || self.has_listeners(instance_key, &gateway_id)
+                    {
                         return None;
                     }
                     (s.element_id.clone(), scope, scope)
@@ -390,6 +403,13 @@ impl Engine {
                 if !self.io_inputs(instance_key, esp_element_id).is_empty()
                     || !self.io_inputs(instance_key, &start_event).is_empty()
                     || self.has_listeners(instance_key, esp_element_id)
+                    // Activation arms nested event sub-process triggers
+                    // BEFORE the start event's outputs apply; staging would
+                    // commit the outputs first, so a correlation key read
+                    // from them could differ.
+                    || !self
+                        .armable_event_subprocesses(instance_key, Some(esp_element_id))
+                        .is_empty()
                 {
                     return None;
                 }
@@ -401,8 +421,11 @@ impl Engine {
             return None;
         }
         let overlaps = outputs.iter().any(|m| {
-            let root = m.target.split('.').next().unwrap_or_default().trim();
-            payload.contains_key(root)
+            // The canonical segmentation `assign_io_target` writes by
+            // (`.k` writes `k`); an unparseable target is never staged.
+            super::resolve::io_target_segments(&m.target)
+                .first()
+                .is_none_or(|root| payload.contains_key(root.trim()))
         });
         if overlaps {
             return None;
