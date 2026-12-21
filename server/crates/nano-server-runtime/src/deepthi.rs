@@ -1110,9 +1110,11 @@ mod tests {
                 async move { h.try_with_admitted_under(policy, |_| ()).await },
             )));
         }
-        wait_until(|| stats.hi_depth.load(Ordering::Relaxed) == 1);
-        // Give every producer the chance to race past the cap.
-        thread::sleep(Duration::from_millis(100));
+        // Deterministic sync, no sleep: the actor is gated, so exactly one
+        // submit can be admitted and stay pending; every other submit must
+        // have RETURNED (refused) before we check the depth. Waiting for all
+        // 15 to finish means no producer can still be racing the cap.
+        wait_until(|| waiters.iter().filter(|w| w.is_finished()).count() == 15);
         assert_eq!(stats.hi_depth.load(Ordering::Relaxed), 1, "cap exceeded");
         gate_tx.send(()).expect("release");
         let mut ran = 0;
