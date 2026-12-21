@@ -1154,7 +1154,10 @@ proptest::proptest! {
         let outs = drive_like_server(&mut engine, 6_000);
         let mut removed = removed_count(&release);
         let mut live = started(&release);
-        proptest::prop_assert!(removed_count(&release) <= cap.saturating_add(1));
+        // The releasing command is bounded too: its pre-emitted bytes count
+        // against the budget, and the live successor goes to a fresh chunk.
+        proptest::prop_assert!(journal_bytes(&release) <= budget, "release {} > {budget}", journal_bytes(&release));
+        proptest::prop_assert!(removed_count(&release) <= cap);
         for out in &outs {
             if started(out).is_empty() {
                 proptest::prop_assert!(journal_bytes(out) <= budget, "{} > {budget}", journal_bytes(out));
