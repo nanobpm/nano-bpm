@@ -128,6 +128,7 @@ impl Engine {
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),
@@ -634,6 +635,26 @@ impl Engine {
         self.message_correlation_ack_v2_envelope = enabled;
     }
 
+    /// Whether this engine fences the enforcement policy inline (#3597):
+    /// records [`Event::EnforcementPolicyFenced`] at the end of any command
+    /// once the partition depends on the policy. Only a host whose every
+    /// replica is this binary may set it (a single node): a Raft group
+    /// fences through a replicated [`crate::Command::FenceEnforcementPolicy`]
+    /// instead, once every voter reads the #3455 format. Not replicated
+    /// state; defaults to `false`.
+    pub fn set_enforcement_policy_fence_inline(&mut self, enabled: bool) {
+        self.enforcement_policy_fence_inline = enabled;
+    }
+
+    /// Records the one-time enforcement-policy downgrade fence (#3597) when
+    /// the partition depends on the policy and is not fenced yet.
+    pub(super) fn emit_enforcement_policy_fence(&mut self, log: &mut Vec<Event>) {
+        if !self.state.enforcement_policy_fenced && self.state.enforcement_policy_required() {
+            let partition = self.partition_id;
+            self.emit(log, Event::EnforcementPolicyFenced { partition });
+        }
+    }
+
     /// Records the one-time v2 activation latch (#2037).
     pub(super) fn emit_message_correlation_ack_v2_activation(&mut self, log: &mut Vec<Event>) {
         if self.message_correlation_ack_v2_envelope
@@ -719,6 +740,13 @@ impl Engine {
     /// pre-#2827 peer would drop it. One-way.
     pub fn enforcement_policy_required(&self) -> bool {
         self.state.enforcement_policy_required()
+    }
+
+    /// `authz-enforcement-policy-v3` (#3597): the enforcement-policy
+    /// downgrade fence was recorded here, so a snapshot is written at format
+    /// 12 and the journal holds a record only a #3455 peer reads. One-way.
+    pub fn enforcement_policy_fenced(&self) -> bool {
+        self.state.enforcement_policy_fenced
     }
 
     /// `identity-revision-v1` (#2803): identity revisions were ever applied
@@ -1174,6 +1202,7 @@ impl Engine {
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: BTreeMap::new(),

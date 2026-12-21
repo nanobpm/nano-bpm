@@ -1537,7 +1537,7 @@ pub fn multi_snapshot_format_version<'a>(
         .map(nanobpmn_engine_core::State::snapshot_format_version)
         .max()
         .unwrap_or(nanobpmn_engine_core::snapshot_format_version(
-            false, false, false, false, false, false, false, false,
+            false, false, false, false, false, false, false, false, false,
         ))
 }
 
@@ -10008,7 +10008,7 @@ mod tests {
             );
         };
         type Latch = fn(&mut EngineSnapshot);
-        let cases: [(&str, Latch, u32); 13] = [
+        let cases: [(&str, Latch, u32); 15] = [
             (
                 "start-dispatch",
                 |s| s.state.start_dispatch_ack_latched = true,
@@ -10027,19 +10027,37 @@ mod tests {
                 },
                 PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
             ),
-            // #2827 / #3455: the enforcement policy (latched, or merely in
-            // force as after a snapshot-only recovery) selects the pre-#3464
-            // format, which every pre-enforcement build (v0.21 through
-            // v0.24.1) refuses instead of applying commands unchecked.
+            // #2827 / #3597: the enforcement policy (latched, or merely in
+            // force as after a snapshot-only recovery) selects the policy
+            // format v0.24.1 (which enforces it) reads, until the downgrade
+            // fence, so an enforcing cluster rolls without losing quorum ...
             (
                 "policy-latch",
                 |s| s.state.enforcement_policy_latched = true,
-                PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+                PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
             ),
             (
                 "policy-in-force",
                 |s| s.state.identity.enforcement.multi_tenancy_checks_enabled = true,
+                PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
+            ),
+            // ... and the fence (#3455, #3597) selects the pre-#3464 format,
+            // which every pre-#3455 build (v0.21 through v0.24.1) refuses.
+            (
+                "policy-fenced",
+                |s| {
+                    s.state.enforcement_policy_latched = true;
+                    s.state.enforcement_policy_fenced = true;
+                },
                 PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+            ),
+            (
+                "policy-and-teardown-unfenced",
+                |s| {
+                    s.state.fanout_teardown_latched = true;
+                    s.state.enforcement_policy_latched = true;
+                },
+                PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
             ),
             // #2803: identity revisions (latched, or merely held as after a
             // snapshot-only recovery once the stamped log was compacted)
@@ -10071,13 +10089,14 @@ mod tests {
                 |s| s.state.fanout_teardown_latched = true,
                 PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
             ),
-            // #3455: the policy dominates every older latch.
+            // #3455: the fenced policy dominates every older latch.
             (
                 "policy-and-script-tools",
                 |s| {
                     s.state.adhoc_script_tools_latched = true;
                     s.state.fanout_teardown_latched = true;
                     s.state.enforcement_policy_latched = true;
+                    s.state.enforcement_policy_fenced = true;
                 },
                 PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
             ),
@@ -10796,6 +10815,92 @@ mod tests {
         assert_eq!(reopened.state().processes.len(), 1);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3597 (and single-node #3569): once the enforcement policy is in
+    /// force on a single node, the downgrade fence must survive compaction.
+    /// A v0.24.1 node restarting on the compacted directory refuses the
+    /// snapshot (format 12 is past the pre-#3558 format it reads), falls back
+    /// to the replay migrator, and the replayed journal (cold archive plus
+    /// hot tail) still carries `EnforcementPolicyFenced`, a variant it does
+    /// not know, so it fails closed instead of replaying
+    /// `IdentityChanged{EnforcementPolicySet}` as a policy it never enforced.
+    /// Without the inline fence (red) the replay held only records v0.24.1
+    /// decodes, and the snapshot kept a format it reads.
+    #[test]
+    fn a_previous_release_refuses_to_restart_after_compaction() {
+        for fence_inline in [false, true] {
+            let dir = temp_dir(&format!("policy-fence-compaction-{fence_inline}"));
+            let (mut journal, recovery) =
+                crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+            let shared = Arc::clone(&recovery.shared);
+            journal.set_enforcement_policy_fence_inline(fence_inline);
+            let _ = journal
+                .apply_synced(Command::Identity {
+                    command: nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(
+                        nanobpmn_engine_core::identity::authz::AuthorizationPolicy {
+                            authorizations_enabled: true,
+                            multi_tenancy_checks_enabled: false,
+                        },
+                    ),
+                    local_users_enabled: false,
+                    stamp_revisions: false,
+                })
+                .unwrap();
+            let _ = journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+            assert_eq!(journal.engine().enforcement_policy_fenced(), fence_inline);
+            let (snap, covered) = journal.snapshot_and_rotate().expect("snapshot");
+            write_snapshot(&dir, snap, covered).expect("write snapshot");
+            assert_eq!(compact(&shared, covered), 1, "sealed prefix compacted");
+            assert!(list_sealed(&dir).unwrap().is_empty(), "hot segment removed");
+
+            // The snapshot: a v0.24.1 reader supports at most the pre-#3558
+            // format; past it, its loader reports a format mismatch and
+            // migrates by replay.
+            let format = peek_snapshot_format_version(&snap_path(&dir, covered))
+                .unwrap()
+                .expect("snapshot present");
+            assert_eq!(
+                format > PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
+                fence_inline,
+                "format {format}"
+            );
+            // The replay source after compaction: the cold archive.
+            let mut archived = String::new();
+            for (_, _, path) in list_cold(&dir).unwrap() {
+                let plaintext = inflate_all(&fs::read(&path).unwrap()).unwrap();
+                archived.push_str(std::str::from_utf8(&plaintext).unwrap());
+            }
+            assert!(archived.contains("EnforcementPolicySet"), "{archived}");
+            assert_eq!(
+                archived.contains("\"EnforcementPolicyFenced\""),
+                fence_inline,
+                "{archived}"
+            );
+            // A previous release knows no such variant: its decoder rejects
+            // the record as unknown (fail closed), never skips it.
+            if fence_inline {
+                let line = archived
+                    .lines()
+                    .find(|l| l.contains("\"EnforcementPolicyFenced\""))
+                    .unwrap();
+                let previous = line.replace("\"EnforcementPolicyFenced\"", "\"UnknownToV0241\"");
+                let err = decode_journal_event(&previous).expect_err("previous release refuses");
+                assert!(
+                    matches!(err, EventDecodeError::UnknownVariant { .. }),
+                    "{err:?}"
+                );
+            }
+            drop(shared);
+            drop(journal);
+            // This build still restarts on it, with the fence intact.
+            let (reopened, _) = crate::journal::Journal::open_segmented(&dir).expect("reopen");
+            assert_eq!(reopened.engine().enforcement_policy_fenced(), fence_inline);
+            assert!(reopened.engine().enforcement_policy_required());
+            let _ = fs::remove_dir_all(&dir);
+        }
     }
 
     /// #1076 regression: the multi-partition maintenance loop's cold-archive prune

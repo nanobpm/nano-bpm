@@ -180,6 +180,12 @@ impl Engine {
         // The v2 latch (#2037) is recorded BEFORE the owed ack, so the first
         // command applied under a v2 envelope already answers in v2.
         self.emit_message_correlation_ack_v2_activation(log);
+        // #3597: a single node fences the policy in the batch that first
+        // makes the partition depend on it (or the next one after an
+        // upgrade), so its journal never holds an unfenced policy record.
+        if self.enforcement_policy_fence_inline {
+            self.emit_enforcement_policy_fence(log);
+        }
         // #2404: record the start-dispatch-ack latch on any command applied
         // under an enabling envelope, not only on a start dispatch.
         self.start_dispatch_ack_active(log);
@@ -4043,6 +4049,10 @@ impl Engine {
 
             Command::ContinueFanout { key } => {
                 self.continue_fanout(&mut log, &mut queue, key);
+            }
+
+            Command::FenceEnforcementPolicy => {
+                self.emit_enforcement_policy_fence(&mut log);
             }
 
             Command::DeleteResource {

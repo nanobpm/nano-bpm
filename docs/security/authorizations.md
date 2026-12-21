@@ -205,39 +205,33 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   `EnforcementPolicySet` record after the `Synced` state
   (`IdentityState::sync_records`), never as a field a previous binary would
   silently drop.
-- **Versioned through `CLUSTER_VERSION`.** An entry carrying the policy (the
-  command, or an install of its record, as `Command::carries_enforcement_policy`
-  derives) is stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` (17)
-  whatever other latch is set (#3455), so every earlier release refuses it on
-  log reload (downgrade refused). v0.21 through v0.24.0 do not enforce the
-  policy per command, so refusing the stamp keeps them from applying
-  attributed commands unchecked. v0.24.1 does enforce it per command, but it
-  supports at most cluster version 12 and so also rejects stamp 17 on reload.
-  Entries committed under the original legacy stamp, `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY` (7), still reload. The
-  command is refused 503 until every voter advertises
-  `authz-enforcement-policy-v3` (`PeerSet::all_peers_support` skips
-  configured observers, so an offline or older observer does not block it),
-  and such an entry never replicates to any peer, observers included, that
-  does not. `-v2` marks a binary that enforces the policy per command
-  (#2828) and `-v3` one that also reads the #3455 stamp and snapshot format;
-  v0.21–v0.24.0 advertise only `-v1` (decode, no checks) and v0.24.1 `-v1` and
-  `-v2`, so an older voter blocks activation and no older member, observers
-  included, receives a policy-bearing entry. This binary advertises **only**
-  `-v3`: it no longer advertises the retired `-v1`/`-v2` tokens, so an older
-  leader refuses to enable the policy mid-roll. A cluster that already enforces
-  the policy on v0.24.1 must therefore upgrade with a coordinated full-cluster
-  restart, not a rolling upgrade, or it risks losing quorum; see
-  [Upgrading: cluster version 17](../upgrading.md#cluster-version-17-authorization-enforcement-policy-stamp-3455).
-- **Fenced in snapshots too.** Once a partition has applied or staged the
-  policy (`State::enforcement_policy_required`, sticky), its snapshots are
-  written at `SNAPSHOT_FORMAT_VERSION` 12 under the `enforcement_control`
-  streaming key, whatever other latch is set (#3455), so every
-  pre-enforcement release (which read at most format 10) refuses a snapshot
-  whose policy-bearing entries were compacted away instead of dropping the
-  policy or applying commands unchecked. (Format 8 / `policy_control`, written
-  by v0.21–v0.24.1, is still read.) The host re-derives the
-  `authz-enforcement-policy-v3` peer requirement from the same predicate after
-  a snapshot-only restart, so such a snapshot is never sent to an older peer.
+- **Versioned through `CLUSTER_VERSION`, in two steps (#3455, #3597).** The
+  policy command needs every voter to advertise `authz-enforcement-policy-v2`
+  (a binary that enforces the policy per command, #2828: v0.24.1 and later;
+  v0.21-v0.24.0 advertise only `-v1`, so they block it). This binary
+  advertises `-v2`, `-v3` and `authz-enforcement-policy-fence-v1`. Until the
+  downgrade fence, a policy-bearing
+  entry (`Command::carries_enforcement_policy`) keeps the stamp v0.24.1
+  reads, snapshots keep format 8 (`policy_control`, or 9 with identity
+  revisions), and peers need only `-v2`, so an enforcing v0.24.1 cluster rolls
+  node by node.
+- **Downgrade fence.** Once the policy is in force and every voter advertises
+  the fence capability `authz-enforcement-policy-fence-v1` (which implies
+  `-v3`; `-v3` alone covers only the stamp-17 and format-12 formats: a #3455
+  release reads stamp 17 but cannot decode the fence, so fenced commands and
+  state require the fence capability), the
+  leader commits `Command::FenceEnforcementPolicy`
+  (`Event::EnforcementPolicyFenced`, sticky `State::enforcement_policy_fenced`;
+  a single node records it inline). After the fence, policy-bearing entries
+  are stamped `CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2` (17), decided by
+  the leader from the applied fence state rather than peer readiness;
+  snapshots are written at `SNAPSHOT_FORMAT_VERSION` 12
+  (`enforcement_control`), and every peer must advertise the fence
+  capability. Earlier releases refuse stamp 17 and
+  format 12, and their replay fallback refuses the fence record, so the fence
+  holds after compaction. The host re-derives the peer requirement from the
+  engine after a snapshot-only restart, so a fenced snapshot is never sent to
+  an older peer.
   Install chunk sizing charges the policy stamp to the records that carry it.
 
 The per-command checks above read this policy; seeding it from the config

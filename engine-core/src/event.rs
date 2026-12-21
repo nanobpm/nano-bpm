@@ -2451,6 +2451,18 @@ pub enum Event {
     /// so its replay rejects it as `UnknownVariant` (fail closed) instead.
     /// Latches `State::fanout_teardown_latched`; no other state change.
     FanoutTeardownForced { partition: u64, key: Key },
+    /// The authorization enforcement-policy downgrade fence (#3597): written
+    /// once per partition when the partition moves to the #3455 policy stamp
+    /// and snapshot format, i.e. once every voter reads them (Raft: the
+    /// leader's [`crate::Command::FenceEnforcementPolicy`]; single node:
+    /// inline with the first policy-bearing command, see
+    /// [`crate::Engine::set_enforcement_policy_fence_inline`]). A release
+    /// predating it rejects the variant as `UnknownVariant` on journal
+    /// replay, so a node downgraded onto a policy-bearing journal fails
+    /// closed even once compaction removed every stamped Raft entry and the
+    /// format-12 snapshot routed it to the replay migrator. Latches
+    /// `State::enforcement_policy_fenced`; no other state change.
+    EnforcementPolicyFenced { partition: u64 },
     /// A signal subscription was opened: on a signal intermediate catch event
     /// (the token rests on it) or as a signal boundary on an activity. Signals
     /// correlate by **name only**, so there is no correlation key.
@@ -3624,7 +3636,8 @@ impl Event {
             // their own instance keys.
             | Event::FanoutContinuationRecorded { .. }
             | Event::FanoutContinuationCleared { .. }
-            | Event::FanoutTeardownForced { .. } => None,
+            | Event::FanoutTeardownForced { .. }
+            | Event::EnforcementPolicyFenced { .. } => None,
         }
     }
 
@@ -3915,7 +3928,8 @@ impl Event {
             | Event::MessageStartLockReleased { partition, .. }
             | Event::FanoutContinuationRecorded { partition, .. }
             | Event::FanoutContinuationCleared { partition, .. }
-            | Event::FanoutTeardownForced { partition, .. } => *partition,
+            | Event::FanoutTeardownForced { partition, .. }
+            | Event::EnforcementPolicyFenced { partition } => *partition,
             // Emitted on the source partition, whose own minted `delivery_key`
             // proves it: `instance_key` is `0` when a suspended definition
             // suppressed the start (no instance minted), so it cannot route.

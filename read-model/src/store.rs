@@ -15722,6 +15722,9 @@ fn project_event(
         // The event-gateway runtime latch (#2004) is partition bookkeeping.
         | Event::EventGatewayRuntimeActivated { .. }
         | Event::BoundaryCancelingListenersActivated { .. }
+        // #3597: the enforcement-policy downgrade fence is an engine
+        // capability latch; nothing to project.
+        | Event::EnforcementPolicyFenced { .. }
         | Event::MessageCorrelationAckV2Activated { .. }
         | Event::StartDispatchAckActivated { .. }
         | Event::MessageSubscriptionClosing { .. }

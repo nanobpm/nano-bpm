@@ -203,6 +203,7 @@ impl Engine {
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
             buffer_candidates: std::collections::BTreeMap::new(),
@@ -1638,9 +1639,9 @@ impl Engine {
 /// neither later latch: see
 /// [`PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION`].
 ///
-/// Version `12` is written once the partition has applied or staged the
-/// enforcement policy (`State::enforcement_policy_required`, #3455), whatever
-/// older latch is set, but not the boundary latch: see
+/// Version `12` is written once the partition has recorded the
+/// enforcement-policy downgrade fence (`State::enforcement_policy_fenced`,
+/// #3597), whatever older latch is set, but not the boundary latch: see
 /// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`].
 ///
 /// Version `13` is written once the partition has recorded the
@@ -1674,21 +1675,23 @@ pub const SNAPSHOT_FORMAT_VERSION: u32 = 14;
 /// newest format a pre-#3606 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION: u32 = 13;
 
-/// The snapshot format version written once the partition has applied or
-/// staged the enforcement policy (`State::enforcement_policy_required`,
-/// #3455), whatever older latch is set, but never recorded the boundary
+/// The snapshot format version written once the partition has recorded the
+/// enforcement-policy downgrade fence (`State::enforcement_policy_fenced`,
+/// #3597), whatever older latch is set, but never recorded the boundary
 /// `canceling`-listener latch (#3464): the newest format a pre-#3464 build
 /// reads. v0.21 through v0.24.1 read up to version `10` (and the releases
 /// before #3455 up to `11`); those before v0.24.1 decode the policy but run
 /// no per-command check: a node downgraded onto such a snapshot would apply
 /// attributed commands unchecked. Writing v12 makes every one of them refuse
-/// the snapshot as `FormatMismatch`. That rejection alone does not refuse the
-/// downgrade: the fallback is journal replay, and the engine events it
-/// replays carry no Raft cluster-version stamp. The downgrade is refused
-/// separately by the retained Raft log, whose policy-bearing entries carry a
-/// cluster version those releases refuse on log reload (fail closed).
-/// Version `8` is therefore no longer written; this build still reads it.
-/// See [`SNAPSHOT_FORMAT_VERSION`].
+/// the snapshot as `FormatMismatch`, and their replay-migrator fallback
+/// rejects the journaled [`crate::Event::EnforcementPolicyFenced`] as
+/// `UnknownVariant` (fail closed), so the fence survives compaction of the
+/// stamped Raft entries.
+///
+/// Until the fence (a rolling upgrade from v0.24.1, whose voters cannot read
+/// v12), a policy-bearing state keeps the pre-#3455 ordering: version `8`
+/// ([`PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION`]) unless a newer latch
+/// picks a higher one. See [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION: u32 = 12;
 
 /// The snapshot format version written once the partition has recorded a
@@ -1715,10 +1718,10 @@ pub const PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION: u32 = 10;
 /// format a pre-#2906 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION: u32 = 9;
 
-/// The snapshot format version written by #2827 through #2906 once the
-/// enforcement policy was applied or staged but identity revisions never
-/// were: the newest format a pre-#2803 build reads. No longer written (the
-/// policy now writes [`SNAPSHOT_FORMAT_VERSION`], #3455) but still read. See
+/// The snapshot format version written once the enforcement policy was
+/// applied or staged but neither the #3597 downgrade fence nor identity
+/// revisions ever were: the newest format a pre-#2803 build reads, and the
+/// format a v0.24.1 voter reads during the rolling transition (#3597). See
 /// [`SNAPSHOT_FORMAT_VERSION`].
 pub const PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION: u32 = 8;
 
@@ -1743,7 +1746,7 @@ pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 /// [`PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION`] once the
 /// `boundary-canceling-listeners-v1` latch is recorded (#3464), else
 /// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`] once the
-/// enforcement policy was ever applied or staged (#3455), else
+/// enforcement-policy downgrade fence was recorded (#3597), else
 /// [`PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION`] once a forced
 /// teardown continuation was ever recorded (#3558), else
 /// [`PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION`] once a script-task
@@ -1761,7 +1764,7 @@ pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 /// which reads the latches from the state itself.
 #[allow(
     clippy::too_many_arguments,
-    reason = "one flag per one-way latch, in precedence order"
+    reason = "one flag per one-way latch; the exhaustive ordering test enumerates them positionally"
 )]
 pub const fn snapshot_format_version(
     start_dispatch_ack_latched: bool,
@@ -1771,13 +1774,14 @@ pub const fn snapshot_format_version(
     adhoc_script_tools_latched: bool,
     fanout_teardown_latched: bool,
     boundary_canceling_listeners_latched: bool,
+    enforcement_policy_fenced: bool,
     config_distribution_latched: bool,
 ) -> u32 {
     if config_distribution_latched {
         SNAPSHOT_FORMAT_VERSION
     } else if boundary_canceling_listeners_latched {
         PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
-    } else if enforcement_policy_latched {
+    } else if enforcement_policy_fenced {
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
     } else if fanout_teardown_latched {
         PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION
@@ -1785,6 +1789,8 @@ pub const fn snapshot_format_version(
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION
     } else if identity_revision_latched {
         PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION
+    } else if enforcement_policy_latched {
+        PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION
     } else if fanout_continuations_latched {
         PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION
     } else if start_dispatch_ack_latched {
@@ -1807,6 +1813,7 @@ impl State {
             self.adhoc_script_tools_latched,
             self.fanout_teardown_latched,
             self.boundary_canceling_listeners_latched,
+            self.enforcement_policy_fenced,
             self.config_distribution_required(),
         )
     }
