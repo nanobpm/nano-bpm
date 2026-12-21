@@ -89,6 +89,7 @@ ALL_HARNESSES=(
   compensation_trigger_order_total_and_sound
   stranded_completion_total_and_sound
   message_start_next_startable_deferred_is_first_startable
+  next_count_is_total_and_inverse
   compensation_target_total_and_exact
   interrupted_tool_picks_newest_dead_member
   dead_tool_release_is_consistent
