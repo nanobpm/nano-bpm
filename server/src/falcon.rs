@@ -1381,7 +1381,9 @@ async fn reader_loop(
                         }
                     },
                 };
-                nano_server_raft::caller::scope(
+                // #4020: a frame is a client's inbound command, so every
+                // queue in front of the engine bounds its wait.
+                nano_server_raft::caller::ingress(
                     caller,
                     handle_client_frame(server, registry, conn, default_worker, frame, channel),
                 )
