@@ -291,12 +291,13 @@ impl ServerImpl {
         let record = self.commit_global_task_listener_local(p, command).await?;
         if authoritative {
             // #3606: drain the pending distribution this write recorded.
-            crate::config_distribution::bounded_step(
+            // #3778: committed is committed — a slow or failed fan-out is
+            // left to the resumer and never turns this reply into a 503.
+            let _ = crate::config_distribution::drain_after_commit(
                 crate::config_distribution::AUTHORITATIVE_DRAIN_BOUND,
-                "the configuration distribution",
                 self.distribute_pending(),
             )
-            .await?;
+            .await;
         }
         Ok(record)
     }

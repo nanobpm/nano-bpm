@@ -48,9 +48,8 @@ pub(crate) const DISTRIBUTION_RESUME_INTERVAL: std::time::Duration =
 pub(crate) const DISTRIBUTION_STEP_BOUND: std::time::Duration = std::time::Duration::from_secs(30);
 
 /// Upper bound on the distribution an authoritative write drains before it
-/// answers. Past it the write still succeeds on partition 0 — only its
-/// reply becomes a retryable 503 — and the record stays pending for the
-/// resumer. Bounding it lets a forwarded write's deadline
+/// answers. Past it the write still succeeds and answers success (#3778):
+/// the record stays pending on partition 0 for the resumer. Bounding it lets a forwarded write's deadline
 /// ([`authoritative_forward_deadline`]) be derived rather than guessed.
 pub(crate) const AUTHORITATIVE_DRAIN_BOUND: std::time::Duration =
     std::time::Duration::from_secs(10);
@@ -104,6 +103,33 @@ pub(crate) fn distribution_capability(
             ),
         ))
     }
+}
+
+/// Drains the pending distribution an authoritative write just committed
+/// on partition 0, under `bound`, and NEVER fails the write (#3778).
+///
+/// Once partition 0 has committed, the write is durable and its
+/// distribution is recorded as pending, so the resumer converges every
+/// partition (copies are revisioned, deletes tombstoned). Turning a slow or
+/// failed fan-out into a 503 here would report a committed write as failed:
+/// a retried CREATE then gets 409 and a retried DELETE 404. So a drain that
+/// times out or fails is logged and left to the resumer, and the write
+/// answers success. Returns the drain outcome for the caller's logging and
+/// for tests.
+pub(crate) async fn drain_after_commit<F>(
+    bound: std::time::Duration,
+    drain: F,
+) -> Result<usize, (u16, String)>
+where
+    F: std::future::Future<Output = Result<usize, (u16, String)>>,
+{
+    let outcome = bounded_step(bound, "the configuration distribution", drain).await;
+    if let Err((status, detail)) = &outcome {
+        tracing::warn!(
+            "configuration write committed on partition 0; its distribution is deferred to the resumer ({status}: {detail})"
+        );
+    }
+    outcome
 }
 
 /// Runs one distribution step under `bound`; a timeout is a retryable 503.
@@ -818,5 +844,18 @@ mod tests {
         })
         .await;
         assert_eq!(r, Ok(7));
+    }
+
+    /// #3778: a stalled recipient partition must not turn a committed
+    /// write into a 503 (a retry would then see 409 / 404). The drain is
+    /// bounded and its failure is reported only to the caller's log.
+    #[tokio::test(start_paused = true)]
+    async fn stalled_fan_out_after_commit_never_fails_the_write() {
+        let bound = std::time::Duration::from_millis(50);
+        let stalled = drain_after_commit(bound, std::future::pending()).await;
+        assert!(matches!(stalled, Err((503, _))), "deferred, not hidden");
+        let failed = drain_after_commit(bound, async { Err((503, "incapable".to_string())) }).await;
+        assert!(failed.is_err());
+        assert_eq!(drain_after_commit(bound, async { Ok(2) }).await, Ok(2));
     }
 }
