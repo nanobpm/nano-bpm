@@ -2717,3 +2717,25 @@ fn many_sibling_containers_stage_their_announcements_within_the_budget() {
         );
     }
 }
+
+/// #4034 review: a live announcement stage does no work of its own, so the
+/// host's tick must not propose a no-op `ContinueFanout` for it every
+/// round; an orphaned stage (its teardown gone) is still listed so its
+/// chunk clears it.
+#[test]
+fn live_announcement_stages_are_not_runnable_keys() {
+    let mut engine = engine_with(&catch(), 0, 8 * 1024);
+    let teardown =
+        |key: Key, subscription_key: Key| crate::state::FanoutContinuation::ScopeTeardown {
+            instance_key: 1,
+            scope_element_instance_key: 2,
+            subscription_key,
+            signal_key: 0,
+            operation_reference: None,
+            announced: vec![key],
+        };
+    engine.state.pending_fanouts.insert(10, teardown(10, 10));
+    engine.state.pending_fanouts.insert(11, teardown(11, 10));
+    engine.state.pending_fanouts.insert(12, teardown(12, 99));
+    assert_eq!(engine.pending_fanout_keys(), vec![10, 12]);
+}

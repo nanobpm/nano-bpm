@@ -752,11 +752,13 @@ impl Engine {
                         let spent = pending.spent.saturating_add(journal_bytes(
                             log.get(scope_from..).unwrap_or_default(),
                         ));
+                        let recorded = log.len() > scope_from;
                         self.start_call_teardown_continuations(
                             log,
                             &roots,
                             spent,
                             pending.delivered,
+                            recorded,
                             subscription_key,
                         );
                     }
@@ -913,6 +915,7 @@ impl Engine {
         roots: &[Key],
         spent: u64,
         delivered: usize,
+        recorded: bool,
         scope_key: Key,
     ) {
         let mut spent = spent;
@@ -985,6 +988,9 @@ impl Engine {
                     ));
                 }
             }
+            // A chunk that already recorded its scope teardown has
+            // progressed (#4034 review): a registration then must fit what
+            // is left of the budget, else it waits for a later chunk.
             if !fanout_budget::admit_registration(
                 spent,
                 cost,
@@ -992,7 +998,10 @@ impl Engine {
                 registered,
                 delivered,
                 self.fanout_cap,
-            ) {
+            ) || (recorded
+                && registered == 0
+                && spent.saturating_add(cost) > self.fanout_byte_budget)
+            {
                 break;
             }
             let from = log.len();
@@ -2154,8 +2163,26 @@ impl Engine {
 
     /// The keys of every pending chunked fan-out (#2578), for the host's tick
     /// to propose a [`crate::Command::ContinueFanout`] for each.
+    ///
+    /// A live announcement stage (#3698) does no work on its own — it is
+    /// cleared with its scope teardown — so it is left out while that
+    /// teardown is pending (#4034 review); an orphaned one is listed so its
+    /// chunk clears it.
     pub fn pending_fanout_keys(&self) -> Vec<Key> {
-        self.state.pending_fanouts.keys().copied().collect()
+        self.state
+            .pending_fanouts
+            .iter()
+            .filter(|(key, c)| match c {
+                state::FanoutContinuation::ScopeTeardown {
+                    subscription_key, ..
+                } if Self::is_announcement_stage(**key, c) => !matches!(
+                    self.state.pending_fanouts.get(subscription_key),
+                    Some(state::FanoutContinuation::ScopeTeardown { .. })
+                ),
+                _ => true,
+            })
+            .map(|(key, _)| *key)
+            .collect()
     }
 
     /// The command a `ContinueFanout { key }` chunk acts like, for the
