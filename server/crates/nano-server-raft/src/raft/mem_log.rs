@@ -11,15 +11,15 @@ use super::*;
 /// crash-durable; the trait seam here is exactly that swap point.
 #[derive(Clone, Default)]
 pub struct MemLogStore {
-    pub(super) inner: Arc<Mutex<MemLogInner>>,
+    inner: Arc<Mutex<MemLogInner>>,
 }
 
 #[derive(Default)]
-pub(super) struct MemLogInner {
-    pub(super) log: BTreeMap<u64, Entry<RaftConfig>>,
-    pub(super) last_purged: Option<LogId<NodeId>>,
-    pub(super) committed: Option<LogId<NodeId>>,
-    pub(super) vote: Option<Vote<NodeId>>,
+struct MemLogInner {
+    log: BTreeMap<u64, Entry<RaftConfig>>,
+    last_purged: Option<LogId<NodeId>>,
+    committed: Option<LogId<NodeId>>,
+    vote: Option<Vote<NodeId>>,
 }
 
 /// Normalize an openraft log-entry range request into an inclusive `lo..=hi`,
@@ -151,5 +151,57 @@ impl RaftLogStorage<RaftConfig> for MemLogStore {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .committed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use openraft::{CommittedLeaderId, EntryPayload};
+
+    use super::*;
+
+    fn log_id(index: u64) -> LogId<NodeId> {
+        LogId::new(CommittedLeaderId::new(1, 0), index)
+    }
+
+    /// Purge invariant: the log map is private to this module, so `purge` is
+    /// the only way to drop a prefix, and once purged no entry at or below
+    /// the purge point is readable while the marker survives in the log state.
+    #[tokio::test]
+    async fn purged_entries_are_unreadable_and_the_marker_survives() {
+        let mut store = MemLogStore::default();
+        {
+            let mut inner = store.inner.lock().unwrap_or_else(|e| e.into_inner());
+            for index in 1..=5 {
+                inner.log.insert(
+                    index,
+                    Entry {
+                        log_id: log_id(index),
+                        payload: EntryPayload::Blank,
+                    },
+                );
+            }
+        }
+        store.purge(log_id(3)).await.expect("purge");
+        let left = store.try_get_log_entries(0..=10).await.expect("read");
+        let indices: Vec<u64> = left.iter().map(|e| e.log_id.index).collect();
+        assert_eq!(indices, vec![4, 5]);
+        let state = store.get_log_state().await.expect("state");
+        assert_eq!(state.last_purged_log_id, Some(log_id(3)));
+        assert_eq!(state.last_log_id, Some(log_id(5)));
+        store.purge(log_id(5)).await.expect("purge all");
+        assert!(
+            store
+                .try_get_log_entries(..)
+                .await
+                .expect("read")
+                .is_empty()
+        );
+        let state = store.get_log_state().await.expect("state");
+        assert_eq!(
+            state.last_log_id,
+            Some(log_id(5)),
+            "falls back to purge marker"
+        );
     }
 }

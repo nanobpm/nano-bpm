@@ -11808,3 +11808,42 @@ async fn rf3_replica_restarted_mid_stage_publishes_identically() {
     }
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// Replication-restart invariant: the outbound gate is private to
+/// `RaftPartition`, so `release_outbound` is the only way to open it. An
+/// unheld member starts released, and a repeated release is a no-op.
+#[tokio::test]
+async fn outbound_gate_opens_only_through_release_outbound() {
+    use crate::raft_net::LocalCluster;
+    let transport: Arc<dyn RaftTransport> = Arc::new(LocalCluster::default());
+    let open = RaftPartition::bootstrap_member(
+        0,
+        0,
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+        transport.clone(),
+        None,
+        false,
+    )
+    .await
+    .expect("boot");
+    assert!(open.outbound_released());
+    let held = RaftPartition::bootstrap_member_held(
+        1,
+        0,
+        DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None),
+        transport,
+        None,
+        false,
+    )
+    .await
+    .expect("boot held");
+    assert!(!held.outbound_released());
+    held.release_outbound().await.expect("release");
+    assert!(held.outbound_released());
+    held.release_outbound()
+        .await
+        .expect("second release is a no-op");
+    assert!(held.outbound_released());
+    open.raft.shutdown().await.ok();
+    held.raft.shutdown().await.ok();
+}

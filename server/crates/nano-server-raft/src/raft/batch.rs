@@ -72,11 +72,11 @@ pub(super) fn serialized_len<T: Serialize>(value: &T) -> u64 {
 /// the same amount.
 #[derive(Debug)]
 pub struct BatchLiveGuard {
-    pub(super) bytes: u64,
+    bytes: u64,
 }
 
 impl BatchLiveGuard {
-    pub(super) fn with_bytes(bytes: u64) -> Self {
+    fn with_bytes(bytes: u64) -> Self {
         LIVE_BATCHES.fetch_add(1, Ordering::Relaxed);
         LIVE_BATCH_BYTES.fetch_add(bytes as i64, Ordering::Relaxed);
         BatchLiveGuard { bytes }
@@ -135,7 +135,7 @@ pub struct ReplicatedBatch {
     /// Skipped on the wire (reconstructed on deserialize), so the replicated
     /// bytes are unchanged.
     #[serde(skip)]
-    pub(super) _live: BatchLiveGuard,
+    _live: BatchLiveGuard,
 }
 
 // Manual `Deserialize` (rather than derive + `#[serde(skip)]`/`default`) so the
@@ -318,5 +318,25 @@ pub fn rejected_item(kind: &str, e: &nanobpmn_engine_core::EngineError) -> Repli
         error: Some((p.status, p.detail)),
         error_title: Some(p.kind.title().to_string()),
         deployment: None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Live-batch accounting invariant: the guard is private to this module,
+    /// so every path that births a batch (construction, clone, wire decode)
+    /// sizes it from the batch's own `items` — callers cannot forge or skew it.
+    #[test]
+    fn every_batch_birth_path_sizes_its_live_guard_from_its_items() {
+        let built = ReplicatedBatch::new(Vec::new());
+        let expected = serialized_len(&built.items);
+        assert!(expected > 0, "an empty item list still serializes");
+        assert_eq!(built._live.bytes, expected, "constructed");
+        assert_eq!(built.clone()._live.bytes, expected, "cloned");
+        let wire = serde_json::to_vec(&built).expect("encode");
+        let decoded: ReplicatedBatch = serde_json::from_slice(&wire).expect("decode");
+        assert_eq!(decoded._live.bytes, expected, "decoded");
     }
 }

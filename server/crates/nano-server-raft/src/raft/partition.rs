@@ -69,7 +69,7 @@ pub struct RaftPartition {
     pub(super) caught_up_with_leader: AtomicBool,
     /// Outbound replication gate shared with this member's
     /// [`PartitionNetwork`] (#2241): while `false` the member sends no RPC.
-    pub(super) outbound_open: Arc<AtomicBool>,
+    outbound_open: Arc<AtomicBool>,
     /// Count of snapshots this member's state machine BUILT and published as
     /// current (#2241): lets [`compact_to_applied`](Self::compact_to_applied)
     /// wait for a fresh capture, not just a snapshot index an older (possibly
