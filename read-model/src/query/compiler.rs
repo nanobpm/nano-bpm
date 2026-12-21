@@ -143,6 +143,8 @@ pub(crate) fn operand(column: &str) -> String {
 
 /// Result-column alias of the selected sort value (see [`compile`]).
 const SORT_ALIAS: &str = "nano_sort_v";
+/// The key column alias inside a multi-arm cursor query (see [`compile`]).
+const KEY_ALIAS: &str = "nano_key_v";
 
 fn placeholders(n: usize) -> String {
     vec!["?"; n].join(", ")
@@ -254,7 +256,7 @@ pub fn compile(
 ) -> Result<CompiledQuery, ReadModelError> {
     let key = resource.key_column;
     let WhereClauses {
-        mut clauses,
+        clauses,
         mut params,
         residual,
     } = predicate_clauses(resource, &spec.predicates)?;
@@ -287,55 +289,134 @@ pub fn compile(
     // `sort_items` contract), whatever the sort direction.
     let key_dir = if backwards { "DESC" } else { "ASC" };
 
-    if let Some(cur) = cursor.or(spec.cursor.as_ref()) {
-        let key_after = key_after_clause(key, cur.key, backwards);
-        match sort_field {
-            Some(f) => {
-                check_cursor_value(f, &cur.sort_value)?;
-                let s = &operand(f.column);
-                let beyond = match f.ty {
-                    ColumnType::Key => unsigned_cmp_sql(s, cmp),
-                    _ => format!("{s} {cmp} ?"),
-                };
-                let n = if f.ty == ColumnType::Key { 3 } else { 1 };
-                clauses.push(format!("({beyond} OR ({s} = ? AND {key_after}))"));
-                for _ in 0..=n {
-                    params.push(cur.sort_value.clone());
-                }
-            }
-            None => clauses.push(key_after),
-        }
-    }
-
     let select_sort = match sort_field {
         Some(f) => f.column,
         None => key,
     };
-    // The sort value is selected under an alias and ordered by that alias:
-    // SQLite reads a bare integer-literal `ORDER BY` term as a result-column
-    // position, so ordering by a constant-expression column (`"0"`, `"1"`)
-    // directly would fail or silently sort by the wrong column.
-    let mut sql = format!(
-        "SELECT {key}, {} AS {SORT_ALIAS} FROM {}",
-        operand(select_sort),
-        resource.table
-    );
-    if !clauses.is_empty() {
-        sql.push_str(" WHERE ");
-        sql.push_str(&clauses.join(" AND "));
-    }
     // Engine keys are `u64` stored as `i64`: unsigned order puts the
     // non-negative half first, then the (high-partition) negative half.
-    let key_order = format!("({key} < 0) {key_dir}, {key} {key_dir}");
-    match sort_field {
-        Some(f) if f.ty == ColumnType::Key => sql.push_str(&format!(
-            " ORDER BY ({SORT_ALIAS} < 0) {dir}, {SORT_ALIAS} {dir}, {key_order}"
-        )),
-        Some(_) => sql.push_str(&format!(" ORDER BY {SORT_ALIAS} {dir}, {key_order}")),
-        None => sql.push_str(&format!(" ORDER BY {key_order}")),
-    }
-    sql.push_str(" LIMIT ?");
-    params.push(Value::Int(i64::try_from(fetch).unwrap_or(i64::MAX)));
+    let order_by = |k: &str, s: &str| {
+        let key_order = format!("({k} < 0) {key_dir}, {k} {key_dir}");
+        match sort_field {
+            Some(f) if f.ty == ColumnType::Key => {
+                format!(" ORDER BY ({s} < 0) {dir}, {s} {dir}, {key_order}")
+            }
+            Some(_) => format!(" ORDER BY {s} {dir}, {key_order}"),
+            None => format!(" ORDER BY {key_order}"),
+        }
+    };
+    let limit = Value::Int(i64::try_from(fetch).unwrap_or(i64::MAX));
+
+    // The cursor compiles to disjoint, seekable arms in scan order (#3881):
+    // an `OR` across the unsigned halves (or across "sort value beyond" and
+    // "tie, key beyond") makes SQLite scan the ordering index from its start,
+    // so a deep page would cost work proportional to the preceding history.
+    //
+    // Each arm also carries its own `ORDER BY`: within a key arm the key's
+    // unsigned half is fixed, and within a tie arm the sort value is too, so
+    // those arms order by the bare key. Ordering them by the full tuple would
+    // make SQLite sort the whole arm range before `LIMIT` whenever the index
+    // cannot prove the fixed terms constant (#3987 review).
+    let key_only = format!(" ORDER BY {KEY_ALIAS} {key_dir}");
+    let arms: Vec<(String, Vec<Value>, Option<String>)> = match cursor.or(spec.cursor.as_ref()) {
+        None => vec![(String::new(), Vec::new(), None)],
+        Some(cur) => {
+            let key_arms = unsigned_beyond_arms(key, cur.key, backwards);
+            match sort_field {
+                None => key_arms
+                    .into_iter()
+                    .map(|a| (a, Vec::new(), Some(key_only.clone())))
+                    .collect(),
+                Some(f) => {
+                    check_cursor_value(f, &cur.sort_value)?;
+                    let s = &operand(f.column);
+                    let mut arms: Vec<(String, Vec<Value>, Option<String>)> = key_arms
+                        .into_iter()
+                        .map(|a| {
+                            (
+                                format!("{s} = ? AND {a}"),
+                                vec![cur.sort_value.clone()],
+                                Some(key_only.clone()),
+                            )
+                        })
+                        .collect();
+                    match (f.ty, &cur.sort_value) {
+                        (ColumnType::Key, Value::Int(v)) => arms.extend(
+                            unsigned_beyond_arms(s, *v, !ascending)
+                                .into_iter()
+                                .map(|a| (a, Vec::new(), None)),
+                        ),
+                        _ => {
+                            arms.push((format!("{s} {cmp} ?"), vec![cur.sort_value.clone()], None))
+                        }
+                    }
+                    arms
+                }
+            }
+        }
+    };
+
+    let arm_sql = |arm: &str, key_alias: &str| {
+        let mut sql = format!(
+            "SELECT {key}{key_alias}, {} AS {SORT_ALIAS} FROM {}",
+            operand(select_sort),
+            resource.table
+        );
+        let mut all: Vec<&str> = clauses.iter().map(String::as_str).collect();
+        if !arm.is_empty() {
+            all.push(arm);
+        }
+        if !all.is_empty() {
+            sql.push_str(" WHERE ");
+            sql.push_str(&all.join(" AND "));
+        }
+        sql
+    };
+    let sql = if let [(arm, arm_params, _)] = arms.as_slice() {
+        // The sort value is selected under an alias and ordered by that alias:
+        // SQLite reads a bare integer-literal `ORDER BY` term as a result-column
+        // position, so ordering by a constant-expression column (`"0"`, `"1"`)
+        // directly would fail or silently sort by the wrong column.
+        let mut sql = arm_sql(arm, "");
+        sql.push_str(&order_by(key, SORT_ALIAS));
+        sql.push_str(" LIMIT ?");
+        params.extend(arm_params.iter().cloned());
+        params.push(limit);
+        sql
+    } else {
+        // Each arm seeks its own range and stops after `fetch` rows; the outer
+        // sort merges at most `arms * fetch` rows. The key is aliased so the
+        // outer `ORDER BY` can name it (a subquery exposes no `rowid`).
+        //
+        // The predicate values are bound ONCE and referenced from every arm
+        // by number (`?1`..`?P`): repeating them per arm would multiply the
+        // bindings by the arm count, so a filter near the supported value cap
+        // that fits on the first page would exceed SQLite's variable limit
+        // when paginated (#3987 review). Arm values and the shared limit take
+        // the following numbers.
+        let pred_count = params.len();
+        let mut next = pred_count + 1;
+        let limit_no = next;
+        next += 1;
+        params.push(limit);
+        let mut parts = Vec::with_capacity(arms.len());
+        for (arm, arm_params, arm_order) in &arms {
+            let raw = arm_sql(arm, &format!(" AS {KEY_ALIAS}"));
+            let mut sql = number_placeholders(&raw, pred_count, &mut next);
+            match arm_order {
+                Some(o) => sql.push_str(o),
+                None => sql.push_str(&order_by(KEY_ALIAS, SORT_ALIAS)),
+            }
+            sql.push_str(&format!(" LIMIT ?{limit_no}"));
+            parts.push(format!("SELECT * FROM ({sql})"));
+            params.extend(arm_params.iter().cloned());
+        }
+        format!(
+            "SELECT * FROM ({}){} LIMIT ?{limit_no}",
+            parts.join(" UNION ALL "),
+            order_by(KEY_ALIAS, SORT_ALIAS)
+        )
+    };
     Ok(CompiledQuery {
         sql,
         params,
@@ -343,15 +424,55 @@ pub fn compile(
     })
 }
 
-/// SQL for "`key` lies strictly beyond `cursor` in unsigned key order",
-/// forwards (`>`) or, when `backwards`, (`<`). The cursor is inlined as an
-/// integer literal (no injection surface: it is an `i64`).
-fn key_after_clause(key: &str, cursor: i64, backwards: bool) -> String {
+/// Rewrites the anonymous `?` placeholders of `sql` (outside quoted spans)
+/// to numbered ones: the first `pred_count` map to `?1`..`?pred_count` (the
+/// shared predicate bindings), the rest take fresh numbers from `next`.
+fn number_placeholders(sql: &str, pred_count: usize, next: &mut usize) -> String {
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut seen = 0usize;
+    let mut quote: Option<char> = None;
+    for ch in sql.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '?') => {
+                seen += 1;
+                let n = if seen <= pred_count {
+                    seen
+                } else {
+                    let n = *next;
+                    *next += 1;
+                    n
+                };
+                out.push('?');
+                out.push_str(&n.to_string());
+                continue;
+            }
+            (None, _) => {}
+        }
+        out.push(ch);
+    }
+    out
+}
+
+/// The disjoint arms, in scan order, of "`col` lies strictly beyond `cursor`
+/// in unsigned order", forwards (`>`) or, when `backwards`, (`<`). Each arm
+/// is a single seekable range on an ordering index `((col < 0), col)`: an
+/// equality on the half, then a one-sided bound (#3881). The cursor is
+/// inlined as an integer literal (no injection surface: it is an `i64`).
+fn unsigned_beyond_arms(col: &str, cursor: i64, backwards: bool) -> Vec<String> {
     match (backwards, cursor >= 0) {
-        (false, true) => format!("({key} < 0 OR {key} > {cursor})"),
-        (false, false) => format!("({key} < 0 AND {key} > {cursor})"),
-        (true, true) => format!("({key} >= 0 AND {key} < {cursor})"),
-        (true, false) => format!("({key} >= 0 OR {key} < {cursor})"),
+        (false, true) => vec![
+            format!("({col} < 0) = 0 AND {col} > {cursor}"),
+            format!("({col} < 0) = 1"),
+        ],
+        (false, false) => vec![format!("({col} < 0) = 1 AND {col} > {cursor}")],
+        (true, true) => vec![format!("({col} < 0) = 0 AND {col} < {cursor}")],
+        (true, false) => vec![
+            format!("({col} < 0) = 1 AND {col} < {cursor}"),
+            format!("({col} < 0) = 0"),
+        ],
     }
 }
 

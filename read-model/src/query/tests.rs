@@ -529,20 +529,33 @@ fn compiled_keyset_sql_has_the_documented_shape() {
         ..QuerySpec::default()
     };
     let q = compile(&QT, &spec, None, 11).unwrap();
+    // One seekable arm per disjoint range, in scan order (#3881): ties with
+    // the key in the non-negative half past the cursor, ties in the negative
+    // half, then sort values beyond the cursor.
+    let order = "ORDER BY nano_sort_v DESC, (nano_key_v < 0) ASC, nano_key_v ASC";
+    // Predicate values bind once (`?1`), the limit once (`?2`), each arm's
+    // own values after them: the binding count does not scale with arms.
+    // Tie arms fix the sort value and the key half, so they order by the
+    // bare key (no full-range sort before `LIMIT`, #3987 review).
+    let tie_order = "ORDER BY nano_key_v ASC";
+    let arm_with = |cond: &str, order: &str| {
+        format!(
+            "SELECT * FROM (SELECT key AS nano_key_v, name AS nano_sort_v FROM qt \
+             WHERE n > ?1 AND {cond} {order} LIMIT ?2)"
+        )
+    };
+    let arm = |cond: &str| arm_with(cond, order);
     assert_eq!(
         q.sql,
-        "SELECT key, name AS nano_sort_v FROM qt WHERE n > ? AND (name < ? OR (name = ? AND (key < 0 OR key > 7))) \
-         ORDER BY nano_sort_v DESC, (key < 0) ASC, key ASC LIMIT ?"
+        format!(
+            "SELECT * FROM ({} UNION ALL {} UNION ALL {}) {order} LIMIT ?2",
+            arm_with("name = ?3 AND (key < 0) = 0 AND key > 7", tie_order),
+            arm_with("name = ?4 AND (key < 0) = 1", tie_order),
+            arm("name < ?5"),
+        )
     );
-    assert_eq!(
-        q.params,
-        vec![
-            Value::Int(1),
-            Value::Text("m".into()),
-            Value::Text("m".into()),
-            Value::Int(11)
-        ]
-    );
+    let (n, m, lim) = (Value::Int(1), Value::Text("m".into()), Value::Int(11));
+    assert_eq!(q.params, vec![n, lim, m.clone(), m.clone(), m]);
     assert!(q.residual.is_empty());
 }
 
@@ -1003,4 +1016,182 @@ fn differential_walk_handles_a_single_row_both_ways() {
         })
         .unwrap();
     assert!(err.is_ok(), "{err:?}");
+}
+
+/// A deep keyset page seeks the ordering index instead of scanning it from
+/// the start (#3881): the SQLite work for a page near the end of a large
+/// table is independent of how many rows precede the cursor, for every
+/// cursor half and direction.
+#[test]
+fn deep_cursor_pages_seek_the_ordering_index() {
+    const N: i64 = 20_000;
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE qt (key INTEGER NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, tag TEXT); \
+         CREATE INDEX qx_key ON qt ((key < 0), key); \
+         CREATE INDEX qx_name ON qt (name, (key < 0), key);",
+    )
+    .unwrap();
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO qt VALUES (?, 'x', 0, NULL)")
+            .unwrap();
+        for i in 0..N {
+            ins.execute([i]).unwrap();
+            ins.execute([i64::MIN + i]).unwrap();
+        }
+    }
+    let steps = |spec: &QuerySpec| {
+        let q = compile(&QT, spec, None, 11).unwrap();
+        let mut stmt = conn.prepare(&q.sql).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(q.params.iter()), |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+            .count();
+        assert_eq!(rows, 11, "{}", q.sql);
+        stmt.get_status(rusqlite::StatementStatus::VmStep)
+    };
+    let shallow_deep = |sort: Option<&str>, direction, shallow: i64, deep: i64| {
+        let spec = |key| QuerySpec {
+            sort: sort.map(|f| Sort {
+                field: f.into(),
+                descending: false,
+            }),
+            cursor: Some(Cursor {
+                sort_value: Value::Text("x".into()),
+                key,
+            }),
+            direction,
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        (steps(&spec(shallow)), steps(&spec(deep)))
+    };
+    let after = PageDirection::After;
+    let before = PageDirection::Before;
+    for (sort, direction, shallow, deep) in [
+        (None, after, 10, N - 100),
+        (None, after, i64::MIN + 10, i64::MIN + N - 100),
+        (None, before, N - 10, 100),
+        (None, before, i64::MIN + N - 10, i64::MIN + 100),
+        (Some("name"), after, 10, N - 100),
+        (Some("name"), after, i64::MIN + 10, i64::MIN + N - 100),
+        (Some("name"), before, N - 10, 100),
+        (Some("name"), before, i64::MIN + N - 10, i64::MIN + 100),
+    ] {
+        let (s, d) = shallow_deep(sort, direction, shallow, deep);
+        assert!(
+            d <= s.saturating_mul(2).max(1_000),
+            "{sort:?} {direction:?}: deep page took {d} VM steps vs {s} shallow"
+        );
+    }
+}
+
+/// A filter near the supported value cap that runs on the first page must
+/// also run on every later page: the cursor's arms share the predicate
+/// bindings instead of repeating them per arm, so pagination never exceeds
+/// SQLite's variable limit (#3987 review).
+#[test]
+fn large_filters_paginate_within_the_variable_limit() {
+    let store = ReadStore::open(None).unwrap();
+    let rs = rows();
+    setup(&store, &rs);
+    let values: Vec<Value> = (0..16_000)
+        .map(|i| Value::Text(format!("v{i}")))
+        .chain(["a", "ab", "B"].map(|s| Value::Text(s.into())))
+        .collect();
+    for descending in [false, true] {
+        for key in [5, -5] {
+            let spec = QuerySpec {
+                predicates: vec![Predicate::new("name", Op::In, values.clone())],
+                sort: Some(Sort {
+                    field: "name".into(),
+                    descending,
+                }),
+                cursor: Some(Cursor {
+                    sort_value: Value::Text("ab".into()),
+                    key,
+                }),
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let q = compile(&QT, &spec, None, 11).unwrap();
+            assert!(q.params.len() < values.len() + 8, "{}", q.params.len());
+            store
+                .with_read_conn(|c| {
+                    let mut stmt = c.prepare(&q.sql)?;
+                    let n = stmt
+                        .query_map(rusqlite::params_from_iter(q.params.iter()), |_| Ok(()))?
+                        .count();
+                    assert!(n <= 11);
+                    Ok(())
+                })
+                .unwrap();
+        }
+    }
+}
+
+/// A tie arm (sort value equal to the cursor's) fixes the sort value, so it
+/// must order by the key alone: ordering it by the full `(sort, key)` tuple
+/// makes SQLite sort the whole tie range (`TEMP B-TREE FOR ORDER BY`) before
+/// applying `LIMIT`, on a plain `(sort)` index such as `jobs(instance_key)`
+/// (#3987 review). Page work must not grow with the size of the tie group.
+#[test]
+fn tie_arms_do_not_sort_the_whole_tie_range() {
+    let steps_for = |n: i64, sort: &str| {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE qt (key INTEGER PRIMARY KEY, name TEXT NOT NULL, n INTEGER NOT NULL, tag TEXT); \
+             CREATE INDEX qx_n ON qt (n);",
+        )
+        .unwrap();
+        {
+            let mut ins = conn
+                .prepare("INSERT INTO qt VALUES (?, 'x', 7, NULL)")
+                .unwrap();
+            for i in 0..n {
+                ins.execute([i]).unwrap();
+                ins.execute([i64::MIN + i]).unwrap();
+            }
+        }
+        let mut total = 0;
+        for (key, direction) in [
+            (10, PageDirection::After),
+            (i64::MIN + 10, PageDirection::After),
+            (n - 10, PageDirection::Before),
+            (i64::MIN + n - 10, PageDirection::Before),
+        ] {
+            let spec = QuerySpec {
+                sort: Some(Sort {
+                    field: sort.into(),
+                    descending: false,
+                }),
+                cursor: Some(Cursor {
+                    sort_value: Value::Int(7),
+                    key,
+                }),
+                direction,
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let q = compile(&QT, &spec, None, 11).unwrap();
+            let mut stmt = conn.prepare(&q.sql).unwrap();
+            let rows = stmt
+                .query_map(rusqlite::params_from_iter(q.params.iter()), |r| {
+                    r.get::<_, i64>(0)
+                })
+                .unwrap()
+                .count();
+            assert_eq!(rows, 11, "{}", q.sql);
+            total += stmt.get_status(rusqlite::StatementStatus::VmStep);
+        }
+        total
+    };
+    let (small, large) = (steps_for(2_000, "n"), steps_for(20_000, "n"));
+    assert!(
+        large <= small.saturating_mul(2).max(2_000),
+        "tie page took {large} VM steps at 20k ties vs {small} at 2k"
+    );
 }
