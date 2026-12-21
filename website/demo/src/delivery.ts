@@ -14,7 +14,7 @@ export function model(project: Project) {
 export function delivery(session: BojtosSession, project: Project) {
   const release = project === 'ship';
   const [id] = session.deploy(model(project)).processIds;
-  const events = ['You approved the plan'];
+  const events = ['You dispatched the delivery graph'];
   const workers = (release ? makeShipWorkers : makeReviewWorkers)((_, text) => events.push(text));
   let snapshot = session.createInstance(id, JSON.stringify(release ? SHIP_START : {}));
   let accepted = false;

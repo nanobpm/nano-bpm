@@ -24,9 +24,32 @@ const review = [
   ['escalate','Ask you about breaking changes','Decide whether to preserve compatibility or accept the caller risk.'],
 ];
 
+// Illustrative investigation of the two scenarios, not a live repo scan.
+const findings = {
+  ship: [
+    ['Trace the missing text', 'The text is already missing before the page is drawn. The parser needs a fix.'],
+    ['Check the layout separately', 'Even with complete text, the renderer breaks the layout. A second agent can fix it independently.'],
+    ['Check the app’s dependencies', 'The app installs both libraries from a registry. Merging the fixes isn’t enough: we need both packages published before we update the app and test import speed.'],
+  ],
+  review: [
+    ['Inspect the change', 'The branch changes how orders are created. Billing and mobile clients use the same API.'],
+    ['Identify the risks', 'Input validation, caller compatibility and test coverage can be checked independently, alongside a review for duplicate logic.'],
+    ['Sequence the review', 'Reviewers may flag the same problem. Combine their findings, challenge each one, then fix confirmed issues and run the review again.'],
+  ],
+};
+
 type Run = ReturnType<typeof delivery>;
 export function DeliveryPanel() {
   const [project, choose] = useState<Project>('ship');
+  const [phase, setPhase] = useState<'request'|'investigation'|'graph'>('request');
+  const [count, reveal] = useState(0);
+  const notes = findings[project];
+  const ready = count === notes.length;
+  useEffect(() => {
+    if (phase !== 'investigation' || ready) return;
+    const timer = window.setTimeout(() => reveal(n => n + 1), 1450);
+    return () => clearTimeout(timer);
+  }, [phase, count, ready]);
   const [frame, show] = useState<ReturnType<Run['state']>>();
   const [loaded, loadDiagram] = useState(false);
   const [technical, setTechnical] = useState(false);
@@ -74,6 +97,7 @@ export function DeliveryPanel() {
   }, [frame, running, paused, error, busy, shipping]);
   function reset() {
     engine.current?.free(); engine.current = null; run.current = null;
+    setPhase('request'); reveal(0);
     loadDiagram(false); setTechnical(false); show(undefined); select(''); pause(false); fail(false);
   }
   function node(key: string) {
@@ -84,7 +108,7 @@ export function DeliveryPanel() {
       <span aria-hidden="true">{done ? '✓' : active ? '●' : '○'}</span>{title}
     </button>;
   }
-  const status = frame?.done ? 'Complete' : frame?.waiting ? 'Needs you' : frame ? paused ? 'Paused' : 'Running' : 'Guided demo';
+  const status = frame?.done ? 'Complete' : frame?.waiting ? 'Needs you' : frame ? paused ? 'Paused' : 'Running' : phase === 'graph' ? 'Staged · Not running' : phase === 'investigation' ? ready ? 'Plan ready' : 'Investigating' : 'Guided demo';
   const active = frame?.active ?? [];
   const progress = shipping && active.includes('fix-parser') ? 'Two agents are fixing different parts of the same import problem.'
     : active.includes('renderer-published') ? active.includes('parser-published') ? 'Both fixes merged. Nano waits for both packages to be published.' : 'The reader is available. The app update waits for the renderer.'
@@ -94,7 +118,7 @@ export function DeliveryPanel() {
   const playback = <div className="playback">
     <div aria-live="polite" className="now">{error ? 'Could not run this project. Reset to try again.' : frame?.done ? frame.accepted ? 'Completed with the risk accepted. No further fixes ran.' : shipping ? 'Delivered. Import performance is back within 2% of the previous release.' : 'Review clean. The branch is ready to merge.' : frame?.waiting ? shipping ? 'Waiting for your decision. Imports are 18% slower at the 99th percentile. Fix and retest, or accept the slowdown?' : 'Waiting for your decision. A mobile client still uses the old API. Keep it working or accept the breaking change?' : progress}</div>
     <div className="controls">
-      {!error && !frame && <button className="go" disabled={busy} onClick={start}>{busy ? 'Starting…' : 'Approve plan & run →'}</button>}
+      {!error && !frame && <button className="go" disabled={busy} onClick={start}>{busy ? 'Starting…' : 'Dispatch graph →'}</button>}
       {!error && frame?.waiting && <><button className="go" disabled={busy} onClick={() => { pause(false); void step('fix'); }}>{shipping ? 'Fix & retest' : 'Keep compatibility'}</button><button disabled={busy} onClick={() => step('ship')}>Accept risk</button></>}
       {!error && running && <button onClick={() => pause(!paused)}>{paused ? 'Resume' : 'Pause'}</button>}
       {running && paused && <button disabled={busy} onClick={() => step()}>Step</button>}
@@ -126,6 +150,23 @@ export function DeliveryPanel() {
       <div className="request"><strong>Your request</strong>
         <h2>{shipping ? '“When I import a document, text goes missing and the layout breaks. Fix both without slowing down imports.”' : '“Review the new orders API. Fix what you can and bring me the hard calls.”'}</h2>
       </div>
+      {!frame && phase === 'request' && <>
+        <p>Ask an agent to investigate first. It will propose a plan for you to review before the fleet starts work.</p>
+        <button className="go" onClick={() => setPhase('investigation')}>Ask the agent to investigate →</button>
+      </>}
+      {!frame && phase === 'investigation' && <div className="investigation">
+        <h3>Planning agent · Investigation</h3>
+        <div aria-live="polite">
+          {notes.slice(0, count).map(([title, text]) => <p key={title}><b>{title}</b>{text}</p>)}
+          {!ready && <small>{notes[count][0]}…</small>}
+          {ready && <p><b>Proposed plan</b>{shipping ? 'Run the two fixes in parallel. Wait for both releases, then update the app and benchmark it. Ask you if it slows down.' : 'Run four reviews in parallel, then verify and repair the findings. Bring compatibility decisions back to you.'}</p>}
+        </div>
+        {ready && <button className="go" onClick={() => setPhase('graph')}>Review delivery graph →</button>}
+      </div>}
+      {phase === 'graph' && <>
+      {!frame && <div className="proposal"><h3>Agent’s proposed delivery graph</h3>
+        <p>{shipping ? 'The parser and renderer can change independently. The app depends on both releases.' : 'The reviewers work independently. The fix agent needs their combined findings.'} Select a step to inspect it.</p>
+      </div>}
       <div className="plan">
         {shipping ? <>
           <div className="caption">Two agents work in parallel</div>
@@ -144,11 +185,13 @@ export function DeliveryPanel() {
         </>}
       </div>
       {detail && <p className="detail"><b>{detail[1]} · </b>{detail[2]}</p>}
+      </>}
       </div>
     </div>
-    {!frame && playback}
+    {!frame && phase === 'graph' && playback}
+    {!frame && phase === 'graph' && !error && <div className="pick"><button disabled={busy} onClick={() => { select(''); setPhase('investigation'); }}>← Review findings</button></div>}
     {frame && <details><summary>Execution history · {frame.events.length}</summary><ol>{frame.events.map((text,i) => <li key={i}>{text}</li>)}</ol></details>}
-    <small>Simulated agents and releases · Real process running in your browser</small>
-    {!frame && <div className="pick"><button disabled={busy} onClick={() => {choose(shipping ? 'review' : 'ship'); select('');}}>Try another request: {shipping ? 'Review an API' : 'Fix document imports'}</button></div>}
+    <small>Simulated investigation, agents and releases · Real process engine on dispatch</small>
+    {!frame && <div className="pick"><button disabled={busy} onClick={() => {reset(); choose(shipping ? 'review' : 'ship');}}>Try another request: {shipping ? 'Review an API' : 'Fix document imports'}</button></div>}
   </div>;
 }
