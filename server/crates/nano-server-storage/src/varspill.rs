@@ -1159,7 +1159,25 @@ impl VarSpillStore {
                             // the worker's own connection, never under `conn`, so
                             // foreground spills and rehydrations do not wait on
                             // its page copy and fsync.
-                            let result = Self::passive_checkpoint(&checkpointer);
+                            let mut result = Self::passive_checkpoint(&checkpointer);
+                            // A snapshot reader on another connection can cap a
+                            // pass and finish moments later, so re-run unlocked
+                            // passes while they make progress: the bulk copy
+                            // and fsync stay off the actor mutex.
+                            let mut passes = 1;
+                            while passes < UNLOCKED_PASSIVE_PASSES {
+                                let Ok((frames, done)) = result else { break };
+                                if done >= frames {
+                                    break;
+                                }
+                                let next = Self::passive_checkpoint(&checkpointer);
+                                let progressed = matches!(next, Ok((_, d)) if d > done);
+                                result = next;
+                                passes += 1;
+                                if !progressed {
+                                    break;
+                                }
+                            }
                             #[cfg(test)]
                             if let Some(tx) = injection
                                 .after_passive
@@ -1177,9 +1195,15 @@ impl VarSpillStore {
                             // in-process writers excluded: holding `conn` makes
                             // the backfill complete and lets the next write
                             // restart the WAL. The tail may only appear after
-                            // the first pass returns, so the second pass always
-                            // runs; it copies just that tail, so the hold is short.
-                            let result = result.and_then(|_| {
+                            // the unlocked passes return, so the locked pass runs
+                            // whenever the remaining gap is a short tail. A bulk
+                            // gap (a reader still pinning it) is deferred to the
+                            // next checkpoint instead of being copied under
+                            // `conn`, so foreground work never waits on it.
+                            let result = result.and_then(|(frames, done)| {
+                                if !locked_catch_up_allowed(frames, done) {
+                                    return Ok(());
+                                }
                                 let _guard = conn.lock().unwrap_or_else(|e| e.into_inner());
                                 Self::passive_checkpoint(&checkpointer).map(|_| ())
                             });
@@ -2039,8 +2063,38 @@ impl VarSpillStore {
     }
 }
 
+/// Unlocked `PASSIVE` passes the forget worker runs per checkpoint before the
+/// locked tail catch-up (#3188).
+const UNLOCKED_PASSIVE_PASSES: u32 = 4;
+
+/// Largest uncheckpointed WAL gap, in frames, the forget worker copies while
+/// holding the actor mutex (#3188). A larger gap is bulk work a reader is still
+/// pinning, and is left to the next checkpoint's unlocked passes.
+const LOCKED_CATCH_UP_MAX_FRAMES: i64 = 256;
+
+/// Whether the locked catch-up pass may run after unlocked passes left
+/// `frames - backfilled` frames uncopied (#3188).
+fn locked_catch_up_allowed(frames: i64, backfilled: i64) -> bool {
+    frames.saturating_sub(backfilled) <= LOCKED_CATCH_UP_MAX_FRAMES
+}
+
 #[cfg(test)]
 mod tests {
+    /// A bulk gap left by a reader that capped the unlocked passes is never
+    /// copied under the actor mutex; a short writer tail is (#3188).
+    #[test]
+    fn locked_catch_up_only_copies_a_short_tail() {
+        assert!(locked_catch_up_allowed(0, 0));
+        assert!(locked_catch_up_allowed(100, 100));
+        assert!(locked_catch_up_allowed(LOCKED_CATCH_UP_MAX_FRAMES + 10, 10));
+        assert!(!locked_catch_up_allowed(
+            LOCKED_CATCH_UP_MAX_FRAMES + 11,
+            10
+        ));
+        assert!(!locked_catch_up_allowed(100_000, 0));
+        assert!(locked_catch_up_allowed(i64::MIN, i64::MAX));
+    }
+
     use super::*;
 
     fn vars(payload: &str) -> BTreeMap<String, Value> {
