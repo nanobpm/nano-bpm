@@ -1,7 +1,9 @@
-import { useEffect, useRef, useState } from 'react';
+import { lazy, Suspense, useEffect, useRef, useState } from 'react';
 import { createBojtosSession, type BojtosSession } from '@nanobpm/bojtos-kit';
-import { delivery, type Decision, type Project } from './delivery';
+import { delivery, model, type Decision, type Project } from './delivery';
 import './delivery.css';
+
+const Diagram = lazy(() => import('./LiveDiagram'));
 
 const release = [
   ['fix-parser','Fix parser','An agent prepares the parser change and gets its pull request reviewed and merged.'],
@@ -26,6 +28,8 @@ type Run = ReturnType<typeof delivery>;
 export function DeliveryPanel() {
   const [project, choose] = useState<Project>('ship');
   const [frame, show] = useState<ReturnType<Run['state']>>();
+  const [technical, setTechnical] = useState(false);
+  const panel = useRef<HTMLDivElement>(null);
   const [inspect, select] = useState('');
   const [error, fail] = useState(false);
   const [busy, setBusy] = useState(false);
@@ -63,10 +67,25 @@ export function DeliveryPanel() {
     engine.current?.free(); engine.current = null; run.current = null;
     show(undefined); select(''); pause(false); fail(false);
   }
-  return <div className="delivery" role="region" aria-label="Delivery lab">
+  return <div ref={panel} className="delivery" data-technical={technical} role="region" aria-label="Delivery lab">
     <div className="bar"><strong>Delivery lab</strong><span>{frame?.done ? 'Complete' : frame?.waiting ? 'Needs you' : frame ? paused ? 'Paused' : 'Running' : 'Choose a project'}</span></div>
     <div className="pick">{(['ship','review'] as const).map(id => <button key={id} disabled={!!frame || busy} aria-pressed={id === project} onClick={() => { choose(id); select(''); }}>{id === 'ship' ? 'Ship across repos' : 'Review an API'}</button>)}</div>
     <h2>{shipping ? '“Fix document imports across three repos. Check that imports stay fast.”' : '“Review the new orders API. Fix what you can and bring me the hard calls.”'}</h2>
+    <div className="views">
+      <button className="switch" aria-pressed={technical} onClick={() => {
+        setTechnical(!technical);
+        requestAnimationFrame(() => panel.current?.scrollIntoView({block:'start'}));
+      }}>{technical ? '← Back to delivery plan' : 'View live BPMN →'}</button>
+      <small>{technical ? 'Same run · Drag to pan or use zoom' : 'See the process running in your browser'}</small>
+    </div>
+    {technical ? <>
+      <div className="runtime">
+        <Suspense fallback={<p>Loading diagram…</p>}>
+          <Diagram xml={model(project)} activeIds={frame?.active ?? []} incidentIds={frame?.incidents ?? []} className="diagram" />
+        </Suspense>
+      </div>
+      <small>{!frame ? 'Approve the plan to watch the tokens move.' : frame.done ? 'Process complete' : `Active: ${frame.active.join(', ')}`}</small>
+    </> : <>
     <div className="plan">{nodes.map(([key,title],i) => {
       const active = frame?.active.includes(key) && !frame.done;
       const done = !active && frame?.seen.includes(key);
@@ -74,7 +93,8 @@ export function DeliveryPanel() {
         <span>{done ? '✓' : active ? '●' : shipping && i < 4 ? (i%2 ? 'B' : 'A') : '·'}</span>{title}
       </button>;
     })}</div>
-    {detail ? <p className="detail"><b>{detail[1]} · </b>{detail[2]} <a href={`/agent-graph-engine/#tab-ex-${project}`}>See flow →</a></p> : <small>{shipping ? 'A and B run in parallel. ' : ''}Select any step to inspect it.</small>}
+    {detail ? <p className="detail"><b>{detail[1]} · </b>{detail[2]} <a href={`/agent-graph-engine/#tab-ex-${project}`} target="_blank" rel="noopener">See TypeScript ↗</a></p> : <small>{shipping ? 'A and B run in parallel. ' : ''}Select any step to inspect it.</small>}
+    </>}
     <div aria-live="polite" className="now">{error ? 'Could not run this project. Reset to try again.' : frame?.done ? frame.accepted ? 'Completed with the risk accepted. No further fixes ran.' : shipping ? 'Delivered. Import performance is back within 2% of the previous release.' : 'Review clean. The branch is ready to merge.' : frame?.waiting ? shipping ? 'Imports are 18% slower at the 99th percentile. Fix and retest, or accept the slowdown?' : 'A mobile client still uses the old API. Keep it working or accept the breaking change?' : latest}</div>
     <div className="controls">
       {!error && !frame && <button className="go" disabled={busy} onClick={start}>{busy ? 'Starting…' : 'Approve plan & run →'}</button>}

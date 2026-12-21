@@ -4,13 +4,16 @@ import { makeReviewWorkers, makeShipWorkers, REVIEW_ANSWERS, SCENARIOS, SHIP_ANS
 export type Project = 'review' | 'ship';
 export type Decision = 'fix' | 'ship';
 
+export function model(project: Project) {
+  return SCENARIOS.find(s => s.id === project)!.bpmn;
+}
+
 // The same compiled models and scripted workers as the explorer. Unlike the
 // autoplay driver, the controller pauses at real user tasks until the visitor
 // supplies the decision. The UI only controls pacing, never the next node.
 export function delivery(session: BojtosSession, project: Project) {
   const release = project === 'ship';
-  const scenario = SCENARIOS.find(s => s.id === project)!;
-  const [id] = session.deploy(scenario.bpmn).processIds;
+  const [id] = session.deploy(model(project)).processIds;
   const events = ['You approved the plan'];
   const workers = (release ? makeShipWorkers : makeReviewWorkers)((_, text) => events.push(text));
   let snapshot = session.createInstance(id, JSON.stringify(release ? SHIP_START : {}));
@@ -21,7 +24,7 @@ export function delivery(session: BojtosSession, project: Project) {
   function state() {
     const active = snapshot.activeElementIds;
     active.forEach(key => seen.add(key));
-    return { active, seen: [...seen], events: [...events], accepted,
+    return { active, incidents: snapshot.incidentElementIds, seen: [...seen], events: [...events], accepted,
       waiting: snapshot.userTasks.some(t => t.state === 'Created'),
       done: snapshot.completedInstances > 0 };
   }

@@ -23,3 +23,11 @@ html:has(.delivery), body:has(.delivery), #root:has(.delivery) { height: auto; b
 .delivery summary { cursor:pointer; }
 .delivery ol { padding-left:1.6rem; max-height:220px; overflow:auto; }
 @media(max-width:390px){ .delivery .plan { gap:12px 6px; } .delivery button { padding:8px; font-size:13px; } .delivery .node { padding:7px 5px; gap:4px; } }
+.delivery { scroll-margin-top: 1rem; --emerald: #34d399; }
+.delivery .views { display:flex; align-items:center; flex-wrap:wrap; gap: .6rem 1rem; margin: 0 0 1rem; }
+.delivery .views small { margin:0; }
+.delivery button.switch { color:var(--mint); border-color:var(--mint); background:#113832; }
+.delivery .runtime { height:clamp(270px,42vh,500px); background:#0b1419; border:1px solid #42605e; }
+.delivery .runtime .nano-zoom button { padding:0; }
+.delivery .runtime .diagram { width:100%; height:100%; }
+@media (prefers-reduced-motion: reduce) { .delivery .nano-active, .delivery .nano-token { animation:none; } }

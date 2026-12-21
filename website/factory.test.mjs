@@ -10,6 +10,7 @@ test("factory entrance links to working product pages and the real demo", () => 
   assert.ok(home.includes("Give your agents a project."));
   assert.ok(home.includes("astro-island") && home.includes("Approve plan"));
   assert.ok(!home.includes("/demo/?delivery=1"));
+  assert.ok(home.includes("View live BPMN"));
   assert.ok(
     site("built-with-nano/index.html").includes("/built-with-nano/pipeline/"),
   );
@@ -54,6 +55,8 @@ test("the delivery island and standalone demo use matching runtime versions", ()
     "react",
     "react-dom",
     "@nanobpm/bojtos-kit",
+    "@nanobpm/bojtos-react",
+    "bpmn-js",
     "@nanobpm/engine-wasm",
   ]) {
     const key = "node_modules/" + name;
