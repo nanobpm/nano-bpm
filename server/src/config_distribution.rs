@@ -156,14 +156,9 @@ pub(crate) fn requires_distribution_capability(command: &Command) -> bool {
 /// one that records a pending distribution which must then be drained.
 /// Distributed copies and acknowledgements are not.
 pub(crate) fn is_authoritative_config_write(command: &Command) -> bool {
-    match command {
-        Command::CreateClusterVariable { distributed, .. }
-        | Command::DeleteClusterVariable { distributed, .. }
-        | Command::CreateGlobalTaskListener { distributed, .. }
-        | Command::DeleteGlobalTaskListener { distributed, .. } => !distributed,
-        Command::UpdateClusterVariable { .. } | Command::UpdateGlobalTaskListener { .. } => true,
-        _ => false,
-    }
+    // Delegates to the single engine-core classification (#3733 review), so
+    // admission and distribution cannot drift apart.
+    command.is_authoritative_config_write()
 }
 
 /// The largest distributed copy an AUTHORITATIVE create/update of
