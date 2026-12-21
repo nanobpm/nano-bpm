@@ -529,18 +529,39 @@ fn compiled_keyset_sql_has_the_documented_shape() {
         ..QuerySpec::default()
     };
     let q = compile(&QT, &spec, None, 11).unwrap();
+    // One seekable arm per disjoint range, in scan order (#3881): ties with
+    // the key in the non-negative half past the cursor, ties in the negative
+    // half, then sort values beyond the cursor.
+    let order = "ORDER BY nano_sort_v DESC, (nano_key_v < 0) ASC, nano_key_v ASC";
+    let arm = |cond: &str| {
+        format!(
+            "SELECT * FROM (SELECT key AS nano_key_v, name AS nano_sort_v FROM qt \
+             WHERE n > ? AND {cond} {order} LIMIT ?)"
+        )
+    };
     assert_eq!(
         q.sql,
-        "SELECT key, name AS nano_sort_v FROM qt WHERE n > ? AND (name < ? OR (name = ? AND (key < 0 OR key > 7))) \
-         ORDER BY nano_sort_v DESC, (key < 0) ASC, key ASC LIMIT ?"
+        format!(
+            "SELECT * FROM ({} UNION ALL {} UNION ALL {}) {order} LIMIT ?",
+            arm("name = ? AND (key < 0) = 0 AND key > 7"),
+            arm("name = ? AND (key < 0) = 1"),
+            arm("name < ?"),
+        )
     );
+    let (n, m, lim) = (Value::Int(1), Value::Text("m".into()), Value::Int(11));
     assert_eq!(
         q.params,
         vec![
-            Value::Int(1),
-            Value::Text("m".into()),
-            Value::Text("m".into()),
-            Value::Int(11)
+            n.clone(),
+            m.clone(),
+            lim.clone(),
+            n.clone(),
+            m.clone(),
+            lim.clone(),
+            n,
+            m,
+            lim.clone(),
+            lim,
         ]
     );
     assert!(q.residual.is_empty());
@@ -1003,4 +1024,75 @@ fn differential_walk_handles_a_single_row_both_ways() {
         })
         .unwrap();
     assert!(err.is_ok(), "{err:?}");
+}
+
+/// A deep keyset page seeks the ordering index instead of scanning it from
+/// the start (#3881): the SQLite work for a page near the end of a large
+/// table is independent of how many rows precede the cursor, for every
+/// cursor half and direction.
+#[test]
+fn deep_cursor_pages_seek_the_ordering_index() {
+    const N: i64 = 20_000;
+    let conn = Connection::open_in_memory().unwrap();
+    conn.execute_batch(
+        "CREATE TABLE qt (key INTEGER NOT NULL, name TEXT NOT NULL, n INTEGER NOT NULL, tag TEXT); \
+         CREATE INDEX qx_key ON qt ((key < 0), key); \
+         CREATE INDEX qx_name ON qt (name, (key < 0), key);",
+    )
+    .unwrap();
+    {
+        let mut ins = conn
+            .prepare("INSERT INTO qt VALUES (?, 'x', 0, NULL)")
+            .unwrap();
+        for i in 0..N {
+            ins.execute([i]).unwrap();
+            ins.execute([i64::MIN + i]).unwrap();
+        }
+    }
+    let steps = |spec: &QuerySpec| {
+        let q = compile(&QT, spec, None, 11).unwrap();
+        let mut stmt = conn.prepare(&q.sql).unwrap();
+        let rows = stmt
+            .query_map(rusqlite::params_from_iter(q.params.iter()), |r| {
+                r.get::<_, i64>(0)
+            })
+            .unwrap()
+            .count();
+        assert_eq!(rows, 11, "{}", q.sql);
+        stmt.get_status(rusqlite::StatementStatus::VmStep)
+    };
+    let shallow_deep = |sort: Option<&str>, direction, shallow: i64, deep: i64| {
+        let spec = |key| QuerySpec {
+            sort: sort.map(|f| Sort {
+                field: f.into(),
+                descending: false,
+            }),
+            cursor: Some(Cursor {
+                sort_value: Value::Text("x".into()),
+                key,
+            }),
+            direction,
+            limit: 10,
+            ..QuerySpec::default()
+        };
+        (steps(&spec(shallow)), steps(&spec(deep)))
+    };
+    let after = PageDirection::After;
+    let before = PageDirection::Before;
+    for (sort, direction, shallow, deep) in [
+        (None, after, 10, N - 100),
+        (None, after, i64::MIN + 10, i64::MIN + N - 100),
+        (None, before, N - 10, 100),
+        (None, before, i64::MIN + N - 10, i64::MIN + 100),
+        (Some("name"), after, 10, N - 100),
+        (Some("name"), after, i64::MIN + 10, i64::MIN + N - 100),
+        (Some("name"), before, N - 10, 100),
+        (Some("name"), before, i64::MIN + N - 10, i64::MIN + 100),
+    ] {
+        let (s, d) = shallow_deep(sort, direction, shallow, deep);
+        assert!(
+            d <= s.saturating_mul(2).max(1_000),
+            "{sort:?} {direction:?}: deep page took {d} VM steps vs {s} shallow"
+        );
+    }
 }
