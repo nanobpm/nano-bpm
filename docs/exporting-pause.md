@@ -7,12 +7,12 @@ Nano serves the Camunda exporting control API (#3276):
   exporting, but compaction stops at the position acknowledged when the pause
   took effect (#3430).
 - `POST /v2/exporting/resume` resumes it.
-- `GET /v2/exporting` reports the aggregated phase across partitions
-  (`MIXED` unless every partition agrees). The status is **leader-confirmed**:
-  each partition's phase is read from its leader after a read barrier, not
-  from every replica (#3740). A lagging follower may briefly still be
-  exporting while the endpoint returns `PAUSED`, so do not treat the response
-  as confirmation from every replica.
+- `GET /v2/exporting` reports the phase aggregated over every replica of
+  every partition (#3740): it is a single phase only when every replica
+  reports it, and `MIXED` otherwise (a pause or resume still in flight, or a
+  lagging follower). When a replica cannot be reached the endpoint answers
+  `503` rather than a phase. Backup tooling should treat only `PAUSED` and
+  `SOFT_PAUSED` as confirmation that exporting is paused.
 
 With authorizations enabled, all three endpoints require `EXPORTER:PAUSE`
 (Zeebe's permission). A caller without it gets `403 FORBIDDEN` and no phase,
