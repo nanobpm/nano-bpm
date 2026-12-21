@@ -82,17 +82,17 @@ pub const ADMITTED_SHAPES: &[(&str, &[QueryShape])] =
 pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     (
         "agent_instances",
-        16,
+        23,
         "https://github.com/nanobpm/nano-bpm/issues/3993",
     ),
     (
         "jobs",
-        78,
+        102,
         "https://github.com/nanobpm/nano-bpm/issues/3994",
     ),
     (
         "messageSubscriptions",
-        78,
+        91,
         "https://github.com/nanobpm/nano-bpm/issues/3995",
     ),
     (
@@ -112,22 +112,22 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "process_instances",
-        43,
+        54,
         "https://github.com/nanobpm/nano-bpm/issues/3999",
     ),
     (
         "process_definitions",
-        6,
+        20,
         "https://github.com/nanobpm/nano-bpm/issues/4000",
     ),
     (
         "element_instances",
-        165,
+        180,
         "https://github.com/nanobpm/nano-bpm/issues/4001",
     ),
     (
         "incidents",
-        12,
+        21,
         "https://github.com/nanobpm/nano-bpm/issues/4002",
     ),
 ];

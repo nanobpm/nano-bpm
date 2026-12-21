@@ -287,6 +287,31 @@ pub fn plan_is_page_bounded(plan: &[String]) -> bool {
     })
 }
 
+/// Whether `plan` seeks an index on `column = ?`. An indexed scan whose
+/// index does not constrain the `$eq` filter column still walks every row
+/// past non-matching ones, so a sparse match reads the whole table to fill
+/// (or empty) a page: only a seek on the filter column bounds that work.
+/// A non-identifier column (an expression) shows as `<expr>=?`.
+pub fn plan_seeks_eq(plan: &[String], column: &str) -> bool {
+    let ident = !column.is_empty()
+        && column
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_');
+    let needle = if ident {
+        format!("{column}=?")
+    } else {
+        "<expr>=?".to_string()
+    };
+    plan.iter().any(|l| {
+        let l = l.trim_start();
+        l.starts_with("SEARCH")
+            && l.match_indices(&needle).any(|(i, _)| {
+                let prev = l[..i].chars().next_back();
+                !prev.is_some_and(|c| c.is_ascii_alphanumeric() || c == '_')
+            })
+    })
+}
+
 /// Whether `shape`'s first page is page-bounded in both directions
 /// (`searchAfter` and `searchBefore`).
 pub fn shape_is_page_bounded(
@@ -296,7 +321,8 @@ pub fn shape_is_page_bounded(
 ) -> Result<bool, ReadModelError> {
     for direction in [PageDirection::After, PageDirection::Before] {
         let plan = explain_spec(conn, resource, &shape_spec(resource, shape, direction))?;
-        if !plan_is_page_bounded(&plan) {
+        let filter = shape.filter.and_then(|n| resource.field(n));
+        if !plan_is_page_bounded(&plan) || filter.is_some_and(|f| !plan_seeks_eq(&plan, f.column)) {
             return Ok(false);
         }
     }
@@ -318,5 +344,18 @@ mod plan_match_tests {
             }
         }
         assert!(!plan_uses_index(&["SCAN t".into()], "qx_a"));
+    }
+
+    #[test]
+    fn eq_filter_needs_a_seek_on_its_column() {
+        use super::plan_seeks_eq;
+        let scan = vec!["SCAN jobs USING INDEX qx_jobs_open_key_order".to_string()];
+        assert!(!plan_seeks_eq(&scan, "state"));
+        let seek = vec!["SEARCH jobs USING INDEX qx_s (state=? AND key>?)".to_string()];
+        assert!(plan_seeks_eq(&seek, "state"));
+        let other = vec!["SEARCH jobs USING INDEX qx_s (job_state=?)".to_string()];
+        assert!(!plan_seeks_eq(&other, "state"));
+        let expr = vec!["SEARCH t USING INDEX qx_e (<expr>=?)".to_string()];
+        assert!(plan_seeks_eq(&expr, "json_extract(v,'$.a')"));
     }
 }
