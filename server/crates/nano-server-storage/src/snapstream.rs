@@ -405,8 +405,15 @@ fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
 /// publication on error). Writers name candidates by covered count, so a
 /// repeated failure would otherwise accumulate one full snapshot per attempt
 /// and fill the disk (#3925 review). So the candidate this call created is
-/// removed again on that path — never a file that already existed at `path`
-/// before the rename, so the last good checkpoint is never deleted.
+/// removed again on that path.
+///
+/// When `path` already held a checkpoint (a fixed-name file such as the
+/// shared journal's `msnapshot.bin`), the rename overwrites it, so the
+/// previous contents are first preserved under [`prev_path`] (a hard link,
+/// or a copy where links are unsupported). If the barrier then fails, that
+/// previous checkpoint is restored under `path`, so the last durable
+/// checkpoint stays recoverable rather than an unconfirmed replacement
+/// (#3925 review). On success the preserved copy is dropped.
 fn promote_snapshot_with(
     tmp: &Path,
     path: &Path,
@@ -415,15 +422,46 @@ fn promote_snapshot_with(
     let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
     f.sync_all()?;
     drop(f);
+    let prev = prev_path(path);
     let preexisting = path.exists();
-    std::fs::rename(tmp, path)?;
+    if preexisting {
+        let _ = std::fs::remove_file(&prev);
+        if std::fs::hard_link(path, &prev).is_err()
+            && let Err(e) = std::fs::copy(path, &prev)
+        {
+            let _ = std::fs::remove_file(&prev);
+            let _ = std::fs::remove_file(tmp);
+            return Err(e);
+        }
+    }
+    if let Err(e) = std::fs::rename(tmp, path) {
+        if preexisting {
+            let _ = std::fs::remove_file(&prev);
+        }
+        return Err(e);
+    }
     if let Err(e) = dir_barrier(path) {
-        if !preexisting {
+        if preexisting {
+            // Put the previous checkpoint back; if even that fails, leave
+            // `prev` on disk rather than lose the last good contents.
+            let _ = std::fs::rename(&prev, path);
+        } else {
             let _ = std::fs::remove_file(path);
         }
         return Err(e);
     }
+    if preexisting {
+        let _ = std::fs::remove_file(&prev);
+    }
     Ok(())
+}
+
+/// Where [`promote_snapshot_with`] preserves an overwritten checkpoint until
+/// its replacement is durable.
+fn prev_path(path: &Path) -> std::path::PathBuf {
+    let mut name = path.file_name().unwrap_or_default().to_os_string();
+    name.push(".prev");
+    path.with_file_name(name)
 }
 
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
@@ -1337,7 +1375,16 @@ mod tests {
         std::fs::write(&fin, b"old").unwrap();
         std::fs::write(&tmp, b"new").unwrap();
         assert!(super::promote_snapshot_with(&tmp, &fin, fail).is_err());
-        assert!(fin.exists());
+        // ...and keeps its previous (durable) CONTENTS, not the unconfirmed
+        // replacement the rename put there.
+        assert_eq!(std::fs::read(&fin).unwrap(), b"old");
+        assert!(!tmp.exists());
+        assert!(!super::prev_path(&fin).exists());
+        // A successful overwrite replaces the contents and leaves no backup.
+        std::fs::write(&tmp, b"new").unwrap();
+        super::promote_snapshot_with(&tmp, &fin, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&fin).unwrap(), b"new");
+        assert!(!super::prev_path(&fin).exists());
         // Success leaves the promoted file.
         let fin2 = d.join("snapshot.2.bin");
         std::fs::write(&tmp, b"x").unwrap();
