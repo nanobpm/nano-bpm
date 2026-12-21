@@ -65,6 +65,7 @@ pub const MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
         field("messageName", "message_name", ColumnType::Text),
         field("correlationKey", "correlation_key", ColumnType::Text),
     ],
+    guards: &[],
 };
 
 /// The correlation history (one row per correlation).
@@ -85,6 +86,7 @@ pub const CORRELATED_MESSAGE_SUBSCRIPTIONS: ResourceDecl = ResourceDecl {
         field("messageName", "message_name", ColumnType::Text),
         field("correlationKey", "correlation_key", ColumnType::Text),
     ],
+    guards: &[],
 };
 
 /// The family's searchable resources.

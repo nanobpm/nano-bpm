@@ -218,6 +218,15 @@ pub fn predicate_clauses(
             Op::IsNotNull => format!("{c} IS NOT NULL"),
         };
         clauses.push(clause);
+        // A redundant literal term implied by the bound values, so a partial
+        // index on the same predicate is usable (#3978; see `LiteralGuard`).
+        if matches!(p.op, Op::Eq | Op::In) {
+            for g in resource.guards.iter().filter(|g| g.field == f.name) {
+                if g.implied_by(&p.values) {
+                    clauses.push(g.sql(c));
+                }
+            }
+        }
         match (p.op, f.ty) {
             (Op::Gt | Op::Gte | Op::Lt | Op::Lte, ColumnType::Key) => {
                 for _ in 0..3 {
