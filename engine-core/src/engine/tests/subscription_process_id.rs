@@ -103,6 +103,7 @@ fn the_latch_keeps_openings_id_bearing_after_the_envelope_drops() {
 /// subscription's close, a snapshot install and a full replay, and a
 /// snapshot written before the latch existed still requires it from the
 /// subscription it holds.
+#[cfg(feature = "serde")]
 #[test]
 fn the_message_partition_requirement_is_a_sticky_latch() {
     let mut engine = Engine::with_partition(1);
