@@ -167,9 +167,9 @@ export function DeliveryPanel() {
       {!frame && phase === 'investigation' && <div className="investigation">
         <h3>Planning agent · Investigation</h3>
         <div aria-live="polite">
-          {notes.slice(0, count).map(([title, text]) => <p key={title}><b>{title}</b>{text}</p>)}
+          {notes.slice(0, count).map(([title, text]) => <p className="finding" key={title}><b>{title}</b>{text}</p>)}
           {!ready && <small>{spinner}{notes[count][0]}…</small>}
-          {ready && <p><b>Proposed plan</b>{shipping ? 'Run the two fixes in parallel. Wait for both releases, then update the app and benchmark it. Ask you if it slows down.' : 'Run four reviews in parallel, then verify and repair the findings. Bring compatibility decisions back to you.'}</p>}
+          {ready && <p className="response"><b>Proposed plan</b>{shipping ? 'I’ll have two agents fix the parser and renderer in parallel. Once both packages are published, I’ll update the app and test import speed. If imports slow down, I’ll ask you how to proceed.' : 'I’ll have four agents review the API in parallel. I’ll combine their findings, verify the issues and run another review after the fixes. I’ll leave compatibility decisions to you.'}</p>}
         </div>
         {ready && <button className="go" onClick={() => setPhase('graph')}>Review delivery graph →</button>}
       </div>}
