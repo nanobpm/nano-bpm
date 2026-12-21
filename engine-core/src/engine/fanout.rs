@@ -1380,7 +1380,10 @@ impl Engine {
         // Unmarked entry: the previous release announced every container at
         // once, unbudgeted and unfenced.
         let (budget, fence) = if self.scope_teardown_stages {
-            (self.fanout_byte_budget, self.scope_stage_fence(instance_key))
+            (
+                self.fanout_byte_budget,
+                self.scope_stage_fence(instance_key),
+            )
         } else {
             (u64::MAX, None)
         };
@@ -1400,13 +1403,8 @@ impl Engine {
                 .unwrap_or(u64::MAX)
                 .saturating_add(1);
             let cost = self.emission_bytes(&terminating).saturating_add(entry);
-            if !fanout_budget::admit_announcement(
-                spent,
-                cost,
-                budget,
-                staged.len(),
-                must_progress,
-            ) {
+            if !fanout_budget::admit_announcement(spent, cost, budget, staged.len(), must_progress)
+            {
                 break;
             }
             spent = spent.saturating_add(cost);

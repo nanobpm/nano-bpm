@@ -2803,8 +2803,7 @@ fn an_unmarked_entry_announces_every_container_at_once() {
             "every sibling container is announced by the starting command"
         );
         assert!(
-            !log
-                .iter()
+            !log.iter()
                 .any(|e| matches!(e, Event::ScopeTeardownStaged { .. })),
             "no replay fence on the legacy path"
         );
@@ -2861,7 +2860,10 @@ fn a_staged_teardown_journals_its_replay_fence_once() {
             )
         })
         .unwrap();
-    assert!(fences[0] < first_record, "the fence precedes the first record");
+    assert!(
+        fences[0] < first_record,
+        "the fence precedes the first record"
+    );
     assert!(engine.scope_teardown_stages_required());
     assert_eq!(
         engine.state().snapshot_format_version(),

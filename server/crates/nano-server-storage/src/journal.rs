@@ -1985,6 +1985,7 @@ thread_local! {
 /// replicated journal overrides the flag per entry from the leader's mark.
 fn with_local_fanout_semantics(mut engine: Engine) -> Engine {
     engine.set_fanout_teardown_continuations(true);
+    engine.set_scope_teardown_stages(true);
     engine
 }
 
@@ -6696,6 +6697,20 @@ impl Journal {
         self.engine.set_fanout_teardown_continuations(enabled);
     }
 
+    /// Sets, for the NEXT applied command, whether a scope teardown stages
+    /// its announcements (#3698, see
+    /// [`Engine::set_scope_teardown_stages`](nanobpmn_engine_core::Engine::set_scope_teardown_stages)):
+    /// applied as written on every replica from the entry's mark. Reset to
+    /// enabled at the entry boundary.
+    pub fn set_scope_teardown_stages(&mut self, enabled: bool) {
+        self.engine.set_scope_teardown_stages(enabled);
+    }
+
+    /// Whether the next applied command stages scope-teardown announcements.
+    pub fn scope_teardown_stages(&self) -> bool {
+        self.engine.scope_teardown_stages()
+    }
+
     /// Whether the next applied command runs the #3049 fan-out teardown
     /// continuations.
     pub fn fanout_teardown_continuations(&self) -> bool {
@@ -6856,6 +6871,8 @@ impl Journal {
         // the teardown continuations off; a local command always runs them,
         // and a replicated entry re-sets them from its mark before applying.
         self.engine.set_fanout_teardown_continuations(true);
+        // #3698: likewise the staged scope-teardown announcements.
+        self.engine.set_scope_teardown_stages(true);
     }
 
     /// Sets the pre-cutover LEGACY lenient-completion host flag (#1661, ADR 0066
@@ -8390,11 +8407,13 @@ mod tests {
         );
         journal.set_replicated_apply(true);
         journal.set_fanout_teardown_continuations(false);
+        journal.set_scope_teardown_stages(false);
         journal.set_replicated_apply(true);
         assert!(
             journal.fanout_teardown_continuations(),
             "reset at the entry boundary"
         );
+        assert!(journal.scope_teardown_stages(), "#3698: reset alike");
     }
 
     // --- #1855: drop bomb on an unwaited pending Commit ---------------------

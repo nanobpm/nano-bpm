@@ -98,7 +98,8 @@ pub(crate) struct ControlFrame {
         alias = "teardown_control",
         alias = "enforcement_control",
         alias = "boundary_listeners_control",
-        alias = "config_distribution_control"
+        alias = "config_distribution_control",
+        alias = "scope_teardown_stages_control"
     )]
     control: EngineSnapshot,
     /// The rebase-floor identity this snapshot was stamped with (#1405), see
@@ -121,7 +122,8 @@ pub(crate) struct ControlFrame {
 /// `policy_control`: no longer written, still read),
 /// `boundary_listeners_control` once the boundary `canceling`-listener latch
 /// is recorded (#3464), `config_distribution_control` once a revisioned
-/// configuration write ever applied (#3606). A reader
+/// configuration write ever applied (#3606), `scope_teardown_stages_control`
+/// once a scope teardown was staged (#3698). A reader
 /// predating a latch requires one of
 /// the keys it knows, so it REFUSES a post-latch snapshot (missing field)
 /// instead of silently dropping the latched state (pending dispatches and
@@ -156,6 +158,8 @@ impl serde::Serialize for KeyedControlFrame<'_> {
 fn control_frame_key(state: &nanobpmn_engine_core::State) -> &'static str {
     let version = state.snapshot_format_version();
     if version >= nanobpmn_engine_core::SNAPSHOT_FORMAT_VERSION {
+        "scope_teardown_stages_control"
+    } else if version >= nanobpmn_engine_core::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION {
         "config_distribution_control"
     } else if version >= nanobpmn_engine_core::PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION {
         "boundary_listeners_control"
@@ -1695,6 +1699,67 @@ mod tests {
                 assert_eq!(legacy.state.instances.len(), 3);
                 let _ = std::fs::remove_file(&legacy_path);
             }
+            let _ = std::fs::remove_file(&path);
+        }
+    }
+
+    /// #3698: a partition that staged a scope teardown writes its control
+    /// frame under `scope_teardown_stages_control`, which a pre-#3698
+    /// reader (the #3606 frame shape) refuses, while one that did not stays
+    /// readable by it; this build restores both with the latch.
+    #[test]
+    fn a_staged_scope_teardown_fences_pre_3698_readers() {
+        /// Byte-for-byte the pre-#3698 (#3606) control frame shape.
+        #[derive(serde::Deserialize)]
+        #[allow(dead_code, reason = "decode-only witness of the old reader")]
+        struct PreScopeTeardownStagesControlFrame {
+            covered_events: u64,
+            #[serde(
+                alias = "latched_control",
+                alias = "fanout_control",
+                alias = "policy_control",
+                alias = "revision_control",
+                alias = "script_tools_control",
+                alias = "teardown_control",
+                alias = "enforcement_control",
+                alias = "boundary_listeners_control",
+                alias = "config_distribution_control"
+            )]
+            control: EngineSnapshot,
+        }
+        for (staged, config) in [(false, false), (false, true), (true, false), (true, true)] {
+            let engine = engine_with_instances(3);
+            let (control, instances) =
+                Engine::decompose_state_for_streaming(engine.state().clone());
+            let mut snap = control_snapshot(&control, &engine);
+            snap.state.scope_teardown_staged = staged;
+            if config {
+                snap.state.cluster_variables.revision = 1;
+            }
+            let path = tmp_path(&format!("scope-stages-{staged}-{config}"));
+            write_streaming_snapshot(StreamWrite {
+                path: &path,
+                header_line: &header_line(),
+                covered_events: 7,
+                base_id: None,
+                control: snap,
+                instances,
+                cold: &[],
+                read_cold: |_key| Err(invalid_data("no cold tier in this test")),
+                resolve_spilled: |_snap| Ok(()),
+                control_only: false,
+            })
+            .expect("streaming write");
+            let text = std::fs::read_to_string(&path).expect("read back");
+            let control_line = text.lines().nth(1).expect("control frame line");
+            assert_eq!(
+                serde_json::from_str::<PreScopeTeardownStagesControlFrame>(control_line).is_err(),
+                staged,
+                "a pre-#3698 reader must refuse iff a scope teardown was staged"
+            );
+            let restored = read_streaming_engine_snapshot(&path).expect("this build reads it");
+            assert_eq!(restored.state.scope_teardown_staged, staged);
+            assert_eq!(restored.state.config_distribution_required(), config);
             let _ = std::fs::remove_file(&path);
         }
     }

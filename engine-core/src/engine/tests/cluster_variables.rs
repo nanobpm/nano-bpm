@@ -651,7 +651,7 @@ fn config_distribution_advances_the_snapshot_format_stickily() {
     assert!(engine.config_distribution_ever_used());
     assert_eq!(
         engine.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION
     );
     engine
         .apply_command(Command::DeleteClusterVariable {
@@ -663,7 +663,7 @@ fn config_distribution_advances_the_snapshot_format_stickily() {
         .unwrap();
     assert_eq!(
         engine.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION,
+        crate::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
         "sticky across delete (the tombstone must survive)"
     );
     #[cfg(feature = "serde")]
@@ -671,7 +671,7 @@ fn config_distribution_advances_the_snapshot_format_stickily() {
         let restored = Engine::from_snapshot(engine.snapshot());
         assert_eq!(
             restored.state().snapshot_format_version(),
-            crate::SNAPSHOT_FORMAT_VERSION,
+            crate::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
             "sticky across snapshot recovery (the compacted-log case)"
         );
     }
@@ -680,7 +680,7 @@ fn config_distribution_advances_the_snapshot_format_stickily() {
     listeners.state_mut().global_task_listeners.revision = 1;
     assert_eq!(
         listeners.state().snapshot_format_version(),
-        crate::SNAPSHOT_FORMAT_VERSION
+        crate::PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION
     );
 }
 

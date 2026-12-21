@@ -264,6 +264,20 @@ pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
 /// `CLUSTER_VERSION` 15 (`nano_server_raft::raft::CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS`),
 /// which a previous release refuses on log reload.
 pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continuations-v1";
+/// Staged scope-teardown announcements (#3698): a same-instance scope
+/// teardown journals its containers' `ElementTerminating` announcements
+/// within the fan-out byte budget, across commands, where a previous release
+/// journals them all in the starting command, so replicas would journal
+/// different commands. The Raft leader marks an entry
+/// `scope_teardown_stages` only while every member advertises this, every
+/// replica applies the entry under its mark (an unmarked entry announces
+/// every container at once, as before), a marked entry never ships to a peer
+/// that does not advertise it, and it carries `CLUSTER_VERSION` 20
+/// (`nano_server_raft::raft::CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES`), which
+/// a previous release refuses on log reload. A partition that staged a
+/// teardown also requires it of every peer (its snapshot and journal carry
+/// announcement-stage records an older reader would misread).
+pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
 /// Ad-hoc script tools (#2906): an ad-hoc container may carry an inline-FEEL
 /// script-task tool (a definition shape a previous release cannot decode), and
 /// an ad-hoc tool's job result lands in the tool's own scope (Zeebe's
@@ -699,6 +713,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_PAGED_INSTANCE_FACTS,
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,
     FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+    FEATURE_SCOPE_TEARDOWN_STAGES,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
