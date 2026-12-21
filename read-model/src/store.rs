@@ -7337,6 +7337,7 @@ impl ReadStore {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         stamp_job_positions_to_cursor(&conn)?;
+        stamp_staged_signal_fence_to_cursor(&conn)?;
         // The same floor for the open message waits (#2037) the reseed
         // materialised, so an at-or-below-cursor ack never re-points them.
         stamp_message_subscription_positions_to_cursor(&conn)
@@ -11003,6 +11004,20 @@ fn signal_generation_advance(
     signal: u64,
     position: u64,
 ) -> rusqlite::Result<bool> {
+    // The snapshot fence: a reseed reflects every event at or below the
+    // cursor it was taken at, for EVERY subscription (one it holds no
+    // staging for included), so such an event is never fresh.
+    let fence: i64 = tx
+        .query_row(
+            "SELECT v FROM meta WHERE k = 'staged_signal_fence'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()?
+        .unwrap_or(0);
+    if i64::try_from(position).unwrap_or(i64::MAX) <= fence {
+        return Ok(false);
+    }
     let changed = tx.cexecute(
         "INSERT INTO staged_signal_generation (subscription, signal, position) \
          VALUES (?1, ?2, ?3) \
@@ -12057,6 +12072,12 @@ fn project_engine_state_rows(
     //     snapshot's buffers: they project on a commit the tail may carry.
     tx.cexecute("DELETE FROM staged_signal_output", [])?;
     tx.cexecute("DELETE FROM staged_signal_generation", [])?;
+    // The snapshot fence (#3611 review): the adopted state reflects every
+    // event at or below the cursor, so a replay of any staged-output event
+    // there (of any generation, any subscription) is stale. A boot reseed
+    // plants its cursor afterwards and raises the fence with it
+    // ([`stamp_staged_signal_fence_to_cursor`]).
+    stamp_staged_signal_fence_to_cursor(tx)?;
     for (subscription, staged) in &state.staged_signal_outputs {
         stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
         // The snapshot replay floor: the buffer above already holds chunks
@@ -12910,6 +12931,18 @@ fn stamp_job_positions_to_cursor(conn: &Connection) -> rusqlite::Result<()> {
 /// Raises every open message wait's durable position floor to the shard's
 /// cursor (#2037): the v21 migration and the engine-state reseed, never per
 /// event (see [`stamp_job_positions_to_cursor`]).
+/// Raises the staged signal output snapshot fence (#3611) to the shard's
+/// cursor: a staged-output event at or below it is already reflected.
+fn stamp_staged_signal_fence_to_cursor(conn: &Connection) -> rusqlite::Result<()> {
+    conn.execute(
+        "INSERT INTO meta (k, v) VALUES ('staged_signal_fence', \
+         COALESCE((SELECT v FROM meta WHERE k = 'exported_position'), 0)) \
+         ON CONFLICT(k) DO UPDATE SET v = MAX(v, excluded.v)",
+        [],
+    )?;
+    Ok(())
+}
+
 fn stamp_message_subscription_positions_to_cursor(conn: &Connection) -> rusqlite::Result<()> {
     conn.execute(
         "UPDATE message_subscriptions SET last_event_position = MAX(last_event_position, \
@@ -39890,6 +39923,109 @@ mod staged_signal_output_tests {
                 .map(|v| v.value)
         };
         assert_eq!(value(&store), value(&baseline));
+    }
+
+    /// Review finding (snapshot position fence): a reseed adopts partially
+    /// staged broadcast B at the shard cursor. Replaying an OLDER broadcast
+    /// A of the same recipient (already committed before the snapshot) at
+    /// its original position must neither delete B's adopted tokens nor
+    /// republish A's output: every staged-output event at or below the
+    /// snapshot's cursor is already reflected in it (#3611).
+    #[test]
+    fn a_snapshot_fences_older_generations_of_every_subscription() {
+        use nanobpmn_engine_core::staged_output;
+
+        use super::read_surface_tests::{apply_at, replay_at};
+        let broadcast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        };
+        let (mut engine, log, ik) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let mut staged = engine.apply_command(broadcast).unwrap();
+        let (sub, newer) = staged
+            .iter()
+            .find_map(|e| match e {
+                Event::SignalOutputStaged {
+                    subscription_key,
+                    signal_key,
+                    ..
+                } => Some((*subscription_key, *signal_key)),
+                _ => None,
+            })
+            .unwrap();
+        // An older broadcast A of the same recipient, committed earlier, and
+        // one of a subscription the snapshot holds no staging for.
+        let older = newer + 1_000;
+        let tokens = staged_output::encode(
+            &[Event::VariablesUpdated {
+                instance_key: ik,
+                variables: BTreeMap::from([("stale".to_owned(), Value::Int(3))]),
+            }],
+            64,
+        )
+        .unwrap();
+        let a = |subscription_key: u64| {
+            [
+                Event::SignalOutputStaged {
+                    instance_key: ik,
+                    subscription_key,
+                    signal_key: older,
+                    seq: 0,
+                    now_ms: 0,
+                    rng_state: 0,
+                    tokens: tokens.clone(),
+                },
+                Event::SignalOutputCommitted {
+                    instance_key: ik,
+                    subscription_key,
+                    signal_key: older,
+                },
+            ]
+        };
+        let mut positions = Vec::new();
+        for e in a(sub).iter().chain(a(sub + 77).iter()) {
+            positions.push((e.clone(), apply_at(&store, e, 0)));
+        }
+        let key = engine.pending_fanout_keys()[0];
+        staged.extend(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+        assert!(!engine.pending_fanout_keys().is_empty(), "B still staging");
+        store.export(&staged.iter().collect::<Vec<_>>()).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        let rows = |signal: u64| -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM staged_signal_output WHERE signal = ?1",
+                    [signal as i64],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        let adopted = rows(newer);
+        assert!(adopted > 0);
+        store
+            .conn
+            .lock()
+            .unwrap()
+            .execute("DELETE FROM variables WHERE name = 'stale'", [])
+            .unwrap();
+        let before = names(&store, ik);
+        // Overlapping replay of A, at its original positions.
+        for (e, p) in &positions {
+            replay_at(&store, e, *p, 0);
+        }
+        assert_eq!(rows(newer), adopted, "B's adopted tokens survive");
+        assert_eq!(rows(older), 0, "A is not re-staged");
+        assert_eq!(names(&store, ik), before, "A is not republished");
     }
 
     #[test]

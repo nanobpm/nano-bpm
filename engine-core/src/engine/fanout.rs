@@ -218,7 +218,12 @@ impl Engine {
         // signal; its staged recipient stays selected by its own broadcast,
         // which commits it (or waits, cursor kept, for another staging that
         // halts it).
+        // A recipient whose scope teardown this broadcast started stays
+        // selected too (#3611 review): skipping it would drop the
+        // broadcast's cursor while its teardown still reserves the trigger.
+        // The delivery loop waits on the staging instead.
         let staging = !self.is_own_staged_recipient(s.key, broadcast)
+            && !self.is_own_teardown_recipient(s.key, broadcast)
             && self.signal_output_staging_halts(s.instance_key);
         own || staging
             || self.scope_teardown_halts_through_callers(
@@ -226,6 +231,23 @@ impl Engine {
                 s.element_instance_key,
                 Some(s.key),
             )
+    }
+
+    /// Whether subscription `subscription_key` has a scope teardown pending
+    /// that broadcast `signal_key` started (its reserved trigger).
+    fn is_own_teardown_recipient(&self, subscription_key: Key, signal_key: Key) -> bool {
+        matches!(
+            self.state.pending_fanouts.get(&subscription_key),
+            Some(state::FanoutContinuation::ScopeTeardown { subscription_key: sub, signal_key: sig, .. })
+                if *sub == subscription_key && *sig == signal_key
+        )
+    }
+
+    fn signal_recipient_instance(&self, subscription_key: Key) -> Option<Key> {
+        self.state
+            .signal_subscriptions
+            .get(&subscription_key)
+            .map(|s| s.instance_key)
     }
 
     /// Whether `instance_key` has any scope teardown pending (#3559): in the
@@ -673,6 +695,23 @@ impl Engine {
             let Some(subscription_key) = self.next_signal_candidate(&pending) else {
                 return self.finish_pending_signal_chunk(log, &pending, None);
             };
+            // #3611 review: this broadcast's own teardown recipient whose
+            // instance another broadcast's staging halts waits for that
+            // commit, cursor kept, rather than being skipped and dropped.
+            if self.is_own_teardown_recipient(subscription_key, pending.signal_key)
+                && !self.is_own_staged_recipient(subscription_key, pending.signal_key)
+                && self
+                    .signal_recipient_instance(subscription_key)
+                    .is_some_and(|ik| self.signal_output_staging_halts(ik))
+            {
+                let next = Some(
+                    pending
+                        .last_taken
+                        .or(pending.scan_from)
+                        .unwrap_or_else(|| subscription_key.saturating_sub(1)),
+                );
+                return self.finish_pending_signal_chunk(log, &pending, next);
+            }
             if self.fanout_teardown_continuations {
                 // #3049: an interrupting recipient whose call-activity
                 // descendants' teardown does not fit is retried later, first

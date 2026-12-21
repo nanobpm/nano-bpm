@@ -1074,3 +1074,112 @@ fn an_instance_holding_secret_provenance_is_not_staged() {
     );
     assert_eq!(actual, expected);
 }
+
+/// A child holding a sub-process of `width` parallel user tasks, torn down
+/// by an interrupting `c-signal` boundary on the sub-process.
+fn wide_child(width: usize) -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("child")
+        .start_event("start")
+        .sub_process("sub", "sub_start")
+        .start_event("sub_start")
+        .parallel_gateway("fork")
+        .parallel_gateway("join")
+        .end_event("sub_end")
+        .end_event("end")
+        .user_task("after_c")
+        .connect("start", "sub")
+        .connect("sub", "end")
+        .connect("sub_start", "fork")
+        .connect("join", "sub_end")
+        .contained_in("sub_start", "sub")
+        .contained_in("fork", "sub")
+        .contained_in("join", "sub")
+        .contained_in("sub_end", "sub");
+    for i in 0..width {
+        let t = format!("t{i}");
+        b = b
+            .user_task(t.clone())
+            .connect("fork", t.clone())
+            .connect(t.clone(), "join")
+            .contained_in(t, "sub");
+    }
+    b.signal_boundary_event("sig", "sub", "c-signal")
+        .connect("sig", "after_c")
+        .build()
+        .unwrap()
+}
+
+/// Review finding (teardown interleaving): a child's broadcast whose scope
+/// teardown is under way when its caller's broadcast stages an output must
+/// keep its recipient and cursor while the staging halts the child, and
+/// deliver it after the commit — never drop it and strand the halted scope.
+#[test]
+fn a_scope_teardown_survives_its_callers_staging() {
+    const BUDGET: u64 = 24 * 1024;
+    let parent = ProcessBuilder::new("parent")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .call_activity("call", "child")
+        .signal_intermediate_catch_event("await_p", "p-signal")
+        .user_task("after_p")
+        .user_task("after_call")
+        .connect("start", "fork")
+        .connect("fork", "call")
+        .connect("fork", "await_p")
+        .connect("await_p", "after_p")
+        .connect("call", "after_call")
+        .with_io("await_p", copy_outputs())
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(10_000);
+    engine.set_fanout_byte_budget(BUDGET);
+    engine.set_fanout_teardown_continuations(true);
+    let mut log = engine
+        .apply_command(Command::DeployProcess(wide_child(200)))
+        .unwrap();
+    log.extend(
+        engine
+            .apply_command(Command::DeployProcess(parent))
+            .unwrap(),
+    );
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with("parent", blob()))
+            .unwrap(),
+    );
+    let mut commands = vec![engine.apply_command(signal("c-signal")).unwrap()];
+    assert!(
+        engine
+            .state()
+            .pending_fanouts
+            .values()
+            .any(|c| matches!(c, crate::state::FanoutContinuation::ScopeTeardown { .. })),
+        "the child's scope teardown is under way"
+    );
+    commands.push(engine.apply_command(signal("p-signal")).unwrap());
+    assert!(
+        !engine.state().staged_signal_outputs.is_empty(),
+        "the caller's output is staged"
+    );
+    continue_round_robin(&mut engine, &mut commands);
+    log.extend(commands.iter().flatten().cloned());
+    let correlated = log
+        .iter()
+        .filter(|e| matches!(e, Event::SignalCorrelated { .. }))
+        .count();
+    assert_eq!(correlated, 2, "both recipients are delivered");
+    assert!(engine.state().pending_fanouts.is_empty());
+    assert!(engine.state().staged_signal_outputs.is_empty());
+    let tasks: BTreeSet<String> = engine
+        .state()
+        .instances
+        .values()
+        .flat_map(|i| i.active.values().cloned())
+        .collect();
+    assert!(
+        tasks.contains("after_c"),
+        "the child left through its boundary: {tasks:?}"
+    );
+    assert_eq!(Engine::replay(log.iter().cloned()).state(), engine.state());
+}
