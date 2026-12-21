@@ -36604,6 +36604,7 @@ impl ServerImpl {
         check_exporting_phase_request(
             legacy_journal_in_use(),
             self.engine.partition_count() as u64,
+            phase,
         )?;
         let mut last_revision = self.exporting_phase_writes.lock().await;
         // Every cluster member, not just static partition owners: with one
@@ -36731,6 +36732,7 @@ impl ServerImpl {
             check_exporting_phase_request(
                 legacy_journal_in_use(),
                 self.engine.partition_count() as u64,
+                phase,
             )?;
             if !hard_pause_revision_confirmable(phase, revision) {
                 return Err((
@@ -42172,9 +42174,15 @@ fn unix_millis_now() -> u64 {
 /// reason as [`check_cluster_variable_journal_mode`]: `ExportingPhaseSet`
 /// carries no partition key, so `demux_legacy_shared_log` would route every
 /// partition's phase to partition 0 on restart.
+///
+/// A hard pause is refused on any legacy journal (#4009): its batches carry no
+/// journal position ([`ExportBatch::position`](nano_server_storage::journal::ExportBatch)),
+/// so the exporter could not re-read the paused suffix and would hold it all in
+/// memory until resume. Soft pause and resume stay available.
 fn check_exporting_phase_request(
     legacy_journal: bool,
     partitions: u64,
+    phase: nanobpmn_engine_core::ExportingPhase,
 ) -> Result<(), (u16, String)> {
     if legacy_journal && partitions > 1 {
         return Err((
@@ -42186,6 +42194,17 @@ fn check_exporting_phase_request(
                  that committed it — enable segmented journals (unset \
                  NANOBPMN_JOURNAL_SEGMENTED or set it to 1) or run single-partition"
             ),
+        ));
+    }
+    if legacy_journal && phase == nanobpmn_engine_core::ExportingPhase::Paused {
+        return Err((
+            503,
+            "hard exporting pause unavailable: the journal is unsegmented \
+             (NANOBPMN_JOURNAL_SEGMENTED=0), whose export batches cannot be re-read by \
+             position, so a hard pause would hold every later batch in memory until resume — \
+             use a soft pause (?soft=true) or enable segmented journals (unset \
+             NANOBPMN_JOURNAL_SEGMENTED or set it to 1)"
+                .to_string(),
         ));
     }
     Ok(())

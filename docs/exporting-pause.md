@@ -62,8 +62,12 @@ be re-read from the journal:
 - after a snapshot adoption marker inside a pause, every later batch of that
   pause (the reseed re-bases the shard, so the exporter does not reason about
   log positions across it);
-- every batch on the in-memory journal and the legacy single-file journal
-  (`NANOBPMN_JOURNAL_SEGMENTED=0`), which the exporter cannot re-read.
+- every batch on the in-memory journal, which the exporter cannot re-read.
+
+A hard pause is refused (503) on the legacy single-file journal
+(`NANOBPMN_JOURNAL_SEGMENTED=0`, #4009): its batches carry no journal position,
+so the paused suffix could only be held in memory. Use a soft pause there, or
+enable segmented journals.
 
 To watch what is held in memory:
 
