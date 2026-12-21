@@ -2102,6 +2102,19 @@ impl Journal {
         journal
     }
 
+    /// Whether an installed snapshot must carry this replica's recorded
+    /// `subscription-process-id-v1` latch (#3927 review): the latch is sticky
+    /// over the committed log, so a pre-latch (v0.27.0) leader's snapshot must
+    /// not clear it — unless the local state is known-diverged, where the
+    /// leader's snapshot is the whole truth. The single decision both the
+    /// in-memory install ([`restore_engine_from_snapshot`]) and the Raft
+    /// layer's durable snapshot pointer use, so a restart keeps the latch too.
+    ///
+    /// [`restore_engine_from_snapshot`]: Self::restore_engine_from_snapshot
+    pub fn subscription_process_id_latch_to_carry(&self) -> bool {
+        !self.divergence_recovery && self.engine.state().subscription_process_id_latched
+    }
+
     /// Adopt the engine state captured by a Raft snapshot **in place**, preserving
     /// this journal's read-model exporter wiring, partition id, authoritative var
     /// store and spill tiers.
@@ -2164,7 +2177,7 @@ impl Journal {
         // replica already recorded — unless its local state is known-diverged,
         // where the leader's snapshot is the whole truth.
         let mut snapshot = snapshot;
-        if !self.divergence_recovery && self.engine.state().subscription_process_id_latched {
+        if self.subscription_process_id_latch_to_carry() {
             snapshot.state.subscription_process_id_latched = true;
         }
         self.engine = Engine::from_snapshot(snapshot);

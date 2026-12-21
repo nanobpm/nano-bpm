@@ -2255,6 +2255,12 @@ impl tokio::io::AsyncSeek for SnapshotFile {
 struct StoredSnapshot {
     meta: SnapshotMeta<NodeId, BasicNode>,
     path: PathBuf,
+    /// The `subscription-process-id-v1` latch this replica carried over an
+    /// installed pre-latch snapshot (#3927 review). The `.bin` is persisted
+    /// unchanged, so without this a restart after the covered log is
+    /// compacted would boot from the latch-less body and lose the
+    /// requirement. Boot restore ORs it into the decoded snapshot.
+    subscription_process_id_latched: bool,
 }
 
 /// The durable pointer to a partition's current snapshot, persisted next to the
@@ -2284,6 +2290,10 @@ struct PersistedSnapshotPtr {
     last_log_id: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, BasicNode>,
     snapshot_id: String,
+    /// See [`StoredSnapshot::subscription_process_id_latched`]. Defaults to
+    /// `false` so a pointer written before #3927 still decodes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    subscription_process_id_latched: bool,
 }
 
 fn snapshot_ptr_path(dir: &Path) -> PathBuf {
@@ -2574,6 +2584,7 @@ fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io::Result<()
         last_log_id: stored.meta.last_log_id,
         last_membership: stored.meta.last_membership.clone(),
         snapshot_id: stored.meta.snapshot_id.clone(),
+        subscription_process_id_latched: stored.subscription_process_id_latched,
     };
     let bytes = serde_json::to_vec(&ptr)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -2607,6 +2618,7 @@ fn read_snapshot_ptr(dir: &Path) -> Option<StoredSnapshot> {
             snapshot_id: ptr.snapshot_id,
         },
         path,
+        subscription_process_id_latched: ptr.subscription_process_id_latched,
     })
 }
 
@@ -3178,17 +3190,26 @@ impl PartitionStateMachine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match guard.as_ref() {
-                Some(s) => (s.path.clone(), s.meta.clone()),
+                Some(s) => (
+                    s.path.clone(),
+                    s.meta.clone(),
+                    s.subscription_process_id_latched,
+                ),
                 None => return Ok(()),
             }
         };
-        let (path, meta) = path;
-        let captured: nanobpmn_engine_core::EngineSnapshot =
+        let (path, meta, latched) = path;
+        let mut captured: nanobpmn_engine_core::EngineSnapshot =
             tokio::task::spawn_blocking(move || -> std::io::Result<_> {
                 let f = std::fs::File::open(&path)?;
                 nano_server_storage::snapstream::read_streaming_engine_snapshot_from(f)
             })
             .await??;
+        // The latch the install carried over a pre-latch snapshot (#3927
+        // review) is recorded on the durable pointer, not in the `.bin`.
+        if latched {
+            captured.state.subscription_process_id_latched = true;
+        }
         self.adopt_engine_snapshot(captured, &meta).await
     }
 
@@ -3553,6 +3574,13 @@ impl PartitionStateMachine {
         // BEFORE the adoption below — adoption takes the journal's checkpoint
         // permit, a different lock domain that must never be held together
         // with the publication lock.
+        // #3927 review: the latch this replica must carry over the installed
+        // body, persisted with the pointer so a restart keeps it.
+        let carry_latch = !captured.state.subscription_process_id_latched
+            && self
+                .engine
+                .with(|journal| journal.subscription_process_id_latch_to_carry())
+                .await;
         let publish_guard: SnapshotPublishGuard = self.engine.snapshot_publish_lock().await;
         // A latched divergence (#1664 review) refuses publication under the
         // lock the latch is set under: never publish onto a diverged member.
@@ -3574,6 +3602,7 @@ impl PartitionStateMachine {
         let stored = StoredSnapshot {
             meta: meta.clone(),
             path: current_path,
+            subscription_process_id_latched: carry_latch,
         };
         write_snapshot_ptr(&self.snapshot_dir, &stored)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
@@ -4000,6 +4029,8 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         let stored = StoredSnapshot {
             meta: meta.clone(),
             path: path.clone(),
+            // A locally built body carries its own latch.
+            subscription_process_id_latched: false,
         };
         write_snapshot_ptr(&self.sm.snapshot_dir, &stored)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
@@ -12634,6 +12665,83 @@ mod tests {
         );
     }
 
+    /// #3927 review: a replica that recorded the `subscription-process-id-v1`
+    /// latch and installs a pre-latch (v0.27.0) leader's snapshot persists the
+    /// received body unchanged, so the latch must survive a RESTART that
+    /// restores from that snapshot (the covered log compacted away) — not only
+    /// in memory. The durable pointer records it; boot restore re-applies it.
+    #[tokio::test]
+    async fn installed_legacy_snapshot_keeps_the_subscription_latch_across_restart() {
+        // Leader: a pre-latch state.
+        let src = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let src_sm: Arc<PartitionStateMachine> =
+            Arc::new(PartitionStateMachine::new_temp(src.clone(), 0).expect("snapshot dir"));
+        let mut src_sm = src_sm;
+        let mut builder = src_sm.get_snapshot_builder().await;
+        let snap = builder.build_snapshot().await.expect("build snapshot");
+        let mut reader = snap.snapshot;
+        let mut bytes = Vec::new();
+        {
+            use tokio::io::AsyncReadExt;
+            reader.read_to_end(&mut bytes).await.expect("read body");
+        }
+        let body: nanobpmn_engine_core::EngineSnapshot =
+            nano_server_storage::snapstream::read_streaming_engine_snapshot_from(
+                std::io::Cursor::new(&bytes),
+            )
+            .expect("decode body");
+        assert!(
+            !body.state.subscription_process_id_latched,
+            "a pre-latch body"
+        );
+
+        // Follower: already recorded the latch (an in-memory journal, durable
+        // Raft snapshot storage).
+        let dst = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        dst.with(|j| {
+            let mut latched = j.engine_snapshot();
+            latched.state.subscription_process_id_latched = true;
+            j.restore_engine_from_snapshot(latched).expect("latch");
+        })
+        .await;
+        let mut dst_sm: Arc<PartitionStateMachine> =
+            Arc::new(PartitionStateMachine::new_temp(dst.clone(), 0).expect("snapshot dir"));
+        let mut received = dst_sm
+            .begin_receiving_snapshot()
+            .await
+            .expect("begin receiving");
+        {
+            use tokio::io::AsyncWriteExt;
+            received.write_all(&bytes).await.expect("write body");
+            received.flush().await.expect("flush body");
+        }
+        dst_sm
+            .install_snapshot(&snap.meta, received)
+            .await
+            .expect("install snapshot");
+        assert!(
+            dst.with(|j| j.state().subscription_process_id_latched)
+                .await,
+            "the install keeps the latch in memory"
+        );
+
+        // Restart: a fresh in-memory journal over the same snapshot dir.
+        let restarted = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let reopened = dst_sm
+            .new_continuation_for_test(restarted.clone())
+            .expect("reopen snapshot dir");
+        reopened
+            .restore_from_current_snapshot()
+            .await
+            .expect("boot restore");
+        assert!(
+            restarted
+                .with(|j| j.state().subscription_process_id_latched)
+                .await,
+            "a restart from the installed legacy snapshot must keep the latch"
+        );
+    }
+
     /// #1337 durability proof at the Raft surface: a snapshot built from a
     /// journal whose instances are **cold** (wholly off-heap in the spill store)
     /// must stream them straight from disk — never materializing the cold set in
@@ -12974,6 +13082,7 @@ mod tests {
                         snapshot_id: "test-snap".to_string(),
                     },
                     path: bin,
+                    subscription_process_id_latched: false,
                 };
                 write_snapshot_ptr(&snap_dir, &stored).expect("write snapshot ptr");
             }
