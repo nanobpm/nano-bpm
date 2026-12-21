@@ -118,13 +118,17 @@ pub fn record_phase(
 /// SoftPaused/3` over a revision-0 `SoftPaused` hold) cannot be ordered
 /// against it from the change stream alone. The recovered engine state holds
 /// the phase and request revision of the newest change in the journal: when
-/// `engine_phase` is also a pause (of either kind), the recorded legacy pause
-/// is ordered no later than that change. The same pause kind adopts
+/// the recorded phase is a pause, that pause is ordered no later than the
+/// engine's change. The same pause kind adopts
 /// `engine_revision`. A differing pause kind (e.g. a recorded `SoftPaused`
 /// under an engine `Paused/4`) must not leave it unordered (review
 /// r5000937426), but must not start the gate in the engine's phase either
 /// (review r5001294826): that change is still ahead in the tail, so the
-/// record keeps its phase and adopts `engine_revision - 1`. The hold is kept.
+/// record keeps its phase and adopts `engine_revision - 1`. The same holds for
+/// an engine already back at `Exporting` (review r5002704875: a resume
+/// committed before the upgrade but not yet exported): the resume is still
+/// ahead in the tail, and ordering the record just below it lets that known
+/// resume release the hold instead of pinning compaction. The hold is kept.
 /// Every replayed change is then ordered against it, and older ones are
 /// rejected as stale, so the original hold survives. Adopting a revision that
 /// is newer than the record's true one only keeps the hold lower than it
@@ -134,10 +138,7 @@ pub fn adopt_engine_revision(
     engine_phase: ExportingPhase,
     engine_revision: u64,
 ) -> RecordedPhase {
-    if recorded.revision == 0
-        && engine_revision > 0
-        && recorded.phase != ExportingPhase::Exporting
-        && engine_phase != ExportingPhase::Exporting
+    if recorded.revision == 0 && engine_revision > 0 && recorded.phase != ExportingPhase::Exporting
     {
         if engine_phase == recorded.phase {
             RecordedPhase {
@@ -146,7 +147,8 @@ pub fn adopt_engine_revision(
                 hold: recorded.hold,
             }
         } else {
-            // A differing pause kind (review r5001294826): the engine's
+            // A differing pause kind (review r5001294826) or an engine that
+            // already resumed (review r5002704875): the engine's
             // newest change was never taken in, so it is still ahead in the
             // tail and the recorded legacy pause is strictly older. Keep the
             // recorded phase (the gate starts in it, and the engine's pause

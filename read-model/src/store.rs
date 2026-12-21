@@ -39450,11 +39450,6 @@ mod exporting_state_tests {
             )
             .unwrap();
         }
-        // A non-matching engine phase leaves the legacy record alone.
-        let kept = s
-            .adopt_engine_exporting_revision(ExportingPhase::Exporting, 3)
-            .unwrap();
-        assert_eq!(kept.revision, 0);
         let adopted = s
             .adopt_engine_exporting_revision(ExportingPhase::SoftPaused, 3)
             .unwrap();
@@ -39475,6 +39470,38 @@ mod exporting_state_tests {
             .record_exporting_phase_at_cursor(ExportingPhase::Exporting, 4)
             .unwrap();
         assert_eq!(hold, None, "a newer live resume still lifts the hold");
+    }
+
+    /// Review r5002704875: the pause is in the acknowledged prefix of a
+    /// pre-#3971 store (`SoftPaused/0, hold=4`), the resume committed before
+    /// the upgrade but was not exported, so the recovered engine is
+    /// `Exporting/4` and the tail holds only that resume. Adoption orders the
+    /// record just below it, so replaying the resume releases the hold
+    /// instead of pinning compaction.
+    #[test]
+    fn legacy_pause_releases_on_a_resume_only_tail_after_adoption() {
+        let db = tmp_db("legacy-resume-only");
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        {
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', 2);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', 4);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 5);
+                 DELETE FROM meta WHERE k = 'exporting_revision';",
+            )
+            .unwrap();
+        }
+        let adopted = s
+            .adopt_engine_exporting_revision(ExportingPhase::Exporting, 4)
+            .unwrap();
+        assert_eq!(adopted.phase, ExportingPhase::SoftPaused);
+        assert_eq!(adopted.revision, 3);
+        assert_eq!(adopted.hold, Some(4));
+        let hold = s
+            .record_exporting_phase_at_cursor(ExportingPhase::Exporting, 4)
+            .unwrap();
+        assert_eq!(hold, None, "the tail's resume releases the legacy hold");
     }
 
     /// A read failure (unreadable or unknown persisted phase) is an error,

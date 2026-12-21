@@ -201,10 +201,8 @@ fn adopt_engine_revision_is_exhaustive() {
                     for revision in 0..3u64 {
                         let got = adopt_engine_revision(recorded, phase, revision);
                         assert_eq!(got.hold, hold);
-                        let adopts = rec_rev == 0
-                            && revision > 0
-                            && rec_phase != ExportingPhase::Exporting
-                            && phase != ExportingPhase::Exporting;
+                        let adopts =
+                            rec_rev == 0 && revision > 0 && rec_phase != ExportingPhase::Exporting;
                         let same = phase == rec_phase;
                         let want_rev = match (adopts, same) {
                             (false, _) => rec_rev,
@@ -321,4 +319,40 @@ fn differing_pause_kind_keeps_the_recorded_phase_until_the_engine_change_replays
         }
         other => panic!("Paused/4 must apply, got {other:?}"),
     }
+}
+
+/// Review r5002704875: a resume committed before the upgrade but not yet
+/// exported. The store holds a legacy `SoftPaused/0, hold=4` (the pause in
+/// the acknowledged prefix), the recovered engine is `Exporting/4`, and the
+/// tail holds only that resume. Replaying it must release the hold, and a
+/// later pause/resume cycle must behave normally (no pinned compaction).
+#[test]
+fn resume_only_tail_releases_a_legacy_hold_after_adoption() {
+    let legacy = RecordedPhase {
+        phase: ExportingPhase::SoftPaused,
+        revision: 0,
+        hold: Some(4),
+    };
+    // Red without the adoption: the resume keeps the unordered legacy hold.
+    match record_phase(legacy, ExportingPhase::Exporting, 4, 5) {
+        PhaseRecord::Apply(next) => assert_eq!(next.hold, Some(4)),
+        PhaseRecord::Stale => panic!("a revisioned change over legacy applies"),
+    }
+    let rec = adopt_engine_revision(legacy, ExportingPhase::Exporting, 4);
+    assert_eq!(rec.phase, ExportingPhase::SoftPaused);
+    assert_eq!(rec.revision, 3);
+    assert_eq!(rec.hold, Some(4));
+    // Older replays are still stale.
+    assert_eq!(
+        record_phase(rec, ExportingPhase::Exporting, 2, 5),
+        PhaseRecord::Stale
+    );
+    let rec = match record_phase(rec, ExportingPhase::Exporting, 4, 5) {
+        PhaseRecord::Apply(next) => next,
+        PhaseRecord::Stale => panic!("the tail's resume must apply"),
+    };
+    assert_eq!(
+        (rec.phase, rec.revision, rec.hold),
+        (ExportingPhase::Exporting, 4, None)
+    );
 }
