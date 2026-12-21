@@ -629,6 +629,26 @@ mod lease_contract_tests {
         );
     }
 
+    /// #3740: the per-replica exporting-phase read round-trips its exact wire
+    /// shape and stays intra-cluster.
+    #[test]
+    fn exporting_replica_phase_wire_shape() {
+        let wire = serde_json::json!({
+            "type": "exportingReplicaPhase", "corr": 4, "partition": 2
+        });
+        let frame: ClientFrame = serde_json::from_value(wire.clone()).unwrap();
+        assert!(matches!(
+            frame,
+            ClientFrame::ExportingReplicaPhase {
+                corr: 4,
+                partition: 2
+            }
+        ));
+        assert_eq!(frame.corr(), 4);
+        assert!(!frame.is_public());
+        assert_eq!(serde_json::to_value(&frame).unwrap(), wire);
+    }
+
     /// #3278: the cluster-wide usage-metrics query round-trips its exact wire
     /// shape and stays intra-cluster.
     #[test]
@@ -2272,6 +2292,19 @@ pub enum ClientFrame {
         #[serde(default)]
         revision: u64,
     },
+    /// **Intra-cluster only.** Reads this replica's own APPLIED exporting
+    /// phase (#3740) of global partition `partition`, which the receiving
+    /// node hosts as a leader or a follower. No leader read barrier: the
+    /// gateway aggregates every replica's answer, so a follower still behind
+    /// a committed pause shows up as `MIXED`. Sent only once every peer
+    /// advertises [`cluster_join::FEATURE_EXPORTING_REPLICA_STATUS`].
+    /// Answered by a `CommandResult`: 200 carrying the phase (JSON), or an
+    /// error status with its detail.
+    #[serde(rename_all = "camelCase")]
+    ExportingReplicaPhase {
+        corr: u64,
+        partition: u64,
+    },
     /// **Intra-cluster only.** A gateway that does not lead the deploy
     /// partition (partition 0) forwards an identity command (#2702) to its
     /// leader, which applies it as the single identity write path and fans the
@@ -2402,6 +2435,7 @@ impl ClientFrame {
             Self::PromoteSync { corr, .. } => *corr,
             Self::ApplyClusterVariable { corr, .. } => *corr,
             Self::ExportingPhase { corr, .. } => *corr,
+            Self::ExportingReplicaPhase { corr, .. } => *corr,
             Self::ApplyIdentityCommand { corr, .. } => *corr,
             Self::ApplyResourceDeletion { corr, .. } => *corr,
             Self::ApplyResourceDeletionFence { corr, .. } => *corr,

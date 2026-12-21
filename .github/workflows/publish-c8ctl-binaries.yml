@@ -372,6 +372,10 @@ jobs:
         # target: armv7-unknown-linux-gnueabihf
         # target: arm-unknown-linux-gnueabihf
         # target: x86_64-pc-windows-msvc
+        # The Windows leg also sets `lto_fast` (#3988): fat LTO made it the
+        # release critical path (~40 min). Windows is not a production or
+        # perf-matrix target; linux-x64 stays on fat LTO so release-to-release
+        # performance comparisons remain valid.
         include: ${{ fromJSON(needs.prepare.outputs.matrix) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

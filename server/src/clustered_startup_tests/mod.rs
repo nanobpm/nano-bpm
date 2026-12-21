@@ -2,6 +2,8 @@ use super::*;
 
 mod correlation_authz_rf3;
 mod deferred_history_failover_rf3;
+mod exporting_pause_rf3;
+mod exporting_replica_rf3;
 mod instance_less_forward_rf3;
 mod legacy_member_gates_rf3;
 mod message_delivery_rf3;
@@ -17004,12 +17006,30 @@ fn cluster_variable_writes_refused_on_untagged_multi_partition_journal() {
 /// route every phase to partition 0), whatever the phase (#3430).
 #[test]
 fn exporting_phase_writes_refused_on_untagged_multi_partition_journal() {
-    let (status, msg) =
-        check_exporting_phase_request(true, 3).expect_err("untagged multi-partition refused");
+    use nanobpmn_engine_core::ExportingPhase as P;
+    for phase in [P::Exporting, P::SoftPaused, P::Paused] {
+        let (status, msg) = check_exporting_phase_request(true, 3, phase)
+            .expect_err("untagged multi-partition refused");
+        assert_eq!(status, 503);
+        assert!(msg.contains("NANOBPMN_JOURNAL_SEGMENTED=0"), "{msg}");
+        check_exporting_phase_request(false, 3, phase).expect("segmented / in-memory ok");
+    }
+    check_exporting_phase_request(true, 1, P::SoftPaused).expect("single-partition legacy ok");
+    check_exporting_phase_request(true, 1, P::Exporting).expect("single-partition legacy ok");
+}
+
+/// #4009: a hard pause is refused on the legacy single-file journal, whose
+/// batches carry no journal position, so the paused suffix could only be held
+/// in memory until resume. Soft pause and resume stay available.
+#[test]
+fn hard_pause_refused_on_legacy_single_file_journal() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let (status, msg) = check_exporting_phase_request(true, 1, P::Paused)
+        .expect_err("hard pause on the legacy journal refused");
     assert_eq!(status, 503);
     assert!(msg.contains("NANOBPMN_JOURNAL_SEGMENTED=0"), "{msg}");
-    check_exporting_phase_request(true, 1).expect("single-partition legacy ok");
-    check_exporting_phase_request(false, 3).expect("segmented / in-memory ok");
+    assert!(msg.contains("soft"), "{msg}");
+    check_exporting_phase_request(false, 1, P::Paused).expect("segmented / in-memory ok");
 }
 
 /// #3427: a gateway's revisions are strictly increasing even when the clock

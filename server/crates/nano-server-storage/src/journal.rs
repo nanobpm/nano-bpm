@@ -2314,6 +2314,7 @@ impl Journal {
         // before the adoption is counted. Boot restores the marker state and
         // skips every tail event below that fence, so a pre-adoption event can
         // never be projected over the newer snapshot rows.
+        let mut adoption_fence = None;
         let pending = match (&adopted, self.seg.clone()) {
             (Some(state), Some(seg)) => {
                 let fence = self.rotate_sealing().ok_or_else(|| {
@@ -2322,6 +2323,7 @@ impl Journal {
                          (#2589): the journal writer is gone",
                     )
                 })?;
+                adoption_fence = Some(fence);
                 Some(crate::seglog::mark_reseed_pending(
                     &seg.dir,
                     self.partition_id,
@@ -2334,8 +2336,12 @@ impl Journal {
         self.evict_completed_retaining_cold_parents();
         let marker = pending.clone();
         if let Some(state) = adopted {
-            // #3624: the adoption re-bases the log; stop stamping positions.
-            self.export_position = None;
+            // #3624 / #4012: the adoption does not truncate the log — events
+            // journaled after it continue at the fence (the log's event count
+            // at the adoption, read through the writer). Re-seed the stamp
+            // there so later hard pauses stay journal-backed; without a fence
+            // (no segmented log) stop stamping.
+            self.export_position = self.export_position.and(adoption_fence);
             let _ = self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, pending));
         }
         // #1608: a report whose supersede is DURABLE survives the adoption —

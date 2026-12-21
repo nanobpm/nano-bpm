@@ -1967,6 +1967,16 @@ impl PeerLink {
         .await
     }
 
+    /// Reads the peer's own APPLIED exporting phase (#3740) of global
+    /// `partition`, which it hosts as a leader or a follower (no leader read
+    /// barrier).
+    pub async fn exporting_replica_phase(&self, partition: u64) -> Result<PeerResult, PeerError> {
+        self.request_within(exporting_phase_timeout(None), |corr| {
+            ClientFrame::ExportingReplicaPhase { corr, partition }
+        })
+        .await
+    }
+
     /// Applies the per-partition copy of a committed resource deletion
     /// (#1954) on global `partition`, which the peer leads, through that
     /// partition's Raft log. Idempotent on the receiver.

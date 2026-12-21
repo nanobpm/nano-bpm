@@ -68,11 +68,24 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             // whose `forced` flag a pre-#3049 reader would drop, and for a
             // deferred-start drain an older reader cannot decode (#3645).
             state.fanout_teardown_latched |= continuation.requires_teardown_capability();
+            let previous = state.pending_fanouts.insert(*key, continuation.clone());
+            if let Some(previous) = &previous {
+                crate::state::types::index_scope_teardown(
+                    &mut state.scope_teardown_announced,
+                    previous,
+                    false,
+                );
+            }
+            crate::state::types::index_scope_teardown(
+                &mut state.scope_teardown_announced,
+                continuation,
+                true,
+            );
             if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
                 process_id,
                 correlation_key,
                 ..
-            }) = state.pending_fanouts.insert(*key, continuation.clone())
+            }) = previous
             {
                 state
                     .deferred_start_drains
@@ -98,11 +111,19 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             state.fanout_teardown_fenced = true;
         }
         Event::FanoutContinuationCleared { key, .. } => {
+            let removed = state.pending_fanouts.remove(key);
+            if let Some(removed) = &removed {
+                crate::state::types::index_scope_teardown(
+                    &mut state.scope_teardown_announced,
+                    removed,
+                    false,
+                );
+            }
             if let Some(crate::state::FanoutContinuation::DeferredStartDrain {
                 process_id,
                 correlation_key,
                 ..
-            }) = state.pending_fanouts.remove(key)
+            }) = removed
             {
                 state
                     .deferred_start_drains
