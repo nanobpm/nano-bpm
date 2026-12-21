@@ -533,37 +533,25 @@ fn compiled_keyset_sql_has_the_documented_shape() {
     // the key in the non-negative half past the cursor, ties in the negative
     // half, then sort values beyond the cursor.
     let order = "ORDER BY nano_sort_v DESC, (nano_key_v < 0) ASC, nano_key_v ASC";
+    // Predicate values bind once (`?1`), the limit once (`?2`), each arm's
+    // own values after them: the binding count does not scale with arms.
     let arm = |cond: &str| {
         format!(
             "SELECT * FROM (SELECT key AS nano_key_v, name AS nano_sort_v FROM qt \
-             WHERE n > ? AND {cond} {order} LIMIT ?)"
+             WHERE n > ?1 AND {cond} {order} LIMIT ?2)"
         )
     };
     assert_eq!(
         q.sql,
         format!(
-            "SELECT * FROM ({} UNION ALL {} UNION ALL {}) {order} LIMIT ?",
-            arm("name = ? AND (key < 0) = 0 AND key > 7"),
-            arm("name = ? AND (key < 0) = 1"),
-            arm("name < ?"),
+            "SELECT * FROM ({} UNION ALL {} UNION ALL {}) {order} LIMIT ?2",
+            arm("name = ?3 AND (key < 0) = 0 AND key > 7"),
+            arm("name = ?4 AND (key < 0) = 1"),
+            arm("name < ?5"),
         )
     );
     let (n, m, lim) = (Value::Int(1), Value::Text("m".into()), Value::Int(11));
-    assert_eq!(
-        q.params,
-        vec![
-            n.clone(),
-            m.clone(),
-            lim.clone(),
-            n.clone(),
-            m.clone(),
-            lim.clone(),
-            n,
-            m,
-            lim.clone(),
-            lim,
-        ]
-    );
+    assert_eq!(q.params, vec![n, lim, m.clone(), m.clone(), m]);
     assert!(q.residual.is_empty());
 }
 
@@ -1094,5 +1082,49 @@ fn deep_cursor_pages_seek_the_ordering_index() {
             d <= s.saturating_mul(2).max(1_000),
             "{sort:?} {direction:?}: deep page took {d} VM steps vs {s} shallow"
         );
+    }
+}
+
+/// A filter near the supported value cap that runs on the first page must
+/// also run on every later page: the cursor's arms share the predicate
+/// bindings instead of repeating them per arm, so pagination never exceeds
+/// SQLite's variable limit (#3987 review).
+#[test]
+fn large_filters_paginate_within_the_variable_limit() {
+    let store = ReadStore::open(None).unwrap();
+    let rs = rows();
+    setup(&store, &rs);
+    let values: Vec<Value> = (0..16_000)
+        .map(|i| Value::Text(format!("v{i}")))
+        .chain(["a", "ab", "B"].map(|s| Value::Text(s.into())))
+        .collect();
+    for descending in [false, true] {
+        for key in [5, -5] {
+            let spec = QuerySpec {
+                predicates: vec![Predicate::new("name", Op::In, values.clone())],
+                sort: Some(Sort {
+                    field: "name".into(),
+                    descending,
+                }),
+                cursor: Some(Cursor {
+                    sort_value: Value::Text("ab".into()),
+                    key,
+                }),
+                limit: 10,
+                ..QuerySpec::default()
+            };
+            let q = compile(&QT, &spec, None, 11).unwrap();
+            assert!(q.params.len() < values.len() + 8, "{}", q.params.len());
+            store
+                .with_read_conn(|c| {
+                    let mut stmt = c.prepare(&q.sql)?;
+                    let n = stmt
+                        .query_map(rusqlite::params_from_iter(q.params.iter()), |_| Ok(()))?
+                        .count();
+                    assert!(n <= 11);
+                    Ok(())
+                })
+                .unwrap();
+        }
     }
 }

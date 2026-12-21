@@ -369,20 +369,29 @@ pub fn compile(
         // Each arm seeks its own range and stops after `fetch` rows; the outer
         // sort merges at most `arms * fetch` rows. The key is aliased so the
         // outer `ORDER BY` can name it (a subquery exposes no `rowid`).
-        let pred_params = std::mem::take(&mut params);
+        //
+        // The predicate values are bound ONCE and referenced from every arm
+        // by number (`?1`..`?P`): repeating them per arm would multiply the
+        // bindings by the arm count, so a filter near the supported value cap
+        // that fits on the first page would exceed SQLite's variable limit
+        // when paginated (#3987 review). Arm values and the shared limit take
+        // the following numbers.
+        let pred_count = params.len();
+        let mut next = pred_count + 1;
+        let limit_no = next;
+        next += 1;
+        params.push(limit);
         let mut parts = Vec::with_capacity(arms.len());
         for (arm, arm_params) in &arms {
-            let mut sql = arm_sql(arm, &format!(" AS {KEY_ALIAS}"));
+            let raw = arm_sql(arm, &format!(" AS {KEY_ALIAS}"));
+            let mut sql = number_placeholders(&raw, pred_count, &mut next);
             sql.push_str(&order_by(KEY_ALIAS, SORT_ALIAS));
-            sql.push_str(" LIMIT ?");
+            sql.push_str(&format!(" LIMIT ?{limit_no}"));
             parts.push(format!("SELECT * FROM ({sql})"));
-            params.extend(pred_params.iter().cloned());
             params.extend(arm_params.iter().cloned());
-            params.push(limit.clone());
         }
-        params.push(limit);
         format!(
-            "SELECT * FROM ({}){} LIMIT ?",
+            "SELECT * FROM ({}){} LIMIT ?{limit_no}",
             parts.join(" UNION ALL "),
             order_by(KEY_ALIAS, SORT_ALIAS)
         )
@@ -392,6 +401,38 @@ pub fn compile(
         params,
         residual,
     })
+}
+
+/// Rewrites the anonymous `?` placeholders of `sql` (outside quoted spans)
+/// to numbered ones: the first `pred_count` map to `?1`..`?pred_count` (the
+/// shared predicate bindings), the rest take fresh numbers from `next`.
+fn number_placeholders(sql: &str, pred_count: usize, next: &mut usize) -> String {
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut seen = 0usize;
+    let mut quote: Option<char> = None;
+    for ch in sql.chars() {
+        match (quote, ch) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(ch),
+            (None, '?') => {
+                seen += 1;
+                let n = if seen <= pred_count {
+                    seen
+                } else {
+                    let n = *next;
+                    *next += 1;
+                    n
+                };
+                out.push('?');
+                out.push_str(&n.to_string());
+                continue;
+            }
+            (None, _) => {}
+        }
+        out.push(ch);
+    }
+    out
 }
 
 /// The disjoint arms, in scan order, of "`col` lies strictly beyond `cursor`
