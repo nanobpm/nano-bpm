@@ -4120,6 +4120,20 @@ pub struct State {
     )]
     pub fanout_teardown_fenced: bool,
     /// Whether this partition's journal carries an
+    /// [`crate::Event::ScopeTeardownStaged`] replay fence (#3698): a scope
+    /// teardown was recorded under the staged announcement semantics, so
+    /// pending continuations may hold a partial `announced` prefix or
+    /// announcement-stage records a pre-#3698 reader would misread. Never
+    /// cleared. A snapshot of a latched state is written at
+    /// [`crate::SNAPSHOT_FORMAT_VERSION`] 15, which such a reader refuses,
+    /// and the host re-derives the `scope-teardown-stages-v1` peer
+    /// requirement from it. Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub scope_teardown_staged: bool,
+    /// Whether this partition's journal carries an
     /// [`crate::Event::EnforcementPolicyFenced`] downgrade fence (#3597):
     /// the one-way switch from the pre-#3455 policy stamp and snapshot
     /// format (still readable by v0.24.1, written during a rolling upgrade)

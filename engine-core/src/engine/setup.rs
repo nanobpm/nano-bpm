@@ -121,6 +121,7 @@ impl Engine {
             fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
+            scope_teardown_stages: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
@@ -385,6 +386,30 @@ impl Engine {
     /// replica applies the same way.
     pub fn set_fanout_teardown_continuations(&mut self, enabled: bool) {
         self.fanout_teardown_continuations = enabled;
+    }
+
+    /// Sets whether a same-instance scope teardown stages its containers'
+    /// announcements within the byte budget (#3698). On by default; a
+    /// replicated host sets it per command from the entry's mark, decided
+    /// once by the leader, so every replica emits alike. Off, the starting
+    /// command journals every container's `ElementTerminating` at once and
+    /// call registrations re-record the teardown, as the previous release.
+    pub fn set_scope_teardown_stages(&mut self, enabled: bool) {
+        self.scope_teardown_stages = enabled;
+    }
+
+    /// Whether the next command stages scope-teardown announcements (see
+    /// [`Self::set_scope_teardown_stages`]).
+    pub fn scope_teardown_stages(&self) -> bool {
+        self.scope_teardown_stages
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `scope-teardown-stages-v1` (#3698): a scope teardown was recorded
+    /// under the staged semantics here, so pending continuations may hold
+    /// announcement stages a pre-#3698 peer would misread. One-way.
+    pub fn scope_teardown_stages_required(&self) -> bool {
+        self.state.scope_teardown_staged
     }
 
     /// Whether the next command runs the #3049 fan-out teardown
@@ -1195,6 +1220,7 @@ impl Engine {
             fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
+            scope_teardown_stages: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,

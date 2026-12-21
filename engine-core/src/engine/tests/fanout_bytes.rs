@@ -2739,3 +2739,134 @@ fn live_announcement_stages_are_not_runnable_keys() {
     engine.state.pending_fanouts.insert(12, teardown(12, 99));
     assert_eq!(engine.pending_fanout_keys(), vec![10, 12]);
 }
+
+/// Drives the sibling-container teardown of [`sibling_containers`] with the
+/// #3698 staged announcements on or off (as a replicated host sets them per
+/// entry from the leader's mark).
+fn drive_sibling_teardown(
+    def: &ProcessDefinition,
+    budget: u64,
+    stages: bool,
+) -> (Engine, Vec<Vec<Event>>, Vec<Event>) {
+    let mut engine = Engine::new();
+    engine.set_fanout_cap(4);
+    engine.set_fanout_byte_budget(budget);
+    engine.set_fanout_teardown_continuations(true);
+    engine.set_scope_teardown_stages(stages);
+    let mut log = Vec::new();
+    log.extend(
+        engine
+            .apply_command(Command::DeployProcess(def.clone()))
+            .unwrap(),
+    );
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with(
+                "await-signal",
+                BTreeMap::new(),
+            ))
+            .unwrap(),
+    );
+    let commands = drive_rounds(&mut engine, &BTreeMap::new());
+    for out in &commands {
+        log.extend(out.iter().cloned());
+    }
+    (engine, commands, log)
+}
+
+/// The `ElementTerminating` count of the first command that journals one.
+fn first_announcing_command(commands: &[Vec<Event>]) -> usize {
+    commands
+        .iter()
+        .map(|c| {
+            c.iter()
+                .filter(|e| matches!(e, Event::ElementTerminating { .. }))
+                .count()
+        })
+        .find(|n| *n > 0)
+        .unwrap_or(0)
+}
+
+/// #3698 (operator ruling on #4034): an entry without the leader's
+/// `scope-teardown-stages-v1` mark keeps the previous release's emission —
+/// the starting command announces every container at once, no announcement
+/// stage is recorded and no replay fence is written — so a mixed-version
+/// cluster applies it identically on old and new replicas. The partition
+/// stays readable by a pre-#3698 build (no latch, pre-v15 snapshot).
+#[test]
+fn an_unmarked_entry_announces_every_container_at_once() {
+    const BUDGET: u64 = 8 * 1024;
+    for def in [sibling_containers(true), sibling_containers(false)] {
+        let (engine, commands, log) = drive_sibling_teardown(&def, BUDGET, false);
+        assert!(
+            first_announcing_command(&commands) > SIBLINGS,
+            "every sibling container is announced by the starting command"
+        );
+        assert!(
+            !log
+                .iter()
+                .any(|e| matches!(e, Event::ScopeTeardownStaged { .. })),
+            "no replay fence on the legacy path"
+        );
+        let staged_record = log.iter().any(|e| {
+            matches!(
+                e,
+                Event::FanoutContinuationRecorded {
+                    key,
+                    continuation: crate::state::FanoutContinuation::ScopeTeardown {
+                        subscription_key,
+                        ..
+                    },
+                    ..
+                } if key != subscription_key
+            )
+        });
+        assert!(!staged_record, "no announcement stage on the legacy path");
+        assert!(!engine.scope_teardown_stages_required());
+        assert!(engine.state().snapshot_format_version() < crate::SNAPSHOT_FORMAT_VERSION);
+        let canceled = log
+            .iter()
+            .filter(|e| matches!(e, Event::UserTaskCanceled { .. }))
+            .count();
+        assert_eq!(canceled, SIBLINGS);
+        assert!(engine.state().pending_fanouts.is_empty());
+    }
+}
+
+/// #3698: a marked entry stages the announcements and journals the
+/// `ScopeTeardownStaged` replay fence exactly once, before the first staged
+/// record; it latches the partition (peer requirement, v15 snapshot), and
+/// replay rebuilds the latch.
+#[test]
+fn a_staged_teardown_journals_its_replay_fence_once() {
+    const BUDGET: u64 = 8 * 1024;
+    let (engine, commands, log) = drive_sibling_teardown(&sibling_containers(true), BUDGET, true);
+    assert!(first_announcing_command(&commands) <= SIBLINGS);
+    let fences: Vec<usize> = log
+        .iter()
+        .enumerate()
+        .filter(|(_, e)| matches!(e, Event::ScopeTeardownStaged { .. }))
+        .map(|(i, _)| i)
+        .collect();
+    assert_eq!(fences.len(), 1, "one fence per partition");
+    let first_record = log
+        .iter()
+        .position(|e| {
+            matches!(
+                e,
+                Event::FanoutContinuationRecorded {
+                    continuation: crate::state::FanoutContinuation::ScopeTeardown { .. },
+                    ..
+                }
+            )
+        })
+        .unwrap();
+    assert!(fences[0] < first_record, "the fence precedes the first record");
+    assert!(engine.scope_teardown_stages_required());
+    assert_eq!(
+        engine.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    let replayed = Engine::replay(log.iter().cloned());
+    assert!(replayed.scope_teardown_stages_required());
+}

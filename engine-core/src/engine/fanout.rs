@@ -933,7 +933,11 @@ impl Engine {
             Some(c @ state::FanoutContinuation::ScopeTeardown { .. }) => Some(c.clone()),
             _ => None,
         };
-        if scope.is_some() {
+        // Unmarked entry (#3698): the previous release's emission — the calls
+        // are added to the teardown's own `announced`, re-recorded at its
+        // key, with no stage and no fence.
+        let staged = self.scope_teardown_stages;
+        if staged && scope.is_some() {
             // Containers still to announce (#3698) may hold these calls:
             // their stages go first, so no call is announced ahead of them.
             let outstanding = self
@@ -946,10 +950,19 @@ impl Engine {
         let mut stage_key: Option<Key> = None;
         let mut stage = scope.clone().map(|mut c| {
             if let state::FanoutContinuation::ScopeTeardown { announced, .. } = &mut c {
-                announced.clear();
+                if staged {
+                    announced.clear();
+                }
             }
             c
         });
+        // The replay fence a staged record needs (#3698), charged with the
+        // first admission that would write one.
+        let fence = if staged {
+            self.scope_stage_fence(scope_key)
+        } else {
+            None
+        };
         let mut restage = false;
         for root in roots {
             let startable = self.state.instances.get(root).is_some_and(|i| {
@@ -979,13 +992,21 @@ impl Engine {
                 if let Some(c) = &with_call {
                     // Sized at the widest key: the stage's key is minted
                     // only once something is admitted.
+                    let key = if staged {
+                        stage_key.unwrap_or(Key::MAX)
+                    } else {
+                        scope_key
+                    };
                     cost = cost.saturating_add(self.emission_bytes(
                         &Event::FanoutContinuationRecorded {
                             partition: self.partition_id,
-                            key: stage_key.unwrap_or(Key::MAX),
+                            key,
                             continuation: c.clone(),
                         },
                     ));
+                    if let Some(fence) = &fence {
+                        cost = cost.saturating_add(self.emission_bytes(fence));
+                    }
                 }
             }
             // A chunk that already recorded its scope teardown has
@@ -998,7 +1019,8 @@ impl Engine {
                 registered,
                 delivered,
                 self.fanout_cap,
-            ) || (recorded
+            ) || (staged
+                && recorded
                 && registered == 0
                 && spent.saturating_add(cost) > self.fanout_byte_budget)
             {
@@ -1010,7 +1032,7 @@ impl Engine {
                 stage = with_call;
                 restage = true;
                 if stage_key.is_none() {
-                    stage_key = Some(self.mint_key());
+                    stage_key = Some(if staged { self.mint_key() } else { scope_key });
                 }
             }
             self.emit(
@@ -1024,6 +1046,9 @@ impl Engine {
             registered = registered.saturating_add(1);
         }
         if let (true, Some(key), Some(continuation)) = (restage, stage_key, stage) {
+            if let Some(fence) = fence {
+                self.emit(log, fence);
+            }
             self.emit(
                 log,
                 Event::FanoutContinuationRecorded {
@@ -1352,7 +1377,17 @@ impl Engine {
             key,
             continuation,
         };
+        // Unmarked entry: the previous release announced every container at
+        // once, unbudgeted and unfenced.
+        let (budget, fence) = if self.scope_teardown_stages {
+            (self.fanout_byte_budget, self.scope_stage_fence(instance_key))
+        } else {
+            (u64::MAX, None)
+        };
         let mut spent = spent.saturating_add(self.emission_bytes(&record(template.clone())));
+        if let Some(fence) = &fence {
+            spent = spent.saturating_add(self.emission_bytes(fence));
+        }
         let mut staged: Vec<(Key, Event)> = Vec::new();
         for eik in containers {
             let element_id = self
@@ -1368,7 +1403,7 @@ impl Engine {
             if !fanout_budget::admit_announcement(
                 spent,
                 cost,
-                self.fanout_byte_budget,
+                budget,
                 staged.len(),
                 must_progress,
             ) {
@@ -1378,6 +1413,9 @@ impl Engine {
             staged.push((*eik, terminating));
         }
         let taken = staged.len();
+        if let Some(fence) = fence {
+            self.emit(log, fence);
+        }
         let mut announced = Vec::with_capacity(taken);
         for (eik, terminating) in staged {
             self.emit(log, terminating);
@@ -1406,6 +1444,17 @@ impl Engine {
             .into_iter()
             .filter(|eik| !self.terminating_announced(*instance_key, *eik))
             .collect()
+    }
+
+    /// The [`Event::ScopeTeardownStaged`] replay fence (#3698) to journal
+    /// before a scope-teardown record written under the staged semantics,
+    /// unless this partition's journal already carries it: written once per
+    /// partition, as replay is all-or-nothing from the first record.
+    fn scope_stage_fence(&self, key: Key) -> Option<Event> {
+        (!self.state.scope_teardown_staged).then_some(Event::ScopeTeardownStaged {
+            partition: self.partition_id,
+            key,
+        })
     }
 
     /// Whether the continuation at `key` is an announcement stage of the
@@ -1441,7 +1490,7 @@ impl Engine {
         let scope = (instance_key, scope_eik, members, clears_compensation);
         let outstanding = self.outstanding_scope_announcements(&scope);
         let (instance_key, _, members, clears_compensation) = scope;
-        if !outstanding.is_empty() {
+        if self.scope_teardown_stages && !outstanding.is_empty() {
             let Some(template) = self.state.pending_fanouts.get(&key).cloned() else {
                 return;
             };

@@ -116,7 +116,7 @@ pub use memory::EngineSnapshot;
 pub use memory::{
     snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
     PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
-    PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
+    PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION, PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
@@ -505,6 +505,14 @@ pub struct Engine {
     /// enables it per command only once every replica applies it alike.
     /// Host-set, never persisted.
     fanout_teardown_continuations: bool,
+    /// Whether a same-instance scope teardown stages its containers'
+    /// `ElementTerminating` announcements within the fan-out byte budget
+    /// (#3698) instead of journaling them all in the starting command (the
+    /// previous release's emission). On by default; a replicated host sets
+    /// it per command from the entry's leader-decided mark, so an unmarked
+    /// entry keeps the previous emission on every replica. Host-set, never
+    /// persisted.
+    scope_teardown_stages: bool,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the

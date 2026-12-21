@@ -1653,9 +1653,11 @@ fn snapshot_format_version_orders_the_latches() {
         PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION as V6,
         PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION as V10,
         PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION as V8,
-        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V14,
+        PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION as V14,
+        PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION as V5, SNAPSHOT_FORMAT_VERSION as V15,
     };
-    for mask in 0u16..512 {
+    for mask in 0u16..1024 {
+        let staged = mask & 512 != 0;
         let (sda, fanout, policy, revision, script, teardown, boundary, fenced, config) = (
             mask & 1 != 0,
             mask & 2 != 0,
@@ -1667,7 +1669,9 @@ fn snapshot_format_version_orders_the_latches() {
             mask & 128 != 0,
             mask & 256 != 0,
         );
-        let expected = if config {
+        let expected = if staged {
+            V15
+        } else if config {
             V14
         } else if boundary {
             V13
@@ -1689,9 +1693,9 @@ fn snapshot_format_version_orders_the_latches() {
             V5
         };
         let got = v(
-            sda, fanout, policy, revision, script, teardown, boundary, fenced, config,
+            sda, fanout, policy, revision, script, teardown, boundary, fenced, config, staged,
         );
-        assert_eq!(got, expected, "{mask:09b}");
+        assert_eq!(got, expected, "{mask:010b}");
     }
     const {
         assert!(
@@ -1704,6 +1708,7 @@ fn snapshot_format_version_orders_the_latches() {
                 && V11 < V12
                 && V12 < V13
                 && V13 < V14
+                && V14 < V15
         )
     };
 }
