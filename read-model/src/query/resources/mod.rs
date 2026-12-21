@@ -77,6 +77,10 @@ pub const ADMITTED_SHAPES: &[(&str, &[QueryShape])] = &[
         "process_definitions",
         process::PROCESS_DEFINITIONS_ADMITTED_SHAPES,
     ),
+    (
+        "correlatedMessageSubscriptions",
+        message_subscriptions::CORRELATED_ADMITTED_SHAPES,
+    ),
     ("decision_definitions", decisions::ADMITTED_SHAPES),
 ];
 
@@ -103,7 +107,7 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "correlatedMessageSubscriptions",
-        120,
+        89,
         "https://github.com/nanobpm/nano-bpm/issues/3996",
     ),
     (
