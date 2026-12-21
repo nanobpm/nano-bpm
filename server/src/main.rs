@@ -1034,18 +1034,17 @@ impl ServerImpl {
             // the gateway's cap may be larger than this leader's.
             self.check_authoritative_copy_fits(&command)?;
         }
-        let record = self.commit_cluster_variable_local(p, command).await?;
-        if authoritative {
-            // #3606: the write recorded a pending distribution in the same
-            // proposal; drain it now (the resumer retries what this misses).
-            crate::config_distribution::bounded_step(
-                crate::config_distribution::AUTHORITATIVE_DRAIN_BOUND,
-                "the configuration distribution",
-                self.distribute_pending(),
-            )
-            .await?;
-        }
-        Ok(record)
+        // #3606: the write recorded a pending distribution in the same
+        // proposal; drain it now (the resumer retries what this misses).
+        // #3778: committed is committed — a slow or failed fan-out is
+        // left to the resumer and never turns this reply into a 503.
+        crate::config_distribution::commit_then_drain(
+            authoritative,
+            crate::config_distribution::AUTHORITATIVE_DRAIN_BOUND,
+            self.commit_cluster_variable_local(p, command),
+            || self.distribute_pending(),
+        )
+        .await
     }
 
     /// The commit half of [`Self::apply_cluster_variable_local`].
