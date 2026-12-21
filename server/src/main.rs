@@ -4925,6 +4925,15 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
         // Boot-fatal: a read model that cannot catch up (typed error from the
         // store) means the projection is not durable/consistent — abort boot
         // loudly rather than serve a stale read model.
+        // #3971: a legacy recorded pause adopts the recovered engine revision
+        // first, so the markers and tail below are ordered against it.
+        if let Err(e) = seglog::adopt_legacy_exporting_revision(
+            shard,
+            reseed_state,
+            Some((&recovery.shared.dir, *pid)),
+        ) {
+            panic!("failed to order the recorded exporting phase on read-model shard {pid}: {e}")
+        }
         // #2589: a pending adoption's full snapshot state is restored, and the
         // cursor raised to its fence, before the tail replays.
         match seglog::restore_pending_reseeds_before_tail(
@@ -4940,17 +4949,29 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
                 panic!("failed to restore an adopted snapshot on read-model shard {pid}: {e}")
             }
         }
-        match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route) {
-            Ok(tail) => read_model.stage_boot_redelivery(*pid, tail),
+        // #3971: a local tail handed to the exporting-phase gate is not
+        // projected yet, so the adoption reconcile below must wait for it.
+        let tail_gated = match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route)
+        {
+            Ok(tail) => {
+                let gated = route == seglog::TailRoute::Local && !tail.is_empty();
+                read_model.stage_boot_redelivery(*pid, tail);
+                gated
+            }
             Err(e) => {
                 panic!("failed to catch up read-model shard {pid} from the segmented journal: {e}")
             }
-        }
+        };
         // #2589: a snapshot adoption whose reconcile never committed before
         // the restart.
-        if let Err(e) =
-            seglog::finish_pending_reseeds(shard, &recovery.shared.dir, *pid, reseed_state, route)
-        {
+        if let Err(e) = seglog::finish_pending_reseeds(
+            shard,
+            &recovery.shared.dir,
+            *pid,
+            reseed_state,
+            route,
+            tail_gated,
+        ) {
             panic!("failed to reconcile read-model shard {pid} with an adopted snapshot: {e}")
         }
     }
@@ -43151,6 +43172,15 @@ async fn main() {
                     // #2589: a pending adoption's full snapshot state is
                     // restored, and the cursor raised to its fence, before
                     // the tail replays.
+                    // #3971: a legacy recorded pause adopts the recovered
+                    // engine revision before markers and tail are replayed.
+                    if let Err(e) = seglog::adopt_legacy_exporting_revision(
+                        &shard,
+                        Some(journal.engine_state()),
+                        Some((&dir, journal.partition_id())),
+                    ) {
+                        panic!("failed to order the recorded exporting phase: {e}");
+                    }
                     match seglog::restore_pending_reseeds_before_tail(
                         &shard,
                         &dir,
@@ -43164,18 +43194,25 @@ async fn main() {
                             panic!("failed to restore an adopted snapshot on the read model: {e}")
                         }
                     }
-                    match seglog::catch_up_shard(
+                    let route = ReadExporterCfg::from_env().tail_route();
+                    // #3971: a local tail handed to the exporting-phase gate
+                    // is not projected yet; the reconcile below waits for it.
+                    let tail_gated = match seglog::catch_up_shard(
                         &shard,
                         recovery.first_index,
                         &surviving,
                         Some(journal.engine_state()),
-                        ReadExporterCfg::from_env().tail_route(),
+                        route,
                     ) {
-                        Ok(tail) => read_model.stage_boot_redelivery(0, tail),
+                        Ok(tail) => {
+                            let gated = route == seglog::TailRoute::Local && !tail.is_empty();
+                            read_model.stage_boot_redelivery(0, tail);
+                            gated
+                        }
                         Err(e) => panic!(
                             "failed to catch up the read model from the segmented journal: {e}"
                         ),
-                    }
+                    };
                     // #2589: a snapshot adoption whose reconcile never
                     // committed before the restart.
                     if let Err(e) = seglog::finish_pending_reseeds(
@@ -43183,7 +43220,8 @@ async fn main() {
                         &dir,
                         journal.partition_id(),
                         Some(journal.engine_state()),
-                        ReadExporterCfg::from_env().tail_route(),
+                        route,
+                        tail_gated,
                     ) {
                         panic!("failed to reconcile the read model with an adopted snapshot: {e}");
                     }
@@ -43201,6 +43239,16 @@ async fn main() {
                     let journal = Journal::open(&journal_path).unwrap_or_else(|e| {
                         panic!("failed to open journal {}: {e}", journal_path.display())
                     });
+                    // #3971 review r5001295012: the legacy route orders a
+                    // legacy recorded pause against the recovered engine
+                    // revision too, before the tail replays.
+                    if let Err(e) = seglog::adopt_legacy_exporting_revision(
+                        &shard,
+                        Some(journal.engine_state()),
+                        None,
+                    ) {
+                        panic!("failed to order the recorded exporting phase: {e}");
+                    }
                     match seglog::catch_up_shard_legacy(
                         &shard,
                         &events,
