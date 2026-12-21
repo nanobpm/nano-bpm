@@ -1217,6 +1217,73 @@ async fn raft_start_requires_exporting_control_from_recovered_state() {
     assert_eq!(server.required_cluster_features().await, Some(vec![F]));
 }
 
+/// #3927: a partition that ever recorded a canonical subscription's process
+/// id requires `subscription-process-id-v1` from its recovered state, even
+/// after the subscription closed, so a pre-#3595 peer can never install a
+/// snapshot (or replay a log) and drop the id its peers authorize against.
+#[tokio::test]
+async fn raft_start_requires_subscription_process_id_from_recovered_state() {
+    use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID as F;
+    let mut journal = Journal::in_memory();
+    let ids = (
+        nanobpmn_engine_core::compose_key(1, 10),
+        nanobpmn_engine_core::compose_key(1, 11),
+        nanobpmn_engine_core::compose_key(1, 12),
+    );
+    journal
+        .apply_command_at(
+            Command::OpenMessageSubscription {
+                subscription_key: ids.0,
+                instance_key: ids.1,
+                element_instance_key: ids.2,
+                element_id: "catch".into(),
+                message_name: "m".into(),
+                correlation_key: "k".into(),
+                kind: nanobpmn_engine_core::MessageSubscriptionKind::IntermediateCatch,
+                delivery_key: 0,
+                start_message_key: None,
+                process_id: Some("p".into()),
+            },
+            1,
+        )
+        .expect("open")
+        .1
+        .blocking_wait();
+    journal
+        .apply_command_at(
+            Command::CloseMessageSubscription {
+                subscription_key: ids.0,
+                instance_key: ids.1,
+                element_instance_key: ids.2,
+                element_id: "catch".into(),
+                delivery_key: 0,
+            },
+            2,
+        )
+        .expect("close")
+        .1
+        .blocking_wait();
+    assert!(
+        journal.engine().subscription_process_id_required(),
+        "precondition: kept after close"
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![journal], topology);
+    assert!(!server.peers.requires_feature(F), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(F));
+    assert_eq!(server.required_cluster_features().await, Some(vec![F]));
+}
+
 /// #3430: a partition that ever applied a revisioned soft pause requires
 /// `exporting-soft-pause-v1` and `exporting-revision-v1` from its recovered
 /// state, even after a resume and with the `SetExportingPhase` entries gone,

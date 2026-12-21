@@ -110,7 +110,10 @@ fn the_message_partition_requirement_is_a_sticky_latch() {
             })
             .unwrap(),
     );
-    assert!(engine.subscription_process_id_required(), "kept after close");
+    assert!(
+        engine.subscription_process_id_required(),
+        "kept after close"
+    );
     // A snapshot (entries purged) whose subscription records are gone still
     // carries the latch.
     let mut purged = engine.snapshot();

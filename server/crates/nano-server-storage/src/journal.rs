@@ -6626,6 +6626,16 @@ impl Journal {
         self.engine.set_event_gateway_runtime(enabled);
     }
 
+    /// Sets, for the NEXT applied command, whether a routed message
+    /// subscription opening may carry the subscribing process id (#3927; see
+    /// [`Engine::set_subscription_process_id`](nanobpmn_engine_core::Engine::set_subscription_process_id)):
+    /// the leader's replicated decision on a Raft host, the host's own
+    /// capability decision on a non-replicated journal.
+    pub fn set_subscription_process_id(&mut self, enabled: bool) {
+        let enabled = enabled && self.capability_envelope_armable();
+        self.engine.set_subscription_process_id(enabled);
+    }
+
     /// Sets, for the NEXT applied command, whether every cluster member
     /// advertises `boundary-canceling-listeners-v1` (#3464; see
     /// [`Engine::set_boundary_canceling_listeners`]): the first interrupting
@@ -6838,6 +6848,7 @@ impl Journal {
             self.engine.set_start_admission_shed(false);
             self.engine.set_event_gateway_runtime(false);
             self.engine.set_boundary_canceling_listeners(false);
+            self.engine.set_subscription_process_id(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
             self.engine
