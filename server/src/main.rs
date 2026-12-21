@@ -5984,6 +5984,22 @@ fn exporting_status_confirmed(
     }
 }
 
+/// Folds every replica's exporting-phase read of one partition (#3740): all
+/// phases when every replica answered, else the first failure (a replica that
+/// cannot be checked is never skipped, so the status fails closed). An empty
+/// replica set is unavailability too.
+fn collect_replica_exporting_phases(
+    reads: Vec<Result<nanobpmn_engine_core::ExportingPhase, (u16, String)>>,
+) -> Result<Vec<nanobpmn_engine_core::ExportingPhase>, (u16, String)> {
+    if reads.is_empty() {
+        return Err((
+            503,
+            "exporting status unavailable: partition has no replica".to_string(),
+        ));
+    }
+    reads.into_iter().collect()
+}
+
 /// Whether a hard pause carries a revision its acknowledgement can identify
 /// (#3448 review): the exporter's acknowledgement starts at 0, so a
 /// revision-0 pause would be confirmed before the exporter saw it.
@@ -36486,10 +36502,12 @@ impl ServerImpl {
         Ok(totals)
     }
 
-    /// `GET /v2/exporting` (#3206, #3276): the physical tenant's exporting
-    /// phase, aggregated over every partition's replicated phase
-    /// ([`nanobpmn_engine_core::aggregate_exporting_phases`]): a single phase
-    /// only when every partition reports it, else `MIXED`.
+    /// `GET /v2/exporting` (#3206, #3276, #3740): the physical tenant's
+    /// exporting phase, aggregated over the APPLIED phase of every replica of
+    /// every partition ([`nanobpmn_engine_core::aggregate_exporting_phases`]):
+    /// a single phase only when every replica reports it, else `MIXED` (e.g. a
+    /// follower still `EXPORTING` after the quorum committed `PAUSED`). A
+    /// replica that cannot be checked makes the status unknowable: 503.
     async fn get_exporting_status_impl(
         &self,
     ) -> Result<apis::exporting::GetExportingStatusResponse, ()> {
@@ -36497,8 +36515,9 @@ impl ServerImpl {
         use nanobpmn_engine_core::AggregatedExportingPhase as A;
         let mut phases = Vec::new();
         for p in 0..self.engine.partition_count() as u64 {
-            match self.exporting_phase_on(p, None, 0).await {
-                Ok(phase) => phases.push(phase),
+            let reads = self.exporting_replica_reads(p).await;
+            match collect_replica_exporting_phases(reads) {
+                Ok(replica_phases) => phases.extend(replica_phases),
                 // A `403` (no `EXPORTER:PAUSE`, #3276 review) stays FORBIDDEN
                 // and reveals no phase; anything else is unavailability.
                 Err(e) => {
@@ -36644,6 +36663,116 @@ impl ServerImpl {
         }
     }
 
+    /// Every replica's applied exporting phase of partition `p` (#3740), one
+    /// read per member of its replica set. Single-homed (no Raft) partitions
+    /// have one copy, read through [`Self::exporting_phase_on`]. Fails closed
+    /// (one 503 entry) while a peer cannot answer the per-replica frame
+    /// (rolling upgrade): a replica that cannot be checked is not skipped.
+    async fn exporting_replica_reads(
+        &self,
+        p: u64,
+    ) -> Vec<Result<nanobpmn_engine_core::ExportingPhase, (u16, String)>> {
+        if !self.raft_replicated() {
+            return vec![self.exporting_phase_on(p, None, 0).await];
+        }
+        let replicas = self.engine.topology().replicas_of(p);
+        let local = self.engine.topology().node_id;
+        if replicas.iter().any(|n| *n != local)
+            && !self
+                .peers
+                .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_REPLICA_STATUS)
+                .await
+        {
+            return vec![Err((
+                503,
+                "exporting status unavailable: a cluster member is unreachable or cannot report \
+                 its replica's exporting phase yet (rolling upgrade in progress)"
+                    .to_string(),
+            ))];
+        }
+        let mut reads = Vec::with_capacity(replicas.len());
+        for node in replicas {
+            reads.push(if node == local {
+                self.exporting_replica_phase_local(p).await
+            } else {
+                self.exporting_replica_phase_on(node, p).await
+            });
+        }
+        reads
+    }
+
+    /// Asks replica `node` for its applied exporting phase of partition `p`
+    /// (#3740). An unreachable replica is a 503, never skipped.
+    async fn exporting_replica_phase_on(
+        &self,
+        node: u32,
+        p: u64,
+    ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+        let unreachable = |e: String| {
+            (
+                503,
+                format!("exporting status unavailable: replica {node} of partition {p}: {e}"),
+            )
+        };
+        let link = self
+            .peers
+            .link(node)
+            .await
+            .map_err(|e| unreachable(e.to_string()))?;
+        match link.exporting_replica_phase(p).await {
+            Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
+                .map_err(|e| (502, format!("malformed exporting-phase reply: {e}"))),
+            Ok(r) => Err((r.status, peer_detail(&r))),
+            Err(e) => Err(unreachable(e.to_string())),
+        }
+    }
+
+    /// This node's own APPLIED exporting phase of partition `p` (#3740), as
+    /// a leader or a follower: no leader read barrier, since the gateway
+    /// aggregates every replica. Also the handler of the intra-cluster
+    /// `ExportingReplicaPhase` frame.
+    pub(crate) async fn exporting_replica_phase_local(
+        &self,
+        p: u64,
+    ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+        let Some(handle) = self.engine_handle_for(p) else {
+            return Err((503, format!("partition {p} is not hosted on this node")));
+        };
+        self.read_exporting_phase(p, handle).await
+    }
+
+    /// Reads partition `p`'s phase off `handle` (#3276 review): needs the
+    /// same `EXPORTER:PAUSE` as changing it (`spec/exporting.yaml`), checked
+    /// on the node that serves the phase, so a forwarded frame (which carries
+    /// the original caller) is covered too; a refused caller learns nothing.
+    /// `PAUSED` is reported only once this node's exporter confirmed it
+    /// ([`exporting_status_confirmed`]).
+    async fn read_exporting_phase(
+        &self,
+        p: u64,
+        handle: DeepthiHandle,
+    ) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+        let caller = nano_server_storage::caller_scope::engine_caller();
+        // `try_with`, not `with`: an engine actor that dies mid-recovery must
+        // surface as 503, never unwind the HTTP request or peer reader.
+        let read = handle
+            .try_with(move |j| {
+                j.engine()
+                    .authorized_exporting_phase(caller.as_ref())
+                    .map(|phase| (phase, j.engine().exporting_revision()))
+                    .map_err(|e| (e.problem_kind().status(), e.to_string()))
+            })
+            .await
+            .unwrap_or_else(|| {
+                Err((
+                    503,
+                    format!("exporting status unavailable: partition {p} engine is unavailable"),
+                ))
+            })?;
+        let acked = self.store.export_signals(p).map(|s| s.paused_ack());
+        exporting_status_confirmed(p, read.0, read.1, acked)
+    }
+
     /// Sets (`Some`) and/or reads the replicated exporting phase of global
     /// partition `p` (#3276): locally when this node leads it, else through
     /// the leader's `ExportingPhase` peer frame. Returns the phase after the
@@ -36781,30 +36910,7 @@ impl ServerImpl {
         let Some(handle) = self.engine_handle_for(p) else {
             return Err((503, format!("partition {p} is not hosted on this node")));
         };
-        // #3276 review: reading the phase needs the same `EXPORTER:PAUSE`
-        // as changing it (`spec/exporting.yaml`). Checked here, on the node
-        // that serves the phase, so the gateway read and a forwarded
-        // `ExportingPhase` frame (which carries the original caller) are
-        // both covered; a refused caller learns nothing about the phase.
-        let caller = nano_server_storage::caller_scope::engine_caller();
-        // `try_with`, not `with`: an engine actor that dies mid-recovery must
-        // surface as 503, never unwind the HTTP request or peer reader.
-        let read = handle
-            .try_with(move |j| {
-                j.engine()
-                    .authorized_exporting_phase(caller.as_ref())
-                    .map(|phase| (phase, j.engine().exporting_revision()))
-                    .map_err(|e| (e.problem_kind().status(), e.to_string()))
-            })
-            .await
-            .unwrap_or_else(|| {
-                Err((
-                    503,
-                    format!("exporting status unavailable: partition {p} engine is unavailable"),
-                ))
-            })?;
-        let acked = self.store.export_signals(p).map(|s| s.paused_ack());
-        exporting_status_confirmed(p, read.0, read.1, acked)
+        self.read_exporting_phase(p, handle).await
     }
 
     /// `POST /v2/clock/reset` (#3206): reset the engine clock to system time.
