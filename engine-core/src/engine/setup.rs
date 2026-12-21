@@ -724,6 +724,21 @@ impl Engine {
     }
 
     /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-revision-v1` (#3427): a revisioned phase request was
+    /// applied. One-way (the revision never decreases).
+    pub fn exporting_revision_required(&self) -> bool {
+        self.state.exporting_revision_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `exporting-soft-pause-v1` (#3430): a soft pause was ever applied, so
+    /// an older peer would install a soft-paused snapshot without its hold
+    /// and phase-restore guarantees. One-way (kept after a resume).
+    pub fn exporting_soft_pause_required(&self) -> bool {
+        self.state.exporting_soft_pause_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
     /// `message-correlation-ack-v2` (#2037): the v2 latch is recorded. One-way.
     pub fn message_correlation_ack_v2_required(&self) -> bool {
         self.state.message_correlation_ack_v2_latched

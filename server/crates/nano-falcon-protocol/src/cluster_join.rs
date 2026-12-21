@@ -87,6 +87,14 @@ pub const FEATURE_EXPORTING_CONTROL: &str = "exporting-control-v1";
 /// revision-bearing entry ships, only while every peer advertises this.
 pub const FEATURE_EXPORTING_REVISION: &str = "exporting-revision-v1";
 
+/// Safe soft pause (#3430): this binary installs the soft-pause compaction
+/// hold atomically with the cursor read and restores the exporting phase on a
+/// compacted-gap reseed and a snapshot adoption. An older binary applies
+/// `ExportingPhase::SoftPaused` without those guarantees, so a soft-pause
+/// request is admitted, and a soft-pause entry ships, only while every peer
+/// advertises this.
+pub const FEATURE_EXPORTING_SOFT_PAUSE: &str = "exporting-soft-pause-v1";
+
 /// Replica divergence digests (ADR 0066 slice 5, #1664): this binary records a
 /// chain digest per applied Raft entry and compares the leader's claim. A
 /// leader stamps claims only while EVERY other member advertises this, so a
@@ -625,6 +633,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_CONFIG_DISTRIBUTION,
     FEATURE_EXPORTING_CONTROL,
     FEATURE_EXPORTING_REVISION,
+    FEATURE_EXPORTING_SOFT_PAUSE,
     FEATURE_REPLICA_DIGEST,
     FEATURE_REPLICA_DIGEST_CUTOVER,
     FEATURE_TERMINAL_DEADLINES,

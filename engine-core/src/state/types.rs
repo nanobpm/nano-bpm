@@ -4394,6 +4394,17 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub exporting_control_latched: bool,
+    /// Whether this partition has EVER applied a soft pause (#3430). Never
+    /// cleared, so the host re-derives the `exporting-soft-pause-v1` peer
+    /// requirement after a restart or snapshot-only recovery: an older peer
+    /// would install a soft-paused snapshot without the hold and phase-restore
+    /// guarantees. Read through [`Self::exporting_soft_pause_required`].
+    /// Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub exporting_soft_pause_latched: bool,
     /// Retained child outputs of call-activity releases not yet consumed
     /// (#2118), keyed by the parent's call-activity element-instance key.
     /// A **replicated** record derived only from

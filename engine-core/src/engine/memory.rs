@@ -1848,6 +1848,21 @@ impl State {
             || self.exporting_revision != 0
     }
 
+    /// Whether this state depends on `exporting-revision-v1` (#3427): a
+    /// non-zero revision. One-way, because the revision never decreases.
+    pub fn exporting_revision_required(&self) -> bool {
+        self.exporting_revision != 0
+    }
+
+    /// Whether this state depends on `exporting-soft-pause-v1` (#3430): the
+    /// sticky latch, or a soft-paused phase (covers a state restored from a
+    /// snapshot written before the latch existed). One-way: kept after a
+    /// resume.
+    pub fn exporting_soft_pause_required(&self) -> bool {
+        self.exporting_soft_pause_latched
+            || self.exporting_phase == crate::ExportingPhase::SoftPaused
+    }
+
     /// Whether this state depends on `receive-task-v1` (#2751): the sticky
     /// latch, or a deployed definition holding a receive task (covers a state
     /// restored from a snapshot written before the latch existed). One-way.

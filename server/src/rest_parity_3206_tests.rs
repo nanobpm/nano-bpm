@@ -264,7 +264,7 @@ async fn exporting_status_and_clock_reset_are_served() {
     ));
 }
 
-/// #3276: hard pause and resume are served (soft pause is refused) through the replicated
+/// #3276, #3430: hard pause, soft pause and resume are served through the replicated
 /// exporting phase, and `GET /v2/exporting` reports the phase they set.
 #[tokio::test]
 async fn pause_and_resume_exporting_set_the_reported_phase() {
@@ -285,10 +285,15 @@ async fn pause_and_resume_exporting_set_the_reported_phase() {
         Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
     ));
     assert_eq!(status().await, models::ExportingStatusCode::Paused);
-    // Soft pause is refused outright for now (503) and leaves the phase as is.
+    // #3430: soft pause is served (a hard pause turning soft keeps its hold).
     assert!(matches!(
         server.pause_exporting_impl(&pause(Some(true))).await,
-        Ok(apis::exporting::PauseExportingResponse::Status503_TheServiceIsCurrentlyUnavailable(_))
+        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
+    ));
+    assert_eq!(status().await, models::ExportingStatusCode::SoftPaused);
+    assert!(matches!(
+        server.pause_exporting_impl(&pause(Some(false))).await,
+        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
     ));
     assert_eq!(status().await, models::ExportingStatusCode::Paused);
     assert!(matches!(
