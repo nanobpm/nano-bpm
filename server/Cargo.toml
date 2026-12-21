@@ -81,7 +81,7 @@ axum = { version = "0.8", features = ["multipart", "ws"] }
 axum-extra = { version = "0.12", features = ["cookie", "query", "typed-header"] }
 bytes = "1"
 chrono = "0.4"
-futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "alloc", "std"] }
 headers = "0.4"
 http = "1"
 # `Body::size_hint` on the response body, used by the response-contract guard to

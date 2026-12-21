@@ -2052,3 +2052,83 @@ async fn stale_copies_reaching_a_partition_late_never_win() {
         .expect("a stale copy is an accepted no-op");
     assert_eq!(value_on(&s, 1, "a").await, None, "tombstone holds");
 }
+
+/// Opens a two-partition server on durable per-partition journals under
+/// `dir`, recovering whatever an earlier server left there.
+fn two_durable_partitions(dir: &std::path::Path) -> ServerImpl {
+    let journals = [0u64, 1]
+        .iter()
+        .map(|p| Journal::open_partition(dir.join(format!("p{p}.log")), *p).expect("journal"))
+        .collect();
+    build_server_in_memory(journals, cluster::Topology::single(2))
+}
+
+/// Waits until every journal write enqueued so far is durable on both
+/// partitions. `pending_on_p0` observes engine state, which the journal
+/// applies before the write is durable, and the resumer task keeps a server
+/// clone alive, so dropping the test's handle neither closes nor flushes the
+/// writers. Taking the distribution lock first waits out any in-flight
+/// resumer attempt, so its acknowledgement is enqueued before the barrier.
+async fn await_journals_durable(s: &ServerImpl) {
+    let _serial = s.config_distribution.lock().await;
+    for p in [0u64, 1] {
+        let barrier = s
+            .engine_handle_for(p)
+            .expect("partition hosted")
+            .with(|j| j.barrier())
+            .await;
+        assert!(
+            barrier.wait_durable().await,
+            "partition {p} journal durable"
+        );
+    }
+}
+
+/// #3734: a distribution interrupted by a crash survives a restart. The
+/// pending record is recovered from partition 0's journal, and the
+/// background resumer alone — no client write, no manual drain — converges
+/// partition 1 and clears the record.
+#[tokio::test]
+async fn the_resumer_converges_a_distribution_recovered_after_restart() {
+    let dir = std::env::temp_dir().join(format!(
+        "nano-3734-resume-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos())
+    ));
+    std::fs::create_dir_all(&dir).expect("temp dir");
+    {
+        let s = two_durable_partitions(&dir);
+        // Durable commit on partition 0 only: the crash point between the
+        // authoritative proposal and the fan-out.
+        s.commit_cluster_variable_local(0, create_cmd("a", json!("v1")))
+            .await
+            .expect("commit on partition 0");
+        assert_eq!(pending_on_p0(&s).await, 1);
+        assert_eq!(value_on(&s, 1, "a").await, None);
+    }
+    let s = two_durable_partitions(&dir);
+    assert_eq!(pending_on_p0(&s).await, 1, "pending record recovered");
+    assert_eq!(value_on(&s, 1, "a").await, None, "never fanned out");
+    s.spawn_distribution_resumer();
+    let deadline =
+        tokio::time::Instant::now() + crate::config_distribution::DISTRIBUTION_RESUME_INTERVAL * 6;
+    while pending_on_p0(&s).await != 0 {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "the resumer never drained the recovered distribution"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    assert_eq!(value_on(&s, 1, "a").await.as_deref(), Some("\"v1\""));
+    await_journals_durable(&s).await;
+    drop(s);
+    // The acknowledgement and the copy are durable: a further restart
+    // recovers the converged state, with nothing left pending.
+    let s = two_durable_partitions(&dir);
+    assert_eq!(pending_on_p0(&s).await, 0);
+    assert_eq!(value_on(&s, 1, "a").await.as_deref(), Some("\"v1\""));
+    drop(s);
+    let _ = std::fs::remove_dir_all(&dir);
+}
