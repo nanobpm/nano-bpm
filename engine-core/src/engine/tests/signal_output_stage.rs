@@ -112,7 +112,10 @@ fn unbounded_variables() -> BTreeMap<String, Value> {
     let (mut engine, ik) = engine_with(u64::MAX);
     let out = engine.apply_command(broadcast()).unwrap();
     assert!(engine.pending_fanout_keys().is_empty());
-    assert_eq!(count(&[out], |e| matches!(e, Event::SignalOutputStaged { .. })), 0);
+    assert_eq!(
+        count(&[out], |e| matches!(e, Event::SignalOutputStaged { .. })),
+        0
+    );
     (*engine.state().instances.get(&ik).unwrap().variables).clone()
 }
 
@@ -127,7 +130,10 @@ fn an_oversized_recipient_output_is_staged_within_the_budget() {
     let staged = count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. }));
     assert!(staged > 1, "the output is split into {staged} chunks");
     assert_eq!(
-        count(&commands, |e| matches!(e, Event::SignalOutputCommitted { .. })),
+        count(&commands, |e| matches!(
+            e,
+            Event::SignalOutputCommitted { .. }
+        )),
         1
     );
     assert_eq!(
@@ -136,7 +142,10 @@ fn an_oversized_recipient_output_is_staged_within_the_budget() {
     );
     for out in &commands {
         let bytes = measured_bytes(out);
-        assert!(bytes <= BUDGET, "a command emitted {bytes} > budget {BUDGET}");
+        assert!(
+            bytes <= BUDGET,
+            "a command emitted {bytes} > budget {BUDGET}"
+        );
     }
     let instance = engine.state().instances.get(&ik).unwrap();
     assert_eq!(*instance.variables, unbounded_variables());
@@ -168,7 +177,10 @@ fn a_staged_delivery_replays_to_the_same_state() {
 fn a_staged_instance_is_halted_until_the_commit() {
     let (mut engine, ik) = engine_with(BUDGET);
     let first = engine.apply_command(broadcast()).unwrap();
-    assert_eq!(count(&[first], |e| matches!(e, Event::SignalOutputStaged { .. })), 1);
+    assert_eq!(
+        count(&[first], |e| matches!(e, Event::SignalOutputStaged { .. })),
+        1
+    );
     assert!(!engine.state().staged_signal_outputs.is_empty());
     // Staged writes are invisible until the commit.
     assert!(!engine
@@ -183,13 +195,18 @@ fn a_staged_instance_is_halted_until_the_commit() {
         variables: vars(&[("blob", Value::Int(0))]),
         local: false,
     });
-    assert!(rejected.is_err(), "a command against the halted instance is rejected");
+    assert!(
+        rejected.is_err(),
+        "a command against the halted instance is rejected"
+    );
     let now = engine.now + 60_000;
     let held = engine
         .apply_command(Command::TriggerTimers { now })
         .unwrap();
     assert!(
-        !held.iter().any(|e| matches!(e, Event::TimerTriggered { .. })),
+        !held
+            .iter()
+            .any(|e| matches!(e, Event::TimerTriggered { .. })),
         "the halted instance's due timer is held"
     );
     let mut commands = Vec::new();
@@ -199,7 +216,9 @@ fn a_staged_instance_is_halted_until_the_commit() {
         .apply_command(Command::TriggerTimers { now })
         .unwrap();
     assert!(
-        fired.iter().any(|e| matches!(e, Event::TimerTriggered { .. })),
+        fired
+            .iter()
+            .any(|e| matches!(e, Event::TimerTriggered { .. })),
         "the timer fires once the halt is lifted"
     );
     engine
@@ -231,7 +250,13 @@ fn a_crash_between_stage_and_commit_resumes_from_the_journal() {
     );
     assert!(staged_total > 2);
     assert_eq!(
-        engine.state().staged_signal_outputs.values().next().unwrap().chunks,
+        engine
+            .state()
+            .staged_signal_outputs
+            .values()
+            .next()
+            .unwrap()
+            .chunks,
         2
     );
     let mut recovered = Engine::replay(log.iter().cloned());
@@ -261,7 +286,10 @@ fn cancelling_a_staged_instance_discards_its_output() {
     let mut commands = Vec::new();
     continue_all(&mut engine, &mut commands);
     assert_eq!(
-        count(&commands, |e| matches!(e, Event::SignalOutputStagingCleared { .. })),
+        count(&commands, |e| matches!(
+            e,
+            Event::SignalOutputStagingCleared { .. }
+        )),
         1
     );
     assert!(engine.state().staged_signal_outputs.is_empty());
@@ -323,7 +351,10 @@ fn esp_shape(interrupting: bool) -> ProcessDefinition {
 
 /// Runs `def` with one instance holding `blob` under `budget`; returns the
 /// commands and the instance's final variables.
-fn run_shape(def: &ProcessDefinition, budget: u64) -> (Vec<Vec<Event>>, BTreeMap<String, Value>, Engine, Vec<Event>) {
+fn run_shape(
+    def: &ProcessDefinition,
+    budget: u64,
+) -> (Vec<Vec<Event>>, BTreeMap<String, Value>, Engine, Vec<Event>) {
     let mut engine = Engine::new();
     engine.set_fanout_byte_budget(budget);
     let mut log = engine

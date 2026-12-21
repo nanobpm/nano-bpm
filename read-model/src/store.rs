@@ -43,7 +43,7 @@ pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pag
 /// `schema_edit_requires_version_bump` fails the build if you forget). It lets an
 /// already-current database short-circuit the additive reconcile on open, and it
 /// is the monotonic ladder the issue #831 fix is built around.
-const SCHEMA_VERSION: i64 = 47;
+const SCHEMA_VERSION: i64 = 48;
 /// The schema version whose migration re-keys every `variables` row into the
 /// partition-encoded, content-derived key space ([`derive_variable_key`],
 /// #1939). Earlier versions minted `variables.key` from a per-store SQLite
@@ -246,7 +246,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = -5495950097464573780;
+const SCHEMA_FINGERPRINT: i64 = 6880940990558968081;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -575,6 +575,18 @@ CREATE TABLE staged_deployment_install (
     idx    INTEGER NOT NULL,
     record TEXT NOT NULL,
     PRIMARY KEY (unit, seq, idx)
+);
+-- Staged signal recipient outputs (#3611): a recipient's
+-- SignalOutputStaged variable records are invisible until its
+-- SignalOutputCommitted marker, which projects them in staged order
+-- (seq, idx) and deletes that subscription's rows; a
+-- SignalOutputStagingCleared discards them. Each is the record's event JSON.
+CREATE TABLE staged_signal_output (
+    subscription INTEGER NOT NULL,
+    seq          INTEGER NOT NULL,
+    idx          INTEGER NOT NULL,
+    record       TEXT NOT NULL,
+    PRIMARY KEY (subscription, seq, idx)
 );
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
@@ -10847,6 +10859,65 @@ fn stage_install_records<'a>(
     seq: u64,
     records: impl IntoIterator<Item = &'a Event>,
 ) -> rusqlite::Result<()> {
+    stage_records(tx, StagedTable::Install, unit, seq, records)
+}
+
+/// The two marker-published staging buffers: a deployment install's
+/// (#2423, keyed by unit) and a signal recipient output's (#3611, keyed by
+/// subscription).
+#[derive(Clone, Copy)]
+enum StagedTable {
+    Install,
+    SignalOutput,
+}
+
+impl StagedTable {
+    fn insert_sql(self) -> &'static str {
+        match self {
+            Self::Install => {
+                "INSERT OR IGNORE INTO staged_deployment_install (unit, seq, idx, record) \
+                 VALUES (?1, ?2, ?3, ?4)"
+            }
+            Self::SignalOutput => {
+                "INSERT OR IGNORE INTO staged_signal_output (subscription, seq, idx, record) \
+                 VALUES (?1, ?2, ?3, ?4)"
+            }
+        }
+    }
+
+    fn page_sql(self) -> &'static str {
+        match self {
+            Self::Install => {
+                "SELECT seq, idx, record FROM staged_deployment_install \
+                 WHERE unit = ?1 AND (seq, idx) > (?2, ?3) \
+                 ORDER BY seq, idx LIMIT ?4"
+            }
+            Self::SignalOutput => {
+                "SELECT seq, idx, record FROM staged_signal_output \
+                 WHERE subscription = ?1 AND (seq, idx) > (?2, ?3) \
+                 ORDER BY seq, idx LIMIT ?4"
+            }
+        }
+    }
+
+    fn delete_sql(self) -> &'static str {
+        match self {
+            Self::Install => "DELETE FROM staged_deployment_install WHERE unit = ?1",
+            Self::SignalOutput => "DELETE FROM staged_signal_output WHERE subscription = ?1",
+        }
+    }
+}
+
+/// Buffers staged records of `table` under `owner` until its commit marker.
+/// Idempotent on replay.
+fn stage_records<'a>(
+    tx: &rusqlite::Transaction,
+    table: StagedTable,
+    owner: u64,
+    seq: u64,
+    records: impl IntoIterator<Item = &'a Event>,
+) -> rusqlite::Result<()> {
+    let (unit, insert_sql) = (owner, table.insert_sql());
     for (idx, record) in records.into_iter().enumerate() {
         // Identity state has no read-model projection, and its records carry
         // password hashes: never write them to SQLite, not even transiently.
@@ -10856,8 +10927,7 @@ fn stage_install_records<'a>(
         let json = serde_json::to_string(record)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
         tx.cexecute(
-            "INSERT OR IGNORE INTO staged_deployment_install (unit, seq, idx, record) \
-             VALUES (?1, ?2, ?3, ?4)",
+            insert_sql,
             params![unit as i64, seq as i64, idx as i64, json],
         )?;
     }
@@ -10876,16 +10946,24 @@ fn publish_staged_install(
     position: u64,
     now_ms: u64,
 ) -> rusqlite::Result<i64> {
+    publish_staged(tx, StagedTable::Install, unit, position, now_ms)
+}
+
+/// Projects every buffered record of `owner` in `table`, in staged order,
+/// then deletes only `owner`'s rows (see [`publish_staged_install`]).
+fn publish_staged(
+    tx: &rusqlite::Transaction,
+    table: StagedTable,
+    unit: u64,
+    position: u64,
+    now_ms: u64,
+) -> rusqlite::Result<i64> {
     const PAGE: i64 = 64;
     let mut delta = 0i64;
     let mut after: (i64, i64) = (-1, -1);
     loop {
         let page: Vec<(i64, i64, String)> = {
-            let mut stmt = tx.prepare_cached(
-                "SELECT seq, idx, record FROM staged_deployment_install \
-                 WHERE unit = ?1 AND (seq, idx) > (?2, ?3) \
-                 ORDER BY seq, idx LIMIT ?4",
-            )?;
+            let mut stmt = tx.prepare_cached(table.page_sql())?;
             let rows = stmt.query_map(params![unit as i64, after.0, after.1, PAGE], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?;
@@ -10904,10 +10982,7 @@ fn publish_staged_install(
             delta = delta.saturating_add(project(tx, &record, position, now_ms)?);
         }
     }
-    tx.cexecute(
-        "DELETE FROM staged_deployment_install WHERE unit = ?1",
-        params![unit as i64],
-    )?;
+    tx.cexecute(table.delete_sql(), params![unit as i64])?;
     Ok(delta)
 }
 
@@ -11870,6 +11945,18 @@ fn project_engine_state_rows(
             state.staged_deployment_install_unit,
             state.staged_deployment_install_seq,
             &state.staged_deployment_install,
+        )?;
+    }
+    // 0c) Staged signal recipient outputs (#3611), likewise replaced by the
+    //     snapshot's buffers: they project on a commit the tail may carry.
+    tx.cexecute("DELETE FROM staged_signal_output", [])?;
+    for (subscription, staged) in &state.staged_signal_outputs {
+        stage_records(
+            tx,
+            StagedTable::SignalOutput,
+            *subscription,
+            0,
+            &staged.records,
         )?;
     }
     // 1) Process definitions + their element metadata.
@@ -13411,6 +13498,40 @@ fn project_event(
         }
         Event::DeploymentInstallCommitted { unit, .. } => {
             delta = publish_staged_install(tx, *unit, position, now_ms)?;
+        }
+        // #3611: a staged signal recipient output projects on its commit.
+        Event::SignalOutputStaged {
+            subscription_key,
+            seq,
+            records,
+            ..
+        } => {
+            stage_records(
+                tx,
+                StagedTable::SignalOutput,
+                *subscription_key,
+                *seq,
+                records,
+            )?;
+        }
+        Event::SignalOutputCommitted {
+            subscription_key, ..
+        } => {
+            delta = publish_staged(
+                tx,
+                StagedTable::SignalOutput,
+                *subscription_key,
+                position,
+                now_ms,
+            )?;
+        }
+        Event::SignalOutputStagingCleared {
+            subscription_key, ..
+        } => {
+            tx.cexecute(
+                StagedTable::SignalOutput.delete_sql(),
+                params![*subscription_key as i64],
+            )?;
         }
         // A leading record fragment (#2420) projects nothing: the record it
         // starts is staged (and later published) by the
@@ -39342,5 +39463,110 @@ mod exporting_state_tests {
                 "{bad}"
             );
         }
+    }
+}
+
+/// #3611: a signal recipient's staged output variables are invisible in the
+/// read model until their `SignalOutputCommitted`, then project exactly as
+/// the unbounded delivery's do.
+#[cfg(test)]
+mod staged_signal_output_tests {
+    use std::collections::BTreeMap;
+
+    use nanobpmn_engine_core::{Command, Engine, Event, IoMapping, Mapping, ProcessBuilder, Value};
+
+    use super::ReadStore;
+
+    fn setup(budget: u64) -> (Engine, Vec<Event>, u64) {
+        let outputs = (0..12)
+            .map(|i| Mapping {
+                source: "=blob".into(),
+                target: format!("copy{i}"),
+            })
+            .collect();
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "go")
+            .user_task("after")
+            .connect("s", "await")
+            .connect("await", "after")
+            .with_io(
+                "await",
+                IoMapping {
+                    inputs: Vec::new(),
+                    outputs,
+                },
+            )
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.set_fanout_byte_budget(budget);
+        let mut log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+        let blob = BTreeMap::from([("blob".to_owned(), Value::Str("x".repeat(40_000)))]);
+        let created = engine
+            .apply_command(Command::create_instance_with("p", blob))
+            .unwrap();
+        let ik = created
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .unwrap();
+        log.extend(created);
+        (engine, log, ik)
+    }
+
+    fn names(store: &ReadStore, ik: u64) -> Vec<String> {
+        let mut names: Vec<String> = store
+            .instance_variables(ik)
+            .into_iter()
+            .map(|v| v.name)
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn staged_outputs_project_on_commit() {
+        let broadcast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        };
+        let (mut engine, log, ik) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let first = engine.apply_command(broadcast.clone()).unwrap();
+        assert!(
+            first
+                .iter()
+                .any(|e| matches!(e, Event::SignalOutputStaged { .. }))
+        );
+        store.export(&first.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(names(&store, ik), ["blob"], "invisible while staged");
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            let out = engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            store.export(&out.iter().collect::<Vec<_>>()).unwrap();
+        }
+        let (mut unbounded, log, ik2) = setup(u64::MAX);
+        let baseline = ReadStore::open(None).unwrap();
+        baseline.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let out = unbounded.apply_command(broadcast).unwrap();
+        baseline.export(&out.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(ik, ik2);
+        assert_eq!(names(&store, ik), names(&baseline, ik));
+        assert_eq!(names(&store, ik).len(), 13);
+        let staged: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM staged_signal_output", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(staged, 0, "the buffer is released on commit");
     }
 }

@@ -241,14 +241,14 @@ impl Engine {
         });
         own || self.signal_output_staging_halts(instance_key)
             || self
-            .state
-            .instances
-            .get(&instance_key)
-            .and_then(|i| {
-                i.parent_process_instance_key
-                    .zip(i.parent_element_instance_key)
-            })
-            .is_some_and(|(pik, peik)| self.scope_teardown_halts(pik, peik))
+                .state
+                .instances
+                .get(&instance_key)
+                .and_then(|i| {
+                    i.parent_process_instance_key
+                        .zip(i.parent_element_instance_key)
+                })
+                .is_some_and(|(pik, peik)| self.scope_teardown_halts(pik, peik))
     }
 
     /// Whether element instance `element_instance_key` of `instance_key`
@@ -784,9 +784,7 @@ impl Engine {
             }
             // #3611: a recipient whose output writes alone exceed the
             // budget stages them chunk by chunk first, then commits them.
-            if let OutputStaging::Wait =
-                self.stage_signal_output(log, &pending, subscription_key)
-            {
+            if let OutputStaging::Wait = self.stage_signal_output(log, &pending, subscription_key) {
                 let next = Some(
                     pending
                         .last_taken

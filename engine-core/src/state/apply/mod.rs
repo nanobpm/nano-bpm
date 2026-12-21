@@ -356,7 +356,9 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
                 });
             staged.chunks = seq.saturating_add(1);
             staged.records.extend(records.iter().cloned());
-            state.staged_signal_outputs.insert(*subscription_key, staged);
+            state
+                .staged_signal_outputs
+                .insert(*subscription_key, staged);
         }
         // #3611: apply every staged record in order, then lift the halt.
         // Removed first so applying a record never observes the buffer.

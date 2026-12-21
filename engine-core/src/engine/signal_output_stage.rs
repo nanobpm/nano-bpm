@@ -329,12 +329,14 @@ fn split_per_variable(writes: Vec<Event>) -> Vec<Event> {
             Event::VariablesUpdated {
                 instance_key,
                 variables,
-            } => out.extend(variables.into_iter().map(|(name, value)| {
-                Event::VariablesUpdated {
-                    instance_key,
-                    variables: BTreeMap::from([(name, value)]),
-                }
-            })),
+            } => out.extend(
+                variables
+                    .into_iter()
+                    .map(|(name, value)| Event::VariablesUpdated {
+                        instance_key,
+                        variables: BTreeMap::from([(name, value)]),
+                    }),
+            ),
             Event::ScopedVariablesUpdated {
                 instance_key,
                 scope_key,

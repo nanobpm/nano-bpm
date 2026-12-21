@@ -75,6 +75,7 @@ ALL_HARNESSES=(
   step_budget_bounds_activations
   fanout_chunk_is_bounded_and_progresses
   fanout_byte_cap_fits_the_budget
+  signal_output_chunk_fits_and_progresses
   recipient_teardown_never_exceeds_the_budget
   teardown_admission_is_bounded_and_progresses
   scope_teardown_chunk_fits_the_budget
