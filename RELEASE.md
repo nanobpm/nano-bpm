@@ -77,6 +77,7 @@ Do this from a clean `main` after all release-worthy PRs have merged.
 ### 1. Bump versions in a single PR
 
 - **Gateway**: bump the workspace/`server/Cargo.toml` `version = "…"` fields. This is also the `@nanobpm/engine-wasm` version (#1871); refresh `console/package-lock.json`'s recorded `../engine-wasm/pkg` version with `make console-wasm && (cd console && npm install)`.
+- **Cross-release storage fixture** (#3964): regenerate the frozen compacted-storage fixture for the new gateway version in the same PR, and delete the previous one: `rm -r server/crates/nano-server-storage/tests/fixtures/cross_release/v* && (cd server && CROSS_RELEASE_FIXTURE_RELEASE=vX.Y.Z cargo test -p nano-server-storage --test cross_release_recovery -- --ignored generate_fixture)`. `fixture_is_the_current_release` fails the release PR until you do. The next builds then check that they recover this release's storage and that it refuses their fenced storage.
 - **nano-bernd npm**: bump `clients/nano-bernd/package.json` `"version"`, then run `npm install` in that directory so `package-lock.json` stays in sync.
 - **nano-bernd JVM**: bump `clients/nano-bernd-jvm/pom.xml` `<version>`.
 
