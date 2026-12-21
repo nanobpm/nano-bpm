@@ -876,7 +876,7 @@ impl RaftTransport for PeerTransport {
             // workers so it neither stalls the other partitions' replication
             // tasks sharing the worker nor is itself delayed by them.
             let kind = req.kind();
-            let permits_process_ids = observer_requires_subscription_process_id(&req);
+            let permits_process_ids = entry_requires_subscription_process_id(&req);
             // Stage timers record on drop too (#1933 review): openraft drops
             // this future on the AppendEntries deadline, and those misses
             // must land in the series as `outcome="cancelled"`.
@@ -892,18 +892,18 @@ impl RaftTransport for PeerTransport {
                     .await
                     .map_err(|e| TransportError(e.to_string())),
             )?;
-            // #3927 review: observers are excluded from the withhold gate, so
-            // an entry the leader did NOT withhold ids for may emit an
-            // id-bearing opening from ANY command (e.g. a CreateInstance). A
-            // legacy observer would journal id-less bytes for it; refuse to
-            // ship such an entry to an observer lacking the capability.
-            if self.peers.is_observer(target as u32)
-                && permits_process_ids
-                && !link
-                    .supports(nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID)
-            {
+            // #3927 review: the withhold gate is a proposal-time view of the
+            // membership. Observers are excluded from it, and a legacy voter
+            // that was unlinked at proposal can reconnect afterwards, so an
+            // entry the leader did NOT withhold ids for may still reach a
+            // peer that would journal id-less bytes for it. Check the actual
+            // target link at send time, for every role.
+            if refuse_unwithheld_entry(
+                permits_process_ids,
+                link.supports(nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID),
+            ) {
                 return Err(TransportError(format!(
-                    "observer {target} lacks {}: refusing an entry that permits subscription process ids",
+                    "peer {target} lacks {}: refusing an entry that permits subscription process ids",
                     nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID
                 )));
             }
@@ -953,9 +953,9 @@ impl RaftTransport for PeerTransport {
 /// definition a deploy or install entry carries.
 /// Whether `req` carries an entry whose subscription-process-id emission the
 /// leader did not withhold (#3927 review). Applying any such command may emit
-/// an id-bearing opening, so a peer outside the withhold gate (an observer)
-/// must advertise `subscription-process-id-v1` to receive it.
-pub fn observer_requires_subscription_process_id(req: &RaftRpcRequest) -> bool {
+/// an id-bearing opening, so any target link (voter or observer) must
+/// advertise `subscription-process-id-v1` to receive it.
+pub fn entry_requires_subscription_process_id(req: &RaftRpcRequest) -> bool {
     let RaftRpcRequest::AppendEntries(r) = req else {
         return false;
     };
@@ -966,6 +966,13 @@ pub fn observer_requires_subscription_process_id(req: &RaftRpcRequest) -> bool {
             .any(|item| !item.subscription_process_id_withheld),
         _ => false,
     })
+}
+
+/// Send-time refusal decision (#3927 review): an entry that permits
+/// subscription process ids must not reach a target link lacking the
+/// capability, whatever the target's role (voter or observer).
+pub fn refuse_unwithheld_entry(permits_process_ids: bool, target_supports: bool) -> bool {
+    permits_process_ids && !target_supports
 }
 
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
@@ -2142,17 +2149,29 @@ mod codec_tests {
                 leader_commit: None,
             })
         };
-        assert!(observer_requires_subscription_process_id(&req(vec![item(
+        assert!(entry_requires_subscription_process_id(&req(vec![item(
             false
         )])));
-        assert!(observer_requires_subscription_process_id(&req(vec![
+        assert!(entry_requires_subscription_process_id(&req(vec![
             item(true),
             item(false)
         ])));
-        assert!(!observer_requires_subscription_process_id(&req(vec![
-            item(true)
-        ])));
-        assert!(!observer_requires_subscription_process_id(&req(Vec::new())));
+        assert!(!entry_requires_subscription_process_id(&req(vec![item(
+            true
+        )])));
+        assert!(!entry_requires_subscription_process_id(&req(Vec::new())));
+    }
+
+    /// #3927 review: the send-time refusal is role-independent, so a legacy
+    /// voter that reconnects after proposal (outside the proposal-time
+    /// withhold gate) is refused an un-withheld entry exactly like an
+    /// observer; withheld entries and capable links always pass.
+    #[test]
+    fn unwithheld_entry_refused_for_any_target_lacking_the_capability() {
+        assert!(refuse_unwithheld_entry(true, false));
+        assert!(!refuse_unwithheld_entry(true, true));
+        assert!(!refuse_unwithheld_entry(false, false));
+        assert!(!refuse_unwithheld_entry(false, true));
     }
 
     /// #3595: an open carrying the subscribing instance's process id never
