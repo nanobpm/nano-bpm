@@ -81,7 +81,14 @@ pub const ADMITTED_SHAPES: &[(&str, &[QueryShape])] = &[
         "correlatedMessageSubscriptions",
         message_subscriptions::CORRELATED_ADMITTED_SHAPES,
     ),
-    ("decision_definitions", decisions::ADMITTED_SHAPES),
+    (
+        "decision_definitions",
+        decisions::DEFINITION_ADMITTED_SHAPES,
+    ),
+    (
+        "decision_requirements",
+        decisions::REQUIREMENTS_ADMITTED_SHAPES,
+    ),
 ];
 
 /// The shrinking ratchet of the plan guard (#3887): per resource, the exact
@@ -117,7 +124,7 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "decision_requirements",
-        42,
+        25,
         "https://github.com/nanobpm/nano-bpm/issues/3998",
     ),
     (
