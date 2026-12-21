@@ -3177,6 +3177,11 @@ mod tests {
                 }
                 req.extend_from_slice(&buf[..n]);
             }
+            // Record the request BEFORE answering it (#3974): the client's
+            // test reads `rx.try_iter()` as soon as its last response
+            // arrives, so a send after the write races that read and can
+            // miss the final request.
+            let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
             let _ = sock.write_all(
                 format!(
                     "{status_line}\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -3184,7 +3189,6 @@ mod tests {
                 )
                 .as_bytes(),
             );
-            let _ = tx.send(String::from_utf8_lossy(&req).into_owned());
         }
     }
 
@@ -3457,10 +3461,11 @@ mod tests {
             // Keep accepting and counting, so a re-reservation after the
             // boundary settled is observed rather than refused.
             while let Ok((mut sock, _)) = listener.accept() {
+                // Count before answering, as `scripted` does (#3974).
+                let _ = tx.send(String::new());
                 let _ = sock.write_all(
                     b"HTTP/1.1 204 No Content\r\ncontent-length: 0\r\nconnection: close\r\n\r\n",
                 );
-                let _ = tx.send(String::new());
             }
         });
         let seen = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));

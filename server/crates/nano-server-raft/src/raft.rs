@@ -293,6 +293,21 @@ pub struct ReplicatedCommand {
     /// journals exactly as the previous release did; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub deployment_reused_definition: bool,
+    /// Whether this configuration entry (a cluster-variable /
+    /// global-task-listener create, update or delete) runs the #3606
+    /// ordered-distribution semantics (#3733,
+    /// [`Engine::set_config_distribution`](nanobpmn_engine_core::Engine::set_config_distribution)):
+    /// an authoritative write is revisioned and records a pending
+    /// distribution, and a copy is applied only when newer. Decided once by
+    /// the proposing leader — `true` only while every member advertises
+    /// [`FEATURE_CONFIG_DISTRIBUTION`](nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_CONFIG_DISTRIBUTION`] so an older binary refuses it
+    /// on log reload. Additive: absent (an older leader's entry, or a
+    /// retained legacy one) decodes as `false` and journals exactly the
+    /// previous release's records; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub config_distribution: bool,
     /// Whether this entry stamps `UserTaskAssigned::assigned_at` (#3278, the
     /// usage ledger's task-user timestamp; see
     /// [`Engine::set_usage_assigned_at`](nanobpmn_engine_core::Engine::set_usage_assigned_at)).
@@ -398,6 +413,8 @@ struct ReplicatedCommandWireOut<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     deployment_reused_definition: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
+    config_distribution: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     usage_assigned_at: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
@@ -441,6 +458,7 @@ impl Serialize for ReplicatedCommand {
             fanout_byte_bounds: self.fanout_byte_bounds,
             fanout_teardown_continuations: self.fanout_teardown_continuations,
             deployment_reused_definition: self.deployment_reused_definition,
+            config_distribution: self.config_distribution,
             usage_assigned_at: self.usage_assigned_at,
             cluster_version: self.cluster_version_latches().stamp(),
             entry_version: self.entry_version,
@@ -690,6 +708,9 @@ pub const CLUSTER_VERSION_CONFIG_DISTRIBUTION: u32 = 19;
 /// Serialized size of `,"cluster_version":19` (#3606): charged whenever an
 /// entry carries a distribution, an upper bound whatever other latch is set.
 const CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
+/// Serialized size of `,"config_distribution":true` (#3733); the cluster
+/// version it implies is charged with [`CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES`].
+const CONFIG_DISTRIBUTION_FIELD_BYTES: u64 = 27;
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
 /// (#3080): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -940,6 +961,7 @@ pub struct EnvelopeLatchFlags {
     pub usage_assigned_at: bool,
     pub boundary_canceling_listeners: bool,
     pub enforcement_policy_fenced: bool,
+    pub config_distribution: bool,
 }
 
 impl ClusterVersionLatches {
@@ -963,6 +985,7 @@ impl ClusterVersionLatches {
             usage_assigned_at,
             boundary_canceling_listeners,
             enforcement_policy_fenced,
+            config_distribution,
         } = flags;
         ClusterVersionLatches {
             start_dispatch_ack,
@@ -983,7 +1006,9 @@ impl ClusterVersionLatches {
             identity_revision: command.carries_identity_revision(),
             receive_task: command.carries_receive_task(),
             synchronous_correlation: command.carries_synchronous_correlation(),
-            distribution_revision: command.carries_distribution_revision(),
+            // #3733: a marked configuration entry runs the ordered
+            // semantics, which a previous-release binary cannot reproduce.
+            distribution_revision: config_distribution || command.carries_distribution_revision(),
         }
     }
 }
@@ -1022,6 +1047,7 @@ impl ReplicatedCommand {
             usage_assigned_at: self.usage_assigned_at,
             boundary_canceling_listeners: self.boundary_canceling_listeners,
             enforcement_policy_fenced: self.enforcement_policy_fenced,
+            config_distribution: self.config_distribution,
         }
     }
 
@@ -1114,7 +1140,12 @@ impl ReplicatedCommand {
         } else {
             0
         };
-        let distribution = if self.command.carries_distribution_revision() {
+        let config_mark = if self.config_distribution {
+            CONFIG_DISTRIBUTION_FIELD_BYTES
+        } else {
+            0
+        };
+        let distribution = if self.cluster_version_latches().distribution_revision {
             CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES
         } else {
             0
@@ -1156,6 +1187,7 @@ impl ReplicatedCommand {
         };
         self.command.approx_bytes()
             + distribution
+            + config_mark
             + sync_correlation
             + teardown
             + reused_definition
@@ -1321,6 +1353,17 @@ impl ReplicatedCommand {
         self.deployment_reused_definition = true;
     }
 
+    /// Marks a configuration command for the #3606 ordered-distribution
+    /// semantics (#3733): called by the propose batcher only once every
+    /// member advertises
+    /// [`FEATURE_CONFIG_DISTRIBUTION`](nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION).
+    /// Every other command is left unmarked, so its stamp is unchanged.
+    fn enable_config_distribution(&mut self) {
+        if self.command.is_config_lifecycle() {
+            self.config_distribution = true;
+        }
+    }
+
     /// Marks this command to stamp `UserTaskAssigned::assigned_at` (#3278):
     /// called by the propose batcher only once every member advertises
     /// [`FEATURE_USAGE_METRICS`](nano_falcon_protocol::cluster_join::FEATURE_USAGE_METRICS).
@@ -1416,6 +1459,8 @@ struct ReplicatedCommandWire {
     #[serde(default)]
     deployment_reused_definition: bool,
     #[serde(default)]
+    config_distribution: bool,
+    #[serde(default)]
     usage_assigned_at: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
@@ -1508,6 +1553,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 boundary_canceling_listeners: wire.boundary_canceling_listeners,
                 // Recovered from the stamp below, so it does not decide it.
                 enforcement_policy_fenced: false,
+                config_distribution: wire.config_distribution,
             },
         );
         if !latches.accepts(wire.cluster_version) {
@@ -1550,6 +1596,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             fanout_byte_bounds: wire.fanout_byte_bounds,
             fanout_teardown_continuations: wire.fanout_teardown_continuations,
             deployment_reused_definition: wire.deployment_reused_definition,
+            config_distribution: wire.config_distribution,
             usage_assigned_at: wire.usage_assigned_at,
             enforcement_policy_fenced,
             entry_version: wire.entry_version,
@@ -1582,6 +1629,7 @@ impl ReplicatedCommand {
             fanout_byte_bounds: false,
             fanout_teardown_continuations: false,
             deployment_reused_definition: false,
+            config_distribution: false,
             usage_assigned_at: false,
             enforcement_policy_fenced: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
@@ -4120,6 +4168,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 fanout_byte_bounds,
                                 fanout_teardown_continuations,
                                 deployment_reused_definition,
+                                config_distribution,
                                 usage_assigned_at,
                                 // #3597: only the entry's stamp; apply is
                                 // identical either way (the fence itself is
@@ -4181,6 +4230,22 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // (unmarked: the previous release's record).
                                 journal
                                     .set_deployment_reused_definition(deployment_reused_definition);
+                                // #3733: the ordered configuration
+                                // distribution the leader marked, applied as
+                                // written (unmarked: the previous release's
+                                // records, e.g. an older leader's entry or a
+                                // retained legacy one).
+                                // A command carrying a distribution revision
+                                // (a revisioned copy or an acknowledgement)
+                                // is ordered whatever the mark: it is already
+                                // stamped with the config-distribution
+                                // cluster version, and applying it
+                                // last-writer-wins would drop its revision or
+                                // tombstone (#3733 review).
+                                journal.set_config_distribution(config_distribution_semantics(
+                                    &command,
+                                    config_distribution,
+                                ));
                                 // #3278: whether assignments carry their
                                 // timestamp, applied as written (unmarked:
                                 // the previous release's event bytes).
@@ -6156,6 +6221,24 @@ impl Batcher {
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_deployment_reused_definition);
                 }
+                // Rolling-upgrade boundary of the #3606 ordered configuration
+                // distribution (#3733, `CLUSTER_VERSION` 19): a
+                // cluster-variable / global-listener write is revisioned (and
+                // a copy ordered) only once every member does too. Until then
+                // every replica journals the previous release's records, so
+                // an older follower's digest chain agrees.
+                if items.iter().any(|item| item.command.is_config_lifecycle())
+                    && cluster_capability_gate(
+                        &raft,
+                        transport.as_ref(),
+                        nano_falcon_protocol::cluster_join::FEATURE_CONFIG_DISTRIBUTION,
+                    )
+                    .await
+                {
+                    items
+                        .iter_mut()
+                        .for_each(ReplicatedCommand::enable_config_distribution);
+                }
                 // Rolling-upgrade boundary of the #3049 fan-out teardown
                 // continuations (`CLUSTER_VERSION` 15): a signal recipient's
                 // oversized teardown is split into continuations only once
@@ -6416,6 +6499,7 @@ impl Batcher {
                 fanout_teardown_continuations: false,
                 // Decided by the batcher at proposal time (#3080).
                 deployment_reused_definition: false,
+                config_distribution: false,
                 // Decided by the batcher at proposal time (#3278).
                 usage_assigned_at: false,
                 // Decided by the batcher at proposal time (#3597).
@@ -6429,6 +6513,16 @@ impl Batcher {
             ProposeError::Other("raft propose batcher dropped the response".to_string())
         })?
     }
+}
+
+/// Whether a configuration command applies under the ordered #3606
+/// semantics (#3733): when the leader marked it, or whenever it carries a
+/// distribution revision — such an entry is stamped with the
+/// config-distribution cluster version regardless of the mark, so only an
+/// ordered-capable replica ever applies it, and last-writer-wins would drop
+/// its revision or tombstone.
+fn config_distribution_semantics(command: &Command, marked: bool) -> bool {
+    marked || command.carries_distribution_revision()
 }
 
 /// The rejection a proposed entry gets BEFORE it is written to the Raft log,
@@ -6445,6 +6539,28 @@ impl Batcher {
 /// member cannot decode it, so logging it would wedge that member's apply.
 /// The rejection is the one the engine returns for the same unmarked deploy.
 fn pre_log_rejection(item: &ReplicatedCommand) -> Option<ReplicatedItem> {
+    if !item.config_distribution && item.command.is_authoritative_config_write() {
+        // #3733: unmarked, the write would commit without a revision or a
+        // pending distribution, so nothing would ever fan it out to the other
+        // partitions. Refuse it retryably until the cluster runs the ordered
+        // semantics.
+        return Some(ReplicatedItem {
+            events: Vec::new(),
+            error: Some((
+                503,
+                "configuration writes need every cluster member to support \
+                 `config-distribution-v1` and be reachable; retry once the rolling \
+                 upgrade completes"
+                    .to_string(),
+            )),
+            error_title: Some(
+                nanobpmn_engine_core::ProblemKind::Unavailable
+                    .title()
+                    .to_string(),
+            ),
+            deployment: None,
+        });
+    }
     if !item.adhoc_script_tools && item.command.carries_adhoc_script_tools() {
         let e = nanobpmn_engine_core::EngineError::InvalidProcessModel {
             process_id: adhoc_script_tool_process_id(&item.command),
@@ -19413,6 +19529,156 @@ mod tests {
                 serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
                 "{forged}"
             );
+        }
+    }
+
+    /// #3733 previous-release decoder regression: a release supporting at most
+    /// `CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS` ignores the unknown
+    /// `config_distribution` flag (and would journal a configuration write
+    /// without its revision and pending distribution), so a marked entry
+    /// carries `CLUSTER_VERSION_CONFIG_DISTRIBUTION`. Only configuration
+    /// commands are marked; an unmarked one keeps its previous stamp and
+    /// shape, the mark's charge covers its bytes, and a stripped stamp is
+    /// refused.
+    #[test]
+    fn config_distribution_marked_entry_is_rejected_by_previous_release_decoder() {
+        const PREVIOUS_SUPPORTED_CLUSTER_VERSION: u32 =
+            CLUSTER_VERSION_BOUNDARY_CANCELING_LISTENERS;
+        let cluster_version = |json: &str| -> u32 {
+            serde_json::from_str::<serde_json::Value>(json).unwrap()["cluster_version"]
+                .as_u64()
+                .unwrap_or(0) as u32
+        };
+        let commands = [
+            Command::CreateClusterVariable {
+                tenant_id: None,
+                name: "x".into(),
+                value: nanobpmn_engine_core::Value::Int(1),
+                kind: Default::default(),
+                metadata: Default::default(),
+                distributed: false,
+                revision: 0,
+            },
+            Command::UpdateClusterVariable {
+                tenant_id: None,
+                name: "x".into(),
+                value: nanobpmn_engine_core::Value::Int(2),
+                metadata: Default::default(),
+            },
+            Command::DeleteClusterVariable {
+                tenant_id: None,
+                name: "x".into(),
+                distributed: false,
+                revision: 0,
+            },
+            Command::DeleteGlobalTaskListener {
+                id: "l".into(),
+                distributed: false,
+                revision: 0,
+            },
+        ];
+        for command in commands {
+            let mut entry = ReplicatedCommand::new(command, 1);
+            let unmarked = serde_json::to_string(&entry).unwrap();
+            assert!(!unmarked.contains("config_distribution"), "{unmarked}");
+            assert!(cluster_version(&unmarked) <= PREVIOUS_SUPPORTED_CLUSTER_VERSION);
+            let back: ReplicatedCommand = serde_json::from_str(&unmarked).unwrap();
+            assert!(!back.config_distribution);
+            let unmarked_bytes = entry.approx_bytes();
+            entry.enable_config_distribution();
+            let marked = serde_json::to_string(&entry).unwrap();
+            assert!(marked.contains(r#""config_distribution":true"#), "{marked}");
+            assert_eq!(
+                cluster_version(&marked),
+                CLUSTER_VERSION_CONFIG_DISTRIBUTION,
+                "{marked}"
+            );
+            assert!(
+                entry.approx_bytes() - unmarked_bytes >= (marked.len() - unmarked.len()) as u64,
+                "{marked}"
+            );
+            let back: ReplicatedCommand = serde_json::from_str(&marked).unwrap();
+            assert!(back.config_distribution);
+            let forged = marked.replace(
+                &format!(r#","cluster_version":{CLUSTER_VERSION_CONFIG_DISTRIBUTION}"#),
+                "",
+            );
+            assert!(
+                serde_json::from_str::<ReplicatedCommand>(&forged).is_err(),
+                "{forged}"
+            );
+        }
+        // A non-configuration command is never marked, so its stamp is
+        // unchanged.
+        let mut other = ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 1);
+        other.enable_config_distribution();
+        assert!(!other.config_distribution);
+    }
+
+    /// #3733 review: every configuration lifecycle command is marked once the
+    /// cluster supports the ordered semantics (a revision-0 copy included, so
+    /// it cannot bypass the stale-copy check); a command carrying a
+    /// distribution revision applies ordered even unmarked; and an unmarked
+    /// authoritative write is refused pre-log (retryably) instead of
+    /// committing a write nothing distributes. Copies are never refused.
+    #[test]
+    fn config_distribution_mark_eligibility_and_unmarked_authoritative_refusal() {
+        let cv_create = |distributed: bool, revision: u64| Command::CreateClusterVariable {
+            tenant_id: None,
+            name: "x".into(),
+            value: nanobpmn_engine_core::Value::Int(1),
+            kind: Default::default(),
+            metadata: Default::default(),
+            distributed,
+            revision,
+        };
+        let cv_delete = |distributed: bool, revision: u64| Command::DeleteClusterVariable {
+            tenant_id: None,
+            name: "x".into(),
+            distributed,
+            revision,
+        };
+        let gtl_delete = |distributed: bool, revision: u64| Command::DeleteGlobalTaskListener {
+            id: "l".into(),
+            distributed,
+            revision,
+        };
+        // Revision-0 copies are now eligible for the mark.
+        for command in [cv_create(true, 0), cv_delete(true, 0), gtl_delete(true, 0)] {
+            let mut entry = ReplicatedCommand::new(command, 1);
+            entry.enable_config_distribution();
+            assert!(entry.config_distribution, "{:?}", entry.command);
+            // A copy is never refused pre-log, marked or not.
+            entry.config_distribution = false;
+            assert!(pre_log_rejection(&entry).is_none(), "{:?}", entry.command);
+        }
+        // A revisioned copy applies ordered even unmarked; a revision-0 one
+        // follows the mark.
+        for command in [cv_create(true, 3), cv_delete(true, 3), gtl_delete(true, 3)] {
+            assert!(config_distribution_semantics(&command, false));
+        }
+        assert!(!config_distribution_semantics(&cv_create(true, 0), false));
+        assert!(config_distribution_semantics(&cv_create(true, 0), true));
+        // Unmarked authoritative writes are refused with a retryable 503;
+        // marked ones propose.
+        let authoritative = [
+            cv_create(false, 0),
+            cv_delete(false, 0),
+            gtl_delete(false, 0),
+            Command::UpdateClusterVariable {
+                tenant_id: None,
+                name: "x".into(),
+                value: nanobpmn_engine_core::Value::Int(2),
+                metadata: Default::default(),
+            },
+        ];
+        for command in authoritative {
+            let mut entry = ReplicatedCommand::new(command, 1);
+            let rejected = pre_log_rejection(&entry).expect("refused pre-log");
+            assert_eq!(rejected.error.as_ref().map(|e| e.0), Some(503));
+            assert!(rejected.events.is_empty());
+            entry.enable_config_distribution();
+            assert!(pre_log_rejection(&entry).is_none(), "{:?}", entry.command);
         }
     }
 

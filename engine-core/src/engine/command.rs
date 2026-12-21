@@ -717,10 +717,13 @@ impl Engine {
                 // upserts the already-validated record — unless it is stale
                 // (#3606: not newer than the last revision applied here, a
                 // tombstone included), when it is a no-op.
+                // #3733: an unmarked entry runs the previous release's
+                // semantics (legacy record, last-writer-wins copy).
+                let ordered = !self.legacy_config_distribution;
                 let state = &self.state.cluster_variables;
                 let stored = state.revisions.get(tenant_id.as_deref(), &name);
                 let revision = if distributed {
-                    if !distribution_guard::accept_copy(revision, stored) {
+                    if ordered && !distribution_guard::accept_copy(revision, stored) {
                         return Ok((log, queue));
                     }
                     revision
@@ -730,6 +733,7 @@ impl Engine {
                     }
                     authoritative_revision(state.revision)
                 };
+                let (revision, distributed) = config_record_stamp(ordered, revision, distributed);
                 self.emit(
                     &mut log,
                     Event::ClusterVariableCreated {
@@ -761,7 +765,11 @@ impl Engine {
                     return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
                 };
                 let kind = existing.kind;
-                let revision = authoritative_revision(state.revision);
+                let (revision, distributed) = config_record_stamp(
+                    !self.legacy_config_distribution,
+                    authoritative_revision(state.revision),
+                    false,
+                );
                 self.emit(
                     &mut log,
                     Event::ClusterVariableUpdated {
@@ -771,7 +779,7 @@ impl Engine {
                         metadata,
                         kind,
                         revision,
-                        distributed: false,
+                        distributed,
                     },
                 );
             }
@@ -782,10 +790,27 @@ impl Engine {
                 distributed,
                 revision,
             } => {
+                let ordered = !self.legacy_config_distribution;
                 let state = &self.state.cluster_variables;
                 let exists = state.get(tenant_id.as_deref(), &name).is_some();
                 let stored = state.revisions.get(tenant_id.as_deref(), &name);
-                if !distributed {
+                if !ordered {
+                    // #3733: the previous release's delete (no tombstone;
+                    // an absent copy is an idempotent no-op).
+                    if exists {
+                        self.emit(
+                            &mut log,
+                            Event::ClusterVariableDeleted {
+                                tenant_id,
+                                name,
+                                revision: 0,
+                                distributed: false,
+                            },
+                        );
+                    } else if !distributed {
+                        return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
+                    }
+                } else if !distributed {
                     if !exists {
                         return Err(EngineError::ClusterVariableNotFound { tenant_id, name });
                     }
@@ -827,9 +852,15 @@ impl Engine {
                 // rejected on the authoritative partition; a distributed copy
                 // upserts the already-validated record unless it is stale
                 // (#3606).
+                let ordered = !self.legacy_config_distribution;
                 let state = &self.state.global_task_listeners;
                 let revision = if distributed {
-                    if !distribution_guard::accept_copy(revision, state.revision_of(&listener.id)) {
+                    if ordered
+                        && !distribution_guard::accept_copy(
+                            revision,
+                            state.revision_of(&listener.id),
+                        )
+                    {
                         return Ok((log, queue));
                     }
                     revision
@@ -841,6 +872,7 @@ impl Engine {
                     }
                     authoritative_revision(state.revision)
                 };
+                let (revision, distributed) = config_record_stamp(ordered, revision, distributed);
                 self.emit(
                     &mut log,
                     Event::GlobalTaskListenerCreated {
@@ -859,13 +891,17 @@ impl Engine {
                     return Err(EngineError::GlobalTaskListenerNotFound { id: listener.id });
                 };
                 listener.source = existing.source;
-                let revision = authoritative_revision(state.revision);
+                let (revision, distributed) = config_record_stamp(
+                    !self.legacy_config_distribution,
+                    authoritative_revision(state.revision),
+                    false,
+                );
                 self.emit(
                     &mut log,
                     Event::GlobalTaskListenerUpdated {
                         listener,
                         revision,
-                        distributed: false,
+                        distributed,
                     },
                 );
             }
@@ -875,9 +911,24 @@ impl Engine {
                 distributed,
                 revision,
             } => {
+                let ordered = !self.legacy_config_distribution;
                 let state = &self.state.global_task_listeners;
                 let exists = state.get(&id).is_some();
-                if !distributed {
+                if !ordered {
+                    // #3733: the previous release's delete.
+                    if exists {
+                        self.emit(
+                            &mut log,
+                            Event::GlobalTaskListenerDeleted {
+                                id,
+                                revision: 0,
+                                distributed: false,
+                            },
+                        );
+                    } else if !distributed {
+                        return Err(EngineError::GlobalTaskListenerNotFound { id });
+                    }
+                } else if !distributed {
                     if !exists {
                         return Err(EngineError::GlobalTaskListenerNotFound { id });
                     }
@@ -8350,6 +8401,19 @@ fn config_copy_revision_of(event: &Event) -> u64 {
             ..
         } => *revision,
         _ => 0,
+    }
+}
+
+/// The `(revision, distributed)` a configuration lifecycle record journals
+/// (#3733): as decided under the ordered-distribution semantics, or — for an
+/// unmarked entry — the previous release's record (`0`, `false`: no
+/// revision, no pending distribution, and no `distributed` field), so an
+/// entry an older leader wrote journals the same bytes on every replica.
+fn config_record_stamp(ordered: bool, revision: u64, distributed: bool) -> (u64, bool) {
+    if ordered {
+        (revision, distributed)
+    } else {
+        (0, false)
     }
 }
 
