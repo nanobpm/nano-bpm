@@ -242,14 +242,92 @@ impl ProjectionSink for ReadStore {
 
     fn boot_redelivered(&self) {
         // #3448: the whole boot tail (held suffix included) has replayed, so
-        // a deletion reconcile boot catch-up deferred may run now. A failure
-        // keeps the persisted pending flag: the next boot reconciles.
-        if let Err(e) = self.reconcile_deferred_engine_deletions() {
+        // a deletion reconcile boot catch-up deferred may run now. A transient
+        // failure is retried with backoff before later exports proceed; only
+        // a persistent one falls back to the persisted pending flag (the next
+        // boot reconciles).
+        if let Err(e) = retry_with_backoff(
+            DEFERRED_RECONCILE_ATTEMPTS,
+            DEFERRED_RECONCILE_BASE_DELAY,
+            std::thread::sleep,
+            || self.reconcile_deferred_engine_deletions(),
+        ) {
             tracing::warn!(
                 error = %e,
                 "deferred read-model deletion reconcile failed; the next boot retries it"
             );
         }
+    }
+}
+
+/// How many times the deferred deletion reconcile is tried at boot (#3448).
+const DEFERRED_RECONCILE_ATTEMPTS: u32 = 6;
+/// The first retry delay; each further retry doubles it (~3 s total).
+const DEFERRED_RECONCILE_BASE_DELAY: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Runs `op` up to `attempts` times, sleeping `base`, `2*base`, … between
+/// failures; returns the first success or the last error.
+fn retry_with_backoff<T, E>(
+    attempts: u32,
+    base: std::time::Duration,
+    mut sleep: impl FnMut(std::time::Duration),
+    mut op: impl FnMut() -> Result<T, E>,
+) -> Result<T, E> {
+    let mut delay = base;
+    let mut tried = 1;
+    loop {
+        match op() {
+            Ok(v) => return Ok(v),
+            Err(e) if tried >= attempts => return Err(e),
+            Err(_) => {
+                sleep(delay);
+                delay = delay.saturating_mul(2);
+                tried += 1;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod retry_with_backoff_tests {
+    use std::time::Duration;
+
+    use super::retry_with_backoff;
+
+    #[test]
+    fn transient_failure_is_retried_until_success() {
+        let mut calls = 0;
+        let mut sleeps = Vec::new();
+        let r: Result<u32, &str> = retry_with_backoff(
+            5,
+            Duration::from_millis(10),
+            |d| sleeps.push(d),
+            || {
+                calls += 1;
+                if calls < 3 { Err("busy") } else { Ok(calls) }
+            },
+        );
+        assert_eq!(r, Ok(3));
+        assert_eq!(
+            sleeps,
+            vec![Duration::from_millis(10), Duration::from_millis(20)]
+        );
+    }
+
+    #[test]
+    fn persistent_failure_gives_up_after_the_bound() {
+        let mut calls = 0;
+        let r: Result<(), &str> = retry_with_backoff(
+            4,
+            Duration::from_millis(1),
+            |_| {},
+            || {
+                calls += 1;
+                Err("down")
+            },
+        );
+        assert_eq!(r, Err("down"));
+        assert_eq!(calls, 4);
     }
 }
 

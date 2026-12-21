@@ -153,3 +153,14 @@ fn exporting_status_reports_paused_only_once_acknowledged() {
         Ok(P::Exporting)
     );
 }
+
+/// #3448 review: a recovered legacy pause carries revision 0, which a fresh
+/// acknowledgement (also 0) would otherwise confirm before quiescence.
+#[test]
+fn recovered_revision_zero_pause_is_never_reported_paused() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    assert_eq!(
+        exporting_status_confirmed(0, P::Paused, 0, Some(0)).map_err(|e| e.0),
+        Err(503)
+    );
+}

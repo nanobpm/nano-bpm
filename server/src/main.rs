@@ -5957,7 +5957,8 @@ fn exporting_status_confirmed(
     match acked {
         Some(acked)
             if phase == nanobpmn_engine_core::ExportingPhase::Paused
-                && !exporter_pause_acknowledged(acked, revision) =>
+                && (!hard_pause_revision_confirmable(phase, revision)
+                    || !exporter_pause_acknowledged(acked, revision)) =>
         {
             Err((
                 503,
