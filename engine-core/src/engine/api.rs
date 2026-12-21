@@ -205,6 +205,7 @@ impl Engine {
             | Command::CreateGlobalTaskListener { .. }
             | Command::UpdateGlobalTaskListener { .. }
             | Command::DeleteGlobalTaskListener { .. }
+            | Command::AcknowledgeDistribution { .. }
             | Command::EvaluateDecision { .. }
             | Command::CreateInstance { .. }
             | Command::ActivateJobs { .. }
@@ -299,6 +300,7 @@ impl Engine {
             | Command::CreateGlobalTaskListener { .. }
             | Command::UpdateGlobalTaskListener { .. }
             | Command::DeleteGlobalTaskListener { .. }
+            | Command::AcknowledgeDistribution { .. }
             | Command::EvaluateDecision { .. }
             | Command::CreateInstance { .. }
             | Command::ActivateJobs { .. }

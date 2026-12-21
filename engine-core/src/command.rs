@@ -302,6 +302,13 @@ pub enum Command {
         kind: crate::cluster_vars::ClusterVariableKind,
         metadata: std::collections::BTreeMap<String, Value>,
         distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
     },
     /// Replace an existing cluster variable's value and metadata (its id and
     /// kind are preserved). Rejected with
@@ -322,6 +329,13 @@ pub enum Command {
         tenant_id: Option<String>,
         name: String,
         distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
     },
     /// Create a **global user-task listener** (#3277; Zeebe
     /// `GlobalListenerIntent.CREATE`). Rejected with
@@ -332,6 +346,13 @@ pub enum Command {
     CreateGlobalTaskListener {
         listener: crate::global_listeners::GlobalTaskListener,
         distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
     },
     /// Replace an existing global task listener (its `source` is preserved).
     /// Rejected with [`crate::EngineError::GlobalTaskListenerNotFound`] when
@@ -343,7 +364,25 @@ pub enum Command {
     /// Delete a global task listener. Rejected with
     /// [`crate::EngineError::GlobalTaskListenerNotFound`] when absent — unless
     /// `distributed` (a fan-out copy), which is then an idempotent no-op.
-    DeleteGlobalTaskListener { id: String, distributed: bool },
+    DeleteGlobalTaskListener {
+        id: String,
+        distributed: bool,
+        /// The authoritative revision a `distributed` copy carries (#3606);
+        /// a stale copy (not newer than the partition's last applied
+        /// revision for the record) is a no-op. Ignored on the authoritative
+        /// write, which is stamped with a fresh revision. Additive: `0` (a
+        /// legacy copy) keeps last-writer-wins.
+        #[cfg_attr(feature = "serde", serde(default, skip_serializing_if = "is_zero"))]
+        revision: u64,
+    },
+    /// Acknowledge that every partition other than partition 0 holds the
+    /// copy of `target` at `revision` (#3606): clears partition 0's pending
+    /// distribution of it when `revision` covers it (a newer pending write
+    /// stays pending). A no-op when nothing is pending.
+    AcknowledgeDistribution {
+        target: crate::event::DistributionTarget,
+        revision: u64,
+    },
     /// Evaluate a deployed decision on demand — the standalone EvaluateDecision
     /// API (Zeebe `DecisionEvaluation:EVALUATE`). Resolves the decision, evaluates
     /// it against `variables`, and records the evaluation as an
@@ -1718,6 +1757,79 @@ impl Command {
         }
     }
 
+    /// Whether this command carries ordered configuration distribution
+    /// (#3606): an authoritative cluster-variable / global-listener write
+    /// (partition 0 stamps a revision and records a pending distribution), a
+    /// revisioned distributed copy (applied only when newer), or an
+    /// acknowledgement. A peer predating it applies these differently (or
+    /// cannot decode the acknowledgement), so its replica and digest chain
+    /// would diverge; the transport requires `config-distribution-v1` from
+    /// it. The single derivation.
+    pub fn carries_config_distribution(&self) -> bool {
+        match self {
+            Command::AcknowledgeDistribution { .. }
+            | Command::UpdateClusterVariable { .. }
+            | Command::UpdateGlobalTaskListener { .. } => true,
+            Command::CreateClusterVariable {
+                distributed,
+                revision,
+                ..
+            }
+            | Command::DeleteClusterVariable {
+                distributed,
+                revision,
+                ..
+            }
+            | Command::CreateGlobalTaskListener {
+                distributed,
+                revision,
+                ..
+            }
+            | Command::DeleteGlobalTaskListener {
+                distributed,
+                revision,
+                ..
+            } => !*distributed || *revision != 0,
+            _ => false,
+        }
+    }
+
+    /// Whether this command carries a *distribution* (#3606): a distributed
+    /// cluster-variable / global-listener copy stamped with an authoritative
+    /// revision, or an [`Command::AcknowledgeDistribution`]. A pre-#3606
+    /// binary decodes a revisioned copy by silently dropping the unknown
+    /// `revision` (applying it last-writer-wins) and cannot decode the
+    /// acknowledgement, so the transport stamps such an entry with the
+    /// config-distribution cluster version and an old decoder refuses it on
+    /// log reload. No legacy entry carries either shape, so retained legacy
+    /// logs keep their previous stamp. The single derivation.
+    pub fn carries_distribution_revision(&self) -> bool {
+        match self {
+            Command::AcknowledgeDistribution { .. } => true,
+            Command::CreateClusterVariable {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::DeleteClusterVariable {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::CreateGlobalTaskListener {
+                distributed: true,
+                revision,
+                ..
+            }
+            | Command::DeleteGlobalTaskListener {
+                distributed: true,
+                revision,
+                ..
+            } => *revision != 0,
+            _ => false,
+        }
+    }
+
     /// Whether this command carries partition 0's identity revisions
     /// (#2803): an identity command that stamps them, or an install whose
     /// records (nested staged ones included) hold a stamped
@@ -1889,6 +2001,17 @@ impl Command {
                     ..
                 }
                 | Command::DeleteClusterVariable {
+                    distributed: true,
+                    ..
+                }
+                // PR #3702 review: a stale/equal distributed CREATE copy is
+                // a no-op too, restating a fan-out write that may still be
+                // awaiting fsync — so every distributed copy family waits.
+                | Command::CreateGlobalTaskListener {
+                    distributed: true,
+                    ..
+                }
+                | Command::CreateClusterVariable {
                     distributed: true,
                     ..
                 }
@@ -2093,6 +2216,16 @@ impl Command {
             Command::CreateGlobalTaskListener { listener, .. }
             | Command::UpdateGlobalTaskListener { listener } => h.str(&listener.id),
             Command::DeleteGlobalTaskListener { id, .. } => h.str(id),
+            Command::AcknowledgeDistribution { target, revision } => {
+                match target {
+                    crate::event::DistributionTarget::ClusterVariable { tenant_id, name } => {
+                        h.str(tenant_id.as_deref().unwrap_or(""));
+                        h.str(name);
+                    }
+                    crate::event::DistributionTarget::GlobalTaskListener { id } => h.str(id),
+                }
+                h.key(*revision);
+            }
             Command::EvaluateDecision { decision, .. } => match decision {
                 DecisionReference::Id(id) => h.str(id),
                 DecisionReference::Key(key) => h.key(*key),
@@ -2431,6 +2564,7 @@ impl Command {
             Command::CreateGlobalTaskListener { .. } => "create_global_task_listener",
             Command::UpdateGlobalTaskListener { .. } => "update_global_task_listener",
             Command::DeleteGlobalTaskListener { .. } => "delete_global_task_listener",
+            Command::AcknowledgeDistribution { .. } => "acknowledge_distribution",
             Command::EvaluateDecision { .. } => "evaluate_decision",
             Command::CreateInstance { .. } => "create_instance",
             Command::CompleteJob { .. } => Command::COMPLETE_JOB_KIND,
@@ -2579,6 +2713,7 @@ impl Command {
             | Command::CreateGlobalTaskListener { .. }
             | Command::UpdateGlobalTaskListener { .. }
             | Command::DeleteGlobalTaskListener { .. }
+            | Command::AcknowledgeDistribution { .. }
             | Command::AssignUserTask { .. }
             | Command::UnassignUserTask { .. }
             | Command::UpdateUserTask { .. }
@@ -3419,6 +3554,7 @@ mod kind_tests {
                 kind: crate::cluster_vars::ClusterVariableKind::default(),
                 metadata: meta.clone(),
                 distributed,
+                revision: 0,
             };
             assert!(
                 c.approx_bytes() >= 62_000,
@@ -3436,6 +3572,7 @@ mod kind_tests {
             tenant_id: tenant,
             name,
             distributed: false,
+            revision: 0,
         };
         assert!(d.approx_bytes() >= 2_000);
     }

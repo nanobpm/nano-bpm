@@ -36,6 +36,7 @@ pub(crate) mod completion_step;
 mod debug;
 pub(crate) mod definition_suspension;
 mod deploy;
+pub(crate) mod distribution_guard;
 pub use deploy::InstallReceipt;
 pub(crate) mod drain_watch;
 pub(crate) mod equal_write;
@@ -66,6 +67,7 @@ mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
 mod setup;
+pub use setup::PendingDistribution;
 pub(crate) mod spill_index;
 pub(crate) mod start_admission;
 pub(crate) mod start_dispatch;
@@ -114,6 +116,7 @@ pub use memory::EngineSnapshot;
 pub use memory::{
     snapshot_format_version, PRE_ADHOC_SCRIPT_TOOLS_SNAPSHOT_FORMAT_VERSION,
     PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION,
+    PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_SNAPSHOT_FORMAT_VERSION,
     PRE_ENFORCEMENT_POLICY_V2_SNAPSHOT_FORMAT_VERSION,
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,

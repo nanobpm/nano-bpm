@@ -1926,12 +1926,24 @@ impl PeerLink {
         partition: u64,
         command: nanobpmn_engine_core::Command,
     ) -> Result<PeerResult, PeerError> {
-        self.request_within(fast_forward_timeout(), |corr| {
-            ClientFrame::ApplyClusterVariable {
-                corr,
-                partition,
-                command,
-            }
+        self.apply_cluster_variable_within(partition, command, fast_forward_timeout())
+            .await
+    }
+
+    /// [`Self::apply_cluster_variable`] under an explicit `deadline`, for a
+    /// forward whose reply waits on more than one commit (an authoritative
+    /// configuration write also drains its cross-partition distribution
+    /// before answering, #3606).
+    pub async fn apply_cluster_variable_within(
+        &self,
+        partition: u64,
+        command: nanobpmn_engine_core::Command,
+        deadline: Duration,
+    ) -> Result<PeerResult, PeerError> {
+        self.request_within(deadline, |corr| ClientFrame::ApplyClusterVariable {
+            corr,
+            partition,
+            command,
         })
         .await
     }

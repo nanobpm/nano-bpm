@@ -1653,8 +1653,26 @@ impl Engine {
 /// boundary's flow. Writing v13 makes such a build refuse the snapshot as
 /// `FormatMismatch` and fall back to replay, which rejects the unknown
 /// `BoundaryCancelingListenersActivated` variant (fail closed). Before the
-/// latch the snapshot keeps the version the earlier latches pick.
-pub const SNAPSHOT_FORMAT_VERSION: u32 = 13;
+/// latch the snapshot keeps the version the earlier latches pick. A
+/// partition holding the latch but no revisioned configuration write
+/// writes it: see [`PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION`].
+///
+/// Version `14` is written once the state depends on revisioned
+/// configuration distribution (`State::config_distribution_required`,
+/// #3606), whatever other latch is set. A pre-#3606 build would silently drop
+/// the cluster-variable and global-listener `revision` / `revisions` /
+/// `pending` fields (unknown fields) and so lose tombstones and pending
+/// distributions; this matters most after the version-fenced log entries were
+/// compacted away, when only the snapshot remains. Writing v14 makes such a
+/// build refuse the snapshot as `FormatMismatch` and fall back to replay,
+/// which fails closed.
+pub const SNAPSHOT_FORMAT_VERSION: u32 = 14;
+
+/// The snapshot format version written once the partition has recorded the
+/// `boundary-canceling-listeners-v1` latch (#3464), whatever older latch is
+/// set, but no revisioned configuration write ever applied (#3606): the
+/// newest format a pre-#3606 build reads. See [`SNAPSHOT_FORMAT_VERSION`].
+pub const PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION: u32 = 13;
 
 /// The snapshot format version written once the partition has recorded the
 /// enforcement-policy downgrade fence (`State::enforcement_policy_fenced`,
@@ -1722,7 +1740,9 @@ pub const PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION: u32 = 5;
 pub const PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION: u32 = 6;
 
 /// The snapshot format version to WRITE for a snapshot whose state has the
-/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once the
+/// given one-way latches: [`SNAPSHOT_FORMAT_VERSION`] once a revisioned
+/// configuration write was ever applied (#3606), else
+/// [`PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION`] once the
 /// `boundary-canceling-listeners-v1` latch is recorded (#3464), else
 /// [`PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION`] once the
 /// enforcement-policy downgrade fence was recorded (#3597), else
@@ -1754,9 +1774,12 @@ pub const fn snapshot_format_version(
     fanout_teardown_latched: bool,
     boundary_canceling_listeners_latched: bool,
     enforcement_policy_fenced: bool,
+    config_distribution_latched: bool,
 ) -> u32 {
-    if boundary_canceling_listeners_latched {
+    if config_distribution_latched {
         SNAPSHOT_FORMAT_VERSION
+    } else if boundary_canceling_listeners_latched {
+        PRE_CONFIG_DISTRIBUTION_SNAPSHOT_FORMAT_VERSION
     } else if enforcement_policy_fenced {
         PRE_BOUNDARY_CANCELING_LISTENERS_SNAPSHOT_FORMAT_VERSION
     } else if fanout_teardown_latched {
@@ -1790,7 +1813,18 @@ impl State {
             self.fanout_teardown_latched,
             self.boundary_canceling_listeners_latched,
             self.enforcement_policy_fenced,
+            self.config_distribution_required(),
         )
+    }
+
+    /// Whether this state depends on revisioned configuration distribution
+    /// (#3606): a cluster-variable or global-listener revision was ever
+    /// assigned. One-way: the revision counters never decrease, so this
+    /// survives delete, acknowledgement and snapshot recovery. A peer or
+    /// snapshot reader without `config-distribution-v1` would drop the
+    /// revisions, tombstones and pending distributions.
+    pub fn config_distribution_required(&self) -> bool {
+        self.cluster_variables.revision != 0 || self.global_task_listeners.revision != 0
     }
 
     /// Whether this state depends on the replicated enforcement policy

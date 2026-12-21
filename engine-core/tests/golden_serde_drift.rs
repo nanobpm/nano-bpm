@@ -1061,6 +1061,7 @@ fn build_golden_corpus() -> (EngineSnapshot, Vec<Event>) {
                         Value::Str("ops".to_string()),
                     )]),
                     distributed: false,
+                    revision: 0,
                 },
                 T0 + 27,
             )
@@ -1839,6 +1840,8 @@ fn build_event_witnesses() -> Vec<Event> {
             value: Value::Str("EMEA".to_string()),
             kind: nanobpmn_engine_core::ClusterVariableKind::Json,
             metadata: std::collections::BTreeMap::from([("k".to_string(), Value::Int(1))]),
+            revision: 4,
+            distributed: true,
         },
         Event::ClusterVariableUpdated {
             tenant_id: Some("t1".to_string()),
@@ -1846,10 +1849,14 @@ fn build_event_witnesses() -> Vec<Event> {
             value: Value::Str("APAC".to_string()),
             metadata: std::collections::BTreeMap::from([("k".to_string(), Value::Int(2))]),
             kind: nanobpmn_engine_core::ClusterVariableKind::SecretReference,
+            revision: 5,
+            distributed: true,
         },
         Event::ClusterVariableDeleted {
             tenant_id: Some("t1".to_string()),
             name: "region".to_string(),
+            revision: 6,
+            distributed: true,
         },
         // #3277 global user-task listener lifecycle (additive variants, no
         // version bump), every field non-default.
@@ -1866,6 +1873,8 @@ fn build_event_witnesses() -> Vec<Event> {
                 priority: 7,
                 source: nanobpmn_engine_core::GlobalListenerSource::Configuration,
             },
+            revision: 7,
+            distributed: true,
         },
         Event::GlobalTaskListenerUpdated {
             listener: nanobpmn_engine_core::GlobalTaskListener {
@@ -1877,10 +1886,31 @@ fn build_event_witnesses() -> Vec<Event> {
                 priority: -3,
                 source: nanobpmn_engine_core::GlobalListenerSource::Api,
             },
+            revision: 8,
+            distributed: true,
         },
         Event::GlobalTaskListenerDeleted {
             id: "audit".to_string(),
+            revision: 9,
+            distributed: true,
         },
+        // #3606 distribution acknowledgements (additive variant, no version
+        // bump): partition 0 clears a pending distribution.
+        Event::DistributionAcknowledged {
+            target: nanobpmn_engine_core::DistributionTarget::ClusterVariable {
+                tenant_id: Some("t1".to_string()),
+                name: "region".to_string(),
+            },
+            revision: 6,
+        },
+        Event::DistributionAcknowledged {
+            target: nanobpmn_engine_core::DistributionTarget::GlobalTaskListener {
+                id: "audit".to_string(),
+            },
+            revision: 9,
+        },
+        // #3606 recipient journal fence (additive variant, no version bump).
+        Event::ConfigDistributionActivated { partition: 2 },
         // #2447 resource-deletion release outbox (additive variants, no
         // version bump): only a multi-partition engine emits them, so the
         // single-partition executed corpus never does. Pinned here with
