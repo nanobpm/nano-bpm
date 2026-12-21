@@ -5391,6 +5391,12 @@ fn build_server(
         .filter(|j| j.exporter_queue_accounted())
         .map(|j| j.partition_id())
         .collect();
+    // #3624: partitions whose exporter can re-read a hard-paused suffix from
+    // the journal instead of holding it in memory.
+    let mut suffix_readers: std::collections::HashMap<u64, exporting_gate::ChunkReader> = journals
+        .iter()
+        .filter_map(|j| suffix_reader(j).map(|r| (j.partition_id(), r)))
+        .collect();
     for journal in journals.iter_mut() {
         let pid = journal.partition_id();
         if let Some((tx, queued)) = senders.get(&pid) {
@@ -5624,6 +5630,7 @@ fn build_server(
         let active_seed = active_seeds.remove(&pid).unwrap_or_default();
         let signals = server.store.export_signals(pid).unwrap_or_default();
         let boot_pause_revision = boot_pause_revisions.get(&pid).copied().unwrap_or(0);
+        let suffix_reader = suffix_readers.remove(&pid);
         let (sink, remote_index) = exporter_mode.build_sink(pid, shard, active_seed);
         if let Some(index) = remote_index {
             server
@@ -5656,6 +5663,7 @@ fn build_server(
             },
             signals,
             boot_pause_revision,
+            suffix_reader,
             #[cfg(feature = "console")]
             server.trace_store.clone(),
         );
@@ -6091,6 +6099,18 @@ fn retry_until_ok<T, E>(
     }
 }
 
+/// The journal reader a hard-paused exporter re-reads its held suffix with
+/// (#3624), for a segmented journal. Only batches the journal stamped with a
+/// position ([`ExportBatch::position`](nano_server_storage::journal::ExportBatch))
+/// are re-read; the rest stay in memory.
+fn suffix_reader(journal: &Journal) -> Option<exporting_gate::ChunkReader> {
+    let shared = journal.seg_shared()?;
+    let partition = journal.partition_id();
+    Some(Arc::new(move |from, to| {
+        seglog::read_partition_chunk(&shared, partition, from, to)
+    }))
+}
+
 /// Spawns one read-model exporter thread for a single partition's shard. It
 /// drains the shard's channel (batching queued commands' events), projects the
 /// batch into the shard's [`ReadStore`], then evicts any now-completed instances
@@ -6121,6 +6141,7 @@ fn spawn_exporter(
     retirements: Option<RetirementBuffer>,
     signals: Arc<nano_server_storage::readstore::ExportSignals>,
     boot_pause_revision: u64,
+    suffix_reader: Option<exporting_gate::ChunkReader>,
     #[cfg(feature = "console")] trace_store: Arc<nano_trace_store::TraceStore>,
 ) {
     // Read-model history retention (per shard): how many terminal
@@ -6141,7 +6162,9 @@ fn spawn_exporter(
             let mut since_prune = 0usize;
             // #3276: the exporting-phase gate holds every batch after a hard
             // pause (boot tail included) until the matching resume.
-            let mut gate = exporting_gate::ExportingGate::with_signals(store.as_ref(), signals);
+            // #3624: with a journal reader, the held suffix stays on disk.
+            let mut gate = exporting_gate::ExportingGate::with_signals(store.as_ref(), signals)
+                .with_reader(suffix_reader);
             // Boot-tail redelivery (#2634) runs here, ahead of every live
             // batch, so it never blocks startup. Its outcome is applied exactly
             // like a live batch's. A boot-tail segment held by a hard pause is

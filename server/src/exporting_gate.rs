@@ -19,12 +19,21 @@
 //! The hold is recorded on intake, before batches queued ahead of the pause are
 //! exported, so it can only be lower (more conservative) than the pause point.
 //!
-//! Held batches are kept in memory and grow with the pause's duration (timer
-//! work keeps committing while paused). Hard pause is an explicit operator
-//! action; the held bytes are published as `nanobpm_exporting_paused_held_bytes`
-//! and logged each time they double past [`HELD_LOG_FLOOR`]. Keeping the held
-//! suffix journal-backed instead is tracked in #3624; see
-//! `docs/exporting-pause.md`.
+//! The held suffix is **journal-backed** where the journal can be re-read
+//! (#3624): a plain event batch stamped with its journal position
+//! ([`ExportBatch::position`], set by the segmented journals) is dropped on intake and only its position range is kept, so a
+//! pause that lasts while timer work keeps committing holds bounded control
+//! metadata, not the events. On resume the range is re-read from the journal
+//! one segment at a time ([`ChunkReader`]) and exported in its original
+//! order. The compaction hold recorded on the pause keeps that range on disk.
+//!
+//! Everything else stays in memory: control markers (projection fences,
+//! snapshot-adoption reseeds), batches without a position (the in-memory and
+//! legacy single-file journals, whose exporter has nothing to re-read), the
+//! boot tail, and — after a snapshot adoption marker inside the pause, whose
+//! reseed re-bases the shard — every later batch of that pause. Those bytes
+//! are published as `nanobpm_exporting_paused_held_bytes` and logged each
+//! time they double past [`HELD_LOG_FLOOR`]. See `docs/exporting-pause.md`.
 //!
 //! The boot tail (events above the watermark at startup) passes through the same
 //! rules: [`ExportingGate::boot`] splits it at phase events, returns the part
@@ -99,6 +108,45 @@ pub(crate) fn events_bytes(events: &[Event]) -> u64 {
 /// Held bytes at which the gate first warns; it warns again at each doubling.
 pub(crate) const HELD_LOG_FLOOR: u64 = 16 * 1024 * 1024;
 
+/// Re-reads `[from, to)` of this shard's partition from the journal (#3624):
+/// the next non-empty chunk starting at `from`, or an error to retry
+/// (`nano_server_storage::seglog::read_partition_chunk`).
+pub(crate) type ChunkReader = Arc<dyn Fn(u64, u64) -> std::io::Result<Vec<Event>> + Send + Sync>;
+
+/// A journal-backed run of the held suffix (#3624): the partition's events at
+/// positions `[from, to)`, plus the exporter-queue bytes their dropped batches
+/// were charged (released once the re-read events are exported).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct JournalRun {
+    from: u64,
+    to: u64,
+    bytes: u64,
+}
+
+/// One held entry, in channel order.
+enum Held {
+    /// A batch kept in memory.
+    Batch(ExportBatch),
+    /// Consecutive plain event batches dropped in favour of the journal.
+    Journal(JournalRun),
+}
+
+/// One released entry, in order.
+enum Ready {
+    Item(GateItem),
+    Journal(JournalRun),
+}
+
+/// Whether `batch` is a plain event batch with nothing but events to carry
+/// (#3624): only those may be dropped and re-read from the journal.
+fn plain_events(batch: &ExportBatch) -> bool {
+    batch.fence.is_none()
+        && batch.adopted_state.is_none()
+        && !batch.disable_correlation_gc
+        && batch.reseed_pending.is_none()
+        && !batch.events.is_empty()
+}
+
 /// What the gate hands the exporter loop next.
 pub(crate) enum GateItem {
     /// A held boot-tail segment released by a resume: redeliver it exactly
@@ -113,14 +161,20 @@ pub(crate) struct ExportingGate {
     /// Boot-tail events held by a hard pause (released first on resume).
     held_boot: Vec<Event>,
     /// Live batches held by a hard pause, in channel order.
-    held: VecDeque<ExportBatch>,
+    held: VecDeque<Held>,
+    /// Re-reads the journal for journal-backed runs (#3624); `None` keeps
+    /// every held batch in memory.
+    reader: Option<ChunkReader>,
+    /// Whether the current pause may still drop batches in favour of the
+    /// journal: cleared by a snapshot adoption marker held in the pause.
+    journal_backed: bool,
     /// Encoded bytes of `held_boot` and `held` (published to the held-bytes
     /// gauge), measured by [`events_bytes`].
     held_bytes: u64,
     /// The held-bytes level at which the next warning is logged.
     next_held_log: u64,
     /// Items released for export, in order.
-    ready: VecDeque<GateItem>,
+    ready: VecDeque<Ready>,
     /// Items ever pushed to / popped from `ready` (#3448): the items a resume
     /// released are delivered once `popped` reaches `release_mark`.
     pushed: u64,
@@ -175,6 +229,8 @@ impl ExportingGate {
             paused,
             held_boot: Vec::new(),
             held: VecDeque::new(),
+            reader: None,
+            journal_backed: true,
             held_bytes: 0,
             next_held_log: HELD_LOG_FLOOR,
             ready: VecDeque::new(),
@@ -184,6 +240,13 @@ impl ExportingGate {
             pause_revision: 0,
             signals,
         }
+    }
+
+    /// Re-reads the held suffix from the journal through `reader` (#3624)
+    /// instead of keeping its plain event batches in memory.
+    pub(crate) fn with_reader(mut self, reader: Option<ChunkReader>) -> Self {
+        self.reader = reader;
+        self
     }
 
     /// Whether the shard has a held suffix pending (#3448): a hard pause is
@@ -232,7 +295,11 @@ impl ExportingGate {
     }
 
     fn push_ready(&mut self, item: GateItem) {
-        self.ready.push_back(item);
+        self.push_ready_entry(Ready::Item(item));
+    }
+
+    fn push_ready_entry(&mut self, entry: Ready) {
+        self.ready.push_back(entry);
         self.pushed = self.pushed.saturating_add(1);
     }
 
@@ -363,9 +430,13 @@ impl ExportingGate {
                 let boot = std::mem::take(&mut self.held_boot);
                 self.push_ready(GateItem::Boot(boot));
             }
-            while let Some(b) = self.held.pop_front() {
-                self.push_ready(GateItem::Batch(b));
+            while let Some(h) = self.held.pop_front() {
+                self.push_ready_entry(match h {
+                    Held::Batch(b) => Ready::Item(GateItem::Batch(b)),
+                    Held::Journal(run) => Ready::Journal(run),
+                });
             }
+            self.journal_backed = true;
             self.release_mark = self.pushed;
             self.release_held_bytes();
         }
@@ -373,8 +444,34 @@ impl ExportingGate {
     }
 
     fn hold(&mut self, batch: ExportBatch) {
+        if let Some(position) = batch.position
+            && self.reader.is_some()
+            && self.journal_backed
+            && plain_events(&batch)
+        {
+            let start = position.saturating_sub(batch.events.len() as u64);
+            let bytes = u64::from(batch.bytes);
+            match self.held.back_mut() {
+                Some(Held::Journal(run)) if run.to == start => {
+                    run.to = position;
+                    run.bytes = run.bytes.saturating_add(bytes);
+                }
+                _ => self.held.push_back(Held::Journal(JournalRun {
+                    from: start,
+                    to: position,
+                    bytes,
+                })),
+            }
+            self.signals.set_held_suffix_pending(true);
+            return;
+        }
+        if batch.adopted_state.is_some() {
+            // The reseed re-bases the shard: keep the rest of this pause in
+            // memory rather than reason about positions across it.
+            self.journal_backed = false;
+        }
         let bytes = events_bytes(&batch.events);
-        self.held.push_back(batch);
+        self.held.push_back(Held::Batch(batch));
         self.account_held(bytes);
         self.signals.set_held_suffix_pending(true);
     }
@@ -410,18 +507,54 @@ impl ExportingGate {
         self.held_bytes
     }
 
-    /// The next released item, if one is ready.
+    /// The next released item, if one is ready. A journal-backed run is
+    /// re-read one chunk at a time; it is popped once fully delivered.
     pub(crate) fn pop(&mut self) -> Option<GateItem> {
-        let item = self.ready.pop_front()?;
-        self.popped = self.popped.saturating_add(1);
-        Some(item)
+        let run = match self.ready.front_mut()? {
+            Ready::Journal(run) => run,
+            Ready::Item(_) => {
+                let Some(Ready::Item(item)) = self.ready.pop_front() else {
+                    return None;
+                };
+                self.popped = self.popped.saturating_add(1);
+                return Some(item);
+            }
+        };
+        let events = match self.reader.as_ref() {
+            Some(reader) if run.from < run.to => read_chunk(reader.as_ref(), run.from, run.to),
+            _ => Vec::new(),
+        };
+        run.from = if events.is_empty() {
+            // Nothing left to read: release the queue charge only.
+            run.to
+        } else {
+            run.from.saturating_add(events.len() as u64)
+        };
+        // The run keeps its queue charge until its final chunk is read, so
+        // the queue cannot refill while the rest of the run is still pending.
+        let charge = if run.from >= run.to {
+            u32::try_from(run.bytes).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        run.bytes -= u64::from(charge);
+        let mut batch = ExportBatch::events(Arc::new(events), charge);
+        batch.position = Some(run.from);
+        if run.from >= run.to && run.bytes == 0 {
+            self.ready.pop_front();
+            self.popped = self.popped.saturating_add(1);
+        }
+        Some(GateItem::Batch(batch))
     }
 
     /// The next released item only when it is a live batch (the exporter
     /// merges consecutive batches; a released boot segment ends the merge).
+    /// A journal-backed run also ends it: each re-read chunk is exported on
+    /// its own before the next is read, so a long resumed run is never
+    /// accumulated in memory (#3624).
     pub(crate) fn pop_batch(&mut self) -> Option<ExportBatch> {
         match self.ready.front() {
-            Some(GateItem::Batch(_)) => match self.pop() {
+            Some(Ready::Item(GateItem::Batch(_))) => match self.pop() {
                 Some(GateItem::Batch(b)) => Some(b),
                 _ => None,
             },
@@ -469,6 +602,37 @@ impl ExportingGate {
             let batch = rx.try_recv().ok()?;
             self.intake(batch, sink);
         }
+    }
+}
+
+/// Re-reads the next chunk of `[from, to)`, retrying until it succeeds: the
+/// exporter must never skip events (see `retry_until_ok` in `main.rs`), and
+/// the compaction hold keeps the range on disk, so a failure is transient.
+fn read_chunk(
+    reader: &(dyn Fn(u64, u64) -> std::io::Result<Vec<Event>> + Send + Sync),
+    from: u64,
+    to: u64,
+) -> Vec<Event> {
+    let mut backoff = std::time::Duration::from_millis(5);
+    let mut attempt = 0u64;
+    loop {
+        match reader(from, to) {
+            Ok(events) if !events.is_empty() => return events,
+            Ok(_) => {}
+            Err(e) => {
+                attempt += 1;
+                if attempt == 1 || attempt.is_multiple_of(64) {
+                    tracing::warn!(
+                        attempt,
+                        from,
+                        to,
+                        "re-reading the paused export suffix from the journal failed ({e}); retrying"
+                    );
+                }
+            }
+        }
+        std::thread::sleep(backoff);
+        backoff = (backoff * 2).min(std::time::Duration::from_secs(1));
     }
 }
 
@@ -1057,5 +1221,200 @@ mod tests {
         assert!(gate.try_recv_batch(&rx, &sink).is_none());
         assert!(matches!(gate.recv(&rx, &sink), Some(GateItem::Boot(_))));
         assert!(gate.try_recv_batch(&rx, &sink).is_some());
+    }
+
+    // ---- #3624: the held suffix is journal-backed ----
+
+    /// #3624 review: the exporter loop merges `try_recv_batch` results into
+    /// one export, so a journal run must end that merge — every chunk of a
+    /// multi-chunk run is handed out by `recv` alone — and its queue charge
+    /// is released only with the final chunk.
+    #[test]
+    fn journal_run_chunks_are_never_merged_and_charge_the_last_chunk() {
+        let sink = Recorder::default();
+        let (_reads, reader) = journal(6, 2);
+        let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(positioned(1, 6, 60), &sink);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(phase(ExportingPhase::Exporting)).ok();
+        let mut sizes = Vec::new();
+        let mut charges = Vec::new();
+        while let Some(GateItem::Batch(first)) = gate.recv(&rx, &sink) {
+            if first
+                .events
+                .iter()
+                .all(|e| matches!(e, Event::ExportingPhaseSet { .. }))
+            {
+                continue;
+            }
+            if let Some(next) = gate.try_recv_batch(&rx, &sink) {
+                assert!(
+                    next.events
+                        .iter()
+                        .all(|e| matches!(e, Event::ExportingPhaseSet { .. })),
+                    "a journal chunk must not be merged with the next"
+                );
+            }
+            sizes.push(first.events.len());
+            charges.push(first.bytes);
+            if sizes.iter().sum::<usize>() == 6 {
+                break;
+            }
+        }
+        assert_eq!(sizes, vec![2, 2, 2]);
+        assert_eq!(charges, vec![0, 0, 60]);
+    }
+
+    /// A journal of `n` events `e1..=en` (position `i` holds `e{i+1}`) and a
+    /// reader over it that returns at most `chunk` events per call.
+    fn journal(n: u64, chunk: usize) -> (Arc<Mutex<u64>>, ChunkReader) {
+        let reads = Arc::new(Mutex::new(0u64));
+        let counter = reads.clone();
+        let reader: ChunkReader = Arc::new(move |from: u64, to: u64| {
+            *counter.lock().unwrap_or_else(|e| e.into_inner()) += 1;
+            if to > n || from >= to {
+                return Err(std::io::Error::other("out of range"));
+            }
+            Ok((from..to).take(chunk).map(|i| marker(i + 1)).collect())
+        });
+        (reads, reader)
+    }
+
+    /// A plain batch of `e{first}..=e{last}` stamped with its journal end
+    /// position (`last`) and a queue charge of `bytes`.
+    fn positioned(first: u64, last: u64, bytes: u32) -> ExportBatch {
+        let mut b = ExportBatch::events(Arc::new((first..=last).map(marker).collect()), bytes);
+        b.position = Some(last);
+        b
+    }
+
+    fn fence() -> (ExportBatch, tokio::sync::oneshot::Receiver<()>) {
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        let mut b = ExportBatch::events(Arc::new(Vec::new()), 0);
+        b.fence = Some(tx);
+        (b, rx)
+    }
+
+    /// Every popped item as its event labels (`fence` for a fence marker,
+    /// `adopted` for an adoption marker), plus the total queue charge.
+    fn drain_events(gate: &mut ExportingGate) -> (Vec<String>, u64) {
+        let mut out = Vec::new();
+        let mut bytes = 0u64;
+        while let Some(item) = gate.pop() {
+            let GateItem::Batch(b) = item else {
+                out.push("boot".into());
+                continue;
+            };
+            bytes += u64::from(b.bytes);
+            if b.fence.is_some() {
+                out.push("fence".into());
+            }
+            if b.adopted_state.is_some() {
+                out.push("adopted".into());
+            }
+            for e in b.events.iter() {
+                out.push(match e {
+                    Event::ExportingPhaseSet { phase, .. } => format!("{phase:?}"),
+                    Event::JobLockExpired { job_key, .. } => format!("e{job_key}"),
+                    _ => "?".into(),
+                });
+            }
+        }
+        (out, bytes)
+    }
+
+    fn strings(v: &[&str]) -> Vec<String> {
+        v.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    /// RED for #3624: a hard pause keeps only position ranges for plain
+    /// event batches the journal can re-read, so the held bytes stay at zero
+    /// however long the pause runs, and a resume re-reads them in order —
+    /// interleaved with the control markers held in memory around them.
+    #[test]
+    fn hard_pause_holds_positioned_batches_as_journal_ranges() {
+        let sink = Recorder::default();
+        let (reads, reader) = journal(8, 2);
+        let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
+        gate.intake(positioned(1, 1, 10), &sink);
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(positioned(2, 2, 10), &sink);
+        gate.intake(positioned(3, 5, 30), &sink);
+        let (f, mut fence_rx) = fence();
+        gate.intake(f, &sink);
+        gate.intake(positioned(6, 7, 20), &sink);
+        assert_eq!(gate.held_bytes(), 0, "nothing held in memory");
+        assert_eq!(gate.held.len(), 3, "two journal runs around the fence");
+        assert_eq!(drain_events(&mut gate).0, strings(&["e1", "Paused"]));
+        assert!(gate.held_suffix_pending());
+
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        gate.intake(positioned(8, 8, 10), &sink);
+        let (order, bytes) = drain_events(&mut gate);
+        assert_eq!(
+            order,
+            strings(&[
+                "e2",
+                "e3",
+                "e4",
+                "e5",
+                "fence",
+                "e6",
+                "e7",
+                "Exporting",
+                "e8"
+            ])
+        );
+        assert_eq!(bytes, 70, "the dropped batches' queue charge is released");
+        assert!(*reads.lock().unwrap_or_else(|e| e.into_inner()) >= 3);
+        assert!(!gate.held_suffix_pending());
+        assert!(
+            fence_rx.try_recv().is_err(),
+            "the fence is still owned by the exporter"
+        );
+    }
+
+    /// Without a reader (in-memory / legacy journals) and for batches with
+    /// no position, the held suffix stays in memory as before.
+    #[test]
+    fn unpositioned_or_readerless_batches_stay_in_memory() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(positioned(1, 1, 0), &sink);
+        assert!(gate.held_bytes() > 0);
+
+        let (_, reader) = journal(4, 4);
+        let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(plain(1), &sink);
+        assert!(gate.held_bytes() > 0);
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        assert_eq!(gate.held_bytes(), 0);
+    }
+
+    /// A snapshot adoption held in a pause re-bases the shard: every batch
+    /// after it in that pause is held in memory, and the next pause is
+    /// journal-backed again.
+    #[test]
+    fn adoption_inside_a_pause_keeps_the_rest_of_it_in_memory() {
+        let sink = Recorder::default();
+        let (_, reader) = journal(8, 8);
+        let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(positioned(1, 2, 0), &sink);
+        assert_eq!(gate.held_bytes(), 0);
+        gate.intake(adopted(ExportingPhase::Paused), &sink);
+        gate.intake(positioned(3, 3, 0), &sink);
+        assert!(gate.held_bytes() > 0, "held in memory after the adoption");
+        gate.intake(phase(ExportingPhase::Exporting), &sink);
+        assert_eq!(
+            drain_events(&mut gate).0,
+            strings(&["Paused", "e1", "e2", "adopted", "e3", "Exporting"])
+        );
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(positioned(4, 4, 0), &sink);
+        assert_eq!(gate.held_bytes(), 0, "journal-backed again");
     }
 }

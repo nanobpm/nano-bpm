@@ -109,6 +109,14 @@ pub struct ExportBatch {
     /// its reconcile committed. `None` for an in-memory journal (nothing to
     /// recover across a restart) and on every other batch.
     pub reseed_pending: Option<std::path::PathBuf>,
+    /// #3624: the partition's cumulative journal event count at the END of
+    /// this batch (its events occupy `[position - events.len(), position)` of
+    /// the partition's demultiplexed log). Stamped only on a segmented
+    /// journal — by the shared multi-partition writer, and by `persist()` on
+    /// a single-partition one — whose log a hard-paused exporter can re-read
+    /// ([`crate::seglog::read_partition_chunk`]) instead of holding the batch
+    /// in memory. `None` on every other path and on markers.
+    pub position: Option<u64>,
 }
 
 impl ExportBatch {
@@ -121,6 +129,7 @@ impl ExportBatch {
             disable_correlation_gc: false,
             adopted_state: None,
             reseed_pending: None,
+            position: None,
         }
     }
 
@@ -133,6 +142,7 @@ impl ExportBatch {
             disable_correlation_gc: false,
             adopted_state: None,
             reseed_pending: None,
+            position: None,
         }
     }
 
@@ -150,6 +160,7 @@ impl ExportBatch {
             disable_correlation_gc: true,
             adopted_state: Some(state),
             reseed_pending,
+            position: None,
         }
     }
 }
@@ -718,6 +729,13 @@ pub struct Journal {
     /// `persist()` does not double-project. `None` for every other path (which
     /// forward from `persist()`).
     shared_exporter: Option<ExporterCell>,
+    /// #3624: the journal end position of the last batch forwarded from
+    /// `persist()`, for a single-partition segmented journal: the stamp
+    /// ([`ExportBatch::position`]) a hard-paused exporter re-reads its held
+    /// suffix by. Seeded from the log's event count when the exporter is
+    /// wired; `None` on every other path, and dropped for good once a
+    /// snapshot adoption re-bases the log.
+    export_position: Option<u64>,
     /// `true` when the journal started with no prior log, so the host knows it
     /// should seed any initial deployments.
     fresh: bool,
@@ -1225,6 +1243,7 @@ fn forward_shared_export(
     partition: u64,
     events_arc: Option<Arc<Vec<Event>>>,
     bytes: u32,
+    position: Option<u64>,
 ) {
     let Some(events) = events_arc else { return };
     if events.is_empty() {
@@ -1243,10 +1262,33 @@ fn forward_shared_export(
         // never lags behind a queue the exporter has not yet drained; the
         // exporter subtracts the same amount once the batch is projected.
         queued.fetch_add(bytes as u64, Ordering::Relaxed);
-        let _ = tx.send(ExportBatch::events(events, bytes));
+        let mut batch = ExportBatch::events(events, bytes);
+        batch.position = position;
+        let _ = tx.send(batch);
     } else {
         debug_assert!(false, "shared write before exporter was set for partition");
     }
+}
+
+/// Each partition's cumulative journal event count at the START of a group
+/// commit whose per-partition event counts are `deltas`, read after the
+/// writer advanced the totals by them (#3624). Empty on the single-partition
+/// path, which tracks no per-partition counts.
+fn batch_start_positions(shared: &crate::seglog::SegShared, deltas: &[u64]) -> Vec<u64> {
+    shared
+        .per_partition_total
+        .iter()
+        .zip(deltas)
+        .map(|(total, delta)| total.load(Ordering::Acquire).saturating_sub(*delta))
+        .collect()
+}
+
+/// Advances `partition`'s running count by one write's `events` and returns
+/// the write's end position (#3624), `None` when the partition is untracked.
+fn next_position(positions: &mut [u64], partition: u64, events: usize) -> Option<u64> {
+    let slot = positions.get_mut(usize::try_from(partition).ok()?)?;
+    *slot = slot.saturating_add(events as u64);
+    Some(*slot)
 }
 
 /// Forwards an ordered exporter marker (a projection fence #2395, a snapshot
@@ -1387,7 +1429,9 @@ fn writer_loop(
             crate::metrics::journal_inflight_sub(buf.len());
 
             enter_writer_stage(WriterStage::Ack);
+            let mut positions = batch_start_positions(seg.shared(), &deltas);
             for req in batch {
+                let position = next_position(&mut positions, req.partition, req.events);
                 // The receiver is gone for fire-and-forget writes (the background
                 // tick and startup seeding never await their commit); that's fine.
                 let _ = req.ack.send(());
@@ -1397,7 +1441,13 @@ fn writer_loop(
                 // in-memory / legacy). The serialized size (`req.bytes.len()`) is
                 // the exporter-queue byte estimate for backpressure accounting.
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
-                forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
+                forward_shared_export(
+                    &exporter,
+                    req.partition,
+                    req.events_arc,
+                    export_bytes,
+                    position,
+                );
                 forward_shared_marker(&exporter, req.partition, req.marker);
             }
 
@@ -1615,10 +1665,18 @@ fn writer_loop_async(
             crate::metrics::inflight_sub(batch.len());
             crate::metrics::journal_inflight_sub(buf.len());
             enter_writer_stage(WriterStage::Ack);
+            let mut positions = batch_start_positions(seg.shared(), &deltas);
             for req in batch {
                 let _ = req.ack.send(());
+                let position = next_position(&mut positions, req.partition, req.events);
                 let export_bytes = req.bytes.len().min(u32::MAX as usize) as u32;
-                forward_shared_export(&exporter, req.partition, req.events_arc, export_bytes);
+                forward_shared_export(
+                    &exporter,
+                    req.partition,
+                    req.events_arc,
+                    export_bytes,
+                    position,
+                );
                 forward_shared_marker(&exporter, req.partition, req.marker);
             }
 
@@ -1949,6 +2007,7 @@ impl Journal {
             seg: None,
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh: true,
             spill: None,
             cold: None,
@@ -2003,6 +2062,7 @@ impl Journal {
             seg: None,
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh: false,
             spill: None,
             cold: None,
@@ -2250,6 +2310,8 @@ impl Journal {
         self.evict_completed_retaining_cold_parents();
         let marker = pending.clone();
         if let Some(state) = adopted {
+            // #3624: the adoption re-bases the log; stop stamping positions.
+            self.export_position = None;
             let _ = self.enqueue_export_marker(ExportBatch::snapshot_adopted(state, pending));
         }
         // #1608: a report whose supersede is DURABLE survives the adoption —
@@ -2441,6 +2503,7 @@ impl Journal {
             seg: None,
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
@@ -2504,6 +2567,7 @@ impl Journal {
             seg: Some(shared),
             exporter: None,
             shared_exporter: None,
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
@@ -2575,6 +2639,7 @@ impl Journal {
             seg: shared.seg.clone(),
             exporter: None,
             shared_exporter: shared.exporter.clone(),
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
@@ -2640,6 +2705,7 @@ impl Journal {
             seg: shared.seg.clone(),
             exporter: None,
             shared_exporter: shared.exporter.clone(),
+            export_position: None,
             fresh,
             spill: None,
             cold: None,
@@ -4612,7 +4678,26 @@ impl Journal {
                 .insert(self.partition_id, (exporter, queued));
         } else {
             self.exporter = Some(exporter);
+            // #3624: a single-partition segmented log is re-readable by
+            // absolute position; every event it journals is forwarded here.
+            self.export_position = match (&self.seg, &self.writer) {
+                (Some(seg), Some(_)) if seg.partitions() == 0 => {
+                    Some(seg.total_events.load(Ordering::Acquire))
+                }
+                _ => None,
+            };
         }
+    }
+
+    /// The batch `persist()` forwards for `events` (#3624: stamped with its
+    /// end position on a single-partition segmented journal).
+    fn local_export_batch(&mut self, events: &Arc<Vec<Event>>) -> ExportBatch {
+        let mut batch = ExportBatch::events(Arc::clone(events), 0);
+        if let Some(position) = self.export_position.as_mut() {
+            *position = position.saturating_add(events.len() as u64);
+            batch.position = Some(*position);
+        }
+        batch
     }
 
     /// Evicts a batch of completed instances in a single pass over hot state.
@@ -4983,11 +5068,14 @@ impl Journal {
         // `set_exporter`), so `exported_position` stays a true global prefix
         // across partitions. Forwarding here too would double-project.
         let shared_backed = self.shared_exporter.is_some();
-        if !shared_backed && let Some(exporter) = self.exporter.as_ref() {
+        if !shared_backed && self.exporter.is_some() {
             // Non-shared path (in-memory / legacy single-file): forward with a
             // zero byte estimate — this path has no exporter-queue backpressure
             // gauge, so it never accounts (and never sheds) here.
-            let _ = exporter.send(ExportBatch::events(Arc::clone(events), 0));
+            let batch = self.local_export_batch(events);
+            if let Some(exporter) = self.exporter.as_ref() {
+                let _ = exporter.send(batch);
+            }
         }
 
         let Some(bytes) = framed else {
@@ -5339,8 +5427,11 @@ impl Journal {
                 events.len() as u64,
                 compress,
             )?;
-            if !shared_backed && let Some(exporter) = self.exporter.as_ref() {
-                let _ = exporter.send(ExportBatch::events(Arc::clone(&events), 0));
+            if !shared_backed && self.exporter.is_some() {
+                let batch = self.local_export_batch(&events);
+                if let Some(exporter) = self.exporter.as_ref() {
+                    let _ = exporter.send(batch);
+                }
             }
             self.send_write(frame, &events, shared_backed)
         } else {
@@ -8936,7 +9027,13 @@ mod tests {
 
         let events = std::sync::Arc::new(vec![Event::ProcessInstanceCompleted { instance_key: 7 }]);
         let bytes: u32 = 42;
-        forward_shared_export(&Some(cell), 0, Some(std::sync::Arc::clone(&events)), bytes);
+        forward_shared_export(
+            &Some(cell),
+            0,
+            Some(std::sync::Arc::clone(&events)),
+            bytes,
+            None,
+        );
 
         let batch = rx
             .try_recv()
