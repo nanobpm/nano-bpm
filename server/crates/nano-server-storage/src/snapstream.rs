@@ -433,6 +433,18 @@ fn promote_snapshot_with(
             let _ = std::fs::remove_file(tmp);
             return Err(e);
         }
+        // A copy fallback's bytes are not durable yet: sync them before the
+        // rename below can make `prev` the only copy of the old checkpoint
+        // (a rollback renames it back over `path`).
+        if let Err(e) = std::fs::OpenOptions::new()
+            .write(true)
+            .open(&prev)
+            .and_then(|f| f.sync_all())
+        {
+            let _ = std::fs::remove_file(&prev);
+            let _ = std::fs::remove_file(tmp);
+            return Err(e);
+        }
     }
     if let Err(e) = std::fs::rename(tmp, path) {
         if preexisting {
