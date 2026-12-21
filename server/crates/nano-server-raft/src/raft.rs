@@ -2255,12 +2255,6 @@ impl tokio::io::AsyncSeek for SnapshotFile {
 struct StoredSnapshot {
     meta: SnapshotMeta<NodeId, BasicNode>,
     path: PathBuf,
-    /// The `subscription-process-id-v1` latch this replica carried over an
-    /// installed pre-latch snapshot (#3927 review). The `.bin` is persisted
-    /// unchanged, so without this a restart after the covered log is
-    /// compacted would boot from the latch-less body and lose the
-    /// requirement. Boot restore ORs it into the decoded snapshot.
-    subscription_process_id_latched: bool,
 }
 
 /// The durable pointer to a partition's current snapshot, persisted next to the
@@ -2290,10 +2284,47 @@ struct PersistedSnapshotPtr {
     last_log_id: Option<LogId<NodeId>>,
     last_membership: StoredMembership<NodeId, BasicNode>,
     snapshot_id: String,
-    /// See [`StoredSnapshot::subscription_process_id_latched`]. Defaults to
-    /// `false` so a pointer written before #3927 still decodes.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    subscription_process_id_latched: bool,
+}
+
+/// Re-serializes an installed snapshot body at `path` (fsync'd, replaced
+/// atomically by the streaming writer) after this replica amended its state
+/// (#3927 review: a carried `subscription-process-id-v1` latch). The header is
+/// stamped at the format the amended state requires, exactly as a locally
+/// built Raft snapshot is, so the body this replica forwards is self-describing.
+fn rewrite_installed_snapshot_body(
+    path: &Path,
+    covered: u64,
+    body: nanobpmn_engine_core::EngineSnapshot,
+) -> std::io::Result<()> {
+    let header = nano_server_storage::seglog::snapshot_envelope_header_line(
+        path.parent().unwrap_or_else(|| Path::new(".")),
+        body.state.snapshot_format_version(),
+    )?;
+    let (control, instances) =
+        nano_server_storage::snapstream::StreamingCapture::deferred(body).into_parts();
+    nano_server_storage::snapstream::write_streaming_snapshot(
+        nano_server_storage::snapstream::StreamWrite {
+            path,
+            header_line: &header,
+            covered_events: covered,
+            base_id: None,
+            control,
+            instances,
+            cold: &[],
+            read_cold: |_key| {
+                Err(std::io::Error::other(
+                    "an installed snapshot body has no cold tier",
+                ))
+            },
+            // The installed body is self-contained: nothing is spilled.
+            resolve_spilled: |_snap| Ok(()),
+            control_only: false,
+        },
+    )?;
+    if let Ok(f) = std::fs::File::open(path) {
+        let _ = f.sync_all();
+    }
+    Ok(())
 }
 
 fn snapshot_ptr_path(dir: &Path) -> PathBuf {
@@ -2584,7 +2615,6 @@ fn write_snapshot_ptr(dir: &Path, stored: &StoredSnapshot) -> std::io::Result<()
         last_log_id: stored.meta.last_log_id,
         last_membership: stored.meta.last_membership.clone(),
         snapshot_id: stored.meta.snapshot_id.clone(),
-        subscription_process_id_latched: stored.subscription_process_id_latched,
     };
     let bytes = serde_json::to_vec(&ptr)
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
@@ -2618,7 +2648,6 @@ fn read_snapshot_ptr(dir: &Path) -> Option<StoredSnapshot> {
             snapshot_id: ptr.snapshot_id,
         },
         path,
-        subscription_process_id_latched: ptr.subscription_process_id_latched,
     })
 }
 
@@ -3190,26 +3219,17 @@ impl PartitionStateMachine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match guard.as_ref() {
-                Some(s) => (
-                    s.path.clone(),
-                    s.meta.clone(),
-                    s.subscription_process_id_latched,
-                ),
+                Some(s) => (s.path.clone(), s.meta.clone()),
                 None => return Ok(()),
             }
         };
-        let (path, meta, latched) = path;
-        let mut captured: nanobpmn_engine_core::EngineSnapshot =
+        let (path, meta) = path;
+        let captured: nanobpmn_engine_core::EngineSnapshot =
             tokio::task::spawn_blocking(move || -> std::io::Result<_> {
                 let f = std::fs::File::open(&path)?;
                 nano_server_storage::snapstream::read_streaming_engine_snapshot_from(f)
             })
             .await??;
-        // The latch the install carried over a pre-latch snapshot (#3927
-        // review) is recorded on the durable pointer, not in the `.bin`.
-        if latched {
-            captured.state.subscription_process_id_latched = true;
-        }
         self.adopt_engine_snapshot(captured, &meta).await
     }
 
@@ -3524,7 +3544,7 @@ impl PartitionStateMachine {
         // flight before it is folded into the rebuilt state. openraft leaves the
         // write cursor at the end, so rewind first.
         let std_file = file.into_std().await;
-        let captured: nanobpmn_engine_core::EngineSnapshot = tokio::task::spawn_blocking(
+        let mut captured: nanobpmn_engine_core::EngineSnapshot = tokio::task::spawn_blocking(
             move || -> std::io::Result<nanobpmn_engine_core::EngineSnapshot> {
                 use std::io::Seek;
                 let mut f = std_file;
@@ -3575,12 +3595,37 @@ impl PartitionStateMachine {
         // permit, a different lock domain that must never be held together
         // with the publication lock.
         // #3927 review: the latch this replica must carry over the installed
-        // body, persisted with the pointer so a restart keeps it.
+        // body. It is written INTO the published `.bin` (re-serialized before
+        // publication), so the one body this replica holds is the truth for a
+        // local restart AND for every snapshot it later forwards as leader
+        // (`get_current_snapshot` streams this file): no side record that a
+        // forwarded snapshot could drop.
         let carry_latch = !captured.state.subscription_process_id_latched
             && self
                 .engine
                 .with(|journal| journal.subscription_process_id_latch_to_carry())
                 .await;
+        if carry_latch {
+            captured.state.subscription_process_id_latched = true;
+            let _in_flight_tmp = InFlightSnapshot::register(
+                &self.in_flight_snapshots,
+                &current_path.with_extension("tmp"),
+            );
+            let body = captured.clone();
+            let write_path = current_path.clone();
+            let covered = meta.last_log_id.map(|l| l.index).unwrap_or(0);
+            let rewritten = tokio::task::spawn_blocking(move || {
+                rewrite_installed_snapshot_body(&write_path, covered, body)
+            })
+            .await
+            .map_err(|e| {
+                StorageIOError::write_snapshot(Some(meta.signature()), &std::io::Error::other(e))
+            })?;
+            if let Err(e) = rewritten {
+                let _ = std::fs::remove_file(&current_path);
+                return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
+            }
+        }
         let publish_guard: SnapshotPublishGuard = self.engine.snapshot_publish_lock().await;
         // A latched divergence (#1664 review) refuses publication under the
         // lock the latch is set under: never publish onto a diverged member.
@@ -3602,7 +3647,6 @@ impl PartitionStateMachine {
         let stored = StoredSnapshot {
             meta: meta.clone(),
             path: current_path,
-            subscription_process_id_latched: carry_latch,
         };
         write_snapshot_ptr(&self.snapshot_dir, &stored)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
@@ -4029,8 +4073,6 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         let stored = StoredSnapshot {
             meta: meta.clone(),
             path: path.clone(),
-            // A locally built body carries its own latch.
-            subscription_process_id_latched: false,
         };
         write_snapshot_ptr(&self.sm.snapshot_dir, &stored)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
@@ -12667,9 +12709,10 @@ mod tests {
 
     /// #3927 review: a replica that recorded the `subscription-process-id-v1`
     /// latch and installs a pre-latch (v0.27.0) leader's snapshot persists the
-    /// received body unchanged, so the latch must survive a RESTART that
-    /// restores from that snapshot (the covered log compacted away) — not only
-    /// in memory. The durable pointer records it; boot restore re-applies it.
+    /// latch must survive a RESTART that restores from that snapshot (the
+    /// covered log compacted away) — not only in memory — AND every snapshot
+    /// this replica later forwards as leader: the install rewrites the body
+    /// with the latch, so a fresh receiver of the forwarded body gets it too.
     #[tokio::test]
     async fn installed_legacy_snapshot_keeps_the_subscription_latch_across_restart() {
         // Leader: a pre-latch state.
@@ -12739,6 +12782,71 @@ mod tests {
                 .with(|j| j.state().subscription_process_id_latched)
                 .await,
             "a restart from the installed legacy snapshot must keep the latch"
+        );
+
+        // Forward: this replica becomes leader and ships its current snapshot
+        // to a FRESH receiver with no latch of its own. The forwarded body
+        // must carry the latch itself.
+        let fwd = dst_sm
+            .get_current_snapshot()
+            .await
+            .expect("current snapshot")
+            .expect("a published snapshot");
+        let mut fwd_reader = fwd.snapshot;
+        let mut fwd_bytes = Vec::new();
+        {
+            use tokio::io::AsyncReadExt;
+            fwd_reader
+                .read_to_end(&mut fwd_bytes)
+                .await
+                .expect("read forwarded body");
+        }
+        let fwd_body: nanobpmn_engine_core::EngineSnapshot =
+            nano_server_storage::snapstream::read_streaming_engine_snapshot_from(
+                std::io::Cursor::new(&fwd_bytes),
+            )
+            .expect("decode forwarded body");
+        assert!(
+            fwd_body.state.subscription_process_id_latched,
+            "the forwarded snapshot body carries the latch"
+        );
+        let fresh = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        let mut fresh_sm: Arc<PartitionStateMachine> =
+            Arc::new(PartitionStateMachine::new_temp(fresh.clone(), 0).expect("snapshot dir"));
+        let mut fresh_received = fresh_sm
+            .begin_receiving_snapshot()
+            .await
+            .expect("begin receiving");
+        {
+            use tokio::io::AsyncWriteExt;
+            fresh_received
+                .write_all(&fwd_bytes)
+                .await
+                .expect("write body");
+            fresh_received.flush().await.expect("flush body");
+        }
+        fresh_sm
+            .install_snapshot(&fwd.meta, fresh_received)
+            .await
+            .expect("fresh install");
+        assert!(
+            fresh
+                .with(|j| j.state().subscription_process_id_latched)
+                .await,
+            "a fresh receiver of the forwarded snapshot gets the latch"
+        );
+        let fresh_restarted = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+        fresh_sm
+            .new_continuation_for_test(fresh_restarted.clone())
+            .expect("reopen snapshot dir")
+            .restore_from_current_snapshot()
+            .await
+            .expect("fresh boot restore");
+        assert!(
+            fresh_restarted
+                .with(|j| j.state().subscription_process_id_latched)
+                .await,
+            "the fresh receiver keeps the latch across its own restart"
         );
     }
 
@@ -13082,7 +13190,6 @@ mod tests {
                         snapshot_id: "test-snap".to_string(),
                     },
                     path: bin,
-                    subscription_process_id_latched: false,
                 };
                 write_snapshot_ptr(&snap_dir, &stored).expect("write snapshot ptr");
             }
