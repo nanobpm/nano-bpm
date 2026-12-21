@@ -11,6 +11,7 @@
 //! page walks O(page) index entries. The partial-index predicates are spelled
 //! exactly as the reader's open-row predicates (pinned by a test).
 
+use crate::query::testing::QueryShape;
 use crate::query::{ColumnType, FieldDecl, IndexDecl, Op, ResourceDecl};
 
 /// Operators every agent-instance filter field pushes into SQL: the REST
@@ -117,6 +118,56 @@ macro_rules! agent_index {
     };
 }
 
+/// An agent-instance date-sort index for a descending sort: the date
+/// descending, then the ascending unsigned key the compiler breaks ties by
+/// (the `row_order` contract), so a DESC page walks this index forwards and
+/// a DESC `searchBefore` walks it backwards, both without a temp sort (#3887).
+macro_rules! agent_desc_index {
+    ($name:literal, $($lead:literal),*; $date:literal) => {
+        IndexDecl {
+            name: $name,
+            table: "agent_instances",
+            columns: &[$($lead,)* concat!($date, " DESC"), "(agent_instance_key < 0)", "agent_instance_key"],
+            where_clause: None,
+        }
+    };
+}
+
+/// A shape admitted for agent instances (#3887): `filter` `$eq`, sorted by
+/// `sort` in both directions.
+const fn admit(filter: Option<&'static str>, sort: &'static str, descending: bool) -> QueryShape {
+    QueryShape {
+        filter,
+        sort: Some(sort),
+        descending,
+    }
+}
+
+/// The filter × sort shapes agent instances admit beyond the single-field
+/// ones every `INDEXES` entry already serves: both date sorts descending,
+/// and each date sort in both directions under a `$eq` on a low-cardinality
+/// filter (`status`, `agentDefinitionKey`, `tenantId`), where one filter
+/// value can match most rows. Each is served by an index below with no temp
+/// sort; the plan guard in `resources/mod.rs` pins it. Shapes on
+/// high-cardinality filters (process instance, root, definition) match few
+/// rows and stay in the guard's ratchet.
+pub const ADMITTED_SHAPES: &[QueryShape] = &[
+    admit(None, "creationDate", true),
+    admit(None, "lastUpdatedDate", true),
+    admit(Some("status"), "creationDate", false),
+    admit(Some("status"), "creationDate", true),
+    admit(Some("status"), "lastUpdatedDate", false),
+    admit(Some("status"), "lastUpdatedDate", true),
+    admit(Some("agentDefinitionKey"), "creationDate", false),
+    admit(Some("agentDefinitionKey"), "creationDate", true),
+    admit(Some("agentDefinitionKey"), "lastUpdatedDate", false),
+    admit(Some("agentDefinitionKey"), "lastUpdatedDate", true),
+    admit(Some("tenantId"), "creationDate", false),
+    admit(Some("tenantId"), "creationDate", true),
+    admit(Some("tenantId"), "lastUpdatedDate", false),
+    admit(Some("tenantId"), "lastUpdatedDate", true),
+];
+
 /// Indexes the family's fields need; applied idempotently at store open.
 pub const INDEXES: &[IndexDecl] = &[
     agent_index!("qx_agent_instances_key_order",),
@@ -138,6 +189,45 @@ pub const INDEXES: &[IndexDecl] = &[
     agent_index!("qx_agent_instances_tenant", "tenant_id"),
     agent_index!("qx_agent_instances_created", "creation_date_ms"),
     agent_index!("qx_agent_instances_updated", "last_updated_date_ms"),
+    // `ADMITTED_SHAPES` (#3887).
+    agent_desc_index!("qx_agent_instances_created_desc", ; "creation_date_ms"),
+    agent_desc_index!("qx_agent_instances_updated_desc", ; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_status_created",
+        "status",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_status_created_desc", "status"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_status_updated",
+        "status",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_status_updated_desc", "status"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_definition_created",
+        "agent_definition_key",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_definition_created_desc", "agent_definition_key"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_definition_updated",
+        "agent_definition_key",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_definition_updated_desc", "agent_definition_key"; "last_updated_date_ms"),
+    agent_index!(
+        "qx_agent_instances_tenant_created",
+        "tenant_id",
+        "creation_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_tenant_created_desc", "tenant_id"; "creation_date_ms"),
+    agent_index!(
+        "qx_agent_instances_tenant_updated",
+        "tenant_id",
+        "last_updated_date_ms"
+    ),
+    agent_desc_index!("qx_agent_instances_tenant_updated_desc", "tenant_id"; "last_updated_date_ms"),
     IndexDecl {
         name: "qx_jobs_open_wait_order",
         table: "jobs",
