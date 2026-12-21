@@ -4870,7 +4870,7 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
         // loudly rather than serve a stale read model.
         // #2589: a pending adoption's full snapshot state is restored, and the
         // cursor raised to its fence, before the tail replays.
-        if let Err(e) = seglog::restore_pending_reseeds_before_tail(
+        match seglog::restore_pending_reseeds_before_tail(
             shard,
             &recovery.shared.dir,
             *pid,
@@ -4878,7 +4878,10 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
             &p_events,
             route,
         ) {
-            panic!("failed to restore an adopted snapshot on read-model shard {pid}: {e}")
+            Ok(phases) => read_model.stage_boot_phases(*pid, phases),
+            Err(e) => {
+                panic!("failed to restore an adopted snapshot on read-model shard {pid}: {e}")
+            }
         }
         match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route) {
             Ok(tail) => read_model.stage_boot_redelivery(*pid, tail),
@@ -5273,6 +5276,10 @@ fn build_server(
     let shards = store.shards();
     let mut boot_tails: std::collections::HashMap<u64, Vec<Event>> =
         std::collections::HashMap::with_capacity(shards.len());
+    let mut boot_phases: std::collections::HashMap<
+        u64,
+        nano_server_storage::readstore::BootPhases,
+    > = std::collections::HashMap::with_capacity(shards.len());
     let mut senders: std::collections::HashMap<u64, (mpsc::Sender<ExportBatch>, Arc<AtomicU64>)> =
         std::collections::HashMap::with_capacity(shards.len());
     let mut pending: Vec<ShardChannel> = Vec::with_capacity(shards.len());
@@ -5289,6 +5296,7 @@ fn build_server(
         gauges.insert(pid, queued.clone());
         senders.insert(pid, (tx, queued.clone()));
         boot_tails.insert(pid, store.take_boot_redelivery(pid));
+        boot_phases.insert(pid, store.take_boot_phases(pid));
         pending.push((pid, shard, rx, queued));
     }
     // #2634: each partition's engine live set after replay, used (remote mode
@@ -5532,6 +5540,7 @@ fn build_server(
             );
         }
         let boot_tail = boot_tails.remove(&pid).unwrap_or_default();
+        let boot_tail_phases = boot_phases.remove(&pid).unwrap_or_default();
         let active_seed = active_seeds.remove(&pid).unwrap_or_default();
         let (sink, remote_index) = exporter_mode.build_sink(pid, shard, active_seed);
         if let Some(index) = remote_index {
@@ -5548,6 +5557,7 @@ fn build_server(
         spawn_exporter(
             pid,
             boot_tail,
+            boot_tail_phases,
             gauge_plan.apply_boot_delta,
             rx,
             sink,
@@ -5965,6 +5975,7 @@ fn retry_until_ok<T, E>(
 fn spawn_exporter(
     partition: u64,
     boot_tail: Vec<Event>,
+    boot_tail_phases: nano_server_storage::readstore::BootPhases,
     apply_boot_delta: bool,
     rx: mpsc::Receiver<ExportBatch>,
     store: Arc<dyn ProjectionSink>,
@@ -6013,7 +6024,9 @@ fn spawn_exporter(
                     retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
                 }
             };
-            let boot_now = gate.boot(boot_tail, store.as_ref());
+            // #3430 review: a pending adoption's phase applies at its fence
+            // inside the tail, after the pre-fence phase events.
+            let boot_now = gate.boot_with_phases(boot_tail, &boot_tail_phases, store.as_ref());
             deliver_boot(boot_now, &mut since_prune);
             // #2634 review: only now may the reconcile sweep inspect this
             // sink's in-flight index (it held tail-completed keys until here).
@@ -42630,7 +42643,7 @@ async fn main() {
                     // #2589: a pending adoption's full snapshot state is
                     // restored, and the cursor raised to its fence, before
                     // the tail replays.
-                    if let Err(e) = seglog::restore_pending_reseeds_before_tail(
+                    match seglog::restore_pending_reseeds_before_tail(
                         &shard,
                         &dir,
                         journal.partition_id(),
@@ -42638,7 +42651,10 @@ async fn main() {
                         &surviving,
                         ReadExporterCfg::from_env().tail_route(),
                     ) {
-                        panic!("failed to restore an adopted snapshot on the read model: {e}");
+                        Ok(phases) => read_model.stage_boot_phases(0, phases),
+                        Err(e) => {
+                            panic!("failed to restore an adopted snapshot on the read model: {e}")
+                        }
                     }
                     match seglog::catch_up_shard(
                         &shard,

@@ -172,10 +172,28 @@ impl ExportingGate {
 
     /// Applies the boot tail: returns the events to redeliver now (everything
     /// up to the first hard pause still in effect) and holds the rest.
+    #[cfg(test)]
     pub(crate) fn boot(&mut self, tail: Vec<Event>, sink: &dyn ProjectionSink) -> Vec<Event> {
+        self.boot_with_phases(tail, &[], sink)
+    }
+
+    /// [`Self::boot`] with phase changes that no tail event carries (#3430
+    /// review): each `(offset, phase)` applies `phase` just before the tail
+    /// event at `offset` (at the end when `offset >= tail.len()`), exactly as
+    /// an `ExportingPhaseSet` event there would. A pending snapshot adoption
+    /// whose fence lies inside a redelivered tail uses this to carry the
+    /// adopted phase through the gate at its fence, after the pre-fence phase
+    /// events and before every event past it. `phases` is in offset order.
+    pub(crate) fn boot_with_phases(
+        &mut self,
+        tail: Vec<Event>,
+        phases: &[(usize, ExportingPhase)],
+        sink: &dyn ProjectionSink,
+    ) -> Vec<Event> {
         // Fast path: nothing to hold or record, so hand the tail back as is
         // instead of rebuilding it into a second full-size allocation.
         if !self.paused
+            && phases.is_empty()
             && !tail
                 .iter()
                 .any(|e| matches!(e, Event::ExportingPhaseSet { .. }))
@@ -183,7 +201,15 @@ impl ExportingGate {
             return tail;
         }
         let mut now = Vec::new();
-        for event in tail {
+        let mut next = 0usize;
+        for (i, event) in tail.into_iter().enumerate() {
+            while let Some(&(at, phase)) = phases.get(next) {
+                if at > i {
+                    break;
+                }
+                self.boot_phase(phase, &mut now, sink);
+                next += 1;
+            }
             let change = match &event {
                 Event::ExportingPhaseSet { phase, .. } => Some(*phase),
                 _ => None,
@@ -196,16 +222,29 @@ impl ExportingGate {
                 now.push(event);
             }
             if let Some(phase) = change {
-                Self::record(sink, phase);
-                let paused = phase == ExportingPhase::Paused;
-                if self.paused && !paused {
-                    now.append(&mut self.held_boot);
-                    self.release_held_bytes();
-                }
-                self.paused = paused;
+                self.boot_phase(phase, &mut now, sink);
             }
         }
+        for &(_, phase) in phases.get(next..).unwrap_or(&[]) {
+            self.boot_phase(phase, &mut now, sink);
+        }
         now
+    }
+
+    /// One phase change while applying the boot tail.
+    fn boot_phase(
+        &mut self,
+        phase: ExportingPhase,
+        now: &mut Vec<Event>,
+        sink: &dyn ProjectionSink,
+    ) {
+        Self::record(sink, phase);
+        let paused = phase == ExportingPhase::Paused;
+        if self.paused && !paused {
+            now.append(&mut self.held_boot);
+            self.release_held_bytes();
+        }
+        self.paused = paused;
     }
 
     /// Admits one batch from the channel.
@@ -627,6 +666,55 @@ mod tests {
         assert!(drain(&mut gate).is_empty());
         gate.intake(phase(ExportingPhase::Exporting), &sink);
         assert_eq!(drain(&mut gate), ["boot1", "e3", "Exporting"]);
+    }
+
+    /// #3430 review: a pending adoption's phase applies at its fence inside
+    /// the boot tail, overriding a differing pre-fence phase event for every
+    /// event past the fence, in both directions.
+    #[test]
+    fn boot_phase_at_the_fence_overrides_a_differing_pre_fence_phase() {
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        let paused = Event::ExportingPhaseSet {
+            phase: ExportingPhase::Paused,
+            revision: 0,
+        };
+        let now = gate.boot_with_phases(
+            vec![marker(1), paused, marker(2)],
+            &[(2, ExportingPhase::Exporting)],
+            &sink,
+        );
+        assert_eq!(
+            now.len(),
+            3,
+            "the adopted resume releases the pre-fence hold"
+        );
+        assert!(!gate.is_paused());
+
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        let resumed = Event::ExportingPhaseSet {
+            phase: ExportingPhase::Exporting,
+            revision: 0,
+        };
+        let now = gate.boot_with_phases(
+            vec![marker(1), resumed, marker(2)],
+            &[(2, ExportingPhase::Paused)],
+            &sink,
+        );
+        assert_eq!(now.len(), 2, "events past the adopted pause are held");
+        assert!(gate.is_paused());
+        assert_eq!(
+            *sink.phases.lock().unwrap_or_else(|e| e.into_inner()),
+            [ExportingPhase::Exporting, ExportingPhase::Paused]
+        );
+
+        // A fence at (or past) the tail's end applies after the whole tail.
+        let sink = Recorder::default();
+        let mut gate = ExportingGate::new(&sink);
+        let now = gate.boot_with_phases(vec![marker(1)], &[(5, ExportingPhase::Paused)], &sink);
+        assert_eq!(now.len(), 1);
+        assert!(gate.is_paused());
     }
 
     #[test]

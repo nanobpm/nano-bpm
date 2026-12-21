@@ -4505,7 +4505,7 @@ pub fn restore_pending_reseeds_before_tail(
     floor: u64,
     surviving: &[&Event],
     route: TailRoute,
-) -> io::Result<()> {
+) -> io::Result<crate::readstore::BootPhases> {
     if route != TailRoute::Local {
         return restore_pending_phase_for_redelivery(shard, dir, partition, floor, surviving);
     }
@@ -4561,28 +4561,30 @@ pub fn restore_pending_reseeds_before_tail(
             usize::try_from(marker.fence.saturating_sub(cursor)).map_err(io::Error::other)?;
         shard.advance_exported(skip).map_err(io::Error::other)?;
     }
-    Ok(())
+    Ok(Vec::new())
 }
 
 /// [`TailRoute::Redeliver`] half of [`restore_pending_reseeds_before_tail`]
 /// (#3430 review): the local shard is only the remote watermark store, so no
-/// row is projected and no acknowledgement is advanced, but its exporting
-/// phase and hold are restored from each pending adoption whose fence the
-/// redelivered tail cannot replay up to in order: the cursor already sits at
-/// the fence, or below the surviving tail (the events up to the fence are
-/// gone), or the surviving events between the cursor and the fence hold no
-/// phase event (the adopted phase then governs that whole interval, so
-/// recording it at the cursor preserves pre-fence redelivery order).
-/// Otherwise the redelivered tail carries the pre-fence phase events through
-/// the gate in order, so the phase is left to them.
+/// row is projected and no acknowledgement is advanced, but each pending
+/// adoption's exporting phase must govern the redelivered tail from its fence
+/// on. When the cursor already sits at the fence, below the surviving tail
+/// (the events up to the fence are gone), or the surviving events between the
+/// cursor and the fence hold no phase event, the adopted phase governs the
+/// whole tail ahead of the fence too, so it is recorded at the cursor now.
+/// Otherwise those pre-fence phase events must pass the gate first, so the
+/// adopted phase is returned as a boot-tail phase change at the fence's offset
+/// into the redelivered tail (which starts at the cursor): the gate applies it
+/// after them and before every event past the fence, whichever phase they set.
 fn restore_pending_phase_for_redelivery(
     shard: &crate::readstore::ReadStore,
     dir: &Path,
     partition: u64,
     floor: u64,
     surviving: &[&Event],
-) -> io::Result<()> {
+) -> io::Result<crate::readstore::BootPhases> {
     let end = floor.saturating_add(surviving.len() as u64);
+    let mut at_fence = Vec::new();
     for path in pending_reseeds(dir, partition)? {
         let marker = read_reseed_pending(&path)?;
         let cursor = shard.exported_position() as u64;
@@ -4598,6 +4600,7 @@ fn restore_pending_phase_for_redelivery(
                 .iter()
                 .any(|e| matches!(e, Event::ExportingPhaseSet { .. }));
             if carries_phase {
+                at_fence.push((hi.saturating_sub(lo), marker.state.exporting_phase));
                 continue;
             }
         }
@@ -4605,7 +4608,7 @@ fn restore_pending_phase_for_redelivery(
             .record_exporting_phase_at_cursor(marker.state.exporting_phase)
             .map_err(io::Error::other)?;
     }
-    Ok(())
+    Ok(at_fence)
 }
 
 /// Offset of absolute position `to` into a surviving tail starting at `floor`.
@@ -8949,7 +8952,7 @@ mod tests {
             confirm_reseed_based(&pm).unwrap();
             let phased_refs: Vec<&Event> = phased.iter().collect();
             let inorder = ReadStore::open(None).expect("read store");
-            restore_pending_reseeds_before_tail(
+            let at_fence = restore_pending_reseeds_before_tail(
                 &inorder,
                 &phased_dir,
                 0,
@@ -8959,6 +8962,11 @@ mod tests {
             )
             .unwrap();
             assert_eq!(inorder.exporting_state().0, ExportingPhase::Exporting);
+            assert_eq!(
+                at_fence,
+                [(phased.len(), phase)],
+                "the adopted phase applies at the fence, after the pre-fence event"
+            );
             let _ = fs::remove_dir_all(&phased_dir);
 
             // Watermark at the fence: restored, cursor untouched.
@@ -8983,6 +8991,78 @@ mod tests {
                 phase,
                 "kept after the marker clears"
             );
+            let _ = fs::remove_dir_all(&dir);
+        }
+    }
+
+    /// #3430 review: a pre-fence phase event that DIFFERS from the adopted
+    /// phase (the follower never saw the leader's later change that the
+    /// snapshot carries) must not decide the phase past the fence: boot
+    /// returns the adopted phase at the fence's offset into the redelivered
+    /// tail, in both directions, and the marker cleanup cannot drop it.
+    #[test]
+    fn redeliver_boot_carries_a_differing_adopted_phase_to_the_fence() {
+        use nanobpmn_engine_core::{Command, ExportingPhase};
+
+        use crate::readstore::ReadStore;
+
+        for (logged, adopted_phase) in [
+            (ExportingPhase::Paused, ExportingPhase::Exporting),
+            (ExportingPhase::Exporting, ExportingPhase::Paused),
+        ] {
+            let dir = temp_dir("pending-reseed-redeliver-differing-3430");
+            fs::create_dir_all(&dir).unwrap();
+            let mut leader = crate::journal::Journal::in_memory_partition(0);
+            let mut tail = journal_events(
+                &mut leader,
+                vec![
+                    Command::DeployProcess(demo()),
+                    Command::SetExportingPhase {
+                        phase: ExportingPhase::Paused,
+                        revision: 1,
+                    },
+                ],
+            );
+            if logged == ExportingPhase::Exporting {
+                tail.extend(journal_events(
+                    &mut leader,
+                    vec![Command::SetExportingPhase {
+                        phase: ExportingPhase::Exporting,
+                        revision: 2,
+                    }],
+                ));
+            }
+            assert!(tail.iter().any(|e| matches!(
+                e,
+                Event::ExportingPhaseSet { phase, .. } if *phase == logged
+            )));
+            let mut adopted = leader.engine_state().clone();
+            adopted.exporting_phase = adopted_phase;
+            let fence = tail.len() as u64;
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            confirm_reseed_based(&marker).unwrap();
+            tail.extend(journal_events(
+                &mut leader,
+                vec![Command::create_instance("demo")],
+            ));
+            let surviving: Vec<&Event> = tail.iter().collect();
+            let store = ReadStore::open(None).expect("read store");
+            let at_fence = restore_pending_reseeds_before_tail(
+                &store,
+                &dir,
+                0,
+                0,
+                &surviving,
+                TailRoute::Redeliver,
+            )
+            .unwrap();
+            assert_eq!(
+                at_fence,
+                [(fence as usize, adopted_phase)],
+                "{logged:?} logged, {adopted_phase:?} adopted"
+            );
+            assert!(!finish_pending_reseeds(&store, &dir, 0, None, TailRoute::Redeliver).unwrap());
+            assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
             let _ = fs::remove_dir_all(&dir);
         }
     }
