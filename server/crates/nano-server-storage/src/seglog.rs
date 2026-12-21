@@ -4507,7 +4507,7 @@ pub fn restore_pending_reseeds_before_tail(
     route: TailRoute,
 ) -> io::Result<()> {
     if route != TailRoute::Local {
-        return restore_pending_phase_for_redelivery(shard, dir, partition, floor);
+        return restore_pending_phase_for_redelivery(shard, dir, partition, floor, surviving);
     }
     let end = floor.saturating_add(surviving.len() as u64);
     for path in pending_reseeds(dir, partition)? {
@@ -4570,19 +4570,36 @@ pub fn restore_pending_reseeds_before_tail(
 /// phase and hold are restored from each pending adoption whose fence the
 /// redelivered tail cannot replay up to in order: the cursor already sits at
 /// the fence, or below the surviving tail (the events up to the fence are
-/// gone). Otherwise the redelivered tail carries the pre-fence phase events
-/// through the gate in order, so the phase is left to them.
+/// gone), or the surviving events between the cursor and the fence hold no
+/// phase event (the adopted phase then governs that whole interval, so
+/// recording it at the cursor preserves pre-fence redelivery order).
+/// Otherwise the redelivered tail carries the pre-fence phase events through
+/// the gate in order, so the phase is left to them.
 fn restore_pending_phase_for_redelivery(
     shard: &crate::readstore::ReadStore,
     dir: &Path,
     partition: u64,
     floor: u64,
+    surviving: &[&Event],
 ) -> io::Result<()> {
+    let end = floor.saturating_add(surviving.len() as u64);
     for path in pending_reseeds(dir, partition)? {
         let marker = read_reseed_pending(&path)?;
         let cursor = shard.exported_position() as u64;
-        if cursor > marker.fence || (cursor < marker.fence && cursor >= floor) {
+        if cursor > marker.fence {
             continue;
+        }
+        if cursor < marker.fence && cursor >= floor {
+            let lo = span(floor, cursor)?;
+            let hi = span(floor, marker.fence.min(end))?;
+            let carries_phase = surviving
+                .get(lo..hi)
+                .unwrap_or(&[])
+                .iter()
+                .any(|e| matches!(e, Event::ExportingPhaseSet { .. }));
+            if carries_phase {
+                continue;
+            }
         }
         shard
             .record_exporting_phase_at_cursor(marker.state.exporting_phase)
@@ -8872,7 +8889,8 @@ mod tests {
     /// fence has no phase event left to redeliver, so boot restores the
     /// adopted phase and hold into the watermark store without advancing the
     /// cursor. A watermark below the fence inside the surviving tail is left
-    /// to the in-order redelivery.
+    /// to the in-order redelivery only when that interval carries a phase
+    /// event; a phase-free interval is governed by the adopted phase.
     #[test]
     fn redeliver_boot_restores_the_adopted_phase_at_the_fence() {
         use nanobpmn_engine_core::{Command, ExportingPhase};
@@ -8897,7 +8915,9 @@ mod tests {
             confirm_reseed_based(&marker).unwrap();
             let surviving: Vec<&Event> = tail.iter().collect();
 
-            // Watermark below the fence, inside the tail: left to redelivery.
+            // Watermark below the fence, inside a phase-free tail: nothing
+            // in the redelivered interval carries the phase, so it is
+            // restored now and survives the marker cleanup.
             let below = ReadStore::open(None).expect("read store");
             restore_pending_reseeds_before_tail(
                 &below,
@@ -8908,7 +8928,38 @@ mod tests {
                 TailRoute::Redeliver,
             )
             .unwrap();
-            assert_eq!(below.exporting_state().0, ExportingPhase::Exporting);
+            assert_eq!(below.exported_position(), 0, "no ack advanced");
+            assert_eq!(below.exporting_state().0, phase, "phase-free tail");
+            assert!(!finish_pending_reseeds(&below, &dir, 0, None, TailRoute::Redeliver).unwrap());
+            assert_eq!(below.exporting_state().0, phase, "kept after cleanup");
+            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
+            confirm_reseed_based(&marker).unwrap();
+
+            // A tail carrying a phase event below the fence: left to the
+            // in-order redelivery.
+            let mut phased = tail.clone();
+            phased.extend(journal_events(
+                &mut leader,
+                vec![Command::SetExportingPhase { phase, revision: 1 }],
+            ));
+            let phased_fence = phased.len() as u64;
+            let phased_dir = temp_dir("pending-reseed-redeliver-phased-3430");
+            fs::create_dir_all(&phased_dir).unwrap();
+            let pm = mark_reseed_pending(&phased_dir, 0, phased_fence, &adopted).unwrap();
+            confirm_reseed_based(&pm).unwrap();
+            let phased_refs: Vec<&Event> = phased.iter().collect();
+            let inorder = ReadStore::open(None).expect("read store");
+            restore_pending_reseeds_before_tail(
+                &inorder,
+                &phased_dir,
+                0,
+                0,
+                &phased_refs,
+                TailRoute::Redeliver,
+            )
+            .unwrap();
+            assert_eq!(inorder.exporting_state().0, ExportingPhase::Exporting);
+            let _ = fs::remove_dir_all(&phased_dir);
 
             // Watermark at the fence: restored, cursor untouched.
             let store = ReadStore::open(None).expect("read store");

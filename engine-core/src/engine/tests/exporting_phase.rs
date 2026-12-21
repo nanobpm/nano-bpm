@@ -232,5 +232,21 @@ fn exporting_soft_pause_and_revision_requirements_are_sticky() {
     let mut legacy = engine.snapshot();
     legacy.state.exporting_soft_pause_latched = false;
     legacy.state.exporting_phase = ExportingPhase::SoftPaused;
-    assert!(Engine::from_snapshot(legacy).exporting_soft_pause_required());
+    let mut legacy_engine = Engine::from_snapshot(legacy);
+    assert!(legacy_engine.exporting_soft_pause_required());
+    // Resuming it must keep the evidence through a later snapshot-only restart.
+    legacy_engine
+        .apply_command(Command::SetExportingPhase {
+            phase: ExportingPhase::Exporting,
+            revision: 3,
+        })
+        .unwrap();
+    assert!(
+        legacy_engine.exporting_soft_pause_required(),
+        "resume keeps it"
+    );
+    assert!(
+        Engine::from_snapshot(legacy_engine.snapshot()).exporting_soft_pause_required(),
+        "a snapshot taken after resuming a legacy soft pause carries the latch"
+    );
 }

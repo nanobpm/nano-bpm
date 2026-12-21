@@ -487,6 +487,11 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
         }
         // Replicated exporting phase (#3276).
         Event::ExportingPhaseSet { phase, revision } => {
+            // Preserve soft-pause evidence carried by the phase being
+            // overwritten (a pre-latch snapshot restored in `SoftPaused`).
+            if state.exporting_phase == crate::ExportingPhase::SoftPaused {
+                state.exporting_soft_pause_latched = true;
+            }
             state.exporting_phase = *phase;
             state.exporting_revision = *revision;
             state.exporting_control_latched = true;
