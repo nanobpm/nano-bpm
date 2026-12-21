@@ -80,7 +80,7 @@ pub(super) fn published_snapshot_supersedes(
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .filter(|cur| cur.meta.last_log_id > candidate.last_log_id)
+        .filter(|cur| cur.meta().last_log_id > candidate.last_log_id)
         .cloned()
 }
 
@@ -454,12 +454,12 @@ pub(super) fn refuse_unreplicable_retained_log(
 /// carry whole models) and undercounts JSON escaping, so an estimate-based
 /// guard would admit commands that make undecodable AppendEntries.
 pub(super) fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u64 {
-    let bytes = submission_bytes(&s.item);
+    let bytes = submission_bytes(s.item());
     if bytes > limit {
-        let _ = s.resp.send(Err(ProposeError::Other(format!(
+        s.reject(ProposeError::Other(format!(
             "command of ~{bytes} bytes exceeds the replicated command limit of {limit} bytes \
              (derived from NANOBPMN_RAFT_MAX_RPC_BYTES)"
-        ))));
+        )));
         return 0;
     }
     subs.push(s);

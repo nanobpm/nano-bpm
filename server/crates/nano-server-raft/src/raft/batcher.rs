@@ -6,8 +6,30 @@ use super::*;
 /// one-shot the batcher fulfils with that command's [`ReplicatedItem`] (or a
 /// propose error) once the entry commits and applies.
 pub(super) struct Submission {
-    pub(super) item: ReplicatedCommand,
-    pub(super) resp: tokio::sync::oneshot::Sender<Result<ReplicatedItem, ProposeError>>,
+    item: ReplicatedCommand,
+    resp: tokio::sync::oneshot::Sender<Result<ReplicatedItem, ProposeError>>,
+}
+
+impl Submission {
+    /// Pairs a queued command with the one-shot its caller awaits.
+    #[cfg(test)]
+    pub(crate) fn new(
+        item: ReplicatedCommand,
+        resp: tokio::sync::oneshot::Sender<Result<ReplicatedItem, ProposeError>>,
+    ) -> Self {
+        Self { item, resp }
+    }
+
+    /// The queued command (read-only: sizing never mutates it).
+    pub(crate) fn item(&self) -> &ReplicatedCommand {
+        &self.item
+    }
+
+    /// Rejects the submission to its caller, consuming it so a rejected
+    /// command can never also be appended to a batch.
+    pub(crate) fn reject(self, err: ProposeError) {
+        let _ = self.resp.send(Err(err));
+    }
 }
 
 /// Command intake classification for the propose batcher's two-tier priority.
@@ -70,12 +92,12 @@ pub(super) struct Batcher {
     lo_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
     /// The proposing node's engine: terminal job commands are stamped from it
     /// before entering the log (see [`stamp_for_proposal`]).
-    pub(super) engine: DeepthiHandle,
+    engine: DeepthiHandle,
     /// The group and transport the batcher's capability gates read, kept so
     /// [`RaftPartition::capability_gate_open`] answers from the SAME
     /// predicate the batcher stamps envelopes with (#1986).
-    pub(super) gate_raft: openraft::Raft<RaftConfig>,
-    pub(super) gate_transport: Arc<dyn RaftTransport>,
+    gate_raft: openraft::Raft<RaftConfig>,
+    gate_transport: Arc<dyn RaftTransport>,
 }
 
 /// The cluster-wide rolling-upgrade gate for a replicated capability envelope
@@ -192,6 +214,13 @@ pub(super) fn rearm_on_membership_change(
 }
 
 impl Batcher {
+    /// The Raft handle and transport the capability gates read — the exact
+    /// pair the batcher stamps entries with, so a caller's gate check can
+    /// never disagree with the batcher's.
+    pub(crate) fn gate(&self) -> (&openraft::Raft<RaftConfig>, &dyn RaftTransport) {
+        (&self.gate_raft, self.gate_transport.as_ref())
+    }
+
     pub(super) fn spawn(
         raft: openraft::Raft<RaftConfig>,
         engine: DeepthiHandle,

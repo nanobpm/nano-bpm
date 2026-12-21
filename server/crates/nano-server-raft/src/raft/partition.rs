@@ -22,51 +22,51 @@ pub struct RaftPartition {
     pub raft: openraft::Raft<RaftConfig>,
     pub node_id: NodeId,
     pub partition_id: u64,
-    pub(super) batcher: Batcher,
+    batcher: Batcher,
     /// Live (non-purged) log byte footprint, published by the durable log store.
     /// `0` for the volatile `MemLogStore` (in-memory/test deployments), which the
     /// compaction governor simply never byte-triggers. Read by the governor to
     /// decide byte-based snapshots — see [`snapshot_bytes_threshold`].
-    pub(super) log_bytes: Arc<AtomicI64>,
+    log_bytes: Arc<AtomicI64>,
     /// Cumulative bytes this member (as leader) has streamed to each replication
     /// target during an `InstallSnapshot`. Shared with the partition's
     /// [`PartitionNetwork`]. Read by the hand-off catch-up loop
     /// ([`snapshot_bytes_sent`](Self::snapshot_bytes_sent)) to extend the deadline
     /// while a snapshot install is actively transferring.
-    pub(super) snapshot_progress: Arc<SnapshotSendProgress>,
+    snapshot_progress: Arc<SnapshotSendProgress>,
     /// The engine actor this member's state machine drives, and the lifecycle
     /// epoch it was bound to (#1473). [`retire`](Self::retire) takes that
     /// engine's lifecycle lock EXCLUSIVE, which retires the epoch and drains
     /// every in-flight apply / snapshot build / install of this member.
-    pub(super) sm_engine: DeepthiHandle,
-    pub(super) sm_epoch: u64,
+    sm_engine: DeepthiHandle,
+    sm_epoch: u64,
     /// This member's snapshot directory (durable under the log dir, or a fresh
     /// per-boot temp dir for a volatile-log member). Retired with the member.
-    pub(super) sm_snapshot_dir: PathBuf,
+    sm_snapshot_dir: PathBuf,
     /// Whether this member's snapshot directory is VOLATILE (a per-boot temp dir
     /// under [`RAFT_SNAPSHOT_DIR_PREFIX`], because the member has no durable log
     /// dir). Only a volatile dir is reclaimed on retire; a durable recovery
     /// directory is never touched.
-    pub(super) sm_volatile_snap: bool,
+    sm_volatile_snap: bool,
     /// Stops this member's orphan propose tasks on retire / drop (#1574
     /// review), breaking the drainer ⇄ journal ownership cycle.
-    pub(super) orphan_stop: OrphanProposeStop,
+    orphan_stop: OrphanProposeStop,
     /// The orphan watcher + drainer task handles (#1574 review), kept so tests
     /// can assert they exit on shutdown.
     #[cfg_attr(not(test), allow(dead_code))]
-    pub(super) orphan_tasks: [tokio::task::JoinHandle<()>; 2],
+    orphan_tasks: [tokio::task::JoinHandle<()>; 2],
     /// This member's recent chain digests and divergence latch (#1664),
     /// shared with its state machine and batcher.
-    pub(super) digest: DigestLedger,
+    digest: DigestLedger,
     /// Shared with the state machine: whether this member is still a
     /// recovery-only receiver waiting for the leader's snapshot (#1701).
-    pub(super) recovering: Arc<AtomicBool>,
+    recovering: Arc<AtomicBool>,
     /// The highest leader commit index this member has been told of, plus one
     /// (`0` = none yet), recorded from inbound AppendEntries (#3723).
-    pub(super) leader_commit_seen: AtomicU64,
+    leader_commit_seen: AtomicU64,
     /// Latched once this member has applied through a leader-confirmed commit
     /// position (#3723): its live set is then authoritative.
-    pub(super) caught_up_with_leader: AtomicBool,
+    caught_up_with_leader: AtomicBool,
     /// Outbound replication gate shared with this member's
     /// [`PartitionNetwork`] (#2241): while `false` the member sends no RPC.
     outbound_open: Arc<AtomicBool>,
@@ -74,10 +74,22 @@ pub struct RaftPartition {
     /// current (#2241): lets [`compact_to_applied`](Self::compact_to_applied)
     /// wait for a fresh capture, not just a snapshot index an older (possibly
     /// stale) snapshot already covers.
-    pub(super) published_builds: Arc<AtomicU64>,
+    published_builds: Arc<AtomicU64>,
 }
 
 impl RaftPartition {
+    /// Test hook: the orphan-proposer task handles.
+    #[cfg(test)]
+    pub(crate) fn orphan_tasks_mut(&mut self) -> &mut [tokio::task::JoinHandle<()>; 2] {
+        &mut self.orphan_tasks
+    }
+
+    /// Test hook: the count of published snapshot builds.
+    #[cfg(test)]
+    pub(crate) fn published_build_count(&self) -> u64 {
+        self.published_builds.load(Ordering::SeqCst)
+    }
+
     /// Boots a single-voter (RF=1) Raft group for `partition_id` on `node_id`,
     /// backed by `engine`, and initializes it so it elects itself leader. The
     /// returned partition is ready to accept [`propose`](Self::propose).
@@ -121,12 +133,12 @@ impl RaftPartition {
         // boot-time divergence gate as every other constructor (#1691).
         state_machine.refuse_diverged_boot().await?;
         let (sm_engine, sm_epoch, sm_snapshot_dir) = state_machine.retirement_handles();
-        let digest = state_machine.digest.clone();
-        let recovering_flag = state_machine.recovering.clone();
+        let digest = state_machine.digest_ledger();
+        let recovering_flag = state_machine.recovering_flag();
         let snapshot_progress = Arc::new(SnapshotSendProgress::default());
         let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
         let outbound_open = Arc::new(AtomicBool::new(true));
-        let published_builds = state_machine.published_builds.clone();
+        let published_builds = state_machine.published_builds();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -208,8 +220,8 @@ impl RaftPartition {
             Arc::new(AtomicU64::new(u64::MAX)),
         )?);
         let (sm_engine, sm_epoch, sm_snapshot_dir) = state_machine.retirement_handles();
-        let digest = state_machine.digest.clone();
-        let recovering_flag = state_machine.recovering.clone();
+        let digest = state_machine.digest_ledger();
+        let recovering_flag = state_machine.recovering_flag();
         // A durable journal-backed engine already holds every entry its journal
         // recorded: boot from the newer of journal and snapshot so openraft
         // re-applies neither's entries (#1405).
@@ -217,7 +229,7 @@ impl RaftPartition {
         let snapshot_progress = Arc::new(SnapshotSendProgress::default());
         let transport: Arc<dyn RaftTransport> = Arc::new(NullTransport);
         let outbound_open = Arc::new(AtomicBool::new(true));
-        let published_builds = state_machine.published_builds.clone();
+        let published_builds = state_machine.published_builds();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -403,10 +415,10 @@ impl RaftPartition {
             leader.clone(),
         )?);
         // Armed BEFORE openraft can call `apply` (#1701).
-        state_machine.recovering.store(recovering, Ordering::SeqCst);
+        state_machine.set_recovering(recovering);
         let (sm_engine, sm_epoch, sm_snapshot_dir) = state_machine.retirement_handles();
-        let digest = state_machine.digest.clone();
-        let recovering_flag = state_machine.recovering.clone();
+        let digest = state_machine.digest_ledger();
+        let recovering_flag = state_machine.recovering_flag();
         // Restore the engine from the durable current snapshot (if any) BEFORE
         // openraft is constructed: with a compacted log the snapshot holds the
         // purged prefix, and the state machine already carries its applied
@@ -434,7 +446,7 @@ impl RaftPartition {
         }
         let snapshot_progress = Arc::new(SnapshotSendProgress::default());
         let outbound_open = Arc::new(AtomicBool::new(!outbound_held));
-        let published_builds = state_machine.published_builds.clone();
+        let published_builds = state_machine.published_builds();
         let network = PartitionNetwork::with_outbound_gate(
             transport.clone(),
             partition_id,
@@ -955,11 +967,8 @@ impl RaftPartition {
     /// predicate it uses ([`start_admission_shed_gate`]), so the tick can skip
     /// proposing `TriggerTimers` whose only due work is held start timers.
     pub async fn start_admission_shed_active(&self) -> bool {
-        start_admission_shed_gate(
-            &self.batcher.gate_raft,
-            self.batcher.gate_transport.as_ref(),
-        )
-        .await
+        let (raft, transport) = self.batcher.gate();
+        start_admission_shed_gate(raft, transport).await
     }
 
     /// Whether the batcher would stamp `feature`'s capability envelope on an
@@ -967,12 +976,8 @@ impl RaftPartition {
     /// proposing an entry only to activate a capability never proposes one the
     /// batcher then leaves unstamped (a perpetual no-op proposal loop).
     pub async fn capability_gate_open(&self, feature: &'static str) -> bool {
-        cluster_capability_gate(
-            &self.batcher.gate_raft,
-            self.batcher.gate_transport.as_ref(),
-            feature,
-        )
-        .await
+        let (raft, transport) = self.batcher.gate();
+        cluster_capability_gate(raft, transport, feature).await
     }
 
     /// Like [`propose`](Self::propose) but returns the full per-command

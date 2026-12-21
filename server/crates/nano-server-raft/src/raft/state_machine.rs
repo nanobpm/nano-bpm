@@ -8,9 +8,27 @@ use super::*;
 /// captured on demand for snapshots, so the state machine retains no event
 /// history of its own.
 pub(super) struct SmMeta {
-    pub(super) partition_id: u64,
-    pub(super) last_applied: Option<LogId<NodeId>>,
-    pub(super) last_membership: StoredMembership<NodeId, BasicNode>,
+    partition_id: u64,
+    last_applied: Option<LogId<NodeId>>,
+    last_membership: StoredMembership<NodeId, BasicNode>,
+}
+
+#[cfg(test)]
+impl SmMeta {
+    /// Test hook: the last applied entry.
+    pub(crate) fn last_applied(&self) -> Option<LogId<NodeId>> {
+        self.last_applied
+    }
+
+    /// Test hook: seeds the last applied entry.
+    pub(crate) fn set_last_applied(&mut self, last_applied: Option<LogId<NodeId>>) {
+        self.last_applied = last_applied;
+    }
+
+    /// Test hook: seeds the membership.
+    pub(crate) fn set_last_membership(&mut self, membership: StoredMembership<NodeId, BasicNode>) {
+        self.last_membership = membership;
+    }
 }
 
 /// The Raft state machine for one partition. Committed commands are applied to
@@ -22,32 +40,32 @@ pub struct PartitionStateMachine {
     /// The partition's engine actor: `apply` forwards each committed command to
     /// it. Held outside the metadata `Mutex` so `apply` can `.await` the engine
     /// round-trip without holding a std lock across the await point.
-    pub(super) engine: DeepthiHandle,
-    pub(super) inner: Mutex<SmMeta>,
-    pub(super) snapshot_idx: AtomicU64,
+    engine: DeepthiHandle,
+    inner: Mutex<SmMeta>,
+    snapshot_idx: AtomicU64,
     /// Monotonic sequence for uniquely naming in-flight received snapshot files
     /// (one partition can receive successive snapshots over its lifetime).
-    pub(super) recv_idx: AtomicU64,
-    pub(super) current_snapshot: Mutex<Option<StoredSnapshot>>,
+    recv_idx: AtomicU64,
+    current_snapshot: Mutex<Option<StoredSnapshot>>,
     /// Bumped each time a locally BUILT snapshot is published as current
     /// (#2241, read by `RaftPartition::compact_to_applied`).
-    pub(super) published_builds: Arc<AtomicU64>,
+    published_builds: Arc<AtomicU64>,
     /// Snapshot files a build or install is still writing / promoting and has
     /// not yet published (#1488). [`reap_superseded_snapshots`] never removes a
     /// path in this set, so an install's prompt reap cannot delete the file a
     /// concurrent DETACHED `build_snapshot` is mid-writing (or an install's
     /// promoted-but-unpublished file) out from under it. Registered via
     /// [`InFlightSnapshot`] BEFORE the file exists, removed on drop.
-    pub(super) in_flight_snapshots: Arc<Mutex<std::collections::BTreeSet<PathBuf>>>,
+    in_flight_snapshots: Arc<Mutex<std::collections::BTreeSet<PathBuf>>>,
     /// Directory holding this partition's snapshot files (both the current cached
     /// snapshot and transient incoming ones). Created on construction.
-    pub(super) snapshot_dir: PathBuf,
+    snapshot_dir: PathBuf,
     /// This partition's crash-durable divergence marker (#1691), resolved once
     /// at construction by the canonical [`divergence_marker_path`].
-    pub(super) marker: PathBuf,
+    marker: PathBuf,
     /// The engine journal's durable dir the marker was resolved from (kept so
     /// a continuation member re-resolves the identical path).
-    pub(super) journal_durable_dir: Option<PathBuf>,
+    journal_durable_dir: Option<PathBuf>,
     /// Recovery-only mode (#1701): set by
     /// [`RaftPartition::bootstrap_recovery_receiver`] for a member booted over a
     /// divergence-marked partition. While set, every entry `apply` is refused
@@ -56,15 +74,15 @@ pub struct PartitionStateMachine {
     /// once that snapshot is adopted, checkpointed as the journal's recovery
     /// base AND the crash-durable marker is cleared — after which the member
     /// continues as a normal replica.
-    pub(super) recovering: Arc<AtomicBool>,
+    recovering: Arc<AtomicBool>,
     /// This node's id, compared against [`leader`](Self::leader) so `apply` can
     /// tell whether it is currently the leader of this partition.
-    pub(super) node_id: NodeId,
+    node_id: NodeId,
     /// Whether this member is *eligible* to evict terminal instances in `apply`:
     /// `true` only for a partition this node REPLICATES but does not statically
     /// own (a follower under RF>1), which has no read-model exporter to drive
     /// eviction. Combined with the dynamic leadership check below.
-    pub(super) evict_eligible: bool,
+    evict_eligible: bool,
     /// The partition's current Raft leader node id (`u64::MAX` = none), kept live
     /// by a metrics watcher spawned in [`bootstrap_member`](RaftPartition::bootstrap_member).
     ///
@@ -76,12 +94,12 @@ pub struct PartitionStateMachine {
     /// serves reads/status straight from its engine — exactly the ADR-0012
     /// reason a statically-owned leader keeps the shell resident (its exporter
     /// drives eviction there instead).
-    pub(super) leader: Arc<AtomicU64>,
+    leader: Arc<AtomicU64>,
     /// Test-only barrier (#1405): signalled by an adoption the instant it is
     /// about to wait on the checkpoint permit, so a test can deterministically
     /// observe that adoption reached the wait BEFORE touching the engine.
     #[cfg(test)]
-    pub(super) adoption_permit_waiting: Arc<tokio::sync::Notify>,
+    adoption_permit_waiting: Arc<tokio::sync::Notify>,
     /// The engine lifecycle epoch this member was constructed in (#1473). Every
     /// engine-touching operation (apply, snapshot capture/build/install) enters
     /// the engine's single lifecycle lock SHARED with this epoch
@@ -89,16 +107,16 @@ pub struct PartitionStateMachine {
     /// been retired by [`RaftPartition::retire`] — one lock for the whole class
     /// of "predecessor work races retirement / engine reuse", instead of a
     /// bespoke fence per operation.
-    pub(super) epoch: u64,
+    epoch: u64,
     /// Recent chain digests + divergence latch (ADR 0066 slice 5, #1664).
-    pub(super) digest: DigestLedger,
+    digest: DigestLedger,
     /// Monotonic generation of this state machine's snapshot file names
     /// (#1473). Derived from the durable snapshot pointer's file name at
     /// construction, so a member that REOPENS a durable snapshot directory
     /// continues in a strictly newer generation than every member that ran
     /// before it — a late predecessor build/install can then never collide
     /// with (or be mistaken for) a successor's artifact on the shared dir.
-    pub(super) generation: u64,
+    generation: u64,
 }
 
 impl PartitionStateMachine {
@@ -121,7 +139,7 @@ impl PartitionStateMachine {
         // keep the pointed-at snapshot, adopt its applied metadata, and garbage
         // collect only the OTHER (stale / orphan `incoming-*`) snapshot files.
         let restored = read_snapshot_ptr(&snapshot_dir);
-        let keep = restored.as_ref().map(|s| s.path.clone());
+        let keep = restored.as_ref().map(|s| s.path().to_path_buf());
         if let Ok(entries) = std::fs::read_dir(&snapshot_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -145,7 +163,7 @@ impl PartitionStateMachine {
         }
         let (last_applied, last_membership) = restored
             .as_ref()
-            .map(|s| (s.meta.last_log_id, s.meta.last_membership.clone()))
+            .map(|s| (s.meta().last_log_id, s.meta().last_membership.clone()))
             .unwrap_or_else(|| (None, StoredMembership::default()));
         // The generation this member's snapshot file names continue in (#1473):
         // one past the restored artifact's generation, so a member reopening a
@@ -159,7 +177,7 @@ impl PartitionStateMachine {
         let generation = restored
             .as_ref()
             .and_then(|s| {
-                s.path
+                s.path()
                     .file_name()
                     .and_then(|n| n.to_str())
                     .map(snapshot_generation_of)
@@ -228,6 +246,65 @@ impl PartitionStateMachine {
             "{RAFT_SNAPSHOT_DIR_PREFIX}{}-p{partition_id}-{nanos}-{seq}",
             std::process::id()
         ))
+    }
+
+    /// Arms (or disarms) recovery mode (#1701). Must run BEFORE openraft can
+    /// call `apply`, so a recovering member never applies against a
+    /// half-restored engine.
+    pub(crate) fn set_recovering(&self, recovering: bool) {
+        self.recovering.store(recovering, Ordering::SeqCst);
+    }
+
+    /// The shared recovery flag, for the partition's catch-up watcher (which
+    /// clears it once the member has caught up with the leader's commit).
+    pub(crate) fn recovering_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.recovering)
+    }
+
+    /// A handle to this member's chain-digest ledger (shared, not a copy).
+    pub(crate) fn digest_ledger(&self) -> DigestLedger {
+        self.digest.clone()
+    }
+
+    /// The shared counter of published snapshot builds.
+    pub(crate) fn published_builds(&self) -> Arc<AtomicU64> {
+        Arc::clone(&self.published_builds)
+    }
+
+    /// Test hook: the snapshot directory.
+    #[cfg(test)]
+    pub(crate) fn snapshot_dir(&self) -> &Path {
+        &self.snapshot_dir
+    }
+
+    /// Test hook: the published current-snapshot cache.
+    #[cfg(test)]
+    pub(super) fn current_snapshot(&self) -> &Mutex<Option<StoredSnapshot>> {
+        &self.current_snapshot
+    }
+
+    /// Test hook: the applied-state metadata.
+    #[cfg(test)]
+    pub(super) fn meta(&self) -> &Mutex<SmMeta> {
+        &self.inner
+    }
+
+    /// Test hook: the in-flight snapshot registry.
+    #[cfg(test)]
+    pub(crate) fn in_flight_snapshots(&self) -> &Mutex<std::collections::BTreeSet<PathBuf>> {
+        &self.in_flight_snapshots
+    }
+
+    /// Test hook: the adoption-permit wait notifier.
+    #[cfg(test)]
+    pub(crate) fn adoption_permit_waiting(&self) -> &tokio::sync::Notify {
+        &self.adoption_permit_waiting
+    }
+
+    /// Test hook: whether the member is in recovery mode.
+    #[cfg(test)]
+    pub(crate) fn is_recovering(&self) -> bool {
+        self.recovering.load(Ordering::SeqCst)
     }
 
     /// What [`RaftPartition`] needs to retire this member (#1473): the engine
@@ -329,7 +406,7 @@ impl PartitionStateMachine {
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
             match guard.as_ref() {
-                Some(s) => (s.path.clone(), s.meta.clone()),
+                Some(s) => (s.path().to_path_buf(), s.meta().clone()),
                 None => return Ok(()),
             }
         };
@@ -495,9 +572,9 @@ impl PartitionStateMachine {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .as_ref()
-            .and_then(|s| s.meta.last_log_id);
+            .and_then(|s| s.meta().last_log_id);
         match (journaled, snapshot) {
-            (Some(journal), Some(snap)) if snap > journal.log_id => {
+            (Some(journal), Some(snap)) if snap > journal.log_id() => {
                 // The snapshot is strictly newer: install it (its metadata was
                 // adopted in `new`); openraft replays only the tail after it.
                 self.restore_from_current_snapshot().await
@@ -585,15 +662,15 @@ impl PartitionStateMachine {
             return Ok(());
         };
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
-        if Some(recorded.log_id) > inner.last_applied {
+        if Some(recorded.log_id()) > inner.last_applied {
             tracing::info!(
                 target: super::LOG_TARGET,
                 partition = inner.partition_id,
-                last_applied = %recorded.log_id,
+                last_applied = %recorded.log_id(),
                 "raft: seeding last_applied from the journal's applied-entry record (#1405)"
             );
-            inner.last_applied = Some(recorded.log_id);
-            inner.last_membership = recorded.membership;
+            inner.last_applied = Some(recorded.log_id());
+            inner.last_membership = recorded.into_membership();
         }
         Ok(())
     }
@@ -642,11 +719,7 @@ impl PartitionStateMachine {
                 "install a Raft snapshot",
             )
         })?;
-        let SnapshotFile {
-            file,
-            path,
-            in_flight,
-        } = *snapshot;
+        let (file, path, in_flight) = snapshot.into_parts();
         // Register the received `incoming-*.tmp` file in flight from here until
         // its promotion rename below (#1488 review): a concurrent build's reap
         // matches every `snap-`/`incoming-` artifact, so an unregistered
@@ -728,10 +801,7 @@ impl PartitionStateMachine {
             let _ = std::fs::remove_file(&current_path);
             return Ok(());
         }
-        let stored = StoredSnapshot {
-            meta: meta.clone(),
-            path: current_path,
-        };
+        let stored = StoredSnapshot::new(meta.clone(), current_path);
         write_snapshot_ptr(&self.snapshot_dir, &stored)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
         // #1488: publish the installed snapshot's per-partition/per-replica size
@@ -740,13 +810,13 @@ impl PartitionStateMachine {
         // orphaned leftovers are multi-GB each (the #100 follower blowup) and
         // must not accumulate until the next process restart sweeps them.
         let partition_id = self.partition_id();
-        let installed_bytes = std::fs::metadata(&stored.path)
+        let installed_bytes = std::fs::metadata(stored.path())
             .map(|m| m.len())
             .unwrap_or(0);
         observe_snapshot_file_size(partition_id, self.node_id, installed_bytes);
         reap_superseded_snapshots(
             &self.snapshot_dir,
-            &stored.path,
+            stored.path(),
             &self.in_flight_snapshots,
             partition_id,
             self.node_id,
@@ -757,7 +827,7 @@ impl PartitionStateMachine {
             .unwrap_or_else(|e| e.into_inner())
             .replace(stored);
         if let Some(previous) = previous {
-            let _ = std::fs::remove_file(&previous.path);
+            let _ = std::fs::remove_file(previous.path());
         }
         // Publication + reap are complete: release the publication lock BEFORE
         // the adoption below enters the journal's checkpoint-permit domain.
@@ -924,7 +994,7 @@ pub fn sweep_orphaned_snapshot_dirs() {
 /// which point recovery replays the preserved log. The unreadable payload is
 /// thus traded for availability loss, never data loss.
 pub struct PartitionSnapshotBuilder {
-    pub(super) sm: Arc<PartitionStateMachine>,
+    sm: Arc<PartitionStateMachine>,
     /// The streaming capture parts (#1337): a small control skeleton plus the
     /// resident per-instance payloads, the cold routing keys, and the store
     /// handles to resolve off-heap rows during the streaming serialize. `None`
@@ -932,13 +1002,13 @@ pub struct PartitionSnapshotBuilder {
     /// aborted Raft entry (#1405) so no capture was taken. Holding the parts — rather than one folded
     /// `EngineSnapshot` — is what lets `build_snapshot` stream the cold set
     /// straight from the spill store to disk without materializing it in RAM.
-    pub(super) captured: Option<(
+    captured: Option<(
         nano_server_storage::snapstream::StreamingCapture,
         Vec<nanobpmn_engine_core::Key>,
         nano_server_storage::snapstream::SpillStores,
     )>,
-    pub(super) last_applied: Option<LogId<NodeId>>,
-    pub(super) last_membership: StoredMembership<NodeId, BasicNode>,
+    last_applied: Option<LogId<NodeId>>,
+    last_membership: StoredMembership<NodeId, BasicNode>,
     /// Test-only barrier waited on just before the build takes the snapshot
     /// publication lock (#1488 review regression): lets a test hold a build at
     /// "file written, publish not yet started" while a concurrent install
@@ -946,13 +1016,55 @@ pub struct PartitionSnapshotBuilder {
     /// build-sweep-after-install-publish interleaving the snapshot publication
     /// lock protects against.
     #[cfg(test)]
-    pub(super) test_writer_barrier: Option<Arc<tokio::sync::Barrier>>,
+    test_writer_barrier: Option<Arc<tokio::sync::Barrier>>,
     /// Test-only `(reached, release)` barrier pair (#1488 review regression):
     /// parks the build INSIDE the publication lock — after the pointer +
     /// cache publish, before the reap — so a test can prove a competing
     /// publisher cannot publish until this one releases the lock.
     #[cfg(test)]
-    pub(super) test_publish_barrier: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
+    test_publish_barrier: Option<(Arc<tokio::sync::Barrier>, Arc<tokio::sync::Barrier>)>,
+}
+
+#[cfg(test)]
+impl PartitionSnapshotBuilder {
+    /// Test hook: a builder over `sm` holding `captured` (or `None`, as if
+    /// the capture were already consumed), with no applied state.
+    pub(super) fn for_test(
+        sm: Arc<PartitionStateMachine>,
+        captured: Option<(
+            nano_server_storage::snapstream::StreamingCapture,
+            Vec<nanobpmn_engine_core::Key>,
+            nano_server_storage::snapstream::SpillStores,
+        )>,
+    ) -> Self {
+        Self {
+            sm,
+            captured,
+            last_applied: None,
+            last_membership: StoredMembership::default(),
+            test_writer_barrier: None,
+            test_publish_barrier: None,
+        }
+    }
+
+    /// Test hook: parks the build before it takes the publication lock.
+    pub(crate) fn set_test_writer_barrier(&mut self, barrier: Arc<tokio::sync::Barrier>) {
+        self.test_writer_barrier = Some(barrier);
+    }
+
+    /// Test hook: parks the build inside the publication lock.
+    pub(crate) fn set_test_publish_barrier(
+        &mut self,
+        reached: Arc<tokio::sync::Barrier>,
+        release: Arc<tokio::sync::Barrier>,
+    ) {
+        self.test_publish_barrier = Some((reached, release));
+    }
+
+    /// Test hook: whether a streaming capture was taken.
+    pub(crate) fn has_capture(&self) -> bool {
+        self.captured.is_some()
+    }
 }
 
 impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
@@ -1143,22 +1255,16 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
         let newer = published_snapshot_supersedes(&self.sm.current_snapshot, &meta);
         if let Some(newer) = newer {
             let _ = std::fs::remove_file(&path);
-            let tokio_file = tokio::fs::File::open(&newer.path)
+            let (newer_meta, newer_path) = newer.into_parts();
+            let tokio_file = tokio::fs::File::open(&newer_path)
                 .await
-                .map_err(|e| StorageIOError::read_snapshot(Some(newer.meta.signature()), &e))?;
+                .map_err(|e| StorageIOError::read_snapshot(Some(newer_meta.signature()), &e))?;
             return Ok(Snapshot {
-                meta: newer.meta,
-                snapshot: Box::new(SnapshotFile {
-                    file: tokio_file,
-                    path: newer.path,
-                    in_flight: None,
-                }),
+                meta: newer_meta,
+                snapshot: Box::new(SnapshotFile::open(tokio_file, newer_path)),
             });
         }
-        let stored = StoredSnapshot {
-            meta: meta.clone(),
-            path: path.clone(),
-        };
+        let stored = StoredSnapshot::new(meta.clone(), path.clone());
         write_snapshot_ptr(&self.sm.snapshot_dir, &stored)
             .map_err(|e| StorageIOError::write_snapshot(Some(meta.signature()), &e))?;
 
@@ -1169,8 +1275,8 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .replace(stored);
-        if let Some(previous) = previous.filter(|p| p.path != path) {
-            let _ = std::fs::remove_file(&previous.path);
+        if let Some(previous) = previous.filter(|p| p.path() != path) {
+            let _ = std::fs::remove_file(previous.path());
         }
         self.sm.published_builds.fetch_add(1, Ordering::SeqCst);
         #[cfg(test)]
@@ -1197,11 +1303,7 @@ impl RaftSnapshotBuilder<RaftConfig> for PartitionSnapshotBuilder {
             .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
         Ok(Snapshot {
             meta,
-            snapshot: Box::new(SnapshotFile {
-                file: tokio_file,
-                path,
-                in_flight: None,
-            }),
+            snapshot: Box::new(SnapshotFile::open(tokio_file, path)),
         })
     }
 }
@@ -1734,11 +1836,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
             .open(&path)
             .await
             .map_err(|e| StorageIOError::write_snapshot(None, &e))?;
-        Ok(Box::new(SnapshotFile {
-            file,
-            path,
-            in_flight: Some(in_flight),
-        }))
+        Ok(Box::new(SnapshotFile::receiving(file, path, in_flight)))
     }
 
     async fn install_snapshot(
@@ -1759,7 +1857,9 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                 .current_snapshot
                 .lock()
                 .unwrap_or_else(|e| e.into_inner());
-            guard.as_ref().map(|s| (s.meta.clone(), s.path.clone()))
+            guard
+                .as_ref()
+                .map(|s| (s.meta().clone(), s.path().to_path_buf()))
         };
         match entry {
             Some((meta, path)) => {
@@ -1768,11 +1868,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                     .map_err(|e| StorageIOError::read_snapshot(Some(meta.signature()), &e))?;
                 Ok(Some(Snapshot {
                     meta,
-                    snapshot: Box::new(SnapshotFile {
-                        file,
-                        path,
-                        in_flight: None,
-                    }),
+                    snapshot: Box::new(SnapshotFile::open(file, path)),
                 }))
             }
             None => Ok(None),

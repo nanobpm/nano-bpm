@@ -20,7 +20,7 @@ pub(super) type OrphanQueue = tokio::sync::mpsc::UnboundedSender<(
 /// orphan key off without blocking.
 #[derive(Debug)]
 pub(super) struct OrphanQueueSink {
-    pub(super) tx: OrphanQueue,
+    tx: OrphanQueue,
 }
 
 impl nano_server_storage::journal::OrphanSink for OrphanQueueSink {
@@ -159,7 +159,7 @@ pub(super) async fn propose_orphan(
 /// when the Raft core has shut down. Exiting drops their engine/Batcher/Raft
 /// clones, breaking the cycle.
 pub(super) struct OrphanProposeStop {
-    pub(super) tx: tokio::sync::watch::Sender<bool>,
+    tx: tokio::sync::watch::Sender<bool>,
 }
 
 impl OrphanProposeStop {

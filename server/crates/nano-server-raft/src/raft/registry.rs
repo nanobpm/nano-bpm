@@ -56,7 +56,7 @@ pub async fn hold_until_first_tick() {
 /// untouched.
 #[derive(Default)]
 pub struct RaftRegistry {
-    pub(super) partitions: Mutex<BTreeMap<u64, Arc<RaftPartition>>>,
+    partitions: Mutex<BTreeMap<u64, Arc<RaftPartition>>>,
 }
 
 impl RaftRegistry {

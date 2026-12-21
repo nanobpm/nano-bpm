@@ -86,27 +86,13 @@ fn admit_submission_rejects_commands_over_the_limit() {
     let size = submission_bytes(&cmd);
     let mut subs = Vec::new();
     let (tx, mut rx) = tokio::sync::oneshot::channel();
-    let added = admit_submission(
-        Submission {
-            item: cmd.clone(),
-            resp: tx,
-        },
-        size - 1,
-        &mut subs,
-    );
+    let added = admit_submission(Submission::new(cmd.clone(), tx), size - 1, &mut subs);
     assert_eq!(added, 0);
     assert!(subs.is_empty());
     assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
     let (tx, _rx) = tokio::sync::oneshot::channel();
     assert_eq!(
-        admit_submission(
-            Submission {
-                item: cmd,
-                resp: tx
-            },
-            size,
-            &mut subs
-        ),
+        admit_submission(Submission::new(cmd, tx), size, &mut subs),
         size
     );
     assert_eq!(subs.len(), 1);
@@ -126,7 +112,7 @@ fn oversized_replicated_command_matches_admission() {
     let mut subs = Vec::new();
     let item = ReplicatedCommand::new(command, u64::MAX);
     assert_eq!(
-        admit_submission(Submission { item, resp: tx }, need - 1, &mut subs),
+        admit_submission(Submission::new(item, tx), need - 1, &mut subs),
         0
     );
     assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
@@ -154,7 +140,7 @@ fn oversized_replicated_command_counts_the_caller_like_admission() {
     let (tx, mut rx) = tokio::sync::oneshot::channel();
     let mut subs = Vec::new();
     assert_eq!(
-        admit_submission(Submission { item, resp: tx }, limit, &mut subs),
+        admit_submission(Submission::new(item, tx), limit, &mut subs),
         0
     );
     assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
@@ -196,14 +182,7 @@ fn admit_submission_uses_exact_serialized_size() {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let limit = exact - 1;
         assert_eq!(
-            admit_submission(
-                Submission {
-                    item: cmd,
-                    resp: tx
-                },
-                limit,
-                &mut subs
-            ),
+            admit_submission(Submission::new(cmd, tx), limit, &mut subs),
             0
         );
         assert!(subs.is_empty());
@@ -375,7 +354,7 @@ fn a_near_limit_record_is_fragmented_across_admitted_staged_batches() {
     let admits = |batch: &InstallBatch, limit: u64| {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let item = ReplicatedCommand::new(batch.command(), u64::MAX);
-        admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+        admit_submission(Submission::new(item, tx), limit, &mut Vec::new()) > 0
     };
     // Without fragmentation the record cannot be staged in the gap: the
     // defect this fixes.
@@ -479,7 +458,7 @@ fn install_deployment_batches_each_fit_the_admission_limit() {
         let mut subs = Vec::new();
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert!(
-            admit_submission(Submission { item, resp: tx }, limit, &mut subs) > 0,
+            admit_submission(Submission::new(item, tx), limit, &mut subs) > 0,
             "every batch passes admission"
         );
     }
@@ -630,7 +609,7 @@ fn chunk_install_deployment_budgets_the_enforcement_policy_stamp() {
     let admits = |batch: &InstallBatch, limit: u64| {
         let (tx, _rx) = tokio::sync::oneshot::channel();
         let item = ReplicatedCommand::new(batch.command(), u64::MAX);
-        admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+        admit_submission(Submission::new(item, tx), limit, &mut Vec::new()) > 0
     };
     let whole = submission_bytes(&ReplicatedCommand::new(
         Command::InstallDeployment {
@@ -963,14 +942,7 @@ fn oversized_install_record_refuses_a_record_that_fits_publish_but_not_staged() 
     };
     let admits = |stage: InstallStage, limit: u64| {
         let (tx, _rx) = tokio::sync::oneshot::channel();
-        admit_submission(
-            Submission {
-                item: item(stage),
-                resp: tx,
-            },
-            limit,
-            &mut Vec::new(),
-        ) > 0
+        admit_submission(Submission::new(item(stage), tx), limit, &mut Vec::new()) > 0
     };
     let widest = [
         InstallStage::Begin { unit: u64::MAX },
@@ -1041,7 +1013,7 @@ fn oversized_install_record_matches_admission_at_the_boundary() {
             },
             u64::MAX,
         );
-        admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+        admit_submission(Submission::new(item, tx), limit, &mut Vec::new()) > 0
     };
     // Below the Publish bound the check agrees with admission; it is
     // never laxer than admission anywhere.
@@ -2105,7 +2077,7 @@ async fn a_build_reap_never_deletes_a_concurrently_published_install() {
         .await;
     let mut sm: Arc<PartitionStateMachine> =
         Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("snapshot dir"));
-    let dir = sm.snapshot_dir.clone();
+    let dir = sm.snapshot_dir().to_path_buf();
 
     // The install's snapshot body comes from a throwaway builder on the
     // same engine; its published file is the stale artifact the racing
@@ -2123,11 +2095,11 @@ async fn a_build_reap_never_deletes_a_concurrently_published_install() {
             .expect("read donor snapshot");
     }
     let donor_file = sm
-        .current_snapshot
+        .current_snapshot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|s| s.path.clone())
+        .map(|s| s.path().to_path_buf())
         .expect("the donor build published");
     assert!(
         donor_file.exists(),
@@ -2166,7 +2138,7 @@ async fn a_build_reap_never_deletes_a_concurrently_published_install() {
     let build = tokio::spawn(async move {
         let mut sm = build_member;
         let mut builder = sm.get_snapshot_builder().await;
-        builder.test_writer_barrier = Some(build_barrier);
+        builder.set_test_writer_barrier(build_barrier);
         builder.build_snapshot().await.expect("racing build");
         sm
     });
@@ -2188,11 +2160,11 @@ async fn a_build_reap_never_deletes_a_concurrently_published_install() {
     });
     let install_sm = install.await.expect("install task");
     let installed = install_sm
-        .current_snapshot
+        .current_snapshot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|s| s.path.clone())
+        .map(|s| s.path().to_path_buf())
         .expect("the install published a current snapshot");
     assert!(
         installed.exists(),
@@ -2200,7 +2172,7 @@ async fn a_build_reap_never_deletes_a_concurrently_published_install() {
     );
     assert!(
         !install_sm
-            .in_flight_snapshots
+            .in_flight_snapshots()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .contains(&installed),
@@ -2221,18 +2193,19 @@ async fn a_build_reap_never_deletes_a_concurrently_published_install() {
     // never references a reaped file.
     let ptr = read_snapshot_ptr(&dir).expect("a durable pointer is published");
     let build_file = build_sm
-        .current_snapshot
+        .current_snapshot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|s| s.path.clone())
+        .map(|s| s.path().to_path_buf())
         .expect("the build published");
     assert_eq!(
-        ptr.path, build_file,
+        ptr.path(),
+        build_file,
         "the durable pointer names the newer build's snapshot"
     );
     assert!(
-        ptr.path.exists(),
+        ptr.path().exists(),
         "the pointer's snapshot file survives every reap"
     );
     assert!(
@@ -2267,7 +2240,7 @@ async fn publication_race_fixture() -> (
         .await;
     let mut sm: Arc<PartitionStateMachine> =
         Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("snapshot dir"));
-    let dir = sm.snapshot_dir.clone();
+    let dir = sm.snapshot_dir().to_path_buf();
     let mut donor_builder = sm.get_snapshot_builder().await;
     let mut donor = donor_builder.build_snapshot().await.expect("donor build");
     let donor_meta = donor.meta.clone();
@@ -2313,7 +2286,7 @@ async fn a_competing_publisher_waits_for_the_publication_lock() {
     let build = tokio::spawn(async move {
         let mut sm = build_member;
         let mut builder = sm.get_snapshot_builder().await;
-        builder.test_publish_barrier = Some((b_reached, b_release));
+        builder.set_test_publish_barrier(b_reached, b_release);
         builder.build_snapshot().await.expect("racing build");
         sm
     });
@@ -2337,7 +2310,7 @@ async fn a_competing_publisher_waits_for_the_publication_lock() {
 
     let ptr = read_snapshot_ptr(&dir).expect("a durable pointer is published");
     assert!(
-        ptr.path.exists(),
+        ptr.path().exists(),
         "the pointer's snapshot file survives every reap"
     );
 }
@@ -2358,10 +2331,10 @@ async fn a_build_captured_before_a_divergence_never_publishes_after_it() {
         .await;
     let mut sm: Arc<PartitionStateMachine> =
         Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("snapshot dir"));
-    let dir = sm.snapshot_dir.clone();
+    let dir = sm.snapshot_dir().to_path_buf();
     let barrier = Arc::new(tokio::sync::Barrier::new(2));
     let mut builder = sm.get_snapshot_builder().await;
-    builder.test_writer_barrier = Some(Arc::clone(&barrier));
+    builder.set_test_writer_barrier(Arc::clone(&barrier));
     let build = tokio::spawn(async move { builder.build_snapshot().await });
     // Divergence latches (and quarantines) while the build is parked.
     let chain = ChainDigest::genesis(1);
@@ -2502,7 +2475,7 @@ async fn a_restart_after_a_divergence_refuses_local_state_until_resync() {
         )
         .expect("restarted state machine"),
     );
-    assert!(restarted.digest.divergence().is_none());
+    assert!(restarted.digest_ledger().divergence().is_none());
     let refused = restarted
         .restore_newest_boot_state()
         .await
@@ -2622,7 +2595,7 @@ async fn a_resync_interrupted_before_adoption_keeps_the_marker() {
         })
         .await;
     // A recovery-only member (#1701) stays in recovery across it too.
-    restarted.recovering.store(true, Ordering::SeqCst);
+    restarted.set_recovering(true);
     restarted
         .install_snapshot_skip_adoption_for_test(&leader_meta, received)
         .await
@@ -2632,7 +2605,7 @@ async fn a_resync_interrupted_before_adoption_keeps_the_marker() {
         "an unadopted resync must not clear the marker"
     );
     assert!(
-        restarted.recovering.load(Ordering::SeqCst),
+        restarted.is_recovering(),
         "an unadopted resync never leaves recovery mode"
     );
     assert!(restarted.restore_newest_boot_state().await.is_err());
@@ -2868,11 +2841,11 @@ async fn compact_to_applied_publishes_a_fresh_snapshot_over_a_same_index_one() {
         wait_until(5_000, || leader.compaction_indices().1 >= applied).await,
         "a same-index snapshot exists before compaction"
     );
-    let builds_before = leader.published_builds.load(Ordering::SeqCst);
+    let builds_before = leader.published_build_count();
     assert_eq!(leader.compaction_indices().0, applied, "no new entries");
     leader.compact_to_applied(5_000).await.expect("compact");
     assert!(
-        leader.published_builds.load(Ordering::SeqCst) > builds_before,
+        leader.published_build_count() > builds_before,
         "compaction returned before a fresh snapshot was published"
     );
     leader.raft.shutdown().await.ok();
@@ -3287,12 +3260,12 @@ async fn a_recovery_member_refuses_entries_and_needs_a_marker() {
     // State-machine level: a recovering member refuses an entry apply
     // and the engine is not touched (no instance is deployed).
     let sm = Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("sm"));
-    sm.recovering.store(true, Ordering::SeqCst);
+    sm.set_recovering(true);
     let before = engine.with(|j| j.raft_applied()).await;
     let r = apply_entry(&sm, 1, vec![ReplicatedCommand::new(deploy_command(), 1)]).await;
     assert!(r.is_err(), "a recovery member refuses entries");
     assert_eq!(engine.with(|j| j.raft_applied()).await, before);
-    assert!(sm.inner.lock().expect("meta").last_applied.is_none());
+    assert!(sm.meta().lock().expect("meta").last_applied().is_none());
     drop(sm);
     shutdown_engine(engine).await;
     let _ = std::fs::remove_dir_all(&journal_dir);
@@ -3456,10 +3429,13 @@ async fn a_quarantined_snapshot_survives_the_next_constructor_sweep() {
         .await;
     let sm: Arc<PartitionStateMachine> =
         Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("snapshot dir"));
-    let dir = sm.snapshot_dir.clone();
+    let dir = sm.snapshot_dir().to_path_buf();
     let mut builder = Arc::clone(&sm).get_snapshot_builder().await;
     builder.build_snapshot().await.expect("build publishes");
-    let body = read_snapshot_ptr(&dir).expect("pointer published").path;
+    let body = read_snapshot_ptr(&dir)
+        .expect("pointer published")
+        .path()
+        .to_path_buf();
     let body_name = body
         .file_name()
         .and_then(|n| n.to_str())
@@ -3525,18 +3501,18 @@ async fn an_older_build_never_regresses_a_newer_installed_snapshot() {
     // records the pre-install (older) applied index.
     let mut build_sm = sm.clone();
     let mut builder = build_sm.get_snapshot_builder().await;
-    builder.test_writer_barrier = Some(build_barrier);
+    builder.set_test_writer_barrier(build_barrier);
     let build = tokio::spawn(async move { builder.build_snapshot().await.expect("racing build") });
 
     sm.install_snapshot_skip_adoption_for_test(&newer_meta, received)
         .await
         .expect("install snapshot");
     let installed = sm
-        .current_snapshot
+        .current_snapshot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|s| s.path.clone())
+        .map(|s| s.path().to_path_buf())
         .expect("the install published");
 
     barrier.wait().await;
@@ -3546,17 +3522,17 @@ async fn an_older_build_never_regresses_a_newer_installed_snapshot() {
         "the stale build hands back the newer published snapshot"
     );
     let ptr = read_snapshot_ptr(&dir).expect("a durable pointer is published");
-    assert_eq!(ptr.path, installed, "the pointer never regresses");
+    assert_eq!(ptr.path(), installed, "the pointer never regresses");
     assert!(
         installed.exists(),
         "the newer installed snapshot is never reaped"
     );
     let current = sm
-        .current_snapshot
+        .current_snapshot()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .as_ref()
-        .map(|s| s.meta.last_log_id);
+        .map(|s| s.meta().last_log_id);
     assert_eq!(
         current,
         Some(newer_meta.last_log_id),
@@ -3629,7 +3605,7 @@ async fn install_snapshot_publishes_size_metric_and_reaps_superseded_files() {
         !crate::metrics::gather().contains(&series),
         "the destination series must be absent before install"
     );
-    let stale = dst_sm.snapshot_dir.join("snap-g1-1.bin");
+    let stale = dst_sm.snapshot_dir().join("snap-g1-1.bin");
     std::fs::write(&stale, b"stale").expect("write stale snapshot");
 
     let mut received = dst_sm
@@ -3656,7 +3632,7 @@ async fn install_snapshot_publishes_size_metric_and_reaps_superseded_files() {
         !stale.exists(),
         "the superseded snapshot was reaped at install time"
     );
-    let remaining: Vec<_> = std::fs::read_dir(&dst_sm.snapshot_dir)
+    let remaining: Vec<_> = std::fs::read_dir(dst_sm.snapshot_dir())
         .expect("list snapshot dir")
         .flatten()
         .filter_map(|e| {
@@ -3945,7 +3921,7 @@ async fn orphan_propose_tasks_exit_on_shutdown() {
 
     let mut part = boot().await;
     let tasks = std::mem::replace(
-        &mut part.orphan_tasks,
+        part.orphan_tasks_mut(),
         [tokio::spawn(async {}), tokio::spawn(async {})],
     );
     part.raft.shutdown().await.expect("clean shutdown");
@@ -3953,7 +3929,7 @@ async fn orphan_propose_tasks_exit_on_shutdown() {
 
     let mut part = boot().await;
     let tasks = std::mem::replace(
-        &mut part.orphan_tasks,
+        part.orphan_tasks_mut(),
         [tokio::spawn(async {}), tokio::spawn(async {})],
     );
     drop(part.retire().await.expect("retire"));
@@ -3961,7 +3937,7 @@ async fn orphan_propose_tasks_exit_on_shutdown() {
 
     let mut part = boot().await;
     let tasks = std::mem::replace(
-        &mut part.orphan_tasks,
+        part.orphan_tasks_mut(),
         [tokio::spawn(async {}), tokio::spawn(async {})],
     );
     drop(part);
@@ -4325,18 +4301,11 @@ async fn build_snapshot_fails_closed_when_the_off_heap_fold_failed() {
     let src = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
     let src_sm: Arc<PartitionStateMachine> =
         Arc::new(PartitionStateMachine::new_temp(src.clone(), 0).expect("snapshot dir"));
-    let snap_dir = src_sm.snapshot_dir.clone();
+    let snap_dir = src_sm.snapshot_dir().to_path_buf();
 
     // A builder whose capture is `None` — what `get_snapshot_builder` would
     // have produced had the streaming capture already been consumed.
-    let mut builder = PartitionSnapshotBuilder {
-        sm: src_sm.clone(),
-        captured: None,
-        last_applied: None,
-        last_membership: StoredMembership::default(),
-        test_writer_barrier: None,
-        test_publish_barrier: None,
-    };
+    let mut builder = PartitionSnapshotBuilder::for_test(src_sm.clone(), None);
     let err = match builder.build_snapshot().await {
         Ok(_) => panic!("an incomplete capture must fail the snapshot build"),
         Err(err) => err,
@@ -4361,14 +4330,7 @@ async fn build_snapshot_fails_closed_when_the_off_heap_fold_failed() {
     // Control: a complete capture builds and publishes normally, so the
     // fail-closed guard does not break the happy path.
     let captured = src.with(|j| j.streaming_snapshot_parts()).await;
-    let mut ok_builder = PartitionSnapshotBuilder {
-        sm: src_sm.clone(),
-        captured,
-        last_applied: None,
-        last_membership: StoredMembership::default(),
-        test_writer_barrier: None,
-        test_publish_barrier: None,
-    };
+    let mut ok_builder = PartitionSnapshotBuilder::for_test(src_sm.clone(), captured);
     ok_builder
         .build_snapshot()
         .await
@@ -4429,10 +4391,10 @@ async fn boot_restores_engine_from_the_durable_snapshot_instead_of_deleting_it()
             .expect("state machine"),
         );
         src_sm
-            .inner
+            .meta()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
-            .last_applied = Some(applied);
+            .set_last_applied(Some(applied));
         let mut builder = src_sm.get_snapshot_builder().await;
         let _ = builder.build_snapshot().await.expect("build snapshot");
     }
@@ -4528,14 +4490,14 @@ async fn durable_log_purge_hole_detection_pins_the_boundary() {
             std::fs::create_dir_all(&snap_dir).expect("snap dir");
             let bin = snap_dir.join("snap-test.bin");
             std::fs::write(&bin, b"x").expect("snap body");
-            let stored = StoredSnapshot {
-                meta: SnapshotMeta {
+            let stored = StoredSnapshot::new(
+                SnapshotMeta {
                     last_log_id: Some(lid(s)),
                     last_membership: StoredMembership::default(),
                     snapshot_id: "test-snap".to_string(),
                 },
-                path: bin,
-            };
+                bin,
+            );
             write_snapshot_ptr(&snap_dir, &stored).expect("write snapshot ptr");
         }
         dir
@@ -6203,7 +6165,7 @@ async fn adoption_holds_checkpoint_permit_across_restore_and_publication() {
     // Deterministic barrier: adoption signals just before it waits on the
     // permit. Had it restored the engine first, the state check below
     // would observe the adopted state.
-    sm.adoption_permit_waiting.notified().await;
+    sm.adoption_permit_waiting().notified().await;
     assert!(!adopting.is_finished(), "adoption waits for the permit");
     assert_eq!(
         engine.with(|j| j.engine().snapshot().state).await,
@@ -6450,7 +6412,7 @@ fn journaled_raft_state_round_trips() {
     let log_id = LogId::new(CommittedLeaderId::new(3, 1), 17);
     let json = journaled_raft_state(log_id, &StoredMembership::default(), None).expect("encode");
     let back: JournaledRaftState = serde_json::from_str(&json).expect("decode");
-    assert_eq!(back.log_id, log_id);
+    assert_eq!(back.log_id(), log_id);
 }
 
 /// #1664: the chain digest rides ADDITIVELY in the journaled raft state —
@@ -6468,7 +6430,7 @@ fn journaled_raft_state_digest_is_additive() {
     let d = nano_server_storage::digest::next_entry_digest(None, 17, 0, &[]);
     let json = journaled_raft_state(log_id, &StoredMembership::default(), Some(d)).expect("e");
     let back: JournaledRaftState = serde_json::from_str(&json).expect("decode");
-    assert_eq!(back.digest, Some(d));
+    assert_eq!(back.digest(), Some(d));
     assert_eq!(entry_digest_of(&json), Some(d));
 }
 
@@ -8493,21 +8455,21 @@ async fn state_machine_survives_poisoned_inner_and_snapshot_locks() {
         .await;
     let sm: Arc<PartitionStateMachine> =
         Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("snapshot dir"));
-    let snap_dir = sm.snapshot_dir.clone();
+    let snap_dir = sm.snapshot_dir().to_path_buf();
 
     // Seed a membership so the applied-state tuple covers both fields.
     let membership = StoredMembership::new(
         Some(lid(2)),
         openraft::Membership::new(vec![BTreeSet::from([0u64])], None),
     );
-    sm.inner
+    sm.meta()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .last_membership = membership.clone();
+        .set_last_membership(membership.clone());
 
     // Poison `inner` (a panic while the guard is held) and prove it took.
     {
-        let inner: &Mutex<SmMeta> = &sm.inner;
+        let inner: &Mutex<SmMeta> = sm.meta();
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _g = inner.lock();
@@ -8529,7 +8491,7 @@ async fn state_machine_survives_poisoned_inner_and_snapshot_locks() {
 
     // Poison `current_snapshot` too, and prove it took.
     {
-        let current: &Mutex<Option<StoredSnapshot>> = &sm.current_snapshot;
+        let current: &Mutex<Option<StoredSnapshot>> = sm.current_snapshot();
         assert!(
             std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                 let _g = current.lock();
@@ -8548,10 +8510,10 @@ async fn state_machine_survives_poisoned_inner_and_snapshot_locks() {
     // captures `inner` (applied metadata) and publishes into
     // `current_snapshot`.
     let applied = lid(42);
-    sm.inner
+    sm.meta()
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .last_applied = Some(applied);
+        .set_last_applied(Some(applied));
     let mut builder = sm.clone().get_snapshot_builder().await;
     let snap = builder
         .build_snapshot()
@@ -8637,7 +8599,7 @@ async fn a_build_in_flight_during_retire_never_publishes() {
         .await;
     let sm: Arc<PartitionStateMachine> =
         Arc::new(PartitionStateMachine::new_temp(engine.clone(), 0).expect("snapshot dir"));
-    let snap_dir = sm.snapshot_dir.clone();
+    let snap_dir = sm.snapshot_dir().to_path_buf();
 
     // Hold every build permit so the build parks after its capture.
     let permits = snapshot_build_sem()
@@ -8645,7 +8607,7 @@ async fn a_build_in_flight_during_retire_never_publishes() {
         .await
         .expect("hold every build permit");
     let mut builder = Arc::clone(&sm).get_snapshot_builder().await;
-    assert!(builder.captured.is_some(), "a live member captures");
+    assert!(builder.has_capture(), "a live member captures");
     let build = tokio::spawn(async move { builder.build_snapshot().await });
 
     // Retire: the parked build holds no lifecycle guard, so the exclusive
@@ -8823,7 +8785,7 @@ async fn every_state_machine_operation_is_refused_after_retirement() {
         processes, 0,
         "a refused install never adopts into the engine"
     );
-    assert!(!snapshot_ptr_path(&sm.snapshot_dir).is_file());
+    assert!(!snapshot_ptr_path(sm.snapshot_dir()).is_file());
 
     // receive: refused.
     assert!(sm.begin_receiving_snapshot().await.is_err());
@@ -8836,12 +8798,9 @@ async fn every_state_machine_operation_is_refused_after_retirement() {
 
     // capture/build: no capture, so the build fails before file I/O.
     let mut builder = Arc::clone(&sm).get_snapshot_builder().await;
-    assert!(
-        builder.captured.is_none(),
-        "a retired member captures nothing"
-    );
+    assert!(!builder.has_capture(), "a retired member captures nothing");
     assert!(builder.build_snapshot().await.is_err());
-    assert!(!snapshot_ptr_path(&sm.snapshot_dir).is_file());
+    assert!(!snapshot_ptr_path(sm.snapshot_dir()).is_file());
 
     // A SUCCESSOR bound to the new epoch on the same engine is admitted.
     let successor: Arc<PartitionStateMachine> =
@@ -8854,9 +8813,9 @@ async fn every_state_machine_operation_is_refused_after_retirement() {
     .await
     .expect("the successor applies");
     for dir in [
-        &src_sm.snapshot_dir,
-        &sm.snapshot_dir,
-        &successor.snapshot_dir,
+        src_sm.snapshot_dir(),
+        sm.snapshot_dir(),
+        successor.snapshot_dir(),
     ] {
         let _ = std::fs::remove_dir_all(dir);
     }
@@ -9023,7 +8982,7 @@ async fn receive_holds_the_lifecycle_guard_through_the_sweep_and_file_open() {
         .begin_receiving_snapshot()
         .await
         .expect("the successor receives under the new epoch");
-    let incoming_path = incoming.path.clone();
+    let incoming_path = incoming.path().to_path_buf();
     assert!(
         incoming_path.starts_with(&dir),
         "the successor's incoming file lives in the shared dir"
@@ -11848,4 +11807,60 @@ async fn outbound_gate_opens_only_through_release_outbound() {
     // directory is removed.
     drop(open.retire().await.expect("retire open"));
     drop(held.retire().await.expect("retire held"));
+}
+
+/// PR review (field privacy): `Submission::reject` delivers the error to the
+/// caller's one-shot and consumes the submission, so a rejected command can
+/// never also be pushed into a batch.
+#[test]
+fn submission_reject_delivers_the_error_to_the_caller() {
+    let (tx, mut rx) = tokio::sync::oneshot::channel();
+    let sub = Submission::new(ReplicatedCommand::new(deploy_command(), 1), tx);
+    assert_eq!(
+        submission_bytes(sub.item()),
+        submission_bytes(&ReplicatedCommand::new(deploy_command(), 1))
+    );
+    sub.reject(ProposeError::Other("too big".to_string()));
+    match rx.try_recv() {
+        Ok(Err(ProposeError::Other(msg))) => assert_eq!(msg, "too big"),
+        other => panic!("expected the rejection, got {other:?}"),
+    }
+}
+
+/// PR review (field privacy): the recovery flag and digest ledger handed to
+/// the partition are SHARED with the state machine, not copies — clearing
+/// recovery through the handle (the catch-up watcher's path) is seen by the
+/// member, and arming it through `set_recovering` is seen by the handle.
+#[tokio::test]
+async fn state_machine_handles_share_recovery_and_digest_state() {
+    let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+    let sm = PartitionStateMachine::new_temp(engine, 0).expect("state machine");
+    let flag = sm.recovering_flag();
+    sm.set_recovering(true);
+    assert!(
+        flag.load(Ordering::SeqCst),
+        "arming is visible through the handle"
+    );
+    flag.store(false, Ordering::SeqCst);
+    assert!(
+        !sm.is_recovering(),
+        "clearing through the handle reaches the member"
+    );
+
+    let ledger = sm.digest_ledger();
+    let chain = ChainDigest::genesis(1);
+    ledger.set_diverged(Divergence {
+        index: 7,
+        detected_at: 8,
+        leader: chain,
+        local: chain.fold(1, 0, &[]),
+    });
+    assert!(
+        sm.digest_ledger().divergence().is_some(),
+        "the ledger is shared"
+    );
+
+    let builds = sm.published_builds();
+    builds.fetch_add(1, Ordering::SeqCst);
+    assert_eq!(sm.published_builds().load(Ordering::SeqCst), 1);
 }

@@ -46,15 +46,15 @@ impl std::fmt::Display for Divergence {
 #[derive(Default)]
 pub(super) struct DigestLedgerInner {
     /// Recent `(index -> chain)` pairs, oldest evicted past [`DIGEST_WINDOW`].
-    pub(super) recent: BTreeMap<u64, ChainDigest>,
+    recent: BTreeMap<u64, ChainDigest>,
     /// Sticky once set: this member fail-stopped on a divergence.
-    pub(super) diverged: Option<Divergence>,
+    diverged: Option<Divergence>,
     /// The voter/learner id set the state machine last applied, kept so the
     /// batcher can re-arm the digest cutover (#1692) when membership changes
     /// while it is idle — a member that joined (and possibly upgraded) since
     /// the last cutover never re-based, so its chain is incomparable until
     /// the next one (#1715 review).
-    pub(super) membership: Option<BTreeSet<NodeId>>,
+    membership: Option<BTreeSet<NodeId>>,
 }
 
 /// One replica's recent chain digests (#1664), shared by its state machine

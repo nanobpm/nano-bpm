@@ -286,52 +286,52 @@ pub const CALL_TREE_COMMAND_KEY: &str = "call_tree_command";
 #[derive(Serialize)]
 pub(super) struct ReplicatedCommandWireOut<'a> {
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) command: Option<&'a Command>,
+    command: Option<&'a Command>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) call_tree_command: Option<&'a Command>,
-    pub(super) now: u64,
+    call_tree_command: Option<&'a Command>,
+    now: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) operation_reference: Option<i64>,
+    operation_reference: Option<i64>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(super) caller: Option<&'a nanobpmn_engine_core::CallerClaims>,
+    caller: Option<&'a nanobpmn_engine_core::CallerClaims>,
     #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub(super) terminal_deadlines: &'a std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
+    terminal_deadlines: &'a std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) remote_buffered_delivery: bool,
+    remote_buffered_delivery: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) event_gateway_runtime: bool,
+    event_gateway_runtime: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) boundary_canceling_listeners: bool,
+    boundary_canceling_listeners: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) message_correlation_ack_v2: bool,
+    message_correlation_ack_v2: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) start_dispatch_ack: bool,
+    start_dispatch_ack: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) stored_value_bounds: bool,
+    stored_value_bounds: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) stored_value_bounds_v2: bool,
+    stored_value_bounds_v2: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) fanout_bounds: bool,
+    fanout_bounds: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) start_admission_shed: bool,
+    start_admission_shed: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) adhoc_tool_boundaries: bool,
+    adhoc_tool_boundaries: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) adhoc_script_tools: bool,
+    adhoc_script_tools: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) fanout_byte_bounds: bool,
+    fanout_byte_bounds: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) fanout_teardown_continuations: bool,
+    fanout_teardown_continuations: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) deployment_reused_definition: bool,
+    deployment_reused_definition: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) config_distribution: bool,
+    config_distribution: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    pub(super) usage_assigned_at: bool,
+    usage_assigned_at: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
-    pub(super) cluster_version: u32,
+    cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
-    pub(super) entry_version: u32,
+    entry_version: u32,
 }
 
 impl Serialize for ReplicatedCommand {
@@ -1331,54 +1331,54 @@ pub(super) struct ReplicatedCommandWire {
     /// cluster carrying a command variant this build does not know is refused
     /// with the cluster-version error, not an unknown-variant decode error.
     #[serde(default)]
-    pub(super) command: Option<serde_json::Value>,
+    command: Option<serde_json::Value>,
     /// A call-tree-budget entry's command (#2370, [`CALL_TREE_COMMAND_KEY`]).
     #[serde(default)]
-    pub(super) call_tree_command: Option<serde_json::Value>,
-    pub(super) now: u64,
+    call_tree_command: Option<serde_json::Value>,
+    now: u64,
     #[serde(default)]
-    pub(super) operation_reference: Option<i64>,
+    operation_reference: Option<i64>,
     #[serde(default)]
-    pub(super) caller: Option<nanobpmn_engine_core::CallerClaims>,
+    caller: Option<nanobpmn_engine_core::CallerClaims>,
     #[serde(default)]
-    pub(super) terminal_deadlines: std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
+    terminal_deadlines: std::collections::BTreeMap<nanobpmn_engine_core::Key, u64>,
     #[serde(default)]
-    pub(super) remote_buffered_delivery: bool,
+    remote_buffered_delivery: bool,
     #[serde(default)]
-    pub(super) event_gateway_runtime: bool,
+    event_gateway_runtime: bool,
     #[serde(default)]
-    pub(super) boundary_canceling_listeners: bool,
+    boundary_canceling_listeners: bool,
     #[serde(default)]
-    pub(super) message_correlation_ack_v2: bool,
+    message_correlation_ack_v2: bool,
     #[serde(default)]
-    pub(super) start_dispatch_ack: bool,
+    start_dispatch_ack: bool,
     #[serde(default)]
-    pub(super) stored_value_bounds: bool,
+    stored_value_bounds: bool,
     #[serde(default)]
-    pub(super) stored_value_bounds_v2: bool,
+    stored_value_bounds_v2: bool,
     #[serde(default)]
-    pub(super) fanout_bounds: bool,
+    fanout_bounds: bool,
     #[serde(default)]
-    pub(super) start_admission_shed: bool,
+    start_admission_shed: bool,
     #[serde(default)]
-    pub(super) adhoc_tool_boundaries: bool,
+    adhoc_tool_boundaries: bool,
     #[serde(default)]
-    pub(super) adhoc_script_tools: bool,
+    adhoc_script_tools: bool,
     #[serde(default)]
-    pub(super) fanout_byte_bounds: bool,
+    fanout_byte_bounds: bool,
     #[serde(default)]
-    pub(super) fanout_teardown_continuations: bool,
+    fanout_teardown_continuations: bool,
     #[serde(default)]
-    pub(super) deployment_reused_definition: bool,
+    deployment_reused_definition: bool,
     #[serde(default)]
-    pub(super) config_distribution: bool,
+    config_distribution: bool,
     #[serde(default)]
-    pub(super) usage_assigned_at: bool,
+    usage_assigned_at: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
-    pub(super) cluster_version: u32,
+    cluster_version: u32,
     #[serde(default = "legacy_entry_version")]
-    pub(super) entry_version: u32,
+    entry_version: u32,
 }
 
 /// A [`Command`] plus any legacy (pre-#1556) `operation_reference` that was
@@ -1386,8 +1386,8 @@ pub(super) struct ReplicatedCommandWire {
 /// key can be inspected for EVERY variant (fail-safe: any variant that ever
 /// carried the field is promoted, not just a hand-maintained list).
 pub(super) struct LegacyCommand {
-    pub(super) command: Command,
-    pub(super) nested_reference: Option<i64>,
+    command: Command,
+    nested_reference: Option<i64>,
 }
 
 impl<'de> Deserialize<'de> for LegacyCommand {

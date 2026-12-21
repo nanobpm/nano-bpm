@@ -16,13 +16,50 @@ use super::*;
 /// All three async traits simply delegate to the inner file, which is `Unpin`, so
 /// the wrapper is `Unpin` too and can be pin-projected with [`Pin::new`].
 pub struct SnapshotFile {
-    pub(super) file: tokio::fs::File,
-    pub(super) path: PathBuf,
+    file: tokio::fs::File,
+    path: PathBuf,
     /// Set on the RECEIVE path only (#1488 review): the in-flight registration
     /// for this `incoming-*.tmp` file, taken by `install_snapshot` so the file
     /// is registered from its creation until its promotion rename — a
     /// concurrent build's reap can never delete it mid-receive.
-    pub(super) in_flight: Option<InFlightSnapshot>,
+    in_flight: Option<InFlightSnapshot>,
+}
+
+impl SnapshotFile {
+    /// A snapshot body opened for reading (build/serve path): never in flight.
+    pub(crate) fn open(file: tokio::fs::File, path: PathBuf) -> Self {
+        Self {
+            file,
+            path,
+            in_flight: None,
+        }
+    }
+
+    /// A receive-path `incoming-*.tmp` body, registered in flight from its
+    /// creation until its promotion rename.
+    pub(super) fn receiving(
+        file: tokio::fs::File,
+        path: PathBuf,
+        in_flight: InFlightSnapshot,
+    ) -> Self {
+        Self {
+            file,
+            path,
+            in_flight: Some(in_flight),
+        }
+    }
+
+    /// The body's path on disk.
+    #[cfg(test)]
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Splits into `(file, path, in_flight)` by value, keeping the in-flight
+    /// registration alive in the caller until it drops it.
+    pub(super) fn into_parts(self) -> (tokio::fs::File, PathBuf, Option<InFlightSnapshot>) {
+        (self.file, self.path, self.in_flight)
+    }
 }
 
 impl tokio::io::AsyncRead for SnapshotFile {
@@ -72,8 +109,31 @@ impl tokio::io::AsyncSeek for SnapshotFile {
 /// of the state in RAM.
 #[derive(Debug, Clone)]
 pub(super) struct StoredSnapshot {
-    pub(super) meta: SnapshotMeta<NodeId, BasicNode>,
-    pub(super) path: PathBuf,
+    meta: SnapshotMeta<NodeId, BasicNode>,
+    path: PathBuf,
+}
+
+impl StoredSnapshot {
+    /// Pairs a published snapshot's metadata with its on-disk body.
+    pub(crate) fn new(meta: SnapshotMeta<NodeId, BasicNode>, path: PathBuf) -> Self {
+        Self { meta, path }
+    }
+
+    /// The snapshot's metadata (read-only: the published pointer never
+    /// changes behind the publication lock).
+    pub(crate) fn meta(&self) -> &SnapshotMeta<NodeId, BasicNode> {
+        &self.meta
+    }
+
+    /// The snapshot body's path on disk.
+    pub(crate) fn path(&self) -> &Path {
+        &self.path
+    }
+
+    /// Splits into `(meta, path)` by value.
+    pub(crate) fn into_parts(self) -> (SnapshotMeta<NodeId, BasicNode>, PathBuf) {
+        (self.meta, self.path)
+    }
 }
 
 /// The durable pointer to a partition's current snapshot, persisted next to the
@@ -99,10 +159,10 @@ pub(super) struct StoredSnapshot {
 pub(super) struct PersistedSnapshotPtr {
     /// File name (not the full path) of the current snapshot `.bin`, resolved
     /// against the snapshot dir so the pointer survives a data-dir move.
-    pub(super) file: String,
-    pub(super) last_log_id: Option<LogId<NodeId>>,
-    pub(super) last_membership: StoredMembership<NodeId, BasicNode>,
-    pub(super) snapshot_id: String,
+    file: String,
+    last_log_id: Option<LogId<NodeId>>,
+    last_membership: StoredMembership<NodeId, BasicNode>,
+    snapshot_id: String,
 }
 
 pub(super) fn snapshot_ptr_path(dir: &Path) -> PathBuf {
@@ -508,10 +568,28 @@ pub fn durable_log_has_purge_hole(log_dir: &Path) -> bool {
 /// chain re-bases at the next entry), and a pre-#1664 reader ignores it.
 #[derive(Serialize, Deserialize)]
 pub(super) struct JournaledRaftState {
-    pub(super) log_id: LogId<NodeId>,
-    pub(super) membership: StoredMembership<NodeId, BasicNode>,
+    log_id: LogId<NodeId>,
+    membership: StoredMembership<NodeId, BasicNode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub(super) digest: Option<EntryDigest>,
+    digest: Option<EntryDigest>,
+}
+
+impl JournaledRaftState {
+    /// The last applied entry this record seeds.
+    pub(crate) fn log_id(&self) -> LogId<NodeId> {
+        self.log_id
+    }
+
+    /// The membership as of that entry, by value.
+    pub(crate) fn into_membership(self) -> StoredMembership<NodeId, BasicNode> {
+        self.membership
+    }
+
+    /// This replica's chain digest after the entry, if recorded.
+    #[cfg(test)]
+    pub(crate) fn digest(&self) -> Option<EntryDigest> {
+        self.digest
+    }
 }
 
 /// Serializes the [`JournaledRaftState`] for `log_id` + `membership` (+ the
