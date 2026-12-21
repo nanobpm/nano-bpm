@@ -313,14 +313,17 @@ pub(super) fn divergence_marker_staging_path(marker: &Path) -> PathBuf {
 ///
 /// Unix only: a directory handle can be fsynced there. Windows cannot open a
 /// directory through `std::fs::File` (it needs `FILE_FLAG_BACKUP_SEMANTICS`),
-/// and NTFS journals rename metadata itself, so this is a no-op there rather
-/// than a barrier that fails every publication.
+/// so the non-Unix variant is a documented no-op (see its limitation note)
+/// rather than a barrier that fails every publication.
 #[cfg(unix)]
 pub(super) fn sync_dir(dir: &Path) -> std::io::Result<()> {
     std::fs::File::open(dir)?.sync_all()
 }
 
-/// See the Unix variant: no directory barrier is available or needed here.
+/// Known limitation: on non-Unix targets this is NOT a durability barrier.
+/// It returns `Ok(())` without syncing, so callers must not read success as a
+/// guarantee that a snapshot rename or unlink survives power loss there.
+/// Tracked in https://github.com/nanobpm/nano-bpm/issues/4059.
 #[cfg(not(unix))]
 pub(super) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
