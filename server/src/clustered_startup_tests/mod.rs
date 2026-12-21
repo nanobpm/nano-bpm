@@ -1219,8 +1219,9 @@ async fn raft_start_requires_exporting_control_from_recovered_state() {
 
 /// #3927: a partition that ever recorded a canonical subscription's process
 /// id requires `subscription-process-id-v1` from its recovered state, even
-/// after the subscription closed, so a pre-#3595 peer can never install a
-/// snapshot (or replay a log) and drop the id its peers authorize against.
+/// after the subscription closed and from a snapshot alone, so a pre-#3595
+/// peer can never install a snapshot (or replay a log) and drop the id its
+/// peers authorize against.
 #[tokio::test]
 async fn raft_start_requires_subscription_process_id_from_recovered_state() {
     use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID as F;
@@ -1266,6 +1267,18 @@ async fn raft_start_requires_subscription_process_id_from_recovered_state() {
     assert!(
         journal.engine().subscription_process_id_required(),
         "precondition: kept after close"
+    );
+    // Snapshot-only restart: compaction covered the open and the close, and
+    // the snapshot no longer holds the subscription record itself.
+    let mut snapshot = journal.engine_snapshot();
+    snapshot.state.message_subscriptions = Default::default();
+    let mut journal = Journal::in_memory();
+    journal
+        .restore_engine_from_snapshot(snapshot)
+        .expect("restore");
+    assert!(
+        journal.engine().subscription_process_id_required(),
+        "precondition: the latch survives the snapshot"
     );
     let topology = cluster::Topology {
         node_id: 0,
