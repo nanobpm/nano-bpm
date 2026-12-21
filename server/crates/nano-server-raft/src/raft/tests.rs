@@ -11844,6 +11844,8 @@ async fn outbound_gate_opens_only_through_release_outbound() {
         .await
         .expect("second release is a no-op");
     assert!(held.outbound_released());
-    open.raft.shutdown().await.ok();
-    held.raft.shutdown().await.ok();
+    // Retire (not just shut down) so each member's volatile snapshot
+    // directory is removed.
+    drop(open.retire().await.expect("retire open"));
+    drop(held.retire().await.expect("retire held"));
 }

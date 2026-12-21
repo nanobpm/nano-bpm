@@ -330,9 +330,25 @@ mod tests {
     /// sizes it from the batch's own `items` — callers cannot forge or skew it.
     #[test]
     fn every_batch_birth_path_sizes_its_live_guard_from_its_items() {
-        let built = ReplicatedBatch::new(Vec::new());
-        let expected = serialized_len(&built.items);
-        assert!(expected > 0, "an empty item list still serializes");
+        let cmd = |unit| {
+            ReplicatedCommand::new(
+                nanobpmn_engine_core::Command::InstallDeployment {
+                    events: Vec::new(),
+                    stage: nanobpmn_engine_core::InstallStage::Begin { unit },
+                    fragment: None,
+                },
+                7,
+            )
+        };
+        let items = vec![cmd(1), cmd(2)];
+        // Measured independently of `serialized_len`: the items' real JSON bytes.
+        let expected = serde_json::to_vec(&items).expect("encode items").len() as u64;
+        let empty = serde_json::to_vec(&Vec::<ReplicatedCommand>::new()).expect("encode empty");
+        assert!(
+            expected > empty.len() as u64,
+            "a nonempty batch outweighs an empty one"
+        );
+        let built = ReplicatedBatch::new(items);
         assert_eq!(built._live.bytes, expected, "constructed");
         assert_eq!(built.clone()._live.bytes, expected, "cloned");
         let wire = serde_json::to_vec(&built).expect("encode");
