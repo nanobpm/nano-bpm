@@ -4648,8 +4648,9 @@ fn restore_terminal_archive_below_floor(
 /// the recovered boot engine `state` (idempotent) and clears the markers,
 /// only after that commits. With [`TailRoute::Redeliver`] the local shard is
 /// not the projection (the tail is re-shipped to the remote sink, whose
-/// reconcile is a no-op), so the markers are only cleared. Returns whether a
-/// reconcile ran.
+/// reconcile is a no-op), so only the markers whose fence the watermark has
+/// reached are cleared; the rest stay durable until a later boot sees the
+/// watermark past them. Returns whether a reconcile ran.
 pub fn finish_pending_reseeds(
     shard: &crate::readstore::ReadStore,
     dir: &Path,
@@ -4684,7 +4685,16 @@ pub fn finish_pending_reseeds(
         reseed_from_adopted_state(shard, state).map_err(io::Error::other)?;
         ran = true;
     }
+    // #3430 review: on the redelivery route the adopted phase is held only in
+    // memory (staged boot phases) until the gate applies it, so a marker whose
+    // fence the remote watermark has not reached stays durable: a crash before
+    // the redelivered tail passes the fence re-applies it on the next boot,
+    // instead of letting surviving pre-fence phase events decide the phase.
+    let cursor = shard.exported_position() as u64;
     for path in &pending {
+        if route == TailRoute::Redeliver && read_reseed_pending(path)?.fence > cursor {
+            continue;
+        }
         clear_reseed_pending(path)?;
     }
     Ok(ran)
@@ -8935,8 +8945,11 @@ mod tests {
             assert_eq!(below.exporting_state().0, phase, "phase-free tail");
             assert!(!finish_pending_reseeds(&below, &dir, 0, None, TailRoute::Redeliver).unwrap());
             assert_eq!(below.exporting_state().0, phase, "kept after cleanup");
-            let marker = mark_reseed_pending(&dir, 0, fence, &adopted).unwrap();
-            confirm_reseed_based(&marker).unwrap();
+            assert_eq!(
+                pending_reseeds(&dir, 0).unwrap().len(),
+                1,
+                "below fence: kept"
+            );
 
             // A tail carrying a phase event below the fence: left to the
             // in-order redelivery.
@@ -8990,6 +9003,10 @@ mod tests {
                 store.exporting_state().0,
                 phase,
                 "kept after the marker clears"
+            );
+            assert!(
+                pending_reseeds(&dir, 0).unwrap().is_empty(),
+                "at fence: cleared"
             );
             let _ = fs::remove_dir_all(&dir);
         }
@@ -9062,6 +9079,30 @@ mod tests {
                 "{logged:?} logged, {adopted_phase:?} adopted"
             );
             assert!(!finish_pending_reseeds(&store, &dir, 0, None, TailRoute::Redeliver).unwrap());
+            // The watermark has not reached the fence: the marker stays
+            // durable, so a crash before the gate applies the phase re-applies
+            // it on the second restart (a fresh, phase-less shard).
+            assert_eq!(
+                pending_reseeds(&dir, 0).unwrap().len(),
+                1,
+                "kept below fence"
+            );
+            let restarted = ReadStore::open(None).expect("read store");
+            let again = restore_pending_reseeds_before_tail(
+                &restarted,
+                &dir,
+                0,
+                0,
+                &surviving,
+                TailRoute::Redeliver,
+            )
+            .unwrap();
+            assert_eq!(again, at_fence, "second restart re-applies the phase");
+            // Once the redelivered tail passes the fence, cleanup clears it.
+            restarted.advance_exported(surviving.len()).unwrap();
+            assert!(
+                !finish_pending_reseeds(&restarted, &dir, 0, None, TailRoute::Redeliver).unwrap()
+            );
             assert!(pending_reseeds(&dir, 0).unwrap().is_empty());
             let _ = fs::remove_dir_all(&dir);
         }
