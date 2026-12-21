@@ -162,6 +162,46 @@ struct Inner {
     /// being written to the sink (bounded by `sink.tail()`). Empty when no sink is
     /// configured or its tail is zero.
     finished_tail: VecDeque<u64>,
+    /// Staged signal recipient outputs (#3611), per subscription: the
+    /// broadcast (`signal_key`) generation and its token chunks by `seq`.
+    /// The engine applies them only on `SignalOutputCommitted`, so the trace
+    /// folds them then, through [`Inner::apply`], exactly as the unbounded
+    /// delivery's events. Keyed by `seq`, so an overlapping replay of a
+    /// chunk is idempotent. Bounded by the engine's open stagings: every
+    /// buffer ends in a commit or a clear.
+    staged_signal: BTreeMap<u64, StagedSignal>,
+}
+
+/// Re-joins the consecutive same-instance `VariablesUpdated` records a staged
+/// output was split into (#3611): staging flattens one output merge into
+/// per-variable records, and folding them one by one would log a separate
+/// `variablesSet` stimulus per variable where the unbounded delivery records
+/// one delta. Merging consecutive deltas in order is state-equivalent.
+fn coalesce_variable_updates(records: Vec<Event>) -> Vec<Event> {
+    let mut out: Vec<Event> = Vec::with_capacity(records.len());
+    for record in records {
+        if let Event::VariablesUpdated {
+            instance_key,
+            variables,
+        } = &record
+            && let Some(Event::VariablesUpdated {
+                instance_key: last_key,
+                variables: last,
+            }) = out.last_mut()
+            && last_key == instance_key
+        {
+            last.extend(variables.iter().map(|(k, v)| (k.clone(), v.clone())));
+            continue;
+        }
+        out.push(record);
+    }
+    out
+}
+
+/// One subscription's staged signal output generation (#3611).
+struct StagedSignal {
+    signal_key: u64,
+    chunks: BTreeMap<u64, Vec<nanobpmn_engine_core::staged_output::StagedToken>>,
 }
 
 /// A job activation seen before its `JobCreated` reached the projection.
@@ -369,6 +409,7 @@ impl TraceStore {
                 pending_acts: BTreeMap::new(),
                 sink,
                 finished_tail: VecDeque::new(),
+                staged_signal: BTreeMap::new(),
             }),
         }
     }
@@ -544,6 +585,75 @@ impl Inner {
 
     fn apply(&mut self, ev: &Event, now: u64) {
         match ev {
+            // #3611: a staged signal output is invisible until its commit.
+            Event::SignalOutputStaged {
+                subscription_key,
+                signal_key,
+                seq,
+                tokens,
+                ..
+            } => {
+                let entry = self
+                    .staged_signal
+                    .entry(*subscription_key)
+                    .or_insert_with(|| StagedSignal {
+                        signal_key: *signal_key,
+                        chunks: BTreeMap::new(),
+                    });
+                // A chunk of a new generation replaces the stale one, as the
+                // engine's applier does.
+                if entry.signal_key != *signal_key {
+                    entry.signal_key = *signal_key;
+                    entry.chunks.clear();
+                }
+                entry.chunks.entry(*seq).or_insert_with(|| tokens.clone());
+            }
+            Event::SignalOutputStagingCleared {
+                subscription_key,
+                signal_key,
+                ..
+            } => {
+                if self
+                    .staged_signal
+                    .get(subscription_key)
+                    .is_some_and(|s| s.signal_key == *signal_key)
+                {
+                    self.staged_signal.remove(subscription_key);
+                }
+            }
+            Event::SignalOutputCommitted {
+                instance_key,
+                subscription_key,
+                signal_key,
+            } => {
+                let Some(staged) = self
+                    .staged_signal
+                    .remove_entry(subscription_key)
+                    .map(|(_, s)| s)
+                else {
+                    return;
+                };
+                if staged.signal_key != *signal_key {
+                    // Another generation's commit never touches this buffer.
+                    self.staged_signal.insert(*subscription_key, staged);
+                    return;
+                }
+                let tokens: Vec<_> = staged.chunks.into_values().flatten().collect();
+                match nanobpmn_engine_core::staged_output::decode(&tokens) {
+                    Some(records) => {
+                        for record in &coalesce_variable_updates(records) {
+                            self.apply(record, now);
+                        }
+                    }
+                    // An undecodable stream: the instance's running state is
+                    // now incomplete, so never publish a stale snapshot (#1759).
+                    None => {
+                        if let Some(t) = self.instances.get_mut(instance_key) {
+                            t.current_variables = None;
+                        }
+                    }
+                }
+            }
             Event::ProcessDeployed {
                 version, process, ..
             } => {
@@ -2850,5 +2960,130 @@ mod tests {
         store.ingest(&[&vars_updated(1, &[("y", Value::Int(2))])], 1010);
         store.ingest(&[&completed(1)], 1020);
         assert!(store.get(1).unwrap().terminal_variables.is_none());
+    }
+}
+
+/// #3611: a signal recipient's output can be staged in chunks
+/// (`SignalOutputStaged`) and applied only on its `SignalOutputCommitted`.
+/// The trace's variable snapshots must then equal the unbounded delivery's.
+#[cfg(test)]
+mod staged_signal_output_tests {
+    use std::collections::BTreeMap;
+
+    use nanobpmn_engine_core::{Command, Engine, Event, IoMapping, Mapping, ProcessBuilder, Value};
+
+    use super::{InstanceTraceDto, TraceStore};
+
+    /// Runs one broadcast to completion under `budget`; `replay_twice`
+    /// re-ingests every batch (an overlapping exporter replay).
+    fn run(budget: u64, replay_twice: bool) -> (InstanceTraceDto, usize) {
+        let outputs = (0..12)
+            .map(|i| Mapping {
+                source: "=blob".into(),
+                target: format!("copy{i}"),
+            })
+            .collect();
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .signal_intermediate_catch_event("await", "go")
+            .end_event("e")
+            .connect("s", "await")
+            .connect("await", "e")
+            .with_io(
+                "await",
+                IoMapping {
+                    inputs: Vec::new(),
+                    outputs,
+                },
+            )
+            .build()
+            .unwrap();
+        let mut engine = Engine::new();
+        engine.set_fanout_byte_budget(budget);
+        let store = TraceStore::with_capture(8, 4 << 20, 1024);
+        let mut staged = 0;
+        let mut feed = |evs: Vec<Event>, store: &TraceStore| {
+            staged += evs
+                .iter()
+                .filter(|e| matches!(e, Event::SignalOutputStaged { .. }))
+                .count();
+            let refs: Vec<&Event> = evs.iter().collect();
+            store.ingest(&refs, 1);
+            if replay_twice {
+                store.ingest(&refs, 1);
+            }
+        };
+        feed(
+            engine.apply_command(Command::DeployProcess(def)).unwrap(),
+            &store,
+        );
+        let blob = BTreeMap::from([("blob".to_owned(), Value::Str("x".repeat(40_000)))]);
+        let created = engine
+            .apply_command(Command::create_instance_with("p", blob))
+            .unwrap();
+        let ik = created
+            .iter()
+            .find_map(|e| match e {
+                Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+                _ => None,
+            })
+            .unwrap();
+        feed(created, &store);
+        feed(
+            engine
+                .apply_command(Command::BroadcastSignal {
+                    signal_name: "go".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                })
+                .unwrap(),
+            &store,
+        );
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            feed(
+                engine
+                    .apply_command(Command::ContinueFanout { key })
+                    .unwrap(),
+                &store,
+            );
+        }
+        (store.get(ik).unwrap(), staged)
+    }
+
+    fn terminal(t: &InstanceTraceDto) -> Option<serde_json::Value> {
+        t.terminal_variables.as_ref().and_then(|v| v.values.clone())
+    }
+
+    fn stimuli(t: &InstanceTraceDto) -> Vec<(&'static str, Option<serde_json::Value>)> {
+        t.stimuli
+            .iter()
+            .flatten()
+            .map(|s| (s.kind, s.variables.as_ref().and_then(|v| v.values.clone())))
+            .collect()
+    }
+
+    #[test]
+    fn committed_staged_output_matches_the_unbounded_trace() {
+        let (baseline, none) = run(u64::MAX, false);
+        assert_eq!(none, 0, "the baseline is unstaged");
+        let terminal_base = terminal(&baseline);
+        assert!(
+            terminal_base
+                .as_ref()
+                .is_some_and(|v| v.get("copy11").is_some()),
+            "the baseline captures the outputs: {terminal_base:?}"
+        );
+        for replay_twice in [false, true] {
+            let (staged, chunks) = run(100_000, replay_twice);
+            assert!(chunks >= 2, "the output is staged in several chunks");
+            assert_eq!(terminal(&staged), terminal_base, "replay={replay_twice}");
+            assert_eq!(
+                stimuli(&staged),
+                stimuli(&baseline),
+                "replay={replay_twice}"
+            );
+            assert_eq!(staged.outcome, baseline.outcome);
+            assert_eq!(staged.path, baseline.path);
+        }
     }
 }

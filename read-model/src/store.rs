@@ -40028,6 +40028,117 @@ mod staged_signal_output_tests {
         assert_eq!(names(&store, ik), before, "A is not republished");
     }
 
+    /// Operator review (#3611): a snapshot taken mid-staging, reseeded, then
+    /// the journal tail (with an overlapping replay of the chunks just before
+    /// the cut, at their original positions) applies every chunk EXACTLY
+    /// once — no skip, no duplicate — at every cut point: the staged buffer
+    /// matches an uninterrupted store after every batch, and the committed
+    /// variables (values and scopes) are identical to it.
+    #[test]
+    fn a_reseed_at_any_cut_restages_every_chunk_exactly_once() {
+        use super::read_surface_tests::{apply_at, replay_at};
+        let (mut engine, log, ik) = setup(100_000);
+        let mut batches: Vec<(Vec<Event>, nanobpmn_engine_core::State)> = Vec::new();
+        let out = engine
+            .apply_command(Command::BroadcastSignal {
+                signal_name: "go".into(),
+                variables: BTreeMap::new(),
+                signal_key: None,
+            })
+            .unwrap();
+        batches.push((out, engine.state().clone()));
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            let out = engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap();
+            batches.push((out, engine.state().clone()));
+        }
+        let staged_batches = batches
+            .iter()
+            .filter(|(b, _)| {
+                b.iter()
+                    .any(|e| matches!(e, Event::SignalOutputStaged { .. }))
+            })
+            .count();
+        assert!(
+            staged_batches >= 3,
+            "several staging batches to cut between"
+        );
+        // The buffered token stream in commit order (a reseed re-chunks it
+        // as one seq-0 chunk, so the stream, not the row layout, is compared).
+        let buffer = |store: &ReadStore| -> Vec<(i64, String)> {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT signal, token FROM staged_signal_output ORDER BY subscription, seq, idx",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        let variables = |store: &ReadStore| -> Vec<(i64, i64, String, String)> {
+            let conn = store.conn.lock().unwrap();
+            let mut stmt = conn
+                .prepare(
+                    "SELECT instance_key, scope_key, name, value FROM variables ORDER BY 1, 2, 3",
+                )
+                .unwrap();
+            stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+                .unwrap()
+                .map(Result::unwrap)
+                .collect()
+        };
+        // The uninterrupted run, with its buffer after every batch.
+        let straight = ReadStore::open(None).unwrap();
+        straight.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let mut expected = Vec::new();
+        for (batch, _) in &batches {
+            for e in batch {
+                apply_at(&straight, e, 0);
+            }
+            expected.push(buffer(&straight));
+        }
+        assert!(
+            buffer(&straight).is_empty(),
+            "the commit releases the buffer"
+        );
+        for cut in 1..batches.len() {
+            let store = ReadStore::open(None).unwrap();
+            store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+            let mut positions = Vec::new();
+            for (batch, _) in &batches[..cut] {
+                for e in batch {
+                    positions.push((e.clone(), apply_at(&store, e, 0)));
+                }
+            }
+            store.seed_from_engine_state(&batches[cut - 1].1).unwrap();
+            assert_eq!(
+                buffer(&store),
+                expected[cut - 1],
+                "cut {cut}: adopted buffer"
+            );
+            // Overlapping replay of every pre-cut event at its position.
+            for (e, p) in &positions {
+                replay_at(&store, e, *p, 0);
+            }
+            assert_eq!(
+                buffer(&store),
+                expected[cut - 1],
+                "cut {cut}: replay is a no-op"
+            );
+            for (i, (batch, _)) in batches.iter().enumerate().skip(cut) {
+                for e in batch {
+                    apply_at(&store, e, 0);
+                }
+                assert_eq!(buffer(&store), expected[i], "cut {cut}: after batch {i}");
+            }
+            assert_eq!(variables(&store), variables(&straight), "cut {cut}");
+            assert_eq!(names(&store, ik).len(), 13, "cut {cut}");
+        }
+    }
+
     #[test]
     fn staged_outputs_project_on_commit() {
         let broadcast = Command::BroadcastSignal {
