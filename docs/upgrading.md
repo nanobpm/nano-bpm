@@ -29,6 +29,7 @@ file. Add a new page there and link it here, newest first.
 - [Cluster version 18: canceling listeners before an interrupting timer boundary (#3464)](upgrading/cluster-version-18.md)
 - [Cluster version 17: authorization enforcement policy stamp (#3455, #3597)](upgrading/cluster-version-17.md)
 - [Cluster version 16: synchronous message correlation authorization (#3454)](upgrading/cluster-version-16.md)
+- [Cluster version 15: fan-out teardown continuations (#3049)](upgrading/cluster-version-15.md)
 - [Cluster version 13: reused definition on identical redeployment (#3080)](upgrading/cluster-version-13.md)
 - [Cluster version 12: ad-hoc script tools (#2906)](upgrading/cluster-version-12.md)
 - [Cluster version 9: receive tasks (#2751)](upgrading/cluster-version-9.md)

@@ -8,6 +8,10 @@ import type {
   AgentInstanceHistorySearchQuery,
   AgentInstanceSearchQuery,
   AgentInstanceSearchQueryResult,
+  ElementInstanceSearchQuery,
+  ElementInstanceWaitStateQueryResult,
+  IncidentSearchQuery,
+  JobSearchQueryResult,
   SearchQueryPageRequest,
 } from "./index.js";
 
@@ -32,3 +36,9 @@ export const history: AgentInstanceHistorySearchQuery = {
 
 export const firstKey = (r: AgentInstanceSearchQueryResult): string | undefined =>
   r.items[0]?.agentInstanceKey;
+
+// #3929: job / incident / element-instance / wait-state searches are public.
+export const firstJobKey = (r: JobSearchQueryResult): string | undefined => r.items[0]?.jobKey;
+export const incidents: IncidentSearchQuery = { filter: { state: "ACTIVE" }, page: { limit: 5 } };
+export const elements: ElementInstanceSearchQuery = { filter: { state: "ACTIVE" } };
+export const waitCount = (r: ElementInstanceWaitStateQueryResult): number => r.items.length;
