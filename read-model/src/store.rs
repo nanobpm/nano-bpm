@@ -246,7 +246,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 2940960259274065205;
+const SCHEMA_FINGERPRINT: i64 = -1988669718128703782;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -595,11 +595,15 @@ CREATE TABLE staged_signal_output (
 -- only per partition, so freshness is the recipient-local position: a
 -- stage/commit/clear projects only when its position is STRICTLY greater,
 -- so an overlapping-prefix replay never erases or republishes a newer
--- generation.
+-- generation. `floor` is the snapshot replay floor: a reseed adopts the
+-- snapshot's buffer (chunks [0, floor) of `signal`) as one seq-0 run, so a
+-- replayed chunk of that generation with seq < floor is already buffered
+-- and is rejected instead of duplicating its tokens.
 CREATE TABLE staged_signal_generation (
     subscription INTEGER PRIMARY KEY,
     signal       INTEGER NOT NULL,
-    position     INTEGER NOT NULL
+    position     INTEGER NOT NULL,
+    floor        INTEGER NOT NULL DEFAULT 0
 );
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
@@ -11003,7 +11007,10 @@ fn signal_generation_advance(
         "INSERT INTO staged_signal_generation (subscription, signal, position) \
          VALUES (?1, ?2, ?3) \
          ON CONFLICT(subscription) DO UPDATE SET signal = excluded.signal, \
-         position = excluded.position WHERE excluded.position > staged_signal_generation.position",
+         position = excluded.position, \
+         floor = CASE WHEN excluded.signal = staged_signal_generation.signal \
+         THEN staged_signal_generation.floor ELSE 0 END \
+         WHERE excluded.position > staged_signal_generation.position",
         params![subscription as i64, signal as i64, position as i64],
     )?;
     Ok(changed > 0)
@@ -12052,6 +12059,17 @@ fn project_engine_state_rows(
     tx.cexecute("DELETE FROM staged_signal_generation", [])?;
     for (subscription, staged) in &state.staged_signal_outputs {
         stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
+        // The snapshot replay floor: the buffer above already holds chunks
+        // [0, chunks), so an overlapping replay of any of them is rejected.
+        tx.cexecute(
+            "INSERT INTO staged_signal_generation (subscription, signal, position, floor) \
+             VALUES (?1, ?2, 0, ?3)",
+            params![
+                *subscription as i64,
+                staged.signal_key as i64,
+                i64::try_from(staged.chunks).unwrap_or(i64::MAX)
+            ],
+        )?;
     }
     // 1) Process definitions + their element metadata.
     project_process_definitions(tx, state)?;
@@ -13608,7 +13626,16 @@ fn project_event(
                     "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal != ?2",
                     params![*subscription_key as i64, *signal_key as i64],
                 )?;
-                stage_signal_tokens(tx, *subscription_key, *signal_key, *seq, tokens)?;
+                // Below the snapshot replay floor: already in the adopted
+                // buffer, so re-staging would duplicate its tokens.
+                let floor: i64 = tx.query_row(
+                    "SELECT floor FROM staged_signal_generation WHERE subscription = ?1",
+                    params![*subscription_key as i64],
+                    |r| r.get(0),
+                )?;
+                if i64::try_from(*seq).unwrap_or(i64::MAX) >= floor {
+                    stage_signal_tokens(tx, *subscription_key, *signal_key, *seq, tokens)?;
+                }
             }
         }
         Event::SignalOutputCommitted {
@@ -39783,6 +39810,86 @@ mod staged_signal_output_tests {
             assert_eq!(rows(older), 0, "{older}->{newer}: stale stage ignored");
             assert_eq!(names(&store, ik), before, "{older}->{newer}");
         }
+    }
+
+    /// Review finding (snapshot replay floor): a reseed adopts the snapshot's
+    /// staged buffer, so an overlapping replay of an already-snapshotted
+    /// chunk must be rejected rather than duplicating its tokens; the commit
+    /// then projects exactly the unbounded baseline (#3611).
+    #[test]
+    fn a_snapshot_then_overlapping_chunk_replay_stages_each_chunk_once() {
+        use super::read_surface_tests::replay_at;
+        let broadcast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        };
+        let (mut engine, log, ik) = setup(100_000);
+        let mut staged = Vec::new();
+        staged.extend(engine.apply_command(broadcast.clone()).unwrap());
+        let key = engine.pending_fanout_keys()[0];
+        staged.extend(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+        let chunks = staged
+            .iter()
+            .filter(|e| matches!(e, Event::SignalOutputStaged { .. }))
+            .count();
+        assert!(
+            chunks >= 2,
+            "the output spans several chunks before the snapshot"
+        );
+        assert!(!engine.pending_fanout_keys().is_empty(), "still staging");
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        store.seed_from_engine_state(engine.state()).unwrap();
+        // Overlapping replay of every pre-snapshot chunk.
+        for (i, e) in staged.iter().enumerate() {
+            replay_at(&store, e, 1_000 + i as u64, 0);
+        }
+        let buffered: usize = engine
+            .state()
+            .staged_signal_outputs
+            .values()
+            .map(|s| s.tokens.len())
+            .sum();
+        let rows: i64 = store
+            .conn
+            .lock()
+            .unwrap()
+            .query_row("SELECT COUNT(*) FROM staged_signal_output", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert_eq!(
+            rows as usize, buffered,
+            "each snapshotted token buffered once"
+        );
+        let mut pos = 2_000u64;
+        while let Some(key) = engine.pending_fanout_keys().first().copied() {
+            for e in engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap()
+            {
+                replay_at(&store, &e, pos, 0);
+                pos += 1;
+            }
+        }
+        let (mut unbounded, log, _) = setup(u64::MAX);
+        let baseline = ReadStore::open(None).unwrap();
+        baseline.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let out = unbounded.apply_command(broadcast).unwrap();
+        baseline.export(&out.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(names(&store, ik), names(&baseline, ik));
+        let value = |s: &ReadStore| {
+            s.instance_variables(ik)
+                .into_iter()
+                .find(|v| v.name == "copy0")
+                .map(|v| v.value)
+        };
+        assert_eq!(value(&store), value(&baseline));
     }
 
     #[test]
