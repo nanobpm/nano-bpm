@@ -1,16 +1,27 @@
-import assert from 'node:assert/strict';
-import test from 'node:test';
-import { buildSite } from './test-build.mjs';
+import { readFileSync } from "node:fs";
+import assert from "node:assert/strict";
+import test from "node:test";
+import { buildSite } from "./test-build.mjs";
 
 const site = buildSite();
-const home = site('index.html');
+const home = site("index.html");
 
-test('factory entrance links to working product pages and the real demo', () => {
-  assert.ok(home.includes('Give your agents a project.'));
-  assert.ok(home.includes('/demo/?delivery=1') || home.includes('Explore the delivery plan'));
-  assert.ok(site('built-with-nano/index.html').includes('/built-with-nano/pipeline/'));
+test("factory entrance links to working product pages and the real demo", () => {
+  assert.ok(home.includes("Give your agents a project."));
+  assert.ok(home.includes("astro-island") && home.includes("Approve plan"));
+  assert.ok(!home.includes("/demo/?delivery=1"));
+  assert.ok(
+    site("built-with-nano/index.html").includes("/built-with-nano/pipeline/"),
+  );
   assert.doesNotMatch(home, /pipeline monitor|stale board|minutes observed/i);
-  for (const path of ['nano-coder','workforce','agent-graph-engine','studio','engine','built-with-nano']) {
+  for (const path of [
+    "nano-coder",
+    "workforce",
+    "agent-graph-engine",
+    "studio",
+    "engine",
+    "built-with-nano",
+  ]) {
     assert.ok(home.includes(`href="/${path}/"`), path);
     const html = site(`${path}/index.html`);
     assert.equal(html.match(/<h1[ >]/g)?.length, 1, path);
@@ -18,13 +29,34 @@ test('factory entrance links to working product pages and the real demo', () => 
   }
 });
 
-test('delivery history is dated, inspectable without JS and links to the primary evidence', () => {
-  const report = site('built-with-nano/pipeline/index.html');
-  for (const path of ['issues/1717','pull/1721','releases/tag/v0.313.0']) {
-    assert.ok(report.includes(`https://github.com/nanobpm/nano-workforce/${path}`));
+test("delivery history is dated, inspectable without JS and links to the primary evidence", () => {
+  const report = site("built-with-nano/pipeline/index.html");
+  for (const path of ["issues/1717", "pull/1721", "releases/tag/v0.313.0"]) {
+    assert.ok(
+      report.includes(`https://github.com/nanobpm/nano-workforce/${path}`),
+    );
   }
-  assert.ok(report.includes('20 Dec 2026'));
-  assert.deepEqual([...report.matchAll(/<meter [^>]*value="(\d+)"/g)].map(m => +m[1]), [7,4,5,6,11,15]);
-  assert.ok(report.includes('37%'));
-  assert.ok(report.includes('100%'));
+  assert.ok(report.includes("20 Dec 2026"));
+  assert.deepEqual(
+    [...report.matchAll(/<meter [^>]*value="(\d+)"/g)].map((m) => +m[1]),
+    [7, 4, 5, 6, 11, 15],
+  );
+  assert.ok(report.includes("37%"));
+  assert.ok(report.includes("100%"));
+});
+
+test("the delivery island and standalone demo use matching runtime versions", () => {
+  const lock = (path) =>
+    JSON.parse(readFileSync(new URL(path, import.meta.url), "utf8")).packages;
+  const siteLock = lock("./package-lock.json");
+  const demoLock = lock("./demo/package-lock.json");
+  for (const name of [
+    "react",
+    "react-dom",
+    "@nanobpm/bojtos-kit",
+    "@nanobpm/engine-wasm",
+  ]) {
+    const key = "node_modules/" + name;
+    assert.equal(siteLock[key].version, demoLock[key].version, name);
+  }
 });

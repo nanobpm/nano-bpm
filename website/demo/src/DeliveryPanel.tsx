@@ -63,7 +63,7 @@ export function DeliveryPanel() {
     engine.current?.free(); engine.current = null; run.current = null;
     show(undefined); select(''); pause(false); fail(false);
   }
-  return <main className="delivery">
+  return <div className="delivery" role="region" aria-label="Delivery lab">
     <div className="bar"><strong>Delivery lab</strong><span>{frame?.done ? 'Complete' : frame?.waiting ? 'Needs you' : frame ? paused ? 'Paused' : 'Running' : 'Choose a project'}</span></div>
     <div className="pick">{(['ship','review'] as const).map(id => <button key={id} disabled={!!frame || busy} aria-pressed={id === project} onClick={() => { choose(id); select(''); }}>{id === 'ship' ? 'Ship across repos' : 'Review an API'}</button>)}</div>
     <h2>{shipping ? '“Fix document imports across three repos. Check that imports stay fast.”' : '“Review the new orders API. Fix what you can and bring me the hard calls.”'}</h2>
@@ -74,16 +74,16 @@ export function DeliveryPanel() {
         <span>{done ? '✓' : active ? '●' : shipping && i < 4 ? (i%2 ? 'B' : 'A') : '·'}</span>{title}
       </button>;
     })}</div>
-    {detail ? <p className="detail"><b>{detail[1]} · </b>{detail[2]} <a target="_top" href={`/agent-graph-engine/#tab-ex-${project}`}>See flow →</a></p> : <small>{shipping ? 'A and B run in parallel. ' : ''}Select any step to inspect it.</small>}
+    {detail ? <p className="detail"><b>{detail[1]} · </b>{detail[2]} <a href={`/agent-graph-engine/#tab-ex-${project}`}>See flow →</a></p> : <small>{shipping ? 'A and B run in parallel. ' : ''}Select any step to inspect it.</small>}
     <div aria-live="polite" className="now">{error ? 'Could not run this project. Reset to try again.' : frame?.done ? frame.accepted ? 'Completed with the risk accepted. No further fixes ran.' : shipping ? 'Delivered. Import performance is back within 2% of the previous release.' : 'Review clean. The branch is ready to merge.' : frame?.waiting ? shipping ? 'Imports are 18% slower at the 99th percentile. Fix and retest, or accept the slowdown?' : 'A mobile client still uses the old API. Keep it working or accept the breaking change?' : latest}</div>
     <div className="controls">
       {!error && !frame && <button className="go" disabled={busy} onClick={start}>{busy ? 'Starting…' : 'Approve plan & run →'}</button>}
       {!error && frame?.waiting && <><button className="go" disabled={busy} onClick={() => step('fix')}>{shipping ? 'Fix & retest' : 'Keep compatibility'}</button><button disabled={busy} onClick={() => step('ship')}>Accept risk</button></>}
       {!error && running && <button onClick={() => pause(!paused)}>{paused ? 'Resume' : 'Pause'}</button>}
-      {frame?.done && <a href="/workforce/" target="_top">Connect your agents →</a>}
+      {frame?.done && <a href="/workforce/">Connect your agents →</a>}
       {(frame || error) && <button disabled={busy} onClick={reset}>{frame?.done ? 'Run another' : 'Reset'}</button>}
     </div>
     {frame && <details><summary>Execution history · {frame.events.length}</summary><ol>{frame.events.map((text,i) => <li key={i}>{text}</li>)}</ol></details>}
     <small>Real Nano engine · Simulated agents and releases</small>
-  </main>;
+  </div>;
 }
