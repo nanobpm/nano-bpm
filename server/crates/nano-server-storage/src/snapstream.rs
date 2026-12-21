@@ -400,20 +400,15 @@ fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
 
 /// [`promote_snapshot`] with an injectable directory barrier (for tests).
 ///
-/// A failure AFTER the rename leaves a full snapshot body under its final
-/// name that no caller will trust (they skip cleanup/compaction/pointer
-/// publication on error). Writers name candidates by covered count, so a
-/// repeated failure would otherwise accumulate one full snapshot per attempt
-/// and fill the disk (#3925 review). So the candidate this call created is
-/// removed again on that path.
-///
-/// When `path` already held a checkpoint (a fixed-name file such as the
-/// shared journal's `msnapshot.bin`), a barrier failure KEEPS the fsynced
-/// replacement instead of rolling back (#3925 review): the caller may already
-/// have published a recovery floor (`checkpoint_base`) that only the
-/// replacement satisfies, and a crash that loses the unsynced rename leaves
-/// the old contents anyway — so a rollback could only discard the one
-/// snapshot matching that floor. The error still propagates.
+/// A barrier failure AFTER the rename always KEEPS the fsynced file at `path`
+/// — whether it replaced an older checkpoint or landed at a previously unused
+/// name (#3925 review). A caller such as a journal rebase may already have
+/// published a recovery floor (`checkpoint_base`) that only this snapshot
+/// satisfies, so deleting it could leave a normal restart with no usable
+/// checkpoint. The content is complete and fsynced; only the directory entry's
+/// durability is uncertain, which a crash resolves to the pre-rename state
+/// anyway. The error still propagates, so the caller skips compaction and
+/// pointer publication; a later successful write's own cleanup reaps the file.
 fn promote_snapshot_with(
     tmp: &Path,
     path: &Path,
@@ -422,15 +417,8 @@ fn promote_snapshot_with(
     let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
     f.sync_all()?;
     drop(f);
-    let preexisting = path.exists();
     std::fs::rename(tmp, path)?;
-    if let Err(e) = dir_barrier(path) {
-        if !preexisting {
-            let _ = std::fs::remove_file(path);
-        }
-        return Err(e);
-    }
-    Ok(())
+    dir_barrier(path)
 }
 
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
@@ -1331,17 +1319,19 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     #[test]
-    fn failed_dir_barrier_removes_new_candidate_but_keeps_preexisting() {
+    fn failed_dir_barrier_keeps_the_promoted_file() {
         use std::path::Path;
         let d = tmp_path("promote-barrier").parent().unwrap().to_path_buf();
         let fail = |_: &Path| -> std::io::Result<()> { Err(std::io::Error::other("sync")) };
-        // A fresh candidate is removed when the barrier fails.
+        // A fresh candidate at a previously unused name is KEPT when the
+        // barrier fails: a rebase may already have published a floor only it
+        // satisfies.
         let (tmp, fin) = (d.join("a.tmp"), d.join("snapshot.1.bin"));
-        std::fs::write(&tmp, b"new").unwrap();
+        std::fs::write(&tmp, b"first").unwrap();
         assert!(super::promote_snapshot_with(&tmp, &fin, fail).is_err());
-        assert!(!fin.exists() && !tmp.exists());
-        // A file already at the final name is never deleted.
-        std::fs::write(&fin, b"old").unwrap();
+        assert_eq!(std::fs::read(&fin).unwrap(), b"first");
+        assert!(!tmp.exists());
+        // A file already at the final name is replaced, not rolled back.
         std::fs::write(&tmp, b"new").unwrap();
         assert!(super::promote_snapshot_with(&tmp, &fin, fail).is_err());
         // ...and keeps the fsynced replacement: a rollback would discard the
