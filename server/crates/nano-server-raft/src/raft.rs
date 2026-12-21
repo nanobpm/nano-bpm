@@ -1914,6 +1914,11 @@ pub enum ProposeError {
     /// Any other propose failure (storage fault, batcher teardown, arity
     /// mismatch, …). Not a leadership race; surfaced as an internal error.
     Other(String),
+    /// Refused by bounded command admission (#4020): the proposing lane was
+    /// saturated, or the command outlived its queue deadline before it was
+    /// proposed. The command never entered the log, so it is safe to retry;
+    /// surfaced as a retryable `503 RESOURCE_EXHAUSTED`.
+    Overloaded,
 }
 
 impl std::fmt::Display for ProposeError {
@@ -1921,6 +1926,9 @@ impl std::fmt::Display for ProposeError {
         match self {
             ProposeError::Leader => write!(f, "partition leader unavailable; retry"),
             ProposeError::Other(msg) => write!(f, "raft propose failed: {msg}"),
+            ProposeError::Overloaded => {
+                f.write_str(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
+            }
         }
     }
 }
@@ -1928,6 +1936,16 @@ impl std::fmt::Display for ProposeError {
 impl std::error::Error for ProposeError {}
 
 impl ProposeError {
+    /// The HTTP status a failed proposal answers with: `503` for the
+    /// retryable leadership race and admission overload (#4020), `500` for
+    /// anything else.
+    pub fn status(&self) -> u16 {
+        match self {
+            ProposeError::Leader | ProposeError::Overloaded => 503,
+            ProposeError::Other(_) => 500,
+        }
+    }
+
     /// Classifies an openraft `client_write` error, preserving the leadership
     /// distinction the batcher would otherwise stringify away.
     fn from_client_write(e: RaftError<NodeId, ClientWriteError<NodeId, BasicNode>>) -> Self {
@@ -5028,6 +5046,25 @@ fn refuse_unreplicable_retained_log(
 /// carry whole models) and undercounts JSON escaping, so an estimate-based
 /// guard would admit commands that make undecodable AppendEntries.
 fn admit_submission(s: Submission, limit: u64, subs: &mut Vec<Submission>) -> u64 {
+    if let Some(lane) = &s.lane {
+        let _ = lane
+            .depth
+            .try_update(Ordering::Relaxed, Ordering::Relaxed, |d| {
+                Some(d.saturating_sub(1))
+            });
+        lane.last_wait_ms
+            .store(s.queued.elapsed().as_millis() as u64, Ordering::Relaxed);
+    }
+    // #4020: a client command that outlived its queue deadline is never
+    // proposed; it gets the retryable overload rejection instead of a late
+    // success the client has already given up on.
+    if nano_server_runtime::command_admission::deadline_passed(
+        s.deadline,
+        std::time::Instant::now(),
+    ) {
+        let _ = s.resp.send(Err(ProposeError::Overloaded));
+        return 0;
+    }
     let bytes = submission_bytes(&s.item);
     if bytes > limit {
         let _ = s.resp.send(Err(ProposeError::Other(format!(
@@ -5710,6 +5747,40 @@ pub fn oversized_replicated_command(
 struct Submission {
     item: ReplicatedCommand,
     resp: tokio::sync::oneshot::Sender<Result<ReplicatedItem, ProposeError>>,
+    /// When the submission entered its lane (#4020).
+    queued: std::time::Instant,
+    /// The queue deadline of a client's inbound command (#4020,
+    /// `command_admission::enqueue_deadline`): past it, the batcher answers
+    /// [`ProposeError::Overloaded`] instead of proposing it. `None` for
+    /// engine-generated work, which is never shed.
+    deadline: Option<std::time::Instant>,
+    /// The lane the submission was queued on, whose depth and observed wait
+    /// the batcher keeps current for the admission gate.
+    lane: Option<Arc<LaneStats>>,
+}
+
+impl Submission {
+    #[cfg(test)]
+    fn new(
+        item: ReplicatedCommand,
+        resp: tokio::sync::oneshot::Sender<Result<ReplicatedItem, ProposeError>>,
+    ) -> Self {
+        Self {
+            item,
+            resp,
+            queued: std::time::Instant::now(),
+            deadline: None,
+            lane: None,
+        }
+    }
+}
+
+/// Depth and observed queue wait of one propose-batcher lane, read by the
+/// bounded command admission gate (#4020, `command_admission`).
+#[derive(Default)]
+struct LaneStats {
+    depth: std::sync::atomic::AtomicUsize,
+    last_wait_ms: AtomicU64,
 }
 
 /// Command intake classification for the propose batcher's two-tier priority.
@@ -5770,6 +5841,9 @@ pub fn is_creation_intake(command: &Command) -> bool {
 struct Batcher {
     hi_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
     lo_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
+    /// Admission telemetry of the `hi` / `lo` lanes (#4020).
+    hi_lane: Arc<LaneStats>,
+    lo_lane: Arc<LaneStats>,
     /// The proposing node's engine: terminal job commands are stamped from it
     /// before entering the log (see [`stamp_for_proposal`]).
     engine: DeepthiHandle,
@@ -6443,6 +6517,8 @@ impl Batcher {
         Self {
             hi_tx,
             lo_tx,
+            hi_lane: Arc::default(),
+            lo_lane: Arc::default(),
             engine,
             gate_raft,
             gate_transport,
@@ -6461,12 +6537,48 @@ impl Batcher {
         // Route fresh creation intake to the low-priority lane; the drain path
         // (completes, fails, ticks, admin) takes the high lane so it
         // is never queued behind a backlog of creates in the Raft log.
-        let tx = if is_creation_intake(&command) {
-            &self.lo_tx
+        let (tx, lane) = if is_creation_intake(&command) {
+            (&self.lo_tx, &self.lo_lane)
         } else {
-            &self.hi_tx
+            (&self.hi_tx, &self.hi_lane)
+        };
+        // #4020: bounded admission. A client command is refused at once when
+        // its lane is already slower than the wait budget (it never runs, so
+        // the client may retry), and carries a queue deadline the batcher
+        // sheds it past. Engine-generated work has no deadline.
+        // Admission is gated on the client-work marker (a zero wait budget
+        // disables shedding, not the hard depth cap), and the depth check and
+        // the reservation are ONE compare-and-update, so concurrent submits
+        // cannot both pass at `max_depth - 1` (#4020 review).
+        let queued = std::time::Instant::now();
+        let deadline = nano_server_runtime::command_admission::enqueue_deadline(queued);
+        if nano_server_storage::caller_scope::is_client_command() {
+            let policy = nano_server_runtime::command_admission::CommandAdmission::get();
+            let last_wait = lane.last_wait_ms.load(Ordering::Relaxed);
+            if lane
+                .depth
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                    nano_server_runtime::command_admission::admit_on_enqueue(d, last_wait, policy)
+                        .then(|| d.saturating_add(1))
+                })
+                .is_err()
+            {
+                return Err(ProposeError::Overloaded);
+            }
+        } else {
+            lane.depth.fetch_add(1, Ordering::AcqRel);
+        }
+        let release = |lane: &LaneStats| {
+            let _ = lane
+                .depth
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                    Some(d.saturating_sub(1))
+                });
         };
         tx.send(Submission {
+            queued,
+            deadline,
+            lane: Some(Arc::clone(lane)),
             item: ReplicatedCommand {
                 entry_version: entry_version_for(&command),
                 command,
@@ -6508,7 +6620,10 @@ impl Batcher {
             },
             resp,
         })
-        .map_err(|_| ProposeError::Other("raft propose batcher stopped".to_string()))?;
+        .map_err(|_| {
+            release(lane);
+            ProposeError::Other("raft propose batcher stopped".to_string())
+        })?;
         rx.await.map_err(|_| {
             ProposeError::Other("raft propose batcher dropped the response".to_string())
         })?
@@ -8412,6 +8527,49 @@ mod tests {
     /// #2302 review: a command over the cap-derived limit is rejected to its
     /// caller instead of being appended into an entry no follower can decode;
     /// one within the limit is admitted.
+    /// #4020: a client command that outlived its queue deadline is never
+    /// proposed: it gets the retryable `Overloaded` rejection, and its lane's
+    /// depth and observed wait are kept current for the admission gate.
+    #[test]
+    fn admit_submission_sheds_a_client_command_past_its_queue_deadline() {
+        let cmd = ReplicatedCommand::new(
+            Command::CancelInstance {
+                instance_key: 1,
+                terminate_suspended: false,
+            },
+            0,
+        );
+        let lane = Arc::new(LaneStats::default());
+        lane.depth.store(2, Ordering::Relaxed);
+        let queued = std::time::Instant::now() - std::time::Duration::from_millis(50);
+        let (tx, mut rx) = tokio::sync::oneshot::channel();
+        let mut subs = Vec::new();
+        let stale = Submission {
+            item: cmd.clone(),
+            resp: tx,
+            queued,
+            deadline: Some(queued + std::time::Duration::from_millis(10)),
+            lane: Some(Arc::clone(&lane)),
+        };
+        assert_eq!(admit_submission(stale, u64::MAX, &mut subs), 0);
+        assert!(subs.is_empty(), "a shed command is never proposed");
+        assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Overloaded))));
+        assert_eq!(lane.depth.load(Ordering::Relaxed), 1);
+        assert!(lane.last_wait_ms.load(Ordering::Relaxed) >= 50);
+        // Engine-generated work (no deadline) is never shed, however old.
+        let (tx, _rx) = tokio::sync::oneshot::channel();
+        let old = Submission {
+            item: cmd,
+            resp: tx,
+            queued,
+            deadline: None,
+            lane: Some(Arc::clone(&lane)),
+        };
+        assert!(admit_submission(old, u64::MAX, &mut subs) > 0);
+        assert_eq!(subs.len(), 1);
+        assert_eq!(lane.depth.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn admit_submission_rejects_commands_over_the_limit() {
         let cmd = ReplicatedCommand::new(
@@ -8424,27 +8582,13 @@ mod tests {
         let size = submission_bytes(&cmd);
         let mut subs = Vec::new();
         let (tx, mut rx) = tokio::sync::oneshot::channel();
-        let added = admit_submission(
-            Submission {
-                item: cmd.clone(),
-                resp: tx,
-            },
-            size - 1,
-            &mut subs,
-        );
+        let added = admit_submission(Submission::new(cmd.clone(), tx), size - 1, &mut subs);
         assert_eq!(added, 0);
         assert!(subs.is_empty());
         assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
         let (tx, _rx) = tokio::sync::oneshot::channel();
         assert_eq!(
-            admit_submission(
-                Submission {
-                    item: cmd,
-                    resp: tx
-                },
-                size,
-                &mut subs
-            ),
+            admit_submission(Submission::new(cmd, tx), size, &mut subs),
             size
         );
         assert_eq!(subs.len(), 1);
@@ -8464,7 +8608,7 @@ mod tests {
         let mut subs = Vec::new();
         let item = ReplicatedCommand::new(command, u64::MAX);
         assert_eq!(
-            admit_submission(Submission { item, resp: tx }, need - 1, &mut subs),
+            admit_submission(Submission::new(item, tx), need - 1, &mut subs),
             0
         );
         assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
@@ -8492,7 +8636,7 @@ mod tests {
         let (tx, mut rx) = tokio::sync::oneshot::channel();
         let mut subs = Vec::new();
         assert_eq!(
-            admit_submission(Submission { item, resp: tx }, limit, &mut subs),
+            admit_submission(Submission::new(item, tx), limit, &mut subs),
             0
         );
         assert!(matches!(rx.try_recv(), Ok(Err(ProposeError::Other(_)))));
@@ -8534,14 +8678,7 @@ mod tests {
             let (tx, mut rx) = tokio::sync::oneshot::channel();
             let limit = exact - 1;
             assert_eq!(
-                admit_submission(
-                    Submission {
-                        item: cmd,
-                        resp: tx
-                    },
-                    limit,
-                    &mut subs
-                ),
+                admit_submission(Submission::new(cmd, tx), limit, &mut subs),
                 0
             );
             assert!(subs.is_empty());
@@ -8713,7 +8850,7 @@ mod tests {
         let admits = |batch: &InstallBatch, limit: u64| {
             let (tx, _rx) = tokio::sync::oneshot::channel();
             let item = ReplicatedCommand::new(batch.command(), u64::MAX);
-            admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+            admit_submission(Submission::new(item, tx), limit, &mut Vec::new()) > 0
         };
         // Without fragmentation the record cannot be staged in the gap: the
         // defect this fixes.
@@ -8818,7 +8955,7 @@ mod tests {
             let mut subs = Vec::new();
             let (tx, _rx) = tokio::sync::oneshot::channel();
             assert!(
-                admit_submission(Submission { item, resp: tx }, limit, &mut subs) > 0,
+                admit_submission(Submission::new(item, tx), limit, &mut subs) > 0,
                 "every batch passes admission"
             );
         }
@@ -8969,7 +9106,7 @@ mod tests {
         let admits = |batch: &InstallBatch, limit: u64| {
             let (tx, _rx) = tokio::sync::oneshot::channel();
             let item = ReplicatedCommand::new(batch.command(), u64::MAX);
-            admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+            admit_submission(Submission::new(item, tx), limit, &mut Vec::new()) > 0
         };
         let whole = submission_bytes(&ReplicatedCommand::new(
             Command::InstallDeployment {
@@ -9303,14 +9440,7 @@ mod tests {
         };
         let admits = |stage: InstallStage, limit: u64| {
             let (tx, _rx) = tokio::sync::oneshot::channel();
-            admit_submission(
-                Submission {
-                    item: item(stage),
-                    resp: tx,
-                },
-                limit,
-                &mut Vec::new(),
-            ) > 0
+            admit_submission(Submission::new(item(stage), tx), limit, &mut Vec::new()) > 0
         };
         let widest = [
             InstallStage::Begin { unit: u64::MAX },
@@ -9381,7 +9511,7 @@ mod tests {
                 },
                 u64::MAX,
             );
-            admit_submission(Submission { item, resp: tx }, limit, &mut Vec::new()) > 0
+            admit_submission(Submission::new(item, tx), limit, &mut Vec::new()) > 0
         };
         // Below the Publish bound the check agrees with admission; it is
         // never laxer than admission anywhere.

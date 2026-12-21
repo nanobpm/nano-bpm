@@ -7138,13 +7138,25 @@ type DirectJobOutcome = Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::
 /// attached to the outcome (routing, effects) still runs on a late apply, and
 /// the owner settles the outcome's commit itself instead of dropping it
 /// Pending (#1855). An owner that dies before answering is a retryable `503`.
+///
+/// A round trip that yields `Admitted::Overloaded` never applied the command:
+/// bounded command admission refused or shed it (#4020), so the caller gets
+/// the retryable overload `503` at once. `Admitted::Dead` (the actor died,
+/// possibly mid-apply) promises nothing about application, so it answers the
+/// same round-trip failure as an owner that died.
 async fn bound_direct_job_round_trip(
-    round_trip: impl std::future::Future<Output = DirectJobOutcome> + Send + 'static,
+    round_trip: impl std::future::Future<
+        Output = nano_server_runtime::deepthi::Admitted<DirectJobOutcome>,
+    > + Send
+    + 'static,
     limit: std::time::Duration,
 ) -> Result<DirectJobOutcome, &'static str> {
-    let (tx, rx) = tokio::sync::oneshot::channel::<DirectJobOutcome>();
+    let (tx, rx) =
+        tokio::sync::oneshot::channel::<nano_server_runtime::deepthi::Admitted<DirectJobOutcome>>();
     nano_server_storage::caller_scope::spawn(async move {
-        if let Err(Ok((_, commit))) = tx.send(round_trip.await) {
+        if let Err(nano_server_runtime::deepthi::Admitted::Ran(Ok((_, commit)))) =
+            tx.send(round_trip.await)
+        {
             // The caller gave up: nobody observes this write, so settle it
             // here (its effects ride on their own durability continuation).
             commit.wait().await;
@@ -7156,14 +7168,25 @@ async fn bound_direct_job_round_trip(
     let mut rx = DirectOutcomeReceiver(rx);
     let started = std::time::Instant::now();
     match tokio::time::timeout(limit, &mut rx.0).await {
-        Ok(Ok(outcome)) => Ok(outcome),
-        Ok(Err(_)) => Err(JOB_COMMAND_ROUND_TRIP_FAILED),
+        Ok(Ok(nano_server_runtime::deepthi::Admitted::Ran(outcome))) => Ok(outcome),
+        Ok(Ok(nano_server_runtime::deepthi::Admitted::Overloaded)) => {
+            Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
+        }
+        Ok(Ok(nano_server_runtime::deepthi::Admitted::Dead) | Err(_)) => {
+            Err(JOB_COMMAND_ROUND_TRIP_FAILED)
+        }
         Err(_) => {
             // Close first so a racing send fails back to the owner (which then
             // settles it); an outcome that landed before the close is used.
             rx.0.close();
             match rx.0.try_recv() {
-                Ok(outcome) => Ok(outcome),
+                Ok(nano_server_runtime::deepthi::Admitted::Ran(outcome)) => Ok(outcome),
+                Ok(nano_server_runtime::deepthi::Admitted::Overloaded) => {
+                    Err(nano_server_runtime::command_admission::OVERLOADED_DETAIL)
+                }
+                Ok(nano_server_runtime::deepthi::Admitted::Dead) => {
+                    Err(JOB_COMMAND_ROUND_TRIP_FAILED)
+                }
                 Err(_) => Err(crate::falcon::note_job_ack_timeout(
                     crate::falcon::JobAckStage::ActorRoundTrip,
                     limit,
@@ -7178,12 +7201,15 @@ async fn bound_direct_job_round_trip(
 /// Receiver half of [`bound_direct_job_round_trip`]'s owner channel that, on
 /// drop, closes the channel (a later send fails back to the owner, which
 /// settles it) and settles any outcome already queued (#3438, #1855).
-struct DirectOutcomeReceiver(tokio::sync::oneshot::Receiver<DirectJobOutcome>);
+struct DirectOutcomeReceiver(
+    tokio::sync::oneshot::Receiver<nano_server_runtime::deepthi::Admitted<DirectJobOutcome>>,
+);
 
 impl Drop for DirectOutcomeReceiver {
     fn drop(&mut self) {
         self.0.close();
-        if let Ok(Ok((_, commit))) = self.0.try_recv() {
+        if let Ok(nano_server_runtime::deepthi::Admitted::Ran(Ok((_, commit)))) = self.0.try_recv()
+        {
             nano_server_storage::caller_scope::spawn(async move {
                 commit.wait().await;
             });
@@ -16107,7 +16133,7 @@ impl ServerImpl {
                 None => RoutedApply::Applied(item.events),
             },
             Err(crate::raft::ProposeError::Leader) => RoutedApply::NotHere,
-            Err(other) => RoutedApply::Failed(500, other.to_string()),
+            Err(other) => RoutedApply::Failed(other.status(), other.to_string()),
         }
     }
 
@@ -19979,7 +20005,7 @@ impl ServerImpl {
                     503,
                     crate::deploy_leader_probe::leader_unavailable_detail(p),
                 )),
-                other => Other((500, other.to_string())),
+                other => Other((other.status(), other.to_string())),
             })?;
         if let Some((status, message)) = response.error {
             return Err(Other((status, message)));
@@ -20380,10 +20406,10 @@ impl ServerImpl {
         command: Command,
         operation_reference: Option<i64>,
         pre_apply: impl FnOnce(&mut Journal) -> M + Send + 'static,
-    ) -> (
+    ) -> nano_server_runtime::deepthi::Admitted<(
         M,
         Result<(Arc<Vec<Event>>, Commit), nanobpmn_engine_core::EngineError>,
-    )
+    )>
     where
         M: Send + 'static,
     {
@@ -20397,9 +20423,12 @@ impl ServerImpl {
         // release it while the write is still pending.
         let work = is_drain_command(&command).then(|| self.drain_guard.begin_drain_work_owned());
         let rt = tokio::runtime::Handle::current();
+        // #4020: bounded admission. `Overloaded` when the command was refused
+        // or shed before it ran (the caller answers the retryable overload);
+        // `Dead` when the actor died, possibly mid-apply (no promise either way).
         self.engine
             .by_key(job_key)
-            .with(move |journal| {
+            .try_with_admitted(move |journal| {
                 let meta = pre_apply(journal);
                 let result =
                     journal.apply_command_ref_at(command, now_millis(), operation_reference);
@@ -20441,10 +20470,20 @@ impl ServerImpl {
     {
         let server = self.clone();
         let round_trip = async move {
-            let (meta, result) = server
+            match server
                 .apply_job_command_direct_with(job_key, command, operation_reference, pre_apply)
-                .await;
-            settle(meta, result)
+                .await
+            {
+                nano_server_runtime::deepthi::Admitted::Ran((meta, result)) => {
+                    nano_server_runtime::deepthi::Admitted::Ran(settle(meta, result))
+                }
+                nano_server_runtime::deepthi::Admitted::Overloaded => {
+                    nano_server_runtime::deepthi::Admitted::Overloaded
+                }
+                nano_server_runtime::deepthi::Admitted::Dead => {
+                    nano_server_runtime::deepthi::Admitted::Dead
+                }
+            }
         };
         bound_direct_job_round_trip(round_trip, crate::falcon::job_ack_timeout()).await
     }
@@ -33985,7 +34024,7 @@ impl ServerImpl {
                     crate::raft::ProposeError::Leader => {
                         (503, crate::deploy_leader_probe::leader_unavailable_detail(p))
                     }
-                    other => (500, other.to_string()),
+                    other => (other.status(), other.to_string()),
                 })
                 .and_then(|response| {
                     if let Some((status, message)) = response.error {
@@ -34358,7 +34397,7 @@ impl ServerImpl {
                     crate::deploy_leader_probe::leader_unavailable_detail(p),
                     None,
                 ),
-                other => (500, other.to_string(), None),
+                other => (other.status(), other.to_string(), None),
             }
         })?;
         if let Some((status, message)) = response.error {

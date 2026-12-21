@@ -367,13 +367,15 @@ pub fn caller_of(principal: &Principal) -> Option<nanobpmn_engine_core::CallerCl
 /// REST middleware, inside the security gate: runs the rest of the request as
 /// the principal the gate admitted, so every command it reaches records that
 /// caller (#2700). A request without an admitted principal (no gate
-/// installed) runs with no caller, exactly as before.
+/// installed) runs with no caller, exactly as before. The request is a
+/// client's inbound command, so every queue in front of the engine bounds its
+/// wait (#4020, `command_admission`).
 pub async fn scope_rest_caller(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> axum::response::Response {
     let caller = req.extensions().get::<Principal>().and_then(caller_of);
-    nano_server_raft::caller::scope(caller, next.run(req)).await
+    nano_server_raft::caller::ingress(caller, next.run(req)).await
 }
 
 /// Authorizes one Falcon frame for the session's principal. With no installed
