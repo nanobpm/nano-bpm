@@ -40,26 +40,38 @@ revisioned change keeps the legacy hold until the next ordered resume lifts it. 
 hard pause, its final read-model reconcile waits for a later boot, so changes
 behind the pause never reach the projection early.
 
-## Held batches grow with the pause's duration
+## The held suffix stays in the journal (#3624)
 
-A hard pause is an explicit operator action, and it has a memory cost. While
-paused, each partition's exporter holds every newly committed export batch **in
-memory**, in order, and releases them on resume. Work keeps committing during a
-pause (for example, repeating timers on running instances fire), so the held
-batches grow for as long as the pause lasts, with no upper bound. Keep hard
-pauses short (for example, the length of a backup) and always resume.
+While a hard pause is in effect, work keeps committing (for example, repeating
+timers on running instances fire). On the segmented journal (the default,
+single- or multi-partition), each partition's exporter does **not** keep those batches in
+memory: the journal writer stamps every export batch with its position in the
+partition's log, and the paused exporter keeps only the position ranges. On
+resume it re-reads the ranges from the journal, one segment at a time, and
+exports them in their original order. The compaction hold recorded on the pause
+keeps those segments on disk until they are exported, so a long pause costs
+disk (the uncompacted journal), not memory.
 
-To watch it:
+A few things are still held in memory during a hard pause, because they cannot
+be re-read from the journal:
+
+- control markers: projection fences and snapshot-adoption reseeds (one small
+  entry each);
+- the boot-tail events held after a restart during a hard pause (already in
+  memory from recovery);
+- after a snapshot adoption marker inside a pause, every later batch of that
+  pause (the reseed re-bases the shard, so the exporter does not reason about
+  log positions across it);
+- every batch on the in-memory journal and the legacy single-file journal
+  (`NANOBPMN_JOURNAL_SEGMENTED=0`), which the exporter cannot re-read.
+
+To watch what is held in memory:
 
 - The gauge `nanobpm_exporting_paused_held_bytes` reports the JSON-encoded bytes
-  of the events currently held across all partitions on the node, including
-  boot-tail events held after a restart during a hard pause. It returns to `0`
-  on resume.
+  of the events currently held in memory across all partitions on the node. It
+  returns to `0` on resume. Journal-backed ranges do not count toward it.
 - The exporter logs a warning when a partition's held bytes first reach 16 MiB
   and again each time they double.
-
-Keeping the paused suffix in the journal, and re-reading it on resume instead
-of holding it in memory, is tracked in #3624.
 
 ## The held suffix and the reconcilers (#3448)
 

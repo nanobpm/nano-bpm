@@ -280,6 +280,12 @@ pub fn compile(
         }
     };
     let descending = spec.sort.as_ref().is_some_and(|s| s.descending);
+    // A `rowid` key is never negative (SQLite assigns rowids from 1 and no
+    // writer sets one explicitly), so its unsigned order is its signed
+    // order: ordering by the bare `rowid` lets any index, which ends in the
+    // rowid, serve the tie order without a temp sort (#3996). `rowid` cannot
+    // appear in an index expression, so `(rowid < 0)` would always sort.
+    let rowid_key = key == ROWID;
     // A `searchBefore` walks backwards: flip the scan, the caller reverses.
     let backwards = spec.direction == PageDirection::Before;
     let ascending = descending == backwards;
@@ -296,7 +302,11 @@ pub fn compile(
     // Engine keys are `u64` stored as `i64`: unsigned order puts the
     // non-negative half first, then the (high-partition) negative half.
     let order_by = |k: &str, s: &str| {
-        let key_order = format!("({k} < 0) {key_dir}, {k} {key_dir}");
+        let key_order = if rowid_key {
+            format!("{k} {key_dir}")
+        } else {
+            format!("({k} < 0) {key_dir}, {k} {key_dir}")
+        };
         match sort_field {
             Some(f) if f.ty == ColumnType::Key => {
                 format!(" ORDER BY ({s} < 0) {dir}, {s} {dir}, {key_order}")
@@ -321,7 +331,11 @@ pub fn compile(
     let arms: Vec<(String, Vec<Value>, Option<String>)> = match cursor.or(spec.cursor.as_ref()) {
         None => vec![(String::new(), Vec::new(), None)],
         Some(cur) => {
-            let key_arms = unsigned_beyond_arms(key, cur.key, backwards);
+            let key_arms = if rowid_key {
+                rowid_beyond_arms(key, cur.key, backwards)
+            } else {
+                unsigned_beyond_arms(key, cur.key, backwards)
+            };
             match sort_field {
                 None => key_arms
                     .into_iter()
@@ -476,6 +490,21 @@ fn unsigned_beyond_arms(col: &str, cursor: i64, backwards: bool) -> Vec<String> 
     }
 }
 
+/// The `rowid` key column name: never negative, so ordered signed.
+pub const ROWID: &str = "rowid";
+
+/// [`unsigned_beyond_arms`] for a [`ROWID`] key, which is never negative:
+/// one seekable range on the rowid. A negative cursor (never issued for a
+/// rowid) keeps the unsigned meaning: every rowid precedes it.
+fn rowid_beyond_arms(col: &str, cursor: i64, backwards: bool) -> Vec<String> {
+    match (backwards, cursor >= 0) {
+        (false, true) => vec![format!("{col} > {cursor}")],
+        (true, true) => vec![format!("{col} < {cursor}")],
+        (false, false) => vec!["0".to_owned()],
+        (true, false) => vec![format!("{col} >= 0")],
+    }
+}
+
 /// SQL for "`col` `op` `?`" in unsigned order, for engine keys stored as
 /// `i64` (`op` is one of `<`, `<=`, `>`, `>=`). Binds the value three times.
 fn unsigned_cmp_sql(col: &str, op: &str) -> String {
@@ -601,5 +630,60 @@ pub fn eval_predicate(ty: ColumnType, value: &Value, p: &Predicate) -> bool {
         },
         Op::IsNull => *value == Value::Null,
         Op::IsNotNull => *value != Value::Null,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Over non-negative rowids the signed `rowid` arms select exactly the
+    /// rows the unsigned arms do, for every cursor sign and direction
+    /// (#3996), so dropping `(rowid < 0)` from the key order is sound.
+    #[test]
+    fn rowid_arms_match_unsigned_arms_on_rowids() {
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch("CREATE TABLE t (v INTEGER)").unwrap();
+        for _ in 0..8 {
+            c.execute_batch("INSERT INTO t (v) VALUES (0)").unwrap();
+        }
+        let rows = |arms: Vec<String>| -> Vec<i64> {
+            let mut out = Vec::new();
+            for a in arms {
+                let mut st = c
+                    .prepare(&format!("SELECT rowid FROM t WHERE {a} ORDER BY rowid"))
+                    .unwrap();
+                let got = st.query_map([], |r| r.get::<_, i64>(0)).unwrap();
+                out.extend(got.map(Result::unwrap));
+            }
+            out.sort_unstable();
+            out
+        };
+        for cursor in [-5, -1, 0, 1, 4, 8, 9, i64::MAX, i64::MIN] {
+            for backwards in [false, true] {
+                assert_eq!(
+                    rows(rowid_beyond_arms(ROWID, cursor, backwards)),
+                    rows(unsigned_beyond_arms(ROWID, cursor, backwards)),
+                    "cursor {cursor} backwards {backwards}"
+                );
+            }
+        }
+    }
+
+    /// A `rowid` key orders by the bare rowid; any other key keeps the
+    /// unsigned `(key < 0)` half first.
+    #[test]
+    fn rowid_key_orders_signed() {
+        use crate::query::resources::message_subscriptions::CORRELATED_MESSAGE_SUBSCRIPTIONS;
+        let spec = QuerySpec {
+            predicates: Vec::new(),
+            sort: None,
+            cursor: None,
+            direction: PageDirection::After,
+            limit: 10,
+        };
+        let q = compile(&CORRELATED_MESSAGE_SUBSCRIPTIONS, &spec, None, 11).unwrap();
+        assert!(q.sql.contains("ORDER BY rowid ASC"), "{}", q.sql);
+        assert!(!q.sql.contains("rowid < 0"), "{}", q.sql);
     }
 }

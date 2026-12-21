@@ -287,6 +287,12 @@ pub fn plan_is_page_bounded(plan: &[String]) -> bool {
     })
 }
 
+/// Whether `plan` is exactly a bare scan of `table` with no temp sort: an
+/// unfiltered walk in rowid order, which `LIMIT` stops.
+pub fn plan_is_rowid_walk(plan: &[String], table: &str) -> bool {
+    matches!(plan, [l] if l.trim_start() == format!("SCAN {table}"))
+}
+
 /// Whether `plan` seeks an index on `column = ?`. An indexed scan whose
 /// index does not constrain the `$eq` filter column still walks every row
 /// past non-matching ones, so a sparse match reads the whole table to fill
@@ -335,7 +341,14 @@ pub fn shape_is_page_bounded(
                 plan_seeks_eq(&plan, f.column, alias)
             }
         };
-        if !plan_is_page_bounded(&plan) || !seeks {
+        // An unfiltered, unsorted page of a `rowid`-keyed resource walks the
+        // table itself in rowid (key) order and stops at `LIMIT` (#3996):
+        // the bare scan reads the page, not the history.
+        let rowid_walk = filter.is_none()
+            && shape.sort.is_none()
+            && resource.key_column == crate::query::compiler::ROWID
+            && plan_is_rowid_walk(&plan, resource.table);
+        if !(plan_is_page_bounded(&plan) || rowid_walk) || !seeks {
             return Ok(false);
         }
     }
@@ -382,6 +395,18 @@ mod plan_match_tests {
             }
         }
         assert!(!plan_uses_index(&["SCAN t".into()], "qx_a"));
+    }
+
+    #[test]
+    fn only_a_lone_bare_scan_is_a_rowid_walk() {
+        use super::plan_is_rowid_walk;
+        assert!(plan_is_rowid_walk(&["SCAN t".into()], "t"));
+        assert!(!plan_is_rowid_walk(&["SCAN tt".into()], "t"));
+        assert!(!plan_is_rowid_walk(
+            &["SCAN t".into(), "USE TEMP B-TREE FOR ORDER BY".into()],
+            "t"
+        ));
+        assert!(!plan_is_rowid_walk(&["SCAN t USING INDEX i".into()], "t"));
     }
 
     #[test]
