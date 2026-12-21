@@ -32,6 +32,7 @@ pub(crate) use nano_server_storage::{journal, metrics};
 pub mod backpressure;
 pub mod cluster;
 pub mod cmd_profile;
+pub mod command_admission;
 pub mod deepthi;
 pub mod drain_guard;
 pub mod net_exposure;
