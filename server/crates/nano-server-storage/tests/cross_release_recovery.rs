@@ -205,6 +205,59 @@ fn server_version() -> String {
         .to_string()
 }
 
+/// Every `Event` variant format `version` decodes: the variant names of its
+/// golden shape vocabulary (the determinism corpus's variants, nested ones
+/// included) united with the top-level variants of its witness file (which
+/// covers variants the corpus never emits, e.g. `FanoutTeardownForced`). A
+/// superset errs toward "known", so it can never manufacture an
+/// `UnknownVariant` for a variant the release decodes.
+fn decodable_event_variants(version: u32) -> Vec<String> {
+    let golden = crate_dir().join("../../../engine-core/tests/fixtures/golden");
+    let shapes: Vec<String> = serde_json::from_str(
+        &fs::read_to_string(golden.join(format!("event_shapes.v{version}.json"))).unwrap(),
+    )
+    .unwrap();
+    let witnesses: Vec<Value> = serde_json::from_str(
+        &fs::read_to_string(golden.join(format!("event_witnesses.v{version}.json"))).unwrap(),
+    )
+    .unwrap();
+    let mut variants: Vec<String> = witnesses
+        .iter()
+        .map(|w| match w {
+            Value::String(tag) => tag.clone(),
+            Value::Object(map) => map.keys().next().unwrap().clone(),
+            other => panic!("unexpected witness shape: {other}"),
+        })
+        .chain(shapes.into_iter().filter(|s| !s.contains('.')))
+        .collect();
+    variants.sort();
+    variants.dedup();
+    variants
+}
+
+/// The key allocator's high-water in `dir`'s journal (cold archive and hot
+/// tail): the largest key any recorded event carries (`Event::max_key`), not
+/// only instance keys.
+fn storage_max_key(dir: &Path) -> u64 {
+    // The cold archive is deflated: inflate it to a scratch segment first.
+    let scratch = temp_dir("high-water");
+    let mut segments = Vec::new();
+    for (i, cold) in files_with_prefix(dir, COLD_PREFIX).iter().enumerate() {
+        let path = scratch.join(format!("cold.{i}.jsonl"));
+        fs::write(&path, inflate(&fs::read(cold).unwrap())).unwrap();
+        segments.push(path);
+    }
+    segments.push(dir.join("journal.jsonl"));
+    let mut max = 0;
+    for path in &segments {
+        for event in nano_server_storage::seglog::read_segment_events(path).unwrap() {
+            max = max.max(event.max_key());
+        }
+    }
+    let _ = fs::remove_dir_all(&scratch);
+    max
+}
+
 /// Generator: writes this build's compacted storage and reader contract as the
 /// frozen fixture for release `CROSS_RELEASE_FIXTURE_RELEASE`. Run it on the
 /// release tag (see the module docs).
@@ -218,7 +271,6 @@ fn generate_fixture() {
     let data = out.join("data");
     fs::create_dir_all(&data).unwrap();
 
-    let mut keys: Vec<u64> = Vec::new();
     {
         let (mut journal, recovery) = Journal::open_segmented(&data).expect("open segmented");
         let shared = Arc::clone(&recovery.shared);
@@ -226,15 +278,13 @@ fn generate_fixture() {
             .apply_synced(Command::DeployProcess(process()))
             .unwrap();
         for _ in 0..3 {
-            let events = journal
+            let _ = journal
                 .apply_synced(Command::create_instance("xr"))
                 .unwrap();
-            keys.extend(events.iter().filter_map(|e| e.instance_key()));
         }
         // One job runs to completion before compaction.
         let job = journal.activate_jobs(JOB_TYPE, "w", 1, 60_000, 0);
         assert_eq!(job.len(), 1);
-        keys.push(job[0].key);
         let _ = journal
             .apply_synced(Command::complete_job(job[0].key))
             .unwrap();
@@ -243,26 +293,22 @@ fn generate_fixture() {
         write_snapshot(&data, snap, covered).expect("write snapshot");
         assert!(compact(&shared, covered) >= 1, "a sealed prefix compacted");
         // The hot tail past the snapshot.
-        let events = journal
+        let _ = journal
             .apply_synced(Command::create_instance("xr"))
             .unwrap();
-        keys.extend(events.iter().filter_map(|e| e.instance_key()));
         drop(shared);
     }
 
-    // This release's reader contract: its snapshot format and every Event
-    // variant it decodes (the serde-drift guard keeps the shapes file current).
-    let shapes = crate_dir().join(format!(
-        "../../../engine-core/tests/fixtures/golden/event_shapes.v{SNAPSHOT_FORMAT_VERSION}.json"
-    ));
-    let shapes: Vec<String> = serde_json::from_str(&fs::read_to_string(shapes).unwrap()).unwrap();
-    let variants: Vec<String> = shapes.into_iter().filter(|s| !s.contains('.')).collect();
+    // This release's reader contract: its snapshot format and every top-level
+    // Event variant it decodes (the serde-drift guard keeps one witness per
+    // variant current in the witnesses file).
+    let variants = decodable_event_variants(SNAPSHOT_FORMAT_VERSION);
     let manifest = json!({
         "release": release,
         "snapshot_format_version": SNAPSHOT_FORMAT_VERSION,
         "event_variants": variants,
         "open_jobs": 3,
-        "max_key": keys.iter().copied().max().unwrap(),
+        "max_key": storage_max_key(&data),
     });
     fs::write(
         out.join("manifest.json"),
@@ -313,11 +359,35 @@ fn current_build_recovers_previous_release_compacted_storage() {
         "cold archive"
     );
 
+    // The manifest's high-water covers every key the fixture's journal holds.
+    let high_water = storage_max_key(&dir);
+    assert!(high_water > 0);
+    assert!(
+        manifest.max_key >= high_water,
+        "manifest max_key {} below the journal's high-water {high_water}",
+        manifest.max_key
+    );
+
     let (mut journal, _recovery) = Journal::open_segmented(&dir).expect("recover older storage");
+    // The first allocation right after recovery, before any recovered work
+    // moves on, never reuses a key of the previous release.
+    let events = journal
+        .apply_synced(Command::create_instance("xr"))
+        .unwrap();
+    let min_new = events
+        .iter()
+        .filter_map(|e| e.instance_key())
+        .min()
+        .unwrap();
+    assert!(
+        min_new > manifest.max_key,
+        "{min_new} > {}",
+        manifest.max_key
+    );
     let jobs = journal.activate_jobs(JOB_TYPE, "w", 10, 60_000, 0);
     assert_eq!(
         jobs.len() as u64,
-        manifest.open_jobs,
+        manifest.open_jobs + 1,
         "every open job of {} survives",
         manifest.release
     );
@@ -327,12 +397,6 @@ fn current_build_recovers_previous_release_compacted_storage() {
             .expect("complete a job recovered from the previous release");
         assert!(!events.is_empty());
     }
-    // New keys never collide with the previous release's keys.
-    let events = journal
-        .apply_synced(Command::create_instance("xr"))
-        .unwrap();
-    let key = events.iter().find_map(|e| e.instance_key()).unwrap();
-    assert!(key > manifest.max_key, "{key} > {}", manifest.max_key);
     drop(journal);
     let _ = fs::remove_dir_all(&dir);
 }
@@ -342,6 +406,16 @@ fn current_build_recovers_previous_release_compacted_storage() {
 #[test]
 fn previous_release_refuses_fenced_storage_fail_closed() {
     let manifest = read_manifest(&fixture_dir());
+    // The fence only refuses a release that predates it. Once the previous
+    // release is itself fence-aware (a later fixture refresh), a downgrade to
+    // it is not across the fence, so there is nothing to refuse.
+    if manifest
+        .event_variants
+        .iter()
+        .any(|v| v == "EnforcementPolicyFenced")
+    {
+        return;
+    }
     let dir = temp_dir("refuse-newer");
     {
         let (mut journal, recovery) = Journal::open_segmented(&dir).expect("open segmented");
