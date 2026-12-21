@@ -27,12 +27,11 @@ fn blob() -> BTreeMap<String, Value> {
 /// a timer catch; each branch ends in a user task, so the instance (and its
 /// variables) stays active.
 fn staged_catch() -> ProcessDefinition {
-    let outputs = (0..MAPPINGS)
-        .map(|i| crate::model::Mapping {
-            source: "=blob".into(),
-            target: format!("copy{i}"),
-        })
-        .collect();
+    catch_with(copy_outputs())
+}
+
+/// [`staged_catch`] with the catch's mappings `io`.
+fn catch_with(io: crate::model::IoMapping) -> ProcessDefinition {
     ProcessBuilder::new("await-signal")
         .start_event("start")
         .parallel_gateway("fork")
@@ -45,13 +44,7 @@ fn staged_catch() -> ProcessDefinition {
         .connect("fork", "tc")
         .connect("await", "after_signal")
         .connect("tc", "after_timer")
-        .with_io(
-            "await",
-            crate::model::IoMapping {
-                inputs: Vec::new(),
-                outputs,
-            },
-        )
+        .with_io("await", io)
         .build()
         .unwrap()
 }
@@ -308,6 +301,10 @@ fn copy_outputs() -> crate::model::IoMapping {
 }
 
 fn boundary_shape(interrupting: bool) -> ProcessDefinition {
+    boundary_shape_io(interrupting, copy_outputs())
+}
+
+fn boundary_shape_io(interrupting: bool, io: crate::model::IoMapping) -> ProcessDefinition {
     let b = ProcessBuilder::new("await-signal")
         .start_event("start")
         .user_task("work")
@@ -321,10 +318,14 @@ fn boundary_shape(interrupting: bool) -> ProcessDefinition {
     } else {
         b.non_interrupting_signal_boundary_event("sig", "work", "all-clear")
     };
-    b.with_io("sig", copy_outputs()).build().unwrap()
+    b.with_io("sig", io).build().unwrap()
 }
 
 fn esp_shape(interrupting: bool) -> ProcessDefinition {
+    esp_shape_io(interrupting, copy_outputs())
+}
+
+fn esp_shape_io(interrupting: bool, io: crate::model::IoMapping) -> ProcessDefinition {
     ProcessBuilder::new("await-signal")
         .start_event("s")
         .user_task("work")
@@ -344,7 +345,7 @@ fn esp_shape(interrupting: bool) -> ProcessDefinition {
         .connect("esp_start", "esp_work")
         .contained_in("esp_start", "esp")
         .contained_in("esp_work", "esp")
-        .with_io("esp_start", copy_outputs())
+        .with_io("esp_start", io)
         .build()
         .unwrap()
 }
@@ -355,13 +356,25 @@ fn run_shape(
     def: &ProcessDefinition,
     budget: u64,
 ) -> (Vec<Vec<Event>>, BTreeMap<String, Value>, Engine, Vec<Event>) {
+    run_shape_with(def, budget, blob(), |_| {})
+}
+
+/// [`run_shape`] with the instance's initial `variables`; `tick` runs
+/// before every continuation command (e.g. to advance the clock).
+fn run_shape_with(
+    def: &ProcessDefinition,
+    budget: u64,
+    variables: BTreeMap<String, Value>,
+    tick: impl Fn(&mut Engine),
+) -> (Vec<Vec<Event>>, BTreeMap<String, Value>, Engine, Vec<Event>) {
     let mut engine = Engine::new();
     engine.set_fanout_byte_budget(budget);
+    engine.now = 1_000_000;
     let mut log = engine
         .apply_command(Command::DeployProcess(def.clone()))
         .unwrap();
     let out = engine
-        .apply_command(Command::create_instance_with("await-signal", blob()))
+        .apply_command(Command::create_instance_with("await-signal", variables))
         .unwrap();
     let ik = out
         .iter()
@@ -372,7 +385,15 @@ fn run_shape(
         .unwrap();
     log.extend(out);
     let mut commands = vec![engine.apply_command(broadcast()).unwrap()];
-    continue_all(&mut engine, &mut commands);
+    while let Some(key) = engine.pending_fanout_keys().first().copied() {
+        tick(&mut engine);
+        commands.push(
+            engine
+                .apply_command(Command::ContinueFanout { key })
+                .unwrap(),
+        );
+        assert!(commands.len() < 200, "the chain terminates");
+    }
     log.extend(commands.iter().flatten().cloned());
     let vars = (*engine.state().instances.get(&ik).unwrap().variables).clone();
     (commands, vars, engine, log)
@@ -400,5 +421,488 @@ fn every_mapped_recipient_shape_stages_like_the_unbounded_run() {
         assert!(actual.contains_key("copy0"), "{shape}");
         let replayed = Engine::replay(log.iter().cloned());
         assert_eq!(replayed.state(), engine.state(), "{shape}: replay parity");
+    }
+}
+
+fn mapping(target: &str, source: &str) -> crate::model::Mapping {
+    crate::model::Mapping {
+        source: source.into(),
+        target: target.into(),
+    }
+}
+
+fn outputs(outputs: Vec<crate::model::Mapping>) -> crate::model::IoMapping {
+    crate::model::IoMapping {
+        inputs: Vec::new(),
+        outputs,
+    }
+}
+
+/// Asserts the staged run of `def` (with `variables`) stays within the
+/// budget, ends as the unbounded run and replays to the same state.
+fn assert_staged_like_unbounded(
+    name: &str,
+    def: &ProcessDefinition,
+    variables: BTreeMap<String, Value>,
+) {
+    let (_, expected, _, _) = run_shape_with(def, u64::MAX, variables.clone(), |_| {});
+    let (commands, actual, engine, log) = run_shape_with(def, BUDGET, variables, |_| {});
+    let staged = count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. }));
+    assert!(staged > 1, "{name}: staged in {staged} chunks");
+    for out in &commands {
+        let bytes = measured_bytes(out);
+        assert!(
+            bytes <= BUDGET,
+            "{name}: a command emitted {bytes} > {BUDGET}"
+        );
+    }
+    assert_eq!(actual, expected, "{name}: the same variables");
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(replayed.state(), engine.state(), "{name}: replay parity");
+}
+
+/// Review finding (fragmented records): ONE variable record larger than
+/// the budget — a context built by dotted targets, or a single huge string —
+/// is fragmented across chunks and rebuilt at the commit.
+#[test]
+fn a_single_oversized_variable_is_fragmented_within_the_budget() {
+    let dotted = (0..16)
+        .map(|i| mapping(&format!("result.copy{i}"), "=blob"))
+        .collect();
+    assert_staged_like_unbounded("dotted context", &catch_with(outputs(dotted)), blob());
+    let mut huge = blob();
+    huge.insert("huge".into(), Value::Str("x".repeat(150_000)));
+    assert_staged_like_unbounded(
+        "single string",
+        &catch_with(outputs(vec![mapping("result", "=huge")])),
+        huge,
+    );
+}
+
+/// Review finding (evaluation context): `now()`, `uuid()` and `random
+/// number()` evaluate under the environment pinned by the first chunk, so a
+/// clock that advances between continuations neither restarts the staging
+/// nor changes the committed result.
+#[test]
+fn a_staged_output_evaluates_under_the_pinned_environment() {
+    let mut mappings = copy_outputs().outputs;
+    mappings.push(mapping("stamp", "=string(now())"));
+    mappings.push(mapping("id", "=uuid()"));
+    mappings.push(mapping("roll", "=random number()"));
+    let def = catch_with(outputs(mappings));
+    let (_, expected, _, _) = run_shape_with(&def, u64::MAX, blob(), |_| {});
+    let (commands, actual, engine, log) = run_shape_with(&def, BUDGET, blob(), |e| {
+        e.now = e.now.saturating_add(1_000)
+    });
+    assert!(count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })) > 1);
+    assert_eq!(
+        count(&commands, |e| matches!(
+            e,
+            Event::SignalOutputStagingCleared { .. }
+        )),
+        0,
+        "the staging never restarts"
+    );
+    assert_eq!(
+        count(&commands, |e| matches!(
+            e,
+            Event::SignalOutputCommitted { .. }
+        )),
+        1
+    );
+    for key in ["stamp", "id", "roll"] {
+        assert_eq!(actual.get(key), expected.get(key), "{key}");
+    }
+    let replayed = Engine::replay(log.iter().cloned());
+    assert_eq!(replayed.state(), engine.state());
+}
+
+/// Review finding (evaluation context): sizing a recipient that turns out
+/// to fit does not consume the command's random stream, so it ends exactly
+/// as in an unbounded run.
+#[test]
+fn sizing_a_recipient_consumes_no_random_draw() {
+    let def = catch_with(outputs(vec![
+        mapping("id", "=uuid()"),
+        mapping("roll", "=random number()"),
+    ]));
+    let (_, expected, _, _) = run_shape_with(&def, u64::MAX, blob(), |_| {});
+    let (commands, actual, _, _) = run_shape_with(&def, BUDGET, blob(), |_| {});
+    assert_eq!(
+        count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })),
+        0
+    );
+    assert_eq!(actual.get("id"), expected.get("id"));
+    assert_eq!(actual.get("roll"), expected.get("roll"));
+}
+
+/// Review finding (generation-keyed staging): a commit or clear of another
+/// broadcast never touches a staging, and a chunk of a new broadcast
+/// replaces a stale buffer instead of mixing into it.
+#[test]
+fn a_staging_is_keyed_by_its_broadcast() {
+    let (mut engine, ik) = engine_with(BUDGET);
+    engine.apply_command(broadcast()).unwrap();
+    let mut state = engine.state().clone();
+    let (&sub, staged) = state.staged_signal_outputs.iter().next().unwrap();
+    let own = staged.signal_key;
+    let other = own + 1_000;
+    let x = |state: &State| {
+        state
+            .instances
+            .get(&ik)
+            .and_then(|i| i.variables.get("x").cloned())
+    };
+    for foreign in [
+        Event::SignalOutputStagingCleared {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: other,
+        },
+        Event::SignalOutputCommitted {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: other,
+        },
+    ] {
+        state::apply(&mut state, &foreign);
+        assert_eq!(
+            state.staged_signal_outputs.get(&sub).map(|s| s.signal_key),
+            Some(own),
+            "{foreign:?} leaves another broadcast's staging alone"
+        );
+    }
+    assert!(!state
+        .instances
+        .get(&ik)
+        .unwrap()
+        .variables
+        .contains_key("copy0"));
+    // A new generation replaces the stale buffer: the old one never commits.
+    let tokens = crate::state::staged_output::encode(
+        &[Event::VariablesUpdated {
+            instance_key: ik,
+            variables: vars(&[("x", Value::Int(3))]),
+        }],
+        64,
+    )
+    .unwrap();
+    state::apply(
+        &mut state,
+        &Event::SignalOutputStaged {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: other,
+            seq: 0,
+            now_ms: 0,
+            rng_state: 0,
+            tokens,
+        },
+    );
+    state::apply(
+        &mut state,
+        &Event::SignalOutputCommitted {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: own,
+        },
+    );
+    assert_eq!(x(&state), None, "the replaced generation never commits");
+    state::apply(
+        &mut state,
+        &Event::SignalOutputCommitted {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: other,
+        },
+    );
+    assert_eq!(x(&state), Some(Value::Int(3)));
+    assert!(!state
+        .instances
+        .get(&ik)
+        .unwrap()
+        .variables
+        .contains_key("copy0"));
+    assert!(state.staged_signal_outputs.is_empty());
+}
+
+const WIDE: usize = 200;
+
+/// A staged catch beside `WIDE` user tasks: under a record cap, cancelling
+/// the instance is itself chunked.
+fn wide_shape() -> ProcessDefinition {
+    let mut b = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .user_task("after")
+        .connect("start", "fork")
+        .connect("fork", "await")
+        .connect("await", "after");
+    for i in 0..WIDE {
+        b = b
+            .user_task(format!("t{i}"))
+            .connect("fork", format!("t{i}"));
+    }
+    b.with_io("await", copy_outputs()).build().unwrap()
+}
+
+/// Continues every pending fan-out, round robin, until none is left.
+fn continue_round_robin(engine: &mut Engine, commands: &mut Vec<Vec<Event>>) {
+    let start = commands.len();
+    loop {
+        let keys = engine.pending_fanout_keys();
+        if keys.is_empty() {
+            return;
+        }
+        for key in keys {
+            if engine.pending_fanout_keys().contains(&key) {
+                commands.push(
+                    engine
+                        .apply_command(Command::ContinueFanout { key })
+                        .unwrap(),
+                );
+            }
+        }
+        assert!(commands.len() - start < 400, "the chains terminate");
+    }
+}
+
+/// Review finding (cancel interleaving): a chunked cancel that starts while
+/// an output is staged owns the instance: the broadcast discards the
+/// staging instead of stranding it, and the instance terminates.
+#[test]
+fn a_chunked_cancel_discards_a_staged_output() {
+    let mut engine = Engine::new();
+    engine.set_fanout_byte_budget(BUDGET);
+    engine.set_fanout_cap(50);
+    let mut log = engine
+        .apply_command(Command::DeployProcess(wide_shape()))
+        .unwrap();
+    let out = engine
+        .apply_command(Command::create_instance_with("await-signal", blob()))
+        .unwrap();
+    let ik = out
+        .iter()
+        .find_map(|e| match e {
+            Event::ProcessInstanceCreated { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .unwrap();
+    log.extend(out);
+    let mut commands = vec![engine.apply_command(broadcast()).unwrap()];
+    assert_eq!(engine.state().staged_signal_outputs.len(), 1);
+    commands.push(
+        engine
+            .apply_command(Command::CancelInstance {
+                instance_key: ik,
+                terminate_suspended: false,
+            })
+            .unwrap(),
+    );
+    assert!(engine.cancel_is_pending(ik), "the cancel is chunked");
+    continue_round_robin(&mut engine, &mut commands);
+    assert_eq!(
+        count(&commands, |e| matches!(
+            e,
+            Event::SignalOutputStagingCleared { .. }
+        )),
+        1
+    );
+    assert_eq!(
+        count(&commands, |e| matches!(
+            e,
+            Event::SignalOutputCommitted { .. }
+        )),
+        0
+    );
+    assert!(engine.state().staged_signal_outputs.is_empty());
+    assert!(engine
+        .state()
+        .instances
+        .get(&ik)
+        .is_none_or(|i| i.state != crate::state::ProcessInstanceState::Active));
+    log.extend(commands.into_iter().flatten());
+    assert_eq!(Engine::replay(log.iter().cloned()).state(), engine.state());
+}
+
+fn signal(name: &str) -> Command {
+    Command::BroadcastSignal {
+        signal_name: name.into(),
+        variables: vars(&[("k", Value::Int(1))]),
+        signal_key: None,
+    }
+}
+
+/// Review finding (ancestor interleaving): a called instance's staging
+/// whose caller stages too waits, cursor and buffer kept, until the
+/// caller's commits; both end as their unbounded runs.
+#[test]
+fn a_called_staging_waits_for_its_callers_staging() {
+    let parent = ProcessBuilder::new("parent")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .call_activity("call", "child")
+        .signal_intermediate_catch_event("await_p", "p-signal")
+        .user_task("after_p")
+        .user_task("after_call")
+        .connect("start", "fork")
+        .connect("fork", "call")
+        .connect("fork", "await_p")
+        .connect("await_p", "after_p")
+        .connect("call", "after_call")
+        .with_io("await_p", copy_outputs())
+        .build()
+        .unwrap();
+    let child = ProcessBuilder::new("child")
+        .start_event("start")
+        .signal_intermediate_catch_event("await_c", "c-signal")
+        .user_task("after_c")
+        .connect("start", "await_c")
+        .connect("await_c", "after_c")
+        .with_io("await_c", copy_outputs())
+        .build()
+        .unwrap();
+    let run = |budget: u64| {
+        let mut engine = Engine::new();
+        engine.set_fanout_byte_budget(budget);
+        let mut log = engine
+            .apply_command(Command::DeployProcess(child.clone()))
+            .unwrap();
+        log.extend(
+            engine
+                .apply_command(Command::DeployProcess(parent.clone()))
+                .unwrap(),
+        );
+        log.extend(
+            engine
+                .apply_command(Command::create_instance_with("parent", blob()))
+                .unwrap(),
+        );
+        let mut commands = vec![engine.apply_command(signal("c-signal")).unwrap()];
+        commands.push(engine.apply_command(signal("p-signal")).unwrap());
+        continue_round_robin(&mut engine, &mut commands);
+        log.extend(commands.iter().flatten().cloned());
+        (commands, engine, log)
+    };
+    let (_, expected, _) = run(u64::MAX);
+    let (commands, engine, log) = run(BUDGET);
+    let flat: Vec<&Event> = commands.iter().flatten().collect();
+    let commits: Vec<Key> = flat
+        .iter()
+        .filter_map(|e| match e {
+            Event::SignalOutputCommitted { instance_key, .. } => Some(*instance_key),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(commits.len(), 2, "both stagings commit");
+    let parent_key = engine
+        .state()
+        .instances
+        .values()
+        .find(|i| i.parent_process_instance_key.is_none())
+        .unwrap()
+        .key;
+    assert_eq!(commits[0], parent_key, "the caller commits first");
+    for out in &commands {
+        assert!(measured_bytes(out) <= BUDGET);
+    }
+    let vars_of = |e: &Engine| -> Vec<BTreeMap<String, Value>> {
+        e.state()
+            .instances
+            .values()
+            .map(|i| (*i.variables).clone())
+            .collect()
+    };
+    assert_eq!(vars_of(&engine), vars_of(&expected));
+    assert_eq!(Engine::replay(log.iter().cloned()).state(), engine.state());
+}
+
+/// Review finding (requeue interleaving): a message published while the
+/// instance is halted is buffered, and lifting the halt re-offers it, so
+/// it correlates without waiting for an unrelated trigger.
+#[test]
+fn a_message_buffered_during_staging_correlates_after_the_commit() {
+    let def = ProcessBuilder::new("await-signal")
+        .start_event("start")
+        .parallel_gateway("fork")
+        .signal_intermediate_catch_event("await", "all-clear")
+        .message_intermediate_catch_event("msg", "m", "order")
+        .user_task("after_signal")
+        .user_task("after_msg")
+        .connect("start", "fork")
+        .connect("fork", "await")
+        .connect("fork", "msg")
+        .connect("await", "after_signal")
+        .connect("msg", "after_msg")
+        .with_io("await", copy_outputs())
+        .build()
+        .unwrap();
+    let mut engine = Engine::new();
+    engine.set_fanout_byte_budget(BUDGET);
+    let mut log = engine.apply_command(Command::DeployProcess(def)).unwrap();
+    let mut variables = blob();
+    variables.insert("order".into(), Value::Str("o-1".into()));
+    log.extend(
+        engine
+            .apply_command(Command::create_instance_with("await-signal", variables))
+            .unwrap(),
+    );
+    let mut commands = vec![engine.apply_command(broadcast()).unwrap()];
+    assert_eq!(engine.state().staged_signal_outputs.len(), 1);
+    let published = engine
+        .apply_command(Command::CorrelateMessage {
+            synchronous_correlation: false,
+            message_name: "m".into(),
+            correlation_key: "o-1".into(),
+            variables: BTreeMap::new(),
+            business_id: None,
+            message_key: None,
+            time_to_live: Some(3_600_000),
+            message_id: None,
+            deadline: None,
+        })
+        .unwrap();
+    assert_eq!(
+        count(std::slice::from_ref(&published), |e| matches!(
+            e,
+            Event::MessageCorrelated { .. }
+        )),
+        0,
+        "the halted instance takes no message"
+    );
+    commands.push(published);
+    continue_all(&mut engine, &mut commands);
+    assert_eq!(
+        count(&commands, |e| matches!(e, Event::MessageCorrelated { .. })),
+        1,
+        "the buffered message correlates once the halt is lifted"
+    );
+    log.extend(commands.into_iter().flatten());
+    assert_eq!(Engine::replay(log.iter().cloned()).state(), engine.state());
+}
+
+/// Review finding (post-input view): a recipient whose activated element
+/// has input mappings, or whose catch has a local shadowing the payload, is
+/// not staged (fail closed) and ends exactly as the unbounded run.
+#[test]
+fn a_recipient_with_input_mappings_is_not_staged() {
+    let with_inputs = |mut io: crate::model::IoMapping| {
+        io.inputs = vec![mapping("k", "=0")];
+        io.outputs.push(mapping("seen", "=k"));
+        io
+    };
+    let boundary = boundary_shape_io(true, with_inputs(copy_outputs()));
+    let catch = catch_with(with_inputs(copy_outputs()));
+    let esp = esp_shape_io(false, with_inputs(copy_outputs()));
+    for (name, def) in [("boundary", boundary), ("catch", catch), ("esp", esp)] {
+        let (_, expected, _, _) = run_shape(&def, u64::MAX);
+        let (_, actual, engine, log) = run_shape(&def, BUDGET);
+        assert_eq!(actual, expected, "{name}");
+        assert_eq!(
+            Engine::replay(log.iter().cloned()).state(),
+            engine.state(),
+            "{name}"
+        );
     }
 }

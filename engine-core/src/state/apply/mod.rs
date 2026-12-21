@@ -15,6 +15,7 @@
 
 mod element;
 mod instance;
+pub mod staged_output;
 pub(crate) use instance::settled_orphan_episode;
 mod job;
 mod process;
@@ -336,41 +337,69 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             }
         }
         // #3611: a staged signal recipient output is buffered, not applied,
-        // until its commit marker.
+        // until its commit marker. A chunk of another generation (broadcast)
+        // replaces a stale buffer rather than mixing into it.
         Event::SignalOutputStaged {
             instance_key,
             subscription_key,
             signal_key,
             seq,
-            records,
+            now_ms,
+            rng_state,
+            tokens,
         } => {
+            let fresh = || crate::state::StagedSignalOutput {
+                instance_key: *instance_key,
+                signal_key: *signal_key,
+                chunks: 0,
+                now_ms: *now_ms,
+                rng_state: *rng_state,
+                tokens: Vec::new(),
+            };
             let staged = state
                 .staged_signal_outputs
                 .entry(*subscription_key)
-                .or_insert_with(|| crate::state::StagedSignalOutput {
-                    instance_key: *instance_key,
-                    signal_key: *signal_key,
-                    chunks: 0,
-                    records: Vec::new(),
-                });
+                .or_insert_with(fresh);
+            if staged.signal_key != *signal_key {
+                *staged = fresh();
+            }
             staged.chunks = seq.saturating_add(1);
-            staged.records.extend(records.iter().cloned());
+            staged.tokens.extend(tokens.iter().cloned());
         }
-        // #3611: apply every staged record in order, then lift the halt.
-        // Removed first so applying a record never observes the buffer.
+        // #3611: decode and apply the generation's staged records in order,
+        // then lift the halt. Removed first so applying a record never
+        // observes the buffer.
         Event::SignalOutputCommitted {
-            subscription_key, ..
+            subscription_key,
+            signal_key,
+            ..
         } => {
-            if let Some(staged) = state.staged_signal_outputs.remove(subscription_key) {
-                for record in &staged.records {
-                    apply(state, record);
+            if state
+                .staged_signal_outputs
+                .get(subscription_key)
+                .is_some_and(|s| s.signal_key == *signal_key)
+            {
+                if let Some(staged) = state.staged_signal_outputs.remove(subscription_key) {
+                    for record in
+                        crate::state::staged_output::decode(&staged.tokens).unwrap_or_default()
+                    {
+                        apply(state, &record);
+                    }
                 }
             }
         }
         Event::SignalOutputStagingCleared {
-            subscription_key, ..
+            subscription_key,
+            signal_key,
+            ..
         } => {
-            state.staged_signal_outputs.remove(subscription_key);
+            if state
+                .staged_signal_outputs
+                .get(subscription_key)
+                .is_some_and(|s| s.signal_key == *signal_key)
+            {
+                state.staged_signal_outputs.remove(subscription_key);
+            }
         }
         Event::ProcessInstanceCreated { .. }
         | Event::VariablesUpdated { .. }

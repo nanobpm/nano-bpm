@@ -73,6 +73,7 @@ mod determinism_compare;
 #[allow(dead_code)]
 mod determinism_corpus;
 
+use nanobpmn_engine_core::staged_output::StagedToken;
 use nanobpmn_engine_core::{
     ActivateElementInstruction, AncestorScopeInstruction, Command, Engine, EngineSnapshot, Event,
     ExecutionListener, IoMapping, ListenerEventType, Mapping, MessageStartCorrelation,
@@ -1663,10 +1664,23 @@ fn build_event_witnesses() -> Vec<Event> {
             subscription_key: 46,
             signal_key: 40,
             seq: 0,
-            records: vec![Event::VariablesUpdated {
-                instance_key: 41,
-                variables: BTreeMap::from([("copy0".to_owned(), Value::Int(1))]),
-            }],
+            now_ms: 1_700_000_000_000,
+            rng_state: 7,
+            // Every token variant, so the stream's encoding is pinned too.
+            tokens: vec![
+                StagedToken::Record {
+                    instance_key: 41,
+                    scope_key: Some(42),
+                },
+                StagedToken::Str("res".to_owned()),
+                StagedToken::StrMore("ult".to_owned()),
+                StagedToken::MapStart,
+                StagedToken::Str("copy0".to_owned()),
+                StagedToken::ListStart,
+                StagedToken::Scalar(Value::Int(1)),
+                StagedToken::End,
+                StagedToken::End,
+            ],
         },
         Event::SignalOutputCommitted {
             instance_key: 41,
@@ -1676,6 +1690,7 @@ fn build_event_witnesses() -> Vec<Event> {
         Event::SignalOutputStagingCleared {
             instance_key: 41,
             subscription_key: 46,
+            signal_key: 40,
         },
         // #3558: the forced-teardown replay fence, written only by a chunked
         // forced teardown the executed corpus never exceeds the cap for.

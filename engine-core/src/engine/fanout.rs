@@ -215,10 +215,11 @@ impl Engine {
             } if *subscription_key == s.key && *signal_key != 0 && *signal_key != broadcast)
         });
         // #3611: an instance with a staged signal output takes no other
-        // signal; its staged recipient stays deliverable to its own
-        // broadcast, which commits it.
-        let staging = self.signal_output_staging_halts(s.instance_key)
-            && !self.is_own_staged_recipient(s.key, broadcast);
+        // signal; its staged recipient stays selected by its own broadcast,
+        // which commits it (or waits, cursor kept, for another staging that
+        // halts it).
+        let staging = !self.is_own_staged_recipient(s.key, broadcast)
+            && self.signal_output_staging_halts(s.instance_key);
         own || staging
             || self.scope_teardown_halts_through_callers(
                 s.instance_key,
@@ -646,8 +647,9 @@ impl Engine {
         let Some(mut pending) = self.pending_signal_delivery.take() else {
             return;
         };
-        // #3611: a staged output whose recipient closed meanwhile is dropped.
-        self.clear_orphaned_signal_outputs(log, pending.signal_key);
+        // #3611: a staged output whose recipient closed (or whose instance
+        // a cancel now owns) meanwhile is dropped.
+        self.clear_orphaned_signal_outputs(log, pending.signal_key, false);
         let measured = log.get(pending.measured_upto..).unwrap_or_default();
         pending.spent = pending.spent.saturating_add(journal_bytes(measured));
         pending.measured_upto = log.len();
@@ -847,6 +849,11 @@ impl Engine {
         pending: &PendingSignalDelivery,
         next: Option<Key>,
     ) {
+        // #3611: a broadcast that ends leaves no staging of its own behind
+        // (a recipient it skipped could otherwise stay halted forever).
+        if next.is_none() {
+            self.clear_orphaned_signal_outputs(log, pending.signal_key, true);
+        }
         self.finish_signal_chunk(
             log,
             pending.signal_key,
@@ -1813,7 +1820,7 @@ impl Engine {
 
     /// The live call-activity descendants of `instance_key`, deepest first
     /// (every descendant of an instance precedes it).
-    fn cancel_descendants(&self, instance_key: Key) -> Vec<Key> {
+    pub(super) fn cancel_descendants(&self, instance_key: Key) -> Vec<Key> {
         let mut order: Vec<Key> = Vec::new();
         let mut seen: BTreeSet<Key> = BTreeSet::new();
         seen.insert(instance_key);
@@ -2457,6 +2464,33 @@ pub(crate) fn journal_bytes(events: &[Event]) -> u64 {
     };
     let _ = events;
     total
+}
+
+/// The JSON bytes of `value` (0 without the `serde` feature, like
+/// [`journal_bytes`]).
+pub(crate) fn serialized_bytes<T: SerializeIfEnabled + ?Sized>(value: &T) -> u64 {
+    value.serialized_len()
+}
+
+/// [`serialized_bytes`]' bound: `serde::Serialize` with the `serde`
+/// feature, anything without it.
+pub(crate) trait SerializeIfEnabled {
+    fn serialized_len(&self) -> u64;
+}
+
+#[cfg(feature = "serde")]
+impl<T: serde::Serialize + ?Sized> SerializeIfEnabled for T {
+    fn serialized_len(&self) -> u64 {
+        let mut sink = CountingSink(0);
+        serde_json::to_writer(&mut sink, self).map_or(u64::MAX, |()| sink.0)
+    }
+}
+
+#[cfg(not(feature = "serde"))]
+impl<T: ?Sized> SerializeIfEnabled for T {
+    fn serialized_len(&self) -> u64 {
+        0
+    }
 }
 
 #[cfg(test)]

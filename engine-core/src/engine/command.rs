@@ -8043,6 +8043,22 @@ impl Engine {
         {
             self.cleanup_agent_instances(log, *instance_key);
         }
+        // #3611: the variable records a staged-output commit applies (its
+        // own generation only), decoded once for the effects below.
+        let committed = match &event {
+            Event::SignalOutputCommitted {
+                subscription_key,
+                signal_key,
+                ..
+            } => self
+                .state
+                .staged_signal_outputs
+                .get(subscription_key)
+                .filter(|s| s.signal_key == *signal_key)
+                .and_then(|s| state::staged_output::decode(&s.tokens))
+                .map(|records| (*subscription_key, records)),
+            _ => None,
+        };
         if self.track_dirty_vars {
             match &event {
                 Event::ProcessInstanceCreated { instance_key, .. }
@@ -8057,16 +8073,9 @@ impl Engine {
                 // wins over any dirty mark from the same command's earlier
                 // `VariablesUpdated` (e.g. job-output merge then completion).
                 // #3611: a commit applies its staged root writes here.
-                Event::SignalOutputCommitted {
-                    instance_key,
-                    subscription_key,
-                    ..
-                } if self
-                    .state
-                    .staged_signal_outputs
-                    .get(subscription_key)
-                    .is_some_and(|s| {
-                        s.records
+                Event::SignalOutputCommitted { instance_key, .. }
+                    if committed.as_ref().is_some_and(|(_, records)| {
+                        records
                             .iter()
                             .any(|r| matches!(r, Event::VariablesUpdated { .. }))
                     }) =>
@@ -8082,14 +8091,9 @@ impl Engine {
                 _ => {}
             }
         }
-        if let Event::SignalOutputCommitted {
-            subscription_key, ..
-        } = &event
-        {
-            if let Some(staged) = self.state.staged_signal_outputs.get(subscription_key) {
-                self.committed_signal_outputs
-                    .insert(*subscription_key, staged.records.clone());
-            }
+        if let Some((subscription_key, records)) = committed {
+            self.committed_signal_outputs
+                .insert(subscription_key, records);
         }
         let ended = event.terminal_instance_key();
         self.note_drain_candidate(&event, resolution.as_ref().map(|r| r.1));

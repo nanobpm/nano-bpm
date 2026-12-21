@@ -246,7 +246,7 @@ const MESSAGE_START_SUBSCRIPTIONS_BACKFILL_KEY: &str =
 /// bumps [`SCHEMA_VERSION`] and refreshes this value. It is **never** a runtime
 /// wipe trigger (that destructive behaviour was the root cause of issue #831).
 #[cfg(test)]
-const SCHEMA_FINGERPRINT: i64 = 6880940990558968081;
+const SCHEMA_FINGERPRINT: i64 = -4316408640183314992;
 
 /// The read model is a SQLite projection of the engine's event stream. Its
 /// on-disk schema used to be identified by a content fingerprint of [`SCHEMA`],
@@ -577,16 +577,18 @@ CREATE TABLE staged_deployment_install (
     PRIMARY KEY (unit, seq, idx)
 );
 -- Staged signal recipient outputs (#3611): a recipient's
--- SignalOutputStaged variable records are invisible until its
--- SignalOutputCommitted marker, which projects them in staged order
--- (seq, idx) and deletes that subscription's rows; a
--- SignalOutputStagingCleared discards them. Each is the record's event JSON.
+-- SignalOutputStaged tokens (one generation per broadcast `signal`) are
+-- invisible until its SignalOutputCommitted marker, which decodes them in
+-- staged order (seq, idx), projects the variable records and deletes that
+-- (subscription, signal) generation; a SignalOutputStagingCleared discards
+-- it. Each row is one token's JSON.
 CREATE TABLE staged_signal_output (
     subscription INTEGER NOT NULL,
+    signal       INTEGER NOT NULL,
     seq          INTEGER NOT NULL,
     idx          INTEGER NOT NULL,
-    record       TEXT NOT NULL,
-    PRIMARY KEY (subscription, seq, idx)
+    token        TEXT NOT NULL,
+    PRIMARY KEY (subscription, signal, seq, idx)
 );
 CREATE TABLE decision_definition_versions (
     decision_key              INTEGER PRIMARY KEY,
@@ -10862,13 +10864,12 @@ fn stage_install_records<'a>(
     stage_records(tx, StagedTable::Install, unit, seq, records)
 }
 
-/// The two marker-published staging buffers: a deployment install's
-/// (#2423, keyed by unit) and a signal recipient output's (#3611, keyed by
-/// subscription).
+/// The record-staging buffer a marker publishes: a deployment install's
+/// (#2423, keyed by unit). A signal recipient output stages tokens instead
+/// (#3611, [`stage_signal_tokens`]).
 #[derive(Clone, Copy)]
 enum StagedTable {
     Install,
-    SignalOutput,
 }
 
 impl StagedTable {
@@ -10876,10 +10877,6 @@ impl StagedTable {
         match self {
             Self::Install => {
                 "INSERT OR IGNORE INTO staged_deployment_install (unit, seq, idx, record) \
-                 VALUES (?1, ?2, ?3, ?4)"
-            }
-            Self::SignalOutput => {
-                "INSERT OR IGNORE INTO staged_signal_output (subscription, seq, idx, record) \
                  VALUES (?1, ?2, ?3, ?4)"
             }
         }
@@ -10892,18 +10889,12 @@ impl StagedTable {
                  WHERE unit = ?1 AND (seq, idx) > (?2, ?3) \
                  ORDER BY seq, idx LIMIT ?4"
             }
-            Self::SignalOutput => {
-                "SELECT seq, idx, record FROM staged_signal_output \
-                 WHERE subscription = ?1 AND (seq, idx) > (?2, ?3) \
-                 ORDER BY seq, idx LIMIT ?4"
-            }
         }
     }
 
     fn delete_sql(self) -> &'static str {
         match self {
             Self::Install => "DELETE FROM staged_deployment_install WHERE unit = ?1",
-            Self::SignalOutput => "DELETE FROM staged_signal_output WHERE subscription = ?1",
         }
     }
 }
@@ -10983,6 +10974,82 @@ fn publish_staged(
         }
     }
     tx.cexecute(table.delete_sql(), params![unit as i64])?;
+    Ok(delta)
+}
+
+/// Buffers one chunk of a staged signal recipient output (#3611) under its
+/// `(subscription, signal)` generation. Idempotent on replay.
+fn stage_signal_tokens(
+    tx: &rusqlite::Transaction,
+    subscription: u64,
+    signal: u64,
+    seq: u64,
+    tokens: &[nanobpmn_engine_core::staged_output::StagedToken],
+) -> rusqlite::Result<()> {
+    for (idx, token) in tokens.iter().enumerate() {
+        let json = serde_json::to_string(token)
+            .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        tx.cexecute(
+            "INSERT OR IGNORE INTO staged_signal_output (subscription, signal, seq, idx, token) \
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![
+                subscription as i64,
+                signal as i64,
+                seq as i64,
+                idx as i64,
+                json
+            ],
+        )?;
+    }
+    Ok(())
+}
+
+/// Projects a committed staged signal output (#3611): decodes the
+/// `(subscription, signal)` generation's tokens, in staged order, with the
+/// engine's own codec, projects the variable records exactly as the
+/// engine's commit applies them, then deletes ONLY that generation. A token
+/// or stream that no longer decodes fails the batch rather than being
+/// dropped (#1065).
+fn publish_signal_tokens(
+    tx: &rusqlite::Transaction,
+    subscription: u64,
+    signal: u64,
+    position: u64,
+    now_ms: u64,
+) -> rusqlite::Result<i64> {
+    let corrupt = |e: String| {
+        rusqlite::Error::FromSqlConversionFailure(
+            0,
+            rusqlite::types::Type::Text,
+            Box::new(std::io::Error::other(e)),
+        )
+    };
+    let tokens: Vec<nanobpmn_engine_core::staged_output::StagedToken> = {
+        let mut stmt = tx.prepare_cached(
+            "SELECT token FROM staged_signal_output WHERE subscription = ?1 AND signal = ?2 \
+             ORDER BY seq, idx",
+        )?;
+        let rows = stmt.query_map(params![subscription as i64, signal as i64], |r| {
+            r.get::<_, String>(0)
+        })?;
+        let mut out = Vec::new();
+        for json in rows {
+            out.push(serde_json::from_str(&json?).map_err(|e| corrupt(e.to_string()))?);
+        }
+        out
+    };
+    let mut delta = 0i64;
+    if !tokens.is_empty() {
+        let records = nanobpmn_engine_core::staged_output::decode(&tokens)
+            .ok_or_else(|| corrupt(format!("malformed staged signal output {subscription}")))?;
+        for record in &records {
+            delta = delta.saturating_add(project(tx, record, position, now_ms)?);
+        }
+    }
+    tx.cexecute(
+        "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal = ?2",
+        params![subscription as i64, signal as i64],
+    )?;
     Ok(delta)
 }
 
@@ -11951,13 +12018,7 @@ fn project_engine_state_rows(
     //     snapshot's buffers: they project on a commit the tail may carry.
     tx.cexecute("DELETE FROM staged_signal_output", [])?;
     for (subscription, staged) in &state.staged_signal_outputs {
-        stage_records(
-            tx,
-            StagedTable::SignalOutput,
-            *subscription,
-            0,
-            &staged.records,
-        )?;
+        stage_signal_tokens(tx, *subscription, staged.signal_key, 0, &staged.tokens)?;
     }
     // 1) Process definitions + their element metadata.
     project_process_definitions(tx, state)?;
@@ -13502,35 +13563,34 @@ fn project_event(
         // #3611: a staged signal recipient output projects on its commit.
         Event::SignalOutputStaged {
             subscription_key,
+            signal_key,
             seq,
-            records,
+            tokens,
             ..
         } => {
-            stage_records(
-                tx,
-                StagedTable::SignalOutput,
-                *subscription_key,
-                *seq,
-                records,
+            // A chunk of a new generation replaces a stale one (mirrors the
+            // engine's applier).
+            tx.cexecute(
+                "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal != ?2",
+                params![*subscription_key as i64, *signal_key as i64],
             )?;
+            stage_signal_tokens(tx, *subscription_key, *signal_key, *seq, tokens)?;
         }
         Event::SignalOutputCommitted {
-            subscription_key, ..
+            subscription_key,
+            signal_key,
+            ..
         } => {
-            delta = publish_staged(
-                tx,
-                StagedTable::SignalOutput,
-                *subscription_key,
-                position,
-                now_ms,
-            )?;
+            delta = publish_signal_tokens(tx, *subscription_key, *signal_key, position, now_ms)?;
         }
         Event::SignalOutputStagingCleared {
-            subscription_key, ..
+            subscription_key,
+            signal_key,
+            ..
         } => {
             tx.cexecute(
-                StagedTable::SignalOutput.delete_sql(),
-                params![*subscription_key as i64],
+                "DELETE FROM staged_signal_output WHERE subscription = ?1 AND signal = ?2",
+                params![*subscription_key as i64, *signal_key as i64],
             )?;
         }
         // A leading record fragment (#2420) projects nothing: the record it
@@ -39525,6 +39585,97 @@ mod staged_signal_output_tests {
             .collect();
         names.sort();
         names
+    }
+
+    /// A commit or clear of another broadcast (generation) never touches a
+    /// staging; a chunk of a new generation replaces the stale one, exactly
+    /// as the engine's applier does (#3611).
+    #[test]
+    fn a_staging_is_keyed_by_its_broadcast() {
+        use nanobpmn_engine_core::staged_output;
+        let broadcast = Command::BroadcastSignal {
+            signal_name: "go".into(),
+            variables: BTreeMap::new(),
+            signal_key: None,
+        };
+        let (mut engine, log, ik) = setup(100_000);
+        let store = ReadStore::open(None).unwrap();
+        store.export(&log.iter().collect::<Vec<_>>()).unwrap();
+        let first = engine.apply_command(broadcast).unwrap();
+        let (sub, own) = first
+            .iter()
+            .find_map(|e| match e {
+                Event::SignalOutputStaged {
+                    subscription_key,
+                    signal_key,
+                    ..
+                } => Some((*subscription_key, *signal_key)),
+                _ => None,
+            })
+            .unwrap();
+        store.export(&first.iter().collect::<Vec<_>>()).unwrap();
+        let other = own + 1_000;
+        let tokens = staged_output::encode(
+            &[Event::VariablesUpdated {
+                instance_key: ik,
+                variables: BTreeMap::from([("x".to_owned(), Value::Int(3))]),
+            }],
+            64,
+        )
+        .unwrap();
+        let foreign = [
+            Event::SignalOutputStagingCleared {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: other,
+            },
+            Event::SignalOutputCommitted {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: other,
+            },
+        ];
+        store.export(&foreign.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(names(&store, ik), ["blob"]);
+        let rows = |store: &ReadStore| -> i64 {
+            store
+                .conn
+                .lock()
+                .unwrap()
+                .query_row(
+                    "SELECT COUNT(*) FROM staged_signal_output WHERE signal = ?1",
+                    [own as i64],
+                    |r| r.get(0),
+                )
+                .unwrap()
+        };
+        assert!(rows(&store) > 0, "the foreign clear left the staging alone");
+        let replace = [
+            Event::SignalOutputStaged {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: other,
+                seq: 0,
+                now_ms: 0,
+                rng_state: 0,
+                tokens,
+            },
+            Event::SignalOutputCommitted {
+                instance_key: ik,
+                subscription_key: sub,
+                signal_key: own,
+            },
+        ];
+        store.export(&replace.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(rows(&store), 0, "a new generation replaces the stale one");
+        assert_eq!(names(&store, ik), ["blob"]);
+        let commit = [Event::SignalOutputCommitted {
+            instance_key: ik,
+            subscription_key: sub,
+            signal_key: other,
+        }];
+        store.export(&commit.iter().collect::<Vec<_>>()).unwrap();
+        assert_eq!(names(&store, ik), ["blob", "x"]);
     }
 
     #[test]

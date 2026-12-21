@@ -37,6 +37,7 @@ pub fn chunk_end(sizes: &[u64], start: usize, budget: u64) -> usize {
     end
 }
 
+#[cfg(test)]
 /// The number of chunks [`chunk_end`] cuts `sizes` into under `budget`.
 /// Total: each step advances by at least one record.
 pub fn chunk_count(sizes: &[u64], budget: u64) -> usize {

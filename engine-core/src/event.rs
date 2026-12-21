@@ -2445,37 +2445,45 @@ pub enum Event {
     /// writes, STAGED (#3611): a recipient whose mapped output alone exceeds
     /// [`crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`] journals it across
     /// commands, and [`Event::SignalOutputCommitted`] applies it atomically.
-    /// `records` are the variable records (`VariablesUpdated` /
-    /// `ScopedVariablesUpdated`) the recipient's completion would have
-    /// written, appended to [`crate::state::State::staged_signal_outputs`]
-    /// at `subscription_key`, invisible (not applied, not exported or
-    /// read-modelled) until the commit. While staged, `instance_key` is
-    /// halted. `seq` is the chunk's position (`0` first). Additive,
-    /// replay-safe new variant.
+    /// The writes are flattened into a token stream
+    /// ([`crate::state::staged_output`]) whose string pieces are bounded, so
+    /// one variable larger than the budget is fragmented too; `tokens` are
+    /// appended to [`crate::state::State::staged_signal_outputs`] at
+    /// `subscription_key`, invisible (not applied, not exported or
+    /// read-modelled) until the commit. `signal_key` is the staging's
+    /// generation. `now_ms` / `rng_state` pin the FEEL environment the
+    /// mappings are evaluated under on every continuation (taken from the
+    /// first chunk). While staged, `instance_key` is halted. `seq` is the
+    /// chunk's position (`0` first). Additive, replay-safe new variant.
     SignalOutputStaged {
         instance_key: Key,
         subscription_key: Key,
         signal_key: Key,
         seq: u64,
-        records: Vec<Event>,
+        now_ms: u64,
+        rng_state: u64,
+        tokens: Vec<crate::state::StagedToken>,
     },
-    /// The commit marker of a staged signal recipient output (#3611): every
-    /// record staged at `subscription_key` is applied NOW, in staged order,
-    /// as if journaled here, and the buffer is removed (lifting the halt).
-    /// A few bytes whatever the output's size. Additive, replay-safe new
-    /// variant.
+    /// The commit marker of a staged signal recipient output (#3611): the
+    /// tokens staged at `subscription_key` by broadcast `signal_key` are
+    /// decoded and applied NOW, in staged order, as if journaled here, and
+    /// the buffer is removed (lifting the halt). A buffer of another
+    /// broadcast is left alone. A few bytes whatever the output's size.
+    /// Additive, replay-safe new variant.
     SignalOutputCommitted {
         instance_key: Key,
         subscription_key: Key,
         signal_key: Key,
     },
     /// A staged signal recipient output was discarded unapplied (#3611): its
-    /// subscription closed (the instance was cancelled) before the commit.
-    /// Removes the buffer, lifting the halt. Additive, replay-safe new
+    /// subscription closed, its instance is being cancelled, or its broadcast
+    /// ended without committing it. Removes broadcast `signal_key`'s buffer
+    /// at `subscription_key`, lifting the halt. Additive, replay-safe new
     /// variant.
     SignalOutputStagingCleared {
         instance_key: Key,
         subscription_key: Key,
+        signal_key: Key,
     },
     /// The replay fence of a forced (#3589) teardown continuation (#3558):
     /// written immediately before the `FanoutContinuationRecorded` of a
