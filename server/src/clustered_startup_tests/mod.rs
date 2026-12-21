@@ -1217,6 +1217,56 @@ async fn raft_start_requires_exporting_control_from_recovered_state() {
     assert_eq!(server.required_cluster_features().await, Some(vec![F]));
 }
 
+/// #3430: a partition that ever applied a revisioned soft pause requires
+/// `exporting-soft-pause-v1` and `exporting-revision-v1` from its recovered
+/// state, even after a resume and with the `SetExportingPhase` entries gone,
+/// so an older peer can never install a soft-paused snapshot.
+#[tokio::test]
+async fn raft_start_requires_exporting_soft_pause_from_recovered_state() {
+    use nano_falcon_protocol::cluster_join::{
+        FEATURE_EXPORTING_CONTROL as EC, FEATURE_EXPORTING_REVISION as ER,
+        FEATURE_EXPORTING_SOFT_PAUSE as SP,
+    };
+    use nanobpmn_engine_core::ExportingPhase as P;
+    let mut journal = Journal::in_memory();
+    for (at, phase) in [(1, P::SoftPaused), (2, P::Exporting)] {
+        journal
+            .apply_command_at(
+                Command::SetExportingPhase {
+                    phase,
+                    revision: at,
+                },
+                at,
+            )
+            .expect("set phase")
+            .1
+            .blocking_wait();
+    }
+    assert!(
+        journal.engine().exporting_soft_pause_required(),
+        "precondition: kept after resume"
+    );
+    let topology = cluster::Topology {
+        node_id: 0,
+        peers: vec![
+            "http://127.0.0.1:1".to_string(),
+            "http://127.0.0.1:2".to_string(),
+        ],
+        num_partitions: 1,
+        replication_factor: 2,
+        observers: Vec::new(),
+    };
+    let server = build_server_in_memory(vec![journal], topology);
+    assert!(!server.peers.requires_feature(SP), "precondition");
+    let _transport = server.raft_transport_for_start().await;
+    assert!(server.peers.requires_feature(SP));
+    assert!(server.peers.requires_feature(ER));
+    assert_eq!(
+        server.required_cluster_features().await,
+        Some(vec![EC, ER, SP])
+    );
+}
+
 /// #2047 review: a partition whose recovered (e.g. snapshot-only) state
 /// carries the `event-gateway-runtime-v1` latch holds gateway-owned state
 /// a legacy peer cannot run, so the shared scan must require the feature
@@ -16804,24 +16854,15 @@ fn cluster_variable_writes_refused_on_untagged_multi_partition_journal() {
 
 /// #3276: exporting-phase writes fail closed on the untagged multi-partition
 /// legacy journal (`ExportingPhaseSet` has no partition key, so recovery would
-/// route every phase to partition 0), and soft pause is refused everywhere.
+/// route every phase to partition 0), whatever the phase (#3430).
 #[test]
-fn exporting_phase_writes_refused_on_untagged_multi_partition_journal_and_soft_pause() {
-    use nanobpmn_engine_core::ExportingPhase as P;
-    for phase in [P::Paused, P::Exporting] {
-        let (status, msg) = check_exporting_phase_request(phase, true, 3)
-            .expect_err("untagged multi-partition refused");
-        assert_eq!(status, 503);
-        assert!(msg.contains("NANOBPMN_JOURNAL_SEGMENTED=0"), "{msg}");
-        check_exporting_phase_request(phase, true, 1).expect("single-partition legacy ok");
-        check_exporting_phase_request(phase, false, 3).expect("segmented / in-memory ok");
-    }
-    for (legacy, partitions) in [(false, 1), (false, 3), (true, 1), (true, 3)] {
-        let (status, msg) = check_exporting_phase_request(P::SoftPaused, legacy, partitions)
-            .expect_err("soft pause refused");
-        assert_eq!(status, 503);
-        assert!(msg.contains("soft pause"), "{msg}");
-    }
+fn exporting_phase_writes_refused_on_untagged_multi_partition_journal() {
+    let (status, msg) =
+        check_exporting_phase_request(true, 3).expect_err("untagged multi-partition refused");
+    assert_eq!(status, 503);
+    assert!(msg.contains("NANOBPMN_JOURNAL_SEGMENTED=0"), "{msg}");
+    check_exporting_phase_request(true, 1).expect("single-partition legacy ok");
+    check_exporting_phase_request(false, 3).expect("segmented / in-memory ok");
 }
 
 /// #3427: a gateway's revisions are strictly increasing even when the clock

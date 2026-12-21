@@ -867,6 +867,10 @@ impl ProjectionSink for RemoteSink {
         crate::readstore::record_store_exporting_phase(&self.watermark, phase)
     }
 
+    fn acknowledged_watermark(&self) -> Option<u64> {
+        Some(self.watermark.exported_position() as u64)
+    }
+
     fn boot_redelivered(&self) {
         self.index.finish_boot();
     }
