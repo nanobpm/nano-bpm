@@ -119,3 +119,37 @@ async fn pause_confirmation_waits_for_the_exporter_acknowledgement() {
     assert!(signals.paused_ack() > 0, "acknowledged before the 204");
     assert!(signals.held_suffix_pending());
 }
+
+/// #3448 review: a hard pause without a revision is refused, since the
+/// exporter's acknowledgement starts at 0 and would confirm it at once.
+#[test]
+fn revision_zero_hard_pause_is_not_confirmable() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    assert!(!hard_pause_revision_confirmable(P::Paused, 0));
+    assert!(hard_pause_revision_confirmable(P::Paused, 1));
+    assert!(hard_pause_revision_confirmable(P::Exporting, 0));
+    assert!(hard_pause_revision_confirmable(P::SoftPaused, 0));
+}
+
+/// #3448 review: `GET /v2/exporting` reports `PAUSED` only once the local
+/// exporter acknowledged the pause's revision.
+#[test]
+fn exporting_status_reports_paused_only_once_acknowledged() {
+    use nanobpmn_engine_core::ExportingPhase as P;
+    assert_eq!(
+        exporting_status_confirmed(0, P::Paused, 5, Some(4)).map_err(|e| e.0),
+        Err(503)
+    );
+    assert_eq!(
+        exporting_status_confirmed(0, P::Paused, 5, Some(5)),
+        Ok(P::Paused)
+    );
+    assert_eq!(
+        exporting_status_confirmed(0, P::Paused, 5, None),
+        Ok(P::Paused)
+    );
+    assert_eq!(
+        exporting_status_confirmed(0, P::Exporting, 5, Some(0)),
+        Ok(P::Exporting)
+    );
+}

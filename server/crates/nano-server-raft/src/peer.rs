@@ -1956,11 +1956,13 @@ impl PeerLink {
         phase: Option<nanobpmn_engine_core::ExportingPhase>,
         revision: u64,
     ) -> Result<PeerResult, PeerError> {
-        self.request_within(fast_forward_timeout(), |corr| ClientFrame::ExportingPhase {
-            corr,
-            partition,
-            phase,
-            revision,
+        self.request_within(exporting_phase_timeout(phase), |corr| {
+            ClientFrame::ExportingPhase {
+                corr,
+                partition,
+                phase,
+                revision,
+            }
         })
         .await
     }
@@ -2854,6 +2856,48 @@ pub fn await_pending_opens_budget(deadline: Duration) -> Duration {
 /// of pinning the caller for the 30s general [`request_timeout`]. The only forward
 /// that keeps the long timeout is an `await_completion` create, which legitimately
 /// blocks until the instance finishes.
+/// How long the leader of a partition waits for its exporter to acknowledge
+/// a hard pause (#3448) before failing the request retryably.
+pub const EXPORTER_PAUSE_ACK_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// The deadline of a forwarded `ExportingPhase` frame (#3448 review): a hard
+/// pause waits on the leader for the exporter's acknowledgement, so its
+/// forward covers that wait on top of the usual forward budget.
+pub fn exporting_phase_timeout(phase: Option<nanobpmn_engine_core::ExportingPhase>) -> Duration {
+    exporting_phase_timeout_with(phase, fast_forward_timeout())
+}
+
+fn exporting_phase_timeout_with(
+    phase: Option<nanobpmn_engine_core::ExportingPhase>,
+    base: Duration,
+) -> Duration {
+    if phase == Some(nanobpmn_engine_core::ExportingPhase::Paused) {
+        base.saturating_add(EXPORTER_PAUSE_ACK_TIMEOUT)
+    } else {
+        base
+    }
+}
+
+#[cfg(test)]
+mod exporting_phase_timeout_tests {
+    use super::*;
+
+    #[test]
+    fn hard_pause_forward_outlasts_the_ack_wait() {
+        let base = Duration::from_millis(2500);
+        let paused =
+            exporting_phase_timeout_with(Some(nanobpmn_engine_core::ExportingPhase::Paused), base);
+        assert!(paused > EXPORTER_PAUSE_ACK_TIMEOUT);
+        for other in [
+            None,
+            Some(nanobpmn_engine_core::ExportingPhase::Exporting),
+            Some(nanobpmn_engine_core::ExportingPhase::SoftPaused),
+        ] {
+            assert_eq!(exporting_phase_timeout_with(other, base), base);
+        }
+    }
+}
+
 pub fn fast_forward_timeout() -> Duration {
     parse_forward_timeout(
         std::env::var("NANOBPMN_WRITE_FORWARD_TIMEOUT_MS")

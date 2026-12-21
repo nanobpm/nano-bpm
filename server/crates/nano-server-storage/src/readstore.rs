@@ -149,6 +149,15 @@ pub trait ProjectionSink: Send + Sync {
     /// before the first live batch. A no-op for sinks with no boot state.
     fn boot_redelivered(&self) {}
 
+    /// Whether every export this sink accepted has reached its target
+    /// (#3448 review): a sink that delivers asynchronously (a remote HTTP
+    /// transport) reports `false` while batches are still queued, in flight
+    /// or retrying, so a hard pause is acknowledged only once exporting has
+    /// actually stopped. Synchronous sinks are always drained.
+    fn export_drained(&self) -> bool {
+        true
+    }
+
     /// Called after the exporter added an export's outcome to the in-flight
     /// gauge (#2634 review). A no-op for sinks with no in-flight index.
     fn outcome_published(&self) {}

@@ -5941,7 +5941,45 @@ fn scope_orphan_candidates(
 }
 
 /// How long a pause request waits for the exporter's acknowledgement (#3448).
-const EXPORTER_PAUSE_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Defined next to the peer frame so a forwarded pause's deadline covers it.
+const EXPORTER_PAUSE_ACK_TIMEOUT: std::time::Duration = peer::EXPORTER_PAUSE_ACK_TIMEOUT;
+
+/// The phase `GET /v2/exporting` may report for partition `p` (#3448
+/// review): `PAUSED` only once this node's exporter (`acked`, `None` when
+/// it hosts no shard for `p`) acknowledged the pause's `revision`, so the
+/// status confirms quiescence exactly like the pause request does.
+fn exporting_status_confirmed(
+    p: u64,
+    phase: nanobpmn_engine_core::ExportingPhase,
+    revision: u64,
+    acked: Option<u64>,
+) -> Result<nanobpmn_engine_core::ExportingPhase, (u16, String)> {
+    match acked {
+        Some(acked)
+            if phase == nanobpmn_engine_core::ExportingPhase::Paused
+                && !exporter_pause_acknowledged(acked, revision) =>
+        {
+            Err((
+                503,
+                format!(
+                    "exporting pause committed on partition {p}, but its exporter has not \
+                     confirmed the pause is in effect yet; retry"
+                ),
+            ))
+        }
+        _ => Ok(phase),
+    }
+}
+
+/// Whether a hard pause carries a revision its acknowledgement can identify
+/// (#3448 review): the exporter's acknowledgement starts at 0, so a
+/// revision-0 pause would be confirmed before the exporter saw it.
+fn hard_pause_revision_confirmable(
+    phase: nanobpmn_engine_core::ExportingPhase,
+    revision: u64,
+) -> bool {
+    phase != nanobpmn_engine_core::ExportingPhase::Paused || revision > 0
+}
 
 /// Whether the exporter's acknowledged pause revision covers `revision`
 /// (#3448): the gate acknowledges monotonically, so a later pause covers an
@@ -6099,7 +6137,6 @@ fn spawn_exporter(
             // #3276: the exporting-phase gate holds every batch after a hard
             // pause (boot tail included) until the matching resume.
             let mut gate = exporting_gate::ExportingGate::with_signals(store.as_ref(), signals);
-            gate.seed_pause_revision(boot_pause_revision);
             // Boot-tail redelivery (#2634) runs here, ahead of every live
             // batch, so it never blocks startup. Its outcome is applied exactly
             // like a live batch's. A boot-tail segment held by a hard pause is
@@ -6120,6 +6157,9 @@ fn spawn_exporter(
             // #3430 review: a pending adoption's phase applies at its fence
             // inside the tail, after the pre-fence phase events.
             let boot_now = gate.boot_with_phases(boot_tail, &boot_tail_phases, store.as_ref());
+            // After the tail (#3448 review): its staged phases and historical
+            // pause events must not discard the recovered revision.
+            gate.seed_pause_revision(boot_pause_revision);
             deliver_boot(boot_now, &mut since_prune);
             // #2634 review: only once the boot tail was delivered may the
             // reconcile sweep inspect this sink's in-flight index (it held
@@ -36536,7 +36576,8 @@ impl ServerImpl {
                 return Err((
                     503,
                     format!(
-                        "exporting pause committed on partition {p}, but its exporter has not                          confirmed the pause is in effect yet; retry"
+                        "exporting pause committed on partition {p}, but its exporter has not \
+                         confirmed the pause is in effect yet; retry"
                     ),
                 ));
             }
@@ -36559,6 +36600,14 @@ impl ServerImpl {
                 legacy_journal_in_use(),
                 self.engine.partition_count() as u64,
             )?;
+            if !hard_pause_revision_confirmable(phase, revision) {
+                return Err((
+                    503,
+                    "a hard pause without a revision cannot be confirmed (rolling upgrade in \
+                     progress); retry"
+                        .to_string(),
+                ));
+            }
             let (events, commit) = self
                 .apply_partition_command_durable_ref(
                     key,
@@ -36629,10 +36678,11 @@ impl ServerImpl {
         let caller = nano_server_storage::caller_scope::engine_caller();
         // `try_with`, not `with`: an engine actor that dies mid-recovery must
         // surface as 503, never unwind the HTTP request or peer reader.
-        handle
+        let read = handle
             .try_with(move |j| {
                 j.engine()
                     .authorized_exporting_phase(caller.as_ref())
+                    .map(|phase| (phase, j.engine().exporting_revision()))
                     .map_err(|e| (e.problem_kind().status(), e.to_string()))
             })
             .await
@@ -36641,7 +36691,9 @@ impl ServerImpl {
                     503,
                     format!("exporting status unavailable: partition {p} engine is unavailable"),
                 ))
-            })
+            })?;
+        let acked = self.store.export_signals(p).map(|s| s.paused_ack());
+        exporting_status_confirmed(p, read.0, read.1, acked)
     }
 
     /// `POST /v2/clock/reset` (#3206): reset the engine clock to system time.

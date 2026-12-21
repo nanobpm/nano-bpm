@@ -875,6 +875,10 @@ impl ProjectionSink for RemoteSink {
         self.index.finish_boot();
     }
 
+    fn export_drained(&self) -> bool {
+        self.acks.outstanding() == 0
+    }
+
     fn outcome_published(&self) {
         self.index.outcome_published();
     }
@@ -986,6 +990,10 @@ impl ProjectionSink for TeeSink {
 
     fn boot_redelivered(&self) {
         self.local.boot_redelivered()
+    }
+
+    fn export_drained(&self) -> bool {
+        self.local.export_drained() && self.transport.queued() == 0
     }
 }
 

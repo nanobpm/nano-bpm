@@ -198,9 +198,12 @@ impl ExportingGate {
 
     /// Seeds the revision of the hard pause the shard is in at startup
     /// (#3448), acknowledged once the boot tail ahead of it was delivered.
+    /// Call it AFTER the boot tail was applied: a staged boot phase or a
+    /// historical pause event may enter or re-enter the pause, and the
+    /// recovered revision must survive both (#3448 review).
     pub(crate) fn seed_pause_revision(&mut self, revision: u64) {
         if self.paused {
-            self.pause_revision = revision;
+            self.pause_revision = self.pause_revision.max(revision);
         }
     }
 
@@ -213,13 +216,19 @@ impl ExportingGate {
     /// Publishes the held-suffix signal and, when the hard pause in effect
     /// left nothing to export, its acknowledgement (#3448). Called by the
     /// exporter thread only between exports, so every item popped earlier
-    /// has been delivered.
-    fn publish(&self) {
+    /// was handed to the sink; an asynchronous sink must also report it
+    /// drained (#3448 review). Returns whether a pause is still waiting on
+    /// that drain, so the caller polls instead of blocking.
+    fn publish(&self, sink: &dyn ProjectionSink) -> bool {
         self.signals
             .set_held_suffix_pending(self.held_suffix_pending());
         if self.paused && self.ready.is_empty() {
+            if !sink.export_drained() {
+                return true;
+            }
             self.signals.ack_paused(self.pause_revision);
         }
+        false
     }
 
     fn push_ready(&mut self, item: GateItem) {
@@ -429,11 +438,19 @@ impl ExportingGate {
     ) -> Option<GateItem> {
         loop {
             // Between exports (#3448): everything popped before was delivered.
-            self.publish();
+            let draining = self.publish(sink);
             if let Some(item) = self.pop() {
                 return Some(item);
             }
-            let batch = rx.recv().ok()?;
+            let batch = if draining {
+                match rx.recv_timeout(std::time::Duration::from_millis(20)) {
+                    Ok(b) => b,
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return None,
+                }
+            } else {
+                rx.recv().ok()?
+            };
             self.intake(batch, sink);
         }
     }
@@ -625,6 +642,82 @@ mod tests {
         // The next `recv` runs between exports: e1 and the pause were delivered.
         assert!(gate.recv(&rx, &sink).is_none(), "e2 is held");
         assert_eq!(signals.paused_ack(), 7);
+    }
+
+    /// A sink delivering asynchronously: `undrained` batches are still in
+    /// flight to its target.
+    #[derive(Default)]
+    struct Async {
+        undrained: std::sync::atomic::AtomicBool,
+    }
+
+    impl ProjectionSink for Async {
+        fn export(&self, _events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+            Ok(ExportOutcome {
+                terminal_keys: Vec::new(),
+                inflight_delta: 0,
+            })
+        }
+        fn export_drained(&self) -> bool {
+            !self.undrained.load(std::sync::atomic::Ordering::Acquire)
+        }
+    }
+
+    /// #3448 review: an asynchronous sink (remote HTTP) must report its
+    /// in-flight deliveries drained before the pause is acknowledged, and the
+    /// gate keeps polling while idle so the drain is noticed without a new
+    /// batch arriving.
+    #[test]
+    fn pause_is_acknowledged_only_once_an_async_sink_drained() {
+        let sink = Arc::new(Async::default());
+        sink.undrained
+            .store(true, std::sync::atomic::Ordering::Release);
+        let signals = Arc::new(ExportSignals::default());
+        let mut gate = ExportingGate::with_signals(sink.as_ref(), signals.clone());
+        gate.intake(paused_rev(9), sink.as_ref());
+        let (tx, rx) = std::sync::mpsc::channel::<ExportBatch>();
+        assert_eq!(
+            gate.recv(&rx, sink.as_ref()).map(label).as_deref(),
+            Some("Paused")
+        );
+        let drainer = {
+            let sink = sink.clone();
+            let signals = signals.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                assert_eq!(signals.paused_ack(), 0, "not acknowledged while undrained");
+                sink.undrained
+                    .store(false, std::sync::atomic::Ordering::Release);
+                for _ in 0..500 {
+                    if signals.paused_ack() == 9 {
+                        break;
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(10));
+                }
+                drop(tx);
+            })
+        };
+        assert!(gate.recv(&rx, sink.as_ref()).is_none());
+        drainer.join().expect("drainer thread");
+        assert_eq!(signals.paused_ack(), 9);
+    }
+
+    /// #3448 review: the recovered pause revision is seeded after the boot
+    /// tail, so a staged boot phase re-entering the pause (or a historical
+    /// pause event with an older revision) cannot discard it.
+    #[test]
+    fn recovered_pause_revision_survives_the_boot_tail() {
+        let sink = Recorder::default();
+        let signals = Arc::new(ExportSignals::default());
+        let mut gate = ExportingGate::with_signals(&sink, signals.clone());
+        let tail = vec![Event::ExportingPhaseSet {
+            phase: ExportingPhase::Paused,
+            revision: 3,
+        }];
+        let _ = gate.boot_with_phases(tail, &[(1, ExportingPhase::Paused)], &sink);
+        gate.seed_pause_revision(11);
+        assert!(recv_all(&mut gate, &sink, vec![]).is_empty());
+        assert_eq!(signals.paused_ack(), 11);
     }
 
     /// #3448: the held-suffix signal stays set from the pause until the last
