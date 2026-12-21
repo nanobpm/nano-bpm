@@ -47,3 +47,21 @@ To watch it:
 
 Keeping the paused suffix in the journal, and re-reading it on resume instead
 of holding it in memory, is tracked in #3624.
+
+## The held suffix and the reconcilers (#3448)
+
+Each shard's exporting gate owns one *held-suffix-pending* signal: set while
+a hard pause is in effect or anything it held (boot tail or live batches) is
+not delivered yet, cleared once the last released item was delivered. While
+it is set:
+
+- the boot and runtime orphan sweeps skip the shard (the runtime sweep also
+  skips a partition whose engine is hard-paused, read with its live set), so
+  an instance cancelled while paused is not retired as `Completed`;
+- the boot guard (`boot_redelivered`) stays in place until every held
+  boot-tail segment was delivered, so remote-index reconciliation and the
+  deferred read-model deletion reconcile run only after the whole boot tail.
+
+A hard pause returns `204` only once each local exporter acknowledged it in
+effect: the pause batch, and so every export admitted before it, was
+delivered. A stalled exporter yields a retryable `503`.

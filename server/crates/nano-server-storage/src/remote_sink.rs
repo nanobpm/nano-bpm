@@ -875,6 +875,10 @@ impl ProjectionSink for RemoteSink {
         self.index.finish_boot();
     }
 
+    fn export_drained(&self) -> bool {
+        self.acks.outstanding() == 0
+    }
+
     fn outcome_published(&self) {
         self.index.outcome_published();
     }
@@ -982,6 +986,14 @@ impl ProjectionSink for TeeSink {
         phase: nanobpmn_engine_core::ExportingPhase,
     ) -> anyhow::Result<()> {
         self.local.record_exporting_phase(phase)
+    }
+
+    fn boot_redelivered(&self) {
+        self.local.boot_redelivered()
+    }
+
+    fn export_drained(&self) -> bool {
+        self.local.export_drained() && self.transport.queued() == 0
     }
 }
 

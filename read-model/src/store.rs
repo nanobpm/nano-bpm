@@ -3246,12 +3246,12 @@ fn deletion_coverage_covers(
 /// the read model (#2278). Idempotent.
 fn insert_deletion_tombstones(
     tx: &rusqlite::Transaction<'_>,
-    state: &nanobpmn_engine_core::State,
+    keys: impl IntoIterator<Item = Key>,
 ) -> rusqlite::Result<()> {
-    for key in state.deleted_resources.keys() {
+    for key in keys {
         tx.execute(
             "INSERT OR IGNORE INTO deleted_resources (resource_key) VALUES (?1)",
-            params![*key as i64],
+            params![key as i64],
         )?;
     }
     Ok(())
@@ -5504,6 +5504,11 @@ pub struct ReadStore {
     /// acquires it per delete chunk) that neither side is starved; reads
     /// (`page_stats`, request-handler queries) never take it.
     write_lock: Mutex<()>,
+    /// Engine deletions whose reconcile boot catch-up deferred (#3448): the
+    /// boot tail was handed to the exporting-phase gate, so the suffix the
+    /// engine state reflects has not replayed yet. Applied by
+    /// [`Self::reconcile_deferred_engine_deletions`] once it has.
+    deferred_deletions: Mutex<Option<Vec<(Key, nanobpmn_engine_core::DeletedResourceKind)>>>,
     /// The history archive this process reads and appends to (#3051), as
     /// bound by [`Self::bind_instance_history_deletion_coverage_archive`];
     /// `None` until bound.
@@ -5610,6 +5615,7 @@ impl ReadStore {
         let store = Self {
             conn: Mutex::new(conn),
             write_lock: Mutex::new(()),
+            deferred_deletions: Mutex::new(None),
             coverage_archive: Mutex::new(None),
             active_count_snapshot: std::sync::atomic::AtomicUsize::new(0),
             path: path.map(|p| p.to_path_buf()),
@@ -7015,6 +7021,71 @@ impl ReadStore {
         &self,
         state: &nanobpmn_engine_core::State,
     ) -> rusqlite::Result<bool> {
+        let deleted: Vec<_> = state
+            .deleted_resources
+            .iter()
+            .map(|(k, kind)| (*k, *kind))
+            .collect();
+        self.reconcile_deletions(&deleted)
+    }
+
+    /// Defers [`Self::reconcile_engine_deletions`] for `state` (#3448): boot
+    /// catch-up handed the tail `state` reflects to the exporting-phase gate,
+    /// which may hold a suffix of it behind a hard pause, so the reconcile
+    /// must wait until that whole tail (held suffix included) has replayed.
+    /// Snapshots the deletions now (later live commands must not leak in)
+    /// and only when a reconcile is pending. Returns whether one was deferred.
+    pub fn defer_engine_deletions(
+        &self,
+        state: &nanobpmn_engine_core::State,
+    ) -> rusqlite::Result<bool> {
+        let pending = {
+            let conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+            conn.query_row(
+                "SELECT v FROM meta WHERE k = ?1",
+                params![DELETION_RECONCILE_KEY],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?
+            .is_some()
+        };
+        if !pending {
+            return Ok(false);
+        }
+        let deleted = state
+            .deleted_resources
+            .iter()
+            .map(|(k, kind)| (*k, *kind))
+            .collect();
+        *self
+            .deferred_deletions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(deleted);
+        Ok(true)
+    }
+
+    /// Applies the reconcile [`Self::defer_engine_deletions`] deferred, once
+    /// the whole boot tail has replayed (#3448). No-op returning `false` when
+    /// none is deferred. On error the deferral is kept, and the persisted
+    /// pending flag makes the next boot reconcile anyway.
+    pub fn reconcile_deferred_engine_deletions(&self) -> rusqlite::Result<bool> {
+        let mut slot = self
+            .deferred_deletions
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let Some(deleted) = slot.as_ref() else {
+            return Ok(false);
+        };
+        let done = self.reconcile_deletions(deleted)?;
+        *slot = None;
+        Ok(done)
+    }
+
+    /// The single implementation of the #2278 deletion reconcile.
+    fn reconcile_deletions(
+        &self,
+        deleted: &[(Key, nanobpmn_engine_core::DeletedResourceKind)],
+    ) -> rusqlite::Result<bool> {
         let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
         let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
         let tx = conn.transaction()?;
@@ -7029,10 +7100,10 @@ impl ReadStore {
         if !pending {
             return Ok(false);
         }
-        for (key, kind) in &state.deleted_resources {
+        for (key, kind) in deleted {
             project_resource_deleted(&tx, *key, *kind)?;
         }
-        insert_deletion_tombstones(&tx, state)?;
+        insert_deletion_tombstones(&tx, deleted.iter().map(|(k, _)| *k))?;
         tx.execute(
             "DELETE FROM meta WHERE k = ?1",
             params![DELETION_RECONCILE_KEY],
@@ -7208,7 +7279,7 @@ impl ReadStore {
         for (key, kind) in &state.deleted_resources {
             project_resource_deleted(&tx, *key, *kind)?;
         }
-        insert_deletion_tombstones(&tx, state)?;
+        insert_deletion_tombstones(&tx, state.deleted_resources.keys().copied())?;
         audit::backfill_all_fail_entries(&tx)?;
         // #3116: read the "after" count INSIDE the transaction. Read after the
         // commit, a failure there returned an error for a change that had
@@ -11784,7 +11855,7 @@ fn project_engine_state_rows(
 ) -> rusqlite::Result<()> {
     // 0) Deletion tombstones (#2278), so a deploy record replayed after the
     //    reseed cannot resurrect a version the engine already deleted.
-    insert_deletion_tombstones(tx, state)?;
+    insert_deletion_tombstones(tx, state.deleted_resources.keys().copied())?;
     // 0b) A marker-published unit still staging (#2423): its records project
     //     on the commit marker the journal tail may still carry. The snapshot's
     //     buffer is the whole unit, so it REPLACES any rows this store already
@@ -18847,6 +18918,36 @@ mod definition_xml_tests {
         assert!(!store.reconcile_engine_deletions(&state).unwrap());
         store.export(&[&process]).unwrap();
         assert!(store.process_definition_by_key(42).is_none());
+    }
+
+    /// #3448: a deferred reconcile waits for the replay, snapshots the
+    /// deletions at boot, and runs exactly once.
+    #[test]
+    fn deferred_engine_deletions_apply_only_when_reconciled() {
+        use nanobpmn_engine_core::DeletedResourceKind as K;
+        let store = ReadStore::open(None).unwrap();
+        let process = deployed_event(42, "<x/>");
+        store.export(&[&process]).unwrap();
+        {
+            let conn = store.conn.lock().unwrap();
+            conn.execute("DELETE FROM deleted_resources", []).unwrap();
+            conn.execute(
+                "UPDATE meta SET v = ?1 WHERE k = 'schema_version'",
+                rusqlite::params![super::DELETION_TOMBSTONES_SCHEMA_VERSION - 1],
+            )
+            .unwrap();
+            ReadStore::ensure_schema_on(&conn).unwrap();
+        }
+        let mut state = nanobpmn_engine_core::State::default();
+        state.deleted_resources.insert(42, K::Process);
+        assert!(store.defer_engine_deletions(&state).unwrap());
+        // Deferred: the held suffix may still read the row.
+        assert!(store.process_definition_by_key(42).is_some());
+        assert!(store.reconcile_deferred_engine_deletions().unwrap());
+        assert!(store.process_definition_by_key(42).is_none());
+        assert!(!store.reconcile_deferred_engine_deletions().unwrap());
+        // Nothing pending: nothing deferred.
+        assert!(!store.defer_engine_deletions(&state).unwrap());
     }
 
     /// #2278: a reseed from an engine snapshot that already holds the

@@ -3971,7 +3971,7 @@ pub fn catch_up_shard_legacy(
         redeliver = route_tail(shard, &refs, route)?;
     }
     // #2278: only once the tail `state` reflects has replayed.
-    shard.reconcile_engine_deletions(state)?;
+    reconcile_deletions_after_tail(shard, state, route, &redeliver)?;
     Ok(LegacyCatchUp {
         backfilled,
         redeliver,
@@ -4017,6 +4017,26 @@ fn tail_is_phase_gated(shard: &crate::readstore::ReadStore, tail: &[&Event]) -> 
         || tail
             .iter()
             .any(|e| matches!(e, Event::ExportingPhaseSet { .. }))
+}
+
+/// Reconciles the engine's deletions (#2278) once the tail `state` reflects
+/// has replayed. A local tail [`route_tail`] handed to the exporting-phase
+/// gate has NOT replayed yet (the gate may hold a suffix of it behind a hard
+/// pause), so the reconcile is deferred to the sink's `boot_redelivered`,
+/// which the exporter calls only once the whole boot tail, held suffix
+/// included, was delivered (#3448).
+fn reconcile_deletions_after_tail(
+    shard: &crate::readstore::ReadStore,
+    state: &nanobpmn_engine_core::State,
+    route: TailRoute,
+    routed: &[Event],
+) -> rusqlite::Result<()> {
+    if route == TailRoute::Local && !routed.is_empty() {
+        shard.defer_engine_deletions(state)?;
+    } else {
+        shard.reconcile_engine_deletions(state)?;
+    }
+    Ok(())
 }
 
 /// The single canonical routing of a `Resume` tail: project locally, or return
@@ -4101,7 +4121,7 @@ pub fn catch_up_shard(
             // snapshot reflects has replayed (an earlier removal could drop a
             // row a replayed event still reads, e.g. a migration target).
             if let Some(state) = reseed_state {
-                shard.reconcile_engine_deletions(state)?;
+                reconcile_deletions_after_tail(shard, state, route, &redeliver)?;
             }
         }
         CatchUpPlan::RebuildFromSurviving => {
@@ -13199,6 +13219,68 @@ mod tests {
         let none = catch_up_shard(&local, 0, &surviving, None, TailRoute::Local).expect("catch up");
         assert!(none.is_empty());
         assert_eq!(local.exported_position(), 3);
+    }
+
+    /// #3448: a boot tail handed to the exporting-phase gate (it crosses a
+    /// hard pause) has not replayed when catch-up returns, so the engine
+    /// deletion reconcile (#2278) must wait for the sink's
+    /// `boot_redelivered`, not install final deletions ahead of the held
+    /// deploy/migrate/delete suffix.
+    #[test]
+    fn catch_up_shard_defers_deletion_reconcile_behind_a_phase_gated_tail() {
+        use crate::readstore::{ProjectionSink, ReadStore};
+
+        let dir = temp_dir("deferred-deletions-3448");
+        fs::create_dir_all(&dir).expect("temp dir");
+        let path = dir.join("read-model.sqlite");
+        let def = ProcessBuilder::new("p")
+            .start_event("s")
+            .end_event("e")
+            .connect("s", "e")
+            .build()
+            .unwrap();
+        let deploy = Event::ProcessDeployed {
+            deployment_key: 1,
+            process_definition_key: 42,
+            version: 1,
+            process: def,
+        };
+        {
+            let store = ReadStore::open(Some(&path)).expect("read store");
+            store.export(&[&deploy]).expect("project the deploy");
+        }
+        // A pre-tombstone store (#2278): reopening it flags a pending
+        // deletion reconcile.
+        {
+            let conn = rusqlite::Connection::open(&path).expect("connection");
+            conn.execute("UPDATE meta SET v = 29 WHERE k = 'schema_version'", [])
+                .expect("downgrade the schema version");
+        }
+        let store = ReadStore::open(Some(&path)).expect("reopen");
+        let mut state = nanobpmn_engine_core::State::default();
+        state
+            .deleted_resources
+            .insert(42, nanobpmn_engine_core::DeletedResourceKind::Process);
+        let pause = Event::ExportingPhaseSet {
+            phase: nanobpmn_engine_core::ExportingPhase::Paused,
+            revision: 1,
+        };
+        let tail_event = pi_created(7);
+        let surviving: Vec<&Event> = vec![&deploy, &pause, &tail_event];
+        let tail = catch_up_shard(&store, 0, &surviving, Some(&state), TailRoute::Local)
+            .expect("catch up");
+        assert_eq!(tail.len(), 2, "the gated tail goes to the exporter");
+        assert!(
+            store.process_definition_by_key(42).is_some(),
+            "the deletion reconcile waits for the gated tail"
+        );
+        ProjectionSink::boot_redelivered(&store);
+        assert!(
+            store.process_definition_by_key(42).is_none(),
+            "the deferred reconcile runs once the whole boot tail was delivered"
+        );
+        drop(store);
+        let _ = fs::remove_dir_all(&dir);
     }
 
     /// #2634: the legacy-journal boot path routes the tail identically.
