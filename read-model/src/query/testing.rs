@@ -291,8 +291,14 @@ pub fn plan_is_page_bounded(plan: &[String]) -> bool {
 /// index does not constrain the `$eq` filter column still walks every row
 /// past non-matching ones, so a sparse match reads the whole table to fill
 /// (or empty) a page: only a seek on the filter column bounds that work.
-/// A non-identifier column (an expression) shows as `<expr>=?`.
-pub fn plan_seeks_eq(plan: &[String], column: &str) -> bool {
+/// A non-identifier column (an expression) shows as `<expr>=?`. When
+/// `rowid_alias` is set (the caller verified `column` is the table's
+/// `INTEGER PRIMARY KEY`), SQLite reports the lookup as `rowid=?`, which
+/// also counts as a seek on `column`.
+pub fn plan_seeks_eq(plan: &[String], column: &str, rowid_alias: bool) -> bool {
+    if rowid_alias && plan_seeks_eq(plan, "rowid", false) {
+        return true;
+    }
     let ident = !column.is_empty()
         && column
             .chars()
@@ -322,11 +328,43 @@ pub fn shape_is_page_bounded(
     for direction in [PageDirection::After, PageDirection::Before] {
         let plan = explain_spec(conn, resource, &shape_spec(resource, shape, direction))?;
         let filter = shape.filter.and_then(|n| resource.field(n));
-        if !plan_is_page_bounded(&plan) || filter.is_some_and(|f| !plan_seeks_eq(&plan, f.column)) {
+        let seeks = match filter {
+            None => true,
+            Some(f) => {
+                let alias = is_rowid_alias(conn, resource.table, f.column)?;
+                plan_seeks_eq(&plan, f.column, alias)
+            }
+        };
+        if !plan_is_page_bounded(&plan) || !seeks {
             return Ok(false);
         }
     }
     Ok(true)
+}
+
+/// Whether `column` is `table`'s rowid alias: its sole primary-key column,
+/// declared `INTEGER`.
+pub fn is_rowid_alias(
+    conn: &Connection,
+    table: &str,
+    column: &str,
+) -> Result<bool, ReadModelError> {
+    let mut stmt = conn.prepare("SELECT name, type, pk FROM pragma_table_info(?1)")?;
+    let rows = stmt.query_map([table], |r| {
+        Ok((
+            r.get::<_, String>(0)?,
+            r.get::<_, String>(1)?,
+            r.get::<_, i64>(2)?,
+        ))
+    })?;
+    let mut pks = Vec::new();
+    for row in rows {
+        let (name, ty, pk) = row?;
+        if pk > 0 {
+            pks.push((name, ty));
+        }
+    }
+    Ok(matches!(&pks[..], [(n, t)] if n == column && t.eq_ignore_ascii_case("INTEGER")))
 }
 
 #[cfg(test)]
@@ -350,12 +388,29 @@ mod plan_match_tests {
     fn eq_filter_needs_a_seek_on_its_column() {
         use super::plan_seeks_eq;
         let scan = vec!["SCAN jobs USING INDEX qx_jobs_open_key_order".to_string()];
-        assert!(!plan_seeks_eq(&scan, "state"));
+        assert!(!plan_seeks_eq(&scan, "state", false));
         let seek = vec!["SEARCH jobs USING INDEX qx_s (state=? AND key>?)".to_string()];
-        assert!(plan_seeks_eq(&seek, "state"));
+        assert!(plan_seeks_eq(&seek, "state", false));
         let other = vec!["SEARCH jobs USING INDEX qx_s (job_state=?)".to_string()];
-        assert!(!plan_seeks_eq(&other, "state"));
+        assert!(!plan_seeks_eq(&other, "state", false));
         let expr = vec!["SEARCH t USING INDEX qx_e (<expr>=?)".to_string()];
-        assert!(plan_seeks_eq(&expr, "json_extract(v,'$.a')"));
+        assert!(plan_seeks_eq(&expr, "json_extract(v,'$.a')", false));
+    }
+
+    #[test]
+    fn integer_primary_key_lookup_is_a_seek_only_for_a_rowid_alias() {
+        use super::{is_rowid_alias, plan_seeks_eq};
+        let c = rusqlite::Connection::open_in_memory().unwrap();
+        c.execute_batch(
+            "CREATE TABLE a (k INTEGER PRIMARY KEY, v INTEGER);
+             CREATE TABLE b (k INT PRIMARY KEY, v INTEGER);",
+        )
+        .unwrap();
+        assert!(is_rowid_alias(&c, "a", "k").unwrap());
+        assert!(!is_rowid_alias(&c, "a", "v").unwrap());
+        assert!(!is_rowid_alias(&c, "b", "k").unwrap());
+        let plan = vec!["SEARCH a USING INTEGER PRIMARY KEY (rowid=?)".to_string()];
+        assert!(plan_seeks_eq(&plan, "k", true));
+        assert!(!plan_seeks_eq(&plan, "k", false));
     }
 }
