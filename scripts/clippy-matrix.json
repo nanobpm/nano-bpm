@@ -415,6 +415,13 @@
       "trackedIn": 1960
     },
     {
+      "file": "engine-core/src/state/announce_count.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the announced-scope-teardown count kernel Kani harness (next_count_is_total_and_inverse), which references the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile it. It is compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3699
+    },
+    {
       "file": "engine-core/src/state/start_dispatch_dedup.rs",
       "pred": "kani",
       "count": 1,
