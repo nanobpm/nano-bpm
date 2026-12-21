@@ -11974,6 +11974,9 @@ async fn install_refuses_when_the_received_path_is_swapped_before_promotion() {
     assert!(!installed, "no installed snapshot file was promoted");
 }
 
+// Unix only: off Unix the identity falls back to (len, mtime), and this
+// same-size replacement can share a timestamp tick (#4059).
+#[cfg(unix)]
 #[test]
 fn ensure_path_names_handle_accepts_the_same_file_and_refuses_a_replacement() {
     let dir = std::env::temp_dir().join(format!(
