@@ -533,6 +533,14 @@ pub struct Engine {
     /// every replica. `true` unless a Raft entry says otherwise; host-set per
     /// command, never persisted.
     deployment_reused_definition: bool,
+    /// Whether configuration commands run the PREVIOUS release's semantics
+    /// instead of the #3606 ordered distribution (#3733): `true` emits the
+    /// previous release's records bit-for-bit (revision `0`, last-writer-wins
+    /// copies), so an entry written before every member supports the
+    /// ordering journals identically on every replica. Inverted so the
+    /// derived `Default` is the current semantics. `false` unless a Raft
+    /// entry says otherwise; host-set per command, never persisted.
+    legacy_config_distribution: bool,
     /// Whether a `UserTaskAssigned` event records its `assigned_at` instant
     /// (#3278, the usage ledger's task-user timestamp). `false` keeps the
     /// previous release's event bytes (`assigned_at` omitted, i.e. `0`), so a
