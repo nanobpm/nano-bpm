@@ -10,7 +10,8 @@
 //!   gates segment deletion on) never moves past the hold while paused, so
 //!   compaction cannot outrun it;
 //! - after resume every held instance projects, the hold is lifted, and
-//!   later writes project behind the released suffix.
+//!   a live write submitted right after resume projects only behind the
+//!   released suffix (delivery order, not just completeness).
 //!
 //! The node-restart half (a durable journal restarted mid-pause) is
 //! `exporting_held_suffix_tests::hard_pause_survives_a_restart_and_resume_exports_everything`.
@@ -72,6 +73,28 @@ fn shard(node: &ServerImpl, p: u64) -> Arc<nano_server_storage::readstore::ReadS
     node.store
         .shard_for_partition(p)
         .expect("RF3 projects every partition")
+}
+
+/// Commits a fresh hard-pause revision through `gateway` and waits until
+/// `owner`'s exporter for `p` acknowledges it: the gate acknowledges a
+/// revision only once every batch committed before it was consumed (#3448).
+async fn await_fresh_pause_ack(gateway: &ServerImpl, owner: &ServerImpl, p: u64) {
+    let signals = owner
+        .store
+        .export_signals(p)
+        .expect("the owner projects the partition");
+    let before = signals.paused_ack();
+    assert!(matches!(
+        gateway
+            .pause_exporting_impl(&models::PauseExportingQueryParams { soft: None })
+            .await,
+        Ok(apis::exporting::PauseExportingResponse::Status204_ExportingWasSuccessfullyPaused)
+    ));
+    eventually(
+        "the owner's exporter acknowledges the fresh pause",
+        async || signals.paused_ack() > before,
+    )
+    .await;
 }
 
 async fn eventually(what: &str, mut ok: impl AsyncFnMut() -> bool) {
@@ -138,6 +161,11 @@ async fn hard_pause_holds_across_a_leader_transfer_and_resume_exports_everything
         held.push(create_on(&nodes, P).await);
     }
     applied_barrier(&nodes).await;
+    // `applied_barrier` only proves Raft application; the owner's exporter
+    // thread consumes separately. A fresh hard-pause revision committed AFTER
+    // the held creates is acknowledged only once every earlier batch reached
+    // the gate, so the negative checks below are conclusive.
+    await_fresh_pause_ack(&n1, owner, P).await;
 
     assert!(
         held.iter()
@@ -154,6 +182,18 @@ async fn hard_pause_holds_across_a_leader_transfer_and_resume_exports_everything
         n0.resume_exporting_impl().await,
         Ok(apis::exporting::ResumeExportingResponse::Status204_ExportingWasSuccessfullyResumed)
     ));
+    // Submit a live write right away, racing the held suffix's release:
+    // the exporter must deliver the held batches before it.
+    let after = create_on(&nodes, P).await;
+    eventually("the post-resume instance projects", async || {
+        owner.store.process_instance(after).is_some()
+    })
+    .await;
+    assert!(
+        held.iter()
+            .all(|k| owner.store.process_instance(*k).is_some()),
+        "a live post-resume write projected before the held suffix"
+    );
     applied_barrier(&nodes).await;
     eventually("every held instance projects Active", async || {
         held.iter().all(|k| {
@@ -173,12 +213,5 @@ async fn hard_pause_holds_across_a_leader_transfer_and_resume_exports_everything
         (nanobpmn_engine_core::ExportingPhase::Exporting, None),
         "resume lifted the hold"
     );
-    // Exporting is live again past the released suffix.
-    let after = create_on(&nodes, P).await;
-    applied_barrier(&nodes).await;
-    eventually("a post-resume instance projects", async || {
-        owner.store.process_instance(after).is_some()
-    })
-    .await;
     shutdown(nodes, handles).await;
 }
