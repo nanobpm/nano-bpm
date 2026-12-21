@@ -251,13 +251,16 @@ impl PartitionStateMachine {
     /// Arms (or disarms) recovery mode (#1701). Must run BEFORE openraft can
     /// call `apply`, so a recovering member never applies against a
     /// half-restored engine.
-    pub(crate) fn set_recovering(&self, recovering: bool) {
+    pub(super) fn set_recovering(&self, recovering: bool) {
         self.recovering.store(recovering, Ordering::SeqCst);
     }
 
     /// The shared recovery flag, for the partition's catch-up watcher (which
     /// clears it once the member has caught up with the leader's commit).
-    pub(crate) fn recovering_flag(&self) -> Arc<AtomicBool> {
+    /// `pub(super)`: only the `raft` module tree may clear recovery, so no
+    /// caller elsewhere in the crate can let a recovery-only replica apply
+    /// logs early.
+    pub(super) fn recovering_flag(&self) -> Arc<AtomicBool> {
         Arc::clone(&self.recovering)
     }
 
@@ -266,8 +269,10 @@ impl PartitionStateMachine {
         self.digest.clone()
     }
 
-    /// The shared counter of published snapshot builds.
-    pub(crate) fn published_builds(&self) -> Arc<AtomicU64> {
+    /// The shared counter of published snapshot builds. `pub(super)`:
+    /// `compact_to_applied` treats an increment as proof a fresh snapshot was
+    /// published, so only the `raft` module tree may hold the writable counter.
+    pub(super) fn published_builds(&self) -> Arc<AtomicU64> {
         Arc::clone(&self.published_builds)
     }
 

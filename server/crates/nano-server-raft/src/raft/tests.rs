@@ -11799,10 +11799,35 @@ async fn outbound_gate_opens_only_through_release_outbound() {
     assert!(!held.outbound_released());
     held.release_outbound().await.expect("release");
     assert!(held.outbound_released());
+    // Make the released member leader, so a repeated release that wrongly
+    // re-triggered an election would bump the term.
+    let mut members = BTreeMap::new();
+    members.insert(1, BasicNode::new("local-1"));
+    held.initialize(members).await.expect("form group");
+    assert!(
+        held.wait_for_self_leadership(std::time::Duration::from_secs(10))
+            .await
+    );
+    let term_of = |p: &RaftPartition| {
+        let raft = p.raft.clone();
+        async move {
+            raft.with_raft_state(|s| s.vote_ref().leader_id().term)
+                .await
+                .expect("raft state")
+        }
+    };
+    let term_before = term_of(&held).await;
     held.release_outbound()
         .await
         .expect("second release is a no-op");
     assert!(held.outbound_released());
+    // `with_raft_state` is serviced by the Raft core after any election the
+    // second release might have queued, so the term read here reflects it.
+    assert_eq!(term_of(&held).await, term_before);
+    assert!(
+        held.wait_for_self_leadership(std::time::Duration::from_secs(1))
+            .await
+    );
     // Retire (not just shut down) so each member's volatile snapshot
     // directory is removed.
     drop(open.retire().await.expect("retire open"));
