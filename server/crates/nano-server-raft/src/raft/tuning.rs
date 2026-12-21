@@ -54,6 +54,7 @@ pub(super) fn observe_snapshot_file_size(partition_id: u64, node_id: NodeId, byt
     let threshold = snapshot_alert_bytes_threshold();
     if threshold > 0 && bytes > threshold {
         tracing::warn!(
+            target: super::LOG_TARGET,
             partition = partition_id,
             node = node_id,
             snapshot_bytes = bytes,
@@ -108,6 +109,7 @@ pub(super) fn reap_superseded_snapshots(
         Ok(entries) => entries,
         Err(e) => {
             tracing::warn!(
+                target: super::LOG_TARGET,
                 partition = partition_id,
                 node = node_id,
                 error = %e,
@@ -141,6 +143,7 @@ pub(super) fn reap_superseded_snapshots(
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 tracing::info!(
+                    target: super::LOG_TARGET,
                     partition = partition_id,
                     node = node_id,
                     reaped = ?path,
@@ -149,6 +152,7 @@ pub(super) fn reap_superseded_snapshots(
             }
             Err(e) => {
                 tracing::warn!(
+                    target: super::LOG_TARGET,
                     partition = partition_id,
                     node = node_id,
                     reaped = ?path,

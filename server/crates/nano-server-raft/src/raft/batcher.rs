@@ -66,7 +66,7 @@ pub fn is_creation_intake(command: &Command) -> bool {
 /// create flood at the single FIFO starved job completion.
 #[derive(Clone)]
 pub(super) struct Batcher {
-    pub(super) hi_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
+    hi_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
     lo_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
     /// The proposing node's engine: terminal job commands are stamped from it
     /// before entering the log (see [`stamp_for_proposal`]).

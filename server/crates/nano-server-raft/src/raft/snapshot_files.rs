@@ -130,12 +130,12 @@ pub(super) fn quarantine_snapshot_ptr(dir: &Path, index: u64) {
     {
         let aside = dir.join(quarantined_name(index, name));
         if let Err(e) = std::fs::rename(&stored.path, &aside) {
-            tracing::error!(path = ?stored.path, error = %e, "could not quarantine a diverged snapshot body");
+            tracing::error!(target: super::LOG_TARGET, path = ?stored.path, error = %e, "could not quarantine a diverged snapshot body");
         }
     }
     let aside = dir.join(quarantined_name(index, "current-snapshot.json"));
     if let Err(e) = std::fs::rename(&ptr, &aside) {
-        tracing::error!(?ptr, error = %e, "could not quarantine a diverged snapshot pointer");
+        tracing::error!(target: super::LOG_TARGET, ?ptr, error = %e, "could not quarantine a diverged snapshot pointer");
     }
 }
 

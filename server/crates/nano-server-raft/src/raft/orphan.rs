@@ -137,6 +137,7 @@ pub(super) async fn propose_orphan(
     };
     if let Some(error) = failure {
         tracing::error!(
+            target: super::LOG_TARGET,
             instance_key = key,
             %error,
             "orphan quarantine proposal failed (#1447); the report stays in the \

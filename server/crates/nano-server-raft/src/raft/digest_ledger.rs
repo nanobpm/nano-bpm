@@ -64,7 +64,7 @@ pub(super) struct DigestLedgerInner {
 pub struct DigestLedger(Arc<Mutex<DigestLedgerInner>>);
 
 impl DigestLedger {
-    pub(super) fn lock(&self) -> std::sync::MutexGuard<'_, DigestLedgerInner> {
+    fn lock(&self) -> std::sync::MutexGuard<'_, DigestLedgerInner> {
         self.0.lock().unwrap_or_else(|e| e.into_inner())
     }
 

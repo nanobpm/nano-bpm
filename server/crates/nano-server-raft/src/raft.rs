@@ -90,6 +90,11 @@ openraft::declare_raft_types!(
         SnapshotData = SnapshotFile,
 );
 
+/// Tracing target for every event emitted by the `raft` submodules: the
+/// pre-split module path, so alerts/filters keyed on
+/// `nano_server_raft::raft` keep matching after the module split.
+const LOG_TARGET: &str = module_path!();
+
 mod batch;
 mod batcher;
 mod command;

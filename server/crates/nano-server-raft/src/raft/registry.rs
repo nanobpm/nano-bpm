@@ -36,7 +36,7 @@ pub async fn hold_until_first_tick() {
     if std::env::var(HOLD_REGISTRATION_ENV).as_deref() != Ok("1") {
         return;
     }
-    tracing::info!("{HOLD_REGISTRATION_ENV}=1: holding Raft bootstrap until the first clock tick");
+    tracing::info!(target: super::LOG_TARGET, "{HOLD_REGISTRATION_ENV}=1: holding Raft bootstrap until the first clock tick");
     loop {
         // Register interest before checking the flag so a concurrent
         // `notify_waiters` cannot be missed.
@@ -68,7 +68,7 @@ impl RaftRegistry {
     pub fn insert(&self, part: Arc<RaftPartition>) {
         let mut partitions = self.partitions.lock().unwrap_or_else(|e| e.into_inner());
         if partitions.is_empty() {
-            tracing::info!("{FIRST_REGISTRATION_LOG} partition={}", part.partition_id);
+            tracing::info!(target: super::LOG_TARGET, "{FIRST_REGISTRATION_LOG} partition={}", part.partition_id);
         }
         partitions.insert(part.partition_id, part);
     }

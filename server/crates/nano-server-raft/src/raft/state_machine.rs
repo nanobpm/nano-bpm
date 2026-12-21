@@ -429,6 +429,7 @@ impl PartitionStateMachine {
         let partition_id = self.partition_id();
         crate::metrics::inc_raft_divergence(partition_id, self.node_id);
         tracing::error!(
+            target: super::LOG_TARGET,
             partition = partition_id,
             node = self.node_id,
             index = divergence.index,
@@ -454,6 +455,7 @@ impl PartitionStateMachine {
             // is still fenced at its stable per-partition location.
             if let Err(e) = persist_divergence_fence(self.marker(), &divergence) {
                 tracing::error!(
+                    target: super::LOG_TARGET,
                     marker = ?self.marker(),
                     error = %e,
                     "could not persist the divergence marker (#1691)"
@@ -585,6 +587,7 @@ impl PartitionStateMachine {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
         if Some(recorded.log_id) > inner.last_applied {
             tracing::info!(
+                target: super::LOG_TARGET,
                 partition = inner.partition_id,
                 last_applied = %recorded.log_id,
                 "raft: seeding last_applied from the journal's applied-entry record (#1405)"
@@ -618,7 +621,7 @@ impl PartitionStateMachine {
         clippy::result_large_err,
         reason = "internal split of install_snapshot, whose signature (and Err size) is fixed by the RaftStateMachine trait"
     )]
-    pub(super) async fn install_snapshot_inner(
+    async fn install_snapshot_inner(
         &self,
         meta: &SnapshotMeta<NodeId, BasicNode>,
         snapshot: Box<SnapshotFile>,
@@ -887,6 +890,7 @@ pub fn sweep_orphaned_snapshot_dirs() {
         }
         let path = entry.path();
         tracing::info!(
+            target: super::LOG_TARGET,
             ?path,
             orphaned_pid = pid,
             "reclaiming orphaned raft snapshot staging dir"
@@ -1521,6 +1525,7 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                         Ok(ok) => ok,
                         Err(e) => {
                             tracing::error!(
+                                target: super::LOG_TARGET,
                                 error = %e,
                                 "raft apply: failing closed on a committed entry \
                                  (nothing journaled, last_applied NOT advanced) — \

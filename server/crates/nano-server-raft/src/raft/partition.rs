@@ -629,6 +629,7 @@ impl RaftPartition {
             return Err(e);
         }
         tracing::warn!(
+            target: super::LOG_TARGET,
             partition = partition_id,
             node = node_id,
             "raft: partition booted RECOVERY-ONLY over a divergence marker; waiting for the \
@@ -1093,6 +1094,7 @@ impl RaftPartition {
         else {
             if self.sm_volatile_snap {
                 tracing::warn!(
+                    target: super::LOG_TARGET,
                     partition = self.partition_id,
                     dir = ?self.sm_snapshot_dir,
                     "raft: retiring a member with state-machine work still in flight past the \
