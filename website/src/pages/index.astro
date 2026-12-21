@@ -7,8 +7,8 @@ import {DeliveryPanel} from '../../demo/src/DeliveryPanel';
 <Site title="Nano — Build a software factory" factory>
 <section class="spread lead">
     <Fragment set:html={intro('From coding agents to a coding workforce','Give your agents a project. <em>Not just a prompt.</em>',
-      'Tell your agents what to deliver. Nano coordinates the pull requests, reviews and releases across repositories. When a decision needs you, the work comes back to you.',
-      actions('#delivery','Try a project','#products','Get started'))} />
+      'Nano coordinates a team of coding agents. You give them a goal. They work in parallel, wait for each other’s changes and bring decisions back to you.',
+      actions('#delivery','Try the demo','#products','Get started'))} />
     <div id="delivery"><DeliveryPanel client:load /></div>
   </section>
   <section id="agentic-delivery"><p class="stamp">01 / Inside a task</p>
@@ -24,7 +24,7 @@ import {DeliveryPanel} from '../../demo/src/DeliveryPanel';
     <p>Our lightweight terminal agent also runs headlessly. This is the harness alone. Compilers, tests and model inference have their own costs.</p><a href="/nano-coder/">Meet nano-coder →</a></div></section>
   <section><p class="stamp">03 / Durable execution</p><h2>The agents reason. The engine remembers.</h2>
     <p class="deck">A merged change can take hours to reach a package registry. Nano records which branches finished and which release they need. The process can wait for a webhook without keeping a model in conversation.</p>
-    <p class="deck">The demo above runs a real executable process diagram (BPMN) in your browser. Choose <strong>View live BPMN</strong> in the Delivery Lab to follow the same run step by step.</p>
+    <p class="deck">The demo above runs a real executable process diagram (BPMN) in your browser. Start the demo, then choose <strong>View live BPMN</strong> in the Delivery Lab to follow the same run step by step.</p>
     <Fragment set:html={actions('/demo/?scenario=ship','Open standalone BPMN demo','/engine/','Explore Nano Engine')} /></section>
   <section><p class="stamp">04 / Built with Nano</p><h2>We use Workforce to build Workforce.</h2>
     <p class="deck">Our team decides what to improve. The same agents and review processes we use on other projects help us build the tools for the next delivery.</p>
