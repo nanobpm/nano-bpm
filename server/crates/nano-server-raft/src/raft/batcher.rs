@@ -67,7 +67,7 @@ pub fn is_creation_intake(command: &Command) -> bool {
 #[derive(Clone)]
 pub(super) struct Batcher {
     pub(super) hi_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
-    pub(super) lo_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
+    lo_tx: tokio::sync::mpsc::UnboundedSender<Submission>,
     /// The proposing node's engine: terminal job commands are stamped from it
     /// before entering the log (see [`stamp_for_proposal`]).
     pub(super) engine: DeepthiHandle,

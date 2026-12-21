@@ -350,7 +350,7 @@ impl RaftPartition {
     /// [`bootstrap_fresh_receiver`] and [`bootstrap_recovery_receiver`]: `gate`
     /// selects whether a divergence-marked partition is refused (every normal
     /// boot) or booted recovery-only (#1701).
-    pub(super) async fn bootstrap_member_inner(
+    async fn bootstrap_member_inner(
         node_id: NodeId,
         partition_id: u64,
         engine: DeepthiHandle,

@@ -164,8 +164,8 @@ pub(super) fn reap_superseded_snapshots(
 /// (#1488): while alive, [`reap_superseded_snapshots`] skips the path. Dropped
 /// on every exit path (success or error), so a failed build never pins a path.
 pub(super) struct InFlightSnapshot {
-    pub(super) set: Arc<Mutex<std::collections::BTreeSet<PathBuf>>>,
-    pub(super) path: PathBuf,
+    set: Arc<Mutex<std::collections::BTreeSet<PathBuf>>>,
+    path: PathBuf,
 }
 
 impl InFlightSnapshot {
