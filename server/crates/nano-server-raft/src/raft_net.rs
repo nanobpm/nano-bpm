@@ -959,8 +959,16 @@ pub fn entry_requires_subscription_process_id(req: &RaftRpcRequest) -> bool {
     let RaftRpcRequest::AppendEntries(r) = req else {
         return false;
     };
+    // Only entries proposed under the sending leader's current term are
+    // known to come from this build's withhold gate. An entry from an
+    // earlier term may have been proposed by a legacy leader, which never
+    // writes the withheld flag: legacy voters already journal it the way
+    // that leader did, so refusing it would only wedge their catch-up for
+    // good (upgrade harness: a restarted leader could never replicate its
+    // pre-upgrade tail to the remaining legacy voters).
+    let term = r.vote.leader_id().term;
     r.entries.iter().any(|entry| match &entry.payload {
-        openraft::EntryPayload::Normal(batch) => batch
+        openraft::EntryPayload::Normal(batch) if entry.log_id.leader_id.term == term => batch
             .items
             .iter()
             .any(|item| !item.subscription_process_id_withheld),
@@ -2160,6 +2168,33 @@ mod codec_tests {
             true
         )])));
         assert!(!entry_requires_subscription_process_id(&req(Vec::new())));
+    }
+
+    /// #3927: an un-withheld entry from an EARLIER term than the sending
+    /// leader's vote may come from a legacy leader (which never writes the
+    /// withheld flag), so it must not be refused: refusing it wedged a
+    /// restarted leader's catch-up of the remaining legacy voters.
+    #[test]
+    fn an_earlier_term_entry_is_not_treated_as_permitting_process_ids() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let item =
+            crate::raft::ReplicatedCommand::new(Command::SetLenientCompletion { lenient: true }, 0);
+        let req = |entry_term: u64, vote_term: u64| {
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(vote_term, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(entry_term, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![
+                        item.clone(),
+                    ])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert!(!entry_requires_subscription_process_id(&req(1, 2)));
+        assert!(entry_requires_subscription_process_id(&req(2, 2)));
     }
 
     /// #3927 review: the send-time refusal is role-independent, so a legacy
