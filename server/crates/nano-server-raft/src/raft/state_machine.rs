@@ -758,6 +758,11 @@ impl PartitionStateMachine {
                     f.seek(std::io::SeekFrom::Start(0))?;
                     let snap =
                         nano_server_storage::snapstream::read_streaming_engine_snapshot_from(&mut f)?;
+                    // fsync through the ORIGINAL writable receive handle (#3925
+                    // review): syncing by reopening the promoted path could flush
+                    // a different file swapped in at that path, leaving the body
+                    // the engine adopts unsynced.
+                    f.sync_all()?;
                     Ok((snap, f))
                 },
             )
@@ -800,7 +805,9 @@ impl PartitionStateMachine {
         // will purge below it (see [`PersistedSnapshotPtr`]).
         // Sync failures propagate: an install must never report success
         // without a crash-durable recovery point, since the log is purged below it.
-        if let Err(e) = sync_file(&current_path).and_then(|()| sync_dir(&self.snapshot_dir)) {
+        // The body was already fsynced through the held handle; make the
+        // rename durable.
+        if let Err(e) = sync_dir(&self.snapshot_dir) {
             let _ = std::fs::remove_file(&current_path);
             return Err(StorageIOError::write_snapshot(Some(meta.signature()), &e).into());
         }

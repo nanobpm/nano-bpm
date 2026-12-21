@@ -326,16 +326,6 @@ pub(super) fn sync_dir(_dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
-/// Fsyncs the file at `path`. The handle is opened writable because Windows'
-/// `FlushFileBuffers` rejects a read-only handle (Unix accepts either), so a
-/// read-only reopen would make every durability barrier fail there.
-pub(super) fn sync_file(path: &Path) -> std::io::Result<()> {
-    std::fs::OpenOptions::new()
-        .write(true)
-        .open(path)?
-        .sync_all()
-}
-
 /// Establishes the boot-time divergence fence (#1691), failing closed: when
 /// the detailed marker cannot be published (e.g. a full disk), it falls back
 /// to an EMPTY marker file at the marker path — a create needs no data

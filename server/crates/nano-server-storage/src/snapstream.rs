@@ -382,9 +382,7 @@ where
             // directory entry may not survive a crash. Off Unix std cannot open
             // a directory handle, so there is no barrier to take.
             #[cfg(unix)]
-            if let Some(dir) = path.parent() {
-                File::open(dir)?.sync_all()?;
-            }
+            File::open(sync_dir_of(path))?.sync_all()?;
             Ok(())
         }
         Err(e) => {
@@ -393,6 +391,17 @@ where
             let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
+    }
+}
+
+/// The directory whose entry a rename of `path` lands in. `Path::parent()`
+/// yields `Some("")` for a bare filename (and `None` for a root), neither of
+/// which `File::open` accepts, so both map to the current directory (#3925
+/// review).
+fn sync_dir_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
 
@@ -922,9 +931,7 @@ pub fn write_multi_streaming_snapshot(
             f.sync_all()?;
             drop(f);
             std::fs::rename(&tmp, path)?;
-            if let Some(dir) = path.parent()
-                && let Ok(d) = File::open(dir)
-            {
+            if let Ok(d) = File::open(sync_dir_of(path)) {
                 let _ = d.sync_all();
             }
             Ok(())
@@ -1290,6 +1297,20 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn sync_dir_of_maps_bare_filename_to_current_dir() {
+        use std::path::Path;
+        assert_eq!(
+            super::sync_dir_of(Path::new("snapshot.bin")),
+            Path::new(".")
+        );
+        assert_eq!(
+            super::sync_dir_of(Path::new("d/snapshot.bin")),
+            Path::new("d")
+        );
+        assert!(std::fs::File::open(super::sync_dir_of(Path::new("snapshot.bin"))).is_ok());
+    }
 
     use nanobpmn_engine_core::{
         Command, Engine, EngineSnapshot, InstanceSnapshot, ProcessBuilder, State, Value,
