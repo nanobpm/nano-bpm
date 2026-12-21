@@ -63,3 +63,12 @@ html:has(.delivery), body:has(.delivery), #root:has(.delivery) { height: auto; b
 .delivery .investigation b { display:block; color:var(--mint); }
 .delivery .investigation h3,.delivery .proposal h3 { margin-bottom:.5rem; }
 .delivery .proposal p { margin:.4rem 0; }
+.delivery .spinner {
+  display:inline-block; width:1em; height:1em; vertical-align:-.15em;
+  border:2px solid currentColor; border-right-color:transparent; border-radius:50%;
+}
+.delivery :is(.bar, .investigation) .spinner { color:var(--mint); margin-right:.55em; }
+@keyframes delivery-spin { to { transform:rotate(1turn); } }
+@media (prefers-reduced-motion:no-preference) {
+  .delivery .spinner { animation:delivery-spin .85s linear infinite; }
+}

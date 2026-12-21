@@ -100,12 +100,14 @@ export function DeliveryPanel() {
     setPhase('request'); reveal(0);
     loadDiagram(false); setTechnical(false); show(undefined); select(''); pause(false); fail(false);
   }
+  const working = !error && running && !paused;
+  const spinner = <i className="spinner" aria-hidden="true" />;
   function node(key: string) {
     const [,title] = nodes.find(([id]) => id === key)!;
     const active = frame?.active.includes(key) && !frame.done;
     const done = !active && frame?.seen.includes(key);
     return <button className="node" data-state={active ? 'active' : done ? 'done' : 'ready'} aria-expanded={key === inspect} onClick={() => select(inspect === key ? '' : key)}>
-      <span aria-hidden="true">{done ? '✓' : active ? '●' : '○'}</span>{title}
+      <span aria-hidden="true">{done ? '✓' : active ? working ? spinner : '●' : '○'}</span>{title}
     </button>;
   }
   const status = frame?.done ? 'Complete' : frame?.waiting ? 'Needs you' : frame ? paused ? 'Paused' : 'Running' : phase === 'graph' ? 'Staged · Not running' : phase === 'investigation' ? ready ? 'Plan ready' : 'Investigating' : 'Guided demo';
@@ -128,7 +130,7 @@ export function DeliveryPanel() {
     </div>
   </div>;
   return <div ref={panel} className="delivery" data-started={!!frame} role="region" aria-label="Delivery lab">
-    <div className="bar"><strong>Delivery lab</strong><span>{status}</span></div>
+    <div className="bar"><strong>Delivery lab</strong><span role="status">{(working || busy) && spinner}{error ? 'Stopped' : busy ? 'Working' : status}</span></div>
     {frame && <>
       <div className="views" role="group" aria-label="View this run">
         <button aria-pressed={!technical} onClick={() => setTechnical(false)}>Overview</button>
@@ -158,7 +160,7 @@ export function DeliveryPanel() {
         <h3>Planning agent · Investigation</h3>
         <div aria-live="polite">
           {notes.slice(0, count).map(([title, text]) => <p key={title}><b>{title}</b>{text}</p>)}
-          {!ready && <small>{notes[count][0]}…</small>}
+          {!ready && <small>{spinner}{notes[count][0]}…</small>}
           {ready && <p><b>Proposed plan</b>{shipping ? 'Run the two fixes in parallel. Wait for both releases, then update the app and benchmark it. Ask you if it slows down.' : 'Run four reviews in parallel, then verify and repair the findings. Bring compatibility decisions back to you.'}</p>}
         </div>
         {ready && <button className="go" onClick={() => setPhase('graph')}>Review delivery graph →</button>}
