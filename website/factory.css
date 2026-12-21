@@ -79,5 +79,5 @@
 .lead .intro { padding-top: 1rem; }
 #delivery { scroll-margin: 2rem; }
 @media (min-width: 54.01rem) { .lead { grid-template-columns: .88fr 1.12fr; gap: 3rem; } }
-/* The technical diagram needs the whole page width, not half of the hero. */
-.lead:has(.delivery[data-technical=true]) { grid-template-columns: minmax(0,1fr); }
+/* Reserve the same width for both views once the plan starts. */
+.lead:has(.delivery[data-started=true]) { grid-template-columns: minmax(0,1fr); }

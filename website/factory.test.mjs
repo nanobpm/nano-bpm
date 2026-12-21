@@ -11,7 +11,7 @@ test("factory entrance links to working product pages and the real demo", () => 
   assert.ok(home.includes("astro-island") && home.includes("Approve plan"));
   assert.ok(!home.includes("/demo/?delivery=1"));
   const lab = home.split('<div id="delivery">')[1].split('</astro-island>')[0];
-  assert.doesNotMatch(lab, /View live BPMN|class="switch"/);
+  assert.doesNotMatch(lab, /Live BPMN|View this run/);
   assert.match(lab, /Your request[\s\S]*in parallel[\s\S]*Both packages[\s\S]*Approve plan/);
   assert.ok(
     site("built-with-nano/index.html").includes("/built-with-nano/pipeline/"),

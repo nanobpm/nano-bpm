@@ -25,7 +25,7 @@ html:has(.delivery), body:has(.delivery), #root:has(.delivery) { height: auto; b
 .delivery { scroll-margin-top: 1rem; --emerald: #34d399; }
 .delivery .views { display:flex; align-items:center; flex-wrap:wrap; gap: .6rem 1rem; margin: 0 0 1rem; }
 .delivery .views small { margin:0; }
-.delivery button.switch { color:var(--mint); border-color:var(--mint); background:#113832; }
+.delivery .views button[aria-pressed=true] { background:var(--mint); color:#0b1215; }
 .delivery .runtime { height:clamp(270px,42vh,500px); background:#0b1419; border:1px solid #42605e; }
 .delivery .runtime .nano-zoom button { padding:0; }
 .delivery .runtime .diagram { width:100%; height:100%; }
@@ -43,4 +43,19 @@ html:has(.delivery), body:has(.delivery), #root:has(.delivery) { height: auto; b
 .delivery .branches > div { display:grid; gap:10px; grid-template-rows:1fr 1fr; background:linear-gradient(#548579,#548579) center/2px 100% no-repeat; }
 .delivery .pick button { border:none; padding:10px 0 0; background:none; color:var(--mint); font-weight:400; }
 .delivery .pick button:hover { text-decoration:underline; }
-.delivery .controls + .views { border-top:1px solid #42605e; padding-top:16px; margin-top:16px; }
+/* Keep both projections mounted and sized. No canvas refit or scroll jump on toggle. */
+.delivery .stage { display:grid; grid-template-columns:minmax(0,1fr); }
+.delivery .stage > div { grid-area:1/1; min-width:0; }
+.delivery .stage > [aria-hidden=true] { visibility:hidden; pointer-events:none; }
+.delivery[data-started=true] .stage { min-height:460px; }
+.delivery .technical { display:flex; flex-direction:column; }
+.delivery .runtime { flex:1; min-height:320px; position:relative; }
+.delivery .runtime .diagram { position:absolute !important; inset:0; }
+.delivery[data-started=true] .playback { margin-bottom:16px; }
+.delivery .overview { width:100%; max-width:700px; margin:auto; }
+.delivery[data-started=true] .request h2 { font-size:16px; }
+.delivery .controls { margin-top:10px; }
+.delivery .now { min-height:4.4em; }
+.delivery .now:empty { display:none; }
+.delivery .views { margin-bottom:0; }
+.delivery .controls:has(.go) .go { font-weight:700; }

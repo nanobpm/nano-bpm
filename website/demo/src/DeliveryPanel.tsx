@@ -28,6 +28,7 @@ type Run = ReturnType<typeof delivery>;
 export function DeliveryPanel() {
   const [project, choose] = useState<Project>('ship');
   const [frame, show] = useState<ReturnType<Run['state']>>();
+  const [loaded, loadDiagram] = useState(false);
   const [technical, setTechnical] = useState(false);
   const panel = useRef<HTMLDivElement>(null);
   const [inspect, select] = useState('');
@@ -43,9 +44,17 @@ export function DeliveryPanel() {
   const latest = frame?.events.at(-1);
 
   useEffect(() => () => { engine.current?.free(); }, []);
+  // Scroll only after React has committed the expanded player layout.
+  const started = !!frame;
+  useEffect(() => {
+    if (started) panel.current?.scrollIntoView({block:'start'});
+  }, [started]);
   async function start() {
     setBusy(true);
+    pause(false);
     try {
+      engine.current?.free();
+      engine.current = null;
       engine.current = await createBojtosSession();
       run.current = delivery(engine.current, project);
       show(run.current.state());
@@ -53,7 +62,7 @@ export function DeliveryPanel() {
     } catch { fail(true); } finally { setBusy(false); }
   }
   async function step(answer?: Decision) {
-    if (!run.current) return;
+    if (!run.current || busy) return;
     setBusy(true);
     try { show(await run.current.advance(answer)); }
     catch { fail(true); } finally { setBusy(false); }
@@ -65,11 +74,7 @@ export function DeliveryPanel() {
   }, [frame, running, paused, error, busy, shipping]);
   function reset() {
     engine.current?.free(); engine.current = null; run.current = null;
-    setTechnical(false); show(undefined); select(''); pause(false); fail(false);
-  }
-  function switchView() {
-    setTechnical(!technical);
-    requestAnimationFrame(() => panel.current?.scrollIntoView({block:'start'}));
+    loadDiagram(false); setTechnical(false); show(undefined); select(''); pause(false); fail(false);
   }
   function node(key: string) {
     const [,title] = nodes.find(([id]) => id === key)!;
@@ -86,19 +91,38 @@ export function DeliveryPanel() {
     : active.includes('integrate') ? 'Both packages are ready. The app agent can now use them together.'
     : active.includes('review-lens') ? 'Four reviewers are checking the same change from different angles.'
     : active.includes('triage') ? 'The reviews are in. Nano combines overlapping findings.' : latest;
-  return <div ref={panel} className="delivery" data-technical={technical} role="region" aria-label="Delivery lab">
-    <div className="bar"><strong>{technical ? 'Inside the process' : 'Delivery lab'}</strong><span>{status}</span></div>
-    {technical && frame ? <>
-      <div className="views"><button className="switch" onClick={switchView}>← Back to delivery plan</button></div>
-      <h2>{shipping ? 'How Nano coordinates two releases' : 'How Nano coordinates a review'}</h2>
-      <p>{shipping ? 'Follow the split into parser and renderer work. The second + waits for both releases before the app can update.' : 'The parallel review steps collect findings. Follow the loop back to review after a fix.'} {frame.done ? 'This run has finished.' : 'Green markers show where your run is now.'}</p>
-      <div className="runtime">
-        <Suspense fallback={<p>Loading diagram…</p>}>
-          <Diagram xml={model(project)} activeIds={active} incidentIds={frame.incidents} className="diagram" />
-        </Suspense>
+  const playback = <div className="playback">
+    <div aria-live="polite" className="now">{error ? 'Could not run this project. Reset to try again.' : frame?.done ? frame.accepted ? 'Completed with the risk accepted. No further fixes ran.' : shipping ? 'Delivered. Import performance is back within 2% of the previous release.' : 'Review clean. The branch is ready to merge.' : frame?.waiting ? shipping ? 'Waiting for your decision. Imports are 18% slower at the 99th percentile. Fix and retest, or accept the slowdown?' : 'Waiting for your decision. A mobile client still uses the old API. Keep it working or accept the breaking change?' : progress}</div>
+    <div className="controls">
+      {!error && !frame && <button className="go" disabled={busy} onClick={start}>{busy ? 'Starting…' : 'Approve plan & run →'}</button>}
+      {!error && frame?.waiting && <><button className="go" disabled={busy} onClick={() => { pause(false); void step('fix'); }}>{shipping ? 'Fix & retest' : 'Keep compatibility'}</button><button disabled={busy} onClick={() => step('ship')}>Accept risk</button></>}
+      {!error && running && <button onClick={() => pause(!paused)}>{paused ? 'Resume' : 'Pause'}</button>}
+      {running && paused && <button disabled={busy} onClick={() => step()}>Step</button>}
+      {!error && frame && <button className={frame.done ? 'go' : ''} disabled={busy} onClick={start}>Replay</button>}
+      {frame?.done && <a href="/workforce/">Connect your agents →</a>}
+      {(frame || error) && <button disabled={busy} onClick={reset}>{frame?.done ? 'Run another' : 'Reset'}</button>}
+    </div>
+  </div>;
+  return <div ref={panel} className="delivery" data-started={!!frame} role="region" aria-label="Delivery lab">
+    <div className="bar"><strong>Delivery lab</strong><span>{status}</span></div>
+    {frame && <>
+      <div className="views" role="group" aria-label="View this run">
+        <button aria-pressed={!technical} onClick={() => setTechnical(false)}>Overview</button>
+        <button aria-pressed={technical} onClick={() => { loadDiagram(true); setTechnical(true); }}>Live BPMN</button>
+        <small>{shipping ? 'Document imports' : 'Orders API'} · Same run, two views</small>
       </div>
-      <small>{frame.done ? 'Process complete' : `Active: ${[...new Set(active)].join(', ')}`} · Drag to pan or use zoom · <a href={`/agent-graph-engine/#tab-ex-${project}`} target="_blank" rel="noopener">See TypeScript ↗</a></small>
-    </> : <>
+      {playback}
+    </>}
+    <div className="stage">
+      {loaded && frame && <div className="technical" aria-hidden={!technical} inert={!technical}>
+        <div className="runtime">
+          <Suspense fallback={<p>Loading diagram…</p>}>
+            <Diagram xml={model(project)} activeIds={active} incidentIds={frame.incidents} className="diagram" />
+          </Suspense>
+        </div>
+        <small>{frame.done ? 'Finished. Replay to watch the tokens move again.' : `Green markers: ${[...new Set(active)].join(', ')}`} · Drag to pan or use zoom · <a href={`/agent-graph-engine/#tab-ex-${project}`} target="_blank" rel="noopener">See TypeScript ↗</a></small>
+      </div>}
+      <div className="overview" aria-hidden={technical} inert={technical}>
       <div className="request"><strong>Your request</strong>
         <h2>{shipping ? '“When I import a document, text goes missing and the layout breaks. Fix both without slowing down imports.”' : '“Review the new orders API. Fix what you can and bring me the hard calls.”'}</h2>
       </div>
@@ -120,19 +144,9 @@ export function DeliveryPanel() {
         </>}
       </div>
       {detail && <p className="detail"><b>{detail[1]} · </b>{detail[2]}</p>}
-    </>}
-    <div aria-live="polite" className="now">{error ? 'Could not run this project. Reset to try again.' : frame?.done ? frame.accepted ? 'Completed with the risk accepted. No further fixes ran.' : shipping ? 'Delivered. Import performance is back within 2% of the previous release.' : 'Review clean. The branch is ready to merge.' : frame?.waiting ? shipping ? 'Imports are 18% slower at the 99th percentile. Fix and retest, or accept the slowdown?' : 'A mobile client still uses the old API. Keep it working or accept the breaking change?' : progress}</div>
-    <div className="controls">
-      {!error && !frame && <button className="go" disabled={busy} onClick={start}>{busy ? 'Starting…' : 'Approve plan & run →'}</button>}
-      {!error && frame?.waiting && <><button className="go" disabled={busy} onClick={() => step('fix')}>{shipping ? 'Fix & retest' : 'Keep compatibility'}</button><button disabled={busy} onClick={() => step('ship')}>Accept risk</button></>}
-      {!error && running && <button onClick={() => pause(!paused)}>{paused ? 'Resume' : 'Pause'}</button>}
-      {frame?.done && <a href="/workforce/">Connect your agents →</a>}
-      {(frame || error) && <button disabled={busy} onClick={reset}>{frame?.done ? 'Run another' : 'Reset'}</button>}
+      </div>
     </div>
-    {frame && !technical && <div className="views">
-      <div><b>How does Nano coordinate this?</b><small>See the executable process diagram behind this run.</small></div>
-      <button className="switch" onClick={switchView}>{frame.done ? 'View BPMN diagram →' : 'View live BPMN →'}</button>
-    </div>}
+    {!frame && playback}
     {frame && <details><summary>Execution history · {frame.events.length}</summary><ol>{frame.events.map((text,i) => <li key={i}>{text}</li>)}</ol></details>}
     <small>Simulated agents and releases · Real process running in your browser</small>
     {!frame && <div className="pick"><button disabled={busy} onClick={() => {choose(shipping ? 'review' : 'ship'); select('');}}>Try another request: {shipping ? 'Review an API' : 'Fix document imports'}</button></div>}
