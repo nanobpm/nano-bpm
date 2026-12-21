@@ -39368,6 +39368,36 @@ mod exporting_state_tests {
         assert_eq!(s.exporting_state(), (ExportingPhase::Exporting, None));
     }
 
+    /// Upgrading a store written before #3971 (no `exporting_revision` row):
+    /// its pause is unordered, so an older revisioned `Exporting` adoption
+    /// marker restored at boot must not lift the hold, and the replayed pause
+    /// must keep it at the original boundary (4), not the advanced cursor (5).
+    #[test]
+    fn legacy_pause_without_revision_row_keeps_its_hold_on_upgrade() {
+        let db = tmp_db("legacy-upgrade");
+        {
+            let s = ReadStore::open(Some(&db.0)).unwrap();
+            let conn = s.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', 2);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_hold', 4);
+                 INSERT OR REPLACE INTO meta (k, v) VALUES ('exported_position', 5);
+                 DELETE FROM meta WHERE k = 'exporting_revision';",
+            )
+            .unwrap();
+        }
+        let s = ReadStore::open(Some(&db.0)).unwrap();
+        assert_eq!(s.try_exporting_record().unwrap().revision, 0);
+        let hold = s
+            .record_exporting_phase_at_cursor(ExportingPhase::Exporting, 1)
+            .unwrap();
+        assert_eq!(hold, Some(4), "a stale marker never lifts the legacy hold");
+        let hold = s
+            .record_exporting_phase_at_cursor(ExportingPhase::SoftPaused, 2)
+            .unwrap();
+        assert_eq!(hold, Some(4), "the replayed pause keeps the original hold");
+    }
+
     /// A read failure (unreadable or unknown persisted phase) is an error,
     /// never "no setting": the infallible accessor fails closed.
     #[test]

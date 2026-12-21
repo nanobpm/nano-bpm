@@ -36,7 +36,15 @@ fn record_phase_is_exhaustively_ordered() {
                                     assert!(fresh);
                                     assert_eq!(next.phase, phase);
                                     assert!(next.revision >= rec_rev);
-                                    assert_eq!(next.hold, next_hold(phase, hold, exported));
+                                    if rec_rev == 0 && revision > 0 {
+                                        // Unordered legacy record: a hold is kept.
+                                        assert_eq!(
+                                            next.hold,
+                                            hold.or(next_hold(phase, hold, exported))
+                                        );
+                                    } else {
+                                        assert_eq!(next.hold, next_hold(phase, hold, exported));
+                                    }
                                     if phase != ExportingPhase::Exporting && hold.is_some() {
                                         assert_eq!(next.hold, hold);
                                     }
@@ -75,6 +83,33 @@ fn stale_resume_replayed_before_a_pause_keeps_the_original_hold() {
         panic!("replayed pause re-applies");
     };
     assert_eq!(r.hold, Some(4));
+}
+
+/// Upgrading a store written before #3971 (review r4999921281): its pause
+/// was recorded without a revision (0), so an older revisioned `Exporting`
+/// adoption marker restored at boot cannot be ordered against it. Applying it
+/// must not lift the legacy hold, or the replayed pause would reinstall the
+/// hold at the advanced cursor (5) instead of 4. A later ordered resume
+/// (over a revisioned record) lifts it.
+#[test]
+fn legacy_pause_hold_survives_an_unordered_revisioned_resume() {
+    let legacy = RecordedPhase {
+        phase: ExportingPhase::SoftPaused,
+        revision: 0,
+        hold: Some(4),
+    };
+    let PhaseRecord::Apply(r) = record_phase(legacy, ExportingPhase::Exporting, 1, 5) else {
+        panic!("a revisioned change over a legacy record applies");
+    };
+    assert_eq!(r.hold, Some(4));
+    let PhaseRecord::Apply(r) = record_phase(r, ExportingPhase::SoftPaused, 2, 5) else {
+        panic!("replayed pause applies");
+    };
+    assert_eq!(r.hold, Some(4));
+    let PhaseRecord::Apply(r) = record_phase(r, ExportingPhase::Exporting, 3, 6) else {
+        panic!("ordered resume applies");
+    };
+    assert_eq!(r.hold, None);
 }
 
 /// Every input of `finish_reseeds`: markers are only cleared without a

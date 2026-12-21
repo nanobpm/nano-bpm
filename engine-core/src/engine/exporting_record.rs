@@ -64,6 +64,13 @@ pub enum PhaseRecord {
 /// same phase (a replay, which keeps an existing hold) and is otherwise stale;
 /// the legacy revision 0 keeps the pre-#3971 last-writer-wins behaviour. An
 /// applied record takes the hold [`next_hold`] computes.
+///
+/// A legacy record (revision 0, e.g. a pause written before #3971 recorded
+/// revisions) cannot be ordered against a revisioned change: an older
+/// revisioned `Exporting` adoption marker restored at boot looks newer. So a
+/// revisioned change over a legacy record keeps any legacy hold (fail closed:
+/// compaction stays at the original pause boundary); the next ordered resume,
+/// over the now revisioned record, lifts it.
 pub fn record_phase(
     recorded: RecordedPhase,
     phase: ExportingPhase,
@@ -83,7 +90,11 @@ pub fn record_phase(
     PhaseRecord::Apply(RecordedPhase {
         phase,
         revision,
-        hold: next_hold(phase, recorded.hold, exported),
+        hold: if recorded.revision == 0 && revision > 0 && recorded.hold.is_some() {
+            recorded.hold
+        } else {
+            next_hold(phase, recorded.hold, exported)
+        },
     })
 }
 

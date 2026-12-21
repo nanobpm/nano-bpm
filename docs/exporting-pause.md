@@ -32,7 +32,9 @@ hold. On a restart, phase changes can reach it out of log order: an older
 pending snapshot-adoption marker, or an older resume replayed from the
 unacknowledged tail. A change older than the recorded one is ignored, so it can
 neither lift a newer pause's hold nor let the replayed pause reinstall the hold
-at a later position. While a restored adoption leaves the boot tail held by a
+at a later position. A pause recorded by an older release carries no revision,
+so it cannot be ordered against a newer one: a revisioned change keeps its hold
+until the next ordered resume lifts it. While a restored adoption leaves the boot tail held by a
 hard pause, its final read-model reconcile waits for a later boot, so changes
 behind the pause never reach the projection early.
 

@@ -12,7 +12,8 @@ fn any_phase() -> ExportingPhase {
 
 /// `record_phase` never panics, never lowers the recorded revision, rejects
 /// every strictly older revision, and never moves an existing pause hold
-/// forward. `cover!`s keep the stale and held-apply branches non-vacuous.
+/// forward, and never lifts a legacy (revision 0) hold on a revisioned
+/// change. `cover!`s keep the stale and held-apply branches non-vacuous.
 #[kani::proof]
 fn exporting_record_is_ordered() {
     let held: bool = kani::any();
@@ -33,7 +34,11 @@ fn exporting_record_is_ordered() {
         PhaseRecord::Apply(next) => {
             assert!(revision >= recorded.revision);
             assert!(next.revision == revision);
-            if phase == ExportingPhase::Exporting {
+            if held && recorded.revision == 0 && revision > 0 {
+                // An unordered legacy hold is never lifted or moved.
+                assert!(next.hold == Some(h));
+                kani::cover!(phase == ExportingPhase::Exporting);
+            } else if phase == ExportingPhase::Exporting {
                 assert!(next.hold.is_none());
             } else if held {
                 assert!(next.hold == Some(h));
