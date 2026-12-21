@@ -80,7 +80,8 @@ fn reseed_finish_never_reconciles_ahead_of_the_gate() {
 
 /// `adopt_engine_revision` never panics, never changes the hold, never lowers
 /// the revision, and only adopts (phase and revision) over a legacy
-/// (revision 0) pause under a paused engine. A `cover!` keeps adoption non-vacuous.
+/// (revision 0) pause under a paused engine (keeping a differing recorded
+/// pause kind just below the engine's change). A `cover!` keeps adoption non-vacuous.
 #[kani::proof]
 fn exporting_record_adopts_only_legacy_pauses() {
     let held: bool = kani::any();
@@ -100,7 +101,14 @@ fn exporting_record_adopts_only_legacy_pauses() {
     } else {
         assert!(recorded.revision == 0);
         assert!(recorded.phase != ExportingPhase::Exporting);
-        assert!(phase != ExportingPhase::Exporting && got.phase == phase);
+        assert!(phase != ExportingPhase::Exporting);
+        // A differing pause kind keeps the recorded phase, one below the
+        // engine's change, so that change still applies at its event.
+        if phase == recorded.phase {
+            assert!(got.revision == revision);
+        } else {
+            assert!(got.phase == recorded.phase && got.revision < revision);
+        }
         kani::cover!(held);
     }
 }

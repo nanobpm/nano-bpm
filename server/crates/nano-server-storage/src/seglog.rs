@@ -4505,15 +4505,36 @@ fn reseed_is_based(marker: &Path) -> bool {
 /// Boot step before the tail replays or any pending adoption marker is
 /// restored (#3971): a legacy recorded pause (revision 0, written before
 /// #3971 recorded revisions) adopts the recovered engine `state`'s exporting
-/// revision when the phases match, so every replayed phase change and
-/// restored marker is ordered against it. A no-op without a recovered state.
+/// revision, so every replayed phase change and restored marker is ordered
+/// against it. A no-op without a recovered state or pending marker.
+///
+/// The recovered engine can predate an adoption that was never checkpointed
+/// as the recovery base (#3971 review r5001294897): its pending marker
+/// (under `pending`, the journal directory and partition) then carries a
+/// newer phase change than the engine. The newest revision among the engine
+/// state and every pending marker's state is the one adopted, so a replayed
+/// pre-fence cycle stays stale against it.
 pub fn adopt_legacy_exporting_revision(
     shard: &crate::readstore::ReadStore,
     state: Option<&nanobpmn_engine_core::State>,
+    pending: Option<(&Path, u64)>,
 ) -> io::Result<()> {
-    if let Some(state) = state {
+    let mut newest = state.map(|s| (s.exporting_phase, s.exporting_revision));
+    if let Some((dir, partition)) = pending {
+        for path in pending_reseeds(dir, partition)? {
+            let marker = read_reseed_pending(&path)?;
+            let candidate = (
+                marker.state.exporting_phase,
+                marker.state.exporting_revision,
+            );
+            if newest.is_none_or(|(_, r)| candidate.1 > r) {
+                newest = Some(candidate);
+            }
+        }
+    }
+    if let Some((phase, revision)) = newest {
         shard
-            .adopt_engine_exporting_revision(state.exporting_phase, state.exporting_revision)
+            .adopt_engine_exporting_revision(phase, revision)
             .map_err(io::Error::other)?;
     }
     Ok(())
@@ -7822,6 +7843,48 @@ mod tests {
             store.try_exporting_state().expect("read"),
             (P::Exporting, None)
         );
+    }
+
+    /// Review r5001294897: the recovered engine (`Exporting/2`) predates a
+    /// pending, never-checkpointed adoption (`SoftPaused/3`). A legacy
+    /// `SoftPaused/0` hold at 4 must adopt the marker's newer revision, so the
+    /// replayed pre-fence `SoftPaused/1 -> Exporting/2` stays stale and the
+    /// hold never moves off 4.
+    #[test]
+    fn legacy_pause_orders_against_a_pending_adoption_newer_than_the_engine() {
+        use nanobpmn_engine_core::ExportingPhase as P;
+
+        use crate::readstore::{ProjectionSink, ReadStore};
+        let dir = temp_dir("legacy-pause-pending-3971");
+        fs::create_dir_all(&dir).unwrap();
+        let marker_state = nanobpmn_engine_core::State {
+            exporting_phase: P::SoftPaused,
+            exporting_revision: 3,
+            ..Default::default()
+        };
+        mark_reseed_pending(&dir, 0, 5, &marker_state).unwrap();
+        let engine = nanobpmn_engine_core::State {
+            exporting_phase: P::Exporting,
+            exporting_revision: 2,
+            ..Default::default()
+        };
+        let run = |pending: Option<(&Path, u64)>| {
+            let store = ReadStore::open(None).expect("store");
+            store.advance_exported(4).expect("advance");
+            ProjectionSink::record_exporting_phase(&store, P::SoftPaused, 0).expect("legacy");
+            store.advance_exported(1).expect("advance");
+            adopt_legacy_exporting_revision(&store, Some(&engine), pending).expect("adopt");
+            let mut holds = Vec::new();
+            for (phase, rev) in [(P::SoftPaused, 1), (P::Exporting, 2), (P::SoftPaused, 3)] {
+                ProjectionSink::record_exporting_phase(&store, phase, rev).expect("replay");
+                holds.push(store.try_exporting_state().expect("read").1);
+            }
+            holds
+        };
+        assert_eq!(run(Some((&dir, 0))), vec![Some(4); 3]);
+        // Red without the pending marker: the hold moves 4 -> None -> 5.
+        assert_ne!(run(None), vec![Some(4); 3]);
+        fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

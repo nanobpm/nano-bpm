@@ -205,8 +205,14 @@ fn adopt_engine_revision_is_exhaustive() {
                             && revision > 0
                             && rec_phase != ExportingPhase::Exporting
                             && phase != ExportingPhase::Exporting;
-                        assert_eq!(got.revision, if adopts { revision } else { rec_rev });
-                        assert_eq!(got.phase, if adopts { phase } else { rec_phase });
+                        let same = phase == rec_phase;
+                        let want_rev = match (adopts, same) {
+                            (false, _) => rec_rev,
+                            (true, true) => revision,
+                            (true, false) => revision - 1,
+                        };
+                        assert_eq!(got.revision, want_rev);
+                        assert_eq!(got.phase, if adopts && same { phase } else { rec_phase });
                     }
                 }
             }
@@ -271,8 +277,8 @@ fn legacy_pause_adopts_a_differing_engine_pause() {
         hold: Some(4),
     };
     let mut r = adopt_engine_revision(legacy, ExportingPhase::Paused, 4);
-    assert_eq!(r.phase, ExportingPhase::Paused);
-    assert_eq!(r.revision, 4);
+    assert_eq!(r.phase, ExportingPhase::SoftPaused);
+    assert_eq!(r.revision, 3);
     for (phase, rev) in [
         (ExportingPhase::SoftPaused, 1),
         (ExportingPhase::Exporting, 2),
@@ -283,5 +289,36 @@ fn legacy_pause_adopts_a_differing_engine_pause() {
             r = next;
         }
         assert_eq!(r.hold, Some(4));
+    }
+    assert_eq!((r.phase, r.revision), (ExportingPhase::Paused, 4));
+}
+
+/// Review r5001294826: a legacy `SoftPaused/0` record under a recovered
+/// engine `Paused/4` keeps its soft phase (the gate must not start
+/// hard-paused ahead of the queued data before the pause event), stays
+/// ordered (older replays are stale), and the tail's `Paused/4` still
+/// applies at its own event while keeping the legacy hold.
+#[test]
+fn differing_pause_kind_keeps_the_recorded_phase_until_the_engine_change_replays() {
+    let legacy = RecordedPhase {
+        phase: ExportingPhase::SoftPaused,
+        revision: 0,
+        hold: Some(4),
+    };
+    let rec = adopt_engine_revision(legacy, ExportingPhase::Paused, 4);
+    assert_eq!(rec.phase, ExportingPhase::SoftPaused);
+    assert_eq!(rec.revision, 3);
+    assert_eq!(rec.hold, Some(4));
+    assert_eq!(
+        record_phase(rec, ExportingPhase::Exporting, 2, 5),
+        PhaseRecord::Stale
+    );
+    match record_phase(rec, ExportingPhase::Paused, 4, 5) {
+        PhaseRecord::Apply(next) => {
+            assert_eq!(next.phase, ExportingPhase::Paused);
+            assert_eq!(next.revision, 4);
+            assert_eq!(next.hold, Some(4));
+        }
+        other => panic!("Paused/4 must apply, got {other:?}"),
     }
 }

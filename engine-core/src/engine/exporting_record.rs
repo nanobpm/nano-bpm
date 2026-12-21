@@ -119,10 +119,12 @@ pub fn record_phase(
 /// against it from the change stream alone. The recovered engine state holds
 /// the phase and request revision of the newest change in the journal: when
 /// `engine_phase` is also a pause (of either kind), the recorded legacy pause
-/// is ordered no later than that change, so the record adopts the engine's
-/// phase and `engine_revision` together (a differing pause kind, e.g. a
-/// recorded `SoftPaused` under an engine `Paused/4`, must not leave it
-/// unordered: review r5000937426), keeping its hold.
+/// is ordered no later than that change. The same pause kind adopts
+/// `engine_revision`. A differing pause kind (e.g. a recorded `SoftPaused`
+/// under an engine `Paused/4`) must not leave it unordered (review
+/// r5000937426), but must not start the gate in the engine's phase either
+/// (review r5001294826): that change is still ahead in the tail, so the
+/// record keeps its phase and adopts `engine_revision - 1`. The hold is kept.
 /// Every replayed change is then ordered against it, and older ones are
 /// rejected as stale, so the original hold survives. Adopting a revision that
 /// is newer than the record's true one only keeps the hold lower than it
@@ -137,10 +139,24 @@ pub fn adopt_engine_revision(
         && recorded.phase != ExportingPhase::Exporting
         && engine_phase != ExportingPhase::Exporting
     {
-        RecordedPhase {
-            phase: engine_phase,
-            revision: engine_revision,
-            hold: recorded.hold,
+        if engine_phase == recorded.phase {
+            RecordedPhase {
+                phase: engine_phase,
+                revision: engine_revision,
+                hold: recorded.hold,
+            }
+        } else {
+            // A differing pause kind (review r5001294826): the engine's
+            // newest change was never taken in, so it is still ahead in the
+            // tail and the recorded legacy pause is strictly older. Keep the
+            // recorded phase (the gate starts in it, and the engine's pause
+            // takes effect at its own event) and order the record just
+            // below the engine's change, so that change still applies.
+            RecordedPhase {
+                phase: recorded.phase,
+                revision: engine_revision.saturating_sub(1),
+                hold: recorded.hold,
+            }
         }
     } else {
         recorded

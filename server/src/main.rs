@@ -4927,7 +4927,11 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
         // loudly rather than serve a stale read model.
         // #3971: a legacy recorded pause adopts the recovered engine revision
         // first, so the markers and tail below are ordered against it.
-        if let Err(e) = seglog::adopt_legacy_exporting_revision(shard, reseed_state) {
+        if let Err(e) = seglog::adopt_legacy_exporting_revision(
+            shard,
+            reseed_state,
+            Some((&recovery.shared.dir, *pid)),
+        ) {
             panic!("failed to order the recorded exporting phase on read-model shard {pid}: {e}")
         }
         // #2589: a pending adoption's full snapshot state is restored, and the
@@ -42961,6 +42965,7 @@ async fn main() {
                     if let Err(e) = seglog::adopt_legacy_exporting_revision(
                         &shard,
                         Some(journal.engine_state()),
+                        Some((&dir, journal.partition_id())),
                     ) {
                         panic!("failed to order the recorded exporting phase: {e}");
                     }
@@ -43022,6 +43027,16 @@ async fn main() {
                     let journal = Journal::open(&journal_path).unwrap_or_else(|e| {
                         panic!("failed to open journal {}: {e}", journal_path.display())
                     });
+                    // #3971 review r5001295012: the legacy route orders a
+                    // legacy recorded pause against the recovered engine
+                    // revision too, before the tail replays.
+                    if let Err(e) = seglog::adopt_legacy_exporting_revision(
+                        &shard,
+                        Some(journal.engine_state()),
+                        None,
+                    ) {
+                        panic!("failed to order the recorded exporting phase: {e}");
+                    }
                     match seglog::catch_up_shard_legacy(
                         &shard,
                         &events,
