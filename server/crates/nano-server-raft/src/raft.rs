@@ -6546,18 +6546,35 @@ impl Batcher {
         // its lane is already slower than the wait budget (it never runs, so
         // the client may retry), and carries a queue deadline the batcher
         // sheds it past. Engine-generated work has no deadline.
+        // Admission is gated on the client-work marker (a zero wait budget
+        // disables shedding, not the hard depth cap), and the depth check and
+        // the reservation are ONE compare-and-update, so concurrent submits
+        // cannot both pass at `max_depth - 1` (#4020 review).
         let queued = std::time::Instant::now();
         let deadline = nano_server_runtime::command_admission::enqueue_deadline(queued);
-        if deadline.is_some()
-            && !nano_server_runtime::command_admission::admit_on_enqueue(
-                lane.depth.load(Ordering::Relaxed),
-                lane.last_wait_ms.load(Ordering::Relaxed),
-                nano_server_runtime::command_admission::CommandAdmission::get(),
-            )
-        {
-            return Err(ProposeError::Overloaded);
+        if nano_server_storage::caller_scope::is_client_command() {
+            let policy = nano_server_runtime::command_admission::CommandAdmission::get();
+            let last_wait = lane.last_wait_ms.load(Ordering::Relaxed);
+            if lane
+                .depth
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                    nano_server_runtime::command_admission::admit_on_enqueue(d, last_wait, policy)
+                        .then(|| d.saturating_add(1))
+                })
+                .is_err()
+            {
+                return Err(ProposeError::Overloaded);
+            }
+        } else {
+            lane.depth.fetch_add(1, Ordering::AcqRel);
         }
-        lane.depth.fetch_add(1, Ordering::Relaxed);
+        let release = |lane: &LaneStats| {
+            let _ = lane
+                .depth
+                .try_update(Ordering::AcqRel, Ordering::Acquire, |d| {
+                    Some(d.saturating_sub(1))
+                });
+        };
         tx.send(Submission {
             queued,
             deadline,
@@ -6603,7 +6620,10 @@ impl Batcher {
             },
             resp,
         })
-        .map_err(|_| ProposeError::Other("raft propose batcher stopped".to_string()))?;
+        .map_err(|_| {
+            release(lane);
+            ProposeError::Other("raft propose batcher stopped".to_string())
+        })?;
         rx.await.map_err(|_| {
             ProposeError::Other("raft propose batcher dropped the response".to_string())
         })?

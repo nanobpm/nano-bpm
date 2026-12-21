@@ -213,11 +213,39 @@ impl Mailbox {
     /// caller terminates instead of hanging. Closure and enqueue are decided
     /// under the same mutex as the drain, so no ordering can strand a job.
     fn push(&self, priority: Priority, job: Job) {
+        let _ = self.push_gated(priority, job, None);
+    }
+
+    /// [`push`](Self::push), but when `admission` is set the #4020 admission
+    /// check runs under the SAME mutex as the enqueue, so concurrent producers
+    /// cannot all observe a depth below the cap and then all append. Returns
+    /// `false` (job dropped unqueued) when admission refuses it.
+    fn push_gated(
+        &self,
+        priority: Priority,
+        job: Job,
+        admission: Option<crate::command_admission::CommandAdmission>,
+    ) -> bool {
         let mut g = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(policy) = admission {
+            let (depth, last_wait) = match priority {
+                Priority::High => (g.hi.len(), &self.stats.hi_last_wait_ms),
+                Priority::Low => (g.lo.len(), &self.stats.lo_last_wait_ms),
+            };
+            if !crate::command_admission::admit_on_enqueue(
+                depth,
+                last_wait.load(Ordering::Relaxed),
+                policy,
+            ) {
+                drop(g);
+                drop(job);
+                return false;
+            }
+        }
         if g.closed {
             drop(g);
             drop(job);
-            return;
+            return true;
         }
         match priority {
             Priority::High => {
@@ -231,6 +259,7 @@ impl Mailbox {
         }
         drop(g);
         self.signal.notify_one();
+        true
     }
 
     /// Blocks until a job is available, returning High-priority work first.
@@ -681,8 +710,27 @@ impl DeepthiHandle {
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
     {
+        self.try_with_priority_gated(priority, None, f)
+            .await
+            .ok()
+            .flatten()
+    }
+
+    /// [`try_with_priority`](Self::try_with_priority) with an optional
+    /// admission check performed atomically with the enqueue (#4020).
+    /// `Err(())` = refused by admission (never queued, never ran).
+    async fn try_with_priority_gated<R, F>(
+        &self,
+        priority: Priority,
+        admission: Option<crate::command_admission::CommandAdmission>,
+        f: F,
+    ) -> Result<Option<R>, ()>
+    where
+        F: FnOnce(&mut Journal) -> R + Send + 'static,
+        R: Send + 'static,
+    {
         if !self.is_alive() {
-            return None;
+            return Ok(None);
         }
         let (reply_tx, reply_rx) = oneshot::channel();
         // #2700: the job runs on the engine thread, not this task, so carry
@@ -698,11 +746,13 @@ impl DeepthiHandle {
                 crate::journal::Commit::detaching(move || drop(undelivered));
             }
         });
-        self.mb.push(priority, job);
+        if !self.mb.push_gated(priority, job, admission) {
+            return Err(());
+        }
         // `Err` means the sender was dropped without answering: the actor is
         // dead and its `AliveGuard` drained the queue (the panic hook already
         // captured the cause).
-        DetachingReply(reply_rx).recv().await.ok()
+        Ok(DetachingReply(reply_rx).recv().await.ok())
     }
 
     /// Like [`with`](DeepthiHandle::with) but at [`Priority::Low`] — the engine
@@ -785,20 +835,14 @@ impl DeepthiHandle {
         F: FnOnce(&mut Journal) -> R + Send + 'static,
         R: Send + 'static,
     {
-        use crate::command_admission::{admit_on_enqueue, deadline_passed, enqueue_deadline_under};
+        use crate::command_admission::{deadline_passed, enqueue_deadline_under};
+        // Admission is gated on the client-work marker, NOT on a deadline
+        // existing: a zero wait budget disables shedding but must keep the
+        // independently configured hard depth cap (#4020 review).
+        let client = nano_server_storage::caller_scope::is_client_command();
         let deadline = enqueue_deadline_under(policy, Instant::now());
-        if deadline.is_some() {
-            let stats = &self.mb.stats;
-            if !admit_on_enqueue(
-                stats.hi_depth.load(Ordering::Relaxed),
-                stats.hi_last_wait_ms.load(Ordering::Relaxed),
-                policy,
-            ) {
-                return Admitted::Overloaded;
-            }
-        }
         let outcome = self
-            .try_with(move |journal| {
+            .try_with_priority_gated(Priority::High, client.then_some(policy), move |journal| {
                 if deadline_passed(deadline, Instant::now()) {
                     None
                 } else {
@@ -806,6 +850,9 @@ impl DeepthiHandle {
                 }
             })
             .await;
+        let Ok(outcome) = outcome else {
+            return Admitted::Overloaded;
+        };
         match outcome {
             Some(Some(r)) => Admitted::Ran(r),
             Some(None) => Admitted::Overloaded,
@@ -1036,6 +1083,47 @@ mod tests {
         );
         assert!(ran > 0, "admitted work still runs");
         assert!(ran < 120, "the excess is rejected, not run late");
+    }
+
+    /// #4020 review: with the wait budget OFF (`0`) the hard depth cap still
+    /// applies to client work, and the cap is enforced atomically with the
+    /// enqueue: concurrent client submits against a blocked actor with cap 1
+    /// queue exactly one, the rest are refused unqueued.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn depth_cap_holds_with_zero_wait_budget_under_concurrency() {
+        let h = DeepthiHandle::spawn(Journal::in_memory_partition(1), 1, None);
+        let (gate_tx, gate_rx) = std::sync::mpsc::channel::<()>();
+        h.spawn_job(move |_| {
+            let _ = gate_rx.recv();
+        });
+        let stats = Arc::clone(h.stats());
+        wait_until(|| stats.hi_depth.load(Ordering::Relaxed) == 0);
+        let policy = crate::command_admission::CommandAdmission {
+            max_wait_ms: 0,
+            max_depth: 1,
+        };
+        let mut waiters = Vec::new();
+        for _ in 0..16 {
+            let h = h.clone();
+            waiters.push(tokio::spawn(nano_server_storage::caller_scope::ingress(
+                None,
+                async move { h.try_with_admitted_under(policy, |_| ()).await },
+            )));
+        }
+        wait_until(|| stats.hi_depth.load(Ordering::Relaxed) == 1);
+        // Give every producer the chance to race past the cap.
+        thread::sleep(Duration::from_millis(100));
+        assert_eq!(stats.hi_depth.load(Ordering::Relaxed), 1, "cap exceeded");
+        gate_tx.send(()).expect("release");
+        let mut ran = 0;
+        for w in waiters {
+            match w.await.expect("waiter") {
+                Admitted::Ran(()) => ran += 1,
+                Admitted::Overloaded => {}
+                Admitted::Dead => panic!("actor died"),
+            }
+        }
+        assert_eq!(ran, 1, "exactly the one admitted command ran");
     }
 
     /// #2275 review: a poisoned lifecycle refuses members bound BEFORE and
