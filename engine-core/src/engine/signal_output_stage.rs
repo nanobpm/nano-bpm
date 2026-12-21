@@ -136,7 +136,6 @@ impl Engine {
         pending: &PendingSignalDelivery,
         subscription_key: Key,
     ) -> OutputStaging {
-        let budget = self.fanout_byte_budget;
         let Some(plan) = self.signal_output_stage_plan(subscription_key, &pending.variables) else {
             // Not stageable (or it fits): anything staged earlier is stale.
             if let Some(staged) = self.state.staged_signal_outputs.get(&subscription_key) {
@@ -151,6 +150,16 @@ impl Engine {
             }
             return OutputStaging::Deliver;
         };
+        // Charge the `SignalOutputStaged` envelope against the budget, so a
+        // chunk's records plus its wrapper (not the records alone) fit.
+        let envelope = journal_bytes(&[Event::SignalOutputStaged {
+            instance_key: plan.instance_key,
+            subscription_key,
+            signal_key: pending.signal_key,
+            seq: u64::MAX,
+            records: Vec::new(),
+        }]);
+        let budget = self.fanout_byte_budget.saturating_sub(envelope);
         let sizes: Vec<u64> = plan
             .records
             .iter()
@@ -235,6 +244,11 @@ impl Engine {
             .filter(|s| s.state == state::MessageSubscriptionState::Open)?;
         let instance_key = s.instance_key;
         let eik = s.element_instance_key;
+        // Delivery skips a frozen subscription (a deferred interrupting
+        // boundary owns the scope), so its output must never be staged.
+        if self.subscription_frozen(instance_key, eik) {
+            return None;
+        }
         // The catching element whose outputs apply, the element instance
         // whose variable view its completion sees (the payload overlaid),
         // and the flow scope its outputs propagate from.

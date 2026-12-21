@@ -344,11 +344,10 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
             seq,
             records,
         } => {
-            let mut staged = state
+            let staged = state
                 .staged_signal_outputs
-                .get(subscription_key)
-                .cloned()
-                .unwrap_or_else(|| crate::state::StagedSignalOutput {
+                .entry(*subscription_key)
+                .or_insert_with(|| crate::state::StagedSignalOutput {
                     instance_key: *instance_key,
                     signal_key: *signal_key,
                     chunks: 0,
@@ -356,9 +355,6 @@ pub fn apply_reporting(state: &mut State, event: &Event) -> IdentityApply {
                 });
             staged.chunks = seq.saturating_add(1);
             staged.records.extend(records.iter().cloned());
-            state
-                .staged_signal_outputs
-                .insert(*subscription_key, staged);
         }
         // #3611: apply every staged record in order, then lift the halt.
         // Removed first so applying a record never observes the buffer.
