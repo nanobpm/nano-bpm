@@ -20,6 +20,7 @@
 
 use rusqlite::Connection;
 
+use crate::query::testing::QueryShape;
 use crate::query::{
     ColumnType, FieldDecl, IndexDecl, Op, Predicate, QuerySpec, ReadModelError, ResourceDecl,
     Value, compile,
@@ -150,6 +151,130 @@ pub const INDEXES: &[IndexDecl] = &[
         HIST,
         &["element_id"],
     ),
+    // `CORRELATED_ADMITTED_SHAPES` (#3996). Every index ends in the implicit
+    // ascending rowid, the tie order, so a DESC sort leads with `DESC` terms
+    // and a DESC `searchBefore` walks the same index backwards.
+    index(
+        "qx_correlated_message_subscriptions_message_key_desc",
+        HIST,
+        &["(message_key < 0) DESC", "message_key DESC"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_subscription_desc",
+        HIST,
+        &["(subscription_key < 0) DESC", "subscription_key DESC"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_instance_desc",
+        HIST,
+        &["(instance_key < 0) DESC", "instance_key DESC"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_element_instance_desc",
+        HIST,
+        &[
+            "(element_instance_key < 0) DESC",
+            "element_instance_key DESC",
+        ],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_element_id_desc",
+        HIST,
+        &["element_id DESC"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_message_name_desc",
+        HIST,
+        &["message_name DESC"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_correlation_key_desc",
+        HIST,
+        &["correlation_key DESC"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_name_message_key",
+        HIST,
+        &["message_name", "(message_key < 0)", "message_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_name_message_key_desc",
+        HIST,
+        &["message_name", "(message_key < 0) DESC", "message_key DESC"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_name_correlation_key",
+        HIST,
+        &["message_name", "correlation_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_name_correlation_key_desc",
+        HIST,
+        &["message_name", "correlation_key DESC"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_element_id_message_key",
+        HIST,
+        &["element_id", "(message_key < 0)", "message_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_element_id_message_key_desc",
+        HIST,
+        &["element_id", "(message_key < 0) DESC", "message_key DESC"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_element_id_correlation_key",
+        HIST,
+        &["element_id", "correlation_key"],
+    ),
+    index(
+        "qx_correlated_message_subscriptions_element_id_correlation_key_desc",
+        HIST,
+        &["element_id", "correlation_key DESC"],
+    ),
+];
+
+/// A shape admitted for correlation history (#3996): `filter` `$eq`, sorted
+/// by `sort`.
+const fn admit(
+    filter: Option<&'static str>,
+    sort: Option<&'static str>,
+    descending: bool,
+) -> QueryShape {
+    QueryShape {
+        filter,
+        sort,
+        descending,
+    }
+}
+
+/// The filter × sort shapes correlation history admits (#3996): the default
+/// (projection) order, unfiltered and under a `$eq` on the low-cardinality
+/// `messageName` / `elementId` (one value can match most of the history);
+/// every sort descending, unfiltered; and, under those two filters, the
+/// `messageKey` (correlation order) and `correlationKey` sorts in both
+/// directions. Each is served by an index in `INDEXES` with no temp sort;
+/// the plan guard in `resources/mod.rs` pins it. Other shapes stay in the
+/// guard's ratchet.
+pub const CORRELATED_ADMITTED_SHAPES: &[QueryShape] = &[
+    admit(None, None, false),
+    admit(Some("messageName"), None, false),
+    admit(Some("elementId"), None, false),
+    admit(None, Some("messageKey"), true),
+    admit(None, Some("subscriptionKey"), true),
+    admit(None, Some("processInstanceKey"), true),
+    admit(None, Some("elementInstanceKey"), true),
+    admit(None, Some("elementId"), true),
+    admit(None, Some("messageName"), true),
+    admit(None, Some("correlationKey"), true),
+    admit(Some("messageName"), Some("messageKey"), false),
+    admit(Some("messageName"), Some("messageKey"), true),
+    admit(Some("messageName"), Some("correlationKey"), false),
+    admit(Some("messageName"), Some("correlationKey"), true),
+    admit(Some("elementId"), Some("messageKey"), false),
+    admit(Some("elementId"), Some("messageKey"), true),
+    admit(Some("elementId"), Some("correlationKey"), false),
+    admit(Some("elementId"), Some("correlationKey"), true),
 ];
 
 const OPEN: &str = "message_subscriptions";
