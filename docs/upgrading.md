@@ -50,8 +50,11 @@ forward.
 ## Cluster version 17: authorization enforcement policy stamp (#3455, #3597)
 
 The release that ships #3455 supports cluster version **17**
-(`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`, capability
-`authz-enforcement-policy-v3`) and snapshot format **12**. Releases v0.21
+(`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`) and snapshot format **12**.
+The capability `authz-enforcement-policy-v3` covers only reading that stamp
+and snapshot format. Fenced commands and state (the downgrade fence below,
+and the stamp-17 entries and format-12 snapshots written after it) require
+`authz-enforcement-policy-fence-v1`, which implies `-v3`. Releases v0.21
 through v0.24.0 decode the replicated authorization enforcement policy but do
 not check commands against it, so a node downgraded to one of them would apply
 commands its peers refuse. v0.24.1 enforces the policy. The policy rolls in two

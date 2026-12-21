@@ -216,8 +216,10 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   revisions), and peers need only `-v2`, so an enforcing v0.24.1 cluster rolls
   node by node.
 - **Downgrade fence.** Once the policy is in force and every voter advertises
-  the fence capability `authz-enforcement-policy-fence-v1` (distinct from
-  `-v3`: a #3455 release reads stamp 17 but cannot decode the fence), the
+  the fence capability `authz-enforcement-policy-fence-v1` (which implies
+  `-v3`; `-v3` alone covers only the stamp-17 and format-12 formats: a #3455
+  release reads stamp 17 but cannot decode the fence, so fenced commands and
+  state require the fence capability), the
   leader commits `Command::FenceEnforcementPolicy`
   (`Event::EnforcementPolicyFenced`, sticky `State::enforcement_policy_fenced`;
   a single node records it inline). After the fence, policy-bearing entries
