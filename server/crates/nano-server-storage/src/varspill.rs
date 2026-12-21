@@ -1185,13 +1185,13 @@ impl VarSpillStore {
                                 loop {
                                     let version = Self::data_version(&checkpointer)?;
                                     let (frames, done) = Self::unlocked_passive(&checkpointer)?;
+                                    let measured = wal_index_header(&checkpointer);
                                     #[cfg(test)]
-                                    if attempt == 0
-                                        && let Some(tx) = injection
-                                            .after_passive
-                                            .lock()
-                                            .unwrap_or_else(|e| e.into_inner())
-                                            .as_ref()
+                                    if let Some(tx) = injection
+                                        .after_passive
+                                        .lock()
+                                        .unwrap_or_else(|e| e.into_inner())
+                                        .as_ref()
                                     {
                                         let _ = tx.send(());
                                     }
@@ -1199,7 +1199,13 @@ impl VarSpillStore {
                                         return Ok(());
                                     }
                                     let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
-                                    if Self::data_version(&checkpointer)? != version {
+                                    if Self::data_version(&checkpointer)? != version
+                                        && !short_tail_since(
+                                            measured,
+                                            wal_index_header(&checkpointer),
+                                            done,
+                                        )
+                                    {
                                         drop(guard);
                                         attempt += 1;
                                         if attempt >= LOCKED_CATCH_UP_ATTEMPTS {
@@ -2114,6 +2120,42 @@ const LOCKED_CATCH_UP_MAX_FRAMES: i64 = 256;
 /// committed between measuring the gap and taking `conn` (#3188).
 const LOCKED_CATCH_UP_ATTEMPTS: u32 = 3;
 
+/// `(salt, mxFrame)` from the WAL-index header in `checkpointer`'s `-shm`
+/// file, or `None` when it cannot be read consistently (#3188). The header
+/// lives at offset 0 in two copies; `mxFrame` is the native-endian `u32` at
+/// offset 16 and the salt the 8 bytes at offset 32. Reading it copies no
+/// pages, so the forget worker can size a tail under `conn` for free.
+fn wal_index_header(checkpointer: &Connection) -> Option<(u64, i64)> {
+    use std::io::Read;
+    let path = checkpointer.path().filter(|p| !p.is_empty())?;
+    let mut file = std::fs::File::open(format!("{path}-shm")).ok()?;
+    let mut buf = [0u8; 96];
+    file.read_exact(&mut buf).ok()?;
+    if buf[..48] != buf[48..] {
+        return None;
+    }
+    let mx = u32::from_ne_bytes([buf[16], buf[17], buf[18], buf[19]]);
+    let salt = u64::from_ne_bytes([
+        buf[32], buf[33], buf[34], buf[35], buf[36], buf[37], buf[38], buf[39],
+    ]);
+    Some((salt, i64::from(mx)))
+}
+
+/// Whether, with `conn` held, the WAL still holds only a short uncopied tail
+/// after another commit landed since the gap was measured (#3188): the WAL
+/// was not restarted (same salt) and `now`'s last frame is within
+/// [`LOCKED_CATCH_UP_MAX_FRAMES`] of `backfilled`. Unknown headers fail
+/// closed, so a bulk write is never copied under `conn`; a short write lets
+/// the catch-up proceed instead of starving behind steady small writes.
+fn short_tail_since(before: Option<(u64, i64)>, now: Option<(u64, i64)>, backfilled: i64) -> bool {
+    match (before, now) {
+        (Some((salt_before, _)), Some((salt_now, mx))) => {
+            salt_before == salt_now && locked_catch_up_allowed(mx, backfilled)
+        }
+        _ => false,
+    }
+}
+
 /// Whether the locked catch-up pass may run after unlocked passes left
 /// `frames - backfilled` frames uncopied (#3188).
 fn locked_catch_up_allowed(frames: i64, backfilled: i64) -> bool {
@@ -2124,6 +2166,19 @@ fn locked_catch_up_allowed(frames: i64, backfilled: i64) -> bool {
 mod tests {
     /// A bulk gap left by a reader that capped the unlocked passes is never
     /// copied under the actor mutex; a short writer tail is (#3188).
+    #[test]
+    fn short_tail_since_fails_closed_on_restart_bulk_or_unknown() {
+        assert!(short_tail_since(Some((7, 10)), Some((7, 20)), 10));
+        assert!(!short_tail_since(Some((7, 10)), Some((8, 5)), 10));
+        assert!(!short_tail_since(
+            Some((7, 10)),
+            Some((7, 10 + LOCKED_CATCH_UP_MAX_FRAMES + 1)),
+            10
+        ));
+        assert!(!short_tail_since(None, Some((7, 10)), 10));
+        assert!(!short_tail_since(Some((7, 10)), None, 10));
+    }
+
     #[test]
     fn locked_catch_up_only_copies_a_short_tail() {
         assert!(locked_catch_up_allowed(0, 0));
@@ -3371,6 +3426,63 @@ mod tests {
         assert!(
             frames < 30,
             "WAL holds {frames} frames after {rounds} overlapped checkpoints"
+        );
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn writes_overlapping_every_catch_up_attempt_do_not_starve_the_restart() {
+        // #3188 review: a small write committed between measuring the gap and
+        // taking `conn` on EVERY attempt must not make the worker give up the
+        // catch-up, or the WAL never restarts under steady small writes.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("varspill-starve-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 0, 100).unwrap();
+        store.ckpt_write_bytes = u64::MAX;
+        let (passed_tx, passed_rx) = std::sync::mpsc::channel();
+        *store.fault_injection.after_passive.lock().unwrap() = Some(passed_tx);
+        let payload = format!("\"{}\"", "x".repeat(10_000));
+        let rounds: i64 = 40;
+        let mut key = 0_i64;
+        for _ in 0..rounds {
+            let mut first = true;
+            // Overlap every attempt: each unlocked pass is followed by a
+            // commit before the worker can take `conn`.
+            for _ in 0..=LOCKED_CATCH_UP_ATTEMPTS {
+                let conn = store.conn.lock().unwrap();
+                conn.execute_batch("BEGIN").unwrap();
+                conn.execute(
+                    "INSERT OR REPLACE INTO spill (key, vars) VALUES (?1, ?2)",
+                    params![key, payload],
+                )
+                .unwrap();
+                key += 1;
+                if first {
+                    store
+                        .forget
+                        .as_ref()
+                        .unwrap()
+                        .tx
+                        .as_ref()
+                        .unwrap()
+                        .send(ForgetMsg::Checkpoint)
+                        .unwrap();
+                    first = false;
+                }
+                let signalled = passed_rx.recv_timeout(Duration::from_millis(500)).is_ok();
+                conn.execute_batch("COMMIT").unwrap();
+                if !signalled {
+                    break;
+                }
+            }
+            assert!(store.flush_forgets(), "forget worker alive");
+        }
+        let frames = wal_frames(&path);
+        assert!(
+            frames < 30,
+            "WAL holds {frames} frames after {rounds} checkpoints overlapped on every attempt"
         );
         drop(store);
         let _ = std::fs::remove_file(&path);
