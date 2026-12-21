@@ -255,7 +255,7 @@ records for the version. `make release-tags` refuses to tag a gateway version
 whose draft is missing when the ledger records boundaries for it or a commit
 since the last `v*` tag is breaking (`type!:` or a `BREAKING CHANGE:` footer);
 check it ahead with `node scripts/release-notes.mjs check v<version>`.
-User-facing upgrade steps go in [`docs/upgrading.md`](docs/upgrading.md).
+User-facing upgrade steps go in a new page under [`docs/upgrading/`](docs/upgrading/), linked from [`docs/upgrading.md`](docs/upgrading.md).
 `scripts/docs-env-drift.test.mjs` (CI) fails if these documents name an
 environment variable the code does not read.
 
