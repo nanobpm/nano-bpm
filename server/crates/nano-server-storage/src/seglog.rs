@@ -2711,6 +2711,113 @@ fn below(floor: u64, start: u64) -> usize {
     usize::try_from(floor.saturating_sub(start)).unwrap_or(usize::MAX)
 }
 
+/// Reads the next chunk of `partition`'s events at positions `[from, to)` of
+/// the live shared multi-partition log (#3624): the events of the first
+/// segment that holds position `from`, starting exactly at `from` and capped
+/// at `to`. A hard-paused exporter re-reads its held suffix this way on resume
+/// instead of keeping it in memory, one segment at a time, so a resume never
+/// needs more memory than one segment's events.
+///
+/// Positions are the partition's cumulative event counts, the same unit as
+/// [`crate::journal::ExportBatch::position`] and the shard's exported
+/// position. Never returns an empty chunk for a non-empty range: an `Err`
+/// means the range is not readable right now (a seal raced the read, the
+/// writer has not appended it yet) or no longer exists (compacted away); the
+/// caller retries.
+pub fn read_partition_chunk(
+    shared: &SegShared,
+    partition: u64,
+    from: u64,
+    to: u64,
+) -> io::Result<Vec<Event>> {
+    if from >= to {
+        return Ok(Vec::new());
+    }
+    let num_partitions = shared.partitions();
+    // The single-partition log is untagged and indexed by absolute position.
+    let single = num_partitions == 0;
+    let Some(slot) = usize::try_from(partition)
+        .ok()
+        .filter(|p| if single { *p == 0 } else { *p < num_partitions })
+    else {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            format!("partition {partition} is not tracked by this log"),
+        ));
+    };
+    let read = |path: &Path, tail: TailPolicy| -> io::Result<Vec<Event>> {
+        if single {
+            read_segment_with(path, tail, decode_journal_event).map(|(events, _)| events)
+        } else {
+            read_segment_events_tagged_with(path, num_partitions, tail)
+                .map(|tagged| only_partition(tagged, partition))
+        }
+    };
+    let active_start_now = || {
+        if single {
+            shared.active_start.load(Ordering::Acquire)
+        } else {
+            shared.per_partition_active_start[slot].load(Ordering::Acquire)
+        }
+    };
+    let sealed: Vec<SealedSeg> = shared
+        .sealed
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .clone();
+    let active_start = active_start_now();
+    let (seg_start, events) = if from >= active_start {
+        let events = read(&shared.active_path, TailPolicy::DropTorn)?;
+        // A seal between the load and the read swapped the active file.
+        if active_start_now() != active_start {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "the active segment was sealed during the read",
+            ));
+        }
+        (active_start, events)
+    } else {
+        let seg_end = |s: &SealedSeg| {
+            if single {
+                Some(s.end)
+            } else {
+                s.per_partition_end.get(slot).copied()
+            }
+        };
+        let Some((seg, end)) = sealed
+            .iter()
+            .filter_map(|s| seg_end(s).map(|end| (s, end)))
+            .find(|(_, end)| *end > from)
+        else {
+            return Err(io::Error::new(
+                io::ErrorKind::Interrupted,
+                format!("no segment holds position {from} of partition {partition} yet"),
+            ));
+        };
+        let events = read(&seg.path, TailPolicy::Strict)?;
+        (end.saturating_sub(events.len() as u64), events)
+    };
+    if from < seg_start {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            format!(
+                "position {from} of partition {partition} is below the retained log \
+                 (segment starts at {seg_start})"
+            ),
+        ));
+    }
+    let skip = usize::try_from(from - seg_start).unwrap_or(usize::MAX);
+    let take = usize::try_from(to - from).unwrap_or(usize::MAX);
+    let chunk: Vec<Event> = events.into_iter().skip(skip).take(take).collect();
+    if chunk.is_empty() {
+        return Err(io::Error::new(
+            io::ErrorKind::Interrupted,
+            format!("position {from} of partition {partition} is not in the log yet"),
+        ));
+    }
+    Ok(chunk)
+}
+
 /// Keeps only `partition`'s events of a tagged (shared-writer) read.
 fn only_partition(tagged: Vec<(u64, Event)>, partition: u64) -> Vec<Event> {
     tagged
@@ -5497,6 +5604,139 @@ mod tests {
             .expect("the write succeeds without the lost row");
         assert!(journal.quarantined_orphans().contains(&keys[0]));
 
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3624: a single-partition segmented journal stamps the batches
+    /// `persist()` forwards with their absolute log position — seeded from
+    /// the recovered log, so a reopened journal stays aligned — and
+    /// `read_partition_chunk` re-reads them across a seal.
+    #[test]
+    fn single_partition_export_positions_re_read_from_the_log() {
+        let dir = temp_dir("single-chunk-reread");
+        {
+            let (mut journal, _) =
+                crate::journal::Journal::open_segmented(&dir).expect("open segmented");
+            journal
+                .apply_synced(Command::DeployProcess(demo()))
+                .unwrap();
+        }
+        let (mut journal, _) =
+            crate::journal::Journal::open_segmented(&dir).expect("reopen segmented");
+        let shared = journal.seg_shared().expect("segmented");
+        let base = shared.total_events.load(Ordering::Acquire);
+        assert!(base > 0, "the reopened log already holds the deployment");
+        let (tx, rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        journal.set_exporter(tx, Arc::new(AtomicU64::new(0)));
+        journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+        journal.snapshot_and_rotate().expect("seal");
+        journal
+            .apply_synced(Command::create_instance("demo"))
+            .unwrap();
+
+        let mut forwarded: Vec<Event> = Vec::new();
+        let mut end = base;
+        while let Ok(batch) = rx.try_recv() {
+            let position = batch.position.expect("stamped");
+            assert_eq!(position - batch.events.len() as u64, end);
+            end = position;
+            forwarded.extend(batch.events.iter().cloned());
+        }
+        assert_eq!(end, shared.total_events.load(Ordering::Acquire));
+
+        let mut reread: Vec<Event> = Vec::new();
+        let mut chunks = 0;
+        while base + (reread.len() as u64) < end {
+            let from = base + reread.len() as u64;
+            reread.extend(read_partition_chunk(&shared, 0, from, end).expect("chunk"));
+            chunks += 1;
+        }
+        assert_eq!(reread, forwarded);
+        assert!(chunks >= 2, "the sealed segment and the active one");
+        assert!(read_partition_chunk(&shared, 1, base, end).is_err());
+
+        drop(journal);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    /// #3624: the shared writer stamps each export batch with its
+    /// partition's journal end position, and `read_partition_chunk` re-reads
+    /// exactly those events — across a seal, one segment per chunk.
+    #[test]
+    fn export_positions_re_read_from_the_shared_log() {
+        let dir = temp_dir("partition-chunk-reread");
+        let (tx, rx) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        let (writer, recovery) =
+            crate::journal::SharedWriter::open_segmented(&dir, &[0, 1], 2, None)
+                .expect("open multi");
+        let shared = writer.seg_shared().expect("segmented");
+        let mut engines: std::collections::BTreeMap<u64, Engine> =
+            recovery.engines.into_iter().collect();
+        let mut j0 = crate::journal::Journal::from_engine_shared(
+            0,
+            engines.remove(&0).unwrap(),
+            true,
+            &writer,
+        );
+        let mut j1 = crate::journal::Journal::from_engine_shared(
+            1,
+            engines.remove(&1).unwrap(),
+            true,
+            &writer,
+        );
+        j0.set_exporter(tx.clone(), Arc::new(AtomicU64::new(0)));
+        let (tx1, _rx1) = std::sync::mpsc::channel::<crate::journal::ExportBatch>();
+        j1.set_exporter(tx1, Arc::new(AtomicU64::new(0)));
+
+        let deploy = j0.apply_synced(Command::DeployProcess(demo())).unwrap();
+        j1.install_deployment(&deploy).unwrap();
+        for _ in 0..2 {
+            j0.apply_synced(Command::create_instance("demo")).unwrap();
+            j1.apply_synced(Command::create_instance("demo")).unwrap();
+        }
+        j0.streaming_snapshot_and_rotate().expect("seal");
+        for _ in 0..2 {
+            j1.apply_synced(Command::create_instance("demo")).unwrap();
+            j0.apply_synced(Command::create_instance("demo")).unwrap();
+        }
+        drop(tx);
+
+        let mut forwarded: Vec<Event> = Vec::new();
+        let mut end = 0u64;
+        while let Ok(batch) = rx.recv_timeout(std::time::Duration::from_secs(5)) {
+            let position = batch.position.expect("stamped");
+            assert_eq!(
+                position - batch.events.len() as u64,
+                end,
+                "batches are contiguous in the partition's log"
+            );
+            end = position;
+            forwarded.extend(batch.events.iter().cloned());
+            if forwarded.len() as u64 == shared.per_partition_total[0].load(Ordering::Acquire) {
+                break;
+            }
+        }
+        assert!(end > 0);
+
+        let mut reread: Vec<Event> = Vec::new();
+        let mut chunks = 0;
+        while (reread.len() as u64) < end {
+            let chunk = read_partition_chunk(&shared, 0, reread.len() as u64, end).expect("chunk");
+            assert!(!chunk.is_empty());
+            reread.extend(chunk);
+            chunks += 1;
+        }
+        assert_eq!(reread, forwarded);
+        assert!(chunks >= 2, "the sealed segment and the active one");
+        // A sub-range starts exactly at `from` and stops at `to`.
+        let mid = read_partition_chunk(&shared, 0, 1, 3).expect("mid");
+        assert_eq!(mid, forwarded[1..3].to_vec());
+        assert!(read_partition_chunk(&shared, 0, end, end + 1).is_err());
+        assert!(read_partition_chunk(&shared, 7, 0, 1).is_err());
+
+        drop((j0, j1, writer));
         let _ = fs::remove_dir_all(&dir);
     }
 
