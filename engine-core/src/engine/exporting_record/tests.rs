@@ -185,8 +185,8 @@ fn finish_reseeds_is_exhaustive() {
     }
 }
 
-/// `adopt_engine_revision` adopts exactly for a legacy pause whose phase the
-/// recovered engine state matches, and never touches the phase or hold.
+/// `adopt_engine_revision` adopts exactly for a legacy pause under a paused
+/// recovered engine state, taking the engine phase, and never touches the hold.
 #[test]
 fn adopt_engine_revision_is_exhaustive() {
     for rec_phase in PHASES {
@@ -200,13 +200,13 @@ fn adopt_engine_revision_is_exhaustive() {
                 for phase in PHASES {
                     for revision in 0..3u64 {
                         let got = adopt_engine_revision(recorded, phase, revision);
-                        assert_eq!(got.phase, rec_phase);
                         assert_eq!(got.hold, hold);
                         let adopts = rec_rev == 0
                             && revision > 0
                             && rec_phase != ExportingPhase::Exporting
-                            && rec_phase == phase;
+                            && phase != ExportingPhase::Exporting;
                         assert_eq!(got.revision, if adopts { revision } else { rec_rev });
+                        assert_eq!(got.phase, if adopts { phase } else { rec_phase });
                     }
                 }
             }
@@ -257,5 +257,31 @@ fn legacy_hold_survives_a_replayed_older_cycle_once_the_revision_is_adopted() {
     match record_phase(adopted, ExportingPhase::Exporting, 4, 5) {
         PhaseRecord::Apply(next) => assert_eq!(next.hold, None),
         PhaseRecord::Stale => panic!("a newer resume applies"),
+    }
+}
+
+/// Review r5000937426: a legacy `SoftPaused/0` hold under a recovered engine
+/// at `Paused/4` keeps its hold through the replayed
+/// `SoftPaused/1, Exporting/2, SoftPaused/3, Paused/4` tail.
+#[test]
+fn legacy_pause_adopts_a_differing_engine_pause() {
+    let legacy = RecordedPhase {
+        phase: ExportingPhase::SoftPaused,
+        revision: 0,
+        hold: Some(4),
+    };
+    let mut r = adopt_engine_revision(legacy, ExportingPhase::Paused, 4);
+    assert_eq!(r.phase, ExportingPhase::Paused);
+    assert_eq!(r.revision, 4);
+    for (phase, rev) in [
+        (ExportingPhase::SoftPaused, 1),
+        (ExportingPhase::Exporting, 2),
+        (ExportingPhase::SoftPaused, 3),
+        (ExportingPhase::Paused, 4),
+    ] {
+        if let PhaseRecord::Apply(next) = record_phase(r, phase, rev, 5) {
+            r = next;
+        }
+        assert_eq!(r.hold, Some(4));
     }
 }

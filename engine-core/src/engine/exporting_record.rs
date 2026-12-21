@@ -118,8 +118,11 @@ pub fn record_phase(
 /// SoftPaused/3` over a revision-0 `SoftPaused` hold) cannot be ordered
 /// against it from the change stream alone. The recovered engine state holds
 /// the phase and request revision of the newest change in the journal: when
-/// its `engine_phase` matches the recorded legacy pause, the recorded pause is
-/// (or is ordered no later than) that change, so it adopts `engine_revision`.
+/// `engine_phase` is also a pause (of either kind), the recorded legacy pause
+/// is ordered no later than that change, so the record adopts the engine's
+/// phase and `engine_revision` together (a differing pause kind, e.g. a
+/// recorded `SoftPaused` under an engine `Paused/4`, must not leave it
+/// unordered: review r5000937426), keeping its hold.
 /// Every replayed change is then ordered against it, and older ones are
 /// rejected as stale, so the original hold survives. Adopting a revision that
 /// is newer than the record's true one only keeps the hold lower than it
@@ -132,10 +135,10 @@ pub fn adopt_engine_revision(
     if recorded.revision == 0
         && engine_revision > 0
         && recorded.phase != ExportingPhase::Exporting
-        && recorded.phase == engine_phase
+        && engine_phase != ExportingPhase::Exporting
     {
         RecordedPhase {
-            phase: recorded.phase,
+            phase: engine_phase,
             revision: engine_revision,
             hold: recorded.hold,
         }
