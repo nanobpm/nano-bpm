@@ -524,14 +524,20 @@ impl ExportingGate {
             Some(reader) if run.from < run.to => read_chunk(reader.as_ref(), run.from, run.to),
             _ => Vec::new(),
         };
-        let charge = u32::try_from(run.bytes).unwrap_or(u32::MAX);
-        run.bytes -= u64::from(charge);
         run.from = if events.is_empty() {
             // Nothing left to read: release the queue charge only.
             run.to
         } else {
             run.from.saturating_add(events.len() as u64)
         };
+        // The run keeps its queue charge until its final chunk is read, so
+        // the queue cannot refill while the rest of the run is still pending.
+        let charge = if run.from >= run.to {
+            u32::try_from(run.bytes).unwrap_or(u32::MAX)
+        } else {
+            0
+        };
+        run.bytes -= u64::from(charge);
         let mut batch = ExportBatch::events(Arc::new(events), charge);
         batch.position = Some(run.from);
         if run.from >= run.to && run.bytes == 0 {
@@ -543,9 +549,12 @@ impl ExportingGate {
 
     /// The next released item only when it is a live batch (the exporter
     /// merges consecutive batches; a released boot segment ends the merge).
+    /// A journal-backed run also ends it: each re-read chunk is exported on
+    /// its own before the next is read, so a long resumed run is never
+    /// accumulated in memory (#3624).
     pub(crate) fn pop_batch(&mut self) -> Option<ExportBatch> {
         match self.ready.front() {
-            Some(Ready::Item(GateItem::Batch(_)) | Ready::Journal(_)) => match self.pop() {
+            Some(Ready::Item(GateItem::Batch(_))) => match self.pop() {
                 Some(GateItem::Batch(b)) => Some(b),
                 _ => None,
             },
@@ -1215,6 +1224,47 @@ mod tests {
     }
 
     // ---- #3624: the held suffix is journal-backed ----
+
+    /// #3624 review: the exporter loop merges `try_recv_batch` results into
+    /// one export, so a journal run must end that merge — every chunk of a
+    /// multi-chunk run is handed out by `recv` alone — and its queue charge
+    /// is released only with the final chunk.
+    #[test]
+    fn journal_run_chunks_are_never_merged_and_charge_the_last_chunk() {
+        let sink = Recorder::default();
+        let (_reads, reader) = journal(6, 2);
+        let mut gate = ExportingGate::new(&sink).with_reader(Some(reader));
+        gate.intake(phase(ExportingPhase::Paused), &sink);
+        gate.intake(positioned(1, 6, 60), &sink);
+        let (tx, rx) = std::sync::mpsc::channel();
+        tx.send(phase(ExportingPhase::Exporting)).ok();
+        let mut sizes = Vec::new();
+        let mut charges = Vec::new();
+        while let Some(GateItem::Batch(first)) = gate.recv(&rx, &sink) {
+            if first
+                .events
+                .iter()
+                .all(|e| matches!(e, Event::ExportingPhaseSet { .. }))
+            {
+                continue;
+            }
+            if let Some(next) = gate.try_recv_batch(&rx, &sink) {
+                assert!(
+                    next.events
+                        .iter()
+                        .all(|e| matches!(e, Event::ExportingPhaseSet { .. })),
+                    "a journal chunk must not be merged with the next"
+                );
+            }
+            sizes.push(first.events.len());
+            charges.push(first.bytes);
+            if sizes.iter().sum::<usize>() == 6 {
+                break;
+            }
+        }
+        assert_eq!(sizes, vec![2, 2, 2]);
+        assert_eq!(charges, vec![0, 0, 60]);
+    }
 
     /// A journal of `n` events `e1..=en` (position `i` holds `e{i+1}`) and a
     /// reader over it that returns at most `chunk` events per call.
