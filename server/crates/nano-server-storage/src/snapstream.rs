@@ -408,12 +408,12 @@ fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
 /// removed again on that path.
 ///
 /// When `path` already held a checkpoint (a fixed-name file such as the
-/// shared journal's `msnapshot.bin`), the rename overwrites it, so the
-/// previous contents are first preserved under [`prev_path`] (a hard link,
-/// or a copy where links are unsupported). If the barrier then fails, that
-/// previous checkpoint is restored under `path`, so the last durable
-/// checkpoint stays recoverable rather than an unconfirmed replacement
-/// (#3925 review). On success the preserved copy is dropped.
+/// shared journal's `msnapshot.bin`), a barrier failure KEEPS the fsynced
+/// replacement instead of rolling back (#3925 review): the caller may already
+/// have published a recovery floor (`checkpoint_base`) that only the
+/// replacement satisfies, and a crash that loses the unsynced rename leaves
+/// the old contents anyway — so a rollback could only discard the one
+/// snapshot matching that floor. The error still propagates.
 fn promote_snapshot_with(
     tmp: &Path,
     path: &Path,
@@ -422,58 +422,15 @@ fn promote_snapshot_with(
     let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
     f.sync_all()?;
     drop(f);
-    let prev = prev_path(path);
     let preexisting = path.exists();
-    if preexisting {
-        let _ = std::fs::remove_file(&prev);
-        if std::fs::hard_link(path, &prev).is_err()
-            && let Err(e) = std::fs::copy(path, &prev)
-        {
-            let _ = std::fs::remove_file(&prev);
-            let _ = std::fs::remove_file(tmp);
-            return Err(e);
-        }
-        // A copy fallback's bytes are not durable yet: sync them before the
-        // rename below can make `prev` the only copy of the old checkpoint
-        // (a rollback renames it back over `path`).
-        if let Err(e) = std::fs::OpenOptions::new()
-            .write(true)
-            .open(&prev)
-            .and_then(|f| f.sync_all())
-        {
-            let _ = std::fs::remove_file(&prev);
-            let _ = std::fs::remove_file(tmp);
-            return Err(e);
-        }
-    }
-    if let Err(e) = std::fs::rename(tmp, path) {
-        if preexisting {
-            let _ = std::fs::remove_file(&prev);
-        }
-        return Err(e);
-    }
+    std::fs::rename(tmp, path)?;
     if let Err(e) = dir_barrier(path) {
-        if preexisting {
-            // Put the previous checkpoint back; if even that fails, leave
-            // `prev` on disk rather than lose the last good contents.
-            let _ = std::fs::rename(&prev, path);
-        } else {
+        if !preexisting {
             let _ = std::fs::remove_file(path);
         }
         return Err(e);
     }
-    if preexisting {
-        let _ = std::fs::remove_file(&prev);
-    }
     Ok(())
-}
-
-/// Where [`promote_snapshot_with`] preserves an overwritten checkpoint until
-/// its replacement is durable.
-fn prev_path(path: &Path) -> std::path::PathBuf {
-    let mut name = path.file_name().unwrap_or_default().to_os_string();
-    name.push(".prev");
-    path.with_file_name(name)
 }
 
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
@@ -1387,16 +1344,14 @@ mod tests {
         std::fs::write(&fin, b"old").unwrap();
         std::fs::write(&tmp, b"new").unwrap();
         assert!(super::promote_snapshot_with(&tmp, &fin, fail).is_err());
-        // ...and keeps its previous (durable) CONTENTS, not the unconfirmed
-        // replacement the rename put there.
-        assert_eq!(std::fs::read(&fin).unwrap(), b"old");
+        // ...and keeps the fsynced replacement: a rollback would discard the
+        // only snapshot matching a recovery floor the caller already published.
+        assert_eq!(std::fs::read(&fin).unwrap(), b"new");
         assert!(!tmp.exists());
-        assert!(!super::prev_path(&fin).exists());
         // A successful overwrite replaces the contents and leaves no backup.
         std::fs::write(&tmp, b"new").unwrap();
         super::promote_snapshot_with(&tmp, &fin, |_| Ok(())).unwrap();
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
-        assert!(!super::prev_path(&fin).exists());
         // Success leaves the promoted file.
         let fin2 = d.join("snapshot.2.bin");
         std::fs::write(&tmp, b"x").unwrap();
