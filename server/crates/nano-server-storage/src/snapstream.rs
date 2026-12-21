@@ -397,7 +397,9 @@ fn promote_snapshot(tmp: &Path, path: &Path) -> std::io::Result<()> {
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
 /// yields `Some("")` for a bare filename (and `None` for a root), neither of
 /// which `File::open` accepts, so both map to the current directory (#3925
-/// review).
+/// review). Unix-or-test only: off Unix the production caller is compiled
+/// out, and an ungated helper would be `dead_code` under deny-warnings.
+#[cfg(any(unix, test))]
 fn sync_dir_of(path: &Path) -> &Path {
     match path.parent() {
         Some(p) if !p.as_os_str().is_empty() => p,
