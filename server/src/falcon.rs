@@ -3249,15 +3249,19 @@ async fn handle_client_frame_body(
         }
         ClientFrame::ExportingReplicaPhase { corr, partition } => {
             // #3740: this replica's own applied phase, read off its engine
-            // actor (bounded, no Raft commit to wait for).
-            let (status, body) = match server.exporting_replica_phase_local(partition).await {
-                Ok(phase) => (
-                    200,
-                    Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
-                ),
-                Err((status, message)) => (status, Some(Value::String(message))),
-            };
-            conn.send(ServerFrame::CommandResult { corr, status, body });
+            // actor. Spawned like `ExportingPhase`: a stalled engine actor has
+            // no timeout here, so awaiting inline would block every other frame
+            // multiplexed on this peer connection.
+            let server = server.clone();
+            spawn_committed_reply(conn, corr, None, async move {
+                match server.exporting_replica_phase_local(partition).await {
+                    Ok(phase) => (
+                        200,
+                        Some(serde_json::to_value(phase).unwrap_or(Value::Null)),
+                    ),
+                    Err((status, message)) => (status, Some(Value::String(message))),
+                }
+            });
         }
         ClientFrame::ApplyResourceDeletion {
             corr,

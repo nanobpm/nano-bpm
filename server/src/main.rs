@@ -36666,8 +36666,8 @@ impl ServerImpl {
     /// Every replica's applied exporting phase of partition `p` (#3740), one
     /// read per member of its replica set. Single-homed (no Raft) partitions
     /// have one copy, read through [`Self::exporting_phase_on`]. Fails closed
-    /// (one 503 entry) while a peer cannot answer the per-replica frame
-    /// (rolling upgrade): a replica that cannot be checked is not skipped.
+    /// (a 503 entry) for any member, observer learners included, that cannot
+    /// answer the per-replica frame (rolling upgrade): it is never skipped.
     async fn exporting_replica_reads(
         &self,
         p: u64,
@@ -36675,21 +36675,10 @@ impl ServerImpl {
         if !self.raft_replicated() {
             return vec![self.exporting_phase_on(p, None, 0).await];
         }
-        let replicas = self.engine.topology().replicas_of(p);
+        // Every member, observer learners included: an observer applies every
+        // partition too, so it must agree before the status reads PAUSED.
+        let replicas = self.engine.topology().members_of(p);
         let local = self.engine.topology().node_id;
-        if replicas.iter().any(|n| *n != local)
-            && !self
-                .peers
-                .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_REPLICA_STATUS)
-                .await
-        {
-            return vec![Err((
-                503,
-                "exporting status unavailable: a cluster member is unreachable or cannot report \
-                 its replica's exporting phase yet (rolling upgrade in progress)"
-                    .to_string(),
-            ))];
-        }
         let mut reads = Vec::with_capacity(replicas.len());
         for node in replicas {
             reads.push(if node == local {
@@ -36719,6 +36708,17 @@ impl ServerImpl {
             .link(node)
             .await
             .map_err(|e| unreachable(e.to_string()))?;
+        // Checked per target (observers included): an older peer cannot
+        // answer the frame, so the status fails closed rather than skipping it.
+        if !link.supports(falcon::cluster_join::FEATURE_EXPORTING_REPLICA_STATUS) {
+            return Err((
+                503,
+                format!(
+                    "exporting status unavailable: replica {node} of partition {p} cannot report \
+                     its exporting phase yet (rolling upgrade in progress)"
+                ),
+            ));
+        }
         match link.exporting_replica_phase(p).await {
             Ok(r) if r.status == 200 => decode_peer_body(r.body.unwrap_or_default())
                 .map_err(|e| (502, format!("malformed exporting-phase reply: {e}"))),
