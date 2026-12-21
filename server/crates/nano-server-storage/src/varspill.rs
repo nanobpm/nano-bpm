@@ -107,6 +107,20 @@ fn wal_checkpoint_keys() -> u64 {
         .unwrap_or(262_144)
 }
 
+/// Bytes of spill/cold payload written between write-driven WAL checkpoints
+/// (#3188). Forget-driven checkpoints never run while a backlog is only being
+/// created, so without this the WAL grows with every spilled payload and each
+/// spill read pays an O(WAL) frame search. The checkpoint is a non-blocking
+/// `PASSIVE` one on the forget worker, off the engine actor. Tunable via
+/// NANOBPMN_VARSPILL_WAL_CKPT_BYTES.
+fn wal_checkpoint_write_bytes() -> u64 {
+    std::env::var("NANOBPMN_VARSPILL_WAL_CKPT_BYTES")
+        .ok()
+        .and_then(|v| v.trim().parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(64 * 1024 * 1024)
+}
+
 /// Maximum number of pending forget batches the background worker will hold
 /// before [`VarSpillStore::forget_async`] falls back to a synchronous delete. Bounds
 /// the queue's memory so a sustained producer > consumer imbalance degrades
@@ -177,6 +191,9 @@ struct ForgetWorker {
 enum ForgetMsg {
     Keys(Vec<Key>),
     Flush(Sender<()>),
+    /// Run a `PASSIVE` WAL checkpoint (#3188): requested by spill writes once
+    /// they have written `ckpt_write_bytes` since the last request.
+    Checkpoint,
 }
 
 impl Drop for ForgetWorker {
@@ -422,6 +439,10 @@ pub struct VarSpillStore {
     /// retirements routed through pin releases still bound WAL growth.
     drained_since_ckpt: std::sync::atomic::AtomicU64,
     ckpt_keys: u64,
+    /// Payload bytes written by `put`/`put_cold` since the last write-driven
+    /// checkpoint request, and the budget (`wal_checkpoint_write_bytes`) (#3188).
+    written_since_ckpt: AtomicU64,
+    ckpt_write_bytes: u64,
     /// Test-only fault-injection seam shared with the forget worker.
     #[cfg(test)]
     fault_injection: Arc<ForgetFaultInjection>,
@@ -923,6 +944,8 @@ impl VarSpillStore {
             pins: Arc::default(),
             drained_since_ckpt: std::sync::atomic::AtomicU64::new(0),
             ckpt_keys: wal_checkpoint_keys(),
+            written_since_ckpt: AtomicU64::new(0),
+            ckpt_write_bytes: wal_checkpoint_write_bytes(),
             #[cfg(test)]
             fault_injection,
             #[cfg(test)]
@@ -1117,6 +1140,20 @@ impl VarSpillStore {
                         ForgetMsg::Flush(ack) => {
                             let _ = ack.send(());
                         }
+                        ForgetMsg::Checkpoint => {
+                            // PASSIVE never waits on the actor's writes or a
+                            // capture's reads; frames it cannot copy yet are
+                            // copied by the next one. A failure takes the same
+                            // fault-latch path as the TRUNCATE backstop.
+                            let result = {
+                                let guard = conn.lock().unwrap_or_else(|e| e.into_inner());
+                                guard.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |_| Ok(()))
+                            };
+                            if let Err(err) = result {
+                                Self::fail_worker(&faults, &rx, &err, Vec::new());
+                                break 'drain;
+                            }
+                        }
                     }
                 }
             })
@@ -1159,6 +1196,7 @@ impl VarSpillStore {
                 ForgetMsg::Flush(ack) => {
                     let _ = ack.send(());
                 }
+                ForgetMsg::Checkpoint => {}
             }
         }
         faults.retain(retained);
@@ -1403,6 +1441,7 @@ impl VarSpillStore {
     pub fn put(&self, key: Key, vars: &BTreeMap<String, Value>) -> rusqlite::Result<()> {
         let json = serde_json::to_string(vars)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let written = json.len() as u64;
         // Hold the pins lock across the INSERT and the undefer (lock order:
         // `pins` then `conn`) so a concurrent pin release cannot take this
         // key's deferred delete and run it against the fresh row (#1880).
@@ -1418,7 +1457,25 @@ impl VarSpillStore {
         pins.undefer(GcTable::Spill, key);
         drop(pins);
         self.note_activity();
+        self.account_written(written);
         Ok(())
+    }
+
+    /// Counts `bytes` of written payload toward the write-driven checkpoint
+    /// budget and, once it is reached, asks the forget worker for a `PASSIVE`
+    /// checkpoint (#3188). Never blocks: if the worker's queue is full the
+    /// budget stays spent and the next write asks again.
+    fn account_written(&self, bytes: u64) {
+        let Some(tx) = self.forget.as_ref().and_then(|w| w.tx.as_ref()) else {
+            return;
+        };
+        let prev = self.written_since_ckpt.fetch_add(bytes, Ordering::Relaxed);
+        if prev.saturating_add(bytes) < self.ckpt_write_bytes {
+            return;
+        }
+        if tx.try_send(ForgetMsg::Checkpoint).is_ok() {
+            self.written_since_ckpt.store(0, Ordering::Relaxed);
+        }
     }
 
     /// The live row of `table` for `key`, read for a snapshot capture (#3807):
@@ -1470,6 +1527,7 @@ impl VarSpillStore {
     pub fn put_cold(&self, key: Key, snapshot: &InstanceSnapshot) -> rusqlite::Result<()> {
         let json = serde_json::to_string(snapshot)
             .map_err(|e| rusqlite::Error::ToSqlConversionFailure(Box::new(e)))?;
+        let written = json.len() as u64;
         // Hold the pins lock across the INSERT and the undefer (lock order:
         // `pins` then `conn`) so a concurrent pin release cannot take this
         // key's deferred delete and run it against the fresh row (#1880).
@@ -1485,6 +1543,7 @@ impl VarSpillStore {
         pins.undefer(GcTable::Cold, key);
         drop(pins);
         self.note_activity();
+        self.account_written(written);
         Ok(())
     }
 
@@ -1848,9 +1907,11 @@ impl VarSpillStore {
                         | Err(TrySendError::Disconnected(ForgetMsg::Keys(k))) => Some(k),
                         // `try_send` returns the msg on error and it is always
                         // `Keys` here; the arms above are exhaustive for this
-                        // path, but cover a `Flush` defensively (unreachable).
+                        // path, but cover `Flush`/`Checkpoint` defensively (unreachable).
                         Err(TrySendError::Full(ForgetMsg::Flush(_)))
-                        | Err(TrySendError::Disconnected(ForgetMsg::Flush(_))) => None,
+                        | Err(TrySendError::Disconnected(ForgetMsg::Flush(_)))
+                        | Err(TrySendError::Full(ForgetMsg::Checkpoint))
+                        | Err(TrySendError::Disconnected(ForgetMsg::Checkpoint)) => None,
                     }
                 }
                 // `admission` (the guard) drops here, before the fallback.
@@ -3081,6 +3142,48 @@ mod tests {
             "auto-checkpoint must be disabled on the hot path"
         );
 
+        drop(store);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    /// Frames in `path`'s WAL that a reader must search, read with a PASSIVE
+    /// checkpoint on a fresh connection (its second column is the WAL size).
+    fn wal_frames(path: &std::path::Path) -> i64 {
+        let probe = Connection::open(path).unwrap();
+        probe
+            .query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |r| r.get(1))
+            .unwrap()
+    }
+
+    #[test]
+    fn spill_writes_alone_keep_the_wal_bounded() {
+        // #3188: with wal_autocheckpoint=0 the only checkpoints were driven by
+        // *forgotten* keys. A backlog pre-create spills hundreds of thousands
+        // of payloads and forgets none, so the WAL grew to gigabytes and every
+        // spill read paid an O(WAL) `walFindFrame` search (59% of the 750k
+        // drain's CPU). Spill writes must bound the WAL on their own.
+        let dir = std::env::temp_dir();
+        let path = dir.join(format!("varspill-walbound-{}.sqlite", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let mut store = VarSpillStore::open_with_params(Some(&path), 1, 100).unwrap();
+        store.ckpt_write_bytes = 256 * 1024;
+        let mut vars = BTreeMap::new();
+        vars.insert("payload".to_string(), Value::Str("x".repeat(10_000)));
+        let rows: u64 = 2_000;
+        for key in 0..rows {
+            store.put(key, &vars).unwrap();
+        }
+        // The flush barrier orders after every checkpoint request queued so far.
+        assert!(store.flush_forgets(), "forget worker alive");
+        // One more write lets SQLite restart the fully checkpointed WAL.
+        store.put(rows, &vars).unwrap();
+        let frames = wal_frames(&path);
+        // ~20 MB of payload is ~5,000 frames unbounded; a 256 KiB budget is
+        // ~64 frames per checkpoint.
+        assert!(
+            frames < 500,
+            "WAL holds {frames} frames after {rows} spill writes with no forgets"
+        );
         drop(store);
         let _ = std::fs::remove_file(&path);
     }
