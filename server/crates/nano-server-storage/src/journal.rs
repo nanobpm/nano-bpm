@@ -6607,6 +6607,15 @@ impl Journal {
         self.engine.set_deployment_reused_definition(enabled);
     }
 
+    /// Sets whether the next configuration commands run the ordered
+    /// distribution semantics (#3606, #3733; see
+    /// [`Engine::set_config_distribution`](nanobpmn_engine_core::Engine::set_config_distribution)):
+    /// applied as written on every replica from the entry's mark. Reset to the
+    /// current semantics at the entry boundary.
+    pub fn set_config_distribution(&mut self, enabled: bool) {
+        self.engine.set_config_distribution(enabled);
+    }
+
     /// Sets whether the next commands journal `UserTaskAssigned::assigned_at`
     /// (#3278, see
     /// [`Engine::set_usage_assigned_at`](nanobpmn_engine_core::Engine::set_usage_assigned_at)):
@@ -6736,6 +6745,7 @@ impl Journal {
             self.engine.set_adhoc_tool_boundaries(true);
             self.engine.set_adhoc_script_tools(true);
             self.engine.set_deployment_reused_definition(true);
+            self.engine.set_config_distribution(true);
             self.engine.set_usage_assigned_at(true);
         }
         // #3558: a fresh engine (snapshot restore, replacement) starts with
