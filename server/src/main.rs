@@ -4924,7 +4924,7 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
         // loudly rather than serve a stale read model.
         // #2589: a pending adoption's full snapshot state is restored, and the
         // cursor raised to its fence, before the tail replays.
-        if let Err(e) = seglog::restore_pending_reseeds_before_tail(
+        match seglog::restore_pending_reseeds_before_tail(
             shard,
             &recovery.shared.dir,
             *pid,
@@ -4932,7 +4932,10 @@ fn catch_up_read_model(read_model: &ReadModel, recovery: &seglog::MultiSegRecove
             &p_events,
             route,
         ) {
-            panic!("failed to restore an adopted snapshot on read-model shard {pid}: {e}")
+            Ok(phases) => read_model.stage_boot_phases(*pid, phases),
+            Err(e) => {
+                panic!("failed to restore an adopted snapshot on read-model shard {pid}: {e}")
+            }
         }
         match seglog::catch_up_shard(shard, base_p, &p_events, reseed_state, route) {
             Ok(tail) => read_model.stage_boot_redelivery(*pid, tail),
@@ -5327,6 +5330,10 @@ fn build_server(
     let shards = store.shards();
     let mut boot_tails: std::collections::HashMap<u64, Vec<Event>> =
         std::collections::HashMap::with_capacity(shards.len());
+    let mut boot_phases: std::collections::HashMap<
+        u64,
+        nano_server_storage::readstore::BootPhases,
+    > = std::collections::HashMap::with_capacity(shards.len());
     let mut senders: std::collections::HashMap<u64, (mpsc::Sender<ExportBatch>, Arc<AtomicU64>)> =
         std::collections::HashMap::with_capacity(shards.len());
     let mut pending: Vec<ShardChannel> = Vec::with_capacity(shards.len());
@@ -5343,6 +5350,7 @@ fn build_server(
         gauges.insert(pid, queued.clone());
         senders.insert(pid, (tx, queued.clone()));
         boot_tails.insert(pid, store.take_boot_redelivery(pid));
+        boot_phases.insert(pid, store.take_boot_phases(pid));
         pending.push((pid, shard, rx, queued));
     }
     // #2634: each partition's engine live set after replay, used (remote mode
@@ -5586,6 +5594,7 @@ fn build_server(
             );
         }
         let boot_tail = boot_tails.remove(&pid).unwrap_or_default();
+        let boot_tail_phases = boot_phases.remove(&pid).unwrap_or_default();
         let active_seed = active_seeds.remove(&pid).unwrap_or_default();
         let (sink, remote_index) = exporter_mode.build_sink(pid, shard, active_seed);
         if let Some(index) = remote_index {
@@ -5602,6 +5611,7 @@ fn build_server(
         spawn_exporter(
             pid,
             boot_tail,
+            boot_tail_phases,
             gauge_plan.apply_boot_delta,
             rx,
             sink,
@@ -6019,6 +6029,7 @@ fn retry_until_ok<T, E>(
 fn spawn_exporter(
     partition: u64,
     boot_tail: Vec<Event>,
+    boot_tail_phases: nano_server_storage::readstore::BootPhases,
     apply_boot_delta: bool,
     rx: mpsc::Receiver<ExportBatch>,
     store: Arc<dyn ProjectionSink>,
@@ -6067,7 +6078,9 @@ fn spawn_exporter(
                     retire_terminal_keys(boot.terminal_keys, retirements.as_ref(), &engine);
                 }
             };
-            let boot_now = gate.boot(boot_tail, store.as_ref());
+            // #3430 review: a pending adoption's phase applies at its fence
+            // inside the tail, after the pre-fence phase events.
+            let boot_now = gate.boot_with_phases(boot_tail, &boot_tail_phases, store.as_ref());
             deliver_boot(boot_now, &mut since_prune);
             // #2634 review: only now may the reconcile sweep inspect this
             // sink's in-flight index (it held tail-completed keys until here).
@@ -6143,10 +6156,16 @@ fn spawn_exporter(
                         inflight_saturating_add_signed(&inflight, reseed_delta);
                     }
                     // The reconcile committed: its durable restart marker is
-                    // no longer needed. A failed removal only costs one
-                    // redundant (idempotent) reconcile at the next boot.
+                    // no longer needed once the sink acknowledged its fence
+                    // (#3430 review: a remote sink's watermark may still lag,
+                    // so the marker stays for the next boot to clear). A
+                    // failed removal only costs one redundant (idempotent)
+                    // reconcile at the next boot.
                     if let Some(path) = batch.first().and_then(|b| b.reseed_pending.as_deref())
-                        && let Err(e) = seglog::clear_reseed_pending(path)
+                        && let Err(e) = seglog::clear_reseed_pending_once_acked(
+                            path,
+                            store.acknowledged_watermark(),
+                        )
                     {
                         tracing::warn!(
                             error = %e,
@@ -29596,7 +29615,8 @@ impl ServerImpl {
             FEATURE_BOUNDARY_CANCELING_LISTENERS as BCL, FEATURE_CLUSTER_VARIABLES as CV,
             FEATURE_CONFIG_DISTRIBUTION as CD, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER as DICM,
             FEATURE_DEPLOYMENT_INSTALL_FRAGMENT as DIF, FEATURE_EVENT_GATEWAY_RUNTIME as EGR,
-            FEATURE_EXPORTING_CONTROL as EC, FEATURE_FANOUT_BOUNDS as FB,
+            FEATURE_EXPORTING_CONTROL as EC, FEATURE_EXPORTING_REVISION as ER,
+            FEATURE_EXPORTING_SOFT_PAUSE as ESP, FEATURE_FANOUT_BOUNDS as FB,
             FEATURE_FANOUT_TEARDOWN_CONTINUATIONS as FTC, FEATURE_GLOBAL_LISTENERS as GL,
             FEATURE_IDENTITY as ID, FEATURE_IDENTITY_REVISION as IR,
             FEATURE_MESSAGE_BUFFERING as MB, FEATURE_MESSAGE_CORRELATION_ACK as MCA,
@@ -29614,9 +29634,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 27] = [
+        const FEATURES: [&str; 29] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EPE, IR, AST,
-            RT, RDD, RDDH, GL, FTC, BCL, EPF, CD, EC,
+            RT, RDD, RDDH, GL, FTC, BCL, EPF, CD, EC, ER, ESP,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29748,6 +29768,13 @@ impl ServerImpl {
                         // ignores it; sticky, so it survives the purge of the
                         // `SetExportingPhase` entries, a resume and restart.
                         engine.exporting_control_required(),
+                        // #3427: a retained snapshot holding a non-zero
+                        // revision is misapplied by a pre-#3427 peer.
+                        engine.exporting_revision_required(),
+                        // #3430: a retained snapshot holding a soft pause is
+                        // installed by a pre-#3430 peer without the hold and
+                        // phase-restore guarantees; sticky across a resume.
+                        engine.exporting_soft_pause_required(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
@@ -36423,7 +36450,6 @@ impl ServerImpl {
         phase: nanobpmn_engine_core::ExportingPhase,
     ) -> Result<(), (u16, String)> {
         check_exporting_phase_request(
-            phase,
             legacy_journal_in_use(),
             self.engine.partition_count() as u64,
         )?;
@@ -36439,6 +36465,11 @@ impl ServerImpl {
                 .peers
                 .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_REVISION)
                 .await
+            || (phase == nanobpmn_engine_core::ExportingPhase::SoftPaused
+                && !self
+                    .peers
+                    .all_peers_support(falcon::cluster_join::FEATURE_EXPORTING_SOFT_PAUSE)
+                    .await)
         {
             return Err((
                 503,
@@ -36519,7 +36550,6 @@ impl ServerImpl {
             // Re-checked on the node that PERSISTS the record: a forwarded
             // `ExportingPhase` frame lands here too (single funnel).
             check_exporting_phase_request(
-                phase,
                 legacy_journal_in_use(),
                 self.engine.partition_count() as u64,
             )?;
@@ -41942,26 +41972,17 @@ fn unix_millis_now() -> u64 {
 }
 
 /// Admission check for a replicated exporting-phase change (#3276), run
-/// before any partition is written and again on the persisting node.
+/// before any partition is written and again on the persisting node. It
+/// applies to every phase alike (soft pause is served since #3430).
 ///
-/// - Soft pause is refused: its "export but do not acknowledge" semantics are
-///   not yet safe against compaction and snapshot recovery (follow-ups linked
-///   from the PR), so it is a hard 503 rather than a half-working mode.
-/// - A legacy unsegmented multi-partition journal is refused, for the same
-///   reason as [`check_cluster_variable_journal_mode`]: `ExportingPhaseSet`
-///   carries no partition key, so `demux_legacy_shared_log` would route every
-///   partition's phase to partition 0 on restart.
+/// A legacy unsegmented multi-partition journal is refused, for the same
+/// reason as [`check_cluster_variable_journal_mode`]: `ExportingPhaseSet`
+/// carries no partition key, so `demux_legacy_shared_log` would route every
+/// partition's phase to partition 0 on restart.
 fn check_exporting_phase_request(
-    phase: nanobpmn_engine_core::ExportingPhase,
     legacy_journal: bool,
     partitions: u64,
 ) -> Result<(), (u16, String)> {
-    if phase == nanobpmn_engine_core::ExportingPhase::SoftPaused {
-        return Err((
-            503,
-            "soft pause (soft=true) is not supported yet: use a hard pause".to_string(),
-        ));
-    }
     if legacy_journal && partitions > 1 {
         return Err((
             503,
@@ -42769,7 +42790,7 @@ async fn main() {
                     // #2589: a pending adoption's full snapshot state is
                     // restored, and the cursor raised to its fence, before
                     // the tail replays.
-                    if let Err(e) = seglog::restore_pending_reseeds_before_tail(
+                    match seglog::restore_pending_reseeds_before_tail(
                         &shard,
                         &dir,
                         journal.partition_id(),
@@ -42777,7 +42798,10 @@ async fn main() {
                         &surviving,
                         ReadExporterCfg::from_env().tail_route(),
                     ) {
-                        panic!("failed to restore an adopted snapshot on the read model: {e}");
+                        Ok(phases) => read_model.stage_boot_phases(0, phases),
+                        Err(e) => {
+                            panic!("failed to restore an adopted snapshot on the read model: {e}")
+                        }
                     }
                     match seglog::catch_up_shard(
                         &shard,

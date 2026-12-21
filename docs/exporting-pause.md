@@ -3,6 +3,9 @@
 Nano serves the Camunda exporting control API (#3276):
 
 - `POST /v2/exporting/pause` hard-pauses exporting on every partition.
+- `POST /v2/exporting/pause?soft=true` soft-pauses it: exporters keep
+  exporting, but compaction stops at the position acknowledged when the pause
+  took effect (#3430).
 - `POST /v2/exporting/resume` resumes it.
 - `GET /v2/exporting` reports the aggregated phase across partitions
   (`MIXED` unless every partition agrees). The status is **leader-confirmed**:
@@ -16,10 +19,13 @@ With authorizations enabled, all three endpoints require `EXPORTER:PAUSE`
 including on the status read and when the gateway forwards to a partition
 leader (the check runs on the node that serves the phase).
 
-Soft pause (`?soft=true`) is refused with `503` until #3430 lands.
-
-While exporting is paused, the journal is not compacted past the position the
-exporter had acknowledged when the pause took effect.
+While exporting is paused (hard or soft), the journal is not compacted past
+the position the exporter had acknowledged when the pause took effect. The
+hold is recorded in the same transaction that reads the acknowledged position,
+so a concurrent acknowledgement cannot slip past it. A follower that adopts a
+leader's snapshot takes the phase from the adopted state, and a read model
+reprojected from the engine snapshot after a wipe restores the engine's phase,
+holding compaction at the journal floor.
 
 ## Held batches grow with the pause's duration
 

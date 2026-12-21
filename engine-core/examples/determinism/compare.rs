@@ -297,6 +297,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("identity_revision_latched", FieldRule::Exact),
     ("receive_task_latched", FieldRule::Exact),
     ("exporting_control_latched", FieldRule::Exact),
+    ("exporting_soft_pause_latched", FieldRule::Exact),
     ("usage", FieldRule::Exact),
     ("signal_subscriptions", FieldRule::EntityMap),
     ("conditional_subscriptions", FieldRule::EntityMap),

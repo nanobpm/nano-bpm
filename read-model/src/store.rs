@@ -6175,15 +6175,26 @@ impl ReadStore {
         phase: nanobpmn_engine_core::ExportingPhase,
         hold: Option<u64>,
     ) -> rusqlite::Result<()> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        Self::write_exporting_state_tx(&tx, phase, hold)?;
+        tx.commit()
+    }
+
+    /// Writes the exporting phase and hold rows of `meta` (#3276): the single
+    /// encoding shared by every writer.
+    fn write_exporting_state_tx(
+        tx: &rusqlite::Transaction<'_>,
+        phase: nanobpmn_engine_core::ExportingPhase,
+        hold: Option<u64>,
+    ) -> rusqlite::Result<()> {
         use nanobpmn_engine_core::ExportingPhase;
         let code: i64 = match phase {
             ExportingPhase::Exporting => 0,
             ExportingPhase::Paused => 1,
             ExportingPhase::SoftPaused => 2,
         };
-        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
-        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
-        let tx = conn.transaction()?;
         tx.execute(
             "INSERT OR REPLACE INTO meta (k, v) VALUES ('exporting_phase', ?1)",
             params![code],
@@ -6195,7 +6206,44 @@ impl ReadStore {
             )?,
             None => tx.execute("DELETE FROM meta WHERE k = 'exporting_hold'", [])?,
         };
-        tx.commit()
+        Ok(())
+    }
+
+    /// Enters `phase` (#3276, #3430): computes the compaction hold from the
+    /// current hold and `exported_position`
+    /// ([`nanobpmn_engine_core::next_exporting_hold`]) and records both, in ONE
+    /// transaction under the write lock that [`ReadStore::advance_exported`]
+    /// also takes. The hold is therefore installed atomically with the cursor
+    /// read it is computed from: no ack can advance the cursor (and let a
+    /// compaction pass it) between the read and the write, so a pause never
+    /// records a hold below what compaction already used.
+    pub fn record_exporting_phase_at_cursor(
+        &self,
+        phase: nanobpmn_engine_core::ExportingPhase,
+    ) -> rusqlite::Result<Option<u64>> {
+        let _write = self.write_lock.lock().unwrap_or_else(|e| e.into_inner());
+        let mut conn = self.conn.lock().unwrap_or_else(|e| e.into_inner());
+        let tx = conn.transaction()?;
+        let hold: Option<i64> = tx
+            .query_row("SELECT v FROM meta WHERE k = 'exporting_hold'", [], |r| {
+                r.get(0)
+            })
+            .optional()?;
+        let exported: Option<i64> = tx
+            .query_row(
+                "SELECT v FROM meta WHERE k = 'exported_position'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?;
+        let hold = nanobpmn_engine_core::next_exporting_hold(
+            phase,
+            hold.map(|v| v.max(0) as u64),
+            exported.unwrap_or(0).max(0) as u64,
+        );
+        Self::write_exporting_state_tx(&tx, phase, hold)?;
+        tx.commit()?;
+        Ok(hold)
     }
 
     /// Advances `exported_position` by `n` events **without** projecting them
