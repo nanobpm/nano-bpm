@@ -1456,7 +1456,6 @@ async fn create_via_rest_path(
     rest: CreateInstanceRestFields,
     placement: crate::CreatePlacement,
 ) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
-    use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
     let instruction = rest_create_instruction(
         process_definition_id,
         process_definition_key,
@@ -1468,6 +1467,17 @@ async fn create_via_rest_path(
         .create_process_instance_impl_placed(&instruction, placement, "stream")
         .await
         .map_err(|()| (500, "process instance creation failed".to_string()))?;
+    stream_create_outcome(resp)
+}
+
+/// The stream outcome for a typed REST create response: the single mapping
+/// shared by the local REST-backed create and the leader-forward fallback
+/// (`forward_create_to_leader`), so a FORBIDDEN problem riding the 500
+/// variant answers 403 on every stream create path (#2828).
+pub(crate) fn stream_create_outcome(
+    resp: crate::apis::process_instance::CreateProcessInstanceResponse,
+) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
+    use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
     let problem = rest_create_problem;
     match resp {
         Resp::Status200_TheProcessInstanceWasCreated(r) => r
@@ -9015,6 +9025,30 @@ mod reject_frame_tests {
         assert_eq!(rest_create_problem(500, p(403, "FORBIDDEN")).0, 403);
         assert_eq!(rest_create_problem(500, p(500, "INTERNAL")).0, 500);
         assert_eq!(rest_create_problem(400, p(400, "INVALID_ARGUMENT")).0, 400);
+    }
+
+    /// The leader-forward fallback and the local REST create share
+    /// `stream_create_outcome`, so a FORBIDDEN problem on the 500 variant
+    /// is 403 on both (the fallback used to hard-code 500).
+    #[test]
+    fn stream_create_outcome_keeps_forbidden_on_the_500_variant() {
+        use crate::apis::process_instance::CreateProcessInstanceResponse as Resp;
+        let p = |status: u16, title: &str| crate::models::ProblemDetail {
+            r_type: "about:blank".into(),
+            title: title.into(),
+            status,
+            detail: "d".into(),
+            instance: String::new(),
+        };
+        let forbidden =
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p(403, "FORBIDDEN"));
+        assert_eq!(
+            stream_create_outcome(forbidden),
+            Err((403, "d".to_string()))
+        );
+        let internal =
+            Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p(500, "INTERNAL"));
+        assert_eq!(stream_create_outcome(internal), Err((500, "d".to_string())));
     }
 
     /// A denied, correlated frame keeps its correlation id on the 403; only an
