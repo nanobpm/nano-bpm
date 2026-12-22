@@ -367,6 +367,17 @@ fn run_shape_with(
     variables: BTreeMap<String, Value>,
     tick: impl Fn(&mut Engine),
 ) -> (Vec<Vec<Event>>, BTreeMap<String, Value>, Engine, Vec<Event>) {
+    run_shape_full(def, budget, variables, broadcast(), tick)
+}
+
+/// [`run_shape_with`] delivering `signal` instead of the default broadcast.
+fn run_shape_full(
+    def: &ProcessDefinition,
+    budget: u64,
+    variables: BTreeMap<String, Value>,
+    signal: Command,
+    tick: impl Fn(&mut Engine),
+) -> (Vec<Vec<Event>>, BTreeMap<String, Value>, Engine, Vec<Event>) {
     let mut engine = Engine::new();
     engine.set_fanout_byte_budget(budget);
     engine.now = 1_000_000;
@@ -384,7 +395,7 @@ fn run_shape_with(
         })
         .unwrap();
     log.extend(out);
-    let mut commands = vec![engine.apply_command(broadcast()).unwrap()];
+    let mut commands = vec![engine.apply_command(signal).unwrap()];
     while let Some(key) = engine.pending_fanout_keys().first().copied() {
         tick(&mut engine);
         commands.push(
@@ -970,6 +981,30 @@ fn a_leading_dot_target_overlapping_the_payload_is_not_staged() {
     let mut io = copy_outputs();
     io.outputs.push(mapping(".k", "=blob"));
     assert_not_staged_like_unbounded(".k target", &catch_with(io));
+}
+
+/// Review finding (exact target roots): `assign_io_target` keeps whitespace
+/// in a segment, so a target ` k ` overlaps a payload key ` k ` and must not
+/// be staged; the overlap check compares the exact root, untrimmed.
+#[test]
+fn a_whitespace_target_overlapping_the_payload_is_not_staged() {
+    let mut io = copy_outputs();
+    io.outputs.push(mapping(" k ", "=blob"));
+    let def = catch_with(io);
+    let payload = || Command::BroadcastSignal {
+        signal_name: "all-clear".into(),
+        variables: vars(&[(" k ", Value::Int(1))]),
+        signal_key: None,
+    };
+    let (_, expected, _, _) = run_shape_full(&def, u64::MAX, blob(), payload(), |_| {});
+    let (commands, actual, engine, log) = run_shape_full(&def, BUDGET, blob(), payload(), |_| {});
+    assert_eq!(
+        count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })),
+        0,
+        "not staged"
+    );
+    assert_eq!(actual, expected, "the same variables");
+    assert_eq!(Engine::replay(log.iter().cloned()).state(), engine.state());
 }
 
 /// An event-based gateway owning the catch, with output mappings of its own.

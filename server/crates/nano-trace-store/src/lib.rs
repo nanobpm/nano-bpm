@@ -663,12 +663,17 @@ impl TraceStore {
 impl Inner {
     /// Folds `events` as journal positions `base + 1 ..`, under the caller's
     /// lock, so cursor and fold can never interleave with another batch.
+    /// The cursor ends at the high-water mark: a replay that overlaps already
+    /// ingested positions never rewinds it, so a later `ingest` cannot reuse
+    /// an old position.
     fn fold_from(&mut self, events: &[&Event], base: u64, now: u64) {
+        let high_water = self.position;
         self.position = base;
         for ev in events {
             self.position = self.position.saturating_add(1);
             self.apply(ev, now);
         }
+        self.position = self.position.max(high_water);
     }
 
     fn config(&self) -> TraceConfigDto {
@@ -3319,6 +3324,25 @@ mod staged_signal_output_tests {
         store.ingest_at(&[&a0, &a1, &a_commit, &b0, &b1, &b_commit], base, 1);
         let vars = current(&store, ik).unwrap();
         assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
+    }
+
+    /// An overlapping `ingest_at` replay must not rewind the cursor a later
+    /// `ingest` reads: the fresh commit keeps its own (new) position.
+    #[test]
+    fn an_overlapping_replay_never_rewinds_the_ingest_cursor() {
+        let (store, ik) = live_instance(true);
+        let (a0, a1, a_commit) = generation(ik, 10, "from-a");
+        let base = cursor(&store);
+        store.ingest(&[&a0, &a1], 1);
+        store.ingest_at(&[&a0], base, 1);
+        assert_eq!(
+            cursor(&store),
+            base + 2,
+            "the cursor keeps its high-water mark"
+        );
+        store.ingest(&[&a_commit], 1);
+        let vars = current(&store, ik).expect("the fresh commit is published");
+        assert_eq!(vars.get("v"), Some(&Value::Str("from-a".into())));
     }
 
     /// Signal keys are monotonic only per partition, so a later broadcast

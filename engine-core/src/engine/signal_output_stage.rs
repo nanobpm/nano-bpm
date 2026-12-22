@@ -473,7 +473,7 @@ impl Engine {
             // (`.k` writes `k`); an unparseable target is never staged.
             super::resolve::io_target_segments(&m.target)
                 .first()
-                .is_none_or(|root| payload.contains_key(root.trim()))
+                .is_none_or(|root| payload.contains_key(*root))
         });
         if overlaps {
             return None;
