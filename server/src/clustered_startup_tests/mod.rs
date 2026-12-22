@@ -19030,10 +19030,12 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // latch, the #2906 ad-hoc script tools latch, the #3049 fan-out
     // teardown continuations latch, the boundary canceling-listeners
     // latch and the #3698 scope-teardown stages latch, so all are
-    // required too.
+    // required too. The #3927 transport latches the subscription
+    // process-id envelope for entries it replicates with the envelope bit.
     assert_eq!(
         n0.required_cluster_features().await,
         Some(vec![
+            nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
             F,
             nano_falcon_protocol::cluster_join::FEATURE_MESSAGE_CORRELATION_ACK,
             nano_falcon_protocol::cluster_join::FEATURE_EVENT_GATEWAY_RUNTIME,
