@@ -61,7 +61,9 @@ async fn a_member_lacking_subscription_process_id_is_refused_a_latched_snapshot(
         .await
         .expect("latch the leader's state");
     assert_eq!(
-        n0.required_cluster_features().await.map(|f| f.contains(&SPI)),
+        n0.required_cluster_features()
+            .await
+            .map(|f| f.contains(&SPI)),
         Some(true),
         "the latched state requires subscription-process-id-v1"
     );
@@ -77,7 +79,12 @@ async fn a_member_lacking_subscription_process_id_is_refused_a_latched_snapshot(
         .last_applied
         .map(|l| l.index)
         .expect("p0 applied");
-    leader.raft.trigger().snapshot().await.expect("trigger snapshot");
+    leader
+        .raft
+        .trigger()
+        .snapshot()
+        .await
+        .expect("trigger snapshot");
     let snap = leader
         .raft
         .wait(Some(std::time::Duration::from_secs(30)))
@@ -132,7 +139,10 @@ async fn a_member_lacking_subscription_process_id_is_refused_a_latched_snapshot(
         );
         tokio::time::sleep(std::time::Duration::from_millis(20)).await;
     }
-    assert!(!latched(&n2).await, "the legacy member holds no latched state");
+    assert!(
+        !latched(&n2).await,
+        "the legacy member holds no latched state"
+    );
     assert!(
         installed_snapshot(&n2).is_none_or(|i| i < snap),
         "a member lacking {SPI} installed the latched snapshot"
@@ -168,8 +178,18 @@ async fn a_member_lacking_subscription_process_id_is_refused_a_latched_snapshot(
         latched(&n2).await,
         "the installed snapshot carries the subscription process id latch"
     );
+    // The installer re-derives its requirements once the InstallSnapshot
+    // RPC returns (after the metrics above publish), so poll briefly.
+    let mut required = false;
+    for _ in 0..250 {
+        if n2.peers.requires_feature(SPI) {
+            required = true;
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
     assert!(
-        n2.peers.requires_feature(SPI),
+        required,
         "the installer now requires {SPI} from its own peers"
     );
 
