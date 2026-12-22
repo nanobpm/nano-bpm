@@ -281,6 +281,82 @@ fn correlation_snapshots(
     Ok(out)
 }
 
+/// The deployed definitions among `keys`, batched on the definition shards'
+/// read connections (#3883: never a full definition load under the writer
+/// lock). A key with no deployed definition is absent, so callers keep
+/// their missing-definition fallback.
+fn definitions_by_key(
+    store: &readstore::ReadModel,
+    keys: impl IntoIterator<Item = u64>,
+) -> Result<std::collections::HashMap<u64, readstore::ProcessDefinitionRow>, NarrowFilter> {
+    let unique: Vec<u64> = keys
+        .into_iter()
+        .collect::<std::collections::BTreeSet<u64>>()
+        .into_iter()
+        .collect();
+    if unique.is_empty() {
+        return Ok(std::collections::HashMap::new());
+    }
+    Ok(store
+        .process_definitions_by_keys(&unique)
+        .map_err(narrow)?
+        .into_iter()
+        .map(|d| (d.key, d))
+        .collect())
+}
+
+/// The definitions referenced by correlations: each consumption-time
+/// snapshot key (#2045) and each owning instance's current definition key.
+/// Unparseable keys reference nothing (they fall back like a missing one).
+fn correlation_definitions<'a>(
+    store: &readstore::ReadModel,
+    snapshots: impl IntoIterator<Item = &'a String>,
+    instances: impl IntoIterator<Item = &'a readstore::ProcessInstanceRow>,
+) -> Result<std::collections::HashMap<u64, readstore::ProcessDefinitionRow>, NarrowFilter> {
+    definitions_by_key(
+        store,
+        snapshots
+            .into_iter()
+            .filter_map(|k| k.parse::<u64>().ok())
+            .chain(
+                instances
+                    .into_iter()
+                    .filter_map(|i| i.process_definition_key.parse::<u64>().ok()),
+            ),
+    )
+}
+
+/// The subset of `keys` that are open subscriptions on any shard, by keyed
+/// lookup on the read connections (#3883: a `CORRELATED`-only search checks
+/// open membership instead of spending its budget on open rows).
+fn open_subscription_keys(
+    store: &readstore::ReadModel,
+    keys: &[u64],
+) -> Result<std::collections::HashSet<u64>, NarrowFilter> {
+    let mut out = std::collections::HashSet::new();
+    if keys.is_empty() {
+        return Ok(out);
+    }
+    for (_, shard) in store.shards() {
+        out.extend(
+            shard
+                .with_read_conn(|c| layer::open_subscription_keys(c, keys))
+                .map_err(narrow)?,
+        );
+    }
+    Ok(out)
+}
+
+/// How [`ServerImpl::settled_history`] decides that a subscription is still
+/// open (and so not `CORRELATED`).
+enum OpenMembership<'a> {
+    /// The open rows were read under the same pins: this is their key set.
+    Read(&'a std::collections::HashSet<u64>),
+    /// The open rows were not read (the state filter excludes `CREATED`):
+    /// look each history candidate up by key.
+    Lookup,
+}
+
 impl ServerImpl {
     /// The retained message subscriptions (instance-scoped `PROCESS_EVENT` and
     /// definition-scoped `START_EVENT` rows) matching a Zeebe
@@ -337,9 +413,23 @@ impl ServerImpl {
                 query::match_message_subscription_type(&f.message_subscription_type, &t.to_string())
             })
         };
+        let wants_state = |s: models::MessageSubscriptionStateEnum| {
+            filter.is_none_or(|f| {
+                query::match_message_subscription_state(
+                    &f.message_subscription_state,
+                    &s.to_string(),
+                )
+            })
+        };
+        // Open and start rows are all `CREATED`: a state filter excluding it
+        // skips both reads (the same matcher the row filter below applies,
+        // so skipping is exact), and the settled history checks open
+        // membership by key instead (#3883).
+        let wants_created = wants_state(models::MessageSubscriptionStateEnum::Created);
         let wants_process_events = wants_type(models::MessageSubscriptionTypeEnum::ProcessEvent);
-        let wants_start_events = wants_type(models::MessageSubscriptionTypeEnum::StartEvent);
-        let pinned = if wants_process_events {
+        let wants_start_events =
+            wants_created && wants_type(models::MessageSubscriptionTypeEnum::StartEvent);
+        let pinned = if wants_process_events && wants_created {
             pushed.predicates("messageSubscriptionKey", false)
         } else {
             None
@@ -358,19 +448,36 @@ impl ServerImpl {
                 subs
             }
         };
+        // START_EVENT rows (#1499): a budgeted read-connection read per
+        // shard with the `messageName` filter pushed into SQL (#3883).
         let start_subs = if wants_start_events {
-            self.store.message_start_subscriptions()
+            let mut start = Vec::new();
+            for (_, shard) in self.store.shards() {
+                start.extend(
+                    shard
+                        .with_read_conn(|c| {
+                            layer::message_start_subscriptions(
+                                c,
+                                pushed.message_name.as_deref(),
+                                budget,
+                            )
+                        })
+                        .map_err(narrow)?,
+                );
+            }
+            start
         } else {
             Vec::new()
         };
 
         // Resolve process-definition attributes by joining to the owning instance
         // (PROCESS_EVENT rows, looked up by key) or directly to the deployed
-        // definition (START_EVENT rows).
+        // definition (START_EVENT rows, only the referenced keys).
         let instances = instances_by_key(&self.store, subs.iter().map(|s| s.instance_key))?;
-        let definitions = self.store.process_definitions();
-        let by_definition_key: std::collections::HashMap<u64, &readstore::ProcessDefinitionRow> =
-            definitions.iter().map(|d| (d.key, d)).collect();
+        let by_definition_key = definitions_by_key(
+            &self.store,
+            start_subs.iter().map(|s| s.process_definition_key),
+        )?;
 
         let type_str = msg_sub_type_str;
         // Every open subscription key, collected BEFORE the instance join drops
@@ -416,14 +523,14 @@ impl ServerImpl {
         // history scan reads every correlation and definition snapshot.
         let wants_history = history == SubscriptionHistory::Include
             && wants_process_events
-            && filter.is_none_or(|f| {
-                query::match_message_subscription_state(
-                    &f.message_subscription_state,
-                    &models::MessageSubscriptionStateEnum::Correlated.to_string(),
-                )
-            });
+            && wants_state(models::MessageSubscriptionStateEnum::Correlated);
         if wants_history {
-            let history = self.settled_history(&pushed, &open_keys, &definitions, budget)?;
+            let membership = if wants_created {
+                OpenMembership::Read(&open_keys)
+            } else {
+                OpenMembership::Lookup
+            };
+            let history = self.settled_history(&pushed, membership, budget)?;
             entries.extend(history);
         }
 
@@ -556,23 +663,29 @@ impl ServerImpl {
     fn settled_history(
         &self,
         pushed: &Pushed,
-        open_keys: &std::collections::HashSet<u64>,
-        definitions: &[readstore::ProcessDefinitionRow],
+        membership: OpenMembership<'_>,
         budget: usize,
     ) -> Result<Vec<MsgSubEntry>, NarrowFilter> {
-        let definition_ids: std::collections::HashMap<String, &str> = definitions
-            .iter()
-            .map(|d| (d.key.to_string(), d.process_id.as_str()))
-            .collect();
-        let versions: std::collections::HashMap<String, i32> = definitions
-            .iter()
-            .map(|d| (d.key.to_string(), d.version))
-            .collect();
+        let rows = self.correlation_rows(pushed, false, budget, true)?;
+        let looked_up;
+        let open_keys = match membership {
+            OpenMembership::Read(keys) => keys,
+            OpenMembership::Lookup => {
+                let candidates: Vec<u64> = rows
+                    .iter()
+                    .map(|r| r.subscription_key)
+                    .collect::<std::collections::BTreeSet<u64>>()
+                    .into_iter()
+                    .collect();
+                looked_up = open_subscription_keys(&self.store, &candidates)?;
+                &looked_up
+            }
+        };
         let mut latest: std::collections::BTreeMap<
             u64,
             readstore::CorrelatedMessageSubscriptionRow,
         > = std::collections::BTreeMap::new();
-        for row in self.correlation_rows(pushed, false, budget, true)? {
+        for row in rows {
             if row.element_instance_key == 0 || open_keys.contains(&row.subscription_key) {
                 continue;
             }
@@ -591,6 +704,16 @@ impl ServerImpl {
                 .values()
                 .map(|r| (r.instance_key, r.message_key, r.subscription_key)),
         )?;
+        let definitions =
+            correlation_definitions(&self.store, snapshots.values(), instances.values())?;
+        let definition_ids: std::collections::HashMap<String, &str> = definitions
+            .values()
+            .map(|d| (d.key.to_string(), d.process_id.as_str()))
+            .collect();
+        let versions: std::collections::HashMap<String, i32> = definitions
+            .values()
+            .map(|d| (d.key.to_string(), d.version))
+            .collect();
         let mut out = Vec::with_capacity(latest.len());
         for row in latest.into_values() {
             let Some(inst) = instances.get(&row.instance_key) else {
@@ -824,9 +947,13 @@ impl ServerImpl {
             Ok(l) => l,
             Err(n) => return Ok(narrow_response!(n, Resp)),
         };
-        let definitions = self.store.process_definitions();
+        let definitions =
+            match correlation_definitions(&self.store, snapshots.values(), instances.values()) {
+                Ok(d) => d,
+                Err(n) => return Ok(narrow_response!(n, Resp)),
+            };
         let definition_ids: std::collections::HashMap<String, &str> = definitions
-            .iter()
+            .values()
             .map(|d| (d.key.to_string(), d.process_id.as_str()))
             .collect();
 

@@ -9940,9 +9940,11 @@ macro_rules! process_definition_select {
     };
 }
 /// One version by key.
+/// The process-definition select (with `is_latest`), aliased `pd`.
+pub(crate) const PROCESS_DEFINITION_SELECT_SQL: &str = process_definition_select!();
 const PROCESS_DEFINITION_BY_KEY_SQL: &str =
     concat!(process_definition_select!(), " WHERE key = ?1");
-fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefinitionRow> {
+pub(crate) fn map_process_definition(r: &rusqlite::Row) -> rusqlite::Result<ProcessDefinitionRow> {
     Ok(ProcessDefinitionRow {
         key: r.get::<_, i64>(0)? as Key,
         process_id: r.get(1)?,
@@ -10246,10 +10248,10 @@ pub fn message_start_subscription_key(process_definition_key: Key, message_name:
 }
 
 /// Column list for `message_start_subscriptions` selects.
-const MESSAGE_START_SUBSCRIPTION_COLS: &str = "message_name, process_definition_key, process_id, \
+pub(crate) const MESSAGE_START_SUBSCRIPTION_COLS: &str = "message_name, process_definition_key, process_id, \
      start_element_id, tool_name, tool_properties, created_at_ms";
 
-fn map_message_start_subscription(
+pub(crate) fn map_message_start_subscription(
     r: &rusqlite::Row,
 ) -> rusqlite::Result<MessageStartSubscriptionRow> {
     let message_name: String = r.get(0)?;
