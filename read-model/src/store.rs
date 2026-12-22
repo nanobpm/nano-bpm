@@ -3036,30 +3036,35 @@ fn deletion_tombstones(conn: &Connection) -> rusqlite::Result<Vec<i64>> {
     rows.collect()
 }
 
-/// Rewrites incident `created_at_ms` values a pre-saturation build stored as a
+/// Rewrites `created_at_ms` values a pre-saturation build stored as a
 /// wrapped negative `i64` (a `u64` past `i64::MAX` cast with `as`) to the value
-/// a current insert saturates to (`i64::MAX`). The row mapper clamps a
-/// negative value to 0 while SQL orders it below 0, so a legacy row would make
-/// `creationTime` cursors disagree with stored order and repeat a page.
+/// a current insert saturates to (`i64::MAX`), in every table whose search
+/// sorts on it (`incidents`, `user_tasks`). The row mapper clamps a negative
+/// value to 0 while SQL orders it below 0, so a legacy row would make
+/// creation-time cursors disagree with stored order and repeat a page.
 /// Idempotent and runs on every open, so an already-current database that a
 /// legacy build wrote is healed too.
-fn normalize_legacy_incident_timestamps(conn: &Connection) -> rusqlite::Result<()> {
-    if !table_exists(conn, "incidents")? {
-        return Ok(());
-    }
-    let has_col = conn
-        .query_row(
-            "SELECT 1 FROM pragma_table_info('incidents') WHERE name = 'created_at_ms'",
-            [],
-            |_| Ok(()),
-        )
-        .optional()?
-        .is_some();
-    if has_col {
-        conn.execute(
-            "UPDATE incidents SET created_at_ms = ?1 WHERE created_at_ms < 0",
-            params![i64::MAX],
-        )?;
+fn normalize_legacy_created_timestamps(conn: &Connection) -> rusqlite::Result<()> {
+    for table in ["incidents", "user_tasks"] {
+        if !table_exists(conn, table)? {
+            continue;
+        }
+        let has_col = conn
+            .query_row(
+                &format!(
+                    "SELECT 1 FROM pragma_table_info('{table}') WHERE name = 'created_at_ms'"
+                ),
+                [],
+                |_| Ok(()),
+            )
+            .optional()?
+            .is_some();
+        if has_col {
+            conn.execute(
+                &format!("UPDATE {table} SET created_at_ms = ?1 WHERE created_at_ms < 0"),
+                params![i64::MAX],
+            )?;
+        }
     }
     Ok(())
 }
@@ -5913,7 +5918,7 @@ impl ReadStore {
                 set_instance_history_deletion_boundary(conn, nb)?;
             }
         }
-        normalize_legacy_incident_timestamps(conn)?;
+        normalize_legacy_created_timestamps(conn)?;
         if stored_version == Some(SCHEMA_VERSION) {
             return Ok(());
         }
@@ -9701,6 +9706,12 @@ impl ReadStore {
     pub fn incidents_matching(&self, pushdown: &RowPushdown) -> Vec<IncidentRow> {
         self.rows_matching(PushdownTable::Incidents, pushdown, map_incident)
     }
+
+    /// The user-task rows admitted by `pushdown`: `keys` → primary key,
+    /// `instance_keys` → `idx_user_tasks_instance`. Superset-safe.
+    pub fn user_tasks_matching(&self, pushdown: &RowPushdown) -> Vec<UserTaskRow> {
+        self.rows_matching(PushdownTable::UserTasks, pushdown, map_user_task)
+    }
 }
 
 /// Above this many `$in` values a pushdown predicate is skipped (left to the
@@ -9797,6 +9808,7 @@ pub enum PushdownTable {
     ElementInstances,
     Jobs,
     Incidents,
+    UserTasks,
 }
 
 impl PushdownTable {
@@ -9832,6 +9844,13 @@ impl PushdownTable {
             PushdownTable::Incidents => (
                 "incidents",
                 INCIDENT_COLS,
+                "key",
+                Some("instance_key"),
+                None,
+            ),
+            PushdownTable::UserTasks => (
+                "user_tasks",
+                USER_TASK_COLS,
                 "key",
                 Some("instance_key"),
                 None,
@@ -12660,7 +12679,8 @@ fn project_engine_state_rows(
                 ut.due_date.as_ref(),
                 ut.follow_up_date.as_ref(),
                 ut.priority,
-                ut.created_at as i64,
+                // Saturate (see `normalize_legacy_created_timestamps`).
+                i64::try_from(ut.created_at).unwrap_or(i64::MAX),
                 def_id,
                 def_key,
                 version,
@@ -15405,7 +15425,7 @@ fn project_event(
                     due_date,
                     follow_up_date,
                     *priority,
-                    *created_at as i64,
+                    i64::try_from(*created_at).unwrap_or(i64::MAX),
                     def_id,
                     def_key,
                     version,
@@ -17429,6 +17449,34 @@ pub(crate) mod writability_tests {
         let conn = store.conn.lock().unwrap();
         let rows: Vec<(i64, i64)> = conn
             .prepare("SELECT key, created_at_ms FROM incidents ORDER BY key")
+            .unwrap()
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+            .unwrap()
+            .collect::<Result<_, _>>()
+            .unwrap();
+        assert_eq!(rows, vec![(1, 0), (2, i64::MAX)]);
+    }
+
+    /// The same saturation for `user_tasks.created_at_ms` (the
+    /// `searchUserTasks` `creationDate` sort, #3878).
+    #[test]
+    fn reopen_normalizes_legacy_negative_user_task_timestamps() {
+        let path = scratch_db();
+        {
+            let store = ReadStore::open(Some(&path)).expect("fresh open");
+            let conn = store.conn.lock().unwrap();
+            conn.execute_batch(
+                "INSERT INTO user_tasks (key, instance_key, element_instance_key, element_id, \
+                 state, created_at_ms, process_definition_id, process_definition_key, \
+                 process_definition_version) VALUES (1, 10, 11, 'a', 0, 0, 'p', '1', 1), \
+                 (2, 10, 12, 'b', 0, -1, 'p', '1', 1);",
+            )
+            .unwrap();
+        }
+        let store = ReadStore::open(Some(&path)).expect("legacy reopen");
+        let conn = store.conn.lock().unwrap();
+        let rows: Vec<(i64, i64)> = conn
+            .prepare("SELECT key, created_at_ms FROM user_tasks ORDER BY key")
             .unwrap()
             .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
             .unwrap()
