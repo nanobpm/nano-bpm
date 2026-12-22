@@ -12489,9 +12489,8 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
         log_id: lid(index),
         payload,
     };
-    // Node 0 may start elections of its own while no AppendEntries reaches
-    // it; the leader's vote always outranks node 0's current one, so an
-    // election timeout cannot make the test depend on timing.
+    // Elections are disabled below, so node 0 cannot elect itself and commit
+    // the final entry early.
     let send = |raft: openraft::Raft<RaftConfig>,
                 sender: NodeId,
                 prev: Option<u64>,
@@ -12528,6 +12527,10 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
         )
     };
     let log_dir = unique_log_dir("handoff-restart");
+    // A sole effective voter `[0]` would elect itself at once and commit the
+    // final entry before the assertions; disable elections from construction
+    // for both boots (the test runs on a current-thread runtime).
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(true));
 
     // Boot 1: node 0 follows node 1's group, commits the joint configuration
     // of the hand-off, snapshots it, and appends the final `[0]` entry
@@ -12627,5 +12630,6 @@ async fn interrupted_hand_off_commits_after_a_restart_from_snapshot() {
         tokio::time::sleep(std::time::Duration::from_millis(10)).await;
     }
     part.raft.shutdown().await.ok();
+    super::partition::TEST_DISABLE_ELECTIONS.with(|f| f.set(false));
     let _ = std::fs::remove_dir_all(&log_dir);
 }
