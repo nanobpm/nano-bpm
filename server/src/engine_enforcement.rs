@@ -66,6 +66,23 @@ pub fn decide(desired: bool, observed: Observed) -> Step {
     }
 }
 
+/// Classifies a failed enabling submission (#4091). `status` is the HTTP
+/// status of the refusal; `no_administrator` is, for a guard refusal (409),
+/// whether a follow-up read saw no administrator and enforcement still off
+/// (`None` when that read failed or was not taken). `Ok` is the step to
+/// report; `Err(retryable)` is a failure. A 409 guard refusal is
+/// state-dependent, so it is always retryable: the administrator may be
+/// restored before the follow-up read, or that read may fail transiently.
+pub fn classify_enable_failure(status: u16, no_administrator: Option<bool>) -> Result<Step, bool> {
+    if status == 409 {
+        return match no_administrator {
+            Some(true) => Ok(Step::NoAdministrator),
+            _ => Err(true),
+        };
+    }
+    Err(crate::identity_init::bootstrap_retryable(status))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,5 +134,19 @@ mod tests {
                 multi_tenancy_checks_enabled: true,
             })
         );
+    }
+
+    #[test]
+    fn a_guard_refusal_is_always_retryable() {
+        assert_eq!(
+            classify_enable_failure(409, Some(true)),
+            Ok(Step::NoAdministrator)
+        );
+        // Administrator restored before the follow-up read.
+        assert_eq!(classify_enable_failure(409, Some(false)), Err(true));
+        // Follow-up read failed transiently.
+        assert_eq!(classify_enable_failure(409, None), Err(true));
+        assert_eq!(classify_enable_failure(503, None), Err(true));
+        assert_eq!(classify_enable_failure(400, None), Err(false));
     }
 }

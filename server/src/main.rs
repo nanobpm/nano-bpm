@@ -14875,8 +14875,7 @@ impl ServerImpl {
                                     && instance.is_none()
                                     && completed.is_empty())
                                     || (buffering.synchronous_correlation
-                                        && (is_definite_rejection(res.status)
-                                            || res.status == 403)
+                                        && is_definite_rejection(res.status)
                                         && instance.is_none()
                                         && !correlated
                                         && !ambiguous) =>
@@ -18071,11 +18070,7 @@ impl ServerImpl {
                 ))
             }
             ForwardCreateOutcome::Error(status, detail) => {
-                Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                    "Peer error",
-                    status,
-                    detail,
-                ))
+                create_failure("Peer error", status, detail)
             }
         }
     }
@@ -18137,6 +18132,9 @@ impl ServerImpl {
             // A business-ID uniqueness conflict is deterministic: preserve the
             // 409 end to end, never collapse it into a 500 (#1981 review).
             Ok(r) if r.status == 409 => ForwardCreateOutcome::Conflict409(peer_detail(&r)),
+            // An engine authorization rejection is deterministic: keep its 403
+            // (#3954), never collapse it into a 500.
+            Ok(r) if r.status == 403 => ForwardCreateOutcome::Error(403, peer_detail(&r)),
             // The peer self-protected and shed this create back for rerouting
             // (ADR 0014): a 503 tagged with the placement-shed marker.
             Ok(r) if r.status == 503 => {
@@ -18319,13 +18317,7 @@ impl ServerImpl {
                     )));
                 }
                 ForwardCreateOutcome::Error(status, detail) => {
-                    return Some(
-                        Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(problem(
-                            "Peer error",
-                            status,
-                            detail,
-                        )),
-                    );
+                    return Some(create_failure("Peer error", status, detail));
                 }
                 // Rerouteable: the owner shed (saturated) or was unreachable.
                 ForwardCreateOutcome::Shed(_) | ForwardCreateOutcome::Unreachable(_) => {
@@ -18443,6 +18435,10 @@ impl ServerImpl {
                         peer_detail(&r),
                     ));
                 }
+                // Deterministic authorization rejection (#3954): do not retry.
+                Ok(r) if r.status == 403 => {
+                    return create_failure("Peer error", 403, peer_detail(&r));
+                }
                 Ok(r) if r.status == 409 => {
                     return Resp::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(
                         rejection(ProblemKind::InvalidState, peer_detail(&r)),
@@ -18538,6 +18534,17 @@ impl ServerImpl {
                 return Ok(Resp::Status409_AMessageWithTheSameMessageIdIsStillBuffered(
                     rejection(ProblemKind::AlreadyExists, detail),
                 ));
+            }
+            // The engine's authorization refusal (#4084). No typed 403
+            // variant: the FORBIDDEN problem in the 500 variant is answered
+            // as 403 by the `engine_forbidden` layer (#2828).
+            Err(CorrelateError::Rejected(403, detail)) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
+                        detail,
+                    )),
+                );
             }
             // A definite refusal by a partition that applied nothing (#2609).
             Err(CorrelateError::Rejected(_, detail)) => {
@@ -18671,7 +18678,18 @@ impl ServerImpl {
             // the unknown outcome without advising one (mirrors the create
             // path, #1582).
             // A definite refusal applied nothing anywhere (#2609).
-            SignalBroadcastReply::Rejected(detail) => {
+            // The engine's authorization refusal (#4084): no typed 403
+            // variant, so the FORBIDDEN problem rides the 500 variant and the
+            // `engine_forbidden` layer answers it as 403 (#2828).
+            SignalBroadcastReply::Rejected(403, detail) => {
+                return Ok(
+                    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(rejection(
+                        ProblemKind::Forbidden,
+                        detail,
+                    )),
+                );
+            }
+            SignalBroadcastReply::Rejected(_, detail) => {
                 return Ok(Resp::Status400_TheProvidedDataIsNotValid(rejection(
                     ProblemKind::InvalidArgument,
                     detail,
@@ -23741,8 +23759,10 @@ impl ServerImpl {
         command: &nanobpmn_engine_core::identity::IdentityCommand,
     ) -> Result<(), (u16, String)> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE, FEATURE_IDENTITY,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE, FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
+            FEATURE_IDENTITY,
         };
+        use nanobpmn_engine_core::identity::IdentityCommand as I;
         if !self.peers.all_peers_support(FEATURE_IDENTITY).await {
             return Err((
                 503,
@@ -23753,7 +23773,7 @@ impl ServerImpl {
         }
         if matches!(
             command,
-            nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(_)
+            I::SetEnforcementPolicy(_) | I::SetEnforcementPolicyGuarded { .. }
         ) && !self
             .peers
             .all_peers_support(FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE)
@@ -23763,6 +23783,20 @@ impl ServerImpl {
                 503,
                 "authorization enforcement policy unavailable: a peer does not support it yet \
                  (rolling upgrade in progress) or is unreachable"
+                    .to_string(),
+            ));
+        }
+        // #4091: an older peer cannot decode the guarded form.
+        if matches!(command, I::SetEnforcementPolicyGuarded { .. })
+            && !self
+                .peers
+                .all_peers_support(FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD)
+                .await
+        {
+            return Err((
+                503,
+                "guarded authorization enforcement policy unavailable: a peer does not support \
+                 it yet (rolling upgrade in progress) or is unreachable"
                     .to_string(),
             ));
         }
@@ -23913,18 +23947,35 @@ impl ServerImpl {
             .map_err(|d| (true, d))?;
         let step = engine_enforcement::decide(desired, observed);
         if let engine_enforcement::Step::Enable(policy) = step {
-            // The rolling-upgrade gate (#3958) refuses 503 while a peer
-            // lacks the policy: retryable, so start-up waits rather than fails.
-            self.apply_identity_command(
-                nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(policy),
-            )
-            .await
-            .map_err(|(status, detail, _)| {
-                (
-                    identity_init::bootstrap_retryable(status),
-                    format!("{status}: {detail}"),
+            // The guarded form (#4091): the engine re-checks for a reachable
+            // administrator on the state it applies the change to, so a
+            // revocation racing this pass can never enable enforcement
+            // nobody can administer. The rolling-upgrade gates (#3958,
+            // #4091) refuse 503 while a peer lacks it: retryable, so start-up
+            // waits rather than fails.
+            let outcome = self
+                .apply_identity_command(
+                    nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicyGuarded {
+                        policy,
+                        forwarded_claims: crate::security_gate::forwarded_token_claims(),
+                    },
                 )
-            })?;
+                .await;
+            if let Err((status, detail, _)) = outcome {
+                // A guard refusal (409) is state-dependent: re-read to tell a
+                // missing administrator apart, but whatever that read says it
+                // stays retryable (#4091 review), so the loop never exits on it.
+                let no_admin = if status == 409 {
+                    self.observe_engine_enforcement()
+                        .await
+                        .ok()
+                        .map(|o| !o.has_administrator && !o.current.authorizations_enabled)
+                } else {
+                    None
+                };
+                return engine_enforcement::classify_enable_failure(status, no_admin)
+                    .map_err(|retryable| (retryable, format!("{status}: {detail}")));
+            }
         }
         Ok(step)
     }
@@ -34982,9 +35033,7 @@ impl ServerImpl {
                     ));
                 }
                 Err((status, message)) => {
-                    return Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
-                        problem("Internal error", status, message),
-                    );
+                    return create_failure("Internal error", status, message);
                 }
             };
 
@@ -35222,7 +35271,6 @@ impl ServerImpl {
         by_key: Option<String>,
         variables: std::collections::BTreeMap<String, Value>,
     ) -> Result<(nanobpmn_engine_core::Key, bool), (u16, String)> {
-        use apis::process_instance::CreateProcessInstanceResponse as R;
         let wire_vars = if variables.is_empty() {
             None
         } else {
@@ -35233,7 +35281,7 @@ impl ServerImpl {
                     .collect(),
             )
         };
-        match self
+        let resp = self
             .forward_create_bounded(
                 by_id,
                 by_key,
@@ -35245,22 +35293,8 @@ impl ServerImpl {
                 None,
                 "stream",
             )
-            .await
-        {
-            R::Status200_TheProcessInstanceWasCreated(result) => result
-                .process_instance_key
-                .0
-                .parse::<u64>()
-                .map(|key| (key, result.process_completed))
-                .map_err(|_| (500, "peer returned a non-numeric instance key".to_string())),
-            R::Status400_TheProvidedDataIsNotValid(p) => Err((400, p.detail)),
-            R::Status409_TheProcessInstanceCreationWasRejectedDueToABusinessIDUniquenessConflict(p) => {
-                Err((409, p.detail))
-            }
-            R::Status503_TheServiceIsCurrentlyUnavailable(p) => Err((503, p.detail)),
-            R::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(p) => Err((500, p.detail)),
-            _ => Err((500, "unexpected peer create response".to_string())),
-        }
+            .await;
+        crate::falcon::stream_create_outcome(resp)
     }
 
     /// The Raft job-mutation path (experimental): replicate `command` through the
@@ -40820,6 +40854,25 @@ fn peer_detail(res: &crate::peer::PeerResult) -> String {
 /// 503, and reroutes the create to another owner instead of failing the client.
 const PLACEMENT_SHED_MARKER: &str = "PLACEMENT_SHED:";
 
+/// The create response for a terminal create failure with `status`: an engine
+/// authorization rejection (`403`, from a local Raft apply or a peer) keeps
+/// the engine's `FORBIDDEN` problem, which [`engine_forbidden`] answers with
+/// 403 (#3954); anything else is a `500` titled `title`. Every create failure
+/// arm goes through here, so none can drop the 403 again.
+fn create_failure(
+    title: &str,
+    status: u16,
+    detail: String,
+) -> apis::process_instance::CreateProcessInstanceResponse {
+    use apis::process_instance::CreateProcessInstanceResponse as Resp;
+    let body = if status == ProblemKind::Forbidden.status() {
+        rejection(ProblemKind::Forbidden, detail)
+    } else {
+        problem(title, status, detail)
+    };
+    Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(body)
+}
+
 /// Classification of a forwarded-create attempt (ADR 0014). Lets the ingress
 /// reroute loop distinguish a rerouteable **placement shed** / unreachable owner
 /// from a terminal success, client rejection, or peer error.
@@ -41611,8 +41664,9 @@ enum SignalBroadcastReply {
     /// so none is advised (500).
     Unknown,
     /// Definitely refused before applying anywhere (#2609): the rejection's
-    /// detail, answered as a 400 — never as an unknown outcome.
-    Rejected(String),
+    /// status and detail, answered as a 400 (403 for an authorization
+    /// refusal, #4084) — never as an unknown outcome.
+    Rejected(u16, String),
 }
 
 impl SignalBroadcastOutcome {
@@ -41621,7 +41675,7 @@ impl SignalBroadcastOutcome {
             (Some(key), _, _) => SignalBroadcastReply::Delivered(key),
             // Another partition may still have committed: unknown wins.
             (None, true, _) => SignalBroadcastReply::Unknown,
-            (None, false, Some((_, detail))) => SignalBroadcastReply::Rejected(detail),
+            (None, false, Some((status, detail))) => SignalBroadcastReply::Rejected(status, detail),
             (None, false, None) => SignalBroadcastReply::NotDelivered,
         }
     }
@@ -48203,17 +48257,23 @@ fn buffered_deadline_of(events: &[Event]) -> Option<u64> {
 /// task) may have committed. The same split [`RouteAttempt::from_status`]
 /// makes for routed follow-ups.
 ///
-/// Only 400 (invalid data) and 409 (a duplicate/conflict) qualify — exactly
-/// the statuses the fan-out callers map a rejection to. Any other 4xx is NOT
-/// definite: 408/429 are transient back-pressure (falcon answers 429 when the
-/// submission window or await cap is exhausted) and must stay retryable, and
-/// a 403/404 from a peer is a routing/auth fault, not "invalid data".
+/// Only 400 (invalid data), 403 (the engine's authorization refusal, #4084)
+/// and 409 (a duplicate/conflict) qualify — exactly the statuses the fan-out
+/// callers map a rejection to. Any other 4xx is NOT definite: 408/429 are
+/// transient back-pressure (falcon answers 429 when the submission window or
+/// await cap is exhausted) and must stay retryable, and a 404 from a peer is
+/// a routing fault, not "invalid data".
 fn is_definite_rejection(status: u16) -> bool {
-    matches!(status, 400 | 409)
+    // 403: the engine's authorization refusal (`AuthorizationRejected`),
+    // decided before anything applied (#4084) — never a retryable 503.
+    matches!(status, 400 | 403 | 409)
 }
 
 #[cfg(test)]
 mod definite_rejection_tests;
+
+#[cfg(test)]
+mod publication_authz_403_tests;
 
 #[cfg(test)]
 mod keyed_continuation_scope_tests;
@@ -48296,11 +48356,9 @@ where
                 out.events.extend(events)
             }
             RoutedApply::NotHere => {}
-            // A synchronous correlation's 403 (#3454) is the engine's
-            // authorization refusal, decided before anything applied.
-            RoutedApply::Failed(status, message)
-                if is_definite_rejection(status) || (reauthorize_each && status == 403) =>
-            {
+            // A 403 (#3454, #4084) is the engine's authorization refusal,
+            // decided before anything applied.
+            RoutedApply::Failed(status, message) if is_definite_rejection(status) => {
                 tracing::debug!("keyed apply on partition {target} rejected ({status}): {message}");
                 out.rejected = Some((status, message));
                 break;
@@ -49419,7 +49477,8 @@ fn identity_command_removes(command: &nanobpmn_engine_core::identity::IdentityCo
         | C::UpdateAuthorization { .. }
         | C::AddMember(_)
         | C::Initialize(_)
-        | C::SetEnforcementPolicy(_) => false,
+        | C::SetEnforcementPolicy(_)
+        | C::SetEnforcementPolicyGuarded { .. } => false,
     }
 }
 

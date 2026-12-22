@@ -1745,6 +1745,92 @@ mod enforcement_policy {
         .expect("an install is never rejected");
     }
 
+    fn guarded(policy: AuthorizationPolicy, claims: &[&str]) -> IdentityCommand {
+        IdentityCommand::SetEnforcementPolicyGuarded {
+            policy,
+            forwarded_claims: claims.iter().map(|c| c.to_string()).collect(),
+        }
+    }
+
+    /// Grants `owner` every permission on authorizations: an administrator.
+    fn grant_admin(engine: &mut Engine, owner_type: OwnerType, owner: &str) -> Key {
+        auth_key(&ok(
+            engine,
+            IdentityCommand::CreateAuthorization(spec(
+                owner_type,
+                owner,
+                R::Authorization,
+                ResourceMatcher::Any,
+                R::Authorization.supported(),
+            )),
+        ))
+    }
+
+    /// #4091: the start-up reconciler checks for an administrator, then
+    /// submits the policy. The last administrator's grant is revoked in
+    /// between: the guarded command, deciding on the state it applies to,
+    /// is rejected and enforcement stays off.
+    #[test]
+    fn guarded_enable_rejected_when_the_last_administrator_is_revoked_in_between() {
+        let mut engine = Engine::new();
+        let key = grant_admin(&mut engine, OwnerType::User, "admin");
+        // The check the reconciler makes before submitting.
+        assert!(crate::identity::admin_access::has_reachable_administrator(
+            &engine.state().identity,
+            |_| false
+        ));
+        // A concurrent revocation lands first.
+        ok(
+            &mut engine,
+            IdentityCommand::DeleteAuthorization {
+                authorization_key: key,
+            },
+        );
+        assert_rejected(
+            &mut engine,
+            guarded(AUTHZ, &[]),
+            ProblemKind::InvalidState,
+            "no principal could administer authorizations",
+        );
+        assert!(engine.state().identity.enforcement.is_off());
+        // The unguarded form keeps its existing behaviour.
+        ok(&mut engine, set(AUTHZ));
+        assert_eq!(engine.state().identity.enforcement, AUTHZ);
+    }
+
+    #[test]
+    fn guarded_enable_applies_with_an_administrator() {
+        let mut engine = Engine::new();
+        grant_admin(&mut engine, OwnerType::User, "admin");
+        let events = ok(&mut engine, guarded(AUTHZ, &[]));
+        assert_eq!(
+            records(&events),
+            vec![IdentityRecord::EnforcementPolicySet(AUTHZ)]
+        );
+        assert_eq!(engine.state().identity.enforcement, AUTHZ);
+        // Already enforcing: a repeat is a no-op even with no administrator
+        // left (the guard only refuses turning checks on).
+        assert!(ok(&mut engine, guarded(AUTHZ, &[])).is_empty());
+    }
+
+    /// A mapping-rule administrator counts only when the command names its
+    /// claim as forwarded; the tenant-only flag is not guarded.
+    #[test]
+    fn guarded_enable_counts_a_mapping_rule_only_with_its_claim_forwarded() {
+        let mut engine = Engine::new();
+        ok(&mut engine, rule("eng", "dept", "eng"));
+        grant_admin(&mut engine, OwnerType::MappingRule, "eng");
+        assert_rejected(
+            &mut engine,
+            guarded(AUTHZ, &["other"]),
+            ProblemKind::InvalidState,
+            "no principal could administer authorizations",
+        );
+        ok(&mut engine, guarded(TENANT, &[]));
+        ok(&mut engine, guarded(BOTH, &["dept"]));
+        assert_eq!(engine.state().identity.enforcement, BOTH);
+    }
+
     #[test]
     fn off_by_default() {
         let engine = Engine::new();
@@ -2012,6 +2098,12 @@ mod enforcement_policy {
             stamp_revisions: true,
         };
         assert!(set_cmd.carries_enforcement_policy());
+        let guarded_cmd = Command::Identity {
+            command: guarded(AUTHZ, &["dept"]),
+            local_users_enabled: false,
+            stamp_revisions: true,
+        };
+        assert!(guarded_cmd.carries_enforcement_policy());
         let other = Command::Identity {
             command: user("x"),
             local_users_enabled: false,
