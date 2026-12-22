@@ -100,6 +100,24 @@ pub fn has_administrator(state: &IdentityState) -> bool {
     !administrators(state).is_empty()
 }
 
+/// [`has_administrator`], counting a `MAPPING_RULE` administrator only when
+/// its rule's claim reaches the engine (`forwarded(claim_name)`): a claim the
+/// gateway does not forward can never match the rule, so that administrator
+/// is unreachable and enabling enforcement would lock everyone out. A grant
+/// to a mapping rule that does not exist matches no caller either.
+pub fn has_reachable_administrator(
+    state: &IdentityState,
+    forwarded: impl Fn(&str) -> bool,
+) -> bool {
+    administrators(state).into_iter().any(|(kind, id)| {
+        kind != EntityType::MappingRule
+            || state
+                .mapping_rules
+                .values()
+                .any(|r| r.mapping_rule_id == id && forwarded(&r.claim_name))
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -129,6 +147,30 @@ mod tests {
             entity_type: kind,
             entity_id: id.into(),
         }
+    }
+
+    #[test]
+    fn mapping_rule_administrator_needs_its_claim_forwarded() {
+        let mut s = IdentityState::default();
+        s.authorizations
+            .insert(1, grant(1, OwnerType::MappingRule, "eng", true));
+        s.mapping_rules.insert(
+            "eng".into(),
+            crate::identity::MappingRule {
+                key: 2,
+                mapping_rule_id: "eng".into(),
+                name: String::new(),
+                claim_name: "dept".into(),
+                claim_value: "eng".into(),
+            },
+        );
+        assert!(has_reachable_administrator(&s, |c| c == "dept"));
+        assert!(!has_reachable_administrator(&s, |_| false));
+        assert!(has_reachable_administrator(&s, |c| c == "dept"));
+        // A non-mapping-rule administrator is reachable regardless.
+        s.authorizations
+            .insert(3, grant(3, OwnerType::User, "alice", true));
+        assert!(has_reachable_administrator(&s, |_| false));
     }
 
     #[test]

@@ -23765,7 +23765,10 @@ impl ServerImpl {
                 engine_enforcement::Observed {
                     current: identity.enforcement,
                     has_administrator:
-                        nanobpmn_engine_core::identity::admin_access::has_administrator(identity),
+                        nanobpmn_engine_core::identity::admin_access::has_reachable_administrator(
+                            identity,
+                            crate::security_gate::token_claim_forwarded,
+                        ),
                 }
             }),
         )
@@ -23844,7 +23847,7 @@ impl ServerImpl {
                     Ok(Step::NoAdministrator) => {
                         if !refused {
                             tracing::error!(
-                                "refusing to enable engine authorization enforcement: no                                  principal would hold every AUTHORIZATION permission (add a                                  member to the `admin` role, e.g. `[security.initialization]                                  admins`); re-checking until one does"
+                                "refusing to enable engine authorization enforcement: no                                  principal would hold every AUTHORIZATION permission (add a                                  member to the `admin` role, e.g. `[security.initialization]                                  admins`, or forward a mapping-rule administrator's claim in                                  `[security.caller-claims] token-claims`); re-checking until one does"
                             );
                             refused = true;
                         }
