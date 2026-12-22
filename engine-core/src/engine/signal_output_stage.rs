@@ -105,6 +105,7 @@ pub(super) struct CachedStagePlan {
     signal_key: Key,
     now_ms: u64,
     rng_state: u64,
+    bounds: crate::model::InputBounds,
     budget: u64,
     instance_key: Key,
     element_id: ElementId,
@@ -409,6 +410,12 @@ impl Engine {
         ));
         let room = plan.budget.saturating_sub(emitted);
         if emitted > 0 && plan.sizes.get(done).is_none_or(|first| *first > room) {
+            // Nothing staged yet: retain no plan, so a recipient cancelled
+            // before its first chunk leaves no cache entry behind (orphan
+            // cleanup keys off the staged buffer, which does not exist).
+            if done == 0 {
+                self.signal_output_plan_cache.remove(&subscription_key);
+            }
             return OutputStaging::Wait;
         }
         let end = signal_output_chunk::chunk_end(&plan.sizes, done, room);
@@ -543,6 +550,36 @@ impl Engine {
         if self.completes_in_adhoc_inner(instance_key, flow_scope) {
             return None;
         }
+        let current = crate::feel::current_env()?;
+        let env = match pinned {
+            Some((now_ms, rng_state)) => EvalEnv {
+                now_ms,
+                rng_state,
+                bounds: current.bounds,
+            },
+            None => current,
+        };
+        // #4064: a continuation reuses the plan its staging already built
+        // under the same pin and input bounds; only an exact key match is
+        // reused. Looked up BEFORE `io_outputs`, which deep-clones every
+        // mapping (a static output literal is itself N bytes), so a hit
+        // copies nothing. The remaining eligibility checks below read only
+        // the deployed model and this broadcast's payload, both fixed for
+        // a given `(signal_key, instance_key, element_id)`.
+        if let Some(c) = self.signal_output_plan_cache.get(&subscription_key) {
+            if c.signal_key == signal_key
+                && c.now_ms == env.now_ms
+                && c.rng_state == env.rng_state
+                && c.bounds == env.bounds
+                && c.budget == self.fanout_byte_budget
+                && c.instance_key == instance_key
+                && c.element_id == element_id
+                && c.view_eik == view_eik
+                && c.flow_scope == flow_scope
+            {
+                return Some(Arc::clone(&c.plan));
+            }
+        }
         let outputs = self.io_outputs(instance_key, &element_id);
         if outputs.is_empty() || self.has_listeners(instance_key, &element_id) {
             return None;
@@ -556,30 +593,6 @@ impl Engine {
         });
         if overlaps {
             return None;
-        }
-        let current = crate::feel::current_env()?;
-        let env = match pinned {
-            Some((now_ms, rng_state)) => EvalEnv {
-                now_ms,
-                rng_state,
-                bounds: current.bounds,
-            },
-            None => current,
-        };
-        // #4064: a continuation reuses the plan its staging already built
-        // under the same pin; only an exact key match is reused.
-        if let Some(c) = self.signal_output_plan_cache.get(&subscription_key) {
-            if c.signal_key == signal_key
-                && c.now_ms == env.now_ms
-                && c.rng_state == env.rng_state
-                && c.budget == self.fanout_byte_budget
-                && c.instance_key == instance_key
-                && c.element_id == element_id
-                && c.view_eik == view_eik
-                && c.flow_scope == flow_scope
-            {
-                return Some(Arc::clone(&c.plan));
-            }
         }
         #[cfg(test)]
         self.signal_output_plan_builds
@@ -638,6 +651,7 @@ impl Engine {
                 signal_key,
                 now_ms: env.now_ms,
                 rng_state: env.rng_state,
+                bounds: env.bounds,
                 budget: self.fanout_byte_budget,
                 instance_key,
                 element_id,

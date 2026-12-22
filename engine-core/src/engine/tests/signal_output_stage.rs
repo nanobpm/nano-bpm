@@ -182,6 +182,45 @@ fn a_staging_builds_the_output_once() {
     assert_eq!(cold.state(), engine.state());
 }
 
+/// #4064: a retained plan is keyed by the input bounds it was evaluated
+/// under; a bounds change between chunks rebuilds it, as a cold engine would.
+#[test]
+fn a_bounds_change_rebuilds_the_retained_plan() {
+    let (mut engine, _) = engine_with(BUDGET);
+    engine.apply_command(broadcast()).unwrap();
+    let key = engine.pending_fanout_keys()[0];
+    engine
+        .apply_command(Command::ContinueFanout { key })
+        .unwrap();
+    assert_eq!(engine.signal_output_plan_builds.get(), 1);
+    engine.set_input_bounds(crate::model::InputBounds::Bounded);
+    engine
+        .apply_command(Command::ContinueFanout { key })
+        .unwrap();
+    assert_eq!(engine.signal_output_plan_builds.get(), 2, "rebuilt");
+}
+
+/// #4064: output mappings can read cluster variables, which staging does not
+/// halt, so any cluster-variable write drops every retained plan.
+#[test]
+fn a_cluster_variable_write_drops_retained_plans() {
+    let (mut engine, _) = engine_with(BUDGET);
+    engine.apply_command(broadcast()).unwrap();
+    assert!(!engine.signal_output_plan_cache.is_empty(), "plan retained");
+    engine
+        .apply_command(Command::CreateClusterVariable {
+            tenant_id: None,
+            name: "cv".into(),
+            value: Value::Null,
+            kind: crate::cluster_vars::ClusterVariableKind::Json,
+            metadata: BTreeMap::new(),
+            distributed: false,
+            revision: 0,
+        })
+        .unwrap();
+    assert!(engine.signal_output_plan_cache.is_empty(), "plan dropped");
+}
+
 /// Replaying the journal of a staged delivery rebuilds the same state.
 #[test]
 fn a_staged_delivery_replays_to_the_same_state() {
