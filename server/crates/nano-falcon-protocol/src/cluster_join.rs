@@ -560,6 +560,14 @@ pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE: &str = "authz-enforcement-poli
 /// it for a peer advertising only `-v3` (a #3455 release).
 pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE: &str = "authz-enforcement-policy-v2";
 
+/// The guarded enforcement-policy command (#4091): this binary decodes and
+/// applies `IdentityCommand::SetEnforcementPolicyGuarded`, which checks for a
+/// reachable administrator on the state it applies to. An older binary
+/// cannot deserialize the variant, so the guarded command is refused until
+/// every peer advertises this, and an entry carrying it never ships to a
+/// peer that does not.
+pub const FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD: &str = "authz-enforcement-policy-guard-v1";
+
 /// The pre-#2828 enforcement-policy token (decode only, no per-command
 /// checks): what v0.21–v0.24.0 peers advertise and their leaders' gates
 /// require. Neither advertised nor required by this build.
@@ -718,6 +726,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY,
     FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE,
+    FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
     FEATURE_IDENTITY_REVISION,
     FEATURE_ADHOC_TOOL_BOUNDARIES,
     FEATURE_LEADER_QUORUM_PROBE,

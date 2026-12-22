@@ -23713,8 +23713,10 @@ impl ServerImpl {
         command: &nanobpmn_engine_core::identity::IdentityCommand,
     ) -> Result<(), (u16, String)> {
         use nano_falcon_protocol::cluster_join::{
-            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE, FEATURE_IDENTITY,
+            FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE, FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
+            FEATURE_IDENTITY,
         };
+        use nanobpmn_engine_core::identity::IdentityCommand as I;
         if !self.peers.all_peers_support(FEATURE_IDENTITY).await {
             return Err((
                 503,
@@ -23725,7 +23727,7 @@ impl ServerImpl {
         }
         if matches!(
             command,
-            nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(_)
+            I::SetEnforcementPolicy(_) | I::SetEnforcementPolicyGuarded { .. }
         ) && !self
             .peers
             .all_peers_support(FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE)
@@ -23735,6 +23737,20 @@ impl ServerImpl {
                 503,
                 "authorization enforcement policy unavailable: a peer does not support it yet \
                  (rolling upgrade in progress) or is unreachable"
+                    .to_string(),
+            ));
+        }
+        // #4091: an older peer cannot decode the guarded form.
+        if matches!(command, I::SetEnforcementPolicyGuarded { .. })
+            && !self
+                .peers
+                .all_peers_support(FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD)
+                .await
+        {
+            return Err((
+                503,
+                "guarded authorization enforcement policy unavailable: a peer does not support \
+                 it yet (rolling upgrade in progress) or is unreachable"
                     .to_string(),
             ));
         }
@@ -23885,18 +23901,35 @@ impl ServerImpl {
             .map_err(|d| (true, d))?;
         let step = engine_enforcement::decide(desired, observed);
         if let engine_enforcement::Step::Enable(policy) = step {
-            // The rolling-upgrade gate (#3958) refuses 503 while a peer
-            // lacks the policy: retryable, so start-up waits rather than fails.
-            self.apply_identity_command(
-                nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(policy),
-            )
-            .await
-            .map_err(|(status, detail, _)| {
-                (
-                    identity_init::bootstrap_retryable(status),
-                    format!("{status}: {detail}"),
+            // The guarded form (#4091): the engine re-checks for a reachable
+            // administrator on the state it applies the change to, so a
+            // revocation racing this pass can never enable enforcement
+            // nobody can administer. The rolling-upgrade gates (#3958,
+            // #4091) refuse 503 while a peer lacks it: retryable, so start-up
+            // waits rather than fails.
+            let outcome = self
+                .apply_identity_command(
+                    nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicyGuarded {
+                        policy,
+                        forwarded_claims: crate::security_gate::forwarded_token_claims(),
+                    },
                 )
-            })?;
+                .await;
+            if let Err((status, detail, _)) = outcome {
+                // A guard refusal (409) is state-dependent: re-read to tell a
+                // missing administrator apart, but whatever that read says it
+                // stays retryable (#4091 review), so the loop never exits on it.
+                let no_admin = if status == 409 {
+                    self.observe_engine_enforcement()
+                        .await
+                        .ok()
+                        .map(|o| !o.has_administrator && !o.current.authorizations_enabled)
+                } else {
+                    None
+                };
+                return engine_enforcement::classify_enable_failure(status, no_admin)
+                    .map_err(|retryable| (retryable, format!("{status}: {detail}")));
+            }
         }
         Ok(step)
     }
@@ -48335,7 +48368,8 @@ fn identity_command_removes(command: &nanobpmn_engine_core::identity::IdentityCo
         | C::UpdateAuthorization { .. }
         | C::AddMember(_)
         | C::Initialize(_)
-        | C::SetEnforcementPolicy(_) => false,
+        | C::SetEnforcementPolicy(_)
+        | C::SetEnforcementPolicyGuarded { .. } => false,
     }
 }
 
