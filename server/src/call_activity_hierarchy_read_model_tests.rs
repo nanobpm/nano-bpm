@@ -1370,6 +1370,11 @@ async fn agent_instances_rest_roundtrip(agent_type: &str) {
         ]),
         ..models::AgentInstanceFilter::new()
     };
+    // `elementInstanceKeys` is not a query-layer field, so this search runs
+    // the fallback pipeline, which must record the route's metrics too (#3895).
+    let route = "searchAgentInstances";
+    let (scanned_before, returned_before, queries_before) =
+        crate::metrics::search_query_totals(route);
     let SResp::Status200_TheAgentInstanceSearchResult(pd_sr) = srv
         .search_agent_instances_impl(&Some(models::AgentInstanceSearchQuery {
             page: None,
@@ -1381,6 +1386,19 @@ async fn agent_instances_rest_roundtrip(agent_type: &str) {
     else {
         panic!("expected a 200 search result");
     };
+    let (scanned_after, returned_after, queries_after) = crate::metrics::search_query_totals(route);
+    assert!(
+        queries_after > queries_before,
+        "the fallback search is observed"
+    );
+    assert!(
+        returned_after - returned_before >= pd_sr.items.len() as u64,
+        "its returned rows are recorded"
+    );
+    assert!(
+        scanned_after - scanned_before >= pd_sr.items.len() as u64,
+        "its scanned rows are recorded"
+    );
     assert_eq!(
         pd_sr.items.len(),
         1,
