@@ -371,29 +371,72 @@ where
         control_only,
     );
     match outcome {
-        Ok(()) => {
-            // fsync the file content before the rename so a crash cannot leave a
-            // renamed-but-torn snapshot; then atomically promote.
-            let f = File::open(&tmp)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, path)?;
-            // fsync the containing directory so the rename itself is durable
-            // across a crash/power loss (the file content fsync alone does not
-            // guarantee the directory entry is persisted).
-            if let Some(dir) = path.parent()
-                && let Ok(d) = File::open(dir)
-            {
-                let _ = d.sync_all();
-            }
-            Ok(())
-        }
+        Ok(()) => promote_snapshot(&tmp, path),
         Err(e) => {
             // Never leave a partial snapshot behind to be mistaken for a complete
             // one on recovery.
             let _ = std::fs::remove_file(&tmp);
             Err(e)
         }
+    }
+}
+
+/// Atomically promote a fully-written staging file `tmp` to `path` — the ONE
+/// promotion path for every streaming snapshot writer (#3925 review): fsync the
+/// content through a WRITABLE handle (Windows' FlushFileBuffers rejects a
+/// read-only one), rename, then fsync the containing directory so the rename
+/// itself is durable. Every failure propagates, so a caller never compacts or
+/// publishes a pointer to a body whose directory entry may not survive a crash.
+/// Off Unix std cannot open a directory handle, so there is no barrier to take.
+fn promote_snapshot(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    promote_snapshot_with(tmp, path, sync_rename_dir)
+}
+
+/// The post-rename directory barrier: fsync the directory holding `path`.
+/// Off Unix std cannot open a directory handle, so there is nothing to sync.
+fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
+    #[cfg(unix)]
+    File::open(sync_dir_of(path))?.sync_all()?;
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+/// [`promote_snapshot`] with an injectable directory barrier (for tests).
+///
+/// A barrier failure AFTER the rename always KEEPS the fsynced file at `path`
+/// — whether it replaced an older checkpoint or landed at a previously unused
+/// name (#3925 review). A caller such as a journal rebase may already have
+/// published a recovery floor (`checkpoint_base`) that only this snapshot
+/// satisfies, so deleting it could leave a normal restart with no usable
+/// checkpoint. The content is complete and fsynced; only the directory entry's
+/// durability is uncertain: after a crash `path` may hold either the
+/// pre-rename state or this replacement, so recovery must not assume a
+/// rollback. A previous checkpoint at `path` is not preserved separately
+/// (tracked in #4065). The error still propagates, so the caller skips compaction and
+/// pointer publication; a later successful write's own cleanup reaps the file.
+fn promote_snapshot_with(
+    tmp: &Path,
+    path: &Path,
+    dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<()> {
+    let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
+    f.sync_all()?;
+    drop(f);
+    std::fs::rename(tmp, path)?;
+    dir_barrier(path)
+}
+
+/// The directory whose entry a rename of `path` lands in. `Path::parent()`
+/// yields `Some("")` for a bare filename (and `None` for a root), neither of
+/// which `File::open` accepts, so both map to the current directory (#3925
+/// review). Unix-or-test only: off Unix the production caller is compiled
+/// out, and an ungated helper would be `dead_code` under deny-warnings.
+#[cfg(any(unix, test))]
+fn sync_dir_of(path: &Path) -> &Path {
+    match path.parent() {
+        Some(p) if !p.as_os_str().is_empty() => p,
+        _ => Path::new("."),
     }
 }
 
@@ -918,18 +961,7 @@ pub fn write_multi_streaming_snapshot(
     let tmp = path.with_extension("tmp");
     let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, base_ids);
     match outcome {
-        Ok(()) => {
-            let f = File::open(&tmp)?;
-            f.sync_all()?;
-            drop(f);
-            std::fs::rename(&tmp, path)?;
-            if let Some(dir) = path.parent()
-                && let Ok(d) = File::open(dir)
-            {
-                let _ = d.sync_all();
-            }
-            Ok(())
-        }
+        Ok(()) => promote_snapshot(&tmp, path),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -1291,6 +1323,55 @@ mod tests {
     use std::collections::BTreeMap;
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+
+    #[test]
+    fn failed_dir_barrier_keeps_the_promoted_file() {
+        use std::path::Path;
+        let d = tmp_path("promote-barrier").parent().unwrap().to_path_buf();
+        let fail = |_: &Path| -> std::io::Result<()> { Err(std::io::Error::other("sync")) };
+        // A fresh candidate at a previously unused name is KEPT when the
+        // barrier fails: a rebase may already have published a floor only it
+        // satisfies.
+        let (tmp, fin) = (d.join("a.tmp"), d.join("snapshot.1.bin"));
+        std::fs::write(&tmp, b"first").unwrap();
+        assert!(super::promote_snapshot_with(&tmp, &fin, fail).is_err());
+        assert_eq!(std::fs::read(&fin).unwrap(), b"first");
+        assert!(!tmp.exists());
+        // A file already at the final name is replaced, not rolled back.
+        std::fs::write(&tmp, b"new").unwrap();
+        assert!(super::promote_snapshot_with(&tmp, &fin, fail).is_err());
+        // ...and keeps the fsynced replacement: a rollback would discard the
+        // only snapshot matching a recovery floor the caller already published.
+        assert_eq!(std::fs::read(&fin).unwrap(), b"new");
+        assert!(!tmp.exists());
+        // A successful overwrite replaces the contents and leaves no backup.
+        std::fs::write(&tmp, b"new").unwrap();
+        super::promote_snapshot_with(&tmp, &fin, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&fin).unwrap(), b"new");
+        // Success leaves the promoted file.
+        let fin2 = d.join("snapshot.2.bin");
+        std::fs::write(&tmp, b"x").unwrap();
+        super::promote_snapshot_with(&tmp, &fin2, |_| Ok(())).unwrap();
+        assert_eq!(std::fs::read(&fin2).unwrap(), b"x");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn sync_dir_of_maps_bare_filename_to_current_dir() {
+        use std::path::Path;
+        assert_eq!(
+            super::sync_dir_of(Path::new("snapshot.bin")),
+            Path::new(".")
+        );
+        assert_eq!(
+            super::sync_dir_of(Path::new("d/snapshot.bin")),
+            Path::new("d")
+        );
+        // Opening a directory as a file is Unix-only (Windows needs
+        // FILE_FLAG_BACKUP_SEMANTICS), matching the production sync gate.
+        #[cfg(unix)]
+        assert!(std::fs::File::open(super::sync_dir_of(Path::new("snapshot.bin"))).is_ok());
+    }
 
     use nanobpmn_engine_core::{
         Command, Engine, EngineSnapshot, InstanceSnapshot, ProcessBuilder, State, Value,
