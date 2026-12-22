@@ -1719,20 +1719,27 @@ impl Command {
     /// record that was journaled from an already-stripped deployment.
     /// Returns whether any id was present.
     pub fn strip_sequence_flow_ids(&mut self) -> bool {
+        let mut had = false;
         match self {
-            Command::DeployProcess(process) => process.strip_sequence_flow_ids(),
-            Command::DeployResources(processes) => processes
-                .iter_mut()
-                .fold(false, |had, p| p.strip_sequence_flow_ids() || had),
-            Command::DeployBundle(bundle) => bundle
-                .processes
-                .iter_mut()
-                .fold(false, |had, p| p.strip_sequence_flow_ids() || had),
-            Command::InstallDeployment { events, .. } => events
-                .iter_mut()
-                .fold(false, |had, e| e.strip_sequence_flow_ids() || had),
-            _ => false,
+            Command::DeployProcess(process) => had = process.strip_sequence_flow_ids(),
+            Command::DeployResources(processes) => {
+                for process in processes {
+                    had |= process.strip_sequence_flow_ids();
+                }
+            }
+            Command::DeployBundle(bundle) => {
+                for process in &mut bundle.processes {
+                    had |= process.strip_sequence_flow_ids();
+                }
+            }
+            Command::InstallDeployment { events, .. } => {
+                for event in events {
+                    had |= event.strip_sequence_flow_ids();
+                }
+            }
+            _ => {}
         }
+        had
     }
 
     /// Whether this command carries the replicated authorization enforcement

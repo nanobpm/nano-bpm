@@ -3368,9 +3368,13 @@ impl Event {
     pub fn strip_sequence_flow_ids(&mut self) -> bool {
         match self {
             Event::ProcessDeployed { process, .. } => process.strip_sequence_flow_ids(),
-            Event::DeploymentInstallStaged { records, .. } => records
-                .iter_mut()
-                .fold(false, |had, r| r.strip_sequence_flow_ids() || had),
+            Event::DeploymentInstallStaged { records, .. } => {
+                let mut had = false;
+                for record in records {
+                    had |= record.strip_sequence_flow_ids();
+                }
+                had
+            }
             _ => false,
         }
     }

@@ -765,12 +765,8 @@ impl Batcher {
                 // must keep matching. The entry carries the decision, so it is
                 // the same on every replica and on replay, and an older
                 // leader's entry needs no flag.
-                if !cluster_capability_gate(
-                    &raft,
-                    transport.as_ref(),
-                    SEQUENCE_FLOW_IDS_FEATURE,
-                )
-                .await
+                if !cluster_capability_gate(&raft, transport.as_ref(), SEQUENCE_FLOW_IDS_FEATURE)
+                    .await
                 {
                     items
                         .iter_mut()
