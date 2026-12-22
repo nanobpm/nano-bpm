@@ -37,6 +37,7 @@ use nanobpmn_read_model::query::{
     reason = "handlers moved verbatim from main.rs share its imports"
 )]
 use crate::*;
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 
 /// Rows one job search may read in phase 1 (candidates scanned, residual
 /// included). Above the nwf-scale jobs table, so no request the loader path
@@ -197,6 +198,25 @@ fn state_values(name: &str) -> Vec<Value> {
         .filter(|s| job_state_enum(*s).to_string() == name)
         .map(|s| Value::Int(state_code(s)))
         .collect()
+}
+
+/// `pushdown` restricted to the jobs of the process ids `visible` admits
+/// (#2704), as an exact `IN` predicate, so the restriction runs inside the
+/// query and the total counts only visible jobs. `None` when no process is
+/// visible (no job can match).
+pub(crate) fn visible_pushdown(mut pushdown: JobPushdown, visible: &ReadScope) -> Option<JobPushdown> {
+    let ReadScope::Only(ids) = visible else {
+        return Some(pushdown);
+    };
+    if ids.is_empty() {
+        return None;
+    }
+    pushdown.predicates.push(Predicate::new(
+        "processDefinitionId",
+        Op::In,
+        ids.iter().map(|id| Value::Text(id.clone())).collect(),
+    ));
+    Some(pushdown)
 }
 
 /// The query-layer form of `f`, or `None` when no job can match it.
@@ -672,6 +692,11 @@ impl ServerImpl {
         }
         let cancelled = Arc::new(AtomicBool::new(false));
         let _cancel = CancelOnDrop(Arc::clone(&cancelled));
+        // #2704: the jobs of processes the caller may read, pushed into the
+        // query as a predicate.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
         let permit = JOB_SEARCH_PERMITS.acquire().await.map_err(|_| ())?;
         let server = self.clone();
         let body = body.clone();
@@ -682,7 +707,7 @@ impl ServerImpl {
             if cancelled.load(Ordering::SeqCst) {
                 return Err(());
             }
-            server.search_jobs_blocking(&body)
+            server.search_jobs_blocking(&body, &visible)
         })
         .await
         .map_err(|_| ())?
@@ -693,6 +718,7 @@ impl ServerImpl {
     fn search_jobs_blocking(
         &self,
         body: &Option<models::JobSearchQuery>,
+        visible: &ReadScope,
     ) -> Result<apis::job::SearchJobsResponse, ()> {
         use apis::job::SearchJobsResponse as Resp;
         #[cfg(test)]
@@ -727,6 +753,7 @@ impl ServerImpl {
             }),
             Some(f) => job_pushdown(f),
         };
+        let pushdown = pushdown.and_then(|p| visible_pushdown(p, visible));
         let Some(pushdown) = pushdown else {
             // A contradiction: no job can match, so no cursor row can either.
             observe(&QueryStats::default());
@@ -744,7 +771,10 @@ impl ServerImpl {
         if !pushdown.exact {
             predicates.push(force_residual());
         }
-        let matches = |job: &readstore::JobRow| filter.is_none_or(|f| job_matches_filter(f, job));
+        let matches = |job: &readstore::JobRow| {
+            visible.admits(&job.process_definition_id)
+                && filter.is_none_or(|f| job_matches_filter(f, job))
+        };
         let mut residual = |conn: &nanobpmn_read_model::query::rusqlite::Connection,
                             key: i64,
                             _: &[Predicate]|

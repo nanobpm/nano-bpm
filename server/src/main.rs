@@ -30,6 +30,7 @@ mod config_file;
 mod console_api;
 mod engine_enforcement;
 mod exporting_gate;
+mod read_authz;
 mod forwarded_evaluation_dedupe;
 mod identity_api;
 mod identity_forward;
@@ -13237,6 +13238,13 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a get of an instance the caller cannot read is `403`.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let forbidden = || {
+            Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessInstance.forbidden())
+        };
         let result = self.store.try_process_instance(key).map_err(|_| ())?;
         if result.is_none()
             && let Some(node) = self.read_route(key)
@@ -13245,7 +13253,8 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::ProcessInstance, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match decode_peer_body(b) {
+                (200, Some(b)) => match decode_peer_body::<models::ProcessInstanceResult>(b) {
+                    Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
                     Ok(r) => Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -13267,6 +13276,7 @@ impl ServerImpl {
             });
         }
         match result {
+            Some(instance) if !visible.admits(&instance.process_id) => Ok(forbidden()),
             Some(instance) => Ok(Resp::Status200_TheProcessInstanceIsSuccessfullyReturned(
                 process_instance_result(
                     &instance,
@@ -13309,6 +13319,17 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a resource the caller cannot read is `403`.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessDefinition)
+            .await;
+        if self
+            .store
+            .process_definition_by_key(key)
+            .is_some_and(|row| !visible.admits(&row.process_id))
+        {
+            return Ok(Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessDefinition.forbidden()));
+        }
         match self.store.process_definition_xml(key) {
             Some(xml) if !xml.is_empty() => {
                 Ok(Resp::Status200_TheXMLOfTheProcessDefinitionIsSuccessfullyReturned(xml))
@@ -18856,6 +18877,13 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a get of an incident the caller cannot read is `403`.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let forbidden = || {
+            Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessInstance.forbidden())
+        };
         let result = self.store.incident(key);
         if result.is_none()
             && let Some(node) = self.read_route(key)
@@ -18864,7 +18892,8 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::Incident, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match decode_peer_body(b) {
+                (200, Some(b)) => match decode_peer_body::<models::IncidentResult>(b) {
+                    Ok(r) if !visible.admits(&r.process_definition_id) => forbidden(),
                     Ok(r) => Resp::Status200_TheIncidentIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -18884,6 +18913,7 @@ impl ServerImpl {
             });
         }
         match result {
+            Some(incident) if !visible.admits(&incident.process_definition_id) => Ok(forbidden()),
             Some(incident) => Ok(Resp::Status200_TheIncidentIsSuccessfullyReturned(
                 incident_result(&incident),
             )),
@@ -19017,7 +19047,14 @@ impl ServerImpl {
         use apis::decision_instance::GetDecisionInstanceResponse as Resp;
 
         let key = &path_params.decision_evaluation_instance_key;
+        // #2704: a resource the caller cannot read is `403`.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::DecisionInstance)
+            .await;
         match self.store.decision_instance(key) {
+            Some(row) if !visible.admits(&row.decision_id) => {
+                Ok(Resp::Status403_Forbidden(crate::read_authz::ReadFamily::DecisionInstance.forbidden()))
+            }
             Some(row) => Ok(Resp::Status200_TheDecisionInstanceIsSuccessfullyReturned(
                 decision_instance_get_result(&row),
             )),
@@ -19394,7 +19431,14 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a resource the caller cannot read is `403`.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::DecisionDefinition)
+            .await;
         match self.store.decision_definition_by_key(key) {
+            Some(row) if !visible.admits(&row.decision_id) => {
+                Ok(Resp::Status403_Forbidden(crate::read_authz::ReadFamily::DecisionDefinition.forbidden()))
+            }
             Some(row) => Ok(Resp::Status200_TheDecisionDefinitionIsSuccessfullyReturned(
                 decision_definition_result(&row),
             )),
@@ -19426,6 +19470,17 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a resource the caller cannot read is `403`.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::DecisionDefinition)
+            .await;
+        if self
+            .store
+            .decision_definition_by_key(key)
+            .is_some_and(|row| !visible.admits(&row.decision_id))
+        {
+            return Ok(Resp::Status403_Forbidden(crate::read_authz::ReadFamily::DecisionDefinition.forbidden()));
+        }
         match self.store.decision_definition_xml(key) {
             Some(xml) => {
                 Ok(Resp::Status200_TheXMLOfTheDecisionDefinitionIsSuccessfullyReturned(xml))
@@ -19721,6 +19776,14 @@ impl ServerImpl {
             }
         };
 
+        // #2704: an element instance of a process the caller cannot read is
+        // `403`.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let forbidden = || {
+            Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessInstance.forbidden())
+        };
         let result = self.store.element_instance(key);
         if result.is_none()
             && let Some(node) = self.read_route(key)
@@ -19729,7 +19792,14 @@ impl ServerImpl {
                 .forward_get(node, crate::falcon::ReadKind::ElementInstance, key)
                 .await;
             return Ok(match (status, body) {
-                (200, Some(b)) => match decode_peer_body(b) {
+                (200, Some(b)) => match decode_peer_body::<models::ElementInstanceResult>(b) {
+                    Ok(r)
+                        if !visible.is_all()
+                            && !matches!(&r.process_definition_id,
+                            types::Nullable::Present(p) if visible.admits(p)) =>
+                    {
+                        forbidden()
+                    }
                     Ok(r) => Resp::Status200_TheElementInstanceIsSuccessfullyReturned(r),
                     Err(e) => Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
                         problem("Peer error", 500, e.to_string()),
@@ -19751,6 +19821,7 @@ impl ServerImpl {
             });
         }
         match result {
+            Some(row) if !visible.admits(&row.process_definition_id) => Ok(forbidden()),
             Some(row) => Ok(Resp::Status200_TheElementInstanceIsSuccessfullyReturned(
                 element_instance_result(
                     &row,
@@ -20892,7 +20963,13 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a get of a user task the caller cannot read is `403`.
+        let visible = self.user_task_read_scope().await;
+        let forbidden = || Resp::Status403_Forbidden(crate::read_authz::user_task_forbidden());
         match self.store.user_task(user_task_key) {
+            Some(task) if !nanobpmn_search::user_task::user_task_visible(&visible, &task) => {
+                Ok(forbidden())
+            }
             Some(task) => Ok(Resp::Status200_TheUserTaskIsSuccessfullyReturned(
                 user_task_result(
                     &task,
@@ -20905,7 +20982,10 @@ impl ServerImpl {
                         .forward_get(node, crate::falcon::ReadKind::UserTask, user_task_key)
                         .await;
                     return Ok(match (status, body) {
-                        (200, Some(b)) => match decode_peer_body(b) {
+                        (200, Some(b)) => match decode_peer_body::<models::UserTaskResult>(b) {
+                            Ok(r) if !crate::read_authz::user_task_result_visible(&visible, &r) => {
+                                forbidden()
+                            }
                             Ok(r) => Resp::Status200_TheUserTaskIsSuccessfullyReturned(r),
                             Err(e) => {
                                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
@@ -21360,7 +21440,16 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a get of a variable of an instance the caller cannot read is
+        // `403`.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        let forbidden = || {
+            Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessInstance.forbidden())
+        };
         match self.store.variable(key) {
+            Some(v) if !self.instance_readable(&visible, v.instance_key).await => Ok(forbidden()),
             Some(v) => Ok(Resp::Status200_TheVariableIsSuccessfullyReturned(
                 variable_result(&v),
             )),
@@ -21370,7 +21459,17 @@ impl ServerImpl {
                         .forward_get(node, crate::falcon::ReadKind::Variable, key)
                         .await;
                     return Ok(match (status, body) {
-                        (200, Some(b)) => match decode_peer_body(b) {
+                        (200, Some(b)) => match decode_peer_body::<models::VariableResult>(b) {
+                            Ok(r)
+                                if !self
+                                    .instance_readable(
+                                        &visible,
+                                        r.process_instance_key.0.parse().unwrap_or(0),
+                                    )
+                                    .await =>
+                            {
+                                forbidden()
+                            }
                             Ok(r) => Resp::Status200_TheVariableIsSuccessfullyReturned(r),
                             Err(e) => {
                                 Resp::Status500_AnInternalErrorOccurredWhileProcessingTheRequest(
@@ -25138,7 +25237,14 @@ impl ServerImpl {
             }
         };
 
+        // #2704: a resource the caller cannot read is `403`.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessDefinition)
+            .await;
         match self.store.process_definition_by_key(key) {
+            Some(row) if !visible.admits(&row.process_id) => {
+                Ok(Resp::Status403_Forbidden(crate::read_authz::ReadFamily::ProcessDefinition.forbidden()))
+            }
             Some(row) => Ok(Resp::Status200_TheProcessDefinitionIsSuccessfullyReturned(
                 process_definition_result(&row),
             )),

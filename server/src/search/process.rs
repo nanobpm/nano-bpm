@@ -365,6 +365,21 @@ impl ServerImpl {
     ) -> Result<apis::process_instance::SearchProcessInstancesResponse, ()> {
         use apis::process_instance::SearchProcessInstancesResponse as Resp;
         let query_body = body.as_ref();
+        // #2704: a caller restricted to some processes is answered by the
+        // reference pipeline with the restriction inside the match.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.is_all() {
+            return Ok(Resp::Status200_TheProcessInstanceSearchResult(page_or_400!(
+                nanobpmn_search::process_instance::search_process_instances_visible(
+                    &self.read_source(),
+                    query_body,
+                    &visible,
+                ),
+                Resp
+            )));
+        }
         let filter = query_body.and_then(|q| q.filter.as_ref());
         let unfiltered = filter.is_none_or(|f| *f == models::ProcessInstanceFilter::new());
         let page_request = query_body.and_then(|q| q.page.as_ref());
@@ -517,7 +532,16 @@ impl ServerImpl {
             |r: &models::ProcessDefinitionSearchQuerySortRequest| (r.field.clone(), r.order),
         );
         let page_request = body.as_ref().and_then(|q| q.page.as_ref());
-        if let Some(result) = self.process_definitions_on_layer(filter, &sort, page_request) {
+        // #2704: a caller restricted to some processes is answered by the
+        // in-memory pipeline with the restriction inside the match.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessDefinition)
+            .await;
+        if let Some(result) = visible
+            .is_all()
+            .then(|| self.process_definitions_on_layer(filter, &sort, page_request))
+            .flatten()
+        {
             return Ok(match result {
                 Ok(r) => Resp::Status200_TheProcessDefinitionSearchResult(r),
                 Err(e) => Resp::Status400_TheProvidedDataIsNotValid(rejection(
@@ -529,6 +553,7 @@ impl ServerImpl {
         let definitions = self.store.process_definitions();
         let mut matched: Vec<&readstore::ProcessDefinitionRow> = definitions
             .iter()
+            .filter(|d| visible.admits(&d.process_id))
             .filter(|d| filter.is_none_or(|f| definition_matches(f, d)))
             .collect();
         query::sort_items(&mut matched, &sort, definition_sort_val, |d| d.key);

@@ -3,6 +3,8 @@
 
 use nanobpmn_read_model::{self as readstore, VARIABLE_VALUE_PREVIEW_LEN};
 
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
+
 use crate::{models, query, source::ReadSource, types};
 
 /// `POST /v2/variables/search`: filter, sort and paginate variables.
@@ -12,14 +14,36 @@ pub fn search_variables<S: ReadSource + ?Sized>(
     truncate: bool,
     body: Option<&models::VariableSearchQuery>,
 ) -> Result<models::VariableSearchQueryResult, query::InvalidCursor> {
+    search_variables_visible(store, truncate, body, &ReadScope::All)
+}
+
+/// [`search_variables`] restricted to variables of instances whose process
+/// id `visible` admits (#2704: `PROCESS_DEFINITION` `READ_PROCESS_INSTANCE`),
+/// inside the match so totals and pages count only visible variables. Each
+/// distinct instance is resolved once.
+pub fn search_variables_visible<S: ReadSource + ?Sized>(
+    store: &S,
+    truncate: bool,
+    body: Option<&models::VariableSearchQuery>,
+    visible: &ReadScope,
+) -> Result<models::VariableSearchQueryResult, query::InvalidCursor> {
     let filter = body.and_then(|q| q.filter.as_ref());
     // Push the indexed equality / `$in` predicates down into the read store
     // (#1886) so a selective search reads only candidate rows instead of
     // full-scanning the table; the matcher below keeps full semantics.
     let vars = store.variables_matching(&variable_search_pushdown(filter));
 
+    let mut instance_visible = std::collections::HashMap::<u64, bool>::new();
     let mut matched: Vec<&readstore::VariableRow> = vars
         .iter()
+        .filter(|v| {
+            visible.is_all()
+                || *instance_visible.entry(v.instance_key).or_insert_with(|| {
+                    store
+                        .process_instance(v.instance_key)
+                        .is_some_and(|i| visible.admits(&i.process_id))
+                })
+        })
         .filter(|v| match filter {
             None => true,
             Some(f) => {

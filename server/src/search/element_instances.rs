@@ -9,6 +9,7 @@
     reason = "handlers moved verbatim from main.rs share its imports"
 )]
 use crate::*;
+use nanobpmn_engine_core::identity::read_scope::ReadScope;
 
 impl ServerImpl {
     /// Searches incidents scoped to a single "root" element instance (path
@@ -113,8 +114,17 @@ impl ServerImpl {
             |r: &models::ElementInstanceSearchQuerySortRequest| (r.field.clone(), r.order),
         );
         let page_req = body.as_ref().and_then(|q| q.page.as_ref());
+        // #2704: a caller restricted to some processes is answered by the
+        // reference pipeline with the restriction inside the match.
+        let visible = self
+            .read_scope(crate::read_authz::ReadFamily::ProcessInstance)
+            .await;
+        if !visible.is_all() {
+            return self.search_element_instances_fallback(body, &visible);
+        }
+        let all = ReadScope::All;
         let Some(plan) = layer_plan(filter, &sort, page_req) else {
-            return self.search_element_instances_fallback(body);
+            return self.search_element_instances_fallback(body, &all);
         };
         let plan = match plan {
             Ok(plan) => plan,
@@ -133,7 +143,7 @@ impl ServerImpl {
             }
             Err(e) => {
                 tracing::debug!(error = %e, "element-instance search: query layer fallback");
-                return self.search_element_instances_fallback(body);
+                return self.search_element_instances_fallback(body, &all);
             }
         };
         let roots = readstore::RootResolver::new(|k| self.store.process_instance(k));
@@ -309,6 +319,7 @@ impl ServerImpl {
     fn search_element_instances_fallback(
         &self,
         body: &Option<models::ElementInstanceSearchQuery>,
+        visible: &ReadScope,
     ) -> Result<apis::element_instance::SearchElementInstancesResponse, ()> {
         use apis::element_instance::SearchElementInstancesResponse as Resp;
 
@@ -319,6 +330,7 @@ impl ServerImpl {
 
         let mut matched: Vec<&readstore::ElementInstanceRow> = rows
             .iter()
+            .filter(|ei| visible.admits(&ei.process_definition_id))
             .filter(|ei| match filter {
                 None => true,
                 Some(f) => match_element_instance_filter(ei, f),
