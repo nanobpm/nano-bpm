@@ -65,3 +65,8 @@ test("the delivery island and standalone demo use matching runtime versions", ()
     assert.equal(siteLock[key].version, demoLock[key].version, name);
   }
 });
+
+test("architecture layer headings link to their product guides, not the homepage", () => {
+  const html = site("architecture/index.html");
+  assert.match(html, /href="\/agent-graph-engine\/"/);
+});

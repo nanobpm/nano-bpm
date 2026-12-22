@@ -723,7 +723,7 @@ function architectureHtml() {
   const ARCH_LAYERS = [
     {
       name: nageFacts().name,
-      href: "/",
+      href: "/agent-graph-engine/",
       role: "Application · on your laptop",
       tagline: "Agent graphs inside Claude and OpenCode",
       desc:
