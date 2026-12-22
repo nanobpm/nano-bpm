@@ -23895,18 +23895,19 @@ impl ServerImpl {
                 )
                 .await;
             if let Err((status, detail, _)) = outcome {
-                let retryable = identity_init::bootstrap_retryable(status);
-                // A guard refusal: the administrator went away in between.
-                // Re-checked on the next pass like any missing administrator.
-                if !retryable
-                    && self
-                        .observe_engine_enforcement()
+                // A guard refusal (409) is state-dependent: re-read to tell a
+                // missing administrator apart, but whatever that read says it
+                // stays retryable (#4091 review), so the loop never exits on it.
+                let no_admin = if status == 409 {
+                    self.observe_engine_enforcement()
                         .await
-                        .is_ok_and(|o| !o.has_administrator && !o.current.authorizations_enabled)
-                {
-                    return Ok(engine_enforcement::Step::NoAdministrator);
-                }
-                return Err((retryable, format!("{status}: {detail}")));
+                        .ok()
+                        .map(|o| !o.has_administrator && !o.current.authorizations_enabled)
+                } else {
+                    None
+                };
+                return engine_enforcement::classify_enable_failure(status, no_admin)
+                    .map_err(|retryable| (retryable, format!("{status}: {detail}")));
             }
         }
         Ok(step)
