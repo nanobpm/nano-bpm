@@ -573,3 +573,22 @@ fn process_definitions_by_keys_returns_only_the_referenced_definitions() {
         })
         .unwrap();
 }
+
+/// Duplicate keys or names that straddle a `FETCH_CHUNK` boundary must not
+/// select the same row in two chunks (duplicate results, inflated totals,
+/// a false budget overrun).
+#[test]
+fn chunked_reads_return_each_row_once_for_duplicates_across_chunks() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            let names = vec!["start1".to_string(); FETCH_CHUNK + 1];
+            assert_eq!(message_start_subscriptions(c, Some(&names), 1)?.len(), 1);
+            let keys = vec![100u64; FETCH_CHUNK + 1];
+            assert_eq!(process_definitions_by_keys(c, &keys)?.len(), 1);
+            assert!(process_instances_by_keys(c, &keys)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}

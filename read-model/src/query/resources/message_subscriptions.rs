@@ -433,6 +433,17 @@ fn fetch_by_keys<T>(
     Ok(keys.iter().filter_map(|k| by_key.remove(k)).collect())
 }
 
+/// `values` sorted and deduplicated, so a chunked `IN (…)` read never
+/// selects one row in two chunks when a duplicate straddles a
+/// [`FETCH_CHUNK`] boundary. Every chunked reader whose result is a list
+/// (not a key-set map) chunks over this.
+fn distinct<T: Ord + Clone>(values: &[T]) -> Vec<T> {
+    let mut out = values.to_vec();
+    out.sort_unstable();
+    out.dedup();
+    out
+}
+
 /// Number of columns in a `, `-separated column list.
 fn col_count(cols: &str) -> usize {
     cols.split(',').count()
@@ -491,7 +502,7 @@ pub fn process_instances_by_keys(
     conn: &Connection,
     keys: &[u64],
 ) -> Result<Vec<ProcessInstanceRow>, ReadModelError> {
-    let keys: Vec<i64> = keys.iter().map(|&k| k as i64).collect();
+    let keys: Vec<i64> = distinct(keys).iter().map(|&k| k as i64).collect();
     let mut out = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(FETCH_CHUNK) {
         let marks = vec!["?"; chunk.len()].join(", ");
@@ -586,7 +597,7 @@ pub fn message_start_subscriptions(
             }
         }
         Some(names) => {
-            for chunk in names.chunks(FETCH_CHUNK) {
+            for chunk in distinct(names).chunks(FETCH_CHUNK) {
                 let marks = vec!["?"; chunk.len()].join(", ");
                 let mut stmt =
                     conn.prepare(&format!("{head} WHERE message_name IN ({marks}) LIMIT ?"))?;
@@ -613,6 +624,7 @@ pub fn process_definitions_by_keys(
     conn: &Connection,
     keys: &[u64],
 ) -> Result<Vec<ProcessDefinitionRow>, ReadModelError> {
+    let keys = distinct(keys);
     let mut out = Vec::with_capacity(keys.len());
     for chunk in keys.chunks(FETCH_CHUNK) {
         let marks = vec!["?"; chunk.len()].join(", ");
