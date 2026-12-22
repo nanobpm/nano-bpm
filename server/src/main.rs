@@ -6371,8 +6371,25 @@ fn spawn_exporter(
                 // engine clock is injected (not on most events), and ingestion time
                 // is exact for the key queue-vs-service diagnostic (those transitions
                 // are separate commands at genuinely different instants).
+                // #3611: each batch is folded at its partition journal
+                // position when the journal stamps one, so a replayed
+                // staged signal output is fenced by position exactly as in
+                // the read model; an unstamped batch continues the cursor.
                 #[cfg(feature = "console")]
-                trace_store.ingest(&refs, now_millis());
+                {
+                    let now = now_millis();
+                    for b in batch.iter() {
+                        let evs: Vec<&Event> = b.events.iter().collect();
+                        match b.position {
+                            Some(end) => trace_store.ingest_at(
+                                &evs,
+                                end.saturating_sub(evs.len() as u64),
+                                now,
+                            ),
+                            None => trace_store.ingest(&evs, now),
+                        }
+                    }
+                }
                 let before_export = std::time::Instant::now();
                 // The exporter is the single writer of this shard's read model,
                 // so it derives the exact in-flight delta from genuine state

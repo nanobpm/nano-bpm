@@ -171,6 +171,11 @@ struct Inner {
     /// [`StagedSignal`]). Chunks are buffered only for retained traces with
     /// variable capture on; entries are dropped with their instance's trace.
     staged_signal: BTreeMap<u64, StagedSignal>,
+    /// The absolute, 1-based partition journal position of the event being
+    /// folded (see [`TraceStore::ingest_at`]).
+    /// A replayed event carries the position it had the first time, so
+    /// staged-output freshness is decided by it (#3611).
+    position: u64,
 }
 
 /// Re-joins the consecutive same-instance `VariablesUpdated` records a staged
@@ -199,21 +204,19 @@ fn coalesce_variable_updates(records: Vec<Event>) -> Vec<Event> {
     out
 }
 
-/// How many committed generations a subscription remembers to recognise a
-/// replayed (already-applied) broadcast. Bounded so a long-lived
-/// subscription never grows its trace buffer without limit.
-const COMMITTED_MEMORY: usize = 64;
-
 /// One subscription's staged signal output generation (#3611).
 ///
 /// `signal_key`s are NOT ordered across broadcasts (a broadcast carries the
 /// key of whichever partition minted it first), so freshness is decided by
-/// identity, never by numeric order: a record of a generation that already
-/// committed is a stale replay and is ignored, so it neither clears the live
-/// buffer nor re-applies a committed output. A `SignalOutputStagingCleared`
-/// only drops the current attempt's chunks: the engine may restart staging
-/// under the same key, and those chunks and their commit still apply. The
-/// entry is dropped with its instance's trace.
+/// the recipient-local journal position, exactly as the read model's
+/// `staged_signal_generation` does: a stage, clear or commit folds only when
+/// its position is STRICTLY greater than the last one folded for the
+/// subscription. A replayed record therefore never clears the live buffer,
+/// replaces a newer generation, or re-applies a committed output, however
+/// many generations ago it was (no bounded identity cache to fall out of).
+/// A `SignalOutputStagingCleared` only drops the current attempt's chunks:
+/// the engine may restart staging under the same key, and those chunks and
+/// their commit still apply. The entry is dropped with its instance's trace.
 struct StagedSignal {
     instance_key: u64,
     signal_key: u64,
@@ -226,8 +229,8 @@ struct StagedSignal {
     /// The current attempt was cleared and no chunk restaged since: a commit
     /// now cannot be reconstructed (e.g. a replayed clear after a restart).
     cleared: bool,
-    /// Recently committed generations (bounded by [`COMMITTED_MEMORY`]).
-    committed: VecDeque<u64>,
+    /// Journal position of the last stage, clear or commit folded.
+    position: u64,
 }
 
 impl StagedSignal {
@@ -239,13 +242,18 @@ impl StagedSignal {
             incomplete: false,
             finished: false,
             cleared: false,
-            committed: VecDeque::new(),
+            position: 0,
         }
     }
 
-    /// Whether a record of generation `signal_key` is stale for this entry.
-    fn is_stale(&self, signal_key: u64) -> bool {
-        self.committed.contains(&signal_key)
+    /// Advances the replay fence to `position`; false when the record at
+    /// `position` was already folded (a replay), so it must be ignored.
+    fn advance(&mut self, position: u64) -> bool {
+        if position <= self.position {
+            return false;
+        }
+        self.position = position;
+        true
     }
 
     /// The buffered tokens when every chunk `0..n` is present.
@@ -266,12 +274,6 @@ impl StagedSignal {
     fn finish(&mut self) {
         self.chunks.clear();
         self.finished = true;
-        if !self.committed.contains(&self.signal_key) {
-            if self.committed.len() >= COMMITTED_MEMORY {
-                self.committed.pop_front();
-            }
-            self.committed.push_back(self.signal_key);
-        }
     }
 }
 
@@ -481,6 +483,7 @@ impl TraceStore {
                 sink,
                 finished_tail: VecDeque::new(),
                 staged_signal: BTreeMap::new(),
+                position: 0,
             }),
         }
     }
@@ -528,11 +531,27 @@ impl TraceStore {
         )
     }
 
-    /// Folds one exporter batch into the trace store. `now` is the server's
-    /// observation time for this batch (ms since the Unix epoch).
+    /// Folds one exporter batch into the trace store, continuing the journal
+    /// position from the previous batch. `now` is the server's observation
+    /// time for this batch (ms since the Unix epoch).
     pub fn ingest(&self, events: &[&Event], now: u64) {
+        let base = self
+            .inner
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .position;
+        self.ingest_at(events, base, now);
+    }
+
+    /// Folds one exporter batch whose first event sits at absolute, 1-based
+    /// position `base + 1` of its partition's journal (the exporter batch's
+    /// stamped position), so a replayed event carries the position it had
+    /// the first time and its staged signal output is fenced by it (#3611).
+    pub fn ingest_at(&self, events: &[&Event], base: u64, now: u64) {
         let mut inner = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        inner.position = base;
         for ev in events {
+            inner.position = inner.position.saturating_add(1);
             inner.apply(ev, now);
         }
     }
@@ -682,19 +701,19 @@ impl Inner {
                     return;
                 }
                 let retain = self.capture_vars;
+                let position = self.position;
                 let entry = self
                     .staged_signal
                     .entry(*subscription_key)
                     .or_insert_with(|| StagedSignal::new(*instance_key, *signal_key));
-                if entry.is_stale(*signal_key) {
+                if !entry.advance(position) {
                     return;
                 }
-                // A chunk of another generation replaces the current one, as
-                // the engine's applier does (keeping the committed memory).
-                if entry.signal_key != *signal_key {
-                    let committed = std::mem::take(&mut entry.committed);
+                // A fresh chunk of another generation replaces the current
+                // one, as the engine's applier does (keeping the fence).
+                if entry.signal_key != *signal_key || entry.finished {
                     *entry = StagedSignal::new(*instance_key, *signal_key);
-                    entry.committed = committed;
+                    entry.position = position;
                 }
                 entry.cleared = false;
                 if retain && !entry.incomplete {
@@ -709,7 +728,9 @@ impl Inner {
                 signal_key,
                 ..
             } => {
+                let position = self.position;
                 if let Some(entry) = self.staged_signal.get_mut(subscription_key)
+                    && entry.advance(position)
                     && entry.signal_key == *signal_key
                     && !entry.finished
                 {
@@ -725,15 +746,15 @@ impl Inner {
                 subscription_key,
                 signal_key,
             } => {
-                // Another generation's (or a replayed) commit never touches
+                // A replayed commit, or another generation's, never touches
                 // the live buffer.
-                let Some(entry) = self
-                    .staged_signal
-                    .get_mut(subscription_key)
-                    .filter(|e| e.signal_key == *signal_key && !e.finished)
-                else {
+                let position = self.position;
+                let Some(entry) = self.staged_signal.get_mut(subscription_key) else {
                     return;
                 };
+                if !entry.advance(position) || entry.signal_key != *signal_key || entry.finished {
+                    return;
+                }
                 let tokens = entry.tokens();
                 entry.finish();
                 match tokens.and_then(|t| nanobpmn_engine_core::staged_output::decode(&t)) {
@@ -3108,9 +3129,11 @@ mod staged_signal_output_tests {
                 .filter(|e| matches!(e, Event::SignalOutputStaged { .. }))
                 .count();
             let refs: Vec<&Event> = evs.iter().collect();
+            let base = cursor(store);
             store.ingest(&refs, 1);
             if replay_twice {
-                store.ingest(&refs, 1);
+                // The replay carries the batch's original positions.
+                store.ingest_at(&refs, base, 1);
             }
         };
         feed(
@@ -3260,6 +3283,10 @@ mod staged_signal_output_tests {
         inner.instances.get(&ik).unwrap().current_variables.clone()
     }
 
+    fn cursor(store: &TraceStore) -> u64 {
+        store.inner.lock().unwrap().position
+    }
+
     fn buffered(store: &TraceStore) -> usize {
         let inner = store.inner.lock().unwrap();
         inner.staged_signal.values().map(|s| s.chunks.len()).sum()
@@ -3272,15 +3299,17 @@ mod staged_signal_output_tests {
         let (store, ik) = live_instance(true);
         let (a0, a1, a_commit) = generation(ik, 10, "from-a");
         let (b0, b1, b_commit) = generation(ik, 20, "from-b");
+        let base = cursor(&store);
         store.ingest(&[&a0, &a1, &a_commit, &b0, &b1], 1);
         // The overlapping replay: A's whole generation, then B's chunk 0.
-        store.ingest(&[&a0, &a1, &a_commit, &b0], 1);
+        store.ingest_at(&[&a0, &a1, &a_commit, &b0], base, 1);
         assert_eq!(buffered(&store), 2, "B's chunks survive the replay");
-        store.ingest(&[&b_commit], 1);
+        // B's commit follows the five originally folded records.
+        store.ingest_at(&[&b_commit], base + 5, 1);
         let vars = current(&store, ik).expect("a complete output is published");
         assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
         // A replayed commit after B's commit does not roll the value back.
-        store.ingest(&[&a0, &a1, &a_commit, &b_commit], 1);
+        store.ingest_at(&[&a0, &a1, &a_commit, &b0, &b1, &b_commit], base, 1);
         let vars = current(&store, ik).unwrap();
         assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
     }
@@ -3292,11 +3321,12 @@ mod staged_signal_output_tests {
         let (store, ik) = live_instance(true);
         let (a0, a1, a_commit) = generation(ik, 20, "from-a");
         let (b0, b1, b_commit) = generation(ik, 10, "from-b");
+        let base = cursor(&store);
         store.ingest(&[&a0, &a1, &a_commit, &b0, &b1, &b_commit], 1);
         let vars = current(&store, ik).unwrap();
         assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
         // A replay of both committed generations changes nothing.
-        store.ingest(&[&a0, &a1, &a_commit, &b0, &b1, &b_commit], 1);
+        store.ingest_at(&[&a0, &a1, &a_commit, &b0, &b1, &b_commit], base, 1);
         let vars = current(&store, ik).unwrap();
         assert_eq!(vars.get("v"), Some(&Value::Str("from-b".into())));
     }
@@ -3316,6 +3346,53 @@ mod staged_signal_output_tests {
         store.ingest(&[&stale0, &clear, &c0, &c1, &commit], 1);
         let vars = current(&store, ik).expect("the restarted output is published");
         assert_eq!(vars.get("v"), Some(&Value::Str("fresh".into())));
+    }
+
+    /// An overlapping-prefix replay of `stale0, clear, fresh0` after
+    /// `fresh1` was staged is rejected by position: the replayed clear never
+    /// drops `fresh1`, and the commit publishes the complete output.
+    #[test]
+    fn a_replayed_clear_never_drops_a_newer_same_key_attempt() {
+        let (store, ik) = live_instance(true);
+        let (stale0, ..) = generation(ik, 10, "stale");
+        let (fresh0, fresh1, commit) = generation(ik, 10, "fresh");
+        let clear = Event::SignalOutputStagingCleared {
+            instance_key: ik,
+            subscription_key: SUB,
+            signal_key: 10,
+        };
+        let base = cursor(&store);
+        store.ingest(&[&stale0, &clear, &fresh0, &fresh1], 1);
+        store.ingest_at(&[&stale0, &clear, &fresh0], base, 1);
+        assert_eq!(buffered(&store), 2, "fresh0 and fresh1 survive the replay");
+        // The commit follows the four originally folded records.
+        store.ingest_at(&[&commit], base + 4, 1);
+        let vars = current(&store, ik).expect("the complete output is published");
+        assert_eq!(vars.get("v"), Some(&Value::Str("fresh".into())));
+    }
+
+    /// The fence is positional, not a bounded identity cache: after more
+    /// than 64 committed broadcasts on one retained subscription, a replay
+    /// of the first broadcast's stage and commit is still rejected.
+    #[test]
+    fn a_replayed_generation_is_rejected_after_many_commits() {
+        let (store, ik) = live_instance(true);
+        let (first0, first1, first_commit) = generation(ik, 1, "first");
+        let base = cursor(&store);
+        store.ingest(&[&first0, &first1, &first_commit], 1);
+        for signal in 2..=65 {
+            let (c0, c1, commit) = generation(ik, signal, &format!("gen-{signal}"));
+            store.ingest(&[&c0, &c1, &commit], 1);
+        }
+        let latest = Some(&Value::Str("gen-65".into()));
+        assert_eq!(current(&store, ik).unwrap().get("v"), latest);
+        store.ingest_at(&[&first0, &first1, &first_commit], base, 1);
+        assert_eq!(buffered(&store), 0, "the replayed stage is not buffered");
+        assert_eq!(
+            current(&store, ik).unwrap().get("v"),
+            latest,
+            "the replayed commit does not republish the first output"
+        );
     }
 
     /// With capture off nothing is buffered, and enabling capture mid-staging
