@@ -1366,6 +1366,18 @@ async fn reader_loop(
                     refuse_forbidden_frame(server, conn, &frame);
                     continue;
                 }
+                // #4092: strict engine enforcement holds a client's ordinary
+                // write frames until the policy is in force on this node.
+                if channel == Channel::Client && !strict_admits(server, &frame) {
+                    refuse_frame(
+                        server,
+                        conn,
+                        &frame,
+                        "rejected_enforcement_pending",
+                        crate::engine_enforcement::STRICT_REFUSAL,
+                    );
+                    continue;
+                }
                 // #2700: the frame's command records its caller. On the
                 // client channel that is the session's admitted principal; a
                 // `caller` member a client sends is never read. On the
@@ -4193,7 +4205,29 @@ fn reserve_await_slot(conn: &Connection, corr: u64) -> Option<tokio::sync::Owned
 /// the client's window with denied creates, and its later creates would hang
 /// waiting for credits instead of getting their `403`.
 fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &ClientFrame) {
-    crate::metrics::record_stream_frame("rejected_forbidden");
+    refuse_frame(server, conn, frame, "rejected_forbidden", "forbidden");
+}
+
+/// Whether strict engine enforcement (#4092) admits this client frame.
+pub(crate) fn strict_admits(server: &ServerImpl, frame: &ClientFrame) -> bool {
+    let status = &server.engine_enforcement;
+    if !status.strict() || status.effective() {
+        return true;
+    }
+    let (action, resource) = crate::security_mapping::falcon(frame);
+    status.admits(action, resource.kind)
+}
+
+/// Refuses a frame before it runs, handing back a create's submission credit
+/// (see [`refuse_forbidden_frame`]).
+fn refuse_frame(
+    server: &ServerImpl,
+    conn: &Arc<Connection>,
+    frame: &ClientFrame,
+    metric: &'static str,
+    reason: &str,
+) {
+    crate::metrics::record_stream_frame(metric);
     if matches!(frame, ClientFrame::CreateInstance { .. })
         && consume_submission_credit(
             &conn.submission_outstanding,
@@ -4203,7 +4237,7 @@ fn refuse_forbidden_frame(server: &ServerImpl, conn: &Arc<Connection>, frame: &C
     {
         grant_submission_credit_if_clear(server, conn, 1);
     }
-    conn.send(reject_frame(frame, "forbidden"));
+    conn.send(reject_frame(frame, reason));
 }
 
 /// Grants `n` submission credits to a connection unless intake is hard-blocked,

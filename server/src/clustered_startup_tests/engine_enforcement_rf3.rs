@@ -91,3 +91,78 @@ async fn rf3_engine_enforcement_setting_enables_and_survives_a_leader_change() {
 
     shutdown(nodes, handles).await;
 }
+
+/// Polls until `node` sees enforcement in force on every partition it hosts
+/// (the policy reaches partitions other than 0 through the identity copies).
+async fn await_effective(node: &ServerImpl) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while !node.refresh_engine_enforcement_effective().await {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "enforcement never took effect on every hosted partition"
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+}
+
+/// #4092: strict mode on every node of a three-node cluster started with no
+/// administrator holds ordinary client writes (REST and Falcon) everywhere,
+/// still admits identity set-up, and resumes once an administrator exists
+/// and the policy is in force on each node's partitions.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rf3_strict_mode_holds_writes_until_enforcement_is_in_force() {
+    let (n0, n1, n2, handles) = boot_rf3_intake_cluster_inner(
+        false,
+        false,
+        None,
+        None,
+        Vec::new(),
+        None,
+        Node2Binary::Current,
+    )
+    .await;
+    let nodes = [&n0, &n1, &n2];
+    await_agreed_leaders(&nodes).await;
+    applied_barrier(&nodes).await;
+    for node in nodes {
+        node.engine_enforcement
+            .configure(crate::engine_enforcement::Setting {
+                desired: Some(true),
+                strict: true,
+            });
+    }
+    let publish: nano_falcon_protocol::ClientFrame = serde_json::from_value(serde_json::json!({
+        "type": "publishMessage", "corr": 1, "name": "go", "correlationKey": "k"
+    }))
+    .expect("a publish frame");
+
+    let leader = nodes
+        .into_iter()
+        .find(|n| n.writes_partition0())
+        .expect("a partition 0 writer");
+    assert_eq!(reconcile(leader, true).await, Ok(Step::NoAdministrator));
+    for node in nodes {
+        assert!(!node.refresh_engine_enforcement_effective().await);
+        assert!(!crate::falcon::strict_admits(node, &publish));
+    }
+
+    // Identity set-up is not held back: an administrator is created through
+    // a follower, then the writer enables the policy.
+    Box::pin(n1.apply_identity_command(spec(
+        "root",
+        AuthorizationResourceType::Authorization,
+        AuthorizationResourceType::Authorization.supported(),
+    )))
+    .await
+    .expect("administrator grant applies");
+    applied_barrier(&nodes).await;
+    assert!(matches!(reconcile(leader, true).await, Ok(Step::Enable(_))));
+    applied_barrier(&nodes).await;
+    for node in nodes {
+        await_effective(node).await;
+        assert!(crate::falcon::strict_admits(node, &publish));
+    }
+    assert_enforced(nodes, &n2, 0).await;
+
+    shutdown(nodes, handles).await;
+}

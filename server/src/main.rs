@@ -2239,6 +2239,8 @@ type BroadcastRoutingGate = Arc<
 #[derive(Clone)]
 pub struct ServerImpl {
     engine: Partitions,
+    /// The engine enforcement setting and whether it is in force here (#4092).
+    pub(crate) engine_enforcement: Arc<engine_enforcement::Status>,
     /// Leader-side outcomes of forwarded evaluations by forward id (#3692).
     pub(crate) forwarded_evaluations: Arc<
         forwarded_evaluation_dedupe::ForwardedEvaluationDedupe<
@@ -3525,6 +3527,7 @@ impl ServerImpl {
         );
         let server = Self {
             engine,
+            engine_enforcement: Arc::default(),
             forwarded_evaluations: Arc::default(),
             store,
             jobs_available: Arc::new(tokio::sync::Notify::new()),
@@ -23850,6 +23853,56 @@ impl ServerImpl {
         .ok_or_else(|| "partition 0 did not answer".to_string())
     }
 
+    /// Re-reads whether engine enforcement is in force on every partition
+    /// this node hosts (#4092) and latches it into the status; returns the
+    /// latched value. A partition that does not answer counts as not in force.
+    pub(crate) async fn refresh_engine_enforcement_effective(&self) -> bool {
+        if self.engine_enforcement.effective() {
+            return true;
+        }
+        let mut policies = Vec::new();
+        for p in 0..self.engine.partition_count() as u64 {
+            let Some(handle) = self.engine_handle_for(p) else {
+                continue;
+            };
+            let on = tokio::time::timeout(
+                ENGINE_HEALTH_PROBE_BOUND,
+                handle.try_with(|journal| {
+                    journal
+                        .engine()
+                        .state()
+                        .identity
+                        .enforcement
+                        .authorizations_enabled
+                }),
+            )
+            .await
+            .ok()
+            .flatten();
+            policies.push(on);
+        }
+        self.engine_enforcement
+            .observe(engine_enforcement::all_enforce(&policies))
+    }
+
+    /// Strict mode (#4092): re-checks every second until enforcement is in
+    /// force on every hosted partition, so held client writes resume.
+    fn spawn_engine_enforcement_watch(&self) {
+        let server = self.clone();
+        tokio::spawn(async move {
+            loop {
+                if server.refresh_engine_enforcement_effective().await {
+                    tracing::info!(
+                        "engine authorization enforcement in force on this node; \
+                         strict mode admits client writes"
+                    );
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            }
+        });
+    }
+
     /// One reconcile pass of the engine enforcement setting (#4083) on the
     /// partition 0 writer: reads the policy, decides, and submits an
     /// enabling policy when due. `Ok(step)` is the decision taken (an
@@ -41398,6 +41451,10 @@ async fn metrics_body(server: &ServerImpl) -> String {
         );
     }
 
+    // Engine enforcement requested vs in force (#4092).
+    server.refresh_engine_enforcement_effective().await;
+    body.push_str(&server.engine_enforcement.prometheus_text());
+
     // `/cluster` TLS link security (#2454): negotiated signature scheme and
     // key-exchange group per link, leaf signature-cap rotations, and
     // connections refused before the handshake.
@@ -44392,12 +44449,27 @@ async fn main() {
     server.spawn_observer_definition_mirror();
     server.spawn_deployment_log_reconciler();
     server.spawn_distribution_resumer();
-    match engine_enforcement::resolve(
+    match engine_enforcement::resolve_setting(
         security_config.file.security.engine_enforcement.enabled,
         std::env::var(engine_enforcement::ENV).ok().as_deref(),
+        security_config.file.security.engine_enforcement.strict,
+        std::env::var(engine_enforcement::STRICT_ENV)
+            .ok()
+            .as_deref(),
     ) {
-        Ok(Some(desired)) => server.spawn_engine_enforcement(desired),
-        Ok(None) => {}
+        Ok(setting) => {
+            server.engine_enforcement.configure(setting);
+            if let Some(desired) = setting.desired {
+                server.spawn_engine_enforcement(desired);
+            }
+            if setting.strict {
+                tracing::warn!(
+                    "engine authorization enforcement strict mode: client writes are \
+                     refused until the policy is in force on this node"
+                );
+                server.spawn_engine_enforcement_watch();
+            }
+        }
         Err(e) => {
             // A malformed opt-in is a configuration error: refuse to start
             // rather than run with a setting other than the one meant.
@@ -44550,6 +44622,7 @@ async fn main() {
     // Built before `server` is moved into the REST router below.
     let mcp_server = server.clone();
     let alias_server = server.clone();
+    let engine_enforcement_status = std::sync::Arc::clone(&server.engine_enforcement);
     // The console's read-only MCP processes view (issue #1612) reads the same
     // tool catalog the `/mcp/processes` server lists.
     #[cfg(feature = "console")]
@@ -44822,6 +44895,12 @@ async fn main() {
                 .token_claims
                 .clone(),
         );
+        // Strict engine enforcement (#4092): holds ordinary client writes
+        // until the policy is in force here; a no-op outside strict mode.
+        app = app.layer(axum::middleware::from_fn_with_state(
+            engine_enforcement_status,
+            crate::security_gate::strict_engine_enforcement,
+        ));
         // Inside the gate, so it sees the admitted principal (#2700).
         app = app.layer(axum::middleware::from_fn(
             crate::security_gate::scope_rest_caller,

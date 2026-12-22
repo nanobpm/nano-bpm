@@ -384,6 +384,49 @@ pub async fn scope_rest_caller(
     nano_server_raft::caller::ingress(caller, next.run(req)).await
 }
 
+/// REST middleware for engine enforcement strict mode (#4092): while the
+/// policy is not in force on this node, an ordinary client write (see
+/// [`crate::engine_enforcement::is_ordinary_client_write`]) is refused `503`
+/// with `Retry-After`; everything else, and every request outside strict
+/// mode, passes untouched.
+pub async fn strict_engine_enforcement(
+    axum::extract::State(status): axum::extract::State<
+        std::sync::Arc<crate::engine_enforcement::Status>,
+    >,
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    if !status.strict() || status.effective() {
+        return next.run(req).await;
+    }
+    let admitted = crate::security_mapping::rest(req.method(), req.uri().path())
+        .is_none_or(|(action, resource)| status.admits(action, resource.kind));
+    if admitted {
+        return next.run(req).await;
+    }
+    strict_refusal_response()
+}
+
+/// The `503` problem a strict-mode refusal answers (#4092).
+pub fn strict_refusal_response() -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let body = serde_json::json!({
+        "type": "about:blank",
+        "title": "Service Unavailable",
+        "status": 503,
+        "detail": crate::engine_enforcement::STRICT_REFUSAL,
+    });
+    (
+        http::StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (http::header::CONTENT_TYPE, "application/problem+json"),
+            (http::header::RETRY_AFTER, "5"),
+        ],
+        body.to_string(),
+    )
+        .into_response()
+}
+
 /// Authorizes one Falcon frame for the session's principal. With no installed
 /// gate (unit tests, embedded routers) every frame of an admitted session is
 /// allowed, as before.

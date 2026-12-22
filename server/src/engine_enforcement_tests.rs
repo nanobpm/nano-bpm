@@ -126,3 +126,150 @@ async fn enabling_needs_an_administrator_then_enforces_and_cannot_be_undone() {
     assert_eq!(reconcile(&server, false).await, Ok(Step::CannotDisable));
     assert!(enforcing(&server).await);
 }
+
+/// A router behind the strict-mode middleware (#4092) whose handlers answer
+/// `200`, so a request's status says only whether the gate let it through.
+fn strict_router(server: &ServerImpl) -> axum::Router {
+    axum::Router::new()
+        .fallback(|| async { "ok" })
+        .layer(axum::middleware::from_fn_with_state(
+            Arc::clone(&server.engine_enforcement),
+            crate::security_gate::strict_engine_enforcement,
+        ))
+}
+
+async fn rest_status(router: &axum::Router, method: &str, path: &str) -> u16 {
+    use tower::ServiceExt;
+    let req = http::Request::builder()
+        .method(method)
+        .uri(path)
+        .body(axum::body::Body::empty())
+        .expect("request");
+    router
+        .clone()
+        .oneshot(req)
+        .await
+        .expect("infallible")
+        .status()
+        .as_u16()
+}
+
+/// Every surface strict mode classifies: client writes are held while the
+/// policy is not in force; reads, identity set-up and operator traffic pass.
+async fn assert_strict_gate(server: &ServerImpl, holding: bool) {
+    let router = strict_router(server);
+    let write = if holding { 503 } else { 200 };
+    assert_eq!(
+        rest_status(&router, "POST", "/v2/messages/publication").await,
+        write
+    );
+    assert_eq!(
+        rest_status(&router, "POST", "/v2/process-instances").await,
+        write
+    );
+    assert_eq!(
+        rest_status(&router, "POST", "/v2/process-instances/search").await,
+        200,
+        "a search is a read"
+    );
+    assert_eq!(
+        rest_status(&router, "GET", "/v2/process-instances/1").await,
+        200
+    );
+    for identity in [
+        "/v2/authorizations",
+        "/v2/users",
+        "/v2/roles/admin/users/root",
+        "/v2/mapping-rules",
+        "/v2/groups",
+        "/v2/tenants",
+    ] {
+        assert_eq!(
+            rest_status(&router, "POST", identity).await,
+            200,
+            "{identity}"
+        );
+    }
+    assert_eq!(
+        rest_status(&router, "PUT", "/v2/roles/admin/users/root").await,
+        200
+    );
+    assert_eq!(
+        rest_status(&router, "POST", "/cluster/v2/status").await,
+        200
+    );
+    let publish: nano_falcon_protocol::ClientFrame = serde_json::from_value(serde_json::json!({
+        "type": "publishMessage", "corr": 1, "name": "go", "correlationKey": "k"
+    }))
+    .expect("a publish frame");
+    assert_eq!(
+        crate::falcon::strict_admits(server, &publish),
+        !holding,
+        "the Falcon frame is held exactly like its REST twin"
+    );
+}
+
+#[tokio::test]
+async fn strict_mode_holds_client_writes_until_an_administrator_lets_enforcement_in() {
+    let server = ServerImpl::default();
+    server
+        .engine_enforcement
+        .configure(engine_enforcement::Setting {
+            desired: Some(true),
+            strict: true,
+        });
+    let metrics = metrics_body(&server).await;
+    assert!(
+        metrics.contains("nanobpm_engine_enforcement_requested 1\n"),
+        "{metrics}"
+    );
+    assert!(
+        metrics.contains("nanobpm_engine_enforcement_effective 0\n"),
+        "{metrics}"
+    );
+
+    // Started with no administrator: enforcement cannot switch on, writes held.
+    assert_eq!(reconcile(&server, true).await, Ok(Step::NoAdministrator));
+    assert!(!server.refresh_engine_enforcement_effective().await);
+    assert_strict_gate(&server, true).await;
+
+    // Identity set-up is not held: an administrator is created ...
+    grant(
+        &server,
+        "root",
+        AuthorizationResourceType::Authorization,
+        AuthorizationResourceType::Authorization.supported(),
+    )
+    .await;
+    assert!(!server.refresh_engine_enforcement_effective().await);
+    // ... the reconcile then enables the policy, and writes resume.
+    assert!(matches!(
+        reconcile(&server, true).await,
+        Ok(Step::Enable(_))
+    ));
+    assert!(server.refresh_engine_enforcement_effective().await);
+    assert_strict_gate(&server, false).await;
+    let metrics = metrics_body(&server).await;
+    assert!(
+        metrics.contains("nanobpm_engine_enforcement_effective 1\n"),
+        "{metrics}"
+    );
+}
+
+#[tokio::test]
+async fn without_strict_mode_nothing_is_held() {
+    let server = ServerImpl::default();
+    server
+        .engine_enforcement
+        .configure(engine_enforcement::Setting {
+            desired: Some(true),
+            strict: false,
+        });
+    assert!(!server.refresh_engine_enforcement_effective().await);
+    assert_strict_gate(&server, false).await;
+    let metrics = metrics_body(&server).await;
+    assert!(
+        metrics.contains("nanobpm_engine_enforcement_strict 0\n"),
+        "{metrics}"
+    );
+}
