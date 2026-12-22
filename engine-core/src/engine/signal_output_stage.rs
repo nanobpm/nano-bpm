@@ -579,7 +579,7 @@ impl Engine {
 /// The journal bytes `token` adds to a `SignalOutputStaged` (its JSON plus
 /// the separating comma).
 fn token_bytes(token: &StagedToken) -> u64 {
-    super::fanout::serialized_bytes(token).saturating_add(1)
+    super::fanout::staged_token_bytes(token).saturating_add(1)
 }
 
 /// The string piece size used only when the envelope alone exhausts the

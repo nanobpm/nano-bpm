@@ -2809,31 +2809,19 @@ pub(crate) fn journal_bytes(events: &[Event]) -> u64 {
     total
 }
 
-/// The JSON bytes of `value` (0 without the `serde` feature, like
-/// [`journal_bytes`]).
-pub(crate) fn serialized_bytes<T: SerializeIfEnabled + ?Sized>(value: &T) -> u64 {
-    value.serialized_len()
-}
-
-/// [`serialized_bytes`]' bound: `serde::Serialize` with the `serde`
-/// feature, anything without it.
-pub(crate) trait SerializeIfEnabled {
-    fn serialized_len(&self) -> u64;
-}
-
-#[cfg(feature = "serde")]
-impl<T: serde::Serialize + ?Sized> SerializeIfEnabled for T {
-    fn serialized_len(&self) -> u64 {
-        let mut sink = CountingSink(0);
-        serde_json::to_writer(&mut sink, self).map_or(u64::MAX, |()| sink.0)
-    }
-}
-
-#[cfg(not(feature = "serde"))]
-impl<T: ?Sized> SerializeIfEnabled for T {
-    fn serialized_len(&self) -> u64 {
-        0
-    }
+/// The JSON bytes of a staged signal-output token (0 without the `serde`
+/// feature, like [`journal_bytes`]; an unserializable token fails closed at
+/// the whole budget). One function with a gated block, not a
+/// `not(feature)` twin: the clippy matrix lints only the `serde` build.
+pub(crate) fn staged_token_bytes(token: &crate::state::staged_output::StagedToken) -> u64 {
+    let total = 0u64;
+    #[cfg(feature = "serde")]
+    let total = {
+        let mut sink = CountingSink(total);
+        serde_json::to_writer(&mut sink, token).map_or(u64::MAX, |()| sink.0)
+    };
+    let _ = token;
+    total
 }
 
 #[cfg(test)]
