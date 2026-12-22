@@ -5741,8 +5741,34 @@ fn spawn_correlation_orphan_gc(store: std::sync::Weak<ReadModel>) {
 ///
 /// Must run on a plain OS thread (the exporter thread): the HTTP transport
 /// hands batches over with `blocking_send`, which panics in an async context.
-fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) -> ExportOutcome {
-    redeliver_boot_tail_windowed(pid, tail, sink, BOOT_TAIL_WINDOW)
+fn redeliver_boot_tail(
+    pid: u64,
+    base: Option<u64>,
+    tail: Vec<Event>,
+    sink: &dyn ProjectionSink,
+) -> ExportOutcome {
+    redeliver_boot_tail_windowed(pid, base, tail, sink, BOOT_TAIL_WINDOW)
+}
+
+/// The absolute journal position before the first event of a drained run of
+/// exporter batches (#3611), derived from the positions the journal stamped
+/// (`(event count, end position)` per batch, in order). `None` when no batch
+/// is stamped, or when the stamps do not describe one consecutive run (the
+/// batches are then appended at the sink's cursor, as before).
+fn export_batch_base(batches: impl IntoIterator<Item = (u64, Option<u64>)>) -> Option<u64> {
+    let mut offset: u64 = 0;
+    let mut base: Option<u64> = None;
+    for (len, end) in batches {
+        offset = offset.saturating_add(len);
+        if let Some(end) = end {
+            let implied = end.checked_sub(offset)?;
+            match base {
+                Some(b) if b != implied => return None,
+                _ => base = Some(implied),
+            }
+        }
+    }
+    base
 }
 
 /// Upper bound on events handed to one `sink.export` call during boot-tail
@@ -5753,8 +5779,11 @@ fn redeliver_boot_tail(pid: u64, tail: Vec<Event>, sink: &dyn ProjectionSink) ->
 /// delivery progresses.
 const BOOT_TAIL_WINDOW: usize = 1024;
 
+/// `base` is the journal position before the tail's first event, when known
+/// (#3611); each window is exported at its own position.
 fn redeliver_boot_tail_windowed(
     pid: u64,
+    mut base: Option<u64>,
     tail: Vec<Event>,
     sink: &dyn ProjectionSink,
     window: usize,
@@ -5785,8 +5814,10 @@ fn redeliver_boot_tail_windowed(
             tail.shrink_to(target);
         }
         let refs: Vec<&Event> = batch.iter().collect();
+        let window_base = base;
+        base = base.map(|b| b.saturating_add(n as u64));
         let outcome = retry_until_ok(
-            || sink.export(&refs),
+            || sink.export_at(window_base, &refs),
             |attempt, e| {
                 crate::metrics::record_read_model_export_retry();
                 if attempt == 1 || attempt.is_multiple_of(64) {
@@ -6212,7 +6243,10 @@ fn spawn_exporter(
             // like a live batch's. A boot-tail segment held by a hard pause is
             // redelivered the same way once the resume releases it.
             let deliver_boot = |tail: Vec<Event>, since_prune: &mut usize| {
-                let boot = redeliver_boot_tail(partition, tail, store.as_ref());
+                // #3611: the gate may split the boot tail around a held
+                // suffix, so its journal position is not carried here; the
+                // tail continues the sink's cursor.
+                let boot = redeliver_boot_tail(partition, None, tail, store.as_ref());
                 let delta = boot_inflight_delta(apply_boot_delta, boot.inflight_delta);
                 if delta != 0 {
                     inflight_saturating_add_signed(&inflight, delta);
@@ -6364,6 +6398,11 @@ fn spawn_exporter(
                 // Borrow every command's events as a flat slice of references —
                 // the payloads stay in their original `Arc`s, never copied here.
                 let refs: Vec<&Event> = batch.iter().flat_map(|b| b.events.iter()).collect();
+                // #3611: the journal position before `refs[0]`, so the sink skips
+                // an overlapping prefix instead of re-projecting it at the cursor.
+                let export_base = export_batch_base(
+                    batch.iter().map(|b| (b.events.len() as u64, b.position)),
+                );
                 // Tier-A trace projection (process-optimization design doc §3).
                 // Folded here because the exporter is the single ordered point all
                 // events flow through, and it is already off the command-commit/ack
@@ -6418,7 +6457,7 @@ fn spawn_exporter(
                     terminal_keys: completed,
                     inflight_delta: delta,
                 } = retry_until_ok(
-                    || store.export(&refs),
+                    || store.export_at(export_base, &refs),
                     |attempt, e| {
                         crate::metrics::record_read_model_export_retry();
                         // Rate-limit the log: the first failure, then once per ~64

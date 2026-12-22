@@ -33,6 +33,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use crate::backend;
 
 mod audit;
+mod export_window;
 mod open_waits;
 pub use audit::AuditLogRow;
 pub use open_waits::{OpenWait, OpenWaitKinds, OpenWaitQuery, merge_open_wait_pages};
@@ -6389,13 +6390,34 @@ impl ReadStore {
         rebuild_schema_preserving_retractions(&conn, RebuildKeep::ReseedState)
     }
 
-    /// Projects a batch of consecutive journal `events` into the store in one
-    /// transaction and advances `exported_position` by `events.len()`. Returns
-    /// the keys of instances that completed in this batch, so the caller can
-    /// evict them from hot engine state. Projection is idempotent, so replaying
-    /// an overlapping prefix is safe. Takes event references so a caller batching
-    /// several `Arc<Vec<Event>>` can project them without deep-copying payloads.
+    /// Projects a batch of consecutive journal `events` appended at the current
+    /// cursor: [`Self::export_at`] with no known journal position. Use it only
+    /// where the batch is known to continue the cursor (a rebuild from cursor
+    /// 0, tests); a caller that may re-ship an overlapping prefix must pass the
+    /// batch's position to [`Self::export_at`].
     pub fn export(&self, events: &[&Event]) -> rusqlite::Result<ExportOutcome> {
+        self.export_at(None, events)
+    }
+
+    /// Projects a batch of consecutive journal `events` into the store in one
+    /// transaction and advances `exported_position` past them. `base` is the
+    /// absolute journal position before the first event (`events[0]` sits at
+    /// `base + 1`), or `None` when the caller does not know it, in which case
+    /// the batch continues the cursor.
+    ///
+    /// #3611: with a `base`, the events at or below the stored cursor (an
+    /// overlapping prefix re-shipped after a restart or reseed) are skipped,
+    /// and every other event is projected at its own journal position, so a
+    /// replayed `SignalOutputStaged` chunk is fenced as the replay it is and
+    /// the chunks a newer generation already staged survive. Returns the keys
+    /// of instances that completed in this batch, so the caller can evict them
+    /// from hot engine state. Takes event references so a caller batching
+    /// several `Arc<Vec<Event>>` can project them without deep-copying payloads.
+    pub fn export_at(
+        &self,
+        base: Option<u64>,
+        events: &[&Event],
+    ) -> rusqlite::Result<ExportOutcome> {
         // Serialize against the adaptive pruner's separate connection in-process
         // (see `write_lock`) so the two WAL writers never race SQLite's lock and
         // trip `database is locked`; this is a cheap uncontended lock on the
@@ -6422,7 +6444,7 @@ impl ReadStore {
             _ => false,
         };
         let enqueue = self.archive_path.is_some();
-        let result = Self::export_in(&mut conn, events, archived, enqueue);
+        let result = Self::export_in(&mut conn, base, events, archived, enqueue);
         if archived {
             let _ = conn.execute_batch("DETACH DATABASE terminal_archive");
         }
@@ -6486,6 +6508,7 @@ impl ReadStore {
     /// archive-retraction outbox — inside the same transaction (#1948).
     fn export_in(
         conn: &mut Connection,
+        base_hint: Option<u64>,
         events: &[&Event],
         archived: bool,
         enqueue: bool,
@@ -6505,6 +6528,20 @@ impl ReadStore {
             )
             .optional()?
             .unwrap_or(0);
+        // #3611: skip the prefix the cursor already covers, so a re-shipped
+        // overlap neither re-projects at a wrong position nor moves the cursor.
+        let window = export_window::export_window(base.max(0) as u64, base_hint, events.len());
+        if window.gap {
+            tracing::warn!(
+                cursor = base,
+                batch_base = base_hint.unwrap_or_default(),
+                events = events.len(),
+                "read-model export batch starts beyond the cursor; appending it \
+                 at the cursor so no event is dropped (#3611)"
+            );
+        }
+        let events = events.get(window.skip..).unwrap_or(&[]);
+        let base = window.from as i64;
         // #2478 review: a deletion is resolved chronologically — keys and
         // activations evaluated LATER in this batch are never retracted by it
         // (a re-export would otherwise resolve an archived later evaluation
@@ -39931,6 +39968,77 @@ mod staged_signal_output_tests {
                 .map(|v| v.value)
         };
         assert_eq!(value(&store), value(&baseline));
+    }
+
+    /// Escalation ruling (#3611): an exporter re-ships an overlapping prefix
+    /// at its absolute journal position after a newer generation staged
+    /// chunks. The prefix is at or below the cursor, so it is skipped: the
+    /// older stage is not re-projected at a fresh position (which would
+    /// erase the newer buffer) and the cursor does not move. An overlap that
+    /// spans the cursor projects only its new suffix, at its own positions.
+    #[test]
+    fn a_positioned_overlap_never_erases_a_newer_generation() {
+        use nanobpmn_engine_core::staged_output;
+        for spans_cursor in [false, true] {
+            let (_, log, ik) = setup(100_000);
+            let store = ReadStore::open(None).unwrap();
+            store
+                .export_at(Some(0), &log.iter().collect::<Vec<_>>())
+                .unwrap();
+            let l = log.len() as u64;
+            let tokens = |name: &str| {
+                staged_output::encode(
+                    &[Event::VariablesUpdated {
+                        instance_key: ik,
+                        variables: BTreeMap::from([(name.to_owned(), Value::Int(3))]),
+                    }],
+                    64,
+                )
+                .unwrap()
+            };
+            let stage = |signal_key: u64, seq: u64, name: &str| Event::SignalOutputStaged {
+                instance_key: ik,
+                subscription_key: 7,
+                signal_key,
+                seq,
+                now_ms: 0,
+                rng_state: 0,
+                tokens: tokens(name),
+            };
+            let old_stage = stage(100, 0, "stale");
+            let new0 = stage(200, 0, "fresh");
+            let new1 = stage(200, 1, "fresh");
+            // Journal: [log][old_stage @ l+1][new0 @ l+2][new1 @ l+3].
+            store.export_at(Some(l), &[&old_stage, &new0]).unwrap();
+            let rows = |signal: u64| -> i64 {
+                store
+                    .conn
+                    .lock()
+                    .unwrap()
+                    .query_row(
+                        "SELECT COUNT(DISTINCT seq) FROM staged_signal_output WHERE signal = ?1",
+                        [signal as i64],
+                        |r| r.get(0),
+                    )
+                    .unwrap()
+            };
+            if spans_cursor {
+                // Re-ship from the start of the log through the unseen new1.
+                let mut batch: Vec<&Event> = log.iter().collect();
+                batch.extend([&old_stage, &new0, &new1]);
+                store.export_at(Some(0), &batch).unwrap();
+                assert_eq!(store.exported_position() as u64, l + 3);
+                assert_eq!(rows(200), 2, "the new suffix staged at its own position");
+            } else {
+                store.export_at(Some(l), &[&old_stage]).unwrap();
+                store
+                    .export_at(Some(0), &log.iter().collect::<Vec<_>>())
+                    .unwrap();
+                assert_eq!(store.exported_position() as u64, l + 2, "cursor unmoved");
+                assert_eq!(rows(200), 1, "the newer chunk survives the overlap");
+            }
+            assert_eq!(rows(100), 0, "the older stage is not re-projected");
+        }
     }
 
     /// Review finding (reseed -> clear -> same-key restart): a reseed adopts
