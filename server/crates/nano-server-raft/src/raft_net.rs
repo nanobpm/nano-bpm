@@ -510,15 +510,6 @@ pub trait RaftTransport: Send + Sync + 'static {
     fn cluster_supports<'a>(&'a self, _feature: &'static str) -> BoxFuture<'a, bool> {
         Box::pin(async { true })
     }
-    /// Whether some cluster member is KNOWN not to support `feature`
-    /// (#3927 review): a peer whose handshake was seen without it. Unlike
-    /// [`cluster_supports`](Self::cluster_supports), an unknown or
-    /// unreachable member does NOT count, so an outage alone never flips a
-    /// decision whose safe answer for an unreachable member is "same as the
-    /// reachable ones". In-process transports are this same binary: `false`.
-    fn some_member_known_lacks<'a>(&'a self, _feature: &'static str) -> BoxFuture<'a, bool> {
-        Box::pin(async { false })
-    }
     /// Whether THIS node's own binary supports cluster `feature` (#2585).
     /// Every capability gate counts the local member too: a leader running a
     /// release without `feature` must never stamp it into an entry, or each
@@ -876,7 +867,6 @@ impl RaftTransport for PeerTransport {
             // workers so it neither stalls the other partitions' replication
             // tasks sharing the worker nor is itself delayed by them.
             let kind = req.kind();
-            let permits_process_ids = entry_requires_subscription_process_id(&req);
             // Stage timers record on drop too (#1933 review): openraft drops
             // this future on the AppendEntries deadline, and those misses
             // must land in the series as `outcome="cancelled"`.
@@ -892,21 +882,6 @@ impl RaftTransport for PeerTransport {
                     .await
                     .map_err(|e| TransportError(e.to_string())),
             )?;
-            // #3927 review: the withhold gate is a proposal-time view of the
-            // membership. Observers are excluded from it, and a legacy voter
-            // that was unlinked at proposal can reconnect afterwards, so an
-            // entry the leader did NOT withhold ids for may still reach a
-            // peer that would journal id-less bytes for it. Check the actual
-            // target link at send time, for every role.
-            if refuse_unwithheld_entry(
-                permits_process_ids,
-                link.supports(nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID),
-            ) {
-                return Err(TransportError(format!(
-                    "peer {target} lacks {}: refusing an entry that permits subscription process ids",
-                    nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID
-                )));
-            }
             let rtt_timer = crate::metrics::RaftRpcStageTimer::start("leader", "round_trip");
             let result = rtt_timer.finish(
                 link.raft_rpc(partition, rpc, compressed)
@@ -938,10 +913,6 @@ impl RaftTransport for PeerTransport {
         })
     }
 
-    fn some_member_known_lacks<'a>(&'a self, feature: &'static str) -> BoxFuture<'a, bool> {
-        Box::pin(async move { self.peers.some_member_known_lacks(feature).await })
-    }
-
     fn local_supports(&self, feature: &'static str) -> bool {
         (self.local)(feature)
     }
@@ -951,38 +922,6 @@ impl RaftTransport for PeerTransport {
 /// (#1661). Single canonical mapping from log content to wire requirement.
 /// Includes the model-shape capabilities (#2750) of every process
 /// definition a deploy or install entry carries.
-/// Whether `req` carries an entry whose subscription-process-id emission the
-/// leader did not withhold (#3927 review). Applying any such command may emit
-/// an id-bearing opening, so any target link (voter or observer) must
-/// advertise `subscription-process-id-v1` to receive it.
-pub fn entry_requires_subscription_process_id(req: &RaftRpcRequest) -> bool {
-    let RaftRpcRequest::AppendEntries(r) = req else {
-        return false;
-    };
-    // Only entries proposed under the sending leader's current term are
-    // known to come from this build's withhold gate. An entry from an
-    // earlier term may have been proposed by a legacy leader, which never
-    // writes the withheld flag: legacy voters already journal it the way
-    // that leader did, so refusing it would only wedge their catch-up for
-    // good (upgrade harness: a restarted leader could never replicate its
-    // pre-upgrade tail to the remaining legacy voters).
-    let term = r.vote.leader_id().term;
-    r.entries.iter().any(|entry| match &entry.payload {
-        openraft::EntryPayload::Normal(batch) if entry.log_id.leader_id.term == term => batch
-            .items
-            .iter()
-            .any(|item| !item.subscription_process_id_withheld),
-        _ => false,
-    })
-}
-
-/// Send-time refusal decision (#3927 review): an entry that permits
-/// subscription process ids must not reach a target link lacking the
-/// capability, whatever the target's role (voter or observer).
-pub fn refuse_unwithheld_entry(permits_process_ids: bool, target_supports: bool) -> bool {
-    permits_process_ids && !target_supports
-}
-
 pub fn required_features_for(req: &RaftRpcRequest) -> Vec<&'static str> {
     required_features_for_with(
         req,
@@ -1013,9 +952,11 @@ pub fn required_features_for_with(
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
         FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY, FEATURE_RESOURCE_DELETION_DRAIN,
         FEATURE_RESOURCE_DELETION_FENCE, FEATURE_RESOURCE_DELETION_HISTORY_INTENT,
-        FEATURE_STAGED_DEPLOYMENT_INSTALL, FEATURE_START_ADMISSION_SHED,
-        FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS, FEATURE_STORED_VALUE_BOUNDS_V2,
-        FEATURE_SUBSCRIPTION_PROCESS_ID, FEATURE_TERMINAL_DEADLINES, FEATURE_USAGE_METRICS,
+        FEATURE_SCOPE_TEARDOWN_STAGES, FEATURE_STAGED_DEPLOYMENT_INSTALL,
+        FEATURE_START_ADMISSION_SHED, FEATURE_START_DISPATCH_ACK, FEATURE_STORED_VALUE_BOUNDS,
+        FEATURE_STORED_VALUE_BOUNDS_V2, FEATURE_SUBSCRIPTION_PROCESS_ID,
+        FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE, FEATURE_TERMINAL_DEADLINES,
+        FEATURE_USAGE_METRICS,
     };
     use nanobpmn_engine_core::Command;
     let RaftRpcRequest::AppendEntries(r) = req else {
@@ -1167,6 +1108,12 @@ pub fn required_features_for_with(
             {
                 required.push(FEATURE_FANOUT_TEARDOWN_CONTINUATIONS);
             }
+            // #3698: an entry marked for the staged scope-teardown
+            // announcements would announce every container at once on a peer
+            // without them.
+            if item.scope_teardown_stages && !required.contains(&FEATURE_SCOPE_TEARDOWN_STAGES) {
+                required.push(FEATURE_SCOPE_TEARDOWN_STAGES);
+            }
             // #3080: an entry marked for the reused-definition record would
             // journal an identical redeployment's `DeploymentCreated`
             // without it on a peer without the capability.
@@ -1235,6 +1182,14 @@ pub fn required_features_for_with(
                 && !required.contains(&FEATURE_CONFIG_DISTRIBUTION)
             {
                 required.push(FEATURE_CONFIG_DISTRIBUTION);
+            }
+            // #3927: a peer without the envelope bit drops it on decode and
+            // re-encodes its log without it, so its committed bytes (and its
+            // routed openings) would diverge from the leader's.
+            if item.subscription_process_id
+                && !required.contains(&FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE)
+            {
+                required.push(FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE);
             }
             // #2751: a receive-task definition (deploy command or install
             // record) is undecodable on a peer without it.
@@ -1967,6 +1922,34 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
+    /// #3698: an entry marked for the staged scope-teardown announcements
+    /// never ships to a peer without `scope-teardown-stages-v1`; an unmarked
+    /// one requires nothing.
+    #[test]
+    fn a_scope_teardown_stages_marked_entry_requires_the_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |marked| {
+            let mut item =
+                crate::raft::ReplicatedCommand::new(Command::TriggerTimers { now: 1 }, 0);
+            item.scope_teardown_stages = marked;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
+    }
+
     /// #3278 (#3357 review): a retained entry marked `usage_assigned_at`
     /// never ships to a peer without `usage-metrics-v1`; an unmarked one
     /// requires nothing.
@@ -2029,6 +2012,35 @@ mod codec_tests {
             vec![nano_falcon_protocol::cluster_join::FEATURE_RECEIVE_TASK]
         );
         assert!(required_features_for(&req(Command::DeployProcess(model("")))).is_empty());
+    }
+
+    /// #3927 (upgrade harness red): a binary without
+    /// `subscription-process-id-envelope-v1` drops the envelope bit on decode
+    /// and re-encodes its log without it, so its committed bytes diverge from
+    /// the leader's. An entry carrying the bit never ships to such a peer; an
+    /// entry without it requires nothing.
+    #[test]
+    fn a_subscription_process_id_entry_requires_the_envelope_capability() {
+        use nanobpmn_engine_core::Command;
+        use openraft::{Entry, EntryPayload, LogId, Vote};
+        let req = |carried: bool| {
+            let mut item = crate::raft::ReplicatedCommand::new(Command::create_instance("p"), 0);
+            item.subscription_process_id = carried;
+            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
+                vote: Vote::new_committed(1, 0),
+                prev_log_id: None,
+                entries: vec![Entry::<RaftConfig> {
+                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
+                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![item])),
+                }],
+                leader_commit: None,
+            })
+        };
+        assert_eq!(
+            required_features_for(&req(true)),
+            vec![nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE]
+        );
+        assert!(required_features_for(&req(false)).is_empty());
     }
 
     /// #2700: an attributed entry never ships to a peer without
@@ -2124,91 +2136,6 @@ mod codec_tests {
         assert!(required_features_for(&req(false)).is_empty());
     }
 
-    /// #3927 review: observers sit outside the withhold gate, so an entry
-    /// the leader did not withhold ids for (any command: a source-side
-    /// CreateInstance may emit an id-bearing opening) must not reach a
-    /// legacy observer. A withheld entry, a non-append request and an empty
-    /// append permit nothing.
-    #[test]
-    fn a_non_withheld_entry_requires_the_capability_on_an_observer() {
-        use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
-        let item = |withheld: bool| {
-            let mut c = crate::raft::ReplicatedCommand::new(
-                Command::SetLenientCompletion { lenient: true },
-                0,
-            );
-            c.subscription_process_id_withheld = withheld;
-            c
-        };
-        let req = |items: Vec<crate::raft::ReplicatedCommand>| {
-            let entries = if items.is_empty() {
-                Vec::new()
-            } else {
-                vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(1, 0), 1),
-                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(items)),
-                }]
-            };
-            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
-                vote: Vote::new_committed(1, 0),
-                prev_log_id: None,
-                entries,
-                leader_commit: None,
-            })
-        };
-        assert!(entry_requires_subscription_process_id(&req(vec![item(
-            false
-        )])));
-        assert!(entry_requires_subscription_process_id(&req(vec![
-            item(true),
-            item(false)
-        ])));
-        assert!(!entry_requires_subscription_process_id(&req(vec![item(
-            true
-        )])));
-        assert!(!entry_requires_subscription_process_id(&req(Vec::new())));
-    }
-
-    /// #3927: an un-withheld entry from an EARLIER term than the sending
-    /// leader's vote may come from a legacy leader (which never writes the
-    /// withheld flag), so it must not be refused: refusing it wedged a
-    /// restarted leader's catch-up of the remaining legacy voters.
-    #[test]
-    fn an_earlier_term_entry_is_not_treated_as_permitting_process_ids() {
-        use nanobpmn_engine_core::Command;
-        use openraft::{Entry, EntryPayload, LogId, Vote};
-        let item =
-            crate::raft::ReplicatedCommand::new(Command::SetLenientCompletion { lenient: true }, 0);
-        let req = |entry_term: u64, vote_term: u64| {
-            RaftRpcRequest::AppendEntries(AppendEntriesRequest {
-                vote: Vote::new_committed(vote_term, 0),
-                prev_log_id: None,
-                entries: vec![Entry::<RaftConfig> {
-                    log_id: LogId::new(openraft::CommittedLeaderId::new(entry_term, 0), 1),
-                    payload: EntryPayload::Normal(crate::raft::ReplicatedBatch::new(vec![
-                        item.clone(),
-                    ])),
-                }],
-                leader_commit: None,
-            })
-        };
-        assert!(!entry_requires_subscription_process_id(&req(1, 2)));
-        assert!(entry_requires_subscription_process_id(&req(2, 2)));
-    }
-
-    /// #3927 review: the send-time refusal is role-independent, so a legacy
-    /// voter that reconnects after proposal (outside the proposal-time
-    /// withhold gate) is refused an un-withheld entry exactly like an
-    /// observer; withheld entries and capable links always pass.
-    #[test]
-    fn unwithheld_entry_refused_for_any_target_lacking_the_capability() {
-        assert!(refuse_unwithheld_entry(true, false));
-        assert!(!refuse_unwithheld_entry(true, true));
-        assert!(!refuse_unwithheld_entry(false, false));
-        assert!(!refuse_unwithheld_entry(false, true));
-    }
-
     /// #3595: an open carrying the subscribing instance's process id never
     /// ships to a peer that would drop it (and so authorize a correlation
     /// differently); an id-less open requires nothing, and several id-bearing
@@ -2292,8 +2219,9 @@ mod codec_tests {
                     fanout_teardown_continuations: false,
                     deployment_reused_definition: false,
                     config_distribution: false,
-                    subscription_process_id_withheld: false,
                     usage_assigned_at: false,
+                    scope_teardown_stages: false,
+                    subscription_process_id: false,
                     enforcement_policy_fenced: false,
                     budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                     entry_version: crate::raft::ENTRY_VERSION_LEGACY,
@@ -3295,8 +3223,9 @@ mod codec_tests {
                         fanout_teardown_continuations: false,
                         deployment_reused_definition: false,
                         config_distribution: false,
-                        subscription_process_id_withheld: false,
                         usage_assigned_at: false,
+                        scope_teardown_stages: false,
+                        subscription_process_id: false,
                         enforcement_policy_fenced: false,
                         budget_semantics: crate::raft::BUDGET_SEMANTICS_CURRENT,
                         entry_version: crate::raft::ENTRY_VERSION_LEGACY,

@@ -5,14 +5,24 @@ records the subscribing process id (capability `subscription-process-id-v1`,
 first shipped in v0.27.0), so a synchronous correlation is authorized against
 a process-scoped grant. This release keeps cluster version 19.
 
-- **Rolling upgrade from v0.27.0 is supported.** While every member advertises
-  `subscription-process-id-v1` (v0.27.0 and later do), every routed
-  subscription opening carries the process id, as v0.27.0 always journals it,
-  so a mixed v0.27.0/current group journals identical bytes whoever leads.
-- **While some member lacks the capability**, the leader marks its entries
-  `subscription_process_id_withheld` and openings omit the process id. Upgrade
-  through v0.27.0 rather than straight from an earlier release: a v0.27.0
-  member carries the id regardless.
+- **The leader decides, in the committed entry.** A routed subscription
+  opening carries the process id only when the entry's
+  `subscription_process_id` bit is set. The leader sets it only once every
+  member advertises `subscription-process-id-envelope-v1` (this release and
+  later), and an entry carrying it never ships to a peer without that
+  capability. Every replica applies the bit as committed, so the group
+  journals identical bytes whoever leads.
+- **While some member lacks the envelope capability**, entries carry no bit
+  and openings omit the process id (the message partition fails closed to a
+  wildcard grant), as a pre-#3595 member journals them. The bit is never
+  written while such a member is present: an older binary would drop it on
+  decode and re-encode its log without it, so its committed bytes would
+  diverge from the leader's.
+- **v0.27.0 journals the process id unconditionally**, so in a group mixing
+  v0.27.0 with this release routed openings differ between the two binaries
+  until every member runs this release. Finish such a rolling upgrade before
+  message catch events open subscriptions on other partitions.
 - **Once a partition has recorded a process id** (live, from a retained log or
   from a snapshot alone), the node keeps requiring the capability from every
-  peer, even after the subscription closes.
+  peer, even after the subscription closes, and routed openings keep carrying
+  it.

@@ -272,6 +272,20 @@ pub const FEATURE_FANOUT_BYTE_BOUNDS: &str = "fanout-byte-bounds-v1";
 /// `CLUSTER_VERSION` 15 (`nano_server_raft::raft::CLUSTER_VERSION_FANOUT_TEARDOWN_CONTINUATIONS`),
 /// which a previous release refuses on log reload.
 pub const FEATURE_FANOUT_TEARDOWN_CONTINUATIONS: &str = "fanout-teardown-continuations-v1";
+/// Staged scope-teardown announcements (#3698): a same-instance scope
+/// teardown journals its containers' `ElementTerminating` announcements
+/// within the fan-out byte budget, across commands, where a previous release
+/// journals them all in the starting command, so replicas would journal
+/// different commands. The Raft leader marks an entry
+/// `scope_teardown_stages` only while every member advertises this, every
+/// replica applies the entry under its mark (an unmarked entry announces
+/// every container at once, as before), a marked entry never ships to a peer
+/// that does not advertise it, and it carries `CLUSTER_VERSION` 20
+/// (`nano_server_raft::raft::CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES`), which
+/// a previous release refuses on log reload. A partition that staged a
+/// teardown also requires it of every peer (its snapshot and journal carry
+/// announcement-stage records an older reader would misread).
+pub const FEATURE_SCOPE_TEARDOWN_STAGES: &str = "scope-teardown-stages-v1";
 /// Ad-hoc script tools (#2906): an ad-hoc container may carry an inline-FEEL
 /// script-task tool (a definition shape a previous release cannot decode), and
 /// an ad-hoc tool's job result lands in the tool's own scope (Zeebe's
@@ -645,6 +659,14 @@ pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v
 /// a peer that does not.
 pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
 
+/// Replicated subscription-process-id envelope bit (#3927): this binary
+/// decodes `ReplicatedCommand::subscription_process_id` and arms the engine's
+/// routed-opening emission from it, never from local knowledge. A leader sets
+/// the bit only while every member advertises this, so a binary that would
+/// drop the field on decode (and re-encode its log without it) never receives
+/// it, and every replica keeps the committed entry byte-identical.
+pub const FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE: &str = "subscription-process-id-envelope-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -708,12 +730,14 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_PAGED_INSTANCE_FACTS,
     FEATURE_INSTANCE_LESS_CREATE_FORWARD,
     FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
+    FEATURE_SCOPE_TEARDOWN_STAGES,
     FEATURE_RAFT_READ_INDEX,
     FEATURE_USAGE_METRICS,
     FEATURE_INSTANCE_LESS_CREATE_DEDUPE,
     FEATURE_HANDOFF_RESERVATION,
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
+    FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

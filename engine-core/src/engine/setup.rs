@@ -121,6 +121,7 @@ impl Engine {
             fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
+            scope_teardown_stages: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,
@@ -388,6 +389,30 @@ impl Engine {
         self.fanout_teardown_continuations = enabled;
     }
 
+    /// Sets whether a same-instance scope teardown stages its containers'
+    /// announcements within the byte budget (#3698). On by default; a
+    /// replicated host sets it per command from the entry's mark, decided
+    /// once by the leader, so every replica emits alike. Off, the starting
+    /// command journals every container's `ElementTerminating` at once and
+    /// call registrations re-record the teardown, as the previous release.
+    pub fn set_scope_teardown_stages(&mut self, enabled: bool) {
+        self.scope_teardown_stages = enabled;
+    }
+
+    /// Whether the next command stages scope-teardown announcements (see
+    /// [`Self::set_scope_teardown_stages`]).
+    pub fn scope_teardown_stages(&self) -> bool {
+        self.scope_teardown_stages
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `scope-teardown-stages-v1` (#3698): a scope teardown was recorded
+    /// under the staged semantics here, so pending continuations may hold
+    /// announcement stages a pre-#3698 peer would misread. One-way.
+    pub fn scope_teardown_stages_required(&self) -> bool {
+        self.state.scope_teardown_staged
+    }
+
     /// Whether the next command runs the #3049 fan-out teardown
     /// continuations (see [`Self::set_fanout_teardown_continuations`]).
     pub fn fanout_teardown_continuations(&self) -> bool {
@@ -638,19 +663,17 @@ impl Engine {
 
     /// Sets whether routed openings may carry the subscribing process id
     /// (#3927). A replicated host MUST set it from the replicated command
-    /// envelope before every apply (the negation of the leader's
-    /// `subscription_process_id_withheld`, which it writes only while some
-    /// member lacks `subscription-process-id-v1`), never from local
-    /// knowledge, so every replica journals the same
-    /// [`Event::MessageSubscriptionOpening`] bytes — including a v0.27.0
-    /// (#3923) replica, which carries the id unconditionally.
+    /// envelope before every apply (the leader's `subscription_process_id`
+    /// bit, which it writes only once every member advertises
+    /// `subscription-process-id-envelope-v1`), never from local knowledge, so
+    /// every replica journals the same [`Event::MessageSubscriptionOpening`]
+    /// bytes.
     ///
-    /// One-way: the first id-bearing opening applied under an enabling
-    /// envelope records the durable latch itself (its `process_id`), and
-    /// from then on every routed opening carries the subscribing process id;
-    /// a later `false` is ignored. Before that a disabled opening omits it
-    /// (the message partition then fails closed to a wildcard grant),
-    /// exactly as a pre-#3595 replica journals it.
+    /// One-way: the first id-bearing subscription applied records the durable
+    /// latch itself (its `process_id`), and from then on every routed opening
+    /// carries the subscribing process id; a later `false` is ignored. Before
+    /// that a disabled opening omits it (the message partition then fails
+    /// closed to a wildcard grant), exactly as a pre-#3595 replica journals it.
     pub fn set_subscription_process_id(&mut self, enabled: bool) {
         self.subscription_process_id_envelope = enabled;
     }
@@ -1223,6 +1246,7 @@ impl Engine {
             fanout_byte_budget_ceiling: u64::MAX,
             fanout_byte_budget: super::fanout::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND,
             fanout_teardown_continuations: false,
+            scope_teardown_stages: true,
             adhoc_tool_boundaries: true,
             adhoc_script_tools: true,
             deployment_reused_definition: true,

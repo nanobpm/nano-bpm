@@ -29846,7 +29846,7 @@ impl ServerImpl {
             FEATURE_REPLICATED_LENIENT_COMPLETION as LC, FEATURE_RESOURCE_DELETION as RD,
             FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY as RDDH,
             FEATURE_RESOURCE_DELETION_DRAIN as RDD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
-            FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH,
+            FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH, FEATURE_SCOPE_TEARDOWN_STAGES as STS,
             FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
             FEATURE_SUBSCRIPTION_PROCESS_ID as SPI,
         };
@@ -29857,9 +29857,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 30] = [
+        const FEATURES: [&str; 31] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EPE, IR, AST,
-            RT, RDD, RDDH, GL, FTC, BCL, EPF, CD, EC, ER, ESP, SPI,
+            RT, RDD, RDDH, GL, FTC, BCL, EPF, CD, EC, ER, ESP, STS, SPI,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -29998,6 +29998,10 @@ impl ServerImpl {
                         // installed by a pre-#3430 peer without the hold and
                         // phase-restore guarantees; sticky across a resume.
                         engine.exporting_soft_pause_required(),
+                        // #3698: a (possibly retained) log or snapshot
+                        // holding staged scope-teardown announcements is
+                        // misread by a pre-#3698 peer; sticky.
+                        engine.scope_teardown_stages_required(),
                         // #3927: a (possibly retained) log or snapshot holding
                         // a canonical subscription's process id is installed
                         // by a pre-#3595 peer that drops it; sticky, so it

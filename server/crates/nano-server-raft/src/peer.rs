@@ -2272,11 +2272,6 @@ impl PeerSet {
         }
     }
 
-    /// Whether cluster node `id` is an observer (ADR 0072).
-    pub fn is_observer(&self, id: u32) -> bool {
-        self.topology.is_observer(id)
-    }
-
     /// Records that this node's replicated state now depends on `feature`
     /// (#1661). One-way: from now on every outbound dial (both lanes) is
     /// refused unless the peer advertises it, and any cached link to a peer
@@ -2348,42 +2343,22 @@ impl PeerSet {
     /// Whether some peer's CURRENT cached link is known NOT to advertise
     /// `feature` (#3209). Never dials: a peer without a link is unknown and
     /// does not count, unlike [`all_peers_support`](Self::all_peers_support),
-    /// which counts it as unsupported. Observers never count.
+    /// which counts it as unsupported.
     pub async fn some_linked_peer_lacks(&self, feature: &str) -> bool {
-        // Observers (ADR 0072, #3620) are skipped exactly as in
-        // `member_gate_supports` / `all_peers_support`: their compatibility
-        // is enforced outbound (`require_feature`), so a legacy observer
-        // must not make voters strip envelope fields.
-        let lacks = |(id, link): (&u32, &PeerLink)| {
-            !self.topology.is_observer(*id) && !link.supports(feature)
-        };
-        if self.links.lock().await.iter().any(lacks) {
+        if self
+            .links
+            .lock()
+            .await
+            .values()
+            .any(|link| !link.supports(feature))
+        {
             return true;
         }
-        self.retired_raft.lock().await.iter().any(lacks)
-    }
-
-    /// [`some_linked_peer_lacks`](Self::some_linked_peer_lacks), but a voter
-    /// with no cached link is first DIALED (#3927): only a member that cannot
-    /// be reached stays unknown. Without the dial, a leader that has just
-    /// restarted proposes before any handshake and so never withholds — and
-    /// the send-time refusal then keeps those entries from every legacy
-    /// voter for good, stalling the group (upgrade harness, 3-node raft).
-    pub async fn some_member_known_lacks(&self, feature: &str) -> bool {
-        if self.some_linked_peer_lacks(feature).await {
-            return true;
-        }
-        for node_id in 0..self.topology.num_nodes() {
-            if node_id == self.topology.node_id || self.topology.is_observer(node_id) {
-                continue;
-            }
-            if let Ok(link) = self.link(node_id).await
-                && !link.supports(feature)
-            {
-                return true;
-            }
-        }
-        false
+        self.retired_raft
+            .lock()
+            .await
+            .values()
+            .any(|link| !link.supports(feature))
     }
 
     /// Whether [`require_feature`](Self::require_feature) recorded `feature`.
@@ -3849,69 +3824,6 @@ mod tests {
         peers.seed_link_with_features(1, &[F]).await;
         assert!(!peers.member_gate_supports(2, F).await);
         assert!(peers.member_gate_supports(1, F).await);
-    }
-
-    /// #3927 review: `some_linked_peer_lacks` (the "withhold subscription
-    /// process ids" gate) must skip observers exactly like every other
-    /// envelope gate. Red before the fix: a linked legacy observer made
-    /// upgraded voters omit process ids. A voter lacking the feature still
-    /// counts, as does a retired voter link.
-    #[tokio::test]
-    async fn linked_legacy_observer_does_not_count_as_lacking() {
-        const F: &str = "some-feature";
-        let topology = |observers: Vec<u32>| crate::cluster::Topology {
-            node_id: 0,
-            peers: vec![
-                "http://self-unused".to_string(),
-                "http://127.0.0.1:1".to_string(),
-                "http://127.0.0.1:1".to_string(),
-            ],
-            num_partitions: 4,
-            replication_factor: 2,
-            observers,
-        };
-        let peers = PeerSet::new(topology(vec![2]));
-        peers.seed_link_with_features(1, &[F]).await;
-        peers.seed_link_with_features(2, &[]).await;
-        assert!(
-            !peers.some_linked_peer_lacks(F).await,
-            "a linked observer lacking F must not gate"
-        );
-        // Outbound enforcement for the observer is unchanged: once F is
-        // required, its link lacking F is refused.
-        peers.require_feature(F).await;
-        assert!(peers.requires_feature(F));
-        // The same node as a VOTER lacking F still counts.
-        let peers = PeerSet::new(topology(Vec::new()));
-        peers.seed_link_with_features(1, &[F]).await;
-        peers.seed_link_with_features(2, &[]).await;
-        assert!(peers.some_linked_peer_lacks(F).await);
-    }
-
-    /// #3927: the withhold gate counts a reachable-but-unlinked voter by
-    /// dialing it, while an unreachable one stays unknown (never counts).
-    #[tokio::test]
-    async fn member_known_lacks_skips_unreachable_and_counts_linked_legacy() {
-        const F: &str = "some-feature";
-        let topology = crate::cluster::Topology {
-            node_id: 0,
-            peers: vec![
-                "http://self-unused".to_string(),
-                "http://127.0.0.1:1".to_string(),
-                "http://127.0.0.1:1".to_string(),
-            ],
-            num_partitions: 4,
-            replication_factor: 2,
-            observers: Vec::new(),
-        };
-        let peers = PeerSet::new(topology);
-        peers.seed_link_with_features(1, &[F]).await;
-        assert!(
-            !peers.some_member_known_lacks(F).await,
-            "an unreachable voter is unknown, not lacking"
-        );
-        peers.seed_link_with_features(2, &[]).await;
-        assert!(peers.some_member_known_lacks(F).await);
     }
 
     /// #3620 item 3: the best-effort digest sends never await writer-queue

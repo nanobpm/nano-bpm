@@ -308,21 +308,18 @@ pub struct ReplicatedCommand {
     /// previous release's records; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub config_distribution: bool,
-    /// Whether this command must keep the canonical subscription's process
-    /// id OFF a routed opening (#3927,
-    /// [`Engine::set_subscription_process_id`](nanobpmn_engine_core::Engine::set_subscription_process_id)
-    /// is armed with its negation). Decided once by the proposing leader —
-    /// `true` only while some member does not advertise
-    /// [`FEATURE_SUBSCRIPTION_PROCESS_ID`](nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID)
-    /// — and applied as written on every replica. Absent means "every member
-    /// advertises at least v1": exactly the group a #3923 (v0.27.0) leader
-    /// replicates in, whose engine journals the id unconditionally, so a
-    /// mixed v0.27.0/current group journals identical opening bytes whoever
-    /// leads. An older binary ignores the flag; it only ever reaches one in a
-    /// group with a pre-#3595 member, whose engine omits the id as the flag
-    /// asks. Additive: absent decodes as `false`, omitted when `false`.
+    /// Whether this command's routed openings may carry the canonical
+    /// subscription's process id (#3927,
+    /// [`Engine::set_subscription_process_id`](nanobpmn_engine_core::Engine::set_subscription_process_id)).
+    /// Decided once by the proposing leader — `true` only while every member
+    /// advertises
+    /// [`FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE`](nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE)
+    /// — and applied as written on every replica. Never set while a binary
+    /// that would drop it on decode is a member: such a binary re-encodes its
+    /// log without the field, so the committed bytes would diverge (upgrade
+    /// harness). Additive: absent decodes as `false`, omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub subscription_process_id_withheld: bool,
+    pub subscription_process_id: bool,
     /// Whether this entry stamps `UserTaskAssigned::assigned_at` (#3278, the
     /// usage ledger's task-user timestamp; see
     /// [`Engine::set_usage_assigned_at`](nanobpmn_engine_core::Engine::set_usage_assigned_at)).
@@ -336,6 +333,20 @@ pub struct ReplicatedCommand {
     /// log reload. Additive: absent decodes as `false`; omitted when `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub usage_assigned_at: bool,
+    /// Whether a scope teardown this entry starts stages its containers'
+    /// `ElementTerminating` announcements within the fan-out byte budget
+    /// (#3698,
+    /// [`Engine::set_scope_teardown_stages`](nanobpmn_engine_core::Engine::set_scope_teardown_stages)).
+    /// Decided once by the proposing leader — `true` only on an entry also
+    /// marked `fanout_teardown_continuations`, while every member advertises
+    /// [`FEATURE_SCOPE_TEARDOWN_STAGES`](nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES`] so an older binary refuses
+    /// it on log reload. Additive: absent decodes as `false` and announces
+    /// every container at once, as the previous release did; omitted when
+    /// `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scope_teardown_stages: bool,
     /// Whether a policy-bearing entry carries the #3455 policy stamp
     /// [`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`] (#3597). Not a wire
     /// field of its own: it IS the stamp, decided once by the proposing
@@ -430,9 +441,11 @@ struct ReplicatedCommandWireOut<'a> {
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     config_distribution: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
-    subscription_process_id_withheld: bool,
+    subscription_process_id: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     usage_assigned_at: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    scope_teardown_stages: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -476,8 +489,9 @@ impl Serialize for ReplicatedCommand {
             fanout_teardown_continuations: self.fanout_teardown_continuations,
             deployment_reused_definition: self.deployment_reused_definition,
             config_distribution: self.config_distribution,
-            subscription_process_id_withheld: self.subscription_process_id_withheld,
+            subscription_process_id: self.subscription_process_id,
             usage_assigned_at: self.usage_assigned_at,
+            scope_teardown_stages: self.scope_teardown_stages,
             cluster_version: self.cluster_version_latches().stamp(),
             entry_version: self.entry_version,
         }
@@ -638,7 +652,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`ClusterVersionLatches::stamp`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CONFIG_DISTRIBUTION;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -726,11 +740,23 @@ pub const CLUSTER_VERSION_CONFIG_DISTRIBUTION: u32 = 19;
 /// Serialized size of `,"cluster_version":19` (#3606): charged whenever an
 /// entry carries a distribution, an upper bound whatever other latch is set.
 const CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES: u64 = 21;
-/// Serialized size of `,"subscription_process_id_withheld":true` (#3927).
-const SUBSCRIPTION_PROCESS_ID_WITHHELD_FIELD_BYTES: u64 = 40;
+/// Serialized size of `,"subscription_process_id":true` (#3927).
+const SUBSCRIPTION_PROCESS_ID_FIELD_BYTES: u64 = 31;
 /// Serialized size of `,"config_distribution":true` (#3733); the cluster
 /// version it implies is charged with [`CONFIG_DISTRIBUTION_CLUSTER_VERSION_FIELD_BYTES`].
 const CONFIG_DISTRIBUTION_FIELD_BYTES: u64 = 27;
+/// The cluster version of an entry marked for the #3698 staged scope-teardown
+/// announcements (`scope_teardown_stages`). A binary supporting at most
+/// [`CLUSTER_VERSION_CONFIG_DISTRIBUTION`] ignores the unknown flag and would
+/// journal every container's `ElementTerminating` in the starting command
+/// where upgraded replicas stage them within the byte budget, so its journal
+/// would diverge. Stamping it past that release makes the old decoder fail
+/// closed on log reload; the outbound capability gate protects replication.
+pub const CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES: u32 = 20;
+/// Serialized size of `,"scope_teardown_stages":true,"cluster_version":20`
+/// (#3698): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+const SCOPE_TEARDOWN_STAGES_FIELD_BYTES: u64 = 50;
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
 /// (#3080): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -856,6 +882,7 @@ pub struct ClusterVersionLatches {
     pub boundary_canceling_listeners: bool,
     pub enforcement_policy_fenced: bool,
     pub distribution_revision: bool,
+    pub scope_teardown_stages: bool,
 }
 
 impl ClusterVersionLatches {
@@ -863,7 +890,12 @@ impl ClusterVersionLatches {
     /// single derivation used when encoding an entry and when validating a
     /// decoded one, so the stamp cannot drift from the flags.
     pub fn stamp(&self) -> u32 {
-        if self.distribution_revision {
+        if self.scope_teardown_stages {
+            // #3698: newer than every latch, so a release that predates the
+            // staged announcements refuses a marked entry whatever else it
+            // carries.
+            CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES
+        } else if self.distribution_revision {
             // #3606: a configuration distribution outranks every latch,
             // the boundary deferral and the policy included.
             CLUSTER_VERSION_CONFIG_DISTRIBUTION
@@ -890,7 +922,8 @@ impl ClusterVersionLatches {
     pub fn legacy_stamp(&self) -> Option<u32> {
         (self.enforcement_policy
             && !self.boundary_canceling_listeners
-            && !self.distribution_revision)
+            && !self.distribution_revision
+            && !self.scope_teardown_stages)
             .then(|| self.pre_enforcement_stamp())
     }
 
@@ -900,7 +933,8 @@ impl ClusterVersionLatches {
     pub fn fenced_stamp(&self) -> Option<u32> {
         (self.enforcement_policy
             && !self.boundary_canceling_listeners
-            && !self.distribution_revision)
+            && !self.distribution_revision
+            && !self.scope_teardown_stages)
             .then_some(CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2)
     }
 
@@ -982,6 +1016,7 @@ pub struct EnvelopeLatchFlags {
     pub boundary_canceling_listeners: bool,
     pub enforcement_policy_fenced: bool,
     pub config_distribution: bool,
+    pub scope_teardown_stages: bool,
 }
 
 impl ClusterVersionLatches {
@@ -1006,6 +1041,7 @@ impl ClusterVersionLatches {
             boundary_canceling_listeners,
             enforcement_policy_fenced,
             config_distribution,
+            scope_teardown_stages,
         } = flags;
         ClusterVersionLatches {
             start_dispatch_ack,
@@ -1029,6 +1065,7 @@ impl ClusterVersionLatches {
             // #3733: a marked configuration entry runs the ordered
             // semantics, which a previous-release binary cannot reproduce.
             distribution_revision: config_distribution || command.carries_distribution_revision(),
+            scope_teardown_stages,
         }
     }
 }
@@ -1068,6 +1105,7 @@ impl ReplicatedCommand {
             boundary_canceling_listeners: self.boundary_canceling_listeners,
             enforcement_policy_fenced: self.enforcement_policy_fenced,
             config_distribution: self.config_distribution,
+            scope_teardown_stages: self.scope_teardown_stages,
         }
     }
 
@@ -1160,8 +1198,8 @@ impl ReplicatedCommand {
         } else {
             0
         };
-        let subscription_withheld = if self.subscription_process_id_withheld {
-            SUBSCRIPTION_PROCESS_ID_WITHHELD_FIELD_BYTES
+        let subscription_carried = if self.subscription_process_id {
+            SUBSCRIPTION_PROCESS_ID_FIELD_BYTES
         } else {
             0
         };
@@ -1205,13 +1243,19 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let scope_stages = if self.scope_teardown_stages {
+            SCOPE_TEARDOWN_STAGES_FIELD_BYTES
+        } else {
+            0
+        };
         let sync_correlation = if self.command.carries_synchronous_correlation() {
             MESSAGE_CORRELATION_AUTHZ_CLUSTER_VERSION_FIELD_BYTES
         } else {
             0
         };
         self.command.approx_bytes()
-            + subscription_withheld
+            + subscription_carried
+            + scope_stages
             + distribution
             + config_mark
             + sync_correlation
@@ -1372,6 +1416,18 @@ impl ReplicatedCommand {
         self.fanout_teardown_continuations = true;
     }
 
+    /// Marks this command for the #3698 staged scope-teardown announcements:
+    /// called by the propose batcher only once every member advertises
+    /// [`FEATURE_SCOPE_TEARDOWN_STAGES`](nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES).
+    /// Only an entry already marked for the #3049 teardown continuations is
+    /// marked (an unsplit teardown never stages), so every other entry's
+    /// stamp is unchanged.
+    fn enable_scope_teardown_stages(&mut self) {
+        if self.fanout_teardown_continuations {
+            self.scope_teardown_stages = true;
+        }
+    }
+
     /// Marks this command for the #3080 reused-definition record: called by
     /// the propose batcher only once every member advertises
     /// [`FEATURE_DEPLOYMENT_REUSED_DEFINITION`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION).
@@ -1390,12 +1446,12 @@ impl ReplicatedCommand {
         }
     }
 
-    /// Marks this command to keep the canonical subscription's process id off
-    /// a routed opening (#3927): called by the propose batcher while some
-    /// member does not advertise
-    /// [`FEATURE_SUBSCRIPTION_PROCESS_ID`](nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID).
-    fn withhold_subscription_process_id(&mut self) {
-        self.subscription_process_id_withheld = true;
+    /// Marks this command to let routed openings carry the canonical
+    /// subscription's process id (#3927): called by the propose batcher only
+    /// once every member advertises
+    /// [`FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE`](nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE).
+    fn enable_subscription_process_id(&mut self) {
+        self.subscription_process_id = true;
     }
 
     /// Marks this command to stamp `UserTaskAssigned::assigned_at` (#3278):
@@ -1495,9 +1551,11 @@ struct ReplicatedCommandWire {
     #[serde(default)]
     config_distribution: bool,
     #[serde(default)]
-    subscription_process_id_withheld: bool,
+    subscription_process_id: bool,
     #[serde(default)]
     usage_assigned_at: bool,
+    #[serde(default)]
+    scope_teardown_stages: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -1590,6 +1648,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 // Recovered from the stamp below, so it does not decide it.
                 enforcement_policy_fenced: false,
                 config_distribution: wire.config_distribution,
+                scope_teardown_stages: wire.scope_teardown_stages,
             },
         );
         if !latches.accepts(wire.cluster_version) {
@@ -1633,8 +1692,9 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             fanout_teardown_continuations: wire.fanout_teardown_continuations,
             deployment_reused_definition: wire.deployment_reused_definition,
             config_distribution: wire.config_distribution,
-            subscription_process_id_withheld: wire.subscription_process_id_withheld,
+            subscription_process_id: wire.subscription_process_id,
             usage_assigned_at: wire.usage_assigned_at,
+            scope_teardown_stages: wire.scope_teardown_stages,
             enforcement_policy_fenced,
             entry_version: wire.entry_version,
             budget_semantics,
@@ -1667,8 +1727,9 @@ impl ReplicatedCommand {
             fanout_teardown_continuations: false,
             deployment_reused_definition: false,
             config_distribution: false,
-            subscription_process_id_withheld: false,
+            subscription_process_id: false,
             usage_assigned_at: false,
+            scope_teardown_stages: false,
             enforcement_policy_fenced: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
@@ -4298,8 +4359,9 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 fanout_teardown_continuations,
                                 deployment_reused_definition,
                                 config_distribution,
-                                subscription_process_id_withheld,
+                                subscription_process_id,
                                 usage_assigned_at,
+                                scope_teardown_stages,
                                 // #3597: only the entry's stamp; apply is
                                 // identical either way (the fence itself is
                                 // the replicated `FenceEnforcementPolicy`).
@@ -4380,6 +4442,11 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                 // timestamp, applied as written (unmarked:
                                 // the previous release's event bytes).
                                 journal.set_usage_assigned_at(usage_assigned_at);
+                                // #3698: the staged scope-teardown
+                                // announcements the leader marked, applied as
+                                // written (unmarked: every container
+                                // announced at once, as the previous release).
+                                journal.set_scope_teardown_stages(scope_teardown_stages);
                                 // The leader's replicated rolling-upgrade
                                 // decisions (#1949, #2037), re-armed before
                                 // EVERY apply so no command inherits another's.
@@ -4395,12 +4462,10 @@ impl RaftStateMachine<RaftConfig> for Arc<PartitionStateMachine> {
                                     .set_boundary_canceling_listeners(boundary_canceling_listeners);
                                 journal.set_message_correlation_ack_v2(message_correlation_ack_v2);
                                 // #3927: the leader's replicated decision
-                                // whether this command's openings carry the
-                                // subscribing process id (absent = every
-                                // member advertises at least v1, as under a
-                                // v0.27.0 leader, which always carries it).
-                                journal
-                                    .set_subscription_process_id(!subscription_process_id_withheld);
+                                // whether this command's routed openings
+                                // carry the subscribing process id, applied
+                                // exactly as committed.
+                                journal.set_subscription_process_id(subscription_process_id);
                                 // #2404: the leader's replicated decision
                                 // whether this command may latch the
                                 // start-dispatch acknowledgement protocol.
@@ -5986,17 +6051,6 @@ async fn cluster_capability_gate(
     all_members_support(raft, transport, feature).await && transport.cluster_supports(feature).await
 }
 
-/// Whether the leader withholds the canonical subscription's process id
-/// (#3927): only when a member is KNOWN to lack `feature` — this node, or a
-/// peer whose handshake was seen without it. Unknown members do not count
-/// (see the batcher call site).
-async fn subscription_process_id_withheld(
-    transport: &dyn RaftTransport,
-    feature: &'static str,
-) -> bool {
-    !transport.local_supports(feature) || transport.some_member_known_lacks(feature).await
-}
-
 /// The disk-pressure start-admission shed decision (#2277): this leader's own
 /// disk is degraded and every member honours the stamp. The single predicate
 /// for both the batcher stamp and the tick's held-start-timer gate.
@@ -6287,25 +6341,23 @@ impl Batcher {
                         .for_each(ReplicatedCommand::enable_boundary_canceling_listeners);
                 }
                 // Rolling-upgrade gate for the canonical subscription's
-                // process id (#3927): an opening carries it unless some
-                // member — this node, or a peer whose handshake was seen — is
-                // KNOWN to lack `subscription-process-id-v1`; then it is
-                // withheld, explicitly, so the group journals the id-less
-                // bytes that member does. An unreachable member is unknown,
-                // not unsupported (#3927 review): a v0.27.0 (#3923) replica
-                // carries the id unconditionally, so withholding during an
-                // outage would make the reachable quorum diverge. An offline
-                // pre-#3595 member stays safe: an id-bearing command never
-                // ships to a peer lacking the capability.
-                if subscription_process_id_withheld(
+                // process id (#3927): a routed opening carries it only once
+                // every member, of this group and of the cluster, advertises
+                // the envelope bit. The decision rides in the committed entry
+                // and is applied as written, never re-derived on replay. A
+                // member without the bit would drop it on decode and re-encode
+                // its log without it (the upgrade harness caught exactly that
+                // for an explicit "withheld" bit), so it never receives it.
+                if cluster_capability_gate(
+                    &raft,
                     transport.as_ref(),
-                    nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID,
+                    nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
                 )
                 .await
                 {
                     items
                         .iter_mut()
-                        .for_each(ReplicatedCommand::withhold_subscription_process_id);
+                        .for_each(ReplicatedCommand::enable_subscription_process_id);
                 }
                 // Rolling-upgrade gate for the v2 ack output (#2037): the
                 // same cluster-wide decision, for the v2 capability, so a v1
@@ -6479,6 +6531,22 @@ impl Batcher {
                     items
                         .iter_mut()
                         .for_each(ReplicatedCommand::enable_fanout_teardown_continuations);
+                    // Rolling-upgrade boundary of the #3698 staged scope-
+                    // teardown announcements (`CLUSTER_VERSION` 20): a scope
+                    // teardown stages its containers' announcements within
+                    // the byte budget only once every member does too. Until
+                    // then every replica announces them all at once.
+                    if cluster_capability_gate(
+                        &raft,
+                        transport.as_ref(),
+                        nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
+                    )
+                    .await
+                    {
+                        items
+                            .iter_mut()
+                            .for_each(ReplicatedCommand::enable_scope_teardown_stages);
+                    }
                 }
                 // #3278: an assignment journals its `assigned_at` only once
                 // every member of this group and of the cluster journals it
@@ -6763,9 +6831,11 @@ impl Batcher {
                 // Decided by the batcher at proposal time (#3080).
                 deployment_reused_definition: false,
                 config_distribution: false,
-                subscription_process_id_withheld: false,
+                subscription_process_id: false,
                 // Decided by the batcher at proposal time (#3278).
                 usage_assigned_at: false,
+                // Decided by the batcher at proposal time (#3698).
+                scope_teardown_stages: false,
                 // Decided by the batcher at proposal time (#3597).
                 enforcement_policy_fenced: false,
                 budget_semantics: BUDGET_SEMANTICS_CURRENT,
@@ -15622,83 +15692,6 @@ mod tests {
         }
     }
 
-    /// A transport modelling #3927 review's outage: one member unreachable
-    /// (unknown, so `peer_supports`/`cluster_supports` answer `false`), and
-    /// optionally a linked peer known to lack the feature.
-    struct OutageTransport {
-        inner: crate::raft_net::LocalCluster,
-        local: bool,
-        known_lacks: bool,
-    }
-
-    impl RaftTransport for OutageTransport {
-        fn send<'a>(
-            &'a self,
-            target: NodeId,
-            partition: u64,
-            req: crate::raft_net::RaftRpcRequest,
-        ) -> futures_util::future::BoxFuture<
-            'a,
-            Result<crate::raft_net::RaftRpcResponse, crate::raft_net::TransportError>,
-        > {
-            self.inner.send(target, partition, req)
-        }
-
-        fn peer_supports<'a>(
-            &'a self,
-            _target: NodeId,
-            _feature: &'static str,
-        ) -> futures_util::future::BoxFuture<'a, bool> {
-            Box::pin(async { false })
-        }
-
-        fn cluster_supports<'a>(
-            &'a self,
-            _feature: &'static str,
-        ) -> futures_util::future::BoxFuture<'a, bool> {
-            Box::pin(async { false })
-        }
-
-        fn some_member_known_lacks<'a>(
-            &'a self,
-            _feature: &'static str,
-        ) -> futures_util::future::BoxFuture<'a, bool> {
-            let lacks = self.known_lacks;
-            Box::pin(async move { lacks })
-        }
-
-        fn local_supports(&self, _feature: &'static str) -> bool {
-            self.local
-        }
-    }
-
-    /// #3927 review: an unreachable voter must not make a current leader
-    /// withhold the process id — a v0.27.0 follower carries it regardless,
-    /// so the reachable quorum would journal divergent openings. Only a
-    /// member KNOWN to lack the capability (or the local binary) withholds.
-    #[tokio::test]
-    async fn an_unreachable_member_does_not_withhold_the_subscription_process_id() {
-        use nano_falcon_protocol::cluster_join::FEATURE_SUBSCRIPTION_PROCESS_ID as F;
-        for (local, known_lacks, withheld) in [
-            (true, false, false),
-            (true, true, true),
-            (false, false, true),
-            (false, true, true),
-        ] {
-            let t = OutageTransport {
-                inner: crate::raft_net::LocalCluster::default(),
-                local,
-                known_lacks,
-            };
-            assert!(!t.cluster_supports(F).await, "the outage gate is closed");
-            assert_eq!(
-                subscription_process_id_withheld(&t, F).await,
-                withheld,
-                "local {local}, known lacks {known_lacks}"
-            );
-        }
-    }
-
     /// An in-process transport whose member `legacy` runs an OLDER binary that
     /// does not advertise the digest capability (#1664 mixed-version test).
     struct MixedVersion {
@@ -18695,6 +18688,174 @@ mod tests {
         assert_eq!(latched, vec![true; 3]);
     }
 
+    /// Boots a 3-voter p0 group over `transport` with a fan-out test ceiling
+    /// of 4 records and 2 KiB, parks one instance with 40 sibling embedded
+    /// sub-processes (each holding a user task) under a signal boundary,
+    /// broadcasts the signal and returns: whether the leader's gate marks
+    /// `scope_teardown_stages`, whether the broadcast entry journaled the
+    /// #3698 `ScopeTeardownStaged` fence, and each replica's
+    /// `scope_teardown_stages_required` latch. The replicas are asserted
+    /// byte-identical.
+    async fn scope_stages_on_group(
+        cluster: crate::raft_net::LocalCluster,
+        transport: Arc<dyn RaftTransport>,
+    ) -> (bool, bool, Vec<bool>) {
+        let mut parts = Vec::new();
+        let mut engines = Vec::new();
+        for id in 0u64..3 {
+            let engine = DeepthiHandle::spawn(Journal::in_memory_partition(0), 0, None);
+            engine
+                .with(|j| {
+                    j.set_fanout_cap_ceiling_for_test(4);
+                    j.set_fanout_byte_budget_ceiling_for_test(2 * 1024);
+                })
+                .await;
+            let p = RaftPartition::bootstrap_member(
+                id,
+                0,
+                engine.clone(),
+                transport.clone(),
+                None,
+                false,
+            )
+            .await
+            .expect("boot member");
+            cluster.register(0, id, p.raft.clone());
+            parts.push(p);
+            engines.push(engine);
+        }
+        let mut members = BTreeMap::new();
+        for id in 0u64..3 {
+            members.insert(id, BasicNode::new(format!("local-{id}")));
+        }
+        parts[0].initialize(members).await.expect("form group");
+        assert!(
+            wait_until(3_000, || parts[0].raft.metrics().borrow().current_leader
+                == Some(0))
+            .await
+        );
+        let mut b = ProcessBuilder::new("await-signal")
+            .start_event("start")
+            .end_event("end")
+            .end_event("after")
+            .sub_process("outer", "outer_start")
+            .start_event("outer_start")
+            .parallel_gateway("fork")
+            .parallel_gateway("join")
+            .end_event("outer_end")
+            .connect("start", "outer")
+            .connect("outer", "end")
+            .connect("outer_start", "fork")
+            .connect("join", "outer_end")
+            .contained_in("outer_start", "outer")
+            .contained_in("fork", "outer")
+            .contained_in("join", "outer")
+            .contained_in("outer_end", "outer")
+            .signal_boundary_event("sig", "outer", "all-clear")
+            .connect("sig", "after");
+        for i in 0..40 {
+            let (s, ss, se, t) = (
+                format!("s{i}"),
+                format!("s{i}_start"),
+                format!("s{i}_end"),
+                format!("s{i}_task"),
+            );
+            b = b
+                .sub_process(s.clone(), ss.clone())
+                .start_event(ss.clone())
+                .user_task(t.clone())
+                .end_event(se.clone())
+                .connect(ss.clone(), t.clone())
+                .connect(t.clone(), se.clone())
+                .connect("fork", s.clone())
+                .connect(s.clone(), "join")
+                .contained_in(s.clone(), "outer")
+                .contained_in(ss, s.clone())
+                .contained_in(t, s.clone())
+                .contained_in(se, s);
+        }
+        parts[0]
+            .propose(
+                Command::DeployProcess(b.build().expect("valid model")),
+                1_000,
+            )
+            .await
+            .expect("deploy");
+        parts[0]
+            .propose(Command::create_instance("await-signal"), 1_001)
+            .await
+            .expect("create");
+        let events = parts[0]
+            .propose(
+                Command::BroadcastSignal {
+                    signal_name: "all-clear".into(),
+                    variables: BTreeMap::new(),
+                    signal_key: None,
+                },
+                2_000,
+            )
+            .await
+            .expect("broadcast");
+        let fenced = events
+            .iter()
+            .any(|e| matches!(e, Event::ScopeTeardownStaged { .. }));
+        let idx = last_log_index(&parts[0]);
+        for p in &parts {
+            assert!(applied_at_least(p, idx).await, "every replica applies");
+        }
+        let mut latched = Vec::new();
+        for e in &engines {
+            latched.push(
+                e.with(|j| j.engine().scope_teardown_stages_required())
+                    .await,
+            );
+        }
+        assert_byte_identical(
+            &[&engines[0], &engines[1], &engines[2]],
+            "after the scope teardown broadcast",
+        )
+        .await;
+        let marked = cluster_capability_gate(
+            &parts[0].raft,
+            transport.as_ref(),
+            nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
+        )
+        .await;
+        for p in &parts {
+            p.raft.shutdown().await.ok();
+        }
+        (marked, fenced, latched)
+    }
+
+    /// #3698 (operator ruling on #4034): the `scope_teardown_stages` entry
+    /// mark, driven through Raft apply in a mixed-version group. While a
+    /// member lacks `scope-teardown-stages-v1` the leader marks nothing and
+    /// every replica announces every container at once (no fence, no latch),
+    /// as the previous release does; in an all-capable group the mark
+    /// reaches every replica's apply, which stages the announcements behind
+    /// the replay fence. Removing the apply-side setter fails the control.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn scope_teardown_stages_mark_reaches_raft_apply() {
+        use crate::raft_net::LocalCluster;
+        let cluster = LocalCluster::default();
+        let mixed: Arc<dyn RaftTransport> = Arc::new(LacksFeature {
+            inner: cluster.clone(),
+            legacy: 2,
+            feature: nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
+        });
+        let (marked, fenced, latched) = scope_stages_on_group(cluster, mixed).await;
+        assert!(!marked, "a mixed-version group never marks an entry");
+        assert!(!fenced, "the legacy path journals no stage fence");
+        assert_eq!(latched, vec![false; 3]);
+
+        let cluster = LocalCluster::default();
+        let all_new: Arc<dyn RaftTransport> = Arc::new(cluster.clone());
+        let (marked, fenced, latched) = scope_stages_on_group(cluster, all_new).await;
+        assert!(marked, "an all-new group marks the entry");
+        assert!(fenced, "the marked entry stages the announcements");
+        assert_eq!(latched, vec![true; 3]);
+    }
+
     /// #2700 mixed-version fence: an older replica ignores the replicated
     /// `caller` and journals no `CallerAttributed` record, so its entry
     /// digest chain would diverge from an upgraded replica's. While any group
@@ -19438,7 +19599,11 @@ mod tests {
         );
         assert_eq!(
             SUPPORTED_CLUSTER_VERSION,
-            CLUSTER_VERSION_CONFIG_DISTRIBUTION
+            CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES
+        );
+        assert_eq!(
+            CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES,
+            CLUSTER_VERSION_CONFIG_DISTRIBUTION + 1
         );
         assert_eq!(
             CLUSTER_VERSION_CONFIG_DISTRIBUTION,
@@ -19637,11 +19802,11 @@ mod tests {
         );
     }
 
-    /// #3927 wire shape: the withhold flag and the id-bearing open stay
-    /// within the cluster version a v0.27.0 (#3923) binary supports, so the
-    /// mixed v0.27.0/current group a rolling upgrade runs replicates and
-    /// reloads every entry; absent the flag decodes as "carry the id"
-    /// (what a v0.27.0 leader means), and the charge covers the flag.
+    /// #3927 wire shape: the envelope bit and the id-bearing open stay
+    /// within the cluster version a v0.27.0 (#3923) binary supports (the bit
+    /// itself is kept off any peer lacking its capability by
+    /// `required_features_for`); absent, the bit decodes as `false`, and the
+    /// byte charge covers it.
     #[test]
     fn subscription_process_id_entries_stay_decodable_by_v0_27_0() {
         const V0_27_0_SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_CONFIG_DISTRIBUTION;
@@ -19669,27 +19834,24 @@ mod tests {
             cluster_version(&json) <= V0_27_0_SUPPORTED_CLUSTER_VERSION,
             "{json}"
         );
-        assert!(!json.contains("subscription_process_id_withheld"), "{json}");
+        assert!(!json.contains("subscription_process_id"), "{json}");
         let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
         assert_eq!(back.command, command);
-        assert!(!back.subscription_process_id_withheld);
+        assert!(!back.subscription_process_id);
 
-        let mut withheld = ReplicatedCommand::new(Command::create_instance("p"), 1);
-        let plain_json = serde_json::to_string(&withheld).unwrap();
-        let plain_bytes = withheld.approx_bytes();
-        withheld.withhold_subscription_process_id();
-        let json = serde_json::to_string(&withheld).unwrap();
-        assert!(
-            json.contains(r#""subscription_process_id_withheld":true"#),
-            "{json}"
-        );
+        let mut carried = ReplicatedCommand::new(Command::create_instance("p"), 1);
+        let plain_json = serde_json::to_string(&carried).unwrap();
+        let plain_bytes = carried.approx_bytes();
+        carried.enable_subscription_process_id();
+        let json = serde_json::to_string(&carried).unwrap();
+        assert!(json.contains(r#""subscription_process_id":true"#), "{json}");
         assert!(
             cluster_version(&json) <= V0_27_0_SUPPORTED_CLUSTER_VERSION,
             "{json}"
         );
         let back: ReplicatedCommand = serde_json::from_str(&json).unwrap();
-        assert!(back.subscription_process_id_withheld);
-        assert!(withheld.approx_bytes() - plain_bytes >= (json.len() - plain_json.len()) as u64);
+        assert!(back.subscription_process_id);
+        assert!(carried.approx_bytes() - plain_bytes >= (json.len() - plain_json.len()) as u64);
     }
 
     /// #3606 previous-release decoder regression: a release supporting at
