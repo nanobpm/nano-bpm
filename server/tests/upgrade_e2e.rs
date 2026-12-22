@@ -703,15 +703,23 @@ fn partition0_leader(c: &Cluster) -> Option<usize> {
 /// have exactly one old member left, or the re-election could pick another
 /// old member.
 fn ensure_partition0_led_by_new(c: &mut Cluster) {
-    let old_members = (0..NODES)
-        .filter(|&j| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::Old))
+    ensure_partition0_led_by(c, Bin::New);
+}
+
+/// Makes partition 0's leader a member running `bin` while exactly one member
+/// runs the other binary: when that member leads, it is crashed so the
+/// survivors (all on `bin`) elect one of their own, then restarted on its
+/// binary as a follower of the stable leader.
+fn ensure_partition0_led_by(c: &mut Cluster, bin: Bin) {
+    let others = (0..NODES)
+        .filter(|&j| c.members[j].child.as_ref().is_some_and(|x| x.1 != bin))
         .count();
     assert_eq!(
-        old_members, 1,
-        "ensure_partition0_led_by_new needs exactly one old member to guarantee an upgraded leader"
+        others, 1,
+        "ensure_partition0_led_by({bin:?}) needs exactly one member on the other binary \
+         to guarantee a {bin:?} leader"
     );
-    let runs_new =
-        |c: &Cluster, j: usize| c.members[j].child.as_ref().map(|x| x.1) == Some(Bin::New);
+    let runs = |c: &Cluster, j: usize| c.members[j].child.as_ref().map(|x| x.1) == Some(bin);
     let mut leader = None;
     wait_for(
         "every live member to agree on partition 0's leader",
@@ -722,16 +730,21 @@ fn ensure_partition0_led_by_new(c: &mut Cluster) {
         },
         c,
     );
-    let Some(old) = leader.filter(|&l| !runs_new(c, l)) else {
+    let Some(other) = leader.filter(|&l| !runs(c, l)) else {
         return;
     };
-    kill_and_await_reelection(c, old);
-    c.start(old, Bin::Old);
-    wait_ready(c, old);
+    let other_bin = c.members[other]
+        .child
+        .as_ref()
+        .map(|x| x.1)
+        .expect("the leader runs");
+    kill_and_await_reelection(c, other);
+    c.start(other, other_bin);
+    wait_ready(c, other);
     wait_for(
-        "an upgraded member to lead partition 0 with the old member back",
+        &format!("a {bin:?} member to lead partition 0 with the {other_bin:?} member back"),
         Duration::from_secs(60),
-        || partition0_leader(c).is_some_and(|l| runs_new(c, l)),
+        || partition0_leader(c).is_some_and(|l| runs(c, l)),
         c,
     );
 }
@@ -1373,8 +1386,8 @@ fn drive_until_covered(
 #[test]
 #[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
 fn capability_latch_survives_a_real_mixed_binary_rolling_upgrade() {
-    if feature() == ENFORCEMENT_FEATURE {
-        eprintln!("[upgrade] skipped: {ENFORCEMENT_FEATURE} is a setting, not a capability latch");
+    if feature() == ENFORCEMENT_FEATURE || feature() == SEQUENCE_FLOW_IDS_FEATURE {
+        eprintln!("[upgrade] skipped: {} is not a capability latch", feature());
         return;
     }
     envelope_field(); // fail fast on an unsupported NANO_UPGRADE_FEATURE
@@ -1782,6 +1795,105 @@ fn partition_log_deployments_survive_a_real_quiesced_upgrade() {
         }
         keys.extend(create_instances(&c, id, 2));
         assert_visible_everywhere(&mut c, &keys);
+        c.assert_no_divergence(&format!("after restarting node {id} on HEAD"));
+    }
+}
+
+// ---------------------------------------------------------------------------
+// #4128: sequence-flow ids across a REAL rolling upgrade.
+// ---------------------------------------------------------------------------
+
+/// `NANO_UPGRADE_FEATURE` of the #4128 scenario. Not a capability: the CI
+/// matrix pins the old release, once from before v0.24.0 (which drops the
+/// `flow_id` of a replicated definition) and once from v0.24.0 to v0.27.0
+/// (which writes it unconditionally). HEAD must match both.
+const SEQUENCE_FLOW_IDS_FEATURE: &str = "sequence-flow-ids";
+/// The v0.24.0 capability HEAD gates replicated flow ids on.
+const SEQUENCE_FLOW_IDS_GATE: &str = "resource-deletion-drain-v1";
+
+/// Deploys `id` through `via` and runs it on every partition through every
+/// live member: each straight-through instance journals a
+/// `SequenceFlowTaken` from the replicated definition.
+fn deploy_and_run(c: &Cluster, via: usize, id: &str) {
+    deploy_resource(c, via, &format!("{id}.bpmn"), &straight_through_bpmn(id));
+    for j in (0..NODES).filter(|&j| c.members[j].child.is_some()) {
+        create_on_every_partition(c, j, id);
+    }
+}
+
+#[test]
+#[ignore = "needs NANO_UPGRADE_OLD_BIN; run via scripts/upgrade-harness.sh"]
+fn sequence_flow_ids_agree_across_a_real_rolling_upgrade() {
+    if feature() != SEQUENCE_FLOW_IDS_FEATURE {
+        eprintln!(
+            "[upgrade] skipped: NANO_UPGRADE_FEATURE={} (this scenario needs \
+             NANO_UPGRADE_FEATURE={SEQUENCE_FLOW_IDS_FEATURE})",
+            feature()
+        );
+        return;
+    }
+    let old = std::fs::read(Bin::Old.path()).expect("read the old binary");
+    let old_writes_ids = binary_carries_feature(&old, SEQUENCE_FLOW_IDS_GATE);
+    eprintln!(
+        "[upgrade] old binary {} sequence-flow ids",
+        if old_writes_ids {
+            "writes (v0.24.0 or later)"
+        } else {
+            "drops (before v0.24.0)"
+        }
+    );
+    let mut c = Cluster::new("flow-ids");
+    for id in 0..NODES {
+        c.start(id, Bin::Old);
+    }
+    for id in 0..NODES {
+        wait_ready(&c, id);
+    }
+    wait_all_partitions_led(&c);
+    let mut deployed = Vec::new();
+    deploy_and_run(&c, 0, "all_old");
+    deployed.push("all_old");
+    c.assert_no_divergence("on the all-old cluster");
+
+    // One member upgraded: an old leader deploys and runs, the new
+    // follower applies its entries.
+    kill_and_await_reelection(&mut c, 0);
+    c.start(0, Bin::New);
+    wait_ready(&c, 0);
+    wait_all_partitions_led(&c);
+    ensure_partition0_led_by(&mut c, Bin::Old);
+    deploy_and_run(&c, 0, "old_leader");
+    deployed.push("old_leader");
+    c.assert_no_divergence("with an old leader and a new follower");
+
+    // Two members upgraded: a new leader deploys and runs, the old follower
+    // applies its entries.
+    kill_and_await_reelection(&mut c, 1);
+    c.start(1, Bin::New);
+    wait_ready(&c, 1);
+    wait_all_partitions_led(&c);
+    ensure_partition0_led_by(&mut c, Bin::New);
+    deploy_and_run(&c, 2, "new_leader");
+    deployed.push("new_leader");
+    c.assert_no_divergence("with a new leader and an old follower");
+
+    // Every member upgraded: a restart replays every retained entry, old
+    // and new, and the cluster keeps deploying and running.
+    kill_and_await_reelection(&mut c, 2);
+    c.start(2, Bin::New);
+    wait_ready(&c, 2);
+    wait_all_partitions_led(&c);
+    deploy_and_run(&c, 1, "all_new");
+    deployed.push("all_new");
+    c.assert_no_divergence("on the all-new cluster");
+    for id in 0..NODES {
+        kill_and_await_reelection(&mut c, id);
+        c.start(id, Bin::New);
+        wait_ready(&c, id);
+        wait_all_partitions_led(&c);
+        for process in &deployed {
+            create_on_every_partition(&c, id, process);
+        }
         c.assert_no_divergence(&format!("after restarting node {id} on HEAD"));
     }
 }
