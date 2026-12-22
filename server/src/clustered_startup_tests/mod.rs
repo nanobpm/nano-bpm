@@ -19031,7 +19031,8 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
     // acknowledgement protocol, the #2660 sticky fan-out bounds
     // latch, the #2906 ad-hoc script tools latch, the #3049 fan-out
     // teardown continuations latch, the boundary canceling-listeners
-    // latch and the #3698 scope-teardown stages latch, so all are
+    // latch, the #3698 scope-teardown stages latch and the #4052 signal
+    // output staging latch, so all are
     // required too. The #3927 transport latches the subscription
     // process-id envelope for entries it replicates with the envelope bit.
     assert_eq!(
@@ -19049,6 +19050,7 @@ async fn rf3_mixed_version_cutover_gates_replicated_lenience() {
             nano_falcon_protocol::cluster_join::FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
             nano_falcon_protocol::cluster_join::FEATURE_BOUNDARY_CANCELING_LISTENERS,
             nano_falcon_protocol::cluster_join::FEATURE_SCOPE_TEARDOWN_STAGES,
+            nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING,
         ])
     );
     assert!(
