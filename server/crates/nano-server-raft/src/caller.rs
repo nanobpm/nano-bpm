@@ -25,6 +25,11 @@ impl TokenClaimAllowList {
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
         Self(names.into_iter().collect())
     }
+
+    /// Whether the claim `name` is forwarded to the engine.
+    pub fn forwards(&self, name: &str) -> bool {
+        self.0.iter().any(|n| n == name)
+    }
 }
 
 /// The provider name of a principal admitted by the cluster secret (a peer

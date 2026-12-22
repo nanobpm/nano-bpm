@@ -30,6 +30,8 @@ const ALLOWED: &[&str] = &[
     "ServerImpl::install_replicated_deployment",
     // Background loops and bootstrap: no request, so no caller.
     "ServerImpl::spawn_identity_bootstrap",
+    // Start-up engine enforcement reconcile (#4083): no request, no caller.
+    "ServerImpl::spawn_engine_enforcement",
     "ServerImpl::spawn_seed_broadcast",
     // Non-Raft identity delivery pump (#2805): cluster work, no caller.
     "ServerImpl::request_identity_sync",

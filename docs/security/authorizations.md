@@ -234,5 +234,51 @@ own log like other identity records and folds into `IdentityState::enforcement`.
   an older peer.
   Install chunk sizing charges the policy stamp to the records that carry it.
 
-The per-command checks above read this policy; seeding it from the config
-flags is slice F.
+The per-command checks above read this policy; the setting below is the one
+way an operator turns it on.
+
+### Turning engine enforcement on (`[security.engine-enforcement]`, #4083)
+
+```toml
+[security.engine-enforcement]
+enabled = true
+```
+
+or `NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT=true` (the environment variable
+overrides the key; `true`/`false`, also `1`/`0`, `yes`/`no`, `on`/`off`; any
+other value refuses to start). It is separate from
+`[security.authorizations] enabled`, which controls the gateway check only.
+
+- **Unset (the default): nothing changes**, on fresh or existing data. An
+  upgrade alone never switches enforcement on.
+- **`true`:** at start-up the node that writes partition 0 submits
+  `SetEnforcementPolicy` with authorizations on (other flags already on are
+  kept), retrying every few seconds until it commits. Every node runs the
+  reconcile, so a leader change or a restart hands it over; once the policy is
+  in force it is a no-op. During a mixed-version rolling upgrade the
+  rolling-upgrade gate (#3958) refuses the command with a retryable `503`
+  until every peer supports it: start-up waits and retries, it does not fail.
+- **It cannot be undone.** The policy only rolls forward. Setting `false` on a
+  cluster that already enforces logs an error saying the policy cannot be
+  switched off, and enforcement stays on.
+- **It refuses to lock everyone out.** It is not enabled while no principal
+  would hold every `AUTHORIZATION` permission on `*` (directly, or through a
+  role it is a member of, a group or a mapping rule, as the built-in `admin`
+  role grants): the node logs an error and re-checks, so enforcement switches
+  on as soon as an administrator exists. A single-user deployment stays
+  possible: make that one user the administrator.
+- Tenant checks are not switched on: command checks supply no target tenant
+  yet.
+
+**Before enabling it:**
+
+1. Make sure identity is initialized with at least one administrator
+   (`[security.initialization] enabled = true` with `admins = [...]`, or a
+   member added to the `admin` role through the `/v2` API).
+2. Grant every other principal (users, clients, groups, mapping rules) the
+   permissions its commands need (table above): once enabled, a client
+   command without a matching grant is refused `403`.
+3. Check that every node runs a release that supports the policy.
+4. Set the key (or variable) on every node and restart them. The policy is
+   cluster state, so after it commits the setting on other nodes no longer
+   matters; keep it set so a restart reports any mismatch.
