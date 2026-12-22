@@ -125,6 +125,7 @@ pub use memory::{
     PRE_FANOUT_CONTINUATION_SNAPSHOT_FORMAT_VERSION, PRE_FANOUT_TEARDOWN_SNAPSHOT_FORMAT_VERSION,
     PRE_IDENTITY_REVISION_SNAPSHOT_FORMAT_VERSION,
     PRE_SCOPE_TEARDOWN_STAGES_SNAPSHOT_FORMAT_VERSION,
+    PRE_SIGNAL_OUTPUT_STAGING_SNAPSHOT_FORMAT_VERSION,
     PRE_START_DISPATCH_ACK_SNAPSHOT_FORMAT_VERSION, SNAPSHOT_FORMAT_VERSION,
 };
 use resolve::rearm_repetitions;
@@ -525,6 +526,14 @@ pub struct Engine {
     /// entry keeps the previous emission on every replica. Host-set, never
     /// persisted.
     scope_teardown_stages: bool,
+    /// Whether a byte-bounded broadcast may stage an oversized signal
+    /// recipient's output across commands (#3611) instead of delivering it
+    /// whole in one command (the previous release's emission). On by
+    /// default; a replicated host sets it per command from the entry's
+    /// leader-decided mark (#4052), so an unmarked entry never journals a
+    /// `SignalOutputStaged` a pre-#3611 replica cannot decode. Ignored once
+    /// `State::signal_output_staging_latched`. Host-set, never persisted.
+    signal_output_staging: bool,
     /// Whether the next command runs the #632 ad-hoc tool-boundary semantics
     /// (`CLUSTER_VERSION` 8): an interrupting boundary on a tool takes over
     /// the tool's execution path (releasing the tool and re-driving the

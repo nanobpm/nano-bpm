@@ -30141,8 +30141,8 @@ impl ServerImpl {
             FEATURE_RESOURCE_DELETION_DEFERRED_HISTORY as RDDH,
             FEATURE_RESOURCE_DELETION_DRAIN as RDD, FEATURE_RESOURCE_DELETION_FENCE as RDF,
             FEATURE_RESOURCE_DELETION_HISTORY_INTENT as RDH, FEATURE_SCOPE_TEARDOWN_STAGES as STS,
-            FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI, FEATURE_START_DISPATCH_ACK as SDA,
-            FEATURE_SUBSCRIPTION_PROCESS_ID as SPI,
+            FEATURE_SIGNAL_OUTPUT_STAGING as SOS, FEATURE_STAGED_DEPLOYMENT_INSTALL as SDI,
+            FEATURE_START_DISPATCH_ACK as SDA, FEATURE_SUBSCRIPTION_PROCESS_ID as SPI,
             FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE as SPIE,
         };
         // A single node never replicates its log to anyone, so its local state
@@ -30152,9 +30152,9 @@ impl ServerImpl {
         }
         // Every feature the recovered/replicated state can depend on, each
         // with its one-way state predicate (sticky once observed).
-        const FEATURES: [&str; 31] = [
+        const FEATURES: [&str; 32] = [
             LC, CV, MB, MCA, EGR, MCA2, RD, RDF, SDI, RDH, SDA, DICM, DIF, ID, FB, EPE, IR, AST,
-            RT, RDD, RDDH, GL, FTC, BCL, EPF, CD, EC, ER, ESP, STS, SPI,
+            RT, RDD, RDDH, GL, FTC, BCL, EPF, CD, EC, ER, ESP, STS, SPI, SOS,
         ];
         let mut required: Vec<&'static str> = FEATURES
             .into_iter()
@@ -30308,6 +30308,10 @@ impl ServerImpl {
                         // by a pre-#3595 peer that drops it; sticky, so it
                         // survives the subscription's close and restart.
                         engine.subscription_process_id_required(),
+                        // #4052: a (possibly retained) log or snapshot
+                        // holding a staged signal recipient output cannot be
+                        // decoded by a pre-#3611 peer; sticky.
+                        engine.signal_output_staging_required(),
                     ];
                     (flags, engine.model_capabilities_required())
                 }),
