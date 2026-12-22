@@ -9,51 +9,89 @@
 //! `admin` role holds. `TENANT`-owned grants give nothing (as in the check
 //! itself, [`super::authz`]).
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use super::{
     AuthorizationResourceType, EntityType, IdentityState, MembershipTarget, OwnerType,
-    ResourceMatcher,
+    PermissionType, ResourceMatcher,
 };
 
 /// The principals (`USER`/`CLIENT`/`MAPPING_RULE`, as `(kind, id)`) that can
 /// administer authorizations, and the groups through which some may
 /// (`GROUP`, id): a group that holds the grant counts even without a
 /// recorded member, since a token's groups claim can place a caller in it.
+///
+/// Permissions are aggregated per principal across every applicable grant
+/// (direct, through its roles, and through its groups and their roles), as
+/// the check itself unions matching records: `{CREATE, READ}` and
+/// `{UPDATE, DELETE}` in two grants administer as well as one grant of all.
 pub fn administrators(state: &IdentityState) -> BTreeSet<(EntityType, String)> {
+    type Perms = BTreeSet<PermissionType>;
     let needed = AuthorizationResourceType::Authorization.supported();
-    let mut out = BTreeSet::new();
+    // Direct wildcard AUTHORIZATION grants, per owner.
+    let mut direct: BTreeMap<(OwnerType, String), Perms> = BTreeMap::new();
     for auth in state.authorizations.values() {
-        let covers = auth.resource_type == AuthorizationResourceType::Authorization
+        if auth.resource_type == AuthorizationResourceType::Authorization
             && auth.resource == ResourceMatcher::Any
-            && needed.iter().all(|p| auth.permissions.contains(p));
-        if !covers {
-            continue;
-        }
-        match auth.owner_type {
-            OwnerType::User => {
-                out.insert((EntityType::User, auth.owner_id.clone()));
-            }
-            OwnerType::Client => {
-                out.insert((EntityType::Client, auth.owner_id.clone()));
-            }
-            OwnerType::MappingRule => {
-                out.insert((EntityType::MappingRule, auth.owner_id.clone()));
-            }
-            OwnerType::Group => {
-                out.insert((EntityType::Group, auth.owner_id.clone()));
-            }
-            OwnerType::Role => {
-                for m in state.memberships.iter() {
-                    if m.target == MembershipTarget::Role && m.target_id == auth.owner_id {
-                        out.insert((m.entity_type, m.entity_id.clone()));
-                    }
-                }
-            }
-            OwnerType::Tenant => {}
+            && auth.owner_type != OwnerType::Tenant
+        {
+            direct
+                .entry((auth.owner_type, auth.owner_id.clone()))
+                .or_default()
+                .extend(auth.permissions.iter().copied());
         }
     }
-    out
+    let entity_owner = |kind: EntityType| match kind {
+        EntityType::User => Some(OwnerType::User),
+        EntityType::Client => Some(OwnerType::Client),
+        EntityType::MappingRule => Some(OwnerType::MappingRule),
+        EntityType::Group => Some(OwnerType::Group),
+        _ => None,
+    };
+    // Each principal's own grants plus those of its roles.
+    let mut eff: BTreeMap<(EntityType, String), Perms> = BTreeMap::new();
+    for ((owner, id), perms) in &direct {
+        let kind = match owner {
+            OwnerType::User => EntityType::User,
+            OwnerType::Client => EntityType::Client,
+            OwnerType::MappingRule => EntityType::MappingRule,
+            OwnerType::Group => EntityType::Group,
+            _ => continue,
+        };
+        eff.entry((kind, id.clone()))
+            .or_default()
+            .extend(perms.iter().copied());
+    }
+    for m in state.memberships.iter() {
+        if m.target != MembershipTarget::Role || entity_owner(m.entity_type).is_none() {
+            continue;
+        }
+        if let Some(perms) = direct.get(&(OwnerType::Role, m.target_id.clone())) {
+            eff.entry((m.entity_type, m.entity_id.clone()))
+                .or_default()
+                .extend(perms.iter().copied());
+        }
+    }
+    // Then the (role-inclusive) grants of each principal's groups.
+    let groups: BTreeMap<(EntityType, String), Perms> = eff
+        .iter()
+        .filter(|((k, _), _)| *k == EntityType::Group)
+        .map(|(k, v)| (k.clone(), v.clone()))
+        .collect();
+    for m in state.memberships.iter() {
+        if m.target != MembershipTarget::Group || entity_owner(m.entity_type).is_none() {
+            continue;
+        }
+        if let Some(perms) = groups.get(&(EntityType::Group, m.target_id.clone())) {
+            eff.entry((m.entity_type, m.entity_id.clone()))
+                .or_default()
+                .extend(perms.iter().copied());
+        }
+    }
+    eff.into_iter()
+        .filter(|(_, perms)| needed.iter().all(|p| perms.contains(p)))
+        .map(|(k, _)| k)
+        .collect()
 }
 
 /// Whether some principal could administer authorizations under engine
@@ -65,7 +103,7 @@ pub fn has_administrator(state: &IdentityState) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::identity::{Authorization, Membership, PermissionType};
+    use crate::identity::{Authorization, Membership};
 
     fn grant(key: u64, owner_type: OwnerType, owner: &str, all: bool) -> Authorization {
         let perms = AuthorizationResourceType::Authorization.supported();
@@ -146,5 +184,64 @@ mod tests {
             s.authorizations.insert(1, grant(1, owner, "x", true));
             assert!(has_administrator(&s), "{owner:?}");
         }
+    }
+
+    fn split(key: u64, owner_type: OwnerType, owner: &str, half: bool) -> Authorization {
+        let perms = AuthorizationResourceType::Authorization.supported();
+        let mid = perms.len() / 2;
+        let permissions = if half { &perms[..mid] } else { &perms[mid..] };
+        let mut a = grant(key, owner_type, owner, true);
+        a.permissions = permissions.iter().copied().collect();
+        a
+    }
+
+    #[test]
+    fn permissions_split_across_direct_grants_aggregate() {
+        let mut s = IdentityState::default();
+        s.authorizations
+            .insert(1, split(1, OwnerType::User, "alice", true));
+        assert!(!has_administrator(&s), "half the permissions is not enough");
+        s.authorizations
+            .insert(2, split(2, OwnerType::User, "alice", false));
+        assert!(administrators(&s).contains(&(EntityType::User, "alice".into())));
+    }
+
+    #[test]
+    fn permissions_split_across_role_and_group_aggregate() {
+        let mut s = IdentityState::default();
+        s.authorizations
+            .insert(1, split(1, OwnerType::Role, "r", true));
+        s.authorizations
+            .insert(2, split(2, OwnerType::Group, "g", false));
+        s.memberships.insert(member("r", EntityType::User, "alice"));
+        assert!(!has_administrator(&s));
+        s.memberships.insert(Membership {
+            target: MembershipTarget::Group,
+            target_id: "g".into(),
+            entity_type: EntityType::User,
+            entity_id: "alice".into(),
+        });
+        assert_eq!(
+            administrators(&s).into_iter().collect::<Vec<_>>(),
+            vec![(EntityType::User, "alice".to_string())]
+        );
+    }
+
+    #[test]
+    fn a_group_inherits_its_role_grants_for_its_members() {
+        let mut s = IdentityState::default();
+        s.authorizations
+            .insert(1, grant(1, OwnerType::Role, "admin", true));
+        s.memberships
+            .insert(member("admin", EntityType::Group, "ops"));
+        s.memberships.insert(Membership {
+            target: MembershipTarget::Group,
+            target_id: "ops".into(),
+            entity_type: EntityType::User,
+            entity_id: "bob".into(),
+        });
+        let admins = administrators(&s);
+        assert!(admins.contains(&(EntityType::Group, "ops".into())));
+        assert!(admins.contains(&(EntityType::User, "bob".into())));
     }
 }
