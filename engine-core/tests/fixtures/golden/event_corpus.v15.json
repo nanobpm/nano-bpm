@@ -6248,5 +6248,17 @@
       "phase": "Exporting",
       "revision": 0
     }
+  },
+  {
+    "MessageSubscriptionCreated": {
+      "correlation_key": "order-3927",
+      "element_id": "await",
+      "element_instance_key": 2251799813685251,
+      "instance_key": 2251799813685250,
+      "kind": "IntermediateCatch",
+      "message_name": "payment-received",
+      "process_id": "order",
+      "subscription_key": 2251799813685249
+    }
   }
 ]

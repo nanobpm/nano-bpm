@@ -2088,18 +2088,6 @@
         "resume_generation": 0,
         "start_message_key": 162,
         "state": "Open"
-      },
-      "2251799813685249": {
-        "correlation_key": "order-3927",
-        "element_id": "await",
-        "element_instance_key": 2251799813685251,
-        "instance_key": 2251799813685250,
-        "key": 2251799813685249,
-        "kind": "IntermediateCatch",
-        "message_name": "payment-received",
-        "process_id": "order",
-        "resume_generation": 0,
-        "state": "Open"
       }
     },
     "model_capabilities_ever_used": [
@@ -6907,7 +6895,6 @@
     },
     "signal_subscriptions": {},
     "start_timers": {},
-    "subscription_process_id_latched": true,
     "suspended_process_definitions": [],
     "terminal_epoch": 6,
     "timers": {
