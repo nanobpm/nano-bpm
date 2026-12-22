@@ -1810,6 +1810,9 @@ fn routed_protocol_entries() -> Vec<Command> {
         .expect("routed");
     let mut instance_partition = Engine::with_partition(0);
     instance_partition.set_num_partitions(NUM_PARTITIONS);
+    // #3927: the leader's replicated decision that every member records the
+    // subscribing process id, so the routed open carries it.
+    instance_partition.set_subscription_process_id(true);
     let mut message_partition = Engine::with_partition(1);
     message_partition.set_num_partitions(NUM_PARTITIONS);
     instance_partition

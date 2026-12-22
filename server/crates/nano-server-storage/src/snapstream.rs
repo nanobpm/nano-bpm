@@ -345,6 +345,22 @@ where
     RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
     RS: FnMut(&mut InstanceSnapshot) -> std::io::Result<()>,
 {
+    write_streaming_snapshot_retaining(req).map(drop)
+}
+
+/// [`write_streaming_snapshot`], returning the writable handle the body was
+/// fsynced through, still open on the promoted file (#3927 review). A caller
+/// that must prove a later path lookup names exactly the bytes it wrote takes
+/// the file identity from this handle (not from a racy pathname lookup) and
+/// retains it through publication.
+pub fn write_streaming_snapshot_retaining<I, RC, RS>(
+    req: StreamWrite<'_, I, RC, RS>,
+) -> std::io::Result<File>
+where
+    I: IntoIterator<Item = InstanceSnapshot>,
+    RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
+    RS: FnMut(&mut InstanceSnapshot) -> std::io::Result<()>,
+{
     let StreamWrite {
         path,
         header_line,
@@ -371,7 +387,7 @@ where
         control_only,
     );
     match outcome {
-        Ok(()) => promote_snapshot(&tmp, path),
+        Ok(f) => promote_snapshot(f, &tmp, path),
         Err(e) => {
             // Never leave a partial snapshot behind to be mistaken for a complete
             // one on recovery.
@@ -388,8 +404,8 @@ where
 /// itself is durable. Every failure propagates, so a caller never compacts or
 /// publishes a pointer to a body whose directory entry may not survive a crash.
 /// Off Unix std cannot open a directory handle, so there is no barrier to take.
-fn promote_snapshot(tmp: &Path, path: &Path) -> std::io::Result<()> {
-    promote_snapshot_with(tmp, path, sync_rename_dir)
+fn promote_snapshot(f: File, tmp: &Path, path: &Path) -> std::io::Result<File> {
+    promote_snapshot_with(f, tmp, path, sync_rename_dir)
 }
 
 /// The post-rename directory barrier: fsync the directory holding `path`.
@@ -415,16 +431,46 @@ fn sync_rename_dir(path: &Path) -> std::io::Result<()> {
 /// rollback. A previous checkpoint at `path` is not preserved separately
 /// (tracked in #4065). The error still propagates, so the caller skips compaction and
 /// pointer publication; a later successful write's own cleanup reaps the file.
+///
+/// `f` is the writer's OWN serialization handle (#3927 review), never a reopen
+/// of `tmp`: the content is fsynced through it, and the promotion refuses
+/// (removing nothing it did not write) if the `tmp` pathname no longer names
+/// that handle's file, so a staging path swapped after serialization can never
+/// be renamed into place as if it were the writer's output.
 fn promote_snapshot_with(
+    f: File,
     tmp: &Path,
     path: &Path,
     dir_barrier: impl FnOnce(&Path) -> std::io::Result<()>,
-) -> std::io::Result<()> {
-    let f = std::fs::OpenOptions::new().write(true).open(tmp)?;
+) -> std::io::Result<File> {
     f.sync_all()?;
-    drop(f);
+    ensure_path_names_handle(tmp, &f)?;
     std::fs::rename(tmp, path)?;
-    dir_barrier(path)
+    // Re-check after the rename: a swap between the check and the rename must
+    // not be published as the writer's output either.
+    ensure_path_names_handle(path, &f)?;
+    dir_barrier(path)?;
+    Ok(f)
+}
+
+/// Fail unless `path` (not following a symlink) names the same on-disk file
+/// as the open handle `f`. Off Unix std exposes no portable file identity, so
+/// the check is a no-op there.
+fn ensure_path_names_handle(path: &Path, f: &File) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let (h, p) = (f.metadata()?, std::fs::symlink_metadata(path)?);
+        if (h.dev(), h.ino()) != (p.dev(), p.ino()) {
+            return Err(std::io::Error::other(format!(
+                "snapshot staging path {} no longer names the serialized file",
+                path.display()
+            )));
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = (path, f);
+    Ok(())
 }
 
 /// The directory whose entry a rename of `path` lands in. `Path::parent()`
@@ -452,7 +498,7 @@ fn write_streaming_snapshot_inner<I, RC, RS>(
     read_cold: &mut RC,
     resolve_spilled: &mut RS,
     control_only: bool,
-) -> std::io::Result<()>
+) -> std::io::Result<File>
 where
     I: IntoIterator<Item = InstanceSnapshot>,
     RC: FnMut(Key) -> std::io::Result<InstanceSnapshot>,
@@ -529,7 +575,7 @@ where
     // Terminal frame: flushes any remainder and marks a clean end-of-stream.
     flush_chunk(&mut w, &mut chunk, true)?;
     w.flush()?;
-    Ok(())
+    w.into_inner().map_err(|e| e.into_error())
 }
 
 /// The off-heap stores a streaming write resolves against (#1337). Bundled to
@@ -961,7 +1007,7 @@ pub fn write_multi_streaming_snapshot(
     let tmp = path.with_extension("tmp");
     let outcome = write_multi_streaming_snapshot_inner(&tmp, header_line, entries, base_ids);
     match outcome {
-        Ok(()) => promote_snapshot(&tmp, path),
+        Ok(f) => promote_snapshot(f, &tmp, path).map(drop),
         Err(e) => {
             let _ = std::fs::remove_file(&tmp);
             Err(e)
@@ -974,7 +1020,7 @@ fn write_multi_streaming_snapshot_inner(
     header_line: &str,
     entries: Vec<(u64, u64, StreamingCapture, Vec<Key>, SpillStores, bool)>,
     base_ids: &std::collections::BTreeMap<u64, u64>,
-) -> std::io::Result<()> {
+) -> std::io::Result<File> {
     // Off the engine actor: decompose any deferred capture here (#3218).
     let entries: Vec<_> = entries
         .into_iter()
@@ -1067,7 +1113,7 @@ fn write_multi_streaming_snapshot_inner(
     }
     flush_multi_chunk(&mut w, &mut chunk, true)?;
     w.flush()?;
-    Ok(())
+    w.into_inner().map_err(|e| e.into_error())
 }
 
 fn flush_multi_chunk(
@@ -1324,34 +1370,62 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    /// #3927 review: a staging path replaced after serialization (the
+    /// writer's handle is no longer what `tmp` names) is never promoted.
+    #[cfg(unix)]
+    #[test]
+    fn swapped_staging_path_is_not_promoted() {
+        let d = tmp_path("promote-swap").parent().unwrap().to_path_buf();
+        let (tmp, fin) = (d.join("s.tmp"), d.join("snapshot.9.bin"));
+        std::fs::write(&tmp, b"captured").unwrap();
+        let held = std::fs::OpenOptions::new().write(true).open(&tmp).unwrap();
+        // Swap: unlink the serialized file and put different bytes at `tmp`.
+        std::fs::remove_file(&tmp).unwrap();
+        std::fs::write(&tmp, b"impostor").unwrap();
+        assert!(super::promote_snapshot_with(held, &tmp, &fin, |_| Ok(())).is_err());
+        assert!(!fin.exists(), "a swapped staging file must not be promoted");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn failed_dir_barrier_keeps_the_promoted_file() {
         use std::path::Path;
         let d = tmp_path("promote-barrier").parent().unwrap().to_path_buf();
         let fail = |_: &Path| -> std::io::Result<()> { Err(std::io::Error::other("sync")) };
+        let wr = |p: &Path| std::fs::OpenOptions::new().write(true).open(p).unwrap();
         // A fresh candidate at a previously unused name is KEPT when the
         // barrier fails: a rebase may already have published a floor only it
         // satisfies.
         let (tmp, fin) = (d.join("a.tmp"), d.join("snapshot.1.bin"));
         std::fs::write(&tmp, b"first").unwrap();
-        assert!(super::promote_snapshot_with(&tmp, &fin, fail).is_err());
+        assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail).is_err());
         assert_eq!(std::fs::read(&fin).unwrap(), b"first");
         assert!(!tmp.exists());
         // A file already at the final name is replaced, not rolled back.
         std::fs::write(&tmp, b"new").unwrap();
-        assert!(super::promote_snapshot_with(&tmp, &fin, fail).is_err());
+        assert!(super::promote_snapshot_with(wr(&tmp), &tmp, &fin, fail).is_err());
         // ...and keeps the fsynced replacement: a rollback would discard the
         // only snapshot matching a recovery floor the caller already published.
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
         assert!(!tmp.exists());
         // A successful overwrite replaces the contents and leaves no backup.
         std::fs::write(&tmp, b"new").unwrap();
-        super::promote_snapshot_with(&tmp, &fin, |_| Ok(())).unwrap();
+        super::promote_snapshot_with(wr(&tmp), &tmp, &fin, |_| Ok(())).unwrap();
         assert_eq!(std::fs::read(&fin).unwrap(), b"new");
         // Success leaves the promoted file.
         let fin2 = d.join("snapshot.2.bin");
         std::fs::write(&tmp, b"x").unwrap();
-        super::promote_snapshot_with(&tmp, &fin2, |_| Ok(())).unwrap();
+        let held = super::promote_snapshot_with(wr(&tmp), &tmp, &fin2, |_| Ok(())).unwrap();
+        // #3927 review: the returned handle is open on the promoted file, so
+        // its identity is the writer's output, not whatever a later pathname
+        // lookup finds.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let (h, p) = (held.metadata().unwrap(), std::fs::metadata(&fin2).unwrap());
+            assert_eq!((h.dev(), h.ino()), (p.dev(), p.ino()));
+        }
+        drop(held);
         assert_eq!(std::fs::read(&fin2).unwrap(), b"x");
         let _ = std::fs::remove_dir_all(&d);
     }

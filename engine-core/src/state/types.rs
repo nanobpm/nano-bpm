@@ -4014,6 +4014,17 @@ pub struct State {
         serde(default, skip_serializing_if = "std::ops::Not::not")
     )]
     pub message_correlation_ack_v2_latched: bool,
+    /// Whether this partition's retained state has EVER depended on
+    /// `subscription-process-id-v1` (#3927): set by any applied subscription
+    /// record (canonical or opening) carrying a `process_id`. One-way and snapshotted,
+    /// so the requirement survives the subscription's close, compaction,
+    /// restart and snapshot install (see
+    /// [`Self::subscription_process_id_required`]). Additive.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "std::ops::Not::not")
+    )]
+    pub subscription_process_id_latched: bool,
     /// Whether a replicated envelope has EVER enabled `start-dispatch-ack-v1`
     /// on this partition (#2404): from then on a keyed start dispatch is
     /// retained until acknowledged and every delivery is answered. One-way

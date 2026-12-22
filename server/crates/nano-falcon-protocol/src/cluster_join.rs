@@ -659,6 +659,14 @@ pub const FEATURE_MESSAGE_CORRELATION_AUTHZ: &str = "message-correlation-authz-v
 /// a peer that does not.
 pub const FEATURE_SUBSCRIPTION_PROCESS_ID: &str = "subscription-process-id-v1";
 
+/// Replicated subscription-process-id envelope bit (#3927): this binary
+/// decodes `ReplicatedCommand::subscription_process_id` and arms the engine's
+/// routed-opening emission from it, never from local knowledge. A leader sets
+/// the bit only while every member advertises this, so a binary that would
+/// drop the field on decode (and re-encode its log without it) never receives
+/// it, and every replica keeps the committed entry byte-identical.
+pub const FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE: &str = "subscription-process-id-envelope-v1";
+
 /// Every replicated-command feature this binary supports — the single source
 /// of truth for what the handshake advertises.
 pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
@@ -729,6 +737,7 @@ pub const LOCAL_CLUSTER_FEATURES: &[&str] = &[
     FEATURE_HANDOFF_RESERVATION,
     FEATURE_MESSAGE_CORRELATION_AUTHZ,
     FEATURE_SUBSCRIPTION_PROCESS_ID,
+    FEATURE_SUBSCRIPTION_PROCESS_ID_ENVELOPE,
 ];
 
 /// The [`CLUSTER_FEATURES_HEADER`] value this binary advertises.

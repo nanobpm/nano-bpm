@@ -567,6 +567,11 @@ pub struct Engine {
     /// Drives the one-time [`Event::MessageCorrelationAckV2Activated`]
     /// record; the v2 ack output itself is gated on the durable latch only.
     message_correlation_ack_v2_envelope: bool,
+    /// The CURRENT replicated envelope's `subscription-process-id-v1` bit
+    /// (#3927), as last passed to [`Engine::set_subscription_process_id`].
+    /// A routed opening carries the process id only under this bit or the
+    /// durable [`crate::state::State::subscription_process_id_latched`].
+    subscription_process_id_envelope: bool,
     /// Whether this engine records the enforcement-policy fence inline
     /// (#3597), see [`Engine::set_enforcement_policy_fence_inline`].
     enforcement_policy_fence_inline: bool,

@@ -211,6 +211,45 @@ pub(super) struct PersistedSnapshotPtr {
     snapshot_id: String,
 }
 
+/// Re-serializes an installed snapshot body at `path` (fsync'd, replaced
+/// atomically by the streaming writer) after this replica amended its state
+/// (#3927 review: a carried `subscription-process-id-v1` latch). The header is
+/// stamped at the format the amended state requires, exactly as a locally
+/// built Raft snapshot is, so the body this replica forwards is self-describing.
+pub(super) fn rewrite_installed_snapshot_body(
+    path: &Path,
+    covered: u64,
+    body: nanobpmn_engine_core::EngineSnapshot,
+) -> std::io::Result<std::fs::File> {
+    let header = nano_server_storage::seglog::snapshot_envelope_header_line(
+        path.parent().unwrap_or_else(|| Path::new(".")),
+        body.state.snapshot_format_version(),
+    )?;
+    let (control, instances) =
+        nano_server_storage::snapstream::StreamingCapture::deferred(body).into_parts();
+    // The returned handle was fsynced and is still open on the promoted
+    // body: the caller derives the publication identity from it (#3927).
+    nano_server_storage::snapstream::write_streaming_snapshot_retaining(
+        nano_server_storage::snapstream::StreamWrite {
+            path,
+            header_line: &header,
+            covered_events: covered,
+            base_id: None,
+            control,
+            instances,
+            cold: &[],
+            read_cold: |_key| {
+                Err(std::io::Error::other(
+                    "an installed snapshot body has no cold tier",
+                ))
+            },
+            // The installed body is self-contained: nothing is spilled.
+            resolve_spilled: |_snap| Ok(()),
+            control_only: false,
+        },
+    )
+}
+
 pub(super) fn snapshot_ptr_path(dir: &Path) -> PathBuf {
     dir.join("current-snapshot.json")
 }

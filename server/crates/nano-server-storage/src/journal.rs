@@ -2103,6 +2103,19 @@ impl Journal {
         journal
     }
 
+    /// Whether an installed snapshot must carry this replica's recorded
+    /// `subscription-process-id-v1` latch (#3927 review): the latch is sticky
+    /// over the committed log, so a pre-latch (v0.27.0) leader's snapshot must
+    /// not clear it — unless the local state is known-diverged, where the
+    /// leader's snapshot is the whole truth. The single decision both the
+    /// in-memory install ([`restore_engine_from_snapshot`]) and the Raft
+    /// layer's durable snapshot pointer use, so a restart keeps the latch too.
+    ///
+    /// [`restore_engine_from_snapshot`]: Self::restore_engine_from_snapshot
+    pub fn subscription_process_id_latch_to_carry(&self) -> bool {
+        !self.divergence_recovery && self.engine.state().subscription_process_id_latched
+    }
+
     /// Adopt the engine state captured by a Raft snapshot **in place**, preserving
     /// this journal's read-model exporter wiring, partition id, authoritative var
     /// store and spill tiers.
@@ -2157,6 +2170,17 @@ impl Journal {
         // The REPLICATED lenient flag (#1661) is in the snapshot body; only the
         // pre-cutover legacy host flag is config to re-apply.
         let legacy = self.legacy_lenient_completion;
+        // #3927 review: the `subscription-process-id-v1` latch is sticky over
+        // the committed log, and an installed snapshot covers a later committed
+        // prefix than this replica's own. A pre-latch (v0.27.0) leader's
+        // snapshot can hold neither the latch nor an id-bearing subscription
+        // (the last one closed and was evicted), so carry the requirement this
+        // replica already recorded — unless its local state is known-diverged,
+        // where the leader's snapshot is the whole truth.
+        let mut snapshot = snapshot;
+        if self.subscription_process_id_latch_to_carry() {
+            snapshot.state.subscription_process_id_latched = true;
+        }
         self.engine = Engine::from_snapshot(snapshot);
         self.engine.set_legacy_lenient_completion(legacy);
         self.engine
@@ -6633,6 +6657,16 @@ impl Journal {
         self.engine.set_event_gateway_runtime(enabled);
     }
 
+    /// Sets, for the NEXT applied command, whether a routed message
+    /// subscription opening may carry the subscribing process id (#3927; see
+    /// [`Engine::set_subscription_process_id`](nanobpmn_engine_core::Engine::set_subscription_process_id)):
+    /// the leader's replicated decision on a Raft host, the host's own
+    /// capability decision on a non-replicated journal.
+    pub fn set_subscription_process_id(&mut self, enabled: bool) {
+        let enabled = enabled && self.capability_envelope_armable();
+        self.engine.set_subscription_process_id(enabled);
+    }
+
     /// Sets, for the NEXT applied command, whether every cluster member
     /// advertises `boundary-canceling-listeners-v1` (#3464; see
     /// [`Engine::set_boundary_canceling_listeners`]): the first interrupting
@@ -6859,6 +6893,7 @@ impl Journal {
             self.engine.set_start_admission_shed(false);
             self.engine.set_event_gateway_runtime(false);
             self.engine.set_boundary_canceling_listeners(false);
+            self.engine.set_subscription_process_id(false);
             self.engine
                 .set_budget_scope(nanobpmn_engine_core::BudgetScope::default());
             self.engine
@@ -13774,6 +13809,38 @@ mod tests {
             journal.engine.resident_spillable_count(),
             1,
             "the hard-cap backstop sheds the backlog down to hard_cap"
+        );
+    }
+
+    /// #3927 review: installing a pre-latch (v0.27.0) leader's snapshot that
+    /// holds neither the `subscription-process-id-v1` latch nor any
+    /// id-bearing subscription must not clear the requirement this replica
+    /// already recorded, or a later snapshot-only restart loses it.
+    #[test]
+    fn legacy_snapshot_install_keeps_the_subscription_process_id_latch() {
+        let mut journal = Journal::in_memory_partition(0);
+        let _ = journal
+            .apply_synced(Command::DeployProcess(demo()))
+            .unwrap();
+        let mut latched = journal.engine_snapshot();
+        latched.state.subscription_process_id_latched = true;
+        journal.restore_engine_from_snapshot(latched).unwrap();
+        assert!(journal.engine().state().subscription_process_id_latched);
+
+        let mut legacy = journal.engine_snapshot();
+        legacy.state.subscription_process_id_latched = false;
+        assert!(legacy.state.message_subscriptions.is_empty());
+        journal.restore_engine_from_snapshot(legacy).unwrap();
+        assert!(
+            journal.engine().state().subscription_process_id_latched,
+            "a legacy snapshot install must keep the recorded latch"
+        );
+        // It survives into the next snapshot (what a restart restores from).
+        assert!(
+            journal
+                .engine_snapshot()
+                .state
+                .subscription_process_id_latched
         );
     }
 

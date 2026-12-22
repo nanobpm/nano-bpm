@@ -129,6 +129,7 @@ impl Engine {
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            subscription_process_id_envelope: false,
             enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
@@ -660,6 +661,23 @@ impl Engine {
         self.message_correlation_ack_v2_envelope = enabled;
     }
 
+    /// Sets whether routed openings may carry the subscribing process id
+    /// (#3927). A replicated host MUST set it from the replicated command
+    /// envelope before every apply (the leader's `subscription_process_id`
+    /// bit, which it writes only once every member advertises
+    /// `subscription-process-id-envelope-v1`), never from local knowledge, so
+    /// every replica journals the same [`Event::MessageSubscriptionOpening`]
+    /// bytes.
+    ///
+    /// One-way: the first id-bearing subscription applied records the durable
+    /// latch itself (its `process_id`), and from then on every routed opening
+    /// carries the subscribing process id; a later `false` is ignored. Before
+    /// that a disabled opening omits it (the message partition then fails
+    /// closed to a wildcard grant), exactly as a pre-#3595 replica journals it.
+    pub fn set_subscription_process_id(&mut self, enabled: bool) {
+        self.subscription_process_id_envelope = enabled;
+    }
+
     /// Whether this engine fences the enforcement policy inline (#3597):
     /// records [`Event::EnforcementPolicyFenced`] at the end of any command
     /// once the partition depends on the policy. Only a host whose every
@@ -810,6 +828,14 @@ impl Engine {
     /// and phase-restore guarantees. One-way (kept after a resume).
     pub fn exporting_soft_pause_required(&self) -> bool {
         self.state.exporting_soft_pause_required()
+    }
+
+    /// Whether this partition's retained log/snapshot depends on
+    /// `subscription-process-id-v1` (#3927): the latch is recorded, or a held
+    /// subscription carries a process id. One-way (kept after the
+    /// subscription closes), so a snapshot-only recovery still requires it.
+    pub fn subscription_process_id_required(&self) -> bool {
+        self.state.subscription_process_id_required()
     }
 
     /// Whether this partition's retained log/snapshot depends on
@@ -1228,6 +1254,7 @@ impl Engine {
             usage_assigned_at: true,
             activation_budget: super::step_budget::MAX_ACTIVATIONS_PER_COMMAND,
             message_correlation_ack_v2_envelope: false,
+            subscription_process_id_envelope: false,
             enforcement_policy_fence_inline: false,
             start_dispatch_ack_envelope: false,
             start_admission_shed: false,
