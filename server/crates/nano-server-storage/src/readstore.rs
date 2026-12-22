@@ -914,6 +914,35 @@ impl ReadModel {
         rows
     }
 
+    /// The deployed definitions among `keys`, read in bounded keyed batches on
+    /// the definition shards' read connections (no writer lock, no full
+    /// definition load). Every shard holds every definition, so a later shard
+    /// is asked only for the keys the earlier ones did not know. `is_latest`
+    /// is per-shard (the read-connection snapshot of that shard). Absent keys
+    /// are missing from the result.
+    pub fn process_definitions_by_keys(
+        &self,
+        keys: &[Key],
+    ) -> Result<Vec<ProcessDefinitionRow>, nanobpmn_read_model::query::ReadModelError> {
+        let mut missing: std::collections::BTreeSet<Key> = keys.iter().copied().collect();
+        let mut out = Vec::with_capacity(missing.len());
+        for shard in self.definition_shards() {
+            if missing.is_empty() {
+                break;
+            }
+            let ask: Vec<Key> = missing.iter().copied().collect();
+            let rows = shard.with_read_conn(|c| {
+                nanobpmn_read_model::query::resources::message_subscriptions::process_definitions_by_keys(c, &ask)
+            })?;
+            for row in rows {
+                if missing.remove(&row.key) {
+                    out.push(row);
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Fetches a single process definition by key across shards (every shard
     /// holds every definition, so the first shard that knows the key answers).
     pub fn process_definition_by_key(&self, key: Key) -> Option<ProcessDefinitionRow> {

@@ -10179,6 +10179,21 @@ async fn search_message_subscriptions_surfaces_open_subscriptions_and_filters() 
             .is_err(),
         "a process-event search reads the over-budget source"
     );
+    // A CORRELATED-only search checks open membership by key (#3883): the
+    // open rows it can never return do not charge its budget.
+    let correlated_only: models::MessageSubscriptionFilter =
+        serde_json::from_value(serde_json::json!({ "messageSubscriptionState": "CORRELATED" }))
+            .unwrap();
+    assert!(
+        server
+            .matched_message_subscriptions_within(
+                Some(&correlated_only),
+                SubscriptionHistory::Include,
+                0,
+            )
+            .is_ok_and(|rows| rows.is_empty()),
+        "a correlated-only search skips the over-budget open read"
+    );
     let sub = &items[0];
     assert_eq!(sub.element_id, "await");
     assert_eq!(sub.message_name, "OrderPlaced");
