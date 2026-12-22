@@ -28,6 +28,7 @@ macro_rules! page_or_400 {
 mod config_file;
 #[cfg(feature = "console")]
 mod console_api;
+mod engine_enforcement;
 mod exporting_gate;
 mod forwarded_evaluation_dedupe;
 mod identity_api;
@@ -23746,6 +23747,123 @@ impl ServerImpl {
         });
     }
 
+    /// Partition 0's enforcement policy and whether some principal could
+    /// administer authorizations (#4083), read on its writer after a read
+    /// barrier so a new leader never decides on a stale state. `Err` when it
+    /// cannot be read yet (retry).
+    async fn observe_engine_enforcement(&self) -> Result<engine_enforcement::Observed, String> {
+        if self.deploys_through_raft() && !self.partition0_read_barrier().await {
+            return Err("partition 0 has not applied its committed entries yet".to_string());
+        }
+        let handle = self
+            .engine_handle_for(0)
+            .ok_or_else(|| "partition 0 is not hosted here".to_string())?;
+        tokio::time::timeout(
+            ENGINE_HEALTH_PROBE_BOUND,
+            handle.try_with(|journal| {
+                let identity = &journal.engine().state().identity;
+                engine_enforcement::Observed {
+                    current: identity.enforcement,
+                    has_administrator:
+                        nanobpmn_engine_core::identity::admin_access::has_administrator(identity),
+                }
+            }),
+        )
+        .await
+        .ok()
+        .flatten()
+        .ok_or_else(|| "partition 0 did not answer".to_string())
+    }
+
+    /// One reconcile pass of the engine enforcement setting (#4083) on the
+    /// partition 0 writer: reads the policy, decides, and submits an
+    /// enabling policy when due. `Ok(step)` is the decision taken (an
+    /// `Enable` has committed); `Err((retryable, detail))` did not finish.
+    pub(crate) async fn reconcile_engine_enforcement_once(
+        &self,
+        desired: bool,
+    ) -> Result<engine_enforcement::Step, (bool, String)> {
+        let observed = self
+            .observe_engine_enforcement()
+            .await
+            .map_err(|d| (true, d))?;
+        let step = engine_enforcement::decide(desired, observed);
+        if let engine_enforcement::Step::Enable(policy) = step {
+            // The rolling-upgrade gate (#3958) refuses 503 while a peer
+            // lacks the policy: retryable, so start-up waits rather than fails.
+            self.apply_identity_command(
+                nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicy(policy),
+            )
+            .await
+            .map_err(|(status, detail, _)| {
+                (
+                    identity_init::bootstrap_retryable(status),
+                    format!("{status}: {detail}"),
+                )
+            })?;
+        }
+        Ok(step)
+    }
+
+    /// Reconciles the engine enforcement setting (#4083) at start-up: the
+    /// node that writes partition 0 enables the replicated policy when asked
+    /// and when some principal could still administer authorizations, and
+    /// reports a request to switch an enforcing cluster off. Every node runs
+    /// it, so a leader change hands the work over.
+    fn spawn_engine_enforcement(&self, desired: bool) {
+        use engine_enforcement::Step;
+        let server = self.clone();
+        tokio::spawn(async move {
+            let mut warned = false;
+            let mut refused = false;
+            loop {
+                tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+                if !server.writes_partition0() {
+                    continue;
+                }
+                match server.reconcile_engine_enforcement_once(desired).await {
+                    Ok(Step::Satisfied) => {
+                        tracing::info!(
+                            enabled = desired,
+                            "engine authorization enforcement matches the setting"
+                        );
+                        return;
+                    }
+                    Ok(Step::Enable(_)) => {
+                        tracing::info!(
+                            "engine authorization enforcement enabled (cannot be undone)"
+                        );
+                        return;
+                    }
+                    Ok(Step::CannotDisable) => {
+                        tracing::error!(
+                            "`[security.engine-enforcement] enabled = false`, but the cluster                              already enforces authorizations in the engine: the policy only                              rolls forward and cannot be switched off; enforcement stays on"
+                        );
+                        return;
+                    }
+                    Ok(Step::NoAdministrator) => {
+                        if !refused {
+                            tracing::error!(
+                                "refusing to enable engine authorization enforcement: no                                  principal would hold every AUTHORIZATION permission (add a                                  member to the `admin` role, e.g. `[security.initialization]                                  admins`); re-checking until one does"
+                            );
+                            refused = true;
+                        }
+                    }
+                    Err((false, detail)) => {
+                        tracing::error!(%detail, "engine authorization enforcement rejected; not enabled");
+                        return;
+                    }
+                    Err((true, detail)) => {
+                        if !warned {
+                            tracing::warn!(%detail, "engine authorization enforcement not reconciled yet; retrying");
+                            warned = true;
+                        }
+                    }
+                }
+            }
+        });
+    }
+
     /// (#2279, #2447) on every partition other than the deployment
     /// partition, through each partition's own replicated funnel.
     /// Fail-fast: the first partition that rejects (409 while instances of
@@ -44149,6 +44267,19 @@ async fn main() {
     server.spawn_observer_definition_mirror();
     server.spawn_deployment_log_reconciler();
     server.spawn_distribution_resumer();
+    match engine_enforcement::resolve(
+        security_config.file.security.engine_enforcement.enabled,
+        std::env::var(engine_enforcement::ENV).ok().as_deref(),
+    ) {
+        Ok(Some(desired)) => server.spawn_engine_enforcement(desired),
+        Ok(None) => {}
+        Err(e) => {
+            // A malformed opt-in is a configuration error: refuse to start
+            // rather than run with a setting other than the one meant.
+            eprintln!("error: {e}");
+            std::process::exit(2);
+        }
+    }
     if security_config.file.security.initialization.enabled {
         match identity_init::from_loaded(&security_config) {
             Ok(m) => {
@@ -47457,6 +47588,9 @@ mod shared_shutdown_tests;
 #[path = "audit_log_tests.rs"]
 mod audit_log_tests;
 
+#[cfg(test)]
+#[path = "engine_enforcement_tests.rs"]
+mod engine_enforcement_tests;
 #[cfg(test)]
 #[path = "message_correlation_authz_tests.rs"]
 mod message_correlation_authz_tests;

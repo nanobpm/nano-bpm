@@ -30,6 +30,7 @@
 //! `CslAuthorizationCheck`, `CslTenantCheck` and `UserTaskAuthorizationCheck`,
 //! #2703), with its pure kernel in [`authz_kernel`]. With authorizations disabled behaviour is unchanged.
 
+pub mod admin_access;
 pub mod authz;
 pub mod authz_kernel;
 mod permissions;
