@@ -7891,6 +7891,17 @@ impl Engine {
             0
         };
         let event = self.normalize_emission(event, delivery_key);
+        // #4064: output mappings can read cluster variables, and a write is
+        // not halted by signal output staging, so any change invalidates
+        // every retained staging plan (a cold engine would rebuild it).
+        if matches!(
+            event,
+            Event::ClusterVariableCreated { .. }
+                | Event::ClusterVariableUpdated { .. }
+                | Event::ClusterVariableDeleted { .. }
+        ) {
+            self.signal_output_plan_cache.clear();
+        }
         // #3606: a recipient's first revisioned copy is preceded by a
         // variant a pre-#3606 reader cannot decode, so its journal replay
         // fails closed instead of dropping revisions and tombstones.

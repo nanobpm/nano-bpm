@@ -436,7 +436,7 @@ async fn handle_frame(server: &ServerImpl, srv: &ToolServer, frame: Value) -> Op
 }
 
 /// Execute a `tools/call`: resolve the tool, run its dispatch, wrap the result.
-async fn handle_tool_call(
+pub(crate) async fn handle_tool_call(
     server: &ServerImpl,
     srv: &ToolServer,
     id: Value,
@@ -447,13 +447,37 @@ async fn handle_tool_call(
         .get("arguments")
         .cloned()
         .unwrap_or_else(|| json!({}));
+    // #4092: the `/mcp/*` route classifies as `(Admin, System)`, which strict
+    // mode passes, so each tool's own write is admitted here: a write tool
+    // (every non-read-only static tool, and every dynamic per-process tool,
+    // which starts an instance or correlates a message) is held while strict
+    // engine enforcement is pending. Read tools always run.
+    let pending = server.engine_enforcement.strict() && !server.engine_enforcement.effective();
     if let Some(tool) = srv.find(name) {
+        if !strict_admits_tool(pending, Some(tool.read_only)) {
+            return rpc_result(id, strict_refusal_result());
+        }
         return rpc_result(id, (tool.dispatch)(server, args).await);
     }
     if let Some(dynamic) = &srv.dynamic {
+        if !strict_admits_tool(pending, None) {
+            return rpc_result(id, strict_refusal_result());
+        }
         return rpc_result(id, (dynamic.call)(server, name.to_string(), args).await);
     }
     rpc_result(id, tool_error_result(&format!("Unknown tool: {name}"), 400))
+}
+
+/// Strict-mode admission for one MCP tool call (#4092). `read_only` is the
+/// static tool's flag, or `None` for a dynamic tool (always a write). Fails
+/// closed: only a known read-only tool passes while enforcement is pending.
+fn strict_admits_tool(pending: bool, read_only: Option<bool>) -> bool {
+    !pending || read_only == Some(true)
+}
+
+/// The `isError` result a held MCP write tool returns (#4092).
+fn strict_refusal_result() -> Value {
+    tool_error_result(crate::engine_enforcement::STRICT_REFUSAL, 503)
 }
 
 /// The `initialize` result: protocol version, capabilities, server identity.

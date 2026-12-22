@@ -5,24 +5,188 @@
 //!
 //! The policy only rolls forward, so this never switches it off, and never
 //! switches it on unless asked to: with the setting unset nothing happens.
+//!
+//! Until the policy commits and reaches a partition, that partition does not
+//! check commands (#4092). [`Status`] makes that window visible (requested
+//! against effective, on `/metrics`), and the optional strict mode refuses
+//! ordinary client writes until it closes ([`admits`]).
 
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+
+use nano_server_net::security::authz::{Action, ResourceType};
 use nanobpmn_engine_core::identity::authz::AuthorizationPolicy;
 
 /// The environment variable that overrides the config key.
 pub const ENV: &str = "NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT";
 
+/// The environment variable that overrides `strict` (#4092).
+pub const STRICT_ENV: &str = "NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT_STRICT";
+
+/// The `503` detail of a write strict mode refuses (#4092).
+pub const STRICT_REFUSAL: &str = "Engine authorization enforcement is enabled in strict mode but \
+     is not in force on this node yet (no administrator, or a peer still being upgraded); \
+     client writes are refused until it is. Retry later.";
+
+/// The resolved setting: the requested policy and whether strict mode is on.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Setting {
+    /// `None` leaves the policy alone.
+    pub desired: Option<bool>,
+    pub strict: bool,
+}
+
 /// The effective setting: the environment variable when set (non-empty),
 /// otherwise the config key. `None` leaves the policy alone.
 pub fn resolve(file: Option<bool>, env: Option<&str>) -> Result<Option<bool>, String> {
+    resolve_bool(ENV, file, env)
+}
+
+fn resolve_bool(name: &str, file: Option<bool>, env: Option<&str>) -> Result<Option<bool>, String> {
     match env.map(str::trim) {
         None | Some("") => Ok(file),
         Some(v) => match v.to_ascii_lowercase().as_str() {
             "true" | "1" | "yes" | "on" => Ok(Some(true)),
             "false" | "0" | "no" | "off" => Ok(Some(false)),
             _ => Err(format!(
-                "{ENV}={v:?} is not a boolean (use `true` or `false`)"
+                "{name}={v:?} is not a boolean (use `true` or `false`)"
             )),
         },
+    }
+}
+
+/// [`resolve`] for both keys. Strict mode without `enabled = true` is
+/// refused: it would hold writes for a policy nobody asked for.
+pub fn resolve_setting(
+    file_enabled: Option<bool>,
+    env_enabled: Option<&str>,
+    file_strict: Option<bool>,
+    env_strict: Option<&str>,
+) -> Result<Setting, String> {
+    let desired = resolve(file_enabled, env_enabled)?;
+    let strict = resolve_bool(STRICT_ENV, file_strict, env_strict)?.unwrap_or(false);
+    if strict && desired != Some(true) {
+        return Err(format!(
+            "`[security.engine-enforcement] strict = true` ({STRICT_ENV}) needs \
+             `enabled = true` ({ENV})"
+        ));
+    }
+    Ok(Setting { desired, strict })
+}
+
+/// Whether a client request classified as `(action, resource)` is an
+/// ordinary client write strict mode holds back (#4092). Reads, intra-cluster
+/// traffic, operator actions on the node and identity set-up (tenants, users
+/// and authentication, groups, roles and mapping rules, authorizations) are
+/// not: without identity set-up no administrator could ever be created, and
+/// enforcement could never switch on.
+pub fn is_ordinary_client_write(action: Action, resource: ResourceType) -> bool {
+    use ResourceType as R;
+    let passes_action = matches!(action, Action::Read | Action::ClusterPeer | Action::Admin);
+    let passes_resource = matches!(
+        resource,
+        R::Tenant | R::User | R::Group | R::Role | R::Authorization | R::System | R::Console
+    );
+    !(passes_action || passes_resource)
+}
+
+/// The strict-mode decision for one client request: admitted unless strict
+/// mode is on, enforcement is not effective yet, and it is an ordinary write.
+pub fn admits(strict: bool, effective: bool, action: Action, resource: ResourceType) -> bool {
+    !strict || effective || !is_ordinary_client_write(action, resource)
+}
+
+/// Whether every observed partition enforces: `policies` holds the
+/// authorizations flag of each partition this node hosts (`None` when it
+/// could not be read). No partition read means not effective.
+pub fn all_enforce(policies: &[Option<bool>]) -> bool {
+    !policies.is_empty() && policies.iter().all(|p| *p == Some(true))
+}
+
+/// The entry [`all_enforce`] gets for a partition with no engine actor on
+/// this node: `Some(None)` (unknown, so not in force) when this node is
+/// configured to host it — its actor is still being registered — and `None`
+/// (skip) when the partition lives elsewhere.
+pub fn unregistered_policy(configured_here: bool) -> Option<Option<bool>> {
+    configured_here.then_some(None)
+}
+
+/// This node's view of the setting and of whether it is in force (#4092).
+/// `effective` only latches on: the policy only rolls forward.
+#[derive(Debug, Default)]
+pub struct Status {
+    /// 0 unset, 1 `false`, 2 `true`.
+    requested: AtomicU8,
+    strict: AtomicBool,
+    effective: AtomicBool,
+}
+
+impl Status {
+    /// Records the resolved setting (at start-up).
+    pub fn configure(&self, setting: Setting) {
+        let r = match setting.desired {
+            None => 0,
+            Some(false) => 1,
+            Some(true) => 2,
+        };
+        self.requested.store(r, Ordering::Release);
+        self.strict.store(setting.strict, Ordering::Release);
+    }
+
+    /// The requested policy (`None` = unset).
+    pub fn requested(&self) -> Option<bool> {
+        match self.requested.load(Ordering::Acquire) {
+            0 => None,
+            1 => Some(false),
+            _ => Some(true),
+        }
+    }
+
+    pub fn strict(&self) -> bool {
+        self.strict.load(Ordering::Acquire)
+    }
+
+    /// Whether enforcement is in force on every partition this node hosts,
+    /// as last observed.
+    pub fn effective(&self) -> bool {
+        self.effective.load(Ordering::Acquire)
+    }
+
+    /// Latches `effective` on when `now` is true; returns the latched value.
+    pub fn observe(&self, now: bool) -> bool {
+        if now {
+            self.effective.store(true, Ordering::Release);
+        }
+        self.effective()
+    }
+
+    /// [`admits`] against this status.
+    pub fn admits(&self, action: Action, resource: ResourceType) -> bool {
+        admits(self.strict(), self.effective(), action, resource)
+    }
+
+    /// Prometheus text for the three gauges.
+    pub fn prometheus_text(&self) -> String {
+        let requested = match self.requested() {
+            None => -1,
+            Some(false) => 0,
+            Some(true) => 1,
+        };
+        format!(
+            "# HELP nanobpm_engine_enforcement_requested Engine authorization enforcement \
+             requested on this node (-1 unset, 0 false, 1 true).\n\
+             # TYPE nanobpm_engine_enforcement_requested gauge\n\
+             nanobpm_engine_enforcement_requested {requested}\n\
+             # HELP nanobpm_engine_enforcement_effective 1 when engine authorization \
+             enforcement is in force on every partition this node hosts.\n\
+             # TYPE nanobpm_engine_enforcement_effective gauge\n\
+             nanobpm_engine_enforcement_effective {}\n\
+             # HELP nanobpm_engine_enforcement_strict 1 when strict mode refuses client \
+             writes until enforcement is in force.\n\
+             # TYPE nanobpm_engine_enforcement_strict gauge\n\
+             nanobpm_engine_enforcement_strict {}\n",
+            u8::from(self.effective()),
+            u8::from(self.strict()),
+        )
     }
 }
 
@@ -113,6 +277,98 @@ mod tests {
         assert_eq!(resolve(None, Some("1")), Ok(Some(true)));
         assert_eq!(resolve(None, Some("off")), Ok(Some(false)));
         assert!(resolve(None, Some("maybe")).is_err());
+    }
+
+    #[test]
+    fn strict_needs_enabled_and_has_its_own_env() {
+        let s = |d, st| Setting {
+            desired: d,
+            strict: st,
+        };
+        assert_eq!(resolve_setting(None, None, None, None), Ok(s(None, false)));
+        assert_eq!(
+            resolve_setting(Some(true), None, Some(true), None),
+            Ok(s(Some(true), true))
+        );
+        assert_eq!(
+            resolve_setting(Some(true), None, Some(true), Some("off")),
+            Ok(s(Some(true), false))
+        );
+        assert_eq!(
+            resolve_setting(None, Some("on"), None, Some("1")),
+            Ok(s(Some(true), true))
+        );
+        assert!(resolve_setting(None, None, Some(true), None).is_err());
+        assert!(resolve_setting(Some(false), None, Some(true), None).is_err());
+        let bad = resolve_setting(Some(true), None, None, Some("perhaps"));
+        assert!(bad.is_err_and(|e| e.contains(STRICT_ENV)));
+    }
+
+    /// Every `(Action, ResourceType)`: identity set-up, reads, operator and
+    /// cluster traffic always pass; every other write is held back only
+    /// while strict mode is on and enforcement is not effective.
+    #[test]
+    fn strict_gate_over_every_classification() {
+        use ResourceType as R;
+        let identity = [R::Tenant, R::User, R::Group, R::Role, R::Authorization];
+        for action in Action::ALL {
+            for resource in ResourceType::ALL {
+                let passes = matches!(action, Action::Read | Action::ClusterPeer | Action::Admin)
+                    || identity.contains(&resource)
+                    || matches!(resource, R::System | R::Console);
+                assert_eq!(is_ordinary_client_write(action, resource), !passes);
+                assert!(admits(false, false, action, resource));
+                assert!(admits(true, true, action, resource));
+                assert_eq!(admits(true, false, action, resource), passes);
+            }
+        }
+        assert!(!admits(true, false, Action::Correlate, R::Message));
+        assert!(!admits(
+            true,
+            false,
+            Action::CreateProcessInstance,
+            R::ProcessInstance
+        ));
+        assert!(admits(true, false, Action::Create, R::Authorization));
+    }
+
+    #[test]
+    fn effective_needs_every_hosted_partition_and_latches() {
+        assert!(!all_enforce(&[]));
+        assert!(!all_enforce(&[Some(true), None]));
+        assert!(!all_enforce(&[Some(true), Some(false)]));
+        assert!(all_enforce(&[Some(true), Some(true)]));
+    }
+
+    /// #4092: a hosted partition whose actor is not registered yet (a paused
+    /// raft bootstrap) holds `effective` off even when every registered
+    /// partition enforces; a partition hosted elsewhere is skipped.
+    #[test]
+    fn an_unregistered_hosted_partition_is_not_in_force() {
+        let mut policies = vec![Some(true)];
+        policies.extend(unregistered_policy(true));
+        assert!(!all_enforce(&policies));
+        let mut remote = vec![Some(true)];
+        remote.extend(unregistered_policy(false));
+        assert!(all_enforce(&remote));
+        let status = Status::default();
+        status.configure(Setting {
+            desired: Some(true),
+            strict: true,
+        });
+        assert_eq!(status.requested(), Some(true));
+        assert!(!status.admits(Action::Correlate, ResourceType::Message));
+        assert!(!status.observe(false));
+        assert!(status.observe(true));
+        assert!(
+            status.observe(false),
+            "latched: the policy only rolls forward"
+        );
+        assert!(status.admits(Action::Correlate, ResourceType::Message));
+        let text = status.prometheus_text();
+        assert!(text.contains("nanobpm_engine_enforcement_requested 1\n"));
+        assert!(text.contains("nanobpm_engine_enforcement_effective 1\n"));
+        assert!(text.contains("nanobpm_engine_enforcement_strict 1\n"));
     }
 
     #[test]

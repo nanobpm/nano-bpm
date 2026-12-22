@@ -32,11 +32,15 @@ const ALLOWED: &[&str] = &[
     "ServerImpl::spawn_identity_bootstrap",
     // Start-up engine enforcement reconcile (#4083): no request, no caller.
     "ServerImpl::spawn_engine_enforcement",
+    // Strict-mode watch (#4092): background loop, no caller.
+    "ServerImpl::spawn_engine_enforcement_watch",
     "ServerImpl::spawn_seed_broadcast",
     // Non-Raft identity delivery pump (#2805): cluster work, no caller.
     "ServerImpl::request_identity_sync",
     "ServerImpl::spawn_raft_bootstrap",
     "ServerImpl::spawn_leader_durable_recovery",
+    "ServerImpl::spawn_observer_learner_reconcile",
+    "ServerImpl::spawn_promoted_observer_fence",
     "ServerImpl::spawn_observer_reconcile_loop",
     "ServerImpl::spawn_observer_definition_mirror",
     "ServerImpl::spawn_pressure_gossip",
