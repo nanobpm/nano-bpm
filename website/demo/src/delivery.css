@@ -105,3 +105,18 @@ html:has(.delivery), body:has(.delivery), #root:has(.delivery) { height: auto; b
   .delivery .fleet[data-queued=false] .pickup span:last-child { animation:pickup .45s ease-out; }
 }
 @keyframes pickup { from { transform:translateX(-15%); opacity:0; } }
+.delivery.chooser { display:grid; gap:16px; }
+.delivery.chooser h2 { margin:0; }
+.delivery .project { display:grid; text-align:left; padding:18px; gap:8px; font-weight:400; }
+.delivery .project b { color:var(--mint); font-size:19px; }
+.delivery .project small { margin:0; }
+.delivery .project:hover { background:#1b3735; }
+.delivery .covers { display:grid; grid-template-columns:repeat(3,minmax(0,1fr)); gap:8px; margin:8px 0 16px; }
+.delivery .covers button { padding:4px; font-size:13px; }
+.delivery .covers button[aria-pressed=true] { outline:1px solid var(--mint); }
+.delivery .covers svg { display:block; width:100%; margin-bottom:5px; }
+.delivery .chapters { list-style:none; padding:0; font:14px/1.6 ui-monospace,monospace; }
+.delivery .video-steps { padding:0; list-style:none; display:grid; gap:6px; }
+.delivery .video-steps li { padding:10px; border-left:2px solid #425054; color:#b4c5cb; }
+.delivery .video-steps li[data-state=active] { background:#324736; color:#fff1bb; border-color:#ffce79; }
+.delivery .video-steps li[data-state=done] { color:var(--mint); border-color:currentColor; }

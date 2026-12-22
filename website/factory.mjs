@@ -44,7 +44,7 @@ function trace() {
 }
 
 const products = [
-  ['workforce','Nano Workforce','Deliver an issue through review, checks and merge across a fleet.'],
+  ['workforce','Nano Workforce','Take an issue through review, checks and merge on one machine or across a fleet.'],
   ['nano-coder','nano-coder','Pair in a terminal or run the same coding agent as a headless worker.'],
   ['agent-graph-engine','Nano Agent Graph Engine','Write a workflow in TypeScript and run it locally from Claude or OpenCode.'],
   ['studio','Nano Studio','Build and operate a process application on your desktop.'],

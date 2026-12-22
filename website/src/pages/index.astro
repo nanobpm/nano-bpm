@@ -2,32 +2,32 @@
 import Site from '../layouts/Site.astro';
 import { intro, actions, products } from '../../factory.mjs';
 import {nanoCoderFacts,homeExtras} from '../../presentation.mjs';
-import {DeliveryPanel} from '../../demo/src/DeliveryPanel';
+import {ProjectLab} from '../../demo/src/DeliveryPanel';
 ---
-<Site title="Nano — Build a software factory" factory>
+<Site title="Nano — Workflows for coding agents" factory>
 <section class="spread lead">
-    <Fragment set:html={intro('From coding agents to a coding workforce','Give your agents projects, <em>not just prompts.</em>',
-      'Plan the work with a coding agent. Dispatch it to a fleet of agents across machines, then close your terminal. Decisions that need you land in your task inbox.',
-      actions('#delivery','Try the demo','#products','Get started'))} />
-    <div id="delivery"><DeliveryPanel client:load /></div>
+    <Fragment set:html={intro('Nano / Agent orchestration','Give your agents projects, <em>not just prompts.</em>',
+      'Bring agents, scripts and people together in workflows that outlive your chat. Run them on one machine or across a fleet.',
+      '<a href="#products">Explore the tools →</a>')} />
+    <div id="delivery"><ProjectLab client:load /></div>
   </section>
-  <section id="agentic-delivery"><p class="stamp">01 / Inside a task</p>
+  <section id="agentic-delivery"><p class="stamp">01 / Nano Workforce</p>
     <h2>Who checks the agent’s work?</h2>
     <p class="deck">Ask an agent to update an API and a reviewer might catch a mobile client still using the old signature. Nano Workforce sends findings back for fixes and another review. Set a limit on rounds, choose your merge policy and keep the decisions you care about.</p>
     <div class="graph"><b>Open a PR</b><i></i><b>Review</b><i></i><div><b>Fix and review again</b><b>Ask for guidance</b></div><i></i><b>Check CI</b></div>
     <a href="/workforce/">Follow an issue through merge →</a>
   </section>
-  <section class="spread"><div><p class="stamp">02 / Scale the team</p><h2>Start with the agent you use today.</h2>
-    <p>Run a workflow inside Claude or OpenCode. When one machine fills up, distribute work across a fleet. Different tasks can use different agents and models.</p>
+  <section class="spread"><div><p class="stamp">02 / Nano Agent Graph Engine</p><h2>Build a workflow around your own routine.</h2>
+    <p>Our video workflow runs transcription locally, sends a draft to an agent and waits for a human to approve the upload. Define your own flow in TypeScript and run it from the coding agent you already use.</p>
     <a href="/agent-graph-engine/">Run a local workflow →</a></div>
     <div class="instrument"><p class="stamp">nano-coder / Worker footprint</p><div class="gauge"><strong>{nanoCoderFacts().rss}</strong> per coding agent</div>
     <p>Our lightweight terminal agent also runs headlessly. This is the harness alone. Compilers, tests and model inference have their own costs.</p><a href="/nano-coder/">Meet nano-coder →</a></div></section>
   <section><p class="stamp">03 / Durable execution</p><h2>The agents reason. The engine remembers.</h2>
     <p class="deck">A merged change can take hours to reach a package registry. Nano records which branches finished and which release they need. The process can wait for a webhook without keeping a model in conversation.</p>
-    <p class="deck">The demo above runs a real executable process diagram (BPMN) in your browser. Dispatch the graph, then choose <strong>Live BPMN</strong> in the Delivery Lab to follow the same run step by step.</p>
+    <p class="deck">The demo above runs a real executable process diagram (BPMN) in your browser. Start either project, then choose <strong>Live BPMN</strong> in the demo to follow the same run step by step.</p>
     <Fragment set:html={actions('/demo/?scenario=ship','Open standalone BPMN demo','/engine/','Explore Nano Engine')} /></section>
-  <section><p class="stamp">04 / Built with Nano</p><h2>We use Workforce to build Workforce.</h2>
-    <p class="deck">Our team decides what to improve. The same agents and review processes we use on other projects help us build the tools for the next delivery.</p>
+  <section><p class="stamp">04 / Built with Nano</p><h2>We use Nano to build Nano. And to publish the videos that explain it.</h2>
+    <p class="deck">Workforce helps us deliver changes through review and merge. Video Publisher turns a recording into captions, chapters and a draft for review.</p>
     <a href="/built-with-nano/">Explore the engineering stories →</a></section>
   <section id="products"><p class="stamp">05 / Get started</p><h2>Choose your starting point.</h2>
     <p>Use one tool on its own, or bring your existing coding agents to a fleet.</p>

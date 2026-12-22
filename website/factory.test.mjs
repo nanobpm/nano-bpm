@@ -8,11 +8,11 @@ const home = site("index.html");
 
 test("factory entrance links to working product pages and the real demo", () => {
   assert.ok(home.includes("Give your agents projects, <em>not just prompts.</em>"));
-  assert.ok(home.includes("astro-island") && home.includes("Ask the agent to investigate"));
+  assert.ok(home.includes("astro-island") && home.includes("What would you like to do?"));
   assert.ok(!home.includes("/demo/?delivery=1"));
   const lab = home.split('<div id="delivery">')[1].split('</astro-island>')[0];
   assert.doesNotMatch(lab, /Live BPMN|View this run|Dispatch graph|class="plan"/);
-  assert.match(lab, /Your request[\s\S]*Ask the agent to investigate/);
+  assert.match(lab, /Publish a video[\s\S]*Nano Agent Graph Engine[\s\S]*Deliver a software project[\s\S]*Nano Workforce/);
   assert.ok(
     site("built-with-nano/index.html").includes("/built-with-nano/pipeline/"),
   );
