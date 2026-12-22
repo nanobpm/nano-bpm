@@ -18,9 +18,7 @@ use nanobpmn_agent_command as agent_command;
 /// Used only by the lean build's direct-`Command` positional methods; the
 /// `read-model` build routes those through `handle()` (#2046).
 #[cfg(not(feature = "read-model"))]
-use nanobpmn_engine_core::{
-    bpmn::parse_bpmn, form_id_of, FormResource, GenericResource, JobActivationOptions,
-};
+use nanobpmn_engine_core::{form_id_of, FormResource, GenericResource, JobActivationOptions};
 use nanobpmn_engine_core::{
     ActivateElementInstruction, AdHocActivateElement, AdHocJobResult, BreakCondition, Command,
     DebugSession, Engine, Event, IncidentKind, IncidentState, JobState, MessageSubscriptionKind,
@@ -198,13 +196,14 @@ impl TestEngine {
 
     /// Deploy definitions parsed once by `ParsedDefinitions.parse` (#3827), so
     /// many engines can share one parse. Returns
-    /// `{ "processIds": [...], "snapshot": {...} }` — the same shape as a BPMN
-    /// `deploy` — or throws a JS error carrying the deploy failure.
+    /// the same JSON as `deploy` of the same document (BPMN:
+    /// `{ "processIds": [...], "snapshot": {...} }`; DMN: the decision
+    /// deployment object, #4069) — or throws a JS error carrying the deploy
+    /// failure.
     #[wasm_bindgen(js_name = deployParsed)]
     pub fn deploy_parsed(&mut self, parsed: &ParsedDefinitions) -> Result<String, JsValue> {
         self.guard_paused()?;
-        let defs: Vec<nanobpmn_engine_core::ProcessDefinition> = parsed.defs.as_ref().clone();
-        self.deploy_definitions(defs)
+        self.deploy_parsed_resource(parsed.defs.as_ref().clone())
     }
 
     /// The current virtual clock (milliseconds).
@@ -866,22 +865,9 @@ impl TestEngine {
         // Try BPMN first (the common case). A DMN document carries no BPMN
         // `<process>`, so it fails the BPMN parse and falls back to the DMN
         // parser — no fragile up-front content sniffing on the happy path.
-        match parse_bpmn(xml) {
-            Ok(defs) => self.deploy_definitions(defs),
-            Err(bpmn_err) => match nanobpmn_engine_core::dmn::parse_dmn(xml) {
-                Ok(drg) => to_json(&self.deploy_decision_drg(drg)?),
-                // Neither parser accepted it: report the error for the format the
-                // document most resembles (a DMN-namespaced doc gets the DMN
-                // error), so the message is actionable rather than misleading.
-                Err(dmn_err) => {
-                    if resource_looks_like_dmn(xml) {
-                        Err(js_err(&format!("parse error: {dmn_err}")))
-                    } else {
-                        Err(js_err(&format!("parse error: {bpmn_err}")))
-                    }
-                }
-            },
-        }
+        // (see `parsed::parse_resource`, shared with `ParsedDefinitions.parse`).
+        let resource = parsed::parse_resource(xml).map_err(|e| js_err(&e))?;
+        self.deploy_parsed_resource(resource)
     }
 
     /// Parse and deploy a DMN decision-requirements resource explicitly. Registers
@@ -900,59 +886,6 @@ impl TestEngine {
         let drg = nanobpmn_engine_core::dmn::parse_dmn(xml)
             .map_err(|e| js_err(&format!("parse error: {e}")))?;
         to_json(&self.deploy_decision_drg(drg)?)
-    }
-
-    /// Register a parsed DRG as a decision deployment and build the response
-    /// object. Shared by [`Self::deploy`] (DMN auto-route) and
-    /// [`Self::deploy_decision`]. Resolves the assigned identities from post-apply
-    /// state rather than the emitted events, so an idempotent redeploy of the
-    /// identical latest DRG (which emits no `DecisionDeployed` event) still returns
-    /// the existing identity (native parity — the server builds responses from
-    /// resolved state, not events).
-    fn deploy_decision_drg(
-        &mut self,
-        drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph,
-    ) -> Result<serde_json::Value, JsValue> {
-        let drg_id = drg.id.clone();
-        self.apply(Command::DeployDecisionRequirements(vec![drg]))
-            .map_err(|e| engine_err("deploy error", &e))?;
-        let (drg_key, version, decisions) = {
-            let state = self.engine.state();
-            let deployed = state.decision_requirements.get(&drg_id).ok_or_else(|| {
-                js_err("deploy error: decision requirements not found after deploy")
-            })?;
-            let decisions: Vec<serde_json::Value> = deployed
-                .drg
-                .decisions
-                .iter()
-                .map(|d| {
-                    // Every <decision> in a successfully-deployed DRG must be
-                    // registered; a missing identity is a deploy bug, so fail
-                    // loudly rather than silently emitting null key/version.
-                    let identity = state.decisions.get(&d.id).ok_or_else(|| {
-                        js_err(&format!(
-                            "deploy error: decision '{}' was not registered after deploy",
-                            d.id
-                        ))
-                    })?;
-                    Ok(serde_json::json!({
-                        "decisionId": d.id,
-                        "decisionName": d.name,
-                        "decisionKey": identity.key.to_string(),
-                        "version": identity.version,
-                    }))
-                })
-                .collect::<Result<Vec<_>, JsValue>>()?;
-            (deployed.key, deployed.version, decisions)
-        };
-        let snapshot = self.snapshot_value(None);
-        Ok(serde_json::json!({
-            "decisionRequirementsId": drg_id,
-            "decisionRequirementsKey": drg_key.to_string(),
-            "version": version,
-            "decisions": decisions,
-            "snapshot": snapshot,
-        }))
     }
 
     /// Deploy a single `form-js` `.form` resource (the verbatim form-js JSON
@@ -1573,6 +1506,71 @@ impl TestEngine {
             "decisionKey": decision_key.to_string(),
             "decisionEvaluationKey": evaluation_key.to_string(),
             "output": value_to_json(decision_output),
+        }))
+    }
+
+    /// Deploy an already-parsed resource; the single deploy path behind both
+    /// [`Self::deploy`] and [`Self::deploy_parsed`].
+    fn deploy_parsed_resource(
+        &mut self,
+        resource: parsed::ParsedResource,
+    ) -> Result<String, JsValue> {
+        match resource {
+            parsed::ParsedResource::Bpmn(defs) => self.deploy_definitions(defs),
+            parsed::ParsedResource::Dmn(drg) => to_json(&self.deploy_decision_drg(drg)?),
+        }
+    }
+
+    /// Register a parsed DRG as a decision deployment and build the response
+    /// object. Shared by [`Self::deploy`] (DMN auto-route) and
+    /// [`Self::deploy_decision`]. Resolves the assigned identities from post-apply
+    /// state rather than the emitted events, so an idempotent redeploy of the
+    /// identical latest DRG (which emits no `DecisionDeployed` event) still returns
+    /// the existing identity (native parity — the server builds responses from
+    /// resolved state, not events).
+    fn deploy_decision_drg(
+        &mut self,
+        drg: nanobpmn_engine_core::dmn::DecisionRequirementsGraph,
+    ) -> Result<serde_json::Value, JsValue> {
+        let drg_id = drg.id.clone();
+        self.apply(Command::DeployDecisionRequirements(vec![drg]))
+            .map_err(|e| engine_err("deploy error", &e))?;
+        let (drg_key, version, decisions) = {
+            let state = self.engine.state();
+            let deployed = state.decision_requirements.get(&drg_id).ok_or_else(|| {
+                js_err("deploy error: decision requirements not found after deploy")
+            })?;
+            let decisions: Vec<serde_json::Value> = deployed
+                .drg
+                .decisions
+                .iter()
+                .map(|d| {
+                    // Every <decision> in a successfully-deployed DRG must be
+                    // registered; a missing identity is a deploy bug, so fail
+                    // loudly rather than silently emitting null key/version.
+                    let identity = state.decisions.get(&d.id).ok_or_else(|| {
+                        js_err(&format!(
+                            "deploy error: decision '{}' was not registered after deploy",
+                            d.id
+                        ))
+                    })?;
+                    Ok(serde_json::json!({
+                        "decisionId": d.id,
+                        "decisionName": d.name,
+                        "decisionKey": identity.key.to_string(),
+                        "version": identity.version,
+                    }))
+                })
+                .collect::<Result<Vec<_>, JsValue>>()?;
+            (deployed.key, deployed.version, decisions)
+        };
+        let snapshot = self.snapshot_value(None);
+        Ok(serde_json::json!({
+            "decisionRequirementsId": drg_id,
+            "decisionRequirementsKey": drg_key.to_string(),
+            "version": version,
+            "decisions": decisions,
+            "snapshot": snapshot,
         }))
     }
 
@@ -4143,6 +4141,41 @@ mod tests {
                 "{context}: {msg}"
             );
         }
+    }
+
+    /// #4069: a DMN document parses once (memoised by content, like BPMN) and
+    /// deploys into many engines without re-parsing, matching a plain deploy.
+    #[test]
+    fn deploy_parsed_shares_one_dmn_parse_across_engines() {
+        let a = ParsedDefinitions::parse_inner(GREETING_DMN).unwrap();
+        let before = parsed::cache_len();
+        let b = ParsedDefinitions::parse_inner(GREETING_DMN).unwrap();
+        assert_eq!(
+            parsed::cache_len(),
+            before,
+            "identical DMN must hit the cache"
+        );
+        assert!(std::rc::Rc::ptr_eq(&a.defs, &b.defs));
+        assert_eq!(a.process_ids(), "[]");
+        assert_eq!(a.decision_ids(), r#"["greeting"]"#);
+        let mut plain = TestEngine::new();
+        let expected = parse(&plain.deploy(GREETING_DMN).unwrap());
+        let expected_events = parse(&plain.events().unwrap());
+        for _ in 0..3 {
+            let mut engine = TestEngine::new();
+            let out = parse(&engine.deploy_parsed(&a).unwrap());
+            assert_eq!(out, expected, "response must match a plain deploy");
+            assert_eq!(parse(&engine.events().unwrap()), expected_events);
+            assert!(engine
+                .evaluate_decision("greeting", r#"{"lang":"en"}"#)
+                .is_ok());
+        }
+        // A DMN-namespaced document neither parser accepts reports the DMN error.
+        let err = ParsedDefinitions::parse_inner(
+            r#"<definitions xmlns="https://www.omg.org/spec/DMN/20191111/MODEL/" id="e" />"#,
+        )
+        .unwrap_err();
+        assert!(!err.contains("<process>"), "{err}");
     }
 
     #[test]
