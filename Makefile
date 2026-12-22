@@ -544,6 +544,7 @@ out=$$(cd "$$d" && rustup run $(FMT_TOOLCHAIN) cargo fmt 2>&1); rc=$$?; \
 .PHONY: bench-search-routes
 bench-search-routes: ## nwf-scale search-route benchmark (#3641); NANOBPMN_BENCH_SCALE=smoke for a quick run
 	cd server && cargo bench --bench search_route_bench
+	cd server && cargo test --release --bin nanobpm-gateway-rest-server search_handler_bench::search_handler_bench -- --ignored --exact --nocapture
 
 .PHONY: fmt-check
 fmt-check: ## Verify formatting with the pinned nightly rustfmt (CI gate; fails on drift)

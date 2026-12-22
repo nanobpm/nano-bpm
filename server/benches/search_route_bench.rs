@@ -29,6 +29,12 @@
 //! fixture cannot reach) is reported as unbenchmarked, never as in budget. `NANOBPMN_BENCH_SCALE=smoke` runs the same
 //! checks on a tiny fixture.
 //!
+//! These probes re-issue the handlers' query-layer reads. The same fixture
+//! driven through the real REST handlers (request models, `after`/`before`
+//! pages, response mapping) is the in-crate `search_handler_bench`
+//! (`server/src/search_handler_bench.rs`, #3947), which
+//! `make bench-search-routes` runs after this target.
+//!
 //! Run: `cargo bench --manifest-path server/Cargo.toml --bench search_route_bench`
 //! (or `make bench-search-routes`).
 #![allow(
