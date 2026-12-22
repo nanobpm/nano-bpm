@@ -41536,7 +41536,9 @@ async fn metrics_body(server: &ServerImpl) -> String {
     let refresher = server.clone();
     let _ = tokio::time::timeout(
         ENFORCEMENT_METRICS_REFRESH_BOUND,
-        tokio::spawn(async move { refresher.refresh_engine_enforcement_effective().await }),
+        nano_server_storage::caller_scope::spawn(async move {
+            refresher.refresh_engine_enforcement_effective().await
+        }),
     )
     .await;
     body.push_str(&server.engine_enforcement.prometheus_text());
