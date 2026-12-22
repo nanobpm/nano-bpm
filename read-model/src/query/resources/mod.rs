@@ -104,7 +104,7 @@ pub const UNBOUNDED_SHAPE_RATCHET: &[(&str, usize, &str)] = &[
     ),
     (
         "jobs",
-        87,
+        81,
         "https://github.com/nanobpm/nano-bpm/issues/3994",
     ),
     (
@@ -426,6 +426,60 @@ mod tests {
                     )?;
                     assert_eq!(k, 1, "{n} missing after reopen");
                 }
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    /// An existing store opened by a build without the #3880 job indexes
+    /// (the closed-state seek and the descending-sort twins) gains them on
+    /// reopen, and the reopened store serves a closed-state search from them.
+    #[test]
+    fn reopening_an_older_store_adds_the_job_seek_indexes() {
+        let dir = std::env::temp_dir().join(format!("qx-upgrade-3880-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("rm.sqlite");
+        let new: Vec<&str> = jobs::INDEXES
+            .iter()
+            .map(|i| i.name)
+            .filter(|n| n.ends_with("_desc") || *n == "qx_jobs_closed_state")
+            .collect();
+        assert_eq!(new.len(), 7, "{new:?}");
+        drop(ReadStore::open(Some(&path)).unwrap());
+        {
+            let c = Connection::open(&path).unwrap();
+            for n in &new {
+                c.execute_batch(&format!("DROP INDEX main.\"{n}\""))
+                    .unwrap();
+            }
+        }
+        let store = ReadStore::open(Some(&path)).unwrap();
+        store
+            .with_read_conn(|c| {
+                for n in &new {
+                    let k: i64 = c.query_row(
+                        "SELECT COUNT(*) FROM sqlite_master WHERE type='index' AND name=?1",
+                        [n],
+                        |r| r.get(0),
+                    )?;
+                    assert_eq!(k, 1, "{n} missing after reopen");
+                }
+                let spec = crate::query::QuerySpec {
+                    predicates: vec![crate::query::Predicate {
+                        field: "state".to_owned(),
+                        op: crate::query::Op::Eq,
+                        values: vec![crate::query::Value::Int(jobs::CLOSED_STATES[0])],
+                    }],
+                    limit: 10,
+                    ..Default::default()
+                };
+                let plan = crate::query::testing::explain_spec(c, &jobs::JOBS, &spec)?;
+                assert!(
+                    crate::query::testing::plan_uses_index(&plan, "qx_jobs_closed_state"),
+                    "{plan:?}"
+                );
                 Ok(())
             })
             .unwrap();
