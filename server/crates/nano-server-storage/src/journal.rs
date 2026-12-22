@@ -1986,6 +1986,7 @@ thread_local! {
 fn with_local_fanout_semantics(mut engine: Engine) -> Engine {
     engine.set_fanout_teardown_continuations(true);
     engine.set_scope_teardown_stages(true);
+    engine.set_signal_output_staging(true);
     engine
 }
 
@@ -6746,6 +6747,20 @@ impl Journal {
         self.engine.set_scope_teardown_stages(enabled);
     }
 
+    /// Sets, for the NEXT applied command, whether a byte-bounded broadcast
+    /// may stage an oversized signal recipient output (#3611, #4052, see
+    /// [`Engine::set_signal_output_staging`](nanobpmn_engine_core::Engine::set_signal_output_staging)):
+    /// applied as written on every replica from the entry's mark. Reset to
+    /// enabled at the entry boundary.
+    pub fn set_signal_output_staging(&mut self, enabled: bool) {
+        self.engine.set_signal_output_staging(enabled);
+    }
+
+    /// Whether the next applied command may stage signal recipient output.
+    pub fn signal_output_staging(&self) -> bool {
+        self.engine.signal_output_staging()
+    }
+
     /// Whether the next applied command stages scope-teardown announcements.
     pub fn scope_teardown_stages(&self) -> bool {
         self.engine.scope_teardown_stages()
@@ -6914,6 +6929,8 @@ impl Journal {
         self.engine.set_fanout_teardown_continuations(true);
         // #3698: likewise the staged scope-teardown announcements.
         self.engine.set_scope_teardown_stages(true);
+        // #4052: likewise the staged signal recipient output.
+        self.engine.set_signal_output_staging(true);
     }
 
     /// Sets the pre-cutover LEGACY lenient-completion host flag (#1661, ADR 0066
@@ -8449,12 +8466,14 @@ mod tests {
         journal.set_replicated_apply(true);
         journal.set_fanout_teardown_continuations(false);
         journal.set_scope_teardown_stages(false);
+        journal.set_signal_output_staging(false);
         journal.set_replicated_apply(true);
         assert!(
             journal.fanout_teardown_continuations(),
             "reset at the entry boundary"
         );
         assert!(journal.scope_teardown_stages(), "#3698: reset alike");
+        assert!(journal.signal_output_staging(), "#4052: reset alike");
     }
 
     // --- #1855: drop bomb on an unwaited pending Commit ---------------------

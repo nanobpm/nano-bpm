@@ -259,6 +259,18 @@ pub struct ReplicatedCommand {
     /// `false`.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub scope_teardown_stages: bool,
+    /// Whether a byte-bounded broadcast this entry runs may stage an
+    /// oversized signal recipient's output across commands (#3611, #4052,
+    /// [`Engine::set_signal_output_staging`](nanobpmn_engine_core::Engine::set_signal_output_staging)).
+    /// Decided once by the proposing leader — `true` only on an entry also
+    /// marked `fanout_byte_bounds`, while every member advertises
+    /// [`FEATURE_SIGNAL_OUTPUT_STAGING`](nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING)
+    /// — and applied as written on every replica; a marked entry is stamped
+    /// [`CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING`] so an older binary refuses
+    /// it on log reload. Additive: absent decodes as `false` and delivers the
+    /// recipient whole, as the previous release did; omitted when `false`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub signal_output_staging: bool,
     /// Whether a policy-bearing entry carries the #3455 policy stamp
     /// [`CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2`] (#3597). Not a wire
     /// field of its own: it IS the stamp, decided once by the proposing
@@ -358,6 +370,8 @@ pub(super) struct ReplicatedCommandWireOut<'a> {
     usage_assigned_at: bool,
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     scope_teardown_stages: bool,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    signal_output_staging: bool,
     #[serde(skip_serializing_if = "is_base_cluster_version")]
     cluster_version: u32,
     #[serde(skip_serializing_if = "is_legacy_entry_version")]
@@ -404,6 +418,7 @@ impl Serialize for ReplicatedCommand {
             subscription_process_id: self.subscription_process_id,
             usage_assigned_at: self.usage_assigned_at,
             scope_teardown_stages: self.scope_teardown_stages,
+            signal_output_staging: self.signal_output_staging,
             cluster_version: self.cluster_version_latches().stamp(),
             entry_version: self.entry_version,
         }
@@ -564,7 +579,7 @@ pub const CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2: u32 = 4;
 /// implies; because Raft log entries are decoded when a node reloads its log,
 /// such a node refuses to start with [`cluster_version_error`]'s message.
 /// A future one-way latch bumps this and [`ClusterVersionLatches::stamp`] together.
-pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES;
+pub const SUPPORTED_CLUSTER_VERSION: u32 = CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING;
 /// The cluster version of an entry marked for the #2578 fan-out bounds.
 /// A binary supporting at most [`CLUSTER_VERSION_STORED_VALUE_BOUNDS_V2`]
 /// ignores the unknown `fanout_bounds` flag, so without this stamp it could
@@ -669,6 +684,18 @@ pub const CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES: u32 = 20;
 /// (#3698): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
 pub(super) const SCOPE_TEARDOWN_STAGES_FIELD_BYTES: u64 = 50;
+/// The cluster version of an entry marked for the #3611 staged signal
+/// recipient output (`signal_output_staging`, #4052). A binary supporting at
+/// most [`CLUSTER_VERSION_SCOPE_TEARDOWN_STAGES`] ignores the unknown flag
+/// and cannot decode the `SignalOutputStaged` records upgraded replicas
+/// journal for it, so it would fail closed on them. Stamping it past that
+/// release makes the old decoder refuse the entry on log reload; the outbound
+/// capability gate protects replication.
+pub const CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING: u32 = 21;
+/// Serialized size of `,"signal_output_staging":true,"cluster_version":21`
+/// (#4052): the mark plus the cluster version it implies, an upper bound
+/// whatever other latch is also set.
+pub(super) const SIGNAL_OUTPUT_STAGING_FIELD_BYTES: u64 = 50;
 /// Serialized size of `,"deployment_reused_definition":true,"cluster_version":13`
 /// (#3080): the mark plus the cluster version it implies, an upper bound
 /// whatever other latch is also set.
@@ -795,6 +822,7 @@ pub struct ClusterVersionLatches {
     pub enforcement_policy_fenced: bool,
     pub distribution_revision: bool,
     pub scope_teardown_stages: bool,
+    pub signal_output_staging: bool,
 }
 
 impl ClusterVersionLatches {
@@ -802,7 +830,12 @@ impl ClusterVersionLatches {
     /// single derivation used when encoding an entry and when validating a
     /// decoded one, so the stamp cannot drift from the flags.
     pub fn stamp(&self) -> u32 {
-        if self.scope_teardown_stages {
+        if self.signal_output_staging {
+            // #4052: newer than every latch, so a release that predates the
+            // staged signal output refuses a marked entry whatever else it
+            // carries.
+            CLUSTER_VERSION_SIGNAL_OUTPUT_STAGING
+        } else if self.scope_teardown_stages {
             // #3698: newer than every latch, so a release that predates the
             // staged announcements refuses a marked entry whatever else it
             // carries.
@@ -835,7 +868,8 @@ impl ClusterVersionLatches {
         (self.enforcement_policy
             && !self.boundary_canceling_listeners
             && !self.distribution_revision
-            && !self.scope_teardown_stages)
+            && !self.scope_teardown_stages
+            && !self.signal_output_staging)
             .then(|| self.pre_enforcement_stamp())
     }
 
@@ -846,7 +880,8 @@ impl ClusterVersionLatches {
         (self.enforcement_policy
             && !self.boundary_canceling_listeners
             && !self.distribution_revision
-            && !self.scope_teardown_stages)
+            && !self.scope_teardown_stages
+            && !self.signal_output_staging)
             .then_some(CLUSTER_VERSION_AUTHZ_ENFORCEMENT_POLICY_V2)
     }
 
@@ -929,6 +964,7 @@ pub struct EnvelopeLatchFlags {
     pub enforcement_policy_fenced: bool,
     pub config_distribution: bool,
     pub scope_teardown_stages: bool,
+    pub signal_output_staging: bool,
 }
 
 impl ClusterVersionLatches {
@@ -954,6 +990,7 @@ impl ClusterVersionLatches {
             enforcement_policy_fenced,
             config_distribution,
             scope_teardown_stages,
+            signal_output_staging,
         } = flags;
         ClusterVersionLatches {
             start_dispatch_ack,
@@ -978,6 +1015,7 @@ impl ClusterVersionLatches {
             // semantics, which a previous-release binary cannot reproduce.
             distribution_revision: config_distribution || command.carries_distribution_revision(),
             scope_teardown_stages,
+            signal_output_staging,
         }
     }
 }
@@ -1018,6 +1056,7 @@ impl ReplicatedCommand {
             enforcement_policy_fenced: self.enforcement_policy_fenced,
             config_distribution: self.config_distribution,
             scope_teardown_stages: self.scope_teardown_stages,
+            signal_output_staging: self.signal_output_staging,
         }
     }
 
@@ -1160,6 +1199,11 @@ impl ReplicatedCommand {
         } else {
             0
         };
+        let output_staging = if self.signal_output_staging {
+            SIGNAL_OUTPUT_STAGING_FIELD_BYTES
+        } else {
+            0
+        };
         let sync_correlation = if self.command.carries_synchronous_correlation() {
             MESSAGE_CORRELATION_AUTHZ_CLUSTER_VERSION_FIELD_BYTES
         } else {
@@ -1168,6 +1212,7 @@ impl ReplicatedCommand {
         self.command.approx_bytes()
             + subscription_carried
             + scope_stages
+            + output_staging
             + distribution
             + config_mark
             + sync_correlation
@@ -1340,6 +1385,19 @@ impl ReplicatedCommand {
         }
     }
 
+    /// Marks this command for the #3611 staged signal recipient output
+    /// (#4052): called by the propose batcher only once every member
+    /// advertises
+    /// [`FEATURE_SIGNAL_OUTPUT_STAGING`](nano_falcon_protocol::cluster_join::FEATURE_SIGNAL_OUTPUT_STAGING).
+    /// Only an entry already marked for the #2584 byte bounds is marked (an
+    /// unbudgeted broadcast never stages), so every other entry's stamp is
+    /// unchanged.
+    pub(super) fn enable_signal_output_staging(&mut self) {
+        if self.fanout_byte_bounds {
+            self.signal_output_staging = true;
+        }
+    }
+
     /// Marks this command for the #3080 reused-definition record: called by
     /// the propose batcher only once every member advertises
     /// [`FEATURE_DEPLOYMENT_REUSED_DEFINITION`](nano_falcon_protocol::cluster_join::FEATURE_DEPLOYMENT_REUSED_DEFINITION).
@@ -1468,6 +1526,8 @@ pub(super) struct ReplicatedCommandWire {
     usage_assigned_at: bool,
     #[serde(default)]
     scope_teardown_stages: bool,
+    #[serde(default)]
+    signal_output_staging: bool,
     /// Committed cluster version (#2404); absent decodes as the base version.
     #[serde(default)]
     cluster_version: u32,
@@ -1561,6 +1621,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
                 enforcement_policy_fenced: false,
                 config_distribution: wire.config_distribution,
                 scope_teardown_stages: wire.scope_teardown_stages,
+                signal_output_staging: wire.signal_output_staging,
             },
         );
         if !latches.accepts(wire.cluster_version) {
@@ -1607,6 +1668,7 @@ impl TryFrom<ReplicatedCommandWire> for ReplicatedCommand {
             subscription_process_id: wire.subscription_process_id,
             usage_assigned_at: wire.usage_assigned_at,
             scope_teardown_stages: wire.scope_teardown_stages,
+            signal_output_staging: wire.signal_output_staging,
             enforcement_policy_fenced,
             entry_version: wire.entry_version,
             budget_semantics,
@@ -1642,6 +1704,7 @@ impl ReplicatedCommand {
             subscription_process_id: false,
             usage_assigned_at: false,
             scope_teardown_stages: false,
+            signal_output_staging: false,
             enforcement_policy_fenced: false,
             budget_semantics: BUDGET_SEMANTICS_CURRENT,
         }
