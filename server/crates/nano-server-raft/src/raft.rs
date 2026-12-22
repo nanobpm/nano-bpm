@@ -234,8 +234,8 @@ fn accepted_leader_commit(
 ) -> Option<u64> {
     match resp {
         crate::raft_net::RaftRpcResponse::AppendEntries(
-            openraft_legacy::network_v1::AppendEntriesResponse::Success
-            | openraft_legacy::network_v1::AppendEntriesResponse::PartialSuccess(_),
+            crate::raft_net::AppendEntriesResponse::Success
+            | crate::raft_net::AppendEntriesResponse::PartialSuccess(_),
         ) => leader_commit,
         _ => None,
     }
@@ -326,9 +326,8 @@ mod leader_log_retry_tests {
 
 #[cfg(test)]
 mod awaiting_leader_state_tests {
-    use openraft_legacy::network_v1::AppendEntriesResponse;
-
     use super::{accepted_leader_commit, awaiting_leader_state};
+    use crate::raft_net::AppendEntriesResponse;
     use crate::raft_net::RaftRpcResponse;
 
     #[test]
@@ -384,7 +383,7 @@ mod awaiting_leader_state_tests {
             Some(9)
         );
         assert_eq!(
-            accepted_leader_commit(Some(9), &ae(AppendEntriesResponse::Conflict)),
+            accepted_leader_commit(Some(9), &ae(AppendEntriesResponse::Conflict(None))),
             None
         );
         assert_eq!(

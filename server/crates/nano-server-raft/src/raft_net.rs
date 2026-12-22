@@ -36,11 +36,12 @@ use openraft::error::{NetworkError, RPCError, Unreachable};
 use openraft::error::{ReplicationClosed, StreamingError};
 use openraft::network::v2::RaftNetworkV2;
 use openraft::network::{RPCOption, RaftNetworkFactory};
+use openraft::raft::ConflictHint;
 use openraft::raft::{
     AppendEntriesRequest, AppendError, AppendResult, SnapshotResponse, VoteRequest, VoteResponse,
 };
 use openraft_legacy::network_v1::{
-    AppendEntriesResponse, ChunkedSnapshotReceiver, InstallSnapshotRequest, InstallSnapshotResponse,
+    ChunkedSnapshotReceiver, InstallSnapshotRequest, InstallSnapshotResponse,
 };
 use serde::{Deserialize, Serialize};
 
@@ -59,6 +60,36 @@ pub enum RaftRpcRequest {
     AppendEntries(AppendEntriesRequest<RaftConfig>),
     Vote(VoteRequest<RaftConfig>),
     InstallSnapshot(InstallSnapshotRequest<RaftConfig>),
+}
+
+/// The AppendEntries response as it crosses the wire. Application-owned so
+/// its serialized shape stays the one deployed releases (vendored openraft
+/// 0.9) speak: `Conflict` carries the follower's last log id as a hint
+/// (`{"Conflict":null}` / `{"Conflict":{..}}`). openraft-legacy's v1 response
+/// has a unit `Conflict`, which an old leader cannot decode and which cannot
+/// decode an old follower's hinted conflict, so mixed-version replicas would
+/// never back-track (#3401 review). Converted at the [`AppendResult`] boundary.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(bound = "")]
+pub enum AppendEntriesResponse<C: openraft::RaftTypeConfig> {
+    Success,
+    PartialSuccess(Option<openraft::type_config::alias::LogIdOf<C>>),
+    /// The follower's last log id after the conflict; `None` means empty or
+    /// unknown (the leader then falls back to its own search).
+    Conflict(Option<openraft::type_config::alias::LogIdOf<C>>),
+    HigherVote(openraft::type_config::alias::VoteOf<C>),
+}
+
+impl<C: openraft::RaftTypeConfig> From<AppendResult<C>> for AppendEntriesResponse<C> {
+    fn from(r: AppendResult<C>) -> Self {
+        match r {
+            Ok(_) => Self::Success,
+            Err(AppendError::Conflict { hint, .. }) => {
+                Self::Conflict(hint.and_then(|h| h.log_ids.last().cloned()))
+            }
+            Err(AppendError::HigherVote(v)) => Self::HigherVote(v),
+        }
+    }
 }
 
 /// The matching response to a [`RaftRpcRequest`].
@@ -870,9 +901,9 @@ pub(crate) fn append_result(
     Some(match resp {
         AppendEntriesResponse::Success => Ok(last_log_id),
         AppendEntriesResponse::PartialSuccess(log_id) => Ok(log_id),
-        AppendEntriesResponse::Conflict => Err(AppendError::Conflict {
+        AppendEntriesResponse::Conflict(last) => Err(AppendError::Conflict {
             log_id: prev_log_id?,
-            hint: None,
+            hint: last.map(|l| ConflictHint::new(vec![l])),
         }),
         AppendEntriesResponse::HigherVote(vote) => Err(AppendError::HigherVote(vote)),
     })
@@ -3749,7 +3780,7 @@ mod codec_tests {
     async fn oversized_append_entries_forwards_non_success_replies() {
         let partial = AppendEntriesResponse::PartialSuccess(None);
         let higher = AppendEntriesResponse::HigherVote(crate::oraft::Vote::new(9, 3));
-        for reply in [AppendEntriesResponse::Conflict, partial, higher] {
+        for reply in [AppendEntriesResponse::Conflict(None), partial, higher] {
             let (resp, sent, _) = send_oversized(reply.clone()).await;
             assert_eq!(sent.len(), 1);
             assert_eq!(resp, reply);
@@ -3783,9 +3814,46 @@ mod codec_tests {
             AppendEntriesResponse::PartialSuccess(id)
         );
         assert_eq!(
-            prefix_response(AppendEntriesResponse::Conflict, Some(id)),
-            AppendEntriesResponse::Conflict
+            prefix_response(AppendEntriesResponse::Conflict(None), Some(id)),
+            AppendEntriesResponse::Conflict(None)
         );
+    }
+
+    /// #3401 review: the AppendEntries response keeps the deployed (vendored
+    /// openraft 0.9) wire shape in both directions, a hinted `Conflict`
+    /// included, and the hint survives the `AppendResult` boundary.
+    #[test]
+    fn append_entries_response_keeps_the_deployed_conflict_shape() {
+        let id = crate::oraft::LogId::new(crate::oraft::leader_id(1, 0), 4);
+        let hinted = AppendEntriesResponse::<RaftConfig>::Conflict(Some(id));
+        let json = serde_json::to_value(&hinted).unwrap();
+        assert!(
+            json.get("Conflict").is_some_and(|v| v.is_object()),
+            "{json}"
+        );
+        assert_eq!(
+            serde_json::from_value::<AppendEntriesResponse<RaftConfig>>(json).unwrap(),
+            hinted
+        );
+        // An old (0.9) peer's empty-log conflict and old unhinted shape.
+        let none: AppendEntriesResponse<RaftConfig> =
+            serde_json::from_str(r#"{"Conflict":null}"#).unwrap();
+        assert_eq!(none, AppendEntriesResponse::Conflict(None));
+        assert_eq!(
+            serde_json::to_string(&none).unwrap(),
+            r#"{"Conflict":null}"#
+        );
+        // Hint round-trips through AppendResult (follower -> wire -> leader).
+        let prev = crate::oraft::LogId::new(crate::oraft::leader_id(1, 0), 6);
+        let res = append_result(hinted.clone(), Some(prev), None).unwrap();
+        assert_eq!(
+            res,
+            Err(AppendError::Conflict {
+                log_id: prev,
+                hint: Some(ConflictHint::new(vec![id]))
+            })
+        );
+        assert_eq!(AppendEntriesResponse::from(res), hinted);
     }
 
     #[test]
@@ -3803,7 +3871,7 @@ mod codec_tests {
             Some(Ok(prev))
         );
         assert_eq!(
-            append_result(AppendEntriesResponse::Conflict, prev, last),
+            append_result(AppendEntriesResponse::Conflict(None), prev, last),
             Some(Err(AppendError::Conflict {
                 log_id: prev_id,
                 hint: None
@@ -3815,7 +3883,7 @@ mod codec_tests {
         );
         // openraft-legacy's adapter panics here; ours reports a protocol fault.
         assert_eq!(
-            append_result(AppendEntriesResponse::Conflict, None, last),
+            append_result(AppendEntriesResponse::Conflict(None), None, last),
             None
         );
     }
