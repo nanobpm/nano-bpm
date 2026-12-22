@@ -358,6 +358,12 @@ pub fn install_token_claims(names: Vec<String>) -> bool {
         .is_ok()
 }
 
+/// Whether the token claim `name` is forwarded to the engine
+/// (`[security.caller-claims] token-claims`; none before installation).
+pub fn token_claim_forwarded(name: &str) -> bool {
+    TOKEN_CLAIMS.get().is_some_and(|a| a.forwards(name))
+}
+
 /// The engine caller claims of an admitted principal (#2700, ADR 0071).
 pub fn caller_of(principal: &Principal) -> Option<nanobpmn_engine_core::CallerClaims> {
     let empty = nano_server_raft::caller::TokenClaimAllowList::default();

@@ -155,6 +155,8 @@ pub struct SecurityConfig {
     #[serde(default)]
     pub authorizations: AuthorizationsSection,
     #[serde(default)]
+    pub engine_enforcement: EngineEnforcementSection,
+    #[serde(default)]
     pub metrics: MetricsSection,
     #[serde(default)]
     pub initialization: InitializationSection,
@@ -325,6 +327,22 @@ pub struct AuthorizationsSection {
     pub multi_tenancy_checks_enabled: bool,
     #[serde(default)]
     pub grants: Vec<GrantSection>,
+}
+
+/// `[security.engine-enforcement]` (#4083): turns on authorization
+/// enforcement in the engine (the replicated policy of #2827), separately
+/// from `[security.authorizations] enabled`, which controls the gateway.
+/// The engine policy only rolls forward: once enabled it cannot be switched
+/// off, so it is never enabled implicitly (an upgrade alone changes
+/// nothing). `NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT` overrides it.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct EngineEnforcementSection {
+    /// Absent (the default): the policy is left as it is. `true`: the
+    /// partition 0 leader enables enforcement at start-up. `false`: an
+    /// already-enforcing cluster is reported, since it cannot be undone.
+    #[serde(default)]
+    pub enabled: Option<bool>,
 }
 
 /// Who a grant is given to.
