@@ -125,6 +125,19 @@ never promotes itself.
   lineage no longer staged). A staged lineage and a stale voting membership stay fenced. The
   observer reconciliation loop keys on the same predicate and never demotes such a leader:
   handing voting back to returning voters is an operator action.
+- **No automatic path undoes a promotion.** Every automatic path that can move, reclaim or hand
+  off leadership checks one guard, `partition_led_by_live_promoted_observer` ("this partition is
+  led by a live, manually promoted observer"): the observer reconciliation loop, the
+  `leader-durable` recovery tick on a returning owner (neither a reclaim self-promote nor a
+  hand-off request), and the acceptance side of a hand-off request (`handle_handoff_request`), so
+  a request from an older or unaware node is refused too. On the leader the guard is
+  `published_manual_promotion`; on any other node it holds when the partition's leader (the Raft
+  leader, else the promotion register's named leader) is a configured observer that is **live**.
+  Live means its link can be dialled (`peer_reachable`); a promoted observer whose link cannot be
+  dialled counts as **dead**, and the existing `leader-durable` recovery takes the partition over
+  as for any lost leader. This slice has no operator hand-back command: voting stays with the
+  promoted observer until the operator re-forms the cluster
+  (https://github.com/nanobpm/nano-bpm/issues/4104).
 - **Data-loss bound.** Every entry the voters committed that the observer had not yet applied
   when they were lost is gone: the partition recovers up to `appliedIndex`, and nothing after it.
   The bound is the observer's replication lag at the moment of the disaster (a lost completion

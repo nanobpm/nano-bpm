@@ -27317,7 +27317,7 @@ impl ServerImpl {
                     // sole voter by operator command: never demote it here.
                     // Handing voting back to returning voters is an operator
                     // action; its fence re-adds them as learners.
-                    if server.leads_published_manual_promotion(p) {
+                    if server.partition_led_by_live_promoted_observer(p).await {
                         continue;
                     }
                     match action {
@@ -27761,6 +27761,13 @@ impl ServerImpl {
             // epoch strictly wins the fence) and the old leader steps down. During
             // normal operation the owner leads its own partitions (`l == me`), so
             // this never triggers; it is purely a post-failover reclaim.
+            // #3590: a live, manually promoted observer leads `p`. Only the
+            // operator hand-back returns it: never reclaim it (self-promote)
+            // nor request a hand-off, whether or not we own `p`.
+            if leader != Some(me) && self.partition_led_by_live_promoted_observer(p).await {
+                state.misses.remove(&p);
+                continue;
+            }
             let leader_live = match leader {
                 Some(l) if l == me => true,
                 Some(_) if topology.is_local(p) => false,
@@ -28774,6 +28781,23 @@ impl ServerImpl {
         // Must genuinely lead the group to hand it off.
         if !self.i_lead_raft(partition) {
             self.reply_handoff_ack(requester_node, partition, 0, false)
+                .await;
+            return;
+        }
+        // #3590: a manually promoted observer never hands its partition to
+        // an automatic request, even from an older or unaware node; only the
+        // operator hand-back command moves it.
+        if self
+            .partition_led_by_live_promoted_observer(partition)
+            .await
+        {
+            let epoch = self.current_app_epoch(partition);
+            tracing::warn!(
+                partition,
+                requester_node,
+                "leadership hand-off declined: partition is led by a manually promoted observer"
+            );
+            self.reply_handoff_ack(requester_node, partition, epoch, false)
                 .await;
             return;
         }
@@ -31217,6 +31241,50 @@ impl ServerImpl {
                 })
             })
             .collect()
+    }
+
+    /// The one guard every AUTOMATIC leadership path checks (#3590): whether
+    /// partition `p` is led by a live, manually promoted observer. Automatic
+    /// paths (observer reconciliation, leader-durable reclaim and hand-off
+    /// request, and hand-off acceptance) must not move, reclaim or hand off
+    /// such a partition; only the operator hand-back command may.
+    ///
+    /// On the leader itself: [`Self::leads_published_manual_promotion`]. On
+    /// any other node: the partition's leader (the Raft metrics' current
+    /// leader, else the promotion register's named leader) is a configured
+    /// observer AND reachable ([`Self::peer_reachable`]). An observer only
+    /// leads by manual promotion; a stale voting observer demotes itself
+    /// through its own reconciliation, so this side never has to undo it. A
+    /// DEAD promoted observer (its link cannot be dialled) is not live, so
+    /// the existing leader-durable recovery takes over.
+    async fn partition_led_by_live_promoted_observer(&self, p: u64) -> bool {
+        let topology = self.engine.topology();
+        let me = u64::from(topology.node_id);
+        let leader = self
+            .raft
+            .get(p)
+            .and_then(|part| part.raft.metrics().borrow().current_leader)
+            .or_else(|| {
+                self.promotion_epoch
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .get(&p)
+                    .map(|&(_, l)| l)
+            });
+        let Some(leader) = leader else {
+            return false;
+        };
+        if leader == me {
+            return self.leads_published_manual_promotion(p);
+        }
+        let Ok(leader) = u32::try_from(leader) else {
+            return false;
+        };
+        let is_observer = topology.is_observer(leader);
+        live_promoted_observer_leads(
+            is_observer,
+            is_observer && self.peer_reachable(leader).await,
+        )
     }
 
     /// Whether this node leads partition `p` through a PUBLISHED manual
@@ -43323,6 +43391,13 @@ const OBSERVER_DEMOTE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// `my_epoch == 0`) stay fenced. Pure, so the decision is unit-tested.
 fn node_may_serve_led_partition(is_observer: bool, my_epoch: u64, staged: bool) -> bool {
     !is_observer || published_manual_promotion(is_observer, my_epoch, staged)
+}
+
+/// The pure kernel of [`ServerImpl::partition_led_by_live_promoted_observer`]
+/// for a PEER leader (#3590): the leader is a configured observer and is
+/// live (reachable). Total.
+fn live_promoted_observer_leads(leader_is_observer: bool, leader_live: bool) -> bool {
+    leader_is_observer && leader_live
 }
 
 /// Whether this node's member of a partition is a PUBLISHED manual observer

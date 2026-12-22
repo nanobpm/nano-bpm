@@ -1200,6 +1200,17 @@ fn voters_without_observers_demotes_only_observers() {
     assert_eq!(v(&[3], &[(1, 0)], 0, &[3]), None);
 }
 
+#[test]
+fn only_a_live_observer_leader_blocks_automatic_leadership_moves() {
+    // #3590: the peer-side kernel of the manual-promotion guard. A dead
+    // promoted observer falls back to leader-durable recovery; a voter
+    // leader never blocks it.
+    assert!(crate::live_promoted_observer_leads(true, true));
+    assert!(!crate::live_promoted_observer_leads(true, false));
+    assert!(!crate::live_promoted_observer_leads(false, true));
+    assert!(!crate::live_promoted_observer_leads(false, false));
+}
+
 /// #3620 review: a configured observer never serves its led partitions, so a
 /// stale sole-voter observer that cannot yet hand off voting is fenced from
 /// proposing mutations (clock tick, activation). Red before the fix:
@@ -2125,6 +2136,37 @@ async fn manual_observer_promotion_recovers_every_partition_after_losing_all_vot
             "the promoted observer stays the sole voter of p{p}"
         );
         assert!(observer.i_lead_raft(p), "the observer still leads p{p}");
+    }
+
+    // #3590 review (r5019881064): the returning owner's leader-durable
+    // recovery supervisor must not take a partition back from the live
+    // promoted observer, neither by reclaim (self-promote at the adopted
+    // epoch + 1) nor by hand-off. Red before the guard: node 0 owns p0 and
+    // treated "a peer leads a partition I own" as not live, so it reclaimed.
+    let mut state = RecoveryState::default();
+    for _ in 0..20 {
+        nodes[0].leader_durable_recovery_tick(1, &mut state).await;
+        tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+    }
+    // The acceptance side refuses an automatic hand-off request too, so an
+    // older or unaware node cannot take the partition either.
+    for p in 0..3u64 {
+        observer
+            .handle_handoff_request(p, 0, "localhost:1".to_string())
+            .await;
+    }
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    for p in 0..3u64 {
+        assert_eq!(
+            voters_of(observer, p),
+            vec![u64::from(OBSERVER)],
+            "no automatic path takes p{p} back from the promoted observer"
+        );
+        assert!(observer.i_lead_raft(p), "the observer still leads p{p}");
+        assert!(
+            !nodes[0].i_lead_raft(p),
+            "the returning owner does not reclaim p{p}"
+        );
     }
     for h in loops {
         h.abort();
