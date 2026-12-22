@@ -68,6 +68,8 @@ mod publication_decision;
 mod resolve;
 pub mod resource_deletion;
 mod setup;
+mod signal_output_chunk;
+mod signal_output_stage;
 pub use setup::PendingDistribution;
 pub(crate) mod spill_index;
 pub(crate) mod start_admission;
@@ -334,6 +336,14 @@ pub struct Engine {
     /// would hand the whole payload to the first activation and leave the rest
     /// reading a missing (or, for output-mapped boundaries, stale) payload.
     boundary_payloads: BTreeMap<(Key, Key, String), VecDeque<BTreeMap<String, Value>>>,
+    /// Per-command scratch (#3611): the `(instance, element)` completions
+    /// whose output mappings a `SignalOutputCommitted` of this command
+    /// already applied, consumed by the completion so they apply once.
+    preapplied_signal_outputs: std::collections::BTreeSet<(Key, ElementId)>,
+    /// Per-command scratch (#3611): the variable records each
+    /// `SignalOutputCommitted` of this command applied, by subscription, so
+    /// conditional re-evaluation sees them as written.
+    committed_signal_outputs: BTreeMap<Key, Vec<Event>>,
     /// A fired gateway-owned subscription's payload (#2047 review), keyed by
     /// `(instance, gateway element instance)`, staged by `merge_event_payload`
     /// and consumed by `trigger_event_gateway` later in the same drain, which

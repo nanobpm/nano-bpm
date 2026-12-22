@@ -289,6 +289,7 @@ pub const STATE_FIELD_RULES: &[(&str, FieldRule)] = &[
     ("start_dispatch_ack_latched", FieldRule::Exact),
     ("start_dispatch_watermarks", FieldRule::Exact),
     ("pending_fanouts", FieldRule::Exact),
+    ("staged_signal_outputs", FieldRule::Exact),
     ("fanout_continuations_latched", FieldRule::Exact),
     ("enforcement_policy_latched", FieldRule::Exact),
     ("adhoc_script_tools_latched", FieldRule::Exact),
@@ -1498,6 +1499,7 @@ pub const ENGINE_TYPE_SOURCES: &[&str] = &[
     include_str!("../../src/engine/adhoc.rs"),
     include_str!("../../src/engine/command.rs"),
     include_str!("../../src/engine/install_stage.rs"),
+    include_str!("../../src/engine/signal_output_stage.rs"),
     include_str!("../../src/engine/boundary.rs"),
     include_str!("../../src/bpmn/build.rs"),
     // `NsScopes::by_prefix` (#2794), parser-transient; not serialized, listed

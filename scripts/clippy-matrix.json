@@ -226,6 +226,13 @@
       "trackedIn": null
     },
     {
+      "file": "engine-core/src/engine/signal_output_chunk.rs",
+      "pred": "kani",
+      "count": 1,
+      "reason": "gates the staged signal-output chunk kernel Kani harnesses (signal_output_chunk/kani_proofs.rs), which reference the `kani` crate that only `cargo kani` injects; plain cargo clippy cannot compile them. They are compiled and checked by the non-gating nightly `.github/workflows/kani-nightly.yml` (formal/kani/check.sh).",
+      "trackedIn": 3276
+    },
+    {
       "file": "engine-core/src/engine/exporting_phase.rs",
       "pred": "kani",
       "count": 1,

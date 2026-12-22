@@ -2441,6 +2441,50 @@ pub enum Event {
     },
     /// A chunked fan-out (#2578) finished: removes its pending continuation.
     FanoutContinuationCleared { partition: u64, key: Key },
+    /// One bounded chunk of a signal recipient's output-mapping variable
+    /// writes, STAGED (#3611): a recipient whose mapped output alone exceeds
+    /// [`crate::MAX_FANOUT_EMITTED_BYTES_PER_COMMAND`] journals it across
+    /// commands, and [`Event::SignalOutputCommitted`] applies it atomically.
+    /// The writes are flattened into a token stream
+    /// ([`crate::state::staged_output`]) whose string pieces are bounded, so
+    /// one variable larger than the budget is fragmented too; `tokens` are
+    /// appended to [`crate::state::State::staged_signal_outputs`] at
+    /// `subscription_key`, invisible (not applied, not exported or
+    /// read-modelled) until the commit. `signal_key` is the staging's
+    /// generation. `now_ms` / `rng_state` pin the FEEL environment the
+    /// mappings are evaluated under on every continuation (taken from the
+    /// first chunk). While staged, `instance_key` is halted. `seq` is the
+    /// chunk's position (`0` first). Additive, replay-safe new variant.
+    SignalOutputStaged {
+        instance_key: Key,
+        subscription_key: Key,
+        signal_key: Key,
+        seq: u64,
+        now_ms: u64,
+        rng_state: u64,
+        tokens: Vec<crate::state::StagedToken>,
+    },
+    /// The commit marker of a staged signal recipient output (#3611): the
+    /// tokens staged at `subscription_key` by broadcast `signal_key` are
+    /// decoded and applied NOW, in staged order, as if journaled here, and
+    /// the buffer is removed (lifting the halt). A buffer of another
+    /// broadcast is left alone. A few bytes whatever the output's size.
+    /// Additive, replay-safe new variant.
+    SignalOutputCommitted {
+        instance_key: Key,
+        subscription_key: Key,
+        signal_key: Key,
+    },
+    /// A staged signal recipient output was discarded unapplied (#3611): its
+    /// subscription closed, its instance is being cancelled, or its broadcast
+    /// ended without committing it. Removes broadcast `signal_key`'s buffer
+    /// at `subscription_key`, lifting the halt. Additive, replay-safe new
+    /// variant.
+    SignalOutputStagingCleared {
+        instance_key: Key,
+        subscription_key: Key,
+        signal_key: Key,
+    },
     /// The replay fence of a forced (#3589) teardown continuation (#3558):
     /// written immediately before the `FanoutContinuationRecorded` of a
     /// `CancelInstance { forced: true }`. A pre-#3049 build would silently
@@ -3476,6 +3520,9 @@ impl Event {
     /// after a command settles.
     pub fn instance_key(&self) -> Option<Key> {
         match self {
+            Event::SignalOutputStaged { instance_key, .. }
+            | Event::SignalOutputCommitted { instance_key, .. }
+            | Event::SignalOutputStagingCleared { instance_key, .. } => Some(*instance_key),
             Event::ProcessInstanceCreated { instance_key, .. }
             | Event::CalledProcessSeeded { instance_key, .. }
             | Event::CallReleaseOutputsRetained { instance_key, .. }

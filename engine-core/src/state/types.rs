@@ -2584,6 +2584,29 @@ pub struct AwaitingAck {
     pub delivery_key: Key,
 }
 
+/// A signal recipient's output-mapping variable writes staged across
+/// commands (#3611, [`State::staged_signal_outputs`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub struct StagedSignalOutput {
+    /// The halted recipient instance.
+    pub instance_key: Key,
+    /// The broadcast delivering it: the staging's generation. A commit or
+    /// clear of another broadcast never touches this buffer.
+    pub signal_key: Key,
+    /// Chunks staged so far (the next chunk's `seq`).
+    pub chunks: u64,
+    /// The pinned FEEL clock every continuation evaluates the recipient's
+    /// output mappings under, so `now()`/`today()` give the staged result
+    /// again (the first chunk's command's).
+    pub now_ms: u64,
+    /// The pinned FEEL random stream (`random number()`, `uuid()`), as at
+    /// the first chunk's evaluation.
+    pub rng_state: u64,
+    /// The staged token stream ([`crate::state::staged_output`]), in order.
+    pub tokens: Vec<StagedToken>,
+}
+
 /// A fan-out command that has processed a chunk and has more to do (#2578):
 /// durable engine state, written by [`crate::Event::FanoutContinuationRecorded`]
 /// and removed by [`crate::Event::FanoutContinuationCleared`], so it survives
@@ -4060,6 +4083,18 @@ pub struct State {
         serde(default, skip_serializing_if = "SharedMap::is_empty")
     )]
     pub pending_fanouts: SharedMap<Key, FanoutContinuation>,
+    /// Signal recipient outputs staged across commands (#3611), keyed by
+    /// the recipient's subscription key: written by
+    /// [`crate::Event::SignalOutputStaged`], applied and removed by
+    /// [`crate::Event::SignalOutputCommitted`], discarded by
+    /// [`crate::Event::SignalOutputStagingCleared`]. An instance with an
+    /// entry here is halted. Additive (`serde(default)`): older snapshots
+    /// have none.
+    #[cfg_attr(
+        feature = "serde",
+        serde(default, skip_serializing_if = "SharedMap::is_empty")
+    )]
+    pub staged_signal_outputs: SharedMap<Key, StagedSignalOutput>,
     /// Whether this partition has EVER recorded a chunked fan-out
     /// continuation (#2660): set by applying
     /// [`crate::Event::FanoutContinuationRecorded`], never cleared (sticky
@@ -7234,4 +7269,30 @@ pub(crate) fn index_scope_teardown(
             }
         }
     }
+}
+
+/// One token of a staged output stream (see [`crate::state::staged_output`]).
+#[derive(Clone, Debug, PartialEq, Eq)]
+#[cfg_attr(feature = "serde", derive(serde::Serialize, serde::Deserialize))]
+pub enum StagedToken {
+    /// Starts one variable record: a `VariablesUpdated` of `instance_key`
+    /// when `scope_key` is `None`, else a `ScopedVariablesUpdated`. The
+    /// variable name (a string) and its value follow.
+    Record {
+        instance_key: Key,
+        scope_key: Option<Key>,
+    },
+    /// Starts a string: a variable name, a context key or a string value.
+    Str(String),
+    /// Continues the string the previous token started.
+    StrMore(String),
+    /// A value that is neither a string, a list nor a context.
+    Scalar(Value),
+    /// Starts a list; its items follow until [`StagedToken::End`].
+    ListStart,
+    /// Starts a context; its `(key, value)` entries follow until
+    /// [`StagedToken::End`].
+    MapStart,
+    /// Ends the innermost open list or context.
+    End,
 }

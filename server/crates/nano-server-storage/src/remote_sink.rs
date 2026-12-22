@@ -884,7 +884,12 @@ impl ProjectionSink for RemoteSink {
         self.index.outcome_published();
     }
 
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+        // #3611: the remote target keeps no journal cursor here; its watermark
+        // advances by acknowledged event count, and the in-flight index is
+        // idempotent, so the batch is shipped whole. `base` only matters to a
+        // position-keeping sink (the local store of a tee).
+        let _ = base;
         // Engine-facing outcome first: this drives terminal eviction and the
         // in-flight gauge, and must be exact and synchronous regardless of the
         // remote target's state.
@@ -935,12 +940,12 @@ impl TeeSink {
 }
 
 impl ProjectionSink for TeeSink {
-    fn export(&self, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
+    fn export_at(&self, base: Option<u64>, events: &[&Event]) -> anyhow::Result<ExportOutcome> {
         // Local is authoritative: its result is what the engine acts on, and a
         // local failure must surface (retried by the exporter loop) so the
         // never-drop-a-batch invariant holds for the canonical read model. Only
         // mirror to the remote once the local projection succeeded.
-        let outcome = self.local.export(events)?;
+        let outcome = self.local.export_at(base, events)?;
         match serialize_chunks(events, max_body_bytes()) {
             Ok(chunks) => {
                 for (chunk, _) in chunks {
@@ -1110,7 +1115,9 @@ mod tests {
             inflight_delta: 0,
         };
         for chunk in tail.chunks(window) {
-            let o = sink.export(&chunk.iter().collect::<Vec<_>>()).unwrap();
+            let o = sink
+                .export_at(None, &chunk.iter().collect::<Vec<_>>())
+                .unwrap();
             total.inflight_delta += o.inflight_delta;
             total.terminal_keys.extend(o.terminal_keys);
         }
@@ -1129,7 +1136,7 @@ mod tests {
         let transport = Arc::new(HoldingTransport::default());
         let sink = RemoteSink::new(0, store.clone(), transport.clone());
         for e in journal {
-            sink.export(&[e]).unwrap();
+            sink.export_at(None, &[e]).unwrap();
         }
         let held = std::mem::take(&mut *transport.held.lock().unwrap());
         for (i, ack) in held.into_iter().enumerate() {
@@ -1310,7 +1317,7 @@ mod tests {
         let store = Arc::new(ReadStore::open(None).expect("open in-memory store"));
         let sink = RemoteSink::new(0, store, Arc::new(NullTransport::default()));
         let c = created(4);
-        sink.export(&[&c]).expect("export");
+        sink.export_at(None, &[&c]).expect("export");
         assert!(sink.index_handle().candidates().is_empty());
         sink.outcome_published();
         assert_eq!(sink.index_handle().candidates(), vec![4]);
@@ -1607,7 +1614,7 @@ mod tests {
         let start = store.exported_position();
         let evs = [created(1), created(2), completed(1)];
         let refs: Vec<&Event> = evs.iter().collect();
-        let o = sink.export(&refs).expect("remote export");
+        let o = sink.export_at(None, &refs).expect("remote export");
         assert_eq!(o.inflight_delta, 1);
         assert_eq!(o.terminal_keys, vec![1]);
         // Watermark advanced by event count; one batch shipped to transport.
@@ -1637,8 +1644,8 @@ mod tests {
         let start = store.exported_position();
         let a = [created(1), created(2)];
         let b = [completed(1)];
-        sink.export(&a.iter().collect::<Vec<_>>()).unwrap();
-        sink.export(&b.iter().collect::<Vec<_>>()).unwrap();
+        sink.export_at(None, &a.iter().collect::<Vec<_>>()).unwrap();
+        sink.export_at(None, &b.iter().collect::<Vec<_>>()).unwrap();
         assert_eq!(store.exported_position(), start, "nothing acked yet");
         assert_eq!(sink.unacked_batches(), 2);
         let mut held = std::mem::take(&mut *transport.held.lock().unwrap());
@@ -1782,12 +1789,31 @@ mod tests {
         );
         let evs = [created(5)];
         let refs: Vec<&Event> = evs.iter().collect();
-        let o = tee.export(&refs).expect("tee export");
+        let o = tee.export_at(None, &refs).expect("tee export");
         assert_eq!(o.inflight_delta, 1);
         // Local projected (watermark advanced exactly once — no double count).
         assert_eq!(local.exported_position(), 1);
         // Batch mirrored to the transport exactly once.
         assert_eq!(transport.dropped(), 1);
+    }
+
+    /// #3611: the tee hands the batch's journal position to its local store,
+    /// so a re-shipped overlapping prefix is skipped there and the local
+    /// cursor does not move past journal events that were never delivered.
+    #[test]
+    fn tee_passes_the_batch_position_to_the_local_store() {
+        let local = Arc::new(ReadStore::open(None).unwrap());
+        let transport = Arc::new(NullTransport::default());
+        let tee = TeeSink::new(
+            0,
+            local.clone() as Arc<dyn ProjectionSink>,
+            transport.clone(),
+        );
+        let evs = [created(5), created(6)];
+        let refs: Vec<&Event> = evs.iter().collect();
+        tee.export_at(Some(0), &refs).expect("tee export");
+        tee.export_at(Some(0), &refs).expect("overlap re-export");
+        assert_eq!(local.exported_position(), 2, "the overlap is skipped");
     }
 
     #[test]
