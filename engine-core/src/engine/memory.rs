@@ -58,6 +58,12 @@ impl Engine {
         if !snapshot.state.pending_fanouts.is_empty() {
             snapshot.state.fanout_continuations_latched = true;
         }
+        // #4052 review: a snapshot written by #3611 before the sticky latch
+        // existed can hold staged signal outputs without it; latch it from
+        // that evidence before a commit or clear can erase it.
+        if !snapshot.state.staged_signal_outputs.is_empty() {
+            snapshot.state.signal_output_staging_latched = true;
+        }
         // #3927 review: a snapshot written before the sticky latch existed
         // can hold id-bearing subscriptions without it; latch it from that
         // evidence before evicting the last one can erase it.
@@ -1877,8 +1883,15 @@ impl State {
             self.enforcement_policy_fenced,
             self.config_distribution_required(),
             self.scope_teardown_staged,
-            self.signal_output_staging_latched,
+            self.signal_output_staging_required(),
         )
+    }
+
+    /// Whether this state depends on `signal-output-staging-v1` (#4052):
+    /// the sticky latch, or staged outputs a pre-latch (#3611) snapshot
+    /// carried without it. A reader without the capability drops them.
+    pub fn signal_output_staging_required(&self) -> bool {
+        self.signal_output_staging_latched || !self.staged_signal_outputs.is_empty()
     }
 
     /// Whether this state depends on revisioned configuration distribution

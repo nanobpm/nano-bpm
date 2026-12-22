@@ -424,7 +424,7 @@ impl Engine {
     /// `signal-output-staging-v1` (#4052): a `SignalOutputStaged` was ever
     /// journaled here, which a pre-#3611 peer cannot decode. One-way.
     pub fn signal_output_staging_required(&self) -> bool {
-        self.state.signal_output_staging_latched
+        self.state.signal_output_staging_required()
     }
 
     /// Whether the next command stages scope-teardown announcements (see

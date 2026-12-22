@@ -1480,7 +1480,7 @@ fn the_staging_latch_survives_snapshot_and_replay() {
     assert!(!engine.signal_output_staging_required());
     let first = engine.apply_command(broadcast()).unwrap();
     assert!(
-        count(&[first.clone()], |e| matches!(
+        count(std::slice::from_ref(&first), |e| matches!(
             e,
             Event::SignalOutputStaged { .. }
         )) > 0
@@ -1524,4 +1524,36 @@ fn the_staging_latch_survives_snapshot_and_replay() {
     let mut commands = vec![out];
     continue_all(&mut restored, &mut commands);
     assert!(count(&commands, |e| matches!(e, Event::SignalOutputStaged { .. })) > 0);
+}
+
+/// #4052 review red/green: a snapshot written by #3611 before the sticky
+/// latch existed holds staged outputs with the latch absent (false). It
+/// must still require the capability, select the current snapshot format,
+/// and stay latched after the staging commits and erases the evidence.
+#[test]
+fn a_pre_latch_snapshot_with_staged_outputs_backfills_the_latch() {
+    let (mut engine, _ik) = engine_with(BUDGET);
+    engine.apply_command(broadcast()).unwrap();
+    assert!(!engine.state().staged_signal_outputs.is_empty());
+    let mut snapshot = engine.snapshot();
+    snapshot.state.signal_output_staging_latched = false;
+    // Before restoration the evidence alone already selects the format.
+    assert!(snapshot.state.signal_output_staging_required());
+    assert_eq!(
+        snapshot.state.snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
+    let mut restored = Engine::from_snapshot(snapshot);
+    assert!(restored.state().signal_output_staging_latched, "backfilled");
+    let mut commands = Vec::new();
+    continue_all(&mut restored, &mut commands);
+    assert!(restored.state().staged_signal_outputs.is_empty());
+    assert!(
+        restored.signal_output_staging_required(),
+        "outlives the commit"
+    );
+    assert_eq!(
+        restored.state().snapshot_format_version(),
+        crate::SNAPSHOT_FORMAT_VERSION
+    );
 }

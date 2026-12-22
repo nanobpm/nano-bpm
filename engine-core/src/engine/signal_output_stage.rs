@@ -280,7 +280,7 @@ impl Engine {
         // envelope bit or once the partition already latched it; otherwise
         // the recipient is delivered whole, as the previous release.
         let staging_enabled =
-            self.signal_output_staging || self.state.signal_output_staging_latched;
+            self.signal_output_staging || self.state.signal_output_staging_required();
         let plan = if staging_enabled {
             self.signal_output_stage_plan(subscription_key, &pending.variables, pinned)
         } else {
