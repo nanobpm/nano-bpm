@@ -433,9 +433,7 @@ impl IdentityCommand {
             IdentityCommand::RemoveMember(_) => "remove_member",
             IdentityCommand::Initialize(_) => "initialize_identity",
             IdentityCommand::SetEnforcementPolicy(_) => "set_enforcement_policy",
-            IdentityCommand::SetEnforcementPolicyGuarded { .. } => {
-                "set_enforcement_policy_guarded"
-            }
+            IdentityCommand::SetEnforcementPolicyGuarded { .. } => "set_enforcement_policy_guarded",
         }
     }
 

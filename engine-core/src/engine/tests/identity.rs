@@ -1754,7 +1754,6 @@ mod enforcement_policy {
 
     /// Grants `owner` every permission on authorizations: an administrator.
     fn grant_admin(engine: &mut Engine, owner_type: OwnerType, owner: &str) -> Key {
-        let perms: Vec<P> = R::Authorization.supported().iter().copied().collect();
         auth_key(&ok(
             engine,
             IdentityCommand::CreateAuthorization(spec(
@@ -1762,7 +1761,7 @@ mod enforcement_policy {
                 owner,
                 R::Authorization,
                 ResourceMatcher::Any,
-                &perms,
+                R::Authorization.supported(),
             )),
         ))
     }

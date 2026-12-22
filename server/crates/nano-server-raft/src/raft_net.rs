@@ -938,15 +938,15 @@ pub fn required_features_for_with(
     use nano_falcon_protocol::cluster_join::{
         FEATURE_ADHOC_SCRIPT_TOOLS, FEATURE_ADHOC_TOOL_BOUNDARIES,
         FEATURE_AUTHZ_ENFORCEMENT_POLICY, FEATURE_AUTHZ_ENFORCEMENT_POLICY_ENFORCE,
-        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE, FEATURE_BOUNDARY_CANCELING_LISTENERS,
-        FEATURE_CALLER_ATTRIBUTION, FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES,
-        FEATURE_CONFIG_DISTRIBUTION, FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER,
-        FEATURE_DEPLOYMENT_INSTALL_FRAGMENT, FEATURE_DEPLOYMENT_REUSED_DEFINITION,
-        FEATURE_EVENT_GATEWAY_RUNTIME, FEATURE_EXPORTING_CONTROL, FEATURE_EXPORTING_REVISION,
-        FEATURE_EXPORTING_SOFT_PAUSE, FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS,
-        FEATURE_FANOUT_BYTE_BOUNDS, FEATURE_FANOUT_TEARDOWN_CONTINUATIONS,
-        FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY, FEATURE_IDENTITY_REVISION,
-        FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
+        FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE, FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD,
+        FEATURE_BOUNDARY_CANCELING_LISTENERS, FEATURE_CALLER_ATTRIBUTION,
+        FEATURE_CANCEL_SUSPENDED_INSTANCE, FEATURE_CLUSTER_VARIABLES, FEATURE_CONFIG_DISTRIBUTION,
+        FEATURE_DEPLOYMENT_INSTALL_COMMIT_MARKER, FEATURE_DEPLOYMENT_INSTALL_FRAGMENT,
+        FEATURE_DEPLOYMENT_REUSED_DEFINITION, FEATURE_EVENT_GATEWAY_RUNTIME,
+        FEATURE_EXPORTING_CONTROL, FEATURE_EXPORTING_REVISION, FEATURE_EXPORTING_SOFT_PAUSE,
+        FEATURE_FAIL_JOB_VARIABLES, FEATURE_FANOUT_BOUNDS, FEATURE_FANOUT_BYTE_BOUNDS,
+        FEATURE_FANOUT_TEARDOWN_CONTINUATIONS, FEATURE_GLOBAL_LISTENERS, FEATURE_IDENTITY,
+        FEATURE_IDENTITY_REVISION, FEATURE_MESSAGE_BUFFERING, FEATURE_MESSAGE_CORRELATION_ACK,
         FEATURE_MESSAGE_CORRELATION_ACK_V2, FEATURE_MESSAGE_CORRELATION_AUTHZ,
         FEATURE_PROCESS_INSTANCE_HISTORY_DELETION, FEATURE_RECEIVE_TASK,
         FEATURE_REPLICATED_LENIENT_COMPLETION, FEATURE_RESOURCE_DELETION,
@@ -1165,6 +1165,18 @@ pub fn required_features_for_with(
                 && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE)
             {
                 required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY_FENCE);
+            }
+            // #4091: the guarded policy command is undecodable on a peer
+            // without it.
+            if matches!(
+                item.command,
+                Command::Identity {
+                    command: nanobpmn_engine_core::identity::IdentityCommand::SetEnforcementPolicyGuarded { .. },
+                    ..
+                }
+            ) && !required.contains(&FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD)
+            {
+                required.push(FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD);
             }
             // #2803: identity revisions (a stamping command, or an install
             // carrying a stamped record) are dropped by a peer without them.
@@ -2890,6 +2902,23 @@ mod codec_tests {
                 assert_eq!(
                     required_features_for(&req(vec![entry(Command::FenceEnforcementPolicy)])),
                     vec![EPF]
+                );
+                // #4091: the guarded policy command also needs a peer that
+                // decodes it.
+                assert_eq!(
+                    required_features_for(&req(vec![entry(Command::Identity {
+                        command: IdentityCommand::SetEnforcementPolicyGuarded {
+                            policy,
+                            forwarded_claims: vec!["dept".into()],
+                        },
+                        local_users_enabled: false,
+                        stamp_revisions: false,
+                    })])),
+                    vec![
+                        ID,
+                        EPE,
+                        nano_falcon_protocol::cluster_join::FEATURE_AUTHZ_ENFORCEMENT_POLICY_GUARD
+                    ]
                 );
                 assert!(
                     !required_features_for(&req(vec![entry(install(
