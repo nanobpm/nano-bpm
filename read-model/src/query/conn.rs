@@ -185,6 +185,12 @@ impl ReadStore {
 pub type ResidualFn<'a> =
     dyn FnMut(&Connection, i64, &[super::Predicate]) -> Result<bool, ReadModelError> + 'a;
 
+/// Batched residual callback for [`super::select_page_batched`]: decides the
+/// residual predicates for a batch of candidate keys, one verdict per key in
+/// key-slice order.
+pub type BatchResidualFn<'a> =
+    dyn FnMut(&Connection, &[i64], &[super::Predicate]) -> Result<Vec<bool>, ReadModelError> + 'a;
+
 impl ReadStore {
     /// Phase 1 of a search (ADR 0073) on this store: the page's keys, in sort
     /// order, under `opts`' row budget. The shared search pipelines reach it

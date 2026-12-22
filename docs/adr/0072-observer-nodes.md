@@ -70,11 +70,125 @@ divergence fail-stop, and hosted fresh on boot) depends on the node's **voting r
 replication mode: an observer is a non-voting learner in both modes, so it always resyncs from the
 leader, like a `leader-durable` follower. Only a `quorum` voter must resume its durable log.
 
+### Manual promotion for disaster recovery
+
+When every voter is lost, an operator can promote an observer to the sole voter of every
+partition (https://github.com/nanobpm/nano-bpm/issues/3590). It is an admin command, **never
+automatic**: failover, reclaim and hand-off still iterate the replica set only, so an observer
+never promotes itself.
+
+- **Command.** `POST /debug/cluster/promote-observer?generation=<N>` on the observer (behind the same
+  authentication as every other route), or the CLI
+  `nanobpm-gateway-rest-server cluster promote-observer --generation <N> [--url <observer base URL>]`, which posts
+  to it (sending `NANOBPM_API_TOKEN` as a bearer token when set). The response lists, per
+  partition, the promotion epoch, whether the observer now leads it, and `appliedIndex`: the last
+  entry of the lost lineage the observer had applied, i.e. the recovery point.
+- **Recovery generation.** The operator must supply the generation; it is never defaulted or
+  derived (a request without a positive one is refused, 400, with how to choose it). Generation
+  `N` promotes at epoch `N * 2^32` (`fence::recovery_epoch`). Two observers that last saw the
+  same epoch cannot tell their recoveries apart locally, so a derived epoch could tie and the
+  lower node id would win, leaving the later recovery unable to fence the earlier one. The
+  operator therefore gives every promotion a generation higher than every earlier one in the
+  cluster; the highest wins. A generation whose epoch does not supersede the register the
+  observer already saw is refused (409) before anything changes, naming the minimum. A repeated
+  request with the same generation returns the completed report while that promotion is still
+  live; once a promoted lineage's core has shut down (it is not rebuilt as a receiver) the
+  operator re-runs the command with a higher generation.
+- **Liveness probe.** A voter that answers the observer's handshake and refuses the link
+  (version, observer-set or required-feature mismatch, an HTTP rejection) is alive, so it counts
+  as reachable and refuses the promotion. Only a voter that does not answer counts as lost.
+- **Refusal.** One pure kernel (`nano_server_runtime::observer_promotion::decide_promotion`)
+  decides. The request is refused (409) on a node that is not an observer, and while **any**
+  voter is reachable: a reachable voter means the voting cluster can still recover itself, and a
+  second lineage beside it would be a split brain.
+- **All-or-nothing.** Before any lineage changes, a preflight
+  (`observer_promotion::preflight_partitions`) refuses the request (409) if the observer hosts no
+  replica of some partition, or its replica is divergence-latched. Then every partition is
+  promoted **locally** first, without telling any peer: a staged lineage is hidden from solicit
+  answers and learner reconciliation until every partition succeeds. If one fails, every partition touched so
+  far is rolled back to a leaderless receiver, the request answers 500 naming the failed
+  partition, and nothing was announced; the operator retries. Only when every partition is
+  promoted is each one announced and its members re-added. After a rollback, a retry reports
+  `appliedIndex` as unknown (the engine state is kept, the lost lineage's index is not).
+- **Lineage.** For each partition the observer forms a fresh single-voter group on its applied
+  state, at the generation's epoch, exactly as a `leader-durable` failover does
+  (`promote_partition`), in both replication modes. `change_voters_to` on the old group is not
+  usable: it needs a commit by a voter quorum, and the precondition is that no voter answers.
+- **Fencing.** The promotion is announced at its epoch, and a fence loop on the promoted observer
+  re-adds every member missing from the fresh group through the step-down barrier for as long as
+  it leads at that epoch. A returning voter therefore adopts the higher epoch and rebuilds as a
+  **receiver** of the promoted lineage, discarding its own log, instead of re-forming the old group.
+- **Serving.** A published promotion is served: the promoted observer takes creates, activates
+  jobs and fires timers on the partitions it leads. The observer serving fence
+  (`node_may_serve_led_partition`) admits exactly that lineage, through the one predicate
+  `published_manual_promotion` (an observer whose promotion register names it leader, with a
+  lineage no longer staged). A staged lineage and a stale voting membership stay fenced. The
+  observer reconciliation loop keys on the same predicate and never demotes such a leader:
+  handing voting back to returning voters is an operator action.
+- **No automatic path undoes a promotion.** Every automatic path that can move, reclaim or hand
+  off leadership checks one guard, `partition_led_by_live_promoted_observer` ("this partition is
+  led by a live, manually promoted observer"): the observer reconciliation loop, the
+  `leader-durable` recovery tick on a returning owner (neither a reclaim self-promote nor a
+  hand-off request), and the acceptance side of a hand-off request (`handle_handoff_request`), so
+  a request from an older or unaware node is refused too. On the leader the guard is
+  `published_manual_promotion`; on any other node it holds when the partition's leader (the Raft
+  leader, else the promotion register's named leader) is a configured observer that is **live**.
+  Live means its link can be dialled (`peer_reachable`); a promoted observer whose link cannot be
+  dialled counts as **dead**, and the existing `leader-durable` recovery takes the partition over
+  as for any lost leader. This slice has no operator hand-back command: voting stays with the
+  promoted observer until the operator re-forms the cluster
+  (https://github.com/nanobpm/nano-bpm/issues/4104).
+- **Data-loss bound.** Every entry the voters committed that the observer had not yet applied
+  when they were lost is gone: the partition recovers up to `appliedIndex`, and nothing after it.
+  The bound is the observer's replication lag at the moment of the disaster (a lost completion
+  redelivers; a lost create was acknowledged to its producer and is not recovered). Entries the
+  returning voters still hold past that point are discarded when they rejoin as receivers.
+- **Operating limits.** This first slice is a minimal, fail-closed promotion. Read these limits
+  before using it; take a backup of the promoted node first.
+  - **Restart behaviour.** Do not restart the promoted observer or the returning voters after a
+    promotion. The promoted lineage's Raft log is volatile, so a restart of the promoted observer
+    loses the recovered state and later writes and boots it as an observer again
+    (https://github.com/nanobpm/nano-bpm/issues/3703). A returning voter keeps its adopted
+    receiver lineage only in memory, so another restart can let the old voters re-form their
+    quorum beside the promoted observer (https://github.com/nanobpm/nano-bpm/issues/3704). If a
+    promoted lineage's Raft core shuts down, it is not rebuilt; re-run the command with a higher
+    generation.
+  - **Reseeding of receivers.** A receiver rebuilt empty (its engine died or was fenced) is
+    marked unseeded and the preflight refuses to promote it until a leader reseeds it. The mark
+    clears once the rebuilt member applies any entry from a leader; that entry is not yet
+    required to come from an authoritative baseline (a snapshot or the full log), so the check is
+    a guard, not a proof of completeness (https://github.com/nanobpm/nano-bpm/issues/3774). After a
+    manual promotion, `announce_promoted_partition` calls `ensure_promotion_seed_snapshot`, which
+    snapshots the seeded engine and purges the log up to it, and `add_learner_through_stepdown`
+    refuses to add a returning voter as a learner until that snapshot and compaction have
+    succeeded, so a returning voter is always rebuilt from the recovery point
+    (https://github.com/nanobpm/nano-bpm/issues/3689). If the compaction keeps failing, the
+    promoted observer still serves writes, but returning voters stay out of the group: the log
+    warns `partition <p> has not snapshotted its seeded engine ... deferring learner admission to
+    the recovery tick` and every recovery tick retries. The operator fixes the cause (usually
+    disk space or I/O on the promoted node); the voters then rejoin on the next tick.
+  - **Returning voters.** A returning voter adopts the higher epoch and rebuilds as a receiver of
+    the promoted lineage, discarding its own log and every entry past `appliedIndex`. Its
+    adoption is recorded per `(epoch, leader)`, not yet bound to the live receiver member, so a
+    receiver that is later rebuilt is still reported as adopted until the fence loop re-adds it
+    (https://github.com/nanobpm/nano-bpm/issues/3773).
+  - **One promotion at a time, per observer.** A node-wide guard serializes requests on one
+    observer, and each partition is staged under its own rebuild lock. There is no single lock
+    held across every partition from staging to publish, and nothing coordinates two observers:
+    the operator must promote one observer only, with a generation higher than any earlier one
+    (https://github.com/nanobpm/nano-bpm/issues/3772).
+  - **Authentication.** The command is protected by the shared route authentication only; restrict
+    who can reach the observer's admin routes.
+- **Test.** `clustered_startup_tests::observer_rf3::manual_observer_promotion_recovers_every_partition_after_losing_all_voters`:
+  3 voters + 1 observer, promotion refused on a voter and while voters are reachable, then every
+  voter is killed, an injected failure on the last partition rolls the others back, the retry
+  promotes the observer and every partition recovers its applied state and
+  takes writes. It then creates, activates a job and fires a timer through the normal server
+  paths, and a returning voter rejoins as a learner while the production reconciliation loop
+  runs, without being handed voting back.
+
 ### Not in this decision's first slice
 
-- **Manual promotion** for disaster recovery, and its documented data-loss bound (entries committed
-  by the voters but not yet applied on the observer):
-  https://github.com/nanobpm/nano-bpm/issues/3590. Promotion is never automatic.
 - **Lag per observer and partition** in metrics and the console topology:
   https://github.com/nanobpm/nano-bpm/issues/3591.
 

@@ -276,6 +276,56 @@ other value refuses to start). It is separate from
 - Tenant checks are not switched on: command checks supply no target tenant
   yet.
 
+#### The window before enforcement takes effect (#4092)
+
+Setting `enabled = true` asks for enforcement; it does not put it in force.
+Until the policy has committed on partition 0 **and** reached a partition,
+that partition does not check commands, which is how it behaves with the
+setting off. Every client write accepted in that window runs unchecked. The
+window can be long: it lasts while no administrator exists (the reconcile
+refuses and re-checks), and during a rolling upgrade while an older peer
+does not support the policy.
+
+**Confirming enforcement is in force.** Each node's `/metrics` reports:
+
+| Gauge | Meaning |
+|---|---|
+| `nanobpm_engine_enforcement_requested` | The setting on this node: `-1` unset, `0` false, `1` true. |
+| `nanobpm_engine_enforcement_effective` | `1` once the policy is in force on every partition this node hosts. |
+| `nanobpm_engine_enforcement_strict` | `1` when strict mode is on. |
+
+Enforcement is in force cluster-wide when every node reports
+`nanobpm_engine_enforcement_effective 1`. Requested `1` with effective `0` is
+the window above; the node log says why (`refusing to enable engine
+authorization enforcement: no principal would hold every AUTHORIZATION
+permission`, or `not reconciled yet; retrying` while a peer is upgraded).
+A node that hosts no partition never reports effective.
+
+**Strict mode (optional, off by default).** To refuse writes rather than run
+them unchecked:
+
+```toml
+[security.engine-enforcement]
+enabled = true
+strict = true
+```
+
+or `NANOBPMN_ENGINE_AUTHORIZATION_ENFORCEMENT_STRICT=true` (needs
+`enabled = true`; otherwise the node refuses to start). While the policy is
+not in force on every partition the node hosts, the node refuses ordinary
+client writes, REST and Falcon, with a retryable `503` (`Retry-After`). These
+still pass, so enforcement can always be switched on:
+
+- identity set-up: users and authentication, roles and mapping rules,
+  groups, tenants and authorizations (create the administrator this way);
+- reads, including `POST …/search` queries;
+- operator actions on the node (`/v2/clock`, backups, …) and the console;
+- intra-cluster traffic (`/cluster`, the cluster Falcon channel) and
+  engine-generated work.
+
+Once the node observes the policy in force it admits writes for good: the
+policy only rolls forward.
+
 **Before enabling it:**
 
 1. Make sure identity is initialized with at least one administrator

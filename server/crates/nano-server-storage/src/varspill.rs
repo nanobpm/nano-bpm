@@ -59,11 +59,12 @@ use std::sync::mpsc::Receiver;
 use std::sync::mpsc::{Sender, SyncSender, TrySendError, channel, sync_channel};
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use nanobpmn_engine_core::{InstanceSnapshot, Key, Value};
 use rusqlite::{Connection, OptionalExtension, params};
 
+use crate::reclaim_pace;
 use crate::sqlite_space::{
     enable_incremental_auto_vacuum, freelist_bytes, page_stats, reclaim_freelist_step,
 };
@@ -134,11 +135,12 @@ fn forget_queue_cap() -> usize {
         .unwrap_or(256)
 }
 
-/// Pages reclaimed per bounded background pass (~256 MiB at a 4 KiB page). Small
+/// Pages reclaimed per bounded background pass (~32 MiB at a 4 KiB page). Small
 /// enough that a pass holds the connection lock only briefly (so resuming load
-/// preempts a drain), large enough to clear even a 100 GB post-spike freelist within
-/// a couple of minutes of idle.
-const RECLAIM_CHUNK_PAGES: u32 = 65_536;
+/// preempts a drain). Throughput is bounded by [`crate::reclaim_pace`], which rests
+/// the thread between passes so reclaim never takes more than a fixed share of a
+/// core and backs off when a pass makes no progress (#4048).
+const RECLAIM_CHUNK_PAGES: u32 = 8_192;
 
 /// Keys deleted per background-forget transaction. Small enough that the
 /// forget worker holds the connection lock only briefly per commit, so it
@@ -920,6 +922,7 @@ impl VarSpillStore {
                 Arc::clone(&activity),
                 reclaim_threshold_bytes,
                 idle_ms,
+                reclaim_pace::DEFAULT_PACE,
             ))
         } else {
             None
@@ -981,6 +984,7 @@ impl VarSpillStore {
         activity: Arc<AtomicU64>,
         threshold_bytes: u64,
         idle_ms: u64,
+        pace: reclaim_pace::PaceConfig,
     ) -> ReclaimWorker {
         let stop = Arc::new(AtomicBool::new(false));
         let poll = Duration::from_millis((idle_ms / 2).clamp(100, 1000));
@@ -994,6 +998,7 @@ impl VarSpillStore {
                 .spawn(move || {
                     let mut last_seen = activity.load(Ordering::Relaxed);
                     let mut quiet = 0u32;
+                    let mut unproductive = 0u32;
                     while !stop.load(Ordering::Relaxed) {
                         std::thread::sleep(poll);
                         let now = activity.load(Ordering::Relaxed);
@@ -1015,9 +1020,26 @@ impl VarSpillStore {
                         // worker — matching `delete_keys` and the forget worker. A
                         // silent exit here would stop freelist reclaim while
                         // foreground writes continue (#1366).
-                        let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
-                        if freelist_bytes(&conn) >= threshold_bytes {
-                            let _ = reclaim_freelist_step(&conn, RECLAIM_CHUNK_PAGES);
+                        let started = Instant::now();
+                        let freed = {
+                            let conn = conn.lock().unwrap_or_else(|e| e.into_inner());
+                            if freelist_bytes(&conn) < threshold_bytes {
+                                continue;
+                            }
+                            reclaim_freelist_step(&conn, RECLAIM_CHUNK_PAGES).unwrap_or(0)
+                        };
+                        // Pace the drain (#4048): rest long enough to bound the duty
+                        // cycle, and back off when a pass freed nothing or cost too
+                        // much per MiB, so a huge freelist never pins a core.
+                        let elapsed_ms =
+                            u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+                        let decision =
+                            reclaim_pace::after_pass(pace, elapsed_ms, freed, unproductive);
+                        unproductive = decision.unproductive;
+                        let rest = decision.rest();
+                        let rest_start = Instant::now();
+                        while !stop.load(Ordering::Relaxed) && rest_start.elapsed() < rest {
+                            std::thread::sleep(poll.min(rest.saturating_sub(rest_start.elapsed())));
                         }
                     }
                 })
