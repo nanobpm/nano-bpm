@@ -647,6 +647,35 @@ async fn observer_catches_up(nodes: &[ServerImpl], leader: &ServerImpl, p: u64) 
         .applied_index_at_least(idx, "the observer applies the leader's log")
         .await
         .unwrap_or_else(|e| panic!("observer p{p} up to {idx:?}: {e}"));
+    assert_replica_state_matches(leader, &nodes[OBSERVER as usize], p).await;
+}
+
+/// The replica-state fingerprint compared by [`assert_replica_state_matches`]:
+/// the keys of every live instance and job of partition `p`.
+async fn replica_state_fingerprint(node: &ServerImpl, p: u64) -> (Vec<u64>, Vec<u64>) {
+    node.engine_handle_for(p)
+        .expect("replica engine for p")
+        .with(|j| {
+            let s = j.state();
+            (
+                s.instances.keys().copied().collect(),
+                s.jobs.keys().copied().collect(),
+            )
+        })
+        .await
+}
+
+/// Defect-class guard (#3689): a replica that has applied the leader's log up
+/// to the leader's last index must hold the leader's state. An equal applied
+/// `LogId` over a different state is a silent divergence (a member that
+/// missed an intermediate lineage and replayed only the new one).
+async fn assert_replica_state_matches(leader: &ServerImpl, replica: &ServerImpl, p: u64) {
+    let want = replica_state_fingerprint(leader, p).await;
+    let got = replica_state_fingerprint(replica, p).await;
+    assert_eq!(
+        got, want,
+        "p{p}: the replica applied the leader's log but its state differs from the leader's"
+    );
 }
 
 /// Mixed-version rolling upgrade (ADR 0072): a pre-#3577 peer sends no
@@ -971,13 +1000,13 @@ async fn leader_durable_reclaim_while_observer_disconnected_readds_it() {
     );
     assert!(!observer_is_voter(&nodes[0], 0));
     observer_catches_up(&nodes, &nodes[0], 0).await;
-    // The observer is on the reclaimed lineage and holds the write committed
-    // after the reclaim. Its replica does NOT yet hold the failover-lineage
-    // write it missed while disconnected: #3689 tracks that divergence
-    // (leader-durable, not observer-specific). Its fix tightens this to 3.
-    assert!(
-        obs_jobs(observer, 0).await >= 2,
-        "the observer applies the reclaimed lineage"
+    // The observer is on the reclaimed lineage and holds every write: the
+    // pre-outage one, the failover-lineage one it missed while disconnected
+    // (installed from the promoter's snapshot, #3689) and the post-reclaim one.
+    assert_eq!(
+        obs_jobs(observer, 0).await,
+        3,
+        "the observer holds the full state, including the missed failover lineage"
     );
     shutdown_cluster(&nodes, handles).await;
 }
