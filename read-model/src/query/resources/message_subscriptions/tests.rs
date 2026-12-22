@@ -487,3 +487,108 @@ fn instance_scoped_history_excludes_start_correlations_before_the_budget() {
         Ok(())
     });
 }
+
+#[test]
+fn open_subscription_keys_returns_only_open_keys() {
+    with_seeded(|c| {
+        let open: std::collections::HashSet<u64> = (0..N).map(|i| (1000 + i) as u64).collect();
+        let probe: Vec<u64> = vec![1000, 1001, 999, 5000, (-7i64) as u64];
+        let got = open_subscription_keys(c, &probe)?;
+        let want: std::collections::HashSet<u64> =
+            probe.iter().copied().filter(|k| open.contains(k)).collect();
+        assert_eq!(got, want);
+        assert!(open_subscription_keys(c, &[])?.is_empty());
+        Ok(())
+    });
+}
+
+fn seed_start_subscriptions(c: &Connection) -> Result<(), ReadModelError> {
+    for i in 0..5i64 {
+        c.execute(
+            "INSERT INTO process_definitions (key, process_id, version, name) \
+             VALUES (?1, ?2, ?3, NULL)",
+            rusqlite::params![100 + i, format!("p{}", i % 2), i + 1],
+        )?;
+        c.execute(
+            "INSERT INTO message_start_subscriptions (message_name, process_definition_key, \
+             process_id, start_element_id) VALUES (?1, ?2, ?3, 'start')",
+            rusqlite::params![format!("start{i}"), 100 + i, format!("p{}", i % 2)],
+        )?;
+    }
+    Ok(())
+}
+
+#[test]
+fn start_subscriptions_push_the_message_name_and_honour_the_budget() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            assert_eq!(message_start_subscriptions(c, None, 5)?.len(), 5);
+            assert!(matches!(
+                message_start_subscriptions(c, None, 4),
+                Err(ReadModelError::RowBudgetExceeded { budget: 4 })
+            ));
+            let names = vec!["start1".to_string(), "start3".into(), "absent".into()];
+            let mut got: Vec<String> = message_start_subscriptions(c, Some(&names), 2)?
+                .into_iter()
+                .map(|r| r.message_name)
+                .collect();
+            got.sort();
+            assert_eq!(got, ["start1", "start3"]);
+            assert!(message_start_subscriptions(c, Some(&[]), 0)?.is_empty());
+            let plan = crate::query::read::explain(
+                c,
+                "SELECT message_name FROM message_start_subscriptions \
+                 WHERE message_name IN (?, ?) LIMIT ?",
+                &[
+                    Value::Text("start1".into()),
+                    Value::Text("start3".into()),
+                    Value::Int(3),
+                ],
+            )?;
+            assert!(
+                !plan_scans(&plan, "message_start_subscriptions"),
+                "message-name read must be keyed: {plan:?}"
+            );
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn process_definitions_by_keys_returns_only_the_referenced_definitions() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            let mut got = process_definitions_by_keys(c, &[100, 102, 104, 999])?;
+            got.sort_by_key(|d| d.key);
+            let keys: Vec<u64> = got.iter().map(|d| d.key).collect();
+            assert_eq!(keys, [100, 102, 104]);
+            // `p0` has versions 1, 3, 5: only key 104 (v5) is the latest.
+            let latest: Vec<bool> = got.iter().map(|d| d.is_latest).collect();
+            assert_eq!(latest, [false, false, true]);
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// Duplicate keys or names that straddle a `FETCH_CHUNK` boundary must not
+/// select the same row in two chunks (duplicate results, inflated totals,
+/// a false budget overrun).
+#[test]
+fn chunked_reads_return_each_row_once_for_duplicates_across_chunks() {
+    let store = ReadStore::open(None).unwrap();
+    store
+        .with_read_conn(|c| {
+            seed_start_subscriptions(c)?;
+            let names = vec!["start1".to_string(); FETCH_CHUNK + 1];
+            assert_eq!(message_start_subscriptions(c, Some(&names), 1)?.len(), 1);
+            let keys = vec![100u64; FETCH_CHUNK + 1];
+            assert_eq!(process_definitions_by_keys(c, &keys)?.len(), 1);
+            assert!(process_instances_by_keys(c, &keys)?.is_empty());
+            Ok(())
+        })
+        .unwrap();
+}
